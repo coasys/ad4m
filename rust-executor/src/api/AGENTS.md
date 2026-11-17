@@ -310,6 +310,8 @@ the guard checked:
 | `perspective.linkMutations` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.mintFlowReceipt` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.modelQuery` | `Owns(Perspective uuid, perspective:READ)` |
+| `perspective.mount` | `Owns(Perspective uuid, perspective:UPDATE)` |
+| `perspective.mounts` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.proposeFlowTransition` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.publishSnapshot` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.queryLinks` | `Owns(Perspective uuid, perspective:READ)` |
@@ -331,6 +333,8 @@ the guard checked:
 | `perspective.snapshot` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
 | `perspective.subjectClassesOf` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.subscribe` | `Owns(Perspective uuid, perspective:READ)` |
+| `perspective.syncMount` | `Owns(Perspective uuid, perspective:UPDATE)` |
+| `perspective.unmount` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.update` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.updateLink` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.updateSubject` | `Owns(Perspective uuid, perspective:UPDATE)` |
