@@ -24,6 +24,7 @@ mod perspectives;
 mod repl;
 mod runtime;
 mod unyt;
+mod tui;
 
 use crate::{
     agent::*, expression::*, languages::*, neighbourhoods::*, perspectives::*, runtime::*,
@@ -139,6 +140,8 @@ enum Domain {
     },
     /// Forget the stored token and remembered target (no server-side revocation).
     Logout { url: Option<String> },
+    /// Admin and debug screens: executor status, perspectives, and links
+    Tui,
 }
 
 /// The capability token for `domain`. `--admin-credential` wins, then
@@ -288,6 +291,13 @@ async fn dispatch(args: ClapApp) -> Result<()> {
         Domain::Runtime { command } => runtime::run(ad4m_client, command).await?,
         Domain::Expression { command } => expression::run(ad4m_client, command).await?,
         Domain::Unyt { command } => unyt::run(Some(ad4m_client), command).await?,
+        Domain::Tui => {
+            let executor_url = normalize_base_url(&match &args.executor_url {
+                Some(url) => url.clone(),
+                None => crate::startup::get_executor_url()?,
+            });
+            tui::run(ad4m_client, executor_url).await?;
+        }
         Domain::Log => unreachable!("log returns above"),
     }
 
@@ -614,5 +624,16 @@ mod client_transport_tests {
             err.to_string().contains("No token stored"),
             "a remote command with no token still refuses: {err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    #[test]
+    fn tui_is_a_command() {
+        let app = ClapApp::try_parse_from(["ad4m", "tui"]).unwrap();
+        assert!(matches!(app.domain, Domain::Tui));
     }
 }
