@@ -140,15 +140,9 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'perspective.instanceRemove': (p: Record<string, unknown>) =>
         ({ className: p.className, baseUri: p.baseUri, linksRemoved: 3 }),
     'perspective.instanceAddToCollection': (p: Record<string, unknown>) =>
-        ({ className: p.className, baseUri: p.baseUri, collection: p.collection, itemUri: p.itemUri, linksAdded: 1, alreadyMember: false }),
+        ({ className: p.className, baseUri: p.baseUri, collection: p.collection, itemUri: p.itemUri, linksAdded: 1, alreadyMember: false, languageCall: false }),
     'perspective.instanceRemoveFromCollection': (p: Record<string, unknown>) =>
-        ({ className: p.className, baseUri: p.baseUri, collection: p.collection, itemUri: p.itemUri, linksRemoved: 1 }),
-    // A move to `nowhere` is refused as the executor refuses it: 409 with the FlowRefusal as data.
-    'perspective.proposeFlowTransition': () => ({ [RPC_ERROR]: {
-        code: 409,
-        message: '`nowhere` is not reachable from `identified` - no proposal written',
-        data: { kind: 'not-reachable', from: 'identified', to: 'nowhere' },
-    } }),
+        ({ className: p.className, baseUri: p.baseUri, collection: p.collection, itemUri: p.itemUri, linksRemoved: 1, languageCall: false }),
     'perspective.getSubjectData': '{"name":"test"}',
     'perspective.createBatch': 'batch-id-1',
     'perspective.commitBatch': { additions: [], removals: [] },
