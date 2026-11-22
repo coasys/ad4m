@@ -75,9 +75,13 @@ mod call_actions;
 mod containment;
 // Class registration and the registry of shapes.
 mod shapes;
+// Name-keyed SDNA writes: `add_sdna`/`add_sdna_batch`, kept for mount
+// installs (their class names are not the target-class basename).
+mod sdna_writes;
 #[cfg(test)]
 pub(crate) use abstract_classes::faults::fail_next_index;
 pub use call_actions::with_interact_grant;
+pub use sdna_writes::SdnaType;
 pub use shapes::{RegisterResult, ShapeSummary};
 mod runner;
 #[cfg(test)]
