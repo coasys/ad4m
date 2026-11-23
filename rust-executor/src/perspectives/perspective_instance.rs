@@ -74,6 +74,7 @@ mod call_actions;
 // Mounted languages: the language's records mirrored as Local links
 // (design §1, §2).
 mod mounts;
+pub(crate) use mounts::owner_context_of;
 // Each mount's lifecycle phase, generation and apply lock.
 mod mount_lifecycle;
 // Which mount owns which class.
