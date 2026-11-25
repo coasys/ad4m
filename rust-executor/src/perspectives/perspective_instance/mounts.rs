@@ -283,6 +283,7 @@ impl PerspectiveInstance {
             Ok((shapes, snapshot))
         })
         .await?;
+        pause(lang_address, MountPoint::InitialSnapshotFetched).await;
 
         let mut slot = self.mount_lifecycles.lock(lang_address).await;
         if slot.generation != generation {

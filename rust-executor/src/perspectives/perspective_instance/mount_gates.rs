@@ -11,6 +11,8 @@ pub(crate) enum MountPoint {
     /// Inside the snapshot read waiter, before the language answers.
     #[cfg(test)]
     SnapshotReading,
+    /// The first mount, after its snapshot read and before any writes.
+    InitialSnapshotFetched,
     /// A delta (pushed or a call's result), before it is applied.
     DeltaReceived,
     /// The per-record diff, after it read the record's current links and
