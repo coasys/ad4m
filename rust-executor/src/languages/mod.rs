@@ -21,6 +21,7 @@ mod metrics;
 pub(crate) mod mount_tests;
 pub mod mount_types;
 pub mod queue_report;
+pub(crate) mod mount_init;
 #[cfg(test)]
 mod signing_reach_tests;
 #[cfg(test)]
