@@ -124,7 +124,16 @@ async fn neighbourhood_perspective(fake: &Arc<FakeLanguage>) -> PerspectiveInsta
             uuid: Uuid::new_v4().to_string(),
             name: Some("pending diffs".to_string()),
             shared_url: Some("neighbourhood://test".to_string()),
-            neighbourhood: Some(DecoratedNeighbourhoodExpression::default()),
+            // The handle names the language the test seeds into the slot —
+            // `current_link_language` answers only a language the
+            // neighbourhood still names.
+            neighbourhood: Some(DecoratedNeighbourhoodExpression {
+                data: crate::types::domain::Neighbourhood {
+                    link_language: "fake-link-language".to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
             state: PerspectiveState::Synced,
             owners: None,
         },
@@ -911,7 +920,13 @@ async fn a_slow_commit_does_not_block_set_immediate_commits() {
             uuid: Uuid::new_v4().to_string(),
             name: Some("slow commit".to_string()),
             shared_url: Some("neighbourhood://test".to_string()),
-            neighbourhood: Some(DecoratedNeighbourhoodExpression::default()),
+            neighbourhood: Some(DecoratedNeighbourhoodExpression {
+                data: crate::types::domain::Neighbourhood {
+                    link_language: "slow-link-language".to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
             state: PerspectiveState::Synced,
             owners: None,
         },
@@ -1017,7 +1032,13 @@ fn slow_commit_perspective() -> PerspectiveInstance {
             uuid: Uuid::new_v4().to_string(),
             name: Some("slow failing commit".to_string()),
             shared_url: Some("neighbourhood://test".to_string()),
-            neighbourhood: Some(DecoratedNeighbourhoodExpression::default()),
+            neighbourhood: Some(DecoratedNeighbourhoodExpression {
+                data: crate::types::domain::Neighbourhood {
+                    link_language: "slow-then-failing-link-language".to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
             state: PerspectiveState::Synced,
             owners: None,
         },

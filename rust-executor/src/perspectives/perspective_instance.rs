@@ -80,6 +80,8 @@ mod expected_links;
 pub use expected_links::{ExpectedLinks, LinksChanged};
 // A batch's effective view of the graph for the validated write core.
 mod batch_view;
+// The link-language slot read through the handle's neighbourhood.
+mod link_language_slot;
 
 #[cfg(test)]
 #[path = "perspective_instance_subscription_tests.rs"]
@@ -640,6 +642,10 @@ pub struct PerspectiveInstance {
     /// read the owners earlier must not land after one that read them later.
     local_agents_mutex: Arc<Mutex<()>>,
     prolog_update_mutex: Arc<RwLock<()>>,
+    /// The language the handle's `neighbourhood` names, once
+    /// `ensure_link_language` attaches it: the commit path's send and the
+    /// sync and pending loops' gate. Follows the handle — cleared on detach,
+    /// replaced on a second attach.
     link_language: Arc<RwLock<Option<Language>>>,
     /// Wakes the background loops that wait on state changes instead of a
     /// timer: `ensure_link_language` when the handle's link language changes
@@ -1199,16 +1205,33 @@ impl PerspectiveInstance {
     /// Attach this neighbourhood's link language as soon as it can be: at
     /// once for a perspective that is one, the moment a publish makes it one
     /// (`update_perspective_with` wakes this loop), and with backoff while the
-    /// install fails. A private perspective waits without a timer.
+    /// install fails. The loop keeps watching after an attach: a second
+    /// attach's neighbourhood names a different language, which replaces the
+    /// slot, and a detach's `None` clears it — the slot always follows the
+    /// handle, so a commit never goes to a language the perspective left.
     async fn ensure_link_language(&self) {
         let mut retry = LINK_LANGUAGE_RETRY_MIN;
         // One immediate check after an install that worked, rather than a wait.
         let mut just_installed = false;
         while !self.is_teardown.load(Ordering::Acquire) {
             let Some(nh) = self.persisted.lock().await.neighbourhood.clone() else {
+                // Not a neighbourhood (or detached): park until the handle
+                // names one.
                 self.wakes.link_language.notified().await;
                 continue;
             };
+            if self
+                .link_language
+                .read()
+                .await
+                .as_ref()
+                .is_some_and(|attached| attached.address() == nh.data.link_language)
+            {
+                // Attached already: wait for the handle's link language to
+                // change (a re-publish or a detach wakes this).
+                self.wakes.link_language.notified().await;
+                continue;
+            }
             log::debug!(
                 "ensure_link_language: checking language {} for perspective",
                 nh.data.link_language
@@ -1217,7 +1240,9 @@ impl PerspectiveInstance {
             match LanguageController::language_by_address(nh.data.link_language.clone()).await {
                 Ok(Some(language)) => {
                     self.attach_link_language(&nh, language).await;
-                    return;
+                    retry = LINK_LANGUAGE_RETRY_MIN;
+                    just_installed = false;
+                    continue;
                 }
                 Ok(None) if !just_installed => {
                     // `language_by_address` only checks the loaded runtimes;
@@ -1278,19 +1303,34 @@ impl PerspectiveInstance {
         let registered = self.register_local_agents(&mut language, None).await;
 
         *self.link_language.write().await = Some(language.clone());
+        // Detached or re-attached while this attached (`register_local_agents`
+        // awaited): the handle's neighbourhood no longer names this language.
+        // Leave the rest to the loop's next pass — the `None` pass clears the
+        // slot — rather than marking a detached perspective synced.
+        if !self.link_language_is_current(&language).await {
+            return;
+        }
         // A user who joined while this attached (`install_neighbourhood_with_context`
         // adds them as an owner) found no link language to tell, and joins
         // now land straight after a publish. From here on the join tells it
         // itself; before here, tell it now.
         self.register_local_agents(&mut language, registered.as_deref())
             .await;
-        // Cache language→perspective mapping for fast signal routing
+        // Cache language→perspective mapping for fast signal routing — only
+        // while the handle still names this language; a re-attach that landed
+        // during the registration must not leave its address routed here.
         {
             let handle = self.persisted.lock().await;
-            crate::perspectives::register_link_language_perspective(
-                nh.data.link_language.clone(),
-                handle.clone(),
-            );
+            if handle
+                .neighbourhood
+                .as_ref()
+                .is_some_and(|n| n.data.link_language == nh.data.link_language)
+            {
+                crate::perspectives::register_link_language_perspective(
+                    nh.data.link_language.clone(),
+                    handle.clone(),
+                );
+            }
         }
         if self.persisted.lock().await.state == PerspectiveState::NeighbourhoodCreationInitiated {
             self.share_links_after_publish().await;
@@ -1314,39 +1354,50 @@ impl PerspectiveInstance {
         let mut current_interval = BASE_INTERVAL;
         while !self.is_teardown.load(Ordering::Acquire) {
             // Clone the link_language without holding the lock during sync
-            let link_language_clone = {
-                let link_language_guard = self.link_language.read().await;
-                link_language_guard.clone()
-            };
+            let link_language_clone = self.current_link_language().await;
 
             if let Some(mut link_language) = link_language_clone {
-                // If the loaded link language does not export a
-                // perspective-sync capability, the sync loop has nothing
-                // to do — mark the perspective synced and stop polling
-                // so we don't burn a task slot on a no-op tick forever.
                 if !link_language.has(crate::languages::capability::Capability::PerspectiveSync) {
-                    let _ = self
-                        .update_perspective_state(PerspectiveState::Synced)
-                        .await;
-                    return;
+                    // A language with no perspective-sync export gives the
+                    // sync loop nothing to do — mark the perspective synced
+                    // (a detach that landed while the slot was read skips
+                    // this: its answer belongs to the language the
+                    // perspective left) and park on the wake instead of
+                    // ticking forever. A re-attach notifies `wakes.sync`
+                    // from `attach_link_language` and the loop re-reads the
+                    // slot then.
+                    if self.link_language_is_current(&link_language).await {
+                        let _ = self
+                            .update_perspective_state(PerspectiveState::Synced)
+                            .await;
+                    }
+                    self.wakes.sync.notified().await;
+                    continue;
                 }
                 match link_language.sync().await {
                     Ok(_) => {
                         current_interval = BASE_INTERVAL;
-                        // Transition to Synced state on successful sync
-                        let _ = self
-                            .update_perspective_state(PerspectiveState::Synced)
-                            .await;
+                        // Transition to Synced state on successful sync — not
+                        // when a detach or re-attach landed while `sync()`
+                        // was in flight: its answer belongs to the language
+                        // the perspective left.
+                        if self.link_language_is_current(&link_language).await {
+                            let _ = self
+                                .update_perspective_state(PerspectiveState::Synced)
+                                .await;
+                        }
                     }
                     Err(e) => {
                         log::error!("Error calling sync on link language: {:?}", e);
                         current_interval =
                             std::cmp::min(current_interval.saturating_mul(2), MAX_INTERVAL);
-                        let _ = self
-                            .update_perspective_state(
-                                PerspectiveState::LinkLanguageInstalledButNotSynced,
-                            )
-                            .await;
+                        if self.link_language_is_current(&link_language).await {
+                            let _ = self
+                                .update_perspective_state(
+                                    PerspectiveState::LinkLanguageInstalledButNotSynced,
+                                )
+                                .await;
+                        }
                     }
                 }
             }
@@ -1429,8 +1480,7 @@ impl PerspectiveInstance {
     }
 
     async fn has_link_language(&self) -> bool {
-        let link_language_guard = self.link_language.read().await;
-        link_language_guard.is_some()
+        self.current_link_language().await.is_some()
     }
 
     async fn commit_pending_diffs(&self) -> Result<(), AnyError> {
@@ -1440,10 +1490,7 @@ impl PerspectiveInstance {
             .get_pending_diffs_by_size(&uuid, MAX_COMMIT_BYTES, Some(MAX_PENDING_DIFFS_COUNT))?;
 
         if !pending_ids.is_empty() {
-            let link_language_clone = {
-                let link_language_guard = self.link_language.read().await;
-                link_language_guard.clone()
-            };
+            let link_language_clone = self.current_link_language().await;
 
             if let Some(mut link_language) = link_language_clone {
                 // From the first send until the clear or the park lands, the fallback
@@ -1571,10 +1618,7 @@ impl PerspectiveInstance {
         let uuid = self.uuid.clone();
 
         // Clone link_language without holding the lock
-        let link_language_clone = {
-            let link_language_guard = self.link_language.read().await;
-            link_language_guard.clone()
-        };
+        let link_language_clone = self.current_link_language().await;
 
         if let Some(mut link_language) = link_language_clone {
             // Query SPARQL store for all links
@@ -1775,12 +1819,12 @@ impl PerspectiveInstance {
         );
 
         let commit_result = if pending_ids.is_empty() {
-            // No pending diffs, let's try
-            // Clone link_language without holding the lock
-            let link_language_clone = {
-                let link_language_guard = self.link_language.read().await;
-                link_language_guard.clone()
-            };
+            // No pending diffs, let's try. The slot's language must be the
+            // one the handle still names: a detach or re-attach that lands
+            // after the handle read leaves a stale slot, and a commit
+            // through it would send this diff to the room the perspective
+            // left — queue it for the new language instead.
+            let link_language_clone = self.current_link_language().await;
 
             if let Some(mut link_language) = link_language_clone {
                 // Spec §5.2 separates perspective-commit from perspective-sync,
@@ -4937,7 +4981,7 @@ impl PerspectiveInstance {
     }
 
     pub async fn others(&self) -> Result<Vec<String>, AnyError> {
-        let link_language_clone = self.link_language.read().await.clone();
+        let link_language_clone = self.current_link_language().await;
         let mut all_others = if let Some(mut link_language) = link_language_clone {
             link_language.others().await?
         } else {
@@ -4962,7 +5006,7 @@ impl PerspectiveInstance {
     }
 
     pub async fn has_telepresence_adapter(&self) -> bool {
-        let link_language_clone = self.link_language.read().await.clone();
+        let link_language_clone = self.current_link_language().await;
         if let Some(mut link_language) = link_language_clone {
             match link_language.has_telepresence_adapter().await {
                 Ok(result) => result,
@@ -4979,7 +5023,7 @@ impl PerspectiveInstance {
     pub async fn online_agents(&self) -> Result<Vec<OnlineAgent>, AnyError> {
         // Remote peers via the link language's telepresence adapter (when one is
         // present — i.e. a real multi-executor neighbourhood).
-        let link_language_clone = self.link_language.read().await.clone();
+        let link_language_clone = self.current_link_language().await;
         let has_link_language = link_language_clone.is_some();
         // A remote multi-user node publishes its agents' statuses as one bundle;
         // `unpack` turns it back into one verified entry per agent.
@@ -5058,7 +5102,7 @@ impl PerspectiveInstance {
         status: PerspectiveExpression,
         context: &AgentContext,
     ) -> Result<(), AnyError> {
-        let link_language_clone = self.link_language.read().await.clone();
+        let link_language_clone = self.current_link_language().await;
         let Some(mut link_language) = link_language_clone else {
             return Err(self.no_link_language_error().await);
         };
@@ -5111,7 +5155,7 @@ impl PerspectiveInstance {
         );
 
         // If not a local user in this neighbourhood, send through link language
-        let link_language_clone = self.link_language.read().await.clone();
+        let link_language_clone = self.current_link_language().await;
         if let Some(mut link_language) = link_language_clone {
             log::debug!("🔔 SEND SIGNAL: Sending signal through link language");
             link_language.send_signal(remote_agent_did, payload).await
@@ -5155,7 +5199,7 @@ impl PerspectiveInstance {
         }
 
         // Also send through link language for remote users
-        let link_language_clone = self.link_language.read().await.clone();
+        let link_language_clone = self.current_link_language().await;
         if let Some(mut link_language) = link_language_clone {
             link_language.send_broadcast(payload).await
         } else {
@@ -5167,7 +5211,7 @@ impl PerspectiveInstance {
     /// Reads them itself: a list the caller read could be older than one
     /// another registration has already sent.
     pub async fn update_local_agents(&self) {
-        let link_language_clone = self.link_language.read().await.clone();
+        let link_language_clone = self.current_link_language().await;
         if let Some(mut link_language) = link_language_clone {
             self.register_local_agents(&mut link_language, None).await;
         } else {
@@ -6627,13 +6671,9 @@ impl PerspectiveInstance {
                 if !is_synced_neighbourhood {
                     false
                 } else {
-                    // Check link language availability
-                    let link_lang_available = {
-                        let link_lang = self.link_language.read().await;
-                        let result = link_lang.is_some();
-                        drop(link_lang); // Release lock immediately
-                        result
-                    };
+                    // Check link language availability (the slot's language
+                    // must still be the handle's)
+                    let link_lang_available = self.has_link_language().await;
 
                     if !link_lang_available {
                         false
