@@ -23,14 +23,14 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::channel::{mpsc, oneshot};
-use futures::future::Either;
 use futures::StreamExt;
 use serde_json::Value as JsonValue;
+use tokio::sync::Notify;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
@@ -74,20 +74,29 @@ type RunningCall = Arc<Mutex<Option<(u64, TimerInstant)>>>;
 /// What `call` holds across its await: the running-call record it watches and
 /// the deadline, all `Send` — the callers' futures go into `Send` task sets
 /// (`perspective_instance`'s query futures). The sender sent already; the
-/// receiver and the host function stay on the owner task's side.
+/// receiver and the host function stay on the owner task's side. `closed`
+/// and `closed_wake` are this queue's generation's end: `unregister_language`
+/// sets them so a still-queued caller errors at once instead of waiting for
+/// a request the old owner must never serve.
 struct CallSide {
     running: RunningCall,
     deadline: Duration,
+    closed: Arc<AtomicBool>,
+    closed_wake: Arc<Notify>,
 }
 
 /// One language's queue: the owner task takes requests off `receiver` in send
 /// order and keeps `running`; the callers keep `requests`. `deadline` is
-/// `LANGUAGE_CALL_DEADLINE` but for a test's language.
+/// `LANGUAGE_CALL_DEADLINE` but for a test's language. `closed`/`closed_wake`
+/// end this generation on `unregister_language`: a re-register starts a new
+/// queue with its own, so the old owner's drain never reaches it.
 struct LanguageQueue {
     requests: mpsc::UnboundedSender<HostRequest>,
     receiver: RefCell<Option<mpsc::UnboundedReceiver<HostRequest>>>,
     running: RunningCall,
     deadline: Duration,
+    closed: Arc<AtomicBool>,
+    closed_wake: Arc<Notify>,
 }
 
 impl LanguageQueue {
@@ -96,6 +105,8 @@ impl LanguageQueue {
         CallSide {
             running: self.running.clone(),
             deadline: self.deadline,
+            closed: self.closed.clone(),
+            closed_wake: self.closed_wake.clone(),
         }
     }
 }
@@ -173,6 +184,8 @@ pub fn register_language_with_deadline(
                     receiver: RefCell::new(Some(rx)),
                     running: Arc::new(Mutex::new(None)),
                     deadline,
+                    closed: Arc::new(AtomicBool::new(false)),
+                    closed_wake: Arc::new(Notify::new()),
                 }
             });
     });
@@ -240,17 +253,28 @@ fn maybe_spawn_owner(address: &str) {
     let Some(call) = HOST_CALL.with(|slot| slot.borrow().clone()) else {
         return;
     };
-    let Some((mut requests, running)) = QUEUES.with(|queues| {
+    let Some((mut requests, running, closed)) = QUEUES.with(|queues| {
         let queues = queues.borrow();
         let queue = queues.get(address)?;
         let receiver = queue.receiver.borrow_mut().take()?;
-        Some((receiver, queue.running.clone()))
+        Some((receiver, queue.running.clone(), queue.closed.clone()))
     }) else {
         return;
     };
     let language = address.to_string();
     wasm_bindgen_futures::spawn_local(async move {
         while let Some(request) = requests.next().await {
+            // The language was unregistered: this generation is over, so the
+            // request — and each still buffered behind it — fails instead of
+            // being served into whatever registered under this address next
+            // (two owners for one address). The receiver drains until the
+            // dropped sender ends it, and the task ends with it.
+            if closed.load(Ordering::Acquire) {
+                let _ = request
+                    .reply
+                    .send(Err(unregistered_error(&language)));
+                continue;
+            }
             // A request whose caller has gone is never started: nobody would
             // get the result, and the caller may have queued the work again.
             // Native drops it under the running lock; here the check and the
@@ -327,14 +351,22 @@ pub async fn call(
 
 /// Waits for the call's answer, as native's `wait_for_call`: the caller of the
 /// running call waits until it ends, but a caller whose call is still queued
-/// gets the busy error once the running call has run for the deadline.
+/// gets the busy error once the running call has run for the deadline — and a
+/// caller whose language's generation closed (`unregister_language`) gets the
+/// unregistered error at once, not when the running call happens to end.
 async fn wait_for_call(
     language: &str,
     queue: &CallSide,
     id: u64,
     mut answer: oneshot::Receiver<Result<JsonValue, String>>,
 ) -> Result<JsonValue, String> {
+    // Created before the flag is read so a close between the two still wakes.
+    let mut closed = std::pin::pin!(queue.closed_wake.notified());
     loop {
+        if queue.closed.load(Ordering::Acquire) {
+            drop(answer);
+            return Err(unregistered_error(language));
+        }
         let check_at = match *queue.running.lock().unwrap() {
             // Our call is the running one: it runs until it ends.
             Some((running_id, _)) if running_id == id => break,
@@ -347,11 +379,13 @@ async fn wait_for_call(
             Some((_, since)) => since + queue.deadline,
             None => TimerInstant::now() + queue.deadline,
         };
-        match futures::future::select(&mut answer, sleep_until(check_at)).await {
-            Either::Left((response, _timer)) => {
+        // Any wake re-checks the flag and the running call's deadline.
+        tokio::select! {
+            response = &mut answer => {
                 return response.unwrap_or_else(|_| Err(dropped_reply(language)))
             }
-            Either::Right(_) => {}
+            _ = sleep_until(check_at) => {}
+            _ = closed.as_mut() => {}
         }
     }
     answer
@@ -380,6 +414,12 @@ fn busy_error(language: &str, since: TimerInstant, deadline: Duration) -> String
 /// The answer channel is gone: the owner task ended with the request unserved.
 fn dropped_reply(language: &str) -> String {
     format!("the language host dropped the call to {language} without answering")
+}
+
+/// The error a still-queued call gets when its language's generation closes:
+/// the request never runs — it is not served into the next registration.
+fn unregistered_error(language: &str) -> String {
+    format!("language {language} was unregistered")
 }
 
 /// One request through the host: `call` invoked once, its answer sent once.
@@ -533,12 +573,21 @@ pub fn language_emit_telepresence_signal(
 }
 
 /// Drops a language's registration: `is_registered` and `language_by_address`
-/// answer for it no more, its queue is dropped (the owner task's receiver
-/// ends and the task with it), and a later registration starts a fresh queue.
+/// answer for it no more, its queue generation closes (a still-queued caller
+/// gets the unregistered error at once, and the owner task answers each
+/// buffered request with it instead of serving it into the next
+/// registration, then ends), and a later registration starts a fresh queue.
 /// Calls already answered keep their reply; a request in flight keeps its
 /// caller's channel, which the dropped host answers or the close answers.
 pub fn unregister_language(address: &str) {
     REGISTERED.with(|set| set.borrow_mut().remove(address));
-    QUEUES.with(|queues| queues.borrow_mut().remove(address));
+    QUEUES.with(|queues| {
+        if let Some(queue) = queues.borrow_mut().remove(address) {
+            queue.closed.store(true, Ordering::Release);
+            queue.closed_wake.notify_waiters();
+            // `queue` drops here: its sender goes, so the owner task's
+            // receiver ends once the buffered requests are failed.
+        }
+    });
     capability::remove_capabilities(address);
 }
