@@ -422,3 +422,71 @@ async fn a_diff_emit_during_a_call_does_not_wait_for_the_call() {
     host::language_emit_sync_state(EMITS.to_string(), "Synced".to_string())
         .expect("the sync-state emit answers");
 }
+
+/// A language that gets unregistered and re-registered, as a reload does.
+const RELOAD: &str = "QmWebReloadLanguage";
+
+/// Unregistering a language must not let the old owner task drain the
+/// requests queued behind its running call into the next registration (two
+/// owners for one address): the queued caller gets the unregistered error at
+/// once, the request never reaches the host, and the new registration's
+/// calls are served by the new owner.
+#[wasm_bindgen_test]
+async fn an_unregister_fails_queued_calls_and_stops_the_old_owner() {
+    boot_host();
+    host::register_language_with_deadline(
+        RELOAD,
+        HashSet::from([Capability::ExpressionGet]),
+        Duration::from_secs(60),
+    );
+    // A slow call holds the queue, as a running commit would.
+    rt::spawn(async move {
+        let _ = host::call(RELOAD, "sleep", vec![json!(300)]).await;
+    });
+    rt::time::timeout(Duration::from_secs(5), async {
+        while !served()
+            .iter()
+            .any(|s| s.starts_with(&format!("{RELOAD}:sleep:")))
+        {
+            rt::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the running call never reached the host");
+    // Queued behind it.
+    let queued = rt::spawn(async move {
+        host::call(RELOAD, "expressionGet", vec![json!("reload://queued")]).await
+    });
+    rt::time::sleep(Duration::from_millis(50)).await;
+
+    // The reload: unregister, then register the address again.
+    host::unregister_language(RELOAD);
+    host::register_language(RELOAD, HashSet::from([Capability::ExpressionGet]));
+
+    // The queued caller fails at once — it does not wait out the 300 ms
+    // running call — with the unregistered error.
+    let waited = rt::time::Instant::now();
+    let error = rt::time::timeout(Duration::from_secs(5), queued)
+        .await
+        .expect("the queued caller never answered")
+        .expect("the queued task did not panic")
+        .expect_err("a queued call fails when its language unregisters");
+    assert!(error.to_string().contains("unregistered"), "{error}");
+    assert!(
+        waited.elapsed() < Duration::from_millis(200),
+        "the queued caller waited for the running call: {:?}",
+        waited.elapsed()
+    );
+    // The new registration's owner serves its calls.
+    let answer = host::call(RELOAD, "expressionGet", vec![json!("reload://after")])
+        .await
+        .expect("the re-registered language answers");
+    assert_eq!(answer["data"]["url"], "reload://after");
+    // The queued request never reached the host: the old owner did not
+    // drain it into the new registration.
+    let served = served();
+    assert!(
+        !served.iter().any(|s| s.contains("reload://queued")),
+        "the old owner served a queued call after unregister: {served:?}"
+    );
+}
