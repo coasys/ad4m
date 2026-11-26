@@ -31,6 +31,8 @@ export class WorkerHost {
   #post: (message: ToWorker) => void
   #sockets = new Map<number, SocketEnd>()
   #nextCid = 0
+  #calls = new Map<number, { resolve: (result: unknown) => void; reject: (error: Error) => void }>()
+  #nextCallId = 0
   #deadReason: string | null = null
   #deadCode = CLOSE_DEAD
   #resolveDead!: (reason: string) => void
@@ -62,7 +64,30 @@ export class WorkerHost {
       case 'frame': this.#sockets.get(message.cid)?.deliver(message.text); break
       case 'closed': this.#sockets.get(message.cid)?.ended(message.code, message.reason, true); break
       case 'dead': this.died(message.reason); break
+      case 'reply': {
+        const pending = this.#calls.get(message.id)
+        if (!pending) break
+        this.#calls.delete(message.id)
+        if (message.ok) pending.resolve(message.result)
+        else pending.reject(new Error(message.error ?? 'the call op failed'))
+        break
+      }
     }
+  }
+
+  /**
+   * A worker op outside the socket protocol (`localLanguage.load`,
+   * `localLanguage.unload`, `linkLanguage.attach`, `linkLanguage.detach`):
+   * resolves with the op's result, rejects with its error or the Worker's end.
+   */
+  call(name: string, args: unknown = {}): Promise<unknown> {
+    if (this.#deadReason !== null) return Promise.reject(new Error(this.#deadReason))
+    const id = ++this.#nextCallId
+    const pending = new Promise<unknown>((resolve, reject) => {
+      this.#calls.set(id, { resolve, reject })
+    })
+    this.#post({ op: 'call', id, call: name, args })
+    return pending
   }
 
   /** The Worker is gone (it said so, or it failed or exited): close every socket with `reason`. */
@@ -81,6 +106,8 @@ export class WorkerHost {
     this.#deadCode = code
     this.#readyHooks.reject(new Error(reason))
     for (const socket of [...this.#sockets.values()]) socket.ended(code, reason, wasClean)
+    for (const { reject } of this.#calls.values()) reject(new Error(reason))
+    this.#calls.clear()
     this.#resolveDead(reason)
   }
 

@@ -2,13 +2,23 @@
 // and answers its typed calls. `call(language, export, argsJson)` resolves to
 // a JSON string. `EXPORTS` is the fixed export table the core may name — an
 // export name is looked up, never evaluated as JavaScript.
+//
+// No async re-entry across languages: a language's calls are served one at a
+// time on its own queue (`web/languages/mod.rs`), so a call that needed
+// another language call — or its own queue — to answer first would deadlock
+// it. The host functions a language calls mid-call are therefore synchronous
+// (`core.host_agent_*`, `core.host_hash`, `core.isLanguageRegistered`), and
+// the emit callbacks a link language makes (`emitPerspectiveDiff`,
+// `emitSyncStateChange`, `emitTelepresenceSignal`) are fire-and-forget: they
+// hand their event to the core and answer before the handler's task runs.
+// Nothing a language calls awaits a language answer.
 
 import type { WebExecutorCore } from './worker.ts'
 
 // The flat exports a language may provide (rust-executor
 // languages/capability.rs `export_name`), minus the agent-language-only
 // identity and token exports.
-const EXPORTS = [
+export const EXPORTS = [
   'expressionGet',
   'expressionCreate',
   'perspectiveCommit',
@@ -33,6 +43,8 @@ export type HostedLanguage = Partial<Record<ExportName, ExportFn>>
 export interface LanguageHost {
   /** Registers `language` under `address`, here and in the core. */
   register(address: string, language: HostedLanguage): void
+  /** Drops `address` here and in the core; later calls answer "not registered". */
+  unregister(address: string): void
   /** The core's typed call: resolves to the export's result as a JSON string. */
   call(language: string, exportName: string, argsJson: string): Promise<string>
 }
@@ -48,6 +60,10 @@ export function createLanguageHost(core: WebExecutorCore): LanguageHost {
         EXPORTS.filter((name) => typeof language[name] === 'function'),
       )
       languages.set(address, language)
+    },
+    unregister(address) {
+      languages.delete(address)
+      core.unregisterLanguage(address)
     },
     async call(language, exportName, argsJson) {
       const hosted = languages.get(language)
