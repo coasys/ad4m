@@ -316,21 +316,38 @@ async fn a_queued_call_errors_after_the_deadline_and_never_runs() {
         HashSet::from([Capability::ExpressionGet]),
         Duration::from_millis(100),
     );
-    // The running call: a 300 ms sleep, started detached as the hung one.
+    // The running call: a 300 ms sleep, started detached as the hung one. Wait
+    // until it has actually started (its request reached the host, recorded in
+    // SERVED) rather than assuming a fixed start time: the queued caller's
+    // deadline counts from the running call's start, so an assertion against a
+    // guess of it could only ever be approximate.
     rt::spawn(async move {
         let _ = host::call(TIMED, "sleep", vec![json!(300)]).await;
     });
-    rt::time::sleep(Duration::from_millis(50)).await;
-    // Queued behind it: the caller gives up once it passes the deadline.
+    rt::time::timeout(Duration::from_secs(5), async {
+        while !served()
+            .iter()
+            .any(|s| s.starts_with(&format!("{TIMED}:sleep:")))
+        {
+            rt::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the running call never reached the host");
+    // Queued behind it: the caller gives up once the running call has run for
+    // the 100 ms deadline. The wait asserted here is loose on purpose — under
+    // it the busy error came at once instead of at the deadline; the running
+    // call has barely started, so the caller waits close to the deadline.
     let waited = rt::time::Instant::now();
     let error = host::call(TIMED, "expressionGet", vec![json!("timed://queued")])
         .await
         .expect_err("the queued caller gets the deadline error");
     assert!(error.to_string().contains("busy"), "{error}");
+    let elapsed = waited.elapsed();
     assert!(
-        waited.elapsed() >= Duration::from_millis(50),
-        "the caller gave up before the deadline: {:?}",
-        waited.elapsed()
+        elapsed >= Duration::from_millis(30) && elapsed < Duration::from_millis(290),
+        "the caller gave up off the deadline (running call started ~0 ms ago, \
+         deadline 100 ms): {elapsed:?}",
     );
     // A new call while the running call is past the deadline fails at once.
     let waited = rt::time::Instant::now();
@@ -361,4 +378,47 @@ async fn a_queued_call_errors_after_the_deadline_and_never_runs() {
             "a call whose caller gave up was served: {served:?}"
         );
     }
+}
+
+/// A language whose `sleep` holds the queue while a diff emit lands.
+const EMITS: &str = "QmWebEmittingLanguage";
+
+/// The emit functions are fire-and-forget (S13b): `language_emit_perspective_diff`
+/// hands its event to the perspectives registry and answers — it never waits
+/// on the language's call queue, so a diff the language emits mid-commit does
+/// not block on, or deadlock, its own call.
+#[wasm_bindgen_test]
+async fn a_diff_emit_during_a_call_does_not_wait_for_the_call() {
+    boot_host();
+    host::register_language(EMITS, HashSet::from([Capability::PerspectiveCommit]));
+    // A 300 ms call holds this language's queue, as a slow commit would.
+    rt::spawn(async move {
+        let _ = host::call(EMITS, "sleep", vec![json!(300)]).await;
+    });
+    rt::time::timeout(Duration::from_secs(5), async {
+        while !served()
+            .iter()
+            .any(|s| s.starts_with(&format!("{EMITS}:sleep:")))
+        {
+            rt::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the running call never reached the host");
+    // The emit answers at once: queued behind the running call it would wait
+    // out the 300 ms sleep.
+    let waited = rt::time::Instant::now();
+    host::language_emit_perspective_diff(
+        EMITS.to_string(),
+        json!({ "additions": [], "removals": [] }).to_string(),
+    )
+    .expect("the emit answers");
+    assert!(
+        waited.elapsed() < Duration::from_millis(100),
+        "the emit waited on the running call: {:?}",
+        waited.elapsed()
+    );
+    // And a sync-state emit takes the same path.
+    host::language_emit_sync_state(EMITS.to_string(), "Synced".to_string())
+        .expect("the sync-state emit answers");
 }
