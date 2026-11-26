@@ -44,6 +44,14 @@ const hosts = (): Map<string, HostShim> => {
     return g.__ad4mHosts
 }
 
+// Every host key a bundle ever imported under. The ESM cache keys on the
+// specifier, and the bundle's `ad4m:host` key is baked at build time — a
+// second `import()` returns the FIRST load's module, whose closures and
+// in-flight calls then resolve the freshly registered host (an old HTTP
+// response would write the new KV). `unload` cannot make a key loadable
+// again: a reload means a new Worker.
+const spentKeys = new Set<string>()
+
 // The `ad4m:host` implementation one loaded bundle delegates to. The agent,
 // hashing and emit functions are the synchronous Wasm exports; fetch goes to
 // the platform's; storage is an in-memory map per language (gone on unload,
@@ -105,9 +113,18 @@ export async function loadLocalLanguage(
     if (hosts().has(key)) {
         throw new Error(`a local language is already loaded under "${key}"`)
     }
+    if (spentKeys.has(key)) {
+        throw new Error(
+            `a local language under "${key}" was loaded once in this Worker; ` +
+                `a reload would reuse its cached module — reload the Worker instead`,
+        )
+    }
     hosts().set(key, makeHost(core, spec.address))
     try {
         const module = (await import(spec.bundleUrl)) as LanguageModule & HostedLanguage
+        // The module is cached from here on: whatever happens below, the key
+        // can never load cleanly again in this Worker.
+        spentKeys.add(key)
         // The module namespace itself is the hosted language: `register`
         // keeps only the exports `EXPORTS` names. Registering before `init`
         // runs is what makes a diff emitted during `init` routable.

@@ -23,7 +23,9 @@
 //     (TS) → the server → B's emit → Rust ingest → `perspective.get`.
 //   * A second room on a second language address syncs and leaks nothing
 //     into the first room's perspectives.
-//   * `localLanguage.unload` + reload of the same address, and teardown.
+//   * `localLanguage.unload` makes the address unloadable in that Worker:
+//     a reload would reuse the first load's cached ESM module, so it is
+//     refused, and teardown.
 
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -196,22 +198,28 @@ const cases = [
     if (await hasTarget(perspB, 'test://s13b/target-room-2-only')) fail('room 2 link leaked into B room 1');
     return 'synced, no leak into room 1';
   }],
-  ['unload and reload room 2 on B', async () => {
+  ['unload room 2 on B: a reload in the same Worker is refused', async () => {
     await unload(b, ROOM2);
-    // Unregistering dropped the queue; a reload registers fresh.
-    await load(b, ROOM2);
-    await waitFor('room 2 re-synced on B', async () => {
-      const found = (await ad4mB.perspective.all()).find((p) => p.uuid === perspB2.uuid);
-      return found?.state === 'SYNCED' ? found : null;
-    }, 30000);
-    await perspA2.add(link('after-reload'));
-    await waitFor('post-reload link on B', () => hasTarget(perspB2, 'test://s13b/target-after-reload'), 30000);
-    return 'reload syncs';
+    // The ESM cache is per specifier and the bundle's host key is baked:
+    // `import()` of the same bundle would return the FIRST load's module,
+    // whose in-flight calls would resolve B's freshly registered host — an
+    // old HTTP response writing the new KV. The loader refuses instead;
+    // a reload means a new Worker.
+    const reloaded = await load(b, ROOM2).then(() => 'loaded', (e) => `error: ${e.message}`);
+    if (!/reload the Worker/i.test(reloaded)) {
+      throw new Error(`an in-Worker reload was not refused: ${reloaded}`);
+    }
+    return 'refused';
   }],
   ['teardown', async () => {
+    // B's room 2 language already unloaded (and can never load again there).
+    const drop = (host, room) =>
+      unload(host, room).catch((e) => {
+        if (!/no local language loaded/.test(e.message)) throw e;
+      });
     for (const room of [ROOM1, ROOM2]) {
       await unload(a, room);
-      await unload(b, room);
+      await drop(b, room);
     }
     for (const persp of [perspA, perspA2]) await detach(a, persp.uuid);
     for (const persp of [perspB, perspB2]) await detach(b, persp.uuid);
