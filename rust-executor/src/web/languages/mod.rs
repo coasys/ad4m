@@ -416,3 +416,129 @@ fn describe_error(error: JsValue) -> String {
         format!("{error:?}")
     }
 }
+
+// ── `ad4m:host` host functions ──
+//
+// The synchronous half of `ad4m:host` (host-contract.md §7): what the JS shim
+// module (`web-executor/js/ad4m-host-shim.mjs`) delegates to. These are
+// synchronous wasm-bindgen exports — a language calls them in any state of
+// its own calls, mid-`perspectiveCommit` included, as native's ops answer a
+// language runtime under any lock (`share_links_mutex` included, which the
+// pending-diff retry and the publish push hold across `commit`,
+// perspective_instance.rs). They run on the JS event loop the owner task
+// lives on, so they never wait on the language's queue — no re-entry (a
+// language call that needed its own queue first would deadlock it).
+//
+// Agent calls act as the main agent: the page is the operator and the
+// language is in-process, beside the Wasm core.
+//
+// `PerspectiveDiff`/`PerspectiveExpression`/`PerspectiveState` are the wire
+// shapes from `crate::types`; the emit functions are fire-and-forget by
+// contract (§7.5 of the spec): each enqueues its event on the perspectives
+// registry and answers before the handler's spawned task does anything — a
+// language emitting mid-call never waits on its own queue.
+
+/// `ad4m:host`'s `agentDid`: the main agent's DID, an error before
+/// `agent.generate` writes it.
+pub fn host_agent_did() -> Result<String, String> {
+    crate::agent::did_for_context(&crate::agent::AgentContext::main_agent())
+        .map_err(|e| e.to_string())
+}
+
+/// `agentSigningKeyId`: the DID with the key-id fragment, the `kid` of every
+/// signature proof the executor answers (`agent.sign` in api/agent_ws.rs).
+pub fn host_agent_signing_key_id() -> Result<String, String> {
+    crate::agent::signing_key_id_for_context(&crate::agent::AgentContext::main_agent())
+        .map_err(|e| e.to_string())
+}
+
+/// `agentSignStringHex`: ed25519 over SHA-256 of the message, hex — as the
+/// native `agent_sign_string_hex` op answers (agent/signatures.rs
+/// `hash_message` is inside `sign_string_hex`). A link-server challenge signs
+/// the digest it got, and a commit's batch item signs the diff text.
+pub fn host_agent_sign_string_hex(payload: String) -> Result<String, String> {
+    crate::agent::sign_string_hex(payload).map_err(|e| e.to_string())
+}
+
+/// `agentOpenSealed`: opens a `SealedBox` (agent/sealed_box.rs: x25519 +
+/// hkdf "ad4m:sealed-box:v1" + aes-gcm) sealed to the main agent's DID; the
+/// opened bytes as hex, the shape `agent_open_sealed` in
+/// js_core/agent_extension.rs returns. server-link-language opens the room's
+/// E2E key through it (`openRoomKey` in its `e2e.ts`).
+pub fn host_agent_open_sealed(sealed_json: String) -> Result<String, String> {
+    let sealed: crate::agent::sealed_box::SealedBox =
+        serde_json::from_str(&sealed_json).map_err(|e| format!("sealed box: {e}"))?;
+    crate::agent::sealed_box::open_sealed_for_context(
+        &sealed,
+        &crate::agent::AgentContext::main_agent(),
+    )
+    .map(hex::encode)
+    .map_err(|e| e.to_string())
+}
+
+/// `hash`: CIDv1 of `data` (sha2-256 multihash over the bytes, codec 0,
+/// base58btc, `Qm` prefix) — the algorithm `utils_extension::hash` computes
+/// (js_core/utils_extension.rs), which `calculate_language_hash`
+/// (languages/mod.rs) duplicates for language addresses. The bundle hashes
+/// every batch item's diff text with it before asking for a signature.
+pub fn host_hash(data: String) -> String {
+    use cid::Cid;
+    use multibase::Base;
+    use multihash_codetable::{Code, MultihashDigest};
+
+    let multihash = Code::Sha2_256.digest(data.as_bytes());
+    let cid = Cid::new_v1(0x00, multihash);
+    let encoded = multibase::encode(Base::Base58Btc, cid.to_bytes());
+    format!("Qm{encoded}")
+}
+
+// ── The language's callbacks into the core (fire-and-forget) ──
+
+/// `emitPerspectiveDiff`: a diff the link language received. Goes to the
+/// perspectives registry, which routes it by language address to the
+/// perspectives attached to that address and ingests it on a spawned task —
+/// the export answers without the ingest's result.
+pub fn language_emit_perspective_diff(language: String, diff_json: String) -> Result<(), String> {
+    let diff: crate::types::PerspectiveDiff =
+        serde_json::from_str(&diff_json).map_err(|e| format!("perspective diff: {e}"))?;
+    crate::perspectives::handle_perspective_diff_from_link_language(diff, language);
+    Ok(())
+}
+
+/// `emitSyncStateChange`: the link language's read of the room's sync state,
+/// on the same routing path as a diff.
+pub fn language_emit_sync_state(language: String, state: String) -> Result<(), String> {
+    let state: crate::types::PerspectiveState =
+        serde_json::from_value(JsonValue::String(state)).map_err(|e| format!("sync state: {e}"))?;
+    crate::perspectives::handle_sync_state_changed_from_link_language(state, language);
+    Ok(())
+}
+
+/// `emitTelepresenceSignal`: `recipient_did` names the one agent the signal
+/// goes to; a null goes to every owner, as
+/// `handle_telepresence_signal_from_link_language` routes it.
+pub fn language_emit_telepresence_signal(
+    language: String,
+    payload_json: String,
+    recipient_did: Option<String>,
+) -> Result<(), String> {
+    let signal: crate::types::PerspectiveExpression =
+        serde_json::from_str(&payload_json).map_err(|e| format!("telepresence signal: {e}"))?;
+    crate::perspectives::handle_telepresence_signal_from_link_language(
+        signal,
+        language,
+        recipient_did,
+    );
+    Ok(())
+}
+
+/// Drops a language's registration: `is_registered` and `language_by_address`
+/// answer for it no more, its queue is dropped (the owner task's receiver
+/// ends and the task with it), and a later registration starts a fresh queue.
+/// Calls already answered keep their reply; a request in flight keeps its
+/// caller's channel, which the dropped host answers or the close answers.
+pub fn unregister_language(address: &str) {
+    REGISTERED.with(|set| set.borrow_mut().remove(address));
+    QUEUES.with(|queues| queues.borrow_mut().remove(address));
+    capability::remove_capabilities(address);
+}

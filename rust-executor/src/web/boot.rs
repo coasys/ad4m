@@ -127,3 +127,81 @@ pub async fn dispatch(frame_json: String) -> String {
 fn error_frame(id: &Value, code: u16, message: &str) -> String {
     json!({ "id": id, "error": { "code": code, "message": message } }).to_string()
 }
+
+// ── Attaching a link language ──
+//
+// `neighbourhood.publish` and `neighbourhood.join` have no wasm handlers
+// (api/mod_wasm.rs): the page gives a perspective its link language directly,
+// by writing the neighbourhood expression `update_perspective_with` wakes the
+// `ensure_link_language` loop with (perspective_instance.rs). The loop
+// attaches the language the host channel registered under that address —
+// registering a bundle under the neighbourhood's `linkLanguage` address is
+// the attach; there is no install-by-address in the web executor.
+//
+// `update_perspective_with` also caches the link-language → perspective route
+// the emit functions deliver on, so an attach made before the bundle's `init`
+// runs is what lets a diff the init emits reach the perspective.
+
+/// Gives `uuid` a neighbourhood whose link language is `link_language`
+/// (a language address the page registered with the language host).
+/// `creator` is the publish path's state
+/// (`NeighbourhoodCreationInitiated`): the perspective pushes its whole
+/// shared link set once the language attaches — `share_links_after_publish` —
+/// the only path that sends links made before the neighbourhood existed
+/// (perspectives/AGENTS.md); `!creator` is the join path's
+/// (`NeighbourhoodJoinInitiated`).
+///
+/// The neighbourhood expression is signed as the main agent, as a native
+/// publish signs it; fails before `agent.generate` writes the DID.
+pub async fn attach_link_language(
+    uuid: &str,
+    link_language: &str,
+    creator: bool,
+) -> Result<(), String> {
+    let expression = crate::agent::create_signed_expression(
+        crate::types::domain::Neighbourhood {
+            link_language: link_language.to_string(),
+            meta: crate::types::domain::Perspective { links: vec![] },
+        },
+        &crate::agent::AgentContext::main_agent(),
+    )
+    .map_err(|e| format!("the neighbourhood expression needs an agent first: {e}"))?;
+    let neighbourhood = crate::types::DecoratedNeighbourhoodExpression {
+        author: expression.author,
+        timestamp: expression.timestamp,
+        data: expression.data,
+        proof: crate::types::DecoratedExpressionProof {
+            key: expression.proof.key,
+            signature: expression.proof.signature,
+            valid: None,
+            invalid: None,
+        },
+    };
+    let shared_url = format!("neighbourhood://{}", neighbourhood.data.link_language);
+    crate::perspectives::update_perspective_with(uuid, |handle| {
+        handle.neighbourhood = Some(neighbourhood);
+        handle.shared_url = Some(shared_url);
+        handle.state = if creator {
+            crate::types::PerspectiveState::NeighbourhoodCreationInitiated
+        } else {
+            crate::types::PerspectiveState::NeighbourhoodJoinInitiated
+        };
+    })
+    .await?;
+    Ok(())
+}
+
+/// A private perspective again: `neighbourhood` is what the attach loop reads
+/// (and what routes the link language's emitted diffs), so clearing it is what
+/// un-syncs the perspective. The instance's attached `Language` slot stays:
+/// the commit path errors and queues its diffs until a link language
+/// attaches again, as a neighbourhood whose language never installed does.
+pub async fn detach_link_language(uuid: &str) -> Result<(), String> {
+    crate::perspectives::update_perspective_with(uuid, |handle| {
+        handle.neighbourhood = None;
+        handle.shared_url = None;
+        handle.state = crate::types::PerspectiveState::Private;
+    })
+    .await?;
+    Ok(())
+}
