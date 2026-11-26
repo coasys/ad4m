@@ -1,0 +1,241 @@
+// The local link language test (S13b): two web executors (one Worker each)
+// load the same server-link-language bundle beside their Wasm cores and sync
+// links through a self-hosted link-server — no language install by address.
+//
+//   bash scripts/web-executor/build.sh         # once: web-executor/pkg/node
+//   (cd core && pnpm run build)                # once: core/lib
+//   (cd link-server && npm run build)          # once: dist/
+//   node tests/web-executor/language-sync.test.mjs
+//
+// Red-first evidence: on the base every case after `setup` fails at
+// `host.call` ("the call op failed" / unknown op) — the Worker has no
+// local-language surface — never at bundle load.
+//
+// The cases (order matters — they share the two running executors):
+//   * A publishes the room (attach creator → load → init → key rotation);
+//     its pre-attach link goes out under `share_links_mutex` — the publish
+//     push that signs mid-commit (checkpoint 10).
+//   * B joins (attach → load); A's key grant reaches it on a sync/postSync
+//     pass and its held render opens.
+//   * A→B, B→A, and a removal each propagate inside 5 s on the WS push.
+//     A→B is the checkpoint-13 round trip itself: `perspective.addLink` →
+//     Rust `commit()` → the host queue → the bundle's `perspectiveCommit`
+//     (TS) → the server → B's emit → Rust ingest → `perspective.get`.
+//   * A second room on a second language address syncs and leaks nothing
+//     into the first room's perspectives.
+//   * `localLanguage.unload` + reload of the same address, and teardown.
+
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(here, '../..');
+const fail = (msg) => { throw new Error(msg); };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const waitFor = async (what, check, timeoutMs = 5000, pollMs = 100) => {
+  const deadline = Date.now() + timeoutMs;
+  let last;
+  for (;;) {
+    try {
+      last = await check();
+      if (last) return last;
+    } catch (e) {
+      last = e;
+    }
+    if (Date.now() > deadline) {
+      const detail = last instanceof Error ? last.message : JSON.stringify(last);
+      fail(`${what} did not happen in ${timeoutMs} ms (last: ${detail})`);
+    }
+    await sleep(pollMs);
+  }
+};
+
+const URL_ = 'http://web-executor.invalid';
+const ROOM1 = { language: 'ad4m-web-sll-room-1', roomId: 'sync-test-room-1' };
+const ROOM2 = { language: 'ad4m-web-sll-room-2', roomId: 'sync-test-room-2' };
+const link = (n) => ({
+  source: 'test://s13b/source',
+  predicate: 'test://s13b/predicate',
+  target: `test://s13b/target-${n}`,
+});
+const hasTarget = async (persp, target) =>
+  (await persp.get({ source: 'test://s13b/source' })).some((l) => l.data.target === target);
+
+let Ad4mClient, spawnLinkServer, buildServerLinkBundle, startWebExecutor;
+let linkServer, bundles, a, b, ad4mA, ad4mB, perspA, perspB, perspA2, perspB2;
+
+async function setUp() {
+  ({ Ad4mClient } = await import(path.join(root, 'core/lib/index.js')));
+  ({ spawnLinkServer } = await import('./link-server-spawn.mjs'));
+  ({ buildServerLinkBundle } = await import('./server-link-bundle.mjs'));
+  ({ startWebExecutor } = await import(path.join(root, 'web-executor/js/node.ts')));
+
+  linkServer = await spawnLinkServer();
+  bundles = {
+    [ROOM1.language]: await buildServerLinkBundle({
+      serverUrl: linkServer.url, roomId: ROOM1.roomId, hostKey: ROOM1.language,
+    }),
+    [ROOM2.language]: await buildServerLinkBundle({
+      serverUrl: linkServer.url, roomId: ROOM2.roomId, hostKey: ROOM2.language,
+    }),
+  };
+
+  a = await startWebExecutor({ logLevel: process.env.SYNC_TEST_LOG || 'error' });
+  b = await startWebExecutor({ logLevel: process.env.SYNC_TEST_LOG || 'error' });
+  ad4mA = new Ad4mClient(URL_, '', { webSocketImpl: a.WorkerSocket });
+  ad4mB = new Ad4mClient(URL_, '', { webSocketImpl: b.WorkerSocket });
+  const didA = (await ad4mA.agent.generate('sync-a-pass')).did
+    ?? (await ad4mA.agent.status()).did;
+  const didB = (await ad4mB.agent.generate('sync-b-pass')).did
+    ?? (await ad4mB.agent.status()).did;
+  if (!didA?.startsWith('did:key:') || !didB?.startsWith('did:key:')) {
+    fail(`agent dids: ${didA}, ${didB}`);
+  }
+}
+
+const load = (host, room) =>
+  host.call('localLanguage.load', { address: room.language, bundleUrl: bundles[room.language].bundleUrl });
+const unload = (host, room) =>
+  host.call('localLanguage.unload', { address: room.language });
+const attach = (host, perspectiveUuid, room, creator) =>
+  host.call('linkLanguage.attach', { perspectiveUuid, languageAddress: room.language, creator });
+const detach = (host, perspectiveUuid) =>
+  host.call('linkLanguage.detach', { perspectiveUuid });
+
+const cases = [
+  ['publish room 1 on A', async () => {
+    perspA = await ad4mA.perspective.add('sync-a-room-1');
+    // A link made before the neighbourhood exists: the publish push
+    // (`share_links_after_publish`) sends it once the language attaches,
+    // signing mid-commit under `share_links_mutex` — checkpoint 10. A failed
+    // commit would still reach the room through the pending queue, which
+    // holds the same mutex.
+    await perspA.add(link('before-attach'));
+    // Attach before load: `update_perspective_with` writes the routing cache
+    // the bundle's emits deliver on, so a diff emitted during `init` reaches
+    // the perspective.
+    await attach(a, perspA.uuid, ROOM1, true);
+    await load(a, ROOM1);
+    // The attach loop wakes on the neighbourhood write, loads the registered
+    // language, and `init` runs: auth (creates the room, A is its admin),
+    // key rotation v1, bootstrap render, WS connect. The first sync marks
+    // the perspective synced.
+    const handle = await waitFor(
+      'attach + first sync on A',
+      async () => {
+        const found = (await ad4mA.perspective.all()).find((p) => p.uuid === perspA.uuid);
+        return found?.state === 'SYNCED' ? found : null;
+      },
+      30000,
+    );
+    return `state ${handle.state}, url ${handle.sharedUrl}`;
+  }],
+  ['join room 1 on B', async () => {
+    perspB = await ad4mB.perspective.add('sync-b-room-1');
+    await attach(b, perspB.uuid, ROOM1, false);
+    await load(b, ROOM1);
+    const handle = await waitFor(
+      'attach + first sync on B',
+      async () => {
+        const found = (await ad4mB.perspective.all()).find((p) => p.uuid === perspB.uuid);
+        return found?.state === 'SYNCED' ? found : null;
+      },
+      30000,
+    );
+    return `state ${handle.state}`;
+  }],
+  ['pre-attach link reaches B', async () => {
+    // The publish push (or the pending queue) sends A's pre-attach commit;
+    // B's language holds it until A's key grant opens the ring — the grant
+    // lands on A's `performKeyGrants` after a sync or B's peer-joined.
+    await waitFor('pre-attach link on B', () => hasTarget(perspB, 'test://s13b/target-before-attach'), 60000);
+    return 'on B';
+  }],
+  ['A→B within 5 s', async () => {
+    // The checkpoint-13 round trip: the addLink RPC → Rust commit() → the
+    // language queue → the bundle's perspectiveCommit (TS) → link-server →
+    // B's WS push → emit → Rust ingest → perspective.get on B.
+    await perspA.add(link('a-to-b'));
+    await waitFor('A→B link', () => hasTarget(perspB, 'test://s13b/target-a-to-b'), 5000);
+    return 'on B';
+  }],
+  ['B→A within 5 s', async () => {
+    await perspB.add(link('b-to-a'));
+    await waitFor('B→A link', () => hasTarget(perspA, 'test://s13b/target-b-to-a'), 5000);
+    return 'on A';
+  }],
+  ['removal reaches A within 5 s', async () => {
+    const mine = (await perspB.get({ source: 'test://s13b/source' }))
+      .find((l) => l.data.target === 'test://s13b/target-b-to-a');
+    if (!mine) fail('B lost its own link');
+    await perspB.removeLinks([mine]);
+    await waitFor(
+      'removal on A',
+      async () => (!(await hasTarget(perspA, 'test://s13b/target-b-to-a'))) || null,
+      5000,
+    );
+    return 'gone on A';
+  }],
+  ['second room on a second address', async () => {
+    perspA2 = await ad4mA.perspective.add('sync-a-room-2');
+    perspB2 = await ad4mB.perspective.add('sync-b-room-2');
+    await attach(a, perspA2.uuid, ROOM2, true);
+    await load(a, ROOM2);
+    await attach(b, perspB2.uuid, ROOM2, false);
+    await load(b, ROOM2);
+    await waitFor('room 2 synced on B', async () => {
+      const found = (await ad4mB.perspective.all()).find((p) => p.uuid === perspB2.uuid);
+      return found?.state === 'SYNCED' ? found : null;
+    }, 30000);
+    await perspA2.add(link('room-2-only'));
+    await waitFor('room 2 link on B', () => hasTarget(perspB2, 'test://s13b/target-room-2-only'), 30000);
+    // Isolation: the room 2 link is routed by language address — room 1's
+    // perspectives must not have it.
+    if (await hasTarget(perspA, 'test://s13b/target-room-2-only')) fail('room 2 link leaked into A room 1');
+    if (await hasTarget(perspB, 'test://s13b/target-room-2-only')) fail('room 2 link leaked into B room 1');
+    return 'synced, no leak into room 1';
+  }],
+  ['unload and reload room 2 on B', async () => {
+    await unload(b, ROOM2);
+    // Unregistering dropped the queue; a reload registers fresh.
+    await load(b, ROOM2);
+    await waitFor('room 2 re-synced on B', async () => {
+      const found = (await ad4mB.perspective.all()).find((p) => p.uuid === perspB2.uuid);
+      return found?.state === 'SYNCED' ? found : null;
+    }, 30000);
+    await perspA2.add(link('after-reload'));
+    await waitFor('post-reload link on B', () => hasTarget(perspB2, 'test://s13b/target-after-reload'), 30000);
+    return 'reload syncs';
+  }],
+  ['teardown', async () => {
+    for (const room of [ROOM1, ROOM2]) {
+      await unload(a, room);
+      await unload(b, room);
+    }
+    for (const persp of [perspA, perspA2]) await detach(a, persp.uuid);
+    for (const persp of [perspB, perspB2]) await detach(b, persp.uuid);
+    return 'unloaded and detached';
+  }],
+];
+
+let passed = 0;
+let setUpError = null;
+try { await setUp(); } catch (e) { setUpError = e; }
+for (const [name, run] of cases) {
+  if (setUpError) {
+    console.log(`${name}: FAIL set-up: ${setUpError.message.split('\n')[0]}`);
+    continue;
+  }
+  try {
+    console.log(`${name}: ${await run()} ok`);
+    passed++;
+  } catch (e) {
+    console.log(`${name}: FAIL ${e.message}`);
+  }
+}
+console.log(`${passed} passed${passed === cases.length ? '' : `, ${cases.length - passed} failed`}`);
+await a?.terminate();
+await b?.terminate();
+await linkServer?.close();
+process.exit(passed === cases.length ? 0 : 1);
