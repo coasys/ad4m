@@ -25,6 +25,25 @@ use wasm_bindgen_test::wasm_bindgen_test;
 const FIXTURE: &str = "QmWebFixtureLanguage";
 /// A registered language with no exports: every capability is absent.
 const EMPTY: &str = "QmWebEmptyLanguage";
+/// A language registered by export names, the way `registerLanguage` does.
+const BY_EXPORTS: &str = "QmWebByExportsLanguage";
+/// The flat exports the TS host's dispatch table serves
+/// (web-executor/js/language-host.ts `EXPORTS`).
+const DISPATCHED: [&str; 13] = [
+    "expressionGet",
+    "expressionCreate",
+    "perspectiveCommit",
+    "perspectiveSyncSync",
+    "perspectiveSyncRender",
+    "perspectiveSyncCurrentRevision",
+    "perspectiveQueryRun",
+    "peersSetLocal",
+    "peersRemote",
+    "telepresenceSetOnlineStatus",
+    "telepresenceGetOnlineAgents",
+    "telepresenceSendSignal",
+    "telepresenceSendBroadcast",
+];
 const REJECT_URL: &str = "fixture://reject";
 /// A language whose first export never returns.
 const HANGS: &str = "QmWebHangingLanguage";
@@ -251,6 +270,38 @@ async fn a_hung_call_blocks_only_its_own_language() {
             .any(|s| s.starts_with(&format!("{HANGS}:hang"))),
         "the hung call did reach the host"
     );
+}
+
+/// `registerLanguage` takes only the flat exports the TS host's dispatch
+/// table serves: every other capability export is refused, so the registry
+/// never claims a capability the host cannot dispatch.
+#[wasm_bindgen_test]
+async fn registration_refuses_exports_the_host_does_not_dispatch() {
+    boot_host();
+    // Every dispatched export registers, the 13 together.
+    host::register_language_exports(
+        BY_EXPORTS,
+        DISPATCHED.iter().map(|export| export.to_string()).collect(),
+    )
+    .expect("the dispatched exports register");
+    assert!(host::is_registered(BY_EXPORTS));
+    // Every other capability export is refused, and registers nothing.
+    for cap in Capability::ALL {
+        let export = cap.export_name();
+        if DISPATCHED.contains(&export) {
+            continue;
+        }
+        let error = host::register_language_exports("QmWebRefusedLanguage", vec![export.to_string()])
+            .expect_err("an export the host does not dispatch is refused");
+        assert!(error.contains(export), "{error}");
+        assert!(
+            !host::is_registered("QmWebRefusedLanguage"),
+            "{export} registered anyway"
+        );
+    }
+    // And a name that is no export at all stays an unknown export.
+    host::register_language_exports("QmWebRefusedLanguage", vec!["noSuchExport".to_string()])
+        .expect_err("an unknown export is refused");
 }
 
 /// `LANGUAGE_CALL_DEADLINE`: once the running call has run for the deadline a
