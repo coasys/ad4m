@@ -22,6 +22,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '..', '..');
 const ENTRY = join(root, 'bootstrap-languages/server-link-language/index.ts');
+const SIGN_EMIT_ENTRY = join(root, 'tests/web-executor/sign-emit-entry.mjs');
 const SHIM = join(root, 'web-executor/js/ad4m-host-shim.mjs');
 
 // esbuild ships with the link-server's install; the workspace root does not
@@ -101,6 +102,33 @@ export async function buildServerLinkBundle({ serverUrl, roomId, hostKey, outDir
     plugins: [hostPlugin, templatePlugin({ SERVER_URL: serverUrl, UID: roomId })],
     define: {
       __AD4M_HOST_KEY__: JSON.stringify(hostKey ?? roomId),
+    },
+  });
+  return { bundleUrl: pathToFileURL(path).href, path };
+}
+
+/**
+ * Builds the instrumented sign/emit language the signing case loads:
+ * `tests/web-executor/sign-emit-entry.mjs` against the same `ad4m:host` shim,
+ * with the room's auth URL baked in. `hostKey` is the language's address, as
+ * `localLanguage.load` keys it.
+ */
+export async function buildSignEmitBundle({ serverUrl, roomId, hostKey, outDir }) {
+  const dir = outDir ?? (await mkdtemp(join(tmpdir(), 'ad4m-sign-emit-bundle-')));
+  const path = join(dir, `sign-emit-language-${hostKey ?? roomId}.mjs`);
+  await esbuild.build({
+    entryPoints: [SIGN_EMIT_ENTRY],
+    bundle: true,
+    format: 'esm',
+    platform: 'neutral',
+    target: 'es2022',
+    outfile: path,
+    logLevel: 'warning',
+    plugins: [hostPlugin],
+    define: {
+      __AD4M_HOST_KEY__: JSON.stringify(hostKey ?? roomId),
+      __SIGN_EMIT_SERVER__: JSON.stringify(serverUrl),
+      __SIGN_EMIT_ROOM__: JSON.stringify(roomId),
     },
   });
   return { bundleUrl: pathToFileURL(path).href, path };

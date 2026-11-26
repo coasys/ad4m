@@ -23,6 +23,11 @@
 //     (TS) → the server → B's emit → Rust ingest → `perspective.get`.
 //   * A second room on a second language address syncs and leaks nothing
 //     into the first room's perspectives.
+//   * An instrumented language whose commit forces a real token renewal —
+//     challenge, agentSignStringHex, verify — while the executor holds the
+//     commit, then emits a routed, signed diff: signing inside a held commit
+//     (item 10) and an emit from inside the JS commit, observed ingested
+//     (item 11).
 //   * `localLanguage.unload` makes the address unloadable in that Worker:
 //     a reload would reuse the first load's cached ESM module, so it is
 //     refused, and teardown.
@@ -53,6 +58,13 @@ const waitFor = async (what, check, timeoutMs = 5000, pollMs = 100) => {
   }
 };
 
+const withTimeout = (what, timeoutMs, promise) =>
+  Promise.race([
+    promise,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error(`${what} did not finish in ${timeoutMs} ms`)), timeoutMs)),
+  ]);
+
 const URL_ = 'http://web-executor.invalid';
 const ROOM1 = { language: 'ad4m-web-sll-room-1', roomId: 'sync-test-room-1' };
 const ROOM2 = { language: 'ad4m-web-sll-room-2', roomId: 'sync-test-room-2' };
@@ -64,13 +76,13 @@ const link = (n) => ({
 const hasTarget = async (persp, target) =>
   (await persp.get({ source: 'test://s13b/source' })).some((l) => l.data.target === target);
 
-let Ad4mClient, spawnLinkServer, buildServerLinkBundle, startWebExecutor;
-let linkServer, bundles, a, b, ad4mA, ad4mB, perspA, perspB, perspA2, perspB2;
+let Ad4mClient, spawnLinkServer, buildServerLinkBundle, buildSignEmitBundle, startWebExecutor;
+let linkServer, bundles, a, b, ad4mA, ad4mB, perspA, perspB, perspA2, perspB2, perspSign, didA;
 
 async function setUp() {
   ({ Ad4mClient } = await import(path.join(root, 'core/lib/index.js')));
   ({ spawnLinkServer } = await import('./link-server-spawn.mjs'));
-  ({ buildServerLinkBundle } = await import('./server-link-bundle.mjs'));
+  ({ buildServerLinkBundle, buildSignEmitBundle } = await import('./server-link-bundle.mjs'));
   ({ startWebExecutor } = await import(path.join(root, 'web-executor/js/node.ts')));
 
   linkServer = await spawnLinkServer();
@@ -87,7 +99,7 @@ async function setUp() {
   b = await startWebExecutor({ logLevel: process.env.SYNC_TEST_LOG || 'error' });
   ad4mA = new Ad4mClient(URL_, '', { webSocketImpl: a.WorkerSocket });
   ad4mB = new Ad4mClient(URL_, '', { webSocketImpl: b.WorkerSocket });
-  const didA = (await ad4mA.agent.generate('sync-a-pass')).did
+  didA = (await ad4mA.agent.generate('sync-a-pass')).did
     ?? (await ad4mA.agent.status()).did;
   const didB = (await ad4mB.agent.generate('sync-b-pass')).did
     ?? (await ad4mB.agent.status()).did;
@@ -198,6 +210,54 @@ const cases = [
     if (await hasTarget(perspB, 'test://s13b/target-room-2-only')) fail('room 2 link leaked into B room 1');
     return 'synced, no leak into room 1';
   }],
+  ['signing inside a held commit, and the emit from inside it', async () => {
+    // Items 10 and 11 on an instrumented language: its perspectiveCommit
+    // re-auths against the link server — a real renewal, challenge + sign +
+    // verify — while the executor's commit() holds its locks and the language
+    // queue, then emits a routed diff carrying the challenge and both
+    // signatures inside one agent-signed link.
+    const signRoom = { language: 'ad4m-web-sign-emit', roomId: 'sign-emit-room' };
+    const signBundle = await buildSignEmitBundle({
+      serverUrl: linkServer.url, roomId: signRoom.roomId, hostKey: signRoom.language,
+    });
+    perspSign = await ad4mA.perspective.add('sync-a-sign-emit');
+    await attach(a, perspSign.uuid, signRoom, false);
+    await a.call('localLanguage.load', { address: signRoom.language, bundleUrl: signBundle.bundleUrl });
+    // The instrumented language has no perspective-sync export, so the sync
+    // loop marks the perspective synced once the slot is set — the language
+    // is committed through from here on.
+    await waitFor('sign-emit attach on A', async () => {
+      const found = (await ad4mA.perspective.all()).find((p) => p.uuid === perspSign.uuid);
+      return found?.state === 'SYNCED' ? found : null;
+    }, 30000);
+    // The commit itself is bounded: a signing deadlock inside it would hold
+    // the RPC forever (the report's worry — it does not happen).
+    await withTimeout('the held commit', 30000, perspSign.add(link('in-commit-signing')));
+    // Item 11: the diff emitted inside the JS commit routed by language
+    // address into this perspective and was ingested — observed here.
+    const emitted = await waitFor('the in-commit emit', async () =>
+      (await perspSign.get({ predicate: 'test://emit/in-commit' }))[0] ?? null, 30000);
+    // Item 10: the emitted link's target carries the agent's signature over
+    // the fresh challenge — produced by agentSignStringHex while the commit
+    // held the language's queue.
+    const { didToPublicKey, hashMessageForVerify, verifyHex } =
+      await import(path.join(root, 'link-server/dist/auth.js'));
+    const challenge = emitted.data.source.split('/').pop();
+    const signature = emitted.data.target.split('/').pop();
+    if (!await verifyHex(didToPublicKey(didA), hashMessageForVerify(challenge), signature)) {
+      fail('the mid-commit challenge signature does not verify');
+    }
+    // The link's own proof is the same recipe the executor verified on
+    // ingest: SHA-256 over json(data) + the millisecond timestamp — a second
+    // signing, also inside the held commit.
+    const proofOk = await verifyHex(
+      didToPublicKey(emitted.author),
+      hashMessageForVerify(JSON.stringify(emitted.data) + emitted.timestamp),
+      emitted.proof.signature,
+    );
+    if (!proofOk) fail('the emitted link proof does not verify');
+    return 'renewal signed and emitted inside the held commit, both verified';
+  }],
   ['unload room 2 on B: a reload in the same Worker is refused', async () => {
     await unload(b, ROOM2);
     // The ESM cache is per specifier and the bundle's host key is baked:
@@ -221,7 +281,8 @@ const cases = [
       await unload(a, room);
       await drop(b, room);
     }
-    for (const persp of [perspA, perspA2]) await detach(a, persp.uuid);
+    await unload(a, { language: 'ad4m-web-sign-emit' });
+    for (const persp of [perspA, perspA2, perspSign]) await detach(a, persp.uuid);
     for (const persp of [perspB, perspB2]) await detach(b, persp.uuid);
     return 'unloaded and detached';
   }],

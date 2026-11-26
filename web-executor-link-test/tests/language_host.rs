@@ -386,7 +386,10 @@ const EMITS: &str = "QmWebEmittingLanguage";
 /// The emit functions are fire-and-forget (S13b): `language_emit_perspective_diff`
 /// hands its event to the perspectives registry and answers — it never waits
 /// on the language's call queue, so a diff the language emits mid-commit does
-/// not block on, or deadlock, its own call.
+/// not block on, or deadlock, its own call. The fuller case — a non-empty,
+/// routed diff emitted from inside the JS `perspectiveCommit`, observed
+/// ingested — lives in tests/web-executor/language-sync.test.mjs ("signing
+/// inside a held commit"), where a real executor attaches the perspective.
 #[wasm_bindgen_test]
 async fn a_diff_emit_during_a_call_does_not_wait_for_the_call() {
     boot_host();
