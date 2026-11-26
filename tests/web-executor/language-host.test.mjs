@@ -96,6 +96,26 @@ const cases = [
     if (!/not registered/.test(missing)) throw new Error(missing);
     return 'expressionGet answered, non-served and unknown refused';
   }],
+  ['a language that unloaded refuses to load again in the same Worker', async () => {
+    const { loadLocalLanguage } = await import(path.join(root, 'web-executor/js/local-language.ts'));
+    // `register`/`unregister` are stubs: this case is about the loader's ESM
+    // cache, not dispatch — a `data:` bundle needs no fixture file. Its
+    // module-scope counter is what a reload would silently reuse without the
+    // refusal.
+    const languageHost = { register() {}, unregister() {} };
+    const core = fakeCore();
+    const bundleUrl = 'data:text/javascript,export let loads=0;' +
+      'export const init=()=>{loads++};export const teardown=()=>{};export const loadCount=()=>loads';
+    const spec = { address: 'QmReload', bundleUrl };
+    const language = await loadLocalLanguage(core, languageHost, spec);
+    await language.unload();
+    const second = await loadLocalLanguage(core, languageHost, spec)
+      .then(() => 'loaded', (e) => `error: ${e.message}`);
+    if (!/reload the Worker/i.test(second)) {
+      throw new Error(`an in-Worker reload was not refused: ${second}`);
+    }
+    return 'the second load refused with a clear error';
+  }],
 ];
 
 let passed = 0;
