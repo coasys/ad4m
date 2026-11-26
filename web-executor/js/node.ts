@@ -17,6 +17,8 @@ export interface WebExecutorOptions {
   glue?: string
   /** Drop the core's console output (its panic message included). */
   quiet?: boolean
+  /** Register the fixture language at boot (tests only; the browser entry never sets it). */
+  testFixture?: boolean
 }
 
 export interface WebExecutor {
@@ -38,7 +40,7 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
   worker.on('message', (message) => host.receive(message))
   worker.on('error', (error) => host.died(`web executor Worker failed: ${error.message}`))
   worker.on('exit', (code) => host.died(`web executor Worker exited with code ${code}`))
-  host.boot(options.config ?? {}, options.logLevel)
+  host.boot(options.config ?? {}, options.logLevel, options.testFixture)
   try {
     await host.ready
   } catch (error) {

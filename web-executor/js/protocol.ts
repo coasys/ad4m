@@ -2,7 +2,9 @@
 // Each `cid` is one WorkerSocket, so one RPC connection in the core.
 //
 // host -> Worker:
-//   {op: 'boot', config, logLevel}   first message: start the core
+//   {op: 'boot', config, logLevel}   first message: start the core; `testFixture` (only the
+//                                    Node entry's test option sends it) also registers the
+//                                    fixture language of language-host.ts
 //   {op: 'connect', cid}             open connection `cid` (operator, no token)
 //   {op: 'send', cid, text}          one client frame on it
 //   {op: 'close', cid}               the socket closed: end the connection
@@ -15,7 +17,7 @@
 //                                    socket is closed, and none opens any more
 
 export type ToWorker =
-  | { op: 'boot'; config: string; logLevel?: string }
+  | { op: 'boot'; config: string; logLevel?: string; testFixture?: boolean }
   | { op: 'connect'; cid: number }
   | { op: 'send'; cid: number; text: string }
   | { op: 'close'; cid: number }

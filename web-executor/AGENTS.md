@@ -18,7 +18,8 @@ JS calls and sends the core's `log` records to the console.
   one connection), `worker.ts` (the Worker's side), `node.ts` + `node-worker.ts`
   (`worker_threads`), `browser.ts` + `browser-worker.ts` (a module Worker), `protocol.ts`
   (the messages), `language-host.ts` (the page's languages behind the fixed export table;
-  `serveCore` registers it and the one test fixture at boot).
+  `serveCore` registers the host at boot, and the one test fixture only when the boot
+  message's `testFixture` asks for it — `node.ts`'s test option, never a production boot).
   `new Ad4mClient(url, '', { webSocketImpl: host.WorkerSocket })`.
 - A panic aborts the module: the Worker catches the `RuntimeError`, posts `dead` with the panic
   message, and every socket closes 1011 with it; later sockets close at once the same way.

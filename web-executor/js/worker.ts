@@ -108,12 +108,16 @@ export function serveCore(core: WebExecutorCore, port: Port): ServedCore {
       try {
         core.boot(message.config, message.logLevel)
         // The language host channel: typed language/export/args calls served
-        // one at a time, and this slice's one fixture language at boot.
+        // one at a time. The fixture language exists only when the boot asks
+        // for it (`testFixture`, the Node entry's test option): a production
+        // boot never registers it.
         const languageHost = createLanguageHost(core)
         core.register_language_host((language, exportName, argsJson) =>
           languageHost.call(language, exportName, argsJson),
         )
-        languageHost.register(TEST_FIXTURE_LANGUAGE, testLanguageFixture(core))
+        if (message.testFixture) {
+          languageHost.register(TEST_FIXTURE_LANGUAGE, testLanguageFixture(core))
+        }
       } catch (error) {
         if (!fatal(error)) die(`web executor did not boot: ${String((error as Error)?.message ?? error)}`)
         return
