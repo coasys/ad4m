@@ -179,17 +179,46 @@ pub fn register_language_with_deadline(
     maybe_spawn_owner(address);
 }
 
-/// `register_language` from the JS side: `exports` are flat export names
-/// (`Capability::export_name`); an unknown name is an error, not a capability.
+/// The capabilities the JS host's dispatch table serves
+/// (web-executor/js/language-host.ts `EXPORTS`): the 13 flat exports it can
+/// actually call. `languageGetSource`, `handleHolochainSignal` and the
+/// identity/token exports are real capabilities but the web host has no
+/// dispatch case for them; registering them would claim a capability that can
+/// never be invoked.
+const DISPATCHED: [Capability; 13] = [
+    Capability::ExpressionGet,
+    Capability::ExpressionCreate,
+    Capability::PerspectiveCommit,
+    Capability::PerspectiveSync,
+    Capability::PerspectiveRender,
+    Capability::PerspectiveCurrentRevision,
+    Capability::PerspectiveQuery,
+    Capability::PeersLocal,
+    Capability::PeersRemote,
+    Capability::TelepresenceSetStatus,
+    Capability::TelepresenceGetAgents,
+    Capability::TelepresenceSendSignal,
+    Capability::TelepresenceSendBroadcast,
+];
+
+/// `register_language` from the JS side: `exports` are flat export names the
+/// TS host can dispatch (`Capability::export_name`). A real capability the
+/// web host does not dispatch, or an unknown name, is an error — the language
+/// is not registered.
 pub fn register_language_exports(address: &str, exports: Vec<String>) -> Result<(), String> {
     let mut capabilities = HashSet::new();
     for export in exports {
-        match Capability::ALL
-            .iter()
-            .find(|cap| cap.export_name() == export)
-        {
+        match DISPATCHED.iter().find(|cap| cap.export_name() == export) {
             Some(cap) => {
                 capabilities.insert(*cap);
+            }
+            None if Capability::ALL
+                .iter()
+                .any(|cap| cap.export_name() == export) =>
+            {
+                return Err(format!(
+                    "the web language host does not serve export {export:?}"
+                ));
             }
             None => return Err(format!("unknown language export {export:?}")),
         }

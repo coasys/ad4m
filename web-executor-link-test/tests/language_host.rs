@@ -291,8 +291,9 @@ async fn registration_refuses_exports_the_host_does_not_dispatch() {
         if DISPATCHED.contains(&export) {
             continue;
         }
-        let error = host::register_language_exports("QmWebRefusedLanguage", vec![export.to_string()])
-            .expect_err("an export the host does not dispatch is refused");
+        let error =
+            host::register_language_exports("QmWebRefusedLanguage", vec![export.to_string()])
+                .expect_err("an export the host does not dispatch is refused");
         assert!(error.contains(export), "{error}");
         assert!(
             !host::is_registered("QmWebRefusedLanguage"),
