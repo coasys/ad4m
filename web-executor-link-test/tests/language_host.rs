@@ -59,7 +59,8 @@ fn fixture_host() -> js_sys::Function {
     let closure = Closure::wrap(Box::new(
         |language: String, export: String, args_json: String| -> js_sys::Promise {
             SERVED.with(|s| {
-                s.borrow_mut().push(format!("{language}:{export}:{args_json}"));
+                s.borrow_mut()
+                    .push(format!("{language}:{export}:{args_json}"));
             });
             if export == "hang" {
                 return js_sys::Promise::new(&mut |_, _| {});
@@ -245,7 +246,9 @@ async fn a_hung_call_blocks_only_its_own_language() {
     .expect("the fixture holds the expression");
     assert_eq!(expression["data"]["url"], "fixture://b");
     assert!(
-        served().iter().any(|s| s.starts_with(&format!("{HANGS}:hang"))),
+        served()
+            .iter()
+            .any(|s| s.starts_with(&format!("{HANGS}:hang"))),
         "the hung call did reach the host"
     );
 }
