@@ -460,6 +460,17 @@ pub async fn update_perspective_with(
         if let Some(nh) = &persisted.neighbourhood {
             register_link_language_perspective(nh.data.link_language.clone(), persisted.clone());
         }
+        // And the route the old address held goes: detached routes nowhere,
+        // and a re-attach leaves no diff of the previous language reaching
+        // this perspective. `remove_perspective` drops its entry the same way.
+        if let Some(old) = before {
+            if link_language(&persisted).as_deref() != Some(old.as_str()) {
+                let mut cache = LINK_LANG_TO_PERSPECTIVE_HANDLE.write().unwrap();
+                if cache.get(&old).is_some_and(|h| h.uuid == persisted.uuid) {
+                    cache.remove(&old);
+                }
+            }
+        }
         persisted.clone()
     };
 
@@ -577,7 +588,14 @@ async fn perspective_by_link_language(language_address: String) -> Option<Perspe
     // Fast path: check cache first
     if let Some(handle) = cached_perspective_handle(&language_address) {
         if let Some(perspective) = get_perspective(&handle.uuid) {
-            return Some(perspective);
+            // The cached route can be read while a detach or re-attach is
+            // mutating the handle (its removal lands under the same lock);
+            // verify against the live handle, not the cached copy.
+            let still_named = perspective.persisted.lock().await.neighbourhood.as_ref()
+                .is_some_and(|nh| nh.data.link_language == language_address);
+            if still_named {
+                return Some(perspective);
+            }
         }
     }
 

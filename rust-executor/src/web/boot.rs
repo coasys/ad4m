@@ -193,9 +193,12 @@ pub async fn attach_link_language(
 
 /// A private perspective again: `neighbourhood` is what the attach loop reads
 /// (and what routes the link language's emitted diffs), so clearing it is what
-/// un-syncs the perspective. The instance's attached `Language` slot stays:
-/// the commit path errors and queues its diffs until a link language
-/// attaches again, as a neighbourhood whose language never installed does.
+/// un-syncs the perspective. The instance's attached `Language` slot goes too:
+/// `commit` answers `Ok` at once for a private perspective without sending or
+/// queueing (the queue is for a neighbourhood's transient failures), the sync
+/// and pending loops find no language and idle, and `update_perspective_with`
+/// dropped the emit route, so a diff the detached language emits reaches this
+/// perspective no more.
 pub async fn detach_link_language(uuid: &str) -> Result<(), String> {
     crate::perspectives::update_perspective_with(uuid, |handle| {
         handle.neighbourhood = None;
@@ -203,5 +206,8 @@ pub async fn detach_link_language(uuid: &str) -> Result<(), String> {
         handle.state = crate::types::PerspectiveState::Private;
     })
     .await?;
+    if let Some(perspective) = crate::perspectives::get_perspective(uuid) {
+        perspective.detach_link_language().await;
+    }
     Ok(())
 }

@@ -80,7 +80,9 @@ mod expected_links;
 pub use expected_links::{ExpectedLinks, LinksChanged};
 // A batch's effective view of the graph for the validated write core.
 mod batch_view;
-// The link-language slot read through the handle's neighbourhood.
+// The link-language slot read through the handle's neighbourhood, and the
+// slot's write for the detach path.
+mod link_language_detach;
 mod link_language_slot;
 
 #[cfg(test)]
@@ -1215,8 +1217,9 @@ impl PerspectiveInstance {
         let mut just_installed = false;
         while !self.is_teardown.load(Ordering::Acquire) {
             let Some(nh) = self.persisted.lock().await.neighbourhood.clone() else {
-                // Not a neighbourhood (or detached): park until the handle
-                // names one.
+                // Detached (or never a neighbourhood): a stale slot would keep
+                // the old language accepting this perspective's commits.
+                *self.link_language.write().await = None;
                 self.wakes.link_language.notified().await;
                 continue;
             };
