@@ -3,15 +3,21 @@
 //! missing capability gets the native absent answer, and each request
 //! completes once. The fixture host's `call` also re-enters a synchronous host
 //! function (`language_host::is_registered`) while its request is in flight.
+//! One queue per language: a call that never returns blocks only its own
+//! language, a queued caller gets the busy error once the running call passes
+//! the deadline, a new call fails at once, and a request whose caller gave up
+//! is never served.
 #![cfg(target_arch = "wasm32")]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::time::Duration;
 
 use rust_executor::agent::AgentContext;
 use rust_executor::language_host as host;
 use rust_executor::languages::capability::Capability;
 use rust_executor::languages::LanguageController;
+use rust_executor::rt;
 use serde_json::{json, Value as JsonValue};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_test::wasm_bindgen_test;
@@ -20,30 +26,50 @@ const FIXTURE: &str = "QmWebFixtureLanguage";
 /// A registered language with no exports: every capability is absent.
 const EMPTY: &str = "QmWebEmptyLanguage";
 const REJECT_URL: &str = "fixture://reject";
+/// A language whose first export never returns.
+const HANGS: &str = "QmWebHangingLanguage";
+/// A language that answers, beside the hanging one.
+const ANSWERS: &str = "QmWebAnsweringLanguage";
+/// A language on a short call deadline, for the deadline test.
+const TIMED: &str = "QmWebTimedLanguage";
 
 thread_local! {
     /// The calls the fixture host has served, over all tests of this binary
     /// (the host registers once; tests share it).
     static CALLS: Cell<usize> = const { Cell::new(0) };
+    /// The requests that reached the host, `language:export:argsJson` each: a
+    /// request the owner task skipped never lands here.
+    static SERVED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 fn calls() -> usize {
     CALLS.with(|c| c.get())
 }
 
+fn served() -> Vec<String> {
+    SERVED.with(|s| s.borrow().clone())
+}
+
 /// The fixture language's JS host: `call(language, export, argsJson)`,
 /// resolved with a JSON string as `web-executor/js/language-host.ts` answers.
 /// Rejects an unregistered language, the reject URL, and a missing export.
+/// `hang` never answers (the promise stays pending); `sleep` answers `null`
+/// after `args[0]` ms.
 fn fixture_host() -> js_sys::Function {
     let closure = Closure::wrap(Box::new(
         |language: String, export: String, args_json: String| -> js_sys::Promise {
+            SERVED.with(|s| {
+                s.borrow_mut().push(format!("{language}:{export}:{args_json}"));
+            });
+            if export == "hang" {
+                return js_sys::Promise::new(&mut |_, _| {});
+            }
             js_sys::Promise::new(&mut move |resolve, reject| {
                 let language = language.clone();
                 let export = export.clone();
                 let args_json = args_json.clone();
                 wasm_bindgen_futures::spawn_local(async move {
-                    let answer = serve_fixture(&language, &export, &args_json);
-                    match answer {
+                    match serve_fixture(&language, &export, &args_json).await {
                         Ok(text) => {
                             let _ = resolve.call1(&JsValue::NULL, &JsValue::from_str(&text));
                         }
@@ -59,7 +85,7 @@ fn fixture_host() -> js_sys::Function {
     closure.into_js_value().unchecked_into()
 }
 
-fn serve_fixture(language: &str, export: &str, args_json: &str) -> Result<String, String> {
+async fn serve_fixture(language: &str, export: &str, args_json: &str) -> Result<String, String> {
     CALLS.with(|c| c.set(c.get() + 1));
     // A language callback re-entering a synchronous host function while its
     // call is in flight: the channel answers it without ending the request.
@@ -69,6 +95,11 @@ fn serve_fixture(language: &str, export: &str, args_json: &str) -> Result<String
     }
     let args: Vec<JsonValue> = serde_json::from_str(args_json).map_err(|e| e.to_string())?;
     match export {
+        "sleep" => {
+            let ms = args.first().and_then(JsonValue::as_u64).unwrap_or_default();
+            rt::time::sleep(Duration::from_millis(ms)).await;
+            Ok("null".to_string())
+        }
         "expressionGet" => {
             let url = args.first().and_then(JsonValue::as_str).unwrap_or_default();
             if url == REJECT_URL {
@@ -188,4 +219,91 @@ async fn each_request_completes_once_and_in_send_order() {
         .expect("the queue still answers")
         .expect("the fixture holds it");
     assert_eq!(expression["data"]["url"], "fixture://last");
+}
+
+/// Each language's calls are served one at a time on its own queue: a call
+/// that never returns blocks that language, not the others (native's
+/// per-language runtimes).
+#[wasm_bindgen_test]
+async fn a_hung_call_blocks_only_its_own_language() {
+    boot_host();
+    host::register_language(HANGS, HashSet::from([Capability::ExpressionGet]));
+    host::register_language(ANSWERS, HashSet::from([Capability::ExpressionGet]));
+    // The hanging call runs for ever: its caller waits on, detached.
+    rt::spawn(async move {
+        let _ = host::call(HANGS, "hang", vec![]).await;
+    });
+    // Let the owner task pick it up before the healthy language is called.
+    rt::time::sleep(Duration::from_millis(50)).await;
+    let expression = rt::time::timeout(
+        Duration::from_secs(5),
+        LanguageController::global_instance().get_expression(ANSWERS, "fixture://b"),
+    )
+    .await
+    .expect("the healthy language is not stuck behind the hung call")
+    .expect("the registered host answers expressionGet")
+    .expect("the fixture holds the expression");
+    assert_eq!(expression["data"]["url"], "fixture://b");
+    assert!(
+        served().iter().any(|s| s.starts_with(&format!("{HANGS}:hang"))),
+        "the hung call did reach the host"
+    );
+}
+
+/// `LANGUAGE_CALL_DEADLINE`: once the running call has run for the deadline a
+/// queued caller gets the busy error, a new call fails at once instead of
+/// being queued, and a request whose caller gave up is never started.
+#[wasm_bindgen_test]
+async fn a_queued_call_errors_after_the_deadline_and_never_runs() {
+    boot_host();
+    host::register_language_with_deadline(
+        TIMED,
+        HashSet::from([Capability::ExpressionGet]),
+        Duration::from_millis(100),
+    );
+    // The running call: a 300 ms sleep, started detached as the hung one.
+    rt::spawn(async move {
+        let _ = host::call(TIMED, "sleep", vec![json!(300)]).await;
+    });
+    rt::time::sleep(Duration::from_millis(50)).await;
+    // Queued behind it: the caller gives up once it passes the deadline.
+    let waited = rt::time::Instant::now();
+    let error = host::call(TIMED, "expressionGet", vec![json!("timed://queued")])
+        .await
+        .expect_err("the queued caller gets the deadline error");
+    assert!(error.to_string().contains("busy"), "{error}");
+    assert!(
+        waited.elapsed() >= Duration::from_millis(50),
+        "the caller gave up before the deadline: {:?}",
+        waited.elapsed()
+    );
+    // A new call while the running call is past the deadline fails at once.
+    let waited = rt::time::Instant::now();
+    let error = host::call(TIMED, "expressionGet", vec![json!("timed://fail-fast")])
+        .await
+        .expect_err("a call behind a hung call fails fast");
+    assert!(error.to_string().contains("busy"), "{error}");
+    assert!(
+        waited.elapsed() < Duration::from_millis(90),
+        "the call waited instead of failing fast: {:?}",
+        waited.elapsed()
+    );
+    // The running call ends: the owner task skips the queued request (its
+    // caller is gone) and serves the next one.
+    rt::time::sleep(Duration::from_millis(250)).await;
+    let answer = host::call(TIMED, "expressionGet", vec![json!("timed://after")])
+        .await
+        .expect("the queue serves the next call");
+    assert_eq!(answer["data"]["url"], "timed://after");
+    let served = served();
+    assert!(
+        served.iter().any(|s| s.contains("timed://after")),
+        "the later call was not served: {served:?}"
+    );
+    for gone in ["timed://queued", "timed://fail-fast"] {
+        assert!(
+            !served.iter().any(|s| s.contains(gone)),
+            "a call whose caller gave up was served: {served:?}"
+        );
+    }
 }

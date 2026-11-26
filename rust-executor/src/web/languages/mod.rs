@@ -85,6 +85,18 @@ pub fn register_language(address: &str, capabilities: HashSet<Capability>) {
     REGISTERED.with(|set| set.borrow_mut().insert(address.to_string()));
 }
 
+/// `register_language` with a call deadline other than the standard one (the
+/// tests' short one; a deadline test does not wait a minute). The per-language
+/// queues the deadline applies to land with the fix; until then the language
+/// shares the one queue and the parameter does nothing.
+pub fn register_language_with_deadline(
+    address: &str,
+    capabilities: HashSet<Capability>,
+    _deadline: std::time::Duration,
+) {
+    register_language(address, capabilities);
+}
+
 /// `register_language` from the JS side: `exports` are flat export names
 /// (`Capability::export_name`); an unknown name is an error, not a capability.
 pub fn register_language_exports(address: &str, exports: Vec<String>) -> Result<(), String> {
