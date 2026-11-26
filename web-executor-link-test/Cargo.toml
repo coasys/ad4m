@@ -22,3 +22,9 @@ wasm-bindgen-test = "0.3"
 futures = "0.3"
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
 serde_json = "1"
+# The language host test drives a JS-side host through the channel: its
+# function, Promise and Closure are these crates' types (the lockfile's
+# versions, as the executor's own wasm32 table).
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
