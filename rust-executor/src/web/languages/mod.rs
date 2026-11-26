@@ -474,9 +474,12 @@ fn describe_error(error: JsValue) -> String {
 //
 // `PerspectiveDiff`/`PerspectiveExpression`/`PerspectiveState` are the wire
 // shapes from `crate::types`; the emit functions are fire-and-forget by
-// contract (§7.5 of the spec): each enqueues its event on the perspectives
-// registry and answers before the handler's spawned task does anything — a
-// language emitting mid-call never waits on its own queue.
+// contract (§7.5 of the spec): a language emitting mid-call never waits on
+// its own queue. The diff and sync-state emits enqueue their event and
+// answer before the handler's spawned task does anything. The telepresence
+// emit is different: on a routing-cache hit it verifies and publishes its
+// signal synchronously in the caller (perspectives/mod.rs), still without
+// touching the language's queue.
 
 /// `ad4m:host`'s `agentDid`: the main agent's DID, an error before
 /// `agent.generate` writes it.
@@ -495,7 +498,8 @@ pub fn host_agent_signing_key_id() -> Result<String, String> {
 /// `agentSignStringHex`: ed25519 over SHA-256 of the message, hex — as the
 /// native `agent_sign_string_hex` op answers (agent/signatures.rs
 /// `hash_message` is inside `sign_string_hex`). A link-server challenge signs
-/// the digest it got, and a commit's batch item signs the diff text.
+/// the digest it got — the only payload server-link-language signs; its
+/// commits carry the link expressions the executor already signed.
 pub fn host_agent_sign_string_hex(payload: String) -> Result<String, String> {
     crate::agent::sign_string_hex(payload).map_err(|e| e.to_string())
 }
@@ -519,8 +523,7 @@ pub fn host_agent_open_sealed(sealed_json: String) -> Result<String, String> {
 /// `hash`: CIDv1 of `data` (sha2-256 multihash over the bytes, codec 0,
 /// base58btc, `Qm` prefix) — the algorithm `utils_extension::hash` computes
 /// (js_core/utils_extension.rs), which `calculate_language_hash`
-/// (languages/mod.rs) duplicates for language addresses. The bundle hashes
-/// every batch item's diff text with it before asking for a signature.
+/// (languages/mod.rs) duplicates for language addresses.
 pub fn host_hash(data: String) -> String {
     use cid::Cid;
     use multibase::Base;
