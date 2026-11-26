@@ -25,6 +25,8 @@ use wasm_bindgen_futures::JsFuture;
 use crate::languages::capability::{self, Capability};
 use crate::languages::error::LanguageError;
 
+pub mod language;
+
 /// One call the host serves: the language's address, the flat export to call,
 /// and the export's arguments as JSON values.
 struct HostRequest {
