@@ -59,6 +59,14 @@ thread_local! {
     /// The requests that reached the host, `language:export:argsJson` each: a
     /// request the owner task skipped never lands here.
     static SERVED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// The `hold` export's controls, set by the deadline test: the moment the
+    /// call began serving — the running call's actual start — and the held
+    /// promise the test resolves to release it.
+    static HOLD_STARTED: Cell<Option<rt::time::Instant>> = const { Cell::new(None) };
+    static HOLD_WAIT: RefCell<Option<futures::channel::oneshot::Receiver<()>>> =
+        const { RefCell::new(None) };
+    static HOLD_RELEASE: RefCell<Option<futures::channel::oneshot::Sender<()>>> =
+        const { RefCell::new(None) };
 }
 
 fn calls() -> usize {
@@ -118,6 +126,17 @@ async fn serve_fixture(language: &str, export: &str, args_json: &str) -> Result<
         "sleep" => {
             let ms = args.first().and_then(JsonValue::as_u64).unwrap_or_default();
             rt::time::sleep(Duration::from_millis(ms)).await;
+            Ok("null".to_string())
+        }
+        "hold" => {
+            // A call the test ends explicitly: it parks on the held promise
+            // until released, so a test measures the queue's deadline
+            // against the running call's actual start instead of racing a
+            // timer.
+            HOLD_STARTED.with(|s| s.set(Some(rt::time::Instant::now())));
+            if let Some(wait) = HOLD_WAIT.with(|h| h.borrow_mut().take()) {
+                let _ = wait.await;
+            }
             Ok("null".to_string())
         }
         "expressionGet" => {
@@ -307,7 +326,11 @@ async fn registration_refuses_exports_the_host_does_not_dispatch() {
 
 /// `LANGUAGE_CALL_DEADLINE`: once the running call has run for the deadline a
 /// queued caller gets the busy error, a new call fails at once instead of
-/// being queued, and a request whose caller gave up is never started.
+/// being queued, and a request whose caller gave up is never started. The
+/// running call is the fixture's `hold`: it parks until the test releases it,
+/// so nothing here is timed but the queue's own deadline — the busy error
+/// reports the elapsed on the queue's clock, and every assertion runs while
+/// the call is still parked.
 #[wasm_bindgen_test]
 async fn a_queued_call_errors_after_the_deadline_and_never_runs() {
     boot_host();
@@ -316,53 +339,66 @@ async fn a_queued_call_errors_after_the_deadline_and_never_runs() {
         HashSet::from([Capability::ExpressionGet]),
         Duration::from_millis(100),
     );
-    // The running call: a 300 ms sleep, started detached as the hung one. Wait
-    // until it has actually started (its request reached the host, recorded in
-    // SERVED) rather than assuming a fixed start time: the queued caller's
-    // deadline counts from the running call's start, so an assertion against a
-    // guess of it could only ever be approximate.
-    rt::spawn(async move {
-        let _ = host::call(TIMED, "sleep", vec![json!(300)]).await;
+    HOLD_STARTED.with(|s| s.set(None));
+    let (release, wait) = futures::channel::oneshot::channel();
+    HOLD_WAIT.with(|h| *h.borrow_mut() = Some(wait));
+    HOLD_RELEASE.with(|h| *h.borrow_mut() = Some(release));
+    let running = rt::spawn(async move {
+        let _ = host::call(TIMED, "hold", vec![]).await;
     });
+    // The running call's actual start — the fixture records it on entry —
+    // not a guess off the caller's clock.
     rt::time::timeout(Duration::from_secs(5), async {
-        while !served()
-            .iter()
-            .any(|s| s.starts_with(&format!("{TIMED}:sleep:")))
-        {
+        while HOLD_STARTED.with(|s| s.get()).is_none() {
             rt::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
     .expect("the running call never reached the host");
-    // Queued behind it: the caller gives up once the running call has run for
-    // the 100 ms deadline. The wait asserted here is loose on purpose — under
-    // it the busy error came at once instead of at the deadline; the running
-    // call has barely started, so the caller waits close to the deadline.
-    let waited = rt::time::Instant::now();
-    let error = host::call(TIMED, "expressionGet", vec![json!("timed://queued")])
-        .await
-        .expect_err("the queued caller gets the deadline error");
-    assert!(error.to_string().contains("busy"), "{error}");
-    let elapsed = waited.elapsed();
+
+    // Queued behind the held call — and confirmed queued: the parked owner
+    // cannot have served it, so the request never reaches the host.
+    let queued = rt::spawn(async move {
+        host::call(TIMED, "expressionGet", vec![json!("timed://queued")]).await
+    });
+    rt::time::sleep(Duration::from_millis(50)).await;
     assert!(
-        elapsed >= Duration::from_millis(30) && elapsed < Duration::from_millis(290),
-        "the caller gave up off the deadline (running call started ~0 ms ago, \
-         deadline 100 ms): {elapsed:?}",
+        !served().iter().any(|s| s.contains("timed://queued")),
+        "the queued request was served while the call held"
     );
-    // A new call while the running call is past the deadline fails at once.
-    let waited = rt::time::Instant::now();
+
+    // The caller gives up once the running call has run the deadline — while
+    // `hold` is still parked, so the give-up is the deadline's, not the
+    // call's end. The error carries the queue's own measure of the running
+    // call's age: it exists only once that passes the configured deadline.
+    let error = rt::time::timeout(Duration::from_secs(5), queued)
+        .await
+        .expect("the queued caller never answered")
+        .expect("the queued task did not panic")
+        .expect_err("the queued caller gets the deadline error");
+    let message = error.to_string();
+    assert!(
+        message.contains("is busy") && message.contains("past the call deadline of 100ms"),
+        "{message}"
+    );
+
+    // The running call is past the deadline, so a new call fails at once
+    // instead of being queued.
     let error = host::call(TIMED, "expressionGet", vec![json!("timed://fail-fast")])
         .await
-        .expect_err("a call behind a hung call fails fast");
+        .expect_err("a call behind a call past the deadline fails fast");
     assert!(error.to_string().contains("busy"), "{error}");
-    assert!(
-        waited.elapsed() < Duration::from_millis(90),
-        "the call waited instead of failing fast: {:?}",
-        waited.elapsed()
-    );
-    // The running call ends: the owner task skips the queued request (its
+
+    // Only now is the hold released: the asserts above all ran with the
+    // running call parked. The owner task skips the queued request (its
     // caller is gone) and serves the next one.
-    rt::time::sleep(Duration::from_millis(250)).await;
+    if let Some(release) = HOLD_RELEASE.with(|h| h.borrow_mut().take()) {
+        let _ = release.send(());
+    }
+    rt::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("the released call never ended")
+        .expect("the running task did not panic");
     let answer = host::call(TIMED, "expressionGet", vec![json!("timed://after")])
         .await
         .expect("the queue serves the next call");
