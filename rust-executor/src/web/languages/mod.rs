@@ -270,9 +270,7 @@ fn maybe_spawn_owner(address: &str) {
             // (two owners for one address). The receiver drains until the
             // dropped sender ends it, and the task ends with it.
             if closed.load(Ordering::Acquire) {
-                let _ = request
-                    .reply
-                    .send(Err(unregistered_error(&language)));
+                let _ = request.reply.send(Err(unregistered_error(&language)));
                 continue;
             }
             // A request whose caller has gone is never started: nobody would

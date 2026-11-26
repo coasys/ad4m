@@ -591,7 +591,12 @@ async fn perspective_by_link_language(language_address: String) -> Option<Perspe
             // The cached route can be read while a detach or re-attach is
             // mutating the handle (its removal lands under the same lock);
             // verify against the live handle, not the cached copy.
-            let still_named = perspective.persisted.lock().await.neighbourhood.as_ref()
+            let still_named = perspective
+                .persisted
+                .lock()
+                .await
+                .neighbourhood
+                .as_ref()
                 .is_some_and(|nh| nh.data.link_language == language_address);
             if still_named {
                 return Some(perspective);

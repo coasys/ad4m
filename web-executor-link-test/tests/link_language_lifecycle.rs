@@ -255,12 +255,22 @@ async fn a_second_attach_transitions_to_the_new_language() {
         .await
         .expect("attach room A");
     attached(&perspective).await;
-    link_reaches(&mut perspective, ROOM_A, "test://lifecycle/transition-before").await;
+    link_reaches(
+        &mut perspective,
+        ROOM_A,
+        "test://lifecycle/transition-before",
+    )
+    .await;
 
     boot::attach_link_language(&perspective.uuid, ROOM_B, false)
         .await
         .expect("attach room B while room A is attached");
-    link_reaches(&mut perspective, ROOM_B, "test://lifecycle/transition-after").await;
+    link_reaches(
+        &mut perspective,
+        ROOM_B,
+        "test://lifecycle/transition-after",
+    )
+    .await;
     assert!(
         !has_target(ROOM_A, "test://lifecycle/transition-after"),
         "the post-transition link went to room A",
