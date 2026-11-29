@@ -107,6 +107,7 @@ import type { LogTail } from "./LogTail";
 import type { LogTailParams } from "./LogTailParams";
 import type { Model } from "./Model";
 import type { ModelStatus } from "./ModelStatus";
+import type { MountInfo } from "./MountInfo";
 import type { MountSyncReport } from "./MountSyncReport";
 import type { NeighbourhoodBroadcastParams } from "./NeighbourhoodBroadcastParams";
 import type { NeighbourhoodOnlineStatusParams } from "./NeighbourhoodOnlineStatusParams";
@@ -387,7 +388,7 @@ export interface RpcMethods {
   "perspective.mintFlowReceipt": { params: PerspectiveMintFlowReceiptParams; result: PerspectiveMintFlowReceiptResult };
   "perspective.modelQuery": { params: PerspectiveModelQueryParams; result: string };
   "perspective.mount": { params: PerspectiveMountParams; result: boolean };
-  "perspective.mounts": { params: PerspectiveUuidParams; result: Array<string> };
+  "perspective.mounts": { params: PerspectiveUuidParams; result: Array<MountInfo> };
   "perspective.proposeFlowTransition": { params: PerspectiveProposeFlowTransitionParams; result: ProposeOutcome };
   "perspective.publishSnapshot": { params: PerspectiveUuidParams; result: string };
   "perspective.queryLinks": { params: PerspectiveQueryLinksParams; result: Array<DecoratedLinkExpression> };

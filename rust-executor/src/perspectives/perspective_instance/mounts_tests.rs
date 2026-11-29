@@ -290,6 +290,7 @@ async fn unmount_leaves_nothing_under_the_language() {
     // The mount link itself is gone.
     assert!(p
         .get_links(&LinkQuery {
+            source: Some("ad4m://self".to_string()),
             predicate: Some("ad4m://mount".to_string()),
             ..Default::default()
         })

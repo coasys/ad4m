@@ -20,6 +20,7 @@ import type { AgentReply } from "../generated/api/AgentReply";
 import type { PerspectiveCreateSubjectResult } from "../generated/api/PerspectiveCreateSubjectResult";
 import type { PerspectiveQueryLinksParams } from "../generated/api/PerspectiveQueryLinksParams";
 import type { MountSyncReport } from "../generated/api/MountSyncReport";
+import type { MountInfo } from "../generated/api/MountInfo";
 import type { JsonValue } from "../generated/api/serde_json/JsonValue";
 import type { FlowFiredEntry } from "../generated/api/FlowFiredEntry";
 import type {
@@ -223,9 +224,11 @@ export class PerspectiveClient {
         )
     }
 
-    async mount(uuid: string, languageAddress: string): Promise<boolean> {
+    async mount(uuid: string, languageAddress: string, purpose?: string): Promise<boolean> {
         return await this.#apiClient.call(
-            'perspective.mount', { uuid, languageAddress }
+            'perspective.mount', purpose === undefined
+                ? { uuid, languageAddress }
+                : { uuid, languageAddress, purpose }
         )
     }
 
@@ -241,7 +244,7 @@ export class PerspectiveClient {
         )
     }
 
-    async mounts(uuid: string): Promise<string[]> {
+    async mounts(uuid: string): Promise<MountInfo[]> {
         return await this.#apiClient.call(
             'perspective.mounts', { uuid }
         )

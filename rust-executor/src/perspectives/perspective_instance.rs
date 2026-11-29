@@ -82,6 +82,10 @@ mod mount_lifecycle;
 mod mount_classes;
 // The links a mount writes: signed at one fixed timestamp.
 mod mount_links;
+// The shared mount entry and the log rule: which mounts are in force.
+pub(crate) mod mount_entry;
+// Who may change mounts (H1) and which entries count (H2).
+mod mount_authority;
 pub(crate) use mount_lifecycle::next_mount_seq;
 // Test seam: deterministic pause points in the mount engine's runs.
 mod containment;

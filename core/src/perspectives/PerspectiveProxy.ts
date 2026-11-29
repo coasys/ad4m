@@ -21,6 +21,7 @@ import { AllInstancesResult } from "../model/types";
 import { LiveOptions, LiveQuery, SparqlRows } from "./LiveQuery";
 import type { TranscriptTurn } from "../generated/api";
 import type { MountSyncReport } from "../generated/api/MountSyncReport";
+import type { MountInfo } from "../generated/api/MountInfo";
 import type { AgentMessage } from "../generated/api/AgentMessage";
 import type { AgentReply } from "../generated/api/AgentReply";
 import type { JsonValue } from "../generated/api/serde_json/JsonValue";
@@ -668,9 +669,13 @@ export class PerspectiveProxy {
      * language's `mountShapes()`, reads `mountSnapshot()`, and keeps the
      * records in step as local links — model queries, SPARQL and
      * subscriptions then see them like any other instances.
+     *
+     * The mount is a neighbourhood decision: one shared, signed entry under
+     * `ad4m://dna` names the `purpose` (what the language is for, e.g.
+     * `file-storage`; default: the language's name) and the language.
      */
-    async mount(languageAddress: string): Promise<boolean> {
-        return await this.#client.mount(this.#handle.uuid, languageAddress);
+    async mount(languageAddress: string, purpose?: string): Promise<boolean> {
+        return await this.#client.mount(this.#handle.uuid, languageAddress, purpose);
     }
 
     /** Drop a mount: every record link it expanded, plus the mount link itself. */
@@ -686,8 +691,9 @@ export class PerspectiveProxy {
         return await this.#client.syncMount(this.#handle.uuid, languageAddress);
     }
 
-    /** The addresses of every language this perspective has mounted. */
-    async mounts(): Promise<string[]> {
+    /** Every purpose in force: its language, shapes version, classes,
+     *  phase on this node, and the member who wrote the entry. */
+    async mounts(): Promise<MountInfo[]> {
         return await this.#client.mounts(this.#handle.uuid);
     }
 

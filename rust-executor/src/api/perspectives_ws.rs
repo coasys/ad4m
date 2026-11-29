@@ -1128,9 +1128,13 @@ fn mount_error_ws(error: deno_core::error::AnyError) -> WsRpcError {
 async fn mount_handler(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let language_address = params.require_str("languageAddress")?;
     let mut perspective = guarded_perspective(&params).await?;
+    let purpose = params
+        .get("purpose")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     // Runs as the caller, who must be the perspective's single owner (#1775).
     perspective
-        .mount_by(&language_address, &ctx.acts_as())
+        .mount_purpose_by(&language_address, purpose.as_deref(), &ctx.acts_as())
         .await
         .map_err(mount_error_ws)?;
     Ok(Value::Bool(true))
@@ -1158,11 +1162,11 @@ async fn sync_mount_handler(params: Value, _ctx: Arc<RequestContext>) -> Result<
 
 async fn mounts_handler(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let perspective = guarded_perspective(&params).await?;
-    let langs = perspective
-        .mounts()
+    let list = perspective
+        .mount_list()
         .await
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
-    Ok(serde_json::to_value(langs)?)
+    Ok(serde_json::to_value(list)?)
 }
 
 async fn evaluate_getters_handler(
@@ -2414,9 +2418,12 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     )
     .long()
     .guard(update());
-    map.method::<PerspectiveUuidParams, Vec<String>>("perspective.mounts", mounts_handler)
-        .read()
-        .guard(query());
+    map.method::<PerspectiveUuidParams, Vec<crate::languages::mount_types::MountInfo>>(
+        "perspective.mounts",
+        mounts_handler,
+    )
+    .read()
+    .guard(query());
 }
 
 // ── Contracts ──
@@ -2433,6 +2440,10 @@ pub struct PerspectiveUuidParams {
 pub struct PerspectiveMountParams {
     pub uuid: String,
     pub language_address: String,
+    /// What the language is for (`file-storage`, `acorn`). Default: the
+    /// language's name. Read by `perspective.mount` only.
+    #[ts(optional)]
+    pub purpose: Option<String>,
 }
 
 #[derive(Deserialize, TS)]

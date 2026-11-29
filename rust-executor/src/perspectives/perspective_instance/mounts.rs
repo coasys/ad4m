@@ -22,7 +22,7 @@
 //! is unimplemented (api/perspectives_ws.rs), so no RPC ever exports the
 //! `Local` mirror.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -32,12 +32,18 @@ use serde_json::Value;
 use tokio::time::sleep;
 
 use super::mount_classes::parse_mount_shapes;
+use super::mount_entry::{
+    mounts_in_force, EntryLink, PurposeInForce, SharedMount, MOUNT_ENTRY_PREDICATE,
+    MOUNT_ENTRY_SOURCE,
+};
 use super::mount_gates::{pause, MountPoint};
 use super::mount_lifecycle::{next_mount_seq, MountPhase, MountSlot};
 use super::mount_links::MountWritten;
 use super::PerspectiveInstance;
 use crate::agent::AgentContext;
-use crate::languages::mount_types::{MountDelta, MountEntry, MountShapes, MountSyncReport};
+use crate::languages::mount_types::{
+    MountDelta, MountEntry, MountInfo, MountShapes, MountState, MountSyncReport,
+};
 use crate::languages::LanguageController;
 use crate::perspectives::model_query::utils::{literal_target, parse_literal_value};
 use crate::perspectives::{register_mount, unregister_mount};
@@ -139,6 +145,25 @@ impl PerspectiveInstance {
         lang_address: &str,
         caller: &AgentContext,
     ) -> Result<(), AnyError> {
+        self.mount_purpose_by(lang_address, None, caller).await
+    }
+
+    /// `perspective.mount` with a purpose (`None`: the language's name).
+    /// Hook H1 (`authorise_mount_change`) decides whether `caller` may
+    /// write the entry; until mount storage is per agent the caller must
+    /// also be the perspective's single owner (`mount_owner`).
+    pub async fn mount_purpose_by(
+        &mut self,
+        lang_address: &str,
+        purpose: Option<&str>,
+        caller: &AgentContext,
+    ) -> Result<(), AnyError> {
+        let purpose = match purpose {
+            Some(p) => p.to_string(),
+            None => default_purpose(lang_address).await,
+        };
+        self.authorise_mount_change(caller, &SharedMount::empty(purpose.clone()))
+            .await?;
         let owner = self.mount_owner().await?;
         if &owner != caller {
             return Err(anyhow!(
@@ -146,7 +171,7 @@ impl PerspectiveInstance {
                 self.uuid
             ));
         }
-        self.mount(lang_address).await
+        self.mount_purpose(lang_address, &purpose).await
     }
 
     /// Mount a language: refuse when it does not export `mountShapes()` /
@@ -163,6 +188,19 @@ impl PerspectiveInstance {
     /// a dropped `mount` future is cleaned up like a failed mount
     /// (`AbandonedMount`).
     pub async fn mount(&mut self, lang_address: &str) -> Result<(), AnyError> {
+        let purpose = match self.purpose_of(lang_address).await? {
+            Some(purpose) => purpose,
+            None => default_purpose(lang_address).await,
+        };
+        self.mount_purpose(lang_address, &purpose).await
+    }
+
+    /// [`Self::mount`] in `purpose`.
+    pub(crate) async fn mount_purpose(
+        &mut self,
+        lang_address: &str,
+        purpose: &str,
+    ) -> Result<(), AnyError> {
         self.refuse_mirror_of_an_older_build(lang_address).await?;
         let generation = {
             let _membership = self.mount_membership_lock().await;
@@ -183,7 +221,7 @@ impl PerspectiveInstance {
             lang_address: lang_address.to_string(),
             generation,
         };
-        let result = self.mount_as(lang_address, generation).await;
+        let result = self.mount_as(lang_address, purpose, generation).await;
         abandoned.perspective = None;
         if result.is_err() {
             let mut slot = self.mount_lifecycles.lock(lang_address).await;
@@ -276,7 +314,12 @@ impl PerspectiveInstance {
     }
 
     /// `mount`'s work for the mount `generation` names.
-    async fn mount_as(&mut self, lang_address: &str, generation: u64) -> Result<(), AnyError> {
+    async fn mount_as(
+        &mut self,
+        lang_address: &str,
+        purpose: &str,
+        generation: u64,
+    ) -> Result<(), AnyError> {
         let seq = next_mount_seq();
         let controller = LanguageController::global_instance();
         let owner = self.mount_owner().await?;
@@ -295,7 +338,7 @@ impl PerspectiveInstance {
                 "{lang_address} was unmounted while it was being mounted"
             ));
         }
-        self.install_mount_shapes(lang_address, &shapes, &owner)
+        self.install_mount_shapes(lang_address, purpose, &shapes, &owner)
             .await?;
         let written = async {
             // Written before any record: a start that finds it without a
@@ -429,7 +472,11 @@ impl PerspectiveInstance {
             return Ok(MountSyncReport::default());
         }
         if self.mounted_version(lang_address).await?.as_deref() != Some(shapes.version.as_str()) {
-            self.install_mount_shapes(lang_address, &shapes, &owner)
+            let purpose = match self.purpose_of(lang_address).await? {
+                Some(purpose) => purpose,
+                None => default_purpose(lang_address).await,
+            };
+            self.install_mount_shapes(lang_address, &purpose, &shapes, &owner)
                 .await?;
             slot.schema_installed(seq);
         }
@@ -893,10 +940,36 @@ impl PerspectiveInstance {
     async fn install_mount_shapes(
         &mut self,
         lang_address: &str,
+        purpose: &str,
         shapes: &MountShapes,
         context: &AgentContext,
     ) -> Result<(), AnyError> {
         let parsed = parse_mount_shapes(lang_address, shapes)?;
+        let classes: Vec<String> = parsed.iter().map(|s| s.target_class.clone()).collect();
+        let entry = SharedMount::mount(
+            purpose,
+            lang_address,
+            Some(shapes.version.clone()),
+            classes.clone(),
+        );
+        // Classes the purpose's previous entry listed and this one does
+        // not lose their shapes in the same diff.
+        let dropped: Vec<String> = self
+            .purposes_in_force()
+            .await?
+            .get(purpose)
+            .map(|p| {
+                p.classes()
+                    .iter()
+                    .filter(|c| !classes.contains(c))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let extra = LinkMutations {
+            additions: vec![entry.to_link()?.into()],
+            removals: Vec::new(),
+        };
         let lifecycles = self.mount_lifecycles.clone();
         let _installing = lifecycles.install_lock().await;
         let sdna = self.sdna_change_mutex.clone();
@@ -906,7 +979,9 @@ impl PerspectiveInstance {
         // Claimed before they are installed: an install that fails halfway
         // leaves classes this language may still install over on a retry.
         self.claim_mount_classes(lang_address, &parsed).await?;
-        self.register_shapes_holding_sdna_lock(parsed, LinkMutations::default(), &[], context)
+        // Shapes and entry in one diff: one link-language commit, signed by
+        // the agent that mounts (design §2.4).
+        self.register_shapes_holding_sdna_lock(parsed, extra, &dropped, context)
             .await?;
         drop(sdna_changing);
 
@@ -1141,6 +1216,113 @@ impl PerspectiveInstance {
         }
         Ok(links)
     }
+}
+
+impl PerspectiveInstance {
+    /// Every mount entry in the store that counts (hook H2).
+    pub(crate) async fn mount_entries(&self) -> Result<Vec<EntryLink>, AnyError> {
+        let links = self
+            .get_links(&LinkQuery {
+                source: Some(MOUNT_ENTRY_SOURCE.to_string()),
+                predicate: Some(MOUNT_ENTRY_PREDICATE.to_string()),
+                ..Default::default()
+            })
+            .await?;
+        Ok(links
+            .iter()
+            .filter(|l| self.entry_counts(l))
+            .filter_map(EntryLink::from_link)
+            .collect())
+    }
+
+    /// The mounts in force, by purpose (the log rule, `mount_entry`).
+    pub(crate) async fn purposes_in_force(
+        &self,
+    ) -> Result<BTreeMap<String, PurposeInForce>, AnyError> {
+        Ok(mounts_in_force(
+            self.mount_entries().await?,
+            chrono::Utc::now(),
+        ))
+    }
+
+    /// The purpose in force that mounts `lang`, if any.
+    pub(crate) async fn purpose_of(&self, lang_address: &str) -> Result<Option<String>, AnyError> {
+        Ok(self
+            .purposes_in_force()
+            .await?
+            .into_values()
+            .find(|p| p.language() == Some(lang_address))
+            .map(|p| p.purpose))
+    }
+
+    /// `perspective.mounts`: every purpose in force with a language, and
+    /// every entry the log rule refused, with where it is on this node.
+    pub async fn mount_list(&self) -> Result<Vec<MountInfo>, AnyError> {
+        let mut list = Vec::new();
+        for purpose in self.purposes_in_force().await?.into_values() {
+            if let Some(e) = &purpose.entry {
+                if let Some(language) = &e.entry.language {
+                    let phase = self.mount_state(language).await;
+                    list.push(MountInfo {
+                        purpose: purpose.purpose.clone(),
+                        language: language.clone(),
+                        shapes_version: e.entry.shapes_version.clone(),
+                        classes: e.entry.classes.clone(),
+                        phase,
+                        author: e.author.clone(),
+                        timestamp: e.timestamp.to_rfc3339(),
+                    });
+                }
+            }
+            for (refused, why) in &purpose.refused {
+                let Some(language) = &refused.entry.language else {
+                    continue;
+                };
+                list.push(MountInfo {
+                    purpose: purpose.purpose.clone(),
+                    language: language.clone(),
+                    shapes_version: refused.entry.shapes_version.clone(),
+                    classes: refused.entry.classes.clone(),
+                    phase: MountState::Refused {
+                        reason: why.to_string(),
+                    },
+                    author: refused.author.clone(),
+                    timestamp: refused.timestamp.to_rfc3339(),
+                });
+            }
+        }
+        Ok(list)
+    }
+
+    /// Where `lang`'s mount is on this node.
+    async fn mount_state(&self, lang_address: &str) -> MountState {
+        let slot = self.mount_lifecycles.lock(lang_address).await;
+        match slot.phase {
+            MountPhase::Active => MountState::Active,
+            MountPhase::Mounting => MountState::Mounting,
+            MountPhase::Inactive => MountState::Waiting {
+                reason: "not active on this node yet".to_string(),
+            },
+        }
+    }
+}
+
+/// The purpose a mount takes when the caller names none: the language's
+/// name, or its address when it has no readable name. The name is read
+/// from the language language, so the read is bounded (2 s).
+pub(crate) async fn default_purpose(lang_address: &str) -> String {
+    let addresses = [lang_address.to_string()];
+    let metas = tokio::time::timeout(
+        Duration::from_secs(2),
+        LanguageController::global_instance().language_metas(&addresses),
+    )
+    .await
+    .unwrap_or_default();
+    metas
+        .into_iter()
+        .map(|m| m.name)
+        .find(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| lang_address.to_string())
 }
 
 /// The agent one owner DID mounts as ([`PerspectiveInstance::mount_owner`]).

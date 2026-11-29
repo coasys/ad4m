@@ -59,3 +59,44 @@ pub struct MountDelta {
     #[serde(default)]
     pub removed: Vec<String>,
 }
+
+/// Where a purpose's mount is on this node (`perspective.mounts`).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+#[ts(export)]
+pub enum MountState {
+    /// The mount is reading its first snapshot.
+    Mounting,
+    /// The mirror is live.
+    Active,
+    /// Not active yet; retried every tick (language not loaded yet, shapes
+    /// not arrived yet, a read timed out).
+    Waiting { reason: String },
+    /// The language is not trusted on this node: it waits for the user's
+    /// answer to the install prompt. Not retried until then.
+    #[serde(rename_all = "camelCase")]
+    PendingApproval { language: String, author: String },
+    /// A retry does not fix it without a new fact (template mismatch, class
+    /// conflict, declined install).
+    Refused { reason: String },
+}
+
+/// One purpose of a perspective and its mount (`perspective.mounts`).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct MountInfo {
+    /// What the language is for (`file-storage`, `acorn`).
+    pub purpose: String,
+    /// The language the entry names.
+    pub language: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shapes_version: Option<String>,
+    /// Target class IRIs the purpose holds.
+    pub classes: Vec<String>,
+    pub phase: MountState,
+    /// The member who wrote the entry.
+    pub author: String,
+    /// When the entry was written.
+    pub timestamp: String,
+}
