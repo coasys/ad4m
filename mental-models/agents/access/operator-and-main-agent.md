@@ -30,7 +30,7 @@ Who may make which calls:
 2. A headless operator sets `AD4M_ADMIN_CREDENTIAL_FILE` (or the variable). It talks to the executor with the CLI (`ad4m --admin-credential`) or the SDK.
 3. Operator-only methods register `Guard::Operator`, which checks `ctx.is_operator()` (for example `user.setMultiUserEnabled`, `user.freeAccess`, `runtime.setConfig`, `runtime.logTail`, `runtime.restartHolochain`, `ai.localInstall`, `identity.claimOffer`, `identity.resetLog`, `sfu.ensureMembership`; every one is in the table in [api/AGENTS.md](../../../rust-executor/src/api/AGENTS.md)); every other caller gets 403 "Admin credential required". Main-agent methods register `Guard::Executor`, which lets the operator and main-agent grants through ([Access checks](checks.md)).
 4. `api::listener_router` marks each listener with its `ListenerReach`. `listener_reach()` reads a request with a forwarding header as `Network`.
-5. `ad4m-executor init --operator <did:scid>` records which person operates the executor. The main agent's first link to an identity must go to that person; managed agents are not bound by the record ([Person identity](../identity/person-identity.md)). A key login of that identity gets the operator role.
+5. `ad4m-executor init --operator <did:scid>` records which person operates the executor. The main agent's first link to an identity must go to that person; managed agents are not bound by the record ([Person identity](../identity/person-identity/README.md)). A key login of that identity gets the operator role.
 6. `identity.rekey` gives the main agent a new wallet key and so a new DID ([Wallet and keys](../identity/wallet-and-keys.md)).
 
 </details>

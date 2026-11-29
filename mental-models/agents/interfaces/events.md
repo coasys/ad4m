@@ -35,7 +35,7 @@ socket: /api/v1/ws (the only event socket)
 | `ai-session-changed` | the session's owner |
 | `ai-endpoint-status` | the main agent |
 | `ai-local-progress`, `config-changed` | the operator |
-| `identity-fork` | the local agents that speak for the identity ([Person identity](../identity/person-identity.md)) |
+| `identity-fork` | the local agents that speak for the identity ([Person identity](../identity/person-identity/README.md)) |
 | `model-status`, other exceptions | everyone |
 
 1. Only an authenticated session (operator or a grant) gets a stream. An anonymous socket gets none.
