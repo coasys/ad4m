@@ -36,7 +36,7 @@ An **agent** is a DID with an Ed25519 key pair; the executor signs and stores da
 | Main agent | `AgentContext::Main` | yes | the operator |
 | Managed agent | `AgentContext::Managed { did }` | yes | a user account (email + password), or a bot (its token) |
 | App | `Principal::Agent(..)` from a JWT | no; acts as the agent of its grant | a grant on one agent |
-| Custody service | `Principal::Custody` | no; acts as the main agent | the custody credential ([Custody channel](identity/person-identity/custody-channel.md)) |
+| Custody service | `Principal::Custody` | no; acts as the main agent | the custody credential ([Custody channel](identity/person-identity/client-flows/custody-channel.md)) |
 | Anonymous | `Principal::Anonymous` | no | nobody |
 
 </details>

@@ -25,6 +25,7 @@
 8. The holder's side is one `LinkFlow`, under one unlock of the vault. `open` opens an offer that the current master key signs. `scan` refuses a device string that is expired or names another store. Then it opens an offer bound to the string's signing key and puts the offer ticket into that pre-join inbox ([Device inbox](store-data/device-inbox.md)).
 9. `wait_for_claim` checks that the device's co-signature covers the claim, and gives the match code. After the person sees the same code, `confirm` does these steps in order: publish the `add`; write the device's entry in the [Private record](store-data/private-record.md) with `holdsMaster: false`; send the master key, if the person chose it.
 10. The person can choose it only for a `device` offer whose claim says `canKeepMaster` (`may_keep`). If the entry write fails, the send waits on the retry list, and `confirm` tries the entry again. The `add` stays when a later step fails. If the store took the `add` but the holder got no answer, a second `confirm` publishes nothing and runs the later steps.
+11. A device without an executor claims with its own keys ([ViaStore](client-flows/via-store.md)). No operator record applies, and the claim is not held. The claim refuses a key that speaks for an identity (`already-linked`) and an offer for another store (`offer-store`). While its device string is valid, `identity.inbox` claims a ticket that passes the checks and drops a master key that it finds. `identity.joinStatus` takes the identity when the offer is spent and the log lists the key.
 
 </details>
 
@@ -37,6 +38,7 @@
 - [rust-executor/src/db/identity.rs](../../../../rust-executor/src/db/identity.rs): the `identity_joins` table.
 - [cli/src/identity.rs](../../../../cli/src/identity.rs): `claim`, `link_code`.
 - [ad4m-identity-client/src/flows/link.rs](../../../../ad4m-identity-client/src/flows/link.rs): `LinkFlow`, `Linked`.
+- [ad4m-identity-client/src/store.rs](../../../../ad4m-identity-client/src/store.rs): `ViaStore`'s claim, device string and join status.
 - [docs-src/identity/did-scid-coasys-1.md](../../../../docs-src/identity/did-scid-coasys-1.md): the specification.
 
 </details>

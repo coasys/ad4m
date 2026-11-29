@@ -27,7 +27,7 @@ Settings that decide who the operator is and who can connect:
 | `public_origins` (`--public-origin`, `AD4M_PUBLIC_ORIGINS`) | none | the origins that a key login may name; without them, the executor's own loopback origins, and none on a network listener ([Key login](../identity/key-login.md)) |
 | `tls` (file: `multi_user_config.tls_config`) | none | HTTPS/WSS on `0.0.0.0:tls_port`; the cleartext listener moves to loopback |
 | `enable_multi_user` (file: `multi_user_config.enabled`) | `false` | managed agents: sign-up and login; see below |
-| `custody_channel` (only the flag `--custody-channel`) | `false` | serve the [custody channel](../identity/person-identity/custody-channel.md) to the desktop app's custody service; needs the custody credential as the first line of stdin; refused with multi-user mode |
+| `custody_channel` (only the flag `--custody-channel`) | `false` | serve the [custody channel](../identity/person-identity/client-flows/custody-channel.md) to the desktop app's custody service; needs the custody credential as the first line of stdin; refused with multi-user mode |
 | `auto_permit_cap_requests` | `true` for `ad4m-executor run` without a config file, else `false` | approve every app capability request for the main agent without the operator |
 | `enable_mcp` (file: `mcp_enabled`), `mcp_port` | `false`, `3001` | MCP server |
 | `port` | `12000` | RPC port |

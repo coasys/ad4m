@@ -9,7 +9,7 @@ A person's identity is a `did:scid:coasys:1` DID: a key log signed by the person
 ## Parts
 - [Store data](store-data/README.md): what the identity store holds for the devices besides key logs.
 - [Joining](joining.md): how the main agent claims an offer, by link or device string, and binds.
-- [Custody channel](custody-channel.md): the calls of the desktop app's custody service.
+- [Client flows](client-flows/README.md): the steps that an app runs, through its executor or through the identity store.
 - [Master key](master-key/README.md): who keeps it, and how it is rotated, restored or removed.
 - [Bots](bots/README.md): agents that act for the person under a bot grant.
 
@@ -22,7 +22,7 @@ A person's identity is a `did:scid:coasys:1` DID: a key log signed by the person
 5. A different valid event at a held seq is a fork: the executor sends `identity-fork` to the local agents that speak for the identity. `identity.resetLog` drops the cached log.
 6. `identity.rekey` (local only) gives the main agent a new wallet key; nothing changes in a log ([Wallet and keys](../wallet-and-keys.md)). It revokes the main agent's grants, moves owners from the retired DID, and republishes the profile.
 7. `identity.unlinkSelf` publishes an `unlink` that the agent's device key signs (`identity/unlink.rs`). The executor then takes the key out of use and deletes its secret. The main agent gets a new key, as with `identity.rekey`. A managed agent's key is retired, and its grants end. When the log that a local agent speaks for shows its key unlinked or revoked, the key ends the same way.
-8. A **holder** is an app that keeps the master key ([Master key](master-key/README.md)). It runs the flows of `ad4m-identity-client`, which reach the store through the `identity.*` calls of its executor. The flows link a device ([Joining](joining.md)), send it the master key ([Device inbox](store-data/device-inbox.md)), write the [Private record](store-data/private-record.md), answer the [Request box](store-data/request-box.md), revoke or unlink device keys, and [rotate](master-key/rotation.md), [restore](master-key/restore.md) or remove the master key.
+8. A **holder** is an app that keeps the master key ([Master key](master-key/README.md)). It runs the [client flows](client-flows/README.md), which reach the store through its executor, or directly on a device without one.
 
 RPC calls: `identity.status`, `log`, `resolve`, `keyOwner`, `resetLog`, `cosignIncept`, `publish`, `unlinkSelf`, `openOffer`, `offers`, `claimOffer`, `joinStatus`, `acceptJoin`, `cancelJoin`, `prepareDevice`, `endPrepared`, `inbox`, `inboxSealed`, `inboxAck`, `inboxPut`, `record`, `recordPut`, `unwrapRecordKey`, `requests`, `postRequest`, `deleteRequest`, `devices`, `rekey`, `custodyStatus`.
 
@@ -33,7 +33,7 @@ RPC calls: `identity.status`, `log`, `resolve`, `keyOwner`, `resetLog`, `cosignI
 - [rust-executor/src/identity/](../../../../rust-executor/src/identity): the executor's side; file map and rules in its [AGENTS.md](../../../../rust-executor/src/identity/AGENTS.md).
 - [rust-executor/src/api/identity_ws.rs](../../../../rust-executor/src/api/identity_ws.rs): the `identity.*` methods and their guards.
 - [rust-executor/src/db/identity.rs](../../../../rust-executor/src/db/identity.rs): `operator_record`, `identity_agents`, `identity_joins`.
-- [ad4m-hash-chain/](../../../../ad4m-hash-chain), [ad4m-identity-core/](../../../../ad4m-identity-core): the log and its rules. [ad4m-identity-client/](../../../../ad4m-identity-client): the holder's side (`flows/`, `Vault`, `WithEncKey`). [identity-store/](../../../../identity-store): the store.
+- [ad4m-hash-chain/](../../../../ad4m-hash-chain), [ad4m-identity-core/](../../../../ad4m-identity-core): the log and its rules. [ad4m-identity-client/](../../../../ad4m-identity-client): the holder's and the device's side (`flows/`, `Vault`, `WithEncKey`, `ViaStore`). [identity-store/](../../../../identity-store): the store.
 - [core/src/identity/IdentityClient.ts](../../../../core/src/identity/IdentityClient.ts): the SDK calls. [cli/src/identity.rs](../../../../cli/src/identity.rs): `init --operator`, `claim`, `link-code`, `rekey`.
 - [docs-src/identity/did-scid-coasys-1.md](../../../../docs-src/identity/did-scid-coasys-1.md): the DID method spec.
 
