@@ -1831,6 +1831,15 @@ impl SfuServer {
                                     data_received.push((pid.clone(), payload));
                                 }
                             }
+                            Event::MediaEgressStats(_) => {
+                                // Same timer as PeerStats (PEER_STATS_INTERVAL,
+                                // 30 s; str0m has no separate egress cadence).
+                                // A NACK delta over that interval can predate
+                                // the shortfall the selector is judging, so it
+                                // is not a step-down signal. The two rate
+                                // windows stand alone. Do not shorten the
+                                // interval: it is also the stats line.
+                            }
                             Event::PeerStats(stats) => {
                                 // The layer of each video track this peer receives.
                                 // One line per peer per interval: debug, not info.
@@ -2086,8 +2095,9 @@ impl SfuServer {
                     peer.rtc.bwe().set_desired_bitrate(Bitrate::bps(bps));
                 }
             }
-            // Wake for the earliest pending upgrade: the estimator is silent
-            // on a steady link, so no event would run it.
+            // Wake for the earliest pending upgrade or step-down sample:
+            // the estimator is silent on a steady link, so no event would
+            // run it.
             if let Some(wake) = layers.next_wake() {
                 earliest_timeout = earliest_timeout.min(wake);
             }
