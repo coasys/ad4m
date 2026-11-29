@@ -1,7 +1,7 @@
 //! Shared mounts (design 2026-11-27, §2 and §4): the mount writes its shapes
 //! through `register_shapes` as the caller.
 
-use super::mounts_tests::{create, mounted, things};
+use super::mounts_tests::{create, lang_links, mounted, things};
 use super::*;
 use crate::languages::mount_tests::{interact, load_mount_test_language};
 use crate::perspectives::shacl_parser::SUBJECT_CLASS;
@@ -203,4 +203,239 @@ async fn a_caller_who_is_not_an_owner_may_not_mount() {
     assert!(error.to_string().contains("owner"), "{error}");
     assert!(entry_links(&p).await.is_empty());
     assert!(class_index(&p, "mounttest://MountThing").await.is_empty());
+}
+
+// --- Step 3: reconcile from the entries (design §4.1-4.4) ---------------------
+
+/// Every Shared link of `p`: what its link language would carry to a peer.
+async fn shared_links(p: &PerspectiveInstance) -> Vec<LinkExpression> {
+    p.get_links(&LinkQuery::default())
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|l| l.status == Some(LinkStatus::Shared))
+        .map(LinkExpression::from)
+        .collect()
+}
+
+/// A peer node: a fresh perspective that received `links` as a remote diff.
+async fn peer_with(links: Vec<LinkExpression>) -> PerspectiveInstance {
+    let (p, _shapes, _ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    p.persist_remote_diff(crate::types::PerspectiveDiff {
+        additions: links,
+        removals: Vec::new(),
+    })
+    .unwrap();
+    p
+}
+
+/// A remote diff with an entry and its shapes activates the mount on the
+/// peer with no local `mount` call: the diff wakes the mount loop, and
+/// reconcile installs nothing new (the language is there), reads the
+/// snapshot as the peer's owner and mirrors it.
+#[tokio::test]
+async fn a_peer_activates_a_mount_from_a_remote_entry() {
+    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "a"})).await;
+    let (p1, _ctx) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p1.uuid);
+
+    let mut p2 = peer_with(shared_links(&p1).await).await;
+    // The diff asked the loop for a reconcile.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        p2.mount_lifecycles.reconcile.notified(),
+    )
+    .await
+    .expect("the remote entry did not wake the mount loop");
+    p2.reconcile_mounts().await;
+    let list = p2.mount_list().await.unwrap();
+    let mirrored = things(&p2).await;
+    crate::perspectives::unregister_mount(&lang, &p2.uuid);
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(
+        list[0].phase,
+        crate::languages::mount_types::MountState::Active
+    );
+    assert_eq!(mirrored.len(), 1, "{mirrored:?}");
+}
+
+/// An unmount on one node empties the mirror and removes the shapes on a
+/// peer that receives it.
+#[tokio::test]
+async fn a_remote_unmount_empties_the_peers_mirror_and_shapes() {
+    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "a"})).await;
+    let (mut p1, _ctx) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p1.uuid);
+    let before = shared_links(&p1).await;
+    let mut p2 = peer_with(before.clone()).await;
+    p2.reconcile_mounts().await;
+    assert_eq!(things(&p2).await.len(), 1);
+
+    p1.unmount(&lang).await.unwrap();
+    let after = shared_links(&p1).await;
+    let added: Vec<LinkExpression> = after
+        .iter()
+        .filter(|l| !before.contains(l))
+        .cloned()
+        .collect();
+    let removed: Vec<LinkExpression> = before
+        .iter()
+        .filter(|l| !after.contains(l))
+        .cloned()
+        .collect();
+    assert_eq!(added.len(), 1, "one empty entry: {added:?}");
+    assert!(!removed.is_empty(), "the shapes go in the same diff");
+    p2.persist_remote_diff(crate::types::PerspectiveDiff {
+        additions: added,
+        removals: removed,
+    })
+    .unwrap();
+    p2.reconcile_mounts().await;
+
+    assert!(lang_links(&p2, &lang).await.is_empty());
+    assert!(p2.get_shape("mounttest://MountThing").is_err());
+    assert!(p2.mount_list().await.unwrap().is_empty());
+    assert!(crate::perspectives::perspectives_for_mount(&lang).is_empty());
+}
+
+/// Finding 3: the unmount entry is written first, so reconcile never
+/// activates the language again, and a mirror link left behind (a cleanup
+/// that failed) is removed on the next run.
+#[tokio::test]
+async fn an_unmounted_language_is_never_reactivated_and_leftovers_go() {
+    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "a"})).await;
+    let (mut p, _ctx) = mounted(&lang).await;
+    p.unmount(&lang).await.unwrap();
+    // What a failed cleanup leaves.
+    p.add_mount_links(
+        &lang,
+        vec![Link {
+            source: format!("{lang}://t1"),
+            predicate: Some("mounttest://title".to_string()),
+            target: "literal:string:left".to_string(),
+        }],
+    )
+    .await
+    .unwrap();
+
+    p.reconcile_mounts().await;
+    assert!(lang_links(&p, &lang).await.is_empty());
+    assert!(p.active_mount_generation(&lang).await.is_none());
+    assert!(crate::perspectives::perspectives_for_mount(&lang).is_empty());
+}
+
+/// Finding 7: a new build mounted in the same purpose takes over the
+/// purpose's classes, the old build's mirror goes, and a class the new
+/// build dropped loses its shapes.
+#[tokio::test]
+async fn a_new_build_in_the_same_purpose_replaces_the_old_one() {
+    let old = load_mount_test_language().await;
+    let new = load_mount_test_language().await;
+    interact(
+        &format!("{old}://project"),
+        "setShapes",
+        json!({"shapes": [
+            {"name": "MountThing", "target": "mounttest://MountThing"},
+            {"name": "Retired", "target": "mounttest://Retired"}
+        ]}),
+    )
+    .await
+    .unwrap();
+    create(&old, json!({"title": "old"})).await;
+    let (mut p, ctx) = {
+        let (mut p, _shapes, ctx) =
+            crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+        p.mount_purpose_by(&old, Some("things"), &ctx)
+            .await
+            .unwrap();
+        (p, ctx)
+    };
+    assert!(p.get_shape("mounttest://Retired").is_ok());
+
+    p.mount_purpose_by(&new, Some("things"), &ctx)
+        .await
+        .unwrap();
+    let list = p.mount_list().await.unwrap();
+    let old_links = lang_links(&p, &old).await;
+    let retired = p.get_shape("mounttest://Retired");
+    for lang in [&old, &new] {
+        crate::perspectives::unregister_mount(lang, &p.uuid);
+    }
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0].language, new);
+    assert_eq!(list[0].classes, vec!["mounttest://MountThing".to_string()]);
+    assert!(old_links.is_empty(), "the old build's mirror stayed");
+    assert!(
+        retired.is_err(),
+        "a class the new build dropped kept its shapes"
+    );
+    assert!(p.get_shape("mounttest://MountThing").is_ok());
+}
+
+/// An untrusted language waits for the user's answer to the install
+/// prompt: reconcile does not retry it while its author is not trusted,
+/// and activates it on the first run after the author is trusted.
+#[tokio::test]
+async fn a_language_pending_approval_activates_once_its_author_is_trusted() {
+    use crate::languages::mount_types::MountState;
+    // The trusted-agent list lives in the agent db.
+    crate::test_utils::create_test_user("pending-approval@mount.test");
+    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "a"})).await;
+    let (mut p, _ctx) = mounted(&lang).await;
+    p.deactivate(&lang).await.unwrap();
+    let author = format!("did:key:z6MkUntrusted{}", uuid::Uuid::new_v4().simple());
+    let hash = p
+        .purposes_in_force()
+        .await
+        .unwrap()
+        .into_values()
+        .next()
+        .and_then(|purpose| purpose.entry)
+        .unwrap()
+        .hash;
+    p.mount_lifecycles.lock(&lang).await.note = Some((
+        MountState::PendingApproval {
+            language: lang.clone(),
+            author: author.clone(),
+        },
+        hash,
+    ));
+
+    p.reconcile_mounts().await;
+    let list = p.mount_list().await.unwrap();
+    assert!(
+        matches!(&list[0].phase, MountState::PendingApproval { author: a, .. } if *a == author),
+        "{list:?}"
+    );
+    assert!(things(&p).await.is_empty());
+
+    crate::db_backend::db_backend()
+        .add_trusted_agents(vec![author.clone()])
+        .unwrap();
+    p.reconcile_mounts().await;
+    let list = p.mount_list().await.unwrap();
+    crate::db_backend::db_backend()
+        .remove_trusted_agents(vec![author.clone()])
+        .unwrap();
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    assert_eq!(list[0].phase, MountState::Active);
+    assert_eq!(things(&p).await.len(), 1);
+}
+
+/// The refusal `language_by_ref` gives an untrusted, untemplated language
+/// names its author; that is what puts a mount in `PendingApproval`.
+#[test]
+fn the_untrusted_install_refusal_names_the_author() {
+    let message = "Language not created by trusted agent: did:key:z6MkAuthor and is not \
+                   templated... aborting language install. Language metadata: {}";
+    assert_eq!(
+        super::mounts::untrusted_author(message).as_deref(),
+        Some("did:key:z6MkAuthor")
+    );
+    assert_eq!(super::mounts::untrusted_author("timeout"), None);
 }
