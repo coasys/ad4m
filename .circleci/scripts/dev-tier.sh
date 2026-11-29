@@ -211,6 +211,11 @@ if [ "$mode" = green ]; then
         fi
         ;;
     esac
+  else
+    # Without the state there is no red commit to compare with: a green from an
+    # older commit would read as a recovery. A red run comments anyway; a green waits.
+    echo "no comment: could not read the comments of #$n"
+    exit 0
   fi
   text="Green again at $sha ([run]($run_url)). If this commit is one of the red ones above, the failure was flaky: label this issue \`flaky\`. Close the issue when the cause is fixed or reverted.
 

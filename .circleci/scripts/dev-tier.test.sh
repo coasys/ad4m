@@ -278,6 +278,9 @@ not_logged "no POST" "^POST"
 routes "GET /issues/41/comments comments-none.json" "GET issues?state=open issues-open.json" "POST /repos/coasys/ad4m/issues/41/comments comment.json"
 check "green: compare fails: no comment" 0 "^no comment: could not compare" green
 not_logged "no POST" "^POST"
+routes "GET issues?state=open issues-open.json" "POST /repos/coasys/ad4m/issues/41/comments comment.json"
+check "green: the issue's comments cannot be read: no comment" 0 "^no comment: could not read the comments of #41" green
+not_logged "no POST" "^POST"
 routes "GET /issues/41/comments comments-green.json" "GET issues?state=open issues-open.json" "POST /repos/coasys/ad4m/issues/41/comments comment.json"
 check "green: already noted green: no comment" 0 '^no comment: #41 already says green' green
 not_logged "no POST" "^POST"
