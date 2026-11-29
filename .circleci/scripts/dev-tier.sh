@@ -196,6 +196,20 @@ if [ "$mode" = green ]; then
   if state="$(issue_state "$n" "$body_state")"; then
     case "$state" in
       green\ *) echo "no comment: #$n already says green (at ${state#green }); nothing changed"; exit 0 ;;
+      red\ *)
+        # Only the red commit or a newer one recovers dev: a re-run of an older
+        # commit that passed says nothing about dev's head. GitHub compares the
+        # two (a checkout of the older commit may not have the newer one).
+        red_sha="${state#red }"
+        if [ "$red_sha" != "$sha" ]; then
+          rel="$(gh_get "$gh_api/repos/$repo/compare/$red_sha...$sha" | jq -r '.status // empty' 2>/dev/null)"
+          case "$rel" in
+            ahead) ;;
+            "") echo "no comment: could not compare ${sha:0:12} with the red ${red_sha:0:12}"; exit 0 ;;
+            *) echo "no comment: ${sha:0:12} is not newer than the red ${red_sha:0:12} (GitHub: $rel)"; exit 0 ;;
+          esac
+        fi
+        ;;
     esac
   fi
   text="Green again at $sha ([run]($run_url)). If this commit is one of the red ones above, the failure was flaky: label this issue \`flaky\`. Close the issue when the cause is fixed or reverted.

@@ -98,6 +98,9 @@ jq -cn --arg b "opened $(mark red "$OLD")" '[{number:41, title:"dev red: integra
 echo '[]' > "$FIX/comments-none.json"
 jq -cn --arg a "Still red $(mark red "$RED")" '[{body:"a person writes"},{body:$a},{body:"thanks"}]' > "$FIX/comments-red-same.json"
 jq -cn --arg a "Still red $(mark red "$RED")" --arg b "Green again $(mark green "$RED")" '[{body:$a},{body:$b}]' > "$FIX/comments-green.json"
+# GitHub's compare of the red commit with this one: this commit is newer, or older.
+echo '{"status":"ahead"}' > "$FIX/compare-ahead.json"
+echo '{"status":"behind"}' > "$FIX/compare-behind.json"
 echo '{"number":42,"html_url":"https://github.com/coasys/ad4m/issues/42"}' > "$FIX/issue.json"
 echo '{"id":1,"html_url":"https://github.com/coasys/ad4m/issues/41#c1"}' > "$FIX/comment.json"
 echo '{"number":101,"title":"feat: a","user":{"login":"alice"}}' > "$FIX/pr101.json"
@@ -261,11 +264,20 @@ check "red: a run on another branch opens nothing" 0 'not dev' red CIRCLE_BRANCH
 not_logged "nothing sent to GitHub issues" "issues"
 
 # --- green: note it on the open issue; never opens or closes one.
-routes "GET /issues/41/comments comments-none.json" "GET issues?state=open issues-open.json" "POST /repos/coasys/ad4m/issues/41/comments comment.json"
-check "green: open issue gets a comment" 0 '^commented on #41' green
+# The issue says red at $OLD; this run is on $RED.
+routes "GET /issues/41/comments comments-none.json" "GET issues?state=open issues-open.json" \
+  "GET /repos/coasys/ad4m/compare/$OLD...$RED compare-ahead.json" "POST /repos/coasys/ad4m/issues/41/comments comment.json"
+check "green: a commit newer than the red one comments" 0 '^commented on #41' green
 logged "green comment" "Green again at $RED"
 logged "green marker" "<!-- dev-tier: green $RED -->"
 not_logged "does not close" "PATCH"
+routes "GET /issues/41/comments comments-none.json" "GET issues?state=open issues-open.json" \
+  "GET /repos/coasys/ad4m/compare/$OLD...$RED compare-behind.json" "POST /repos/coasys/ad4m/issues/41/comments comment.json"
+check "green: a re-run of a commit older than the red one: no comment" 0 "^no comment: ${RED:0:12} is not newer than the red ${OLD:0:12} \(GitHub: behind\)" green
+not_logged "no POST" "^POST"
+routes "GET /issues/41/comments comments-none.json" "GET issues?state=open issues-open.json" "POST /repos/coasys/ad4m/issues/41/comments comment.json"
+check "green: compare fails: no comment" 0 "^no comment: could not compare" green
+not_logged "no POST" "^POST"
 routes "GET /issues/41/comments comments-green.json" "GET issues?state=open issues-open.json" "POST /repos/coasys/ad4m/issues/41/comments comment.json"
 check "green: already noted green: no comment" 0 '^no comment: #41 already says green' green
 not_logged "no POST" "^POST"

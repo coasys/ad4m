@@ -8,7 +8,8 @@ PRs. They run with `integration-tests-sfu-e2e` in the 2-hourly dev tier
 has moved or the last run on its head was red. They build their own binaries
 (that pipeline has no `build` job). A red job there (a red build too) opens the
 GitHub issue `dev red: <job>` with the PRs merged since the tier's last green
-commit, and comments on it only for a new red commit or a change of state
+commit, and comments on it only for a new red commit or a change of state (a
+green counts only from the red commit or a newer one, by GitHub's compare)
 (`.circleci/scripts/dev-tier.sh`; the same `moved` check lets `llm-e2e` skip a
 commit it already passed). To run one on a PR, run its script locally.
 The CI step "Test paths-changed.sh and dev-tier.sh" runs both scripts' tests.
