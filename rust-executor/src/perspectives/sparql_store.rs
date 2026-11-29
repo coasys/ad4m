@@ -2359,6 +2359,19 @@ impl SparqlStore {
             .collect()
     }
 
+    /// Every link the mount ledger marks for `lang`, read through the mark
+    /// (one query; no scan of the perspective's other links).
+    pub(crate) fn mount_marked_links(
+        &self,
+        lang: &str,
+    ) -> Result<Vec<DecoratedLinkExpression>, Error> {
+        let owner = Literal::new_simple_literal(lang);
+        self.query_decorated_links(
+            &EvalStop::none(),
+            &decorated_links_query(&format!("?reifier <{ONT_MOUNTED_BY}> {owner} ."), "true"),
+        )
+    }
+
     /// Every language whose mount ledger marks at least one link, sorted.
     pub(crate) fn mounted_languages(&self) -> Result<Vec<String>, Error> {
         let mut langs: Vec<String> = self

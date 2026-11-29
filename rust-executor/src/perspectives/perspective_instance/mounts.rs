@@ -66,6 +66,30 @@ pub(crate) fn set_mount_resync_interval_for_test(interval: Duration) {
     MOUNT_RESYNC_INTERVAL_MS.store(interval.as_millis() as u64, Ordering::Relaxed);
 }
 
+/// Test probe: how many times the engine read mirror links from the store
+/// (review finding 1: an unchanged resync reads none).
+#[cfg(test)]
+pub(crate) static MIRROR_READS: AtomicU64 = AtomicU64::new(0);
+
+/// A digest of a record's wanted links, independent of their order.
+fn digest_of(links: &[Link]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut keys: Vec<(&str, &str, &str)> = links
+        .iter()
+        .map(|l| {
+            (
+                l.source.as_str(),
+                l.predicate.as_deref().unwrap_or(""),
+                l.target.as_str(),
+            )
+        })
+        .collect();
+    keys.sort_unstable();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    keys.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// One snapshot or delta record, expanded into the links it wants under
 /// `source` and not written yet.
 struct StagedRecord {
@@ -362,19 +386,18 @@ impl PerspectiveInstance {
         Ok(overflowed)
     }
 
-    /// Remove every link the mount wrote under `<lang>://` (records and
-    /// bookkeeping).
+    /// Remove every link the mount wrote under `<lang>://`, read through the
+    /// ledger mark.
     async fn remove_written_under(&mut self, lang_address: &str) -> Result<(), AnyError> {
-        let prefix = format!("{lang_address}://");
-        let written = self.mount_written(lang_address)?;
         let doomed: Vec<LinkExpression> = self
-            .get_links(&LinkQuery::default())
+            .owned_links(lang_address)
             .await?
             .into_iter()
-            .filter(|l| l.data.source.starts_with(&prefix) && written.contains(l))
             .map(LinkExpression::from)
             .collect();
-        self.remove_links(doomed, None).await?;
+        if !doomed.is_empty() {
+            self.remove_links(doomed, None).await?;
+        }
         Ok(())
     }
 
@@ -543,12 +566,15 @@ impl PerspectiveInstance {
         (staged, skipped)
     }
 
-    /// Write a snapshot taken at `seq` (its `records` staged): diff each
-    /// record, then sweep every record the snapshot no longer lists. Runs
-    /// under the mount's apply lock (`slot`). A snapshot older than the
-    /// last one applied writes nothing, and a record a delta newer than
-    /// this snapshot wrote keeps the delta's state: the snapshot may have
-    /// been read before the change.
+    /// Write a snapshot taken at `seq` (its `records` staged), under the
+    /// mount's apply lock (`slot`). A record whose links have the digest it
+    /// last wrote is left alone with no store read; the others are diffed
+    /// (`write_record`). An address that left the snapshot is swept: on the
+    /// first snapshot of a slot every marked link not in the snapshot (read
+    /// through the ledger mark), afterwards only the addresses the slot knows
+    /// (review finding 1). A snapshot older than the last one applied writes
+    /// nothing, and a record a delta newer than this snapshot wrote keeps the
+    /// delta's state: the snapshot may have been read before the change.
     async fn write_snapshot(
         &mut self,
         lang_address: &str,
@@ -562,45 +588,80 @@ impl PerspectiveInstance {
         }
         let mut report = MountSyncReport::default();
         // A skipped record keeps its last mirrored version: the sweep below
-        // leaves its source alone.
-        let mut wanted_sources: HashSet<String> = skipped
-            .iter()
-            .map(|s| format!("{lang_address}://{}", s.address))
-            .collect();
+        // leaves it alone.
+        let mut wanted: HashSet<String> = skipped.iter().map(|s| s.address.clone()).collect();
         report.skipped = skipped;
-        // The ledger is read once per snapshot; `write_record` adds what it
-        // writes.
-        let mut written = self.mount_written(lang_address)?;
+        let first = slot.digests.is_empty();
+        // The ledger is read at most once per snapshot, and only when a
+        // record changed; `write_record` adds what it writes.
+        let mut written: Option<MountWritten> = None;
         for record in records {
-            wanted_sources.insert(record.source.clone());
+            wanted.insert(record.address.clone());
             if slot.newer_than_snapshot(&record.address, seq) {
                 continue;
             }
-            let r = self
-                .write_record(lang_address, &mut written, record)
-                .await?;
+            let digest = digest_of(&record.links);
+            if slot.digests.get(&record.address) == Some(&digest) {
+                continue;
+            }
+            let address = record.address.clone();
+            let ledger = match written.as_mut() {
+                Some(w) => w,
+                None => written.insert(self.mount_written(lang_address)?),
+            };
+            let r = self.write_record(lang_address, ledger, record).await?;
+            slot.digests.insert(address, digest);
             report.added += r.added;
             report.removed += r.removed;
         }
 
-        // A mounted address missing from the snapshot is removed — all the
-        // links the mount owns under that source.
         let prefix = format!("{lang_address}://");
-        let doomed: Vec<LinkExpression> = self
-            .owned_links(lang_address, &written)
-            .await?
-            .into_iter()
-            .filter(|l| {
-                !wanted_sources.contains(&l.data.source)
-                    && !l
-                        .data
+        let keep =
+            |address: &str| wanted.contains(address) || slot.newer_than_snapshot(address, seq);
+        let doomed: Vec<LinkExpression> = if first {
+            self.owned_links(lang_address)
+                .await?
+                .into_iter()
+                .filter(|l| {
+                    !l.data
                         .source
                         .strip_prefix(&prefix)
-                        .is_some_and(|address| slot.newer_than_snapshot(address, seq))
-            })
-            .map(LinkExpression::from)
-            .collect();
-        report.removed += self.remove_links(doomed, None).await?.len();
+                        .is_some_and(|address| keep(address))
+                })
+                .map(LinkExpression::from)
+                .collect()
+        } else {
+            let gone: Vec<String> = slot
+                .digests
+                .keys()
+                .filter(|address| !keep(address))
+                .cloned()
+                .collect();
+            let mut doomed = Vec::new();
+            for address in &gone {
+                slot.digests.remove(address);
+                let ledger = match written.as_mut() {
+                    Some(w) => w,
+                    None => written.insert(self.mount_written(lang_address)?),
+                };
+                #[cfg(test)]
+                MIRROR_READS.fetch_add(1, Ordering::SeqCst);
+                doomed.extend(
+                    self.get_links(&LinkQuery {
+                        source: Some(format!("{prefix}{address}")),
+                        ..Default::default()
+                    })
+                    .await?
+                    .into_iter()
+                    .filter(|l| ledger.contains(l))
+                    .map(LinkExpression::from),
+                );
+            }
+            doomed
+        };
+        if !doomed.is_empty() {
+            report.removed += self.remove_links(doomed, None).await?.len();
+        }
         slot.snapshot_applied(seq);
         Ok(report)
     }
@@ -709,10 +770,12 @@ impl PerspectiveInstance {
                 continue;
             }
             let address = record.address.clone();
+            let digest = digest_of(&record.links);
             let r = self
                 .write_record(lang_address, &mut written, record)
                 .await?;
             slot.delta_applied(&address, seq);
+            slot.digests.insert(address, digest);
             report.added += r.added;
             report.removed += r.removed;
         }
@@ -721,6 +784,9 @@ impl PerspectiveInstance {
                 continue;
             }
             slot.delta_applied(address, seq);
+            slot.digests.remove(address);
+            #[cfg(test)]
+            MIRROR_READS.fetch_add(1, Ordering::SeqCst);
             let doomed: Vec<LinkExpression> = self
                 .get_links(&LinkQuery {
                     source: Some(format!("{lang_address}://{address}")),
@@ -1068,19 +1134,23 @@ impl PerspectiveInstance {
         Ok(())
     }
 
-    /// Every record link the mount wrote under `<lang>://` — the data it
-    /// owns; bookkeeping links are not part of the sweep.
+    /// Every record link the mount wrote under `<lang>://`, read through the
+    /// ledger mark (review finding 1: no scan of the perspective's links).
     async fn owned_links(
         &self,
         lang_address: &str,
-        written: &MountWritten,
     ) -> Result<Vec<DecoratedLinkExpression>, AnyError> {
+        #[cfg(test)]
+        MIRROR_READS.fetch_add(1, Ordering::SeqCst);
         let prefix = format!("{lang_address}://");
         Ok(self
-            .get_links(&LinkQuery::default())
-            .await?
+            .sparql_store
+            .mount_marked_links(lang_address)?
             .into_iter()
-            .filter(|l| written.contains(l) && l.data.source.starts_with(&prefix))
+            .filter(|l| {
+                l.status == Some(crate::types::LinkStatus::Local)
+                    && l.data.source.starts_with(&prefix)
+            })
             .collect())
     }
 
@@ -1106,6 +1176,8 @@ impl PerspectiveInstance {
             .map(|l| (l.predicate.clone(), l.target.clone()))
             .collect();
 
+        #[cfg(test)]
+        MIRROR_READS.fetch_add(1, Ordering::SeqCst);
         let current = self
             .get_links(&LinkQuery {
                 source: Some(source.clone()),

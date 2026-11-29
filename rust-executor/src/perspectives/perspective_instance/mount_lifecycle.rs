@@ -73,6 +73,11 @@ pub(crate) struct MountSlot {
     /// dropped and one sync runs after activation.
     pub(crate) queued: Vec<(MountDelta, u64)>,
     pub(crate) queue_overflowed: bool,
+    /// Per record address, a digest of the links it last wrote (review
+    /// finding 1): a resync rewrites only records whose digest changed and
+    /// sweeps only addresses that left the snapshot, so an unchanged
+    /// snapshot reads and writes nothing.
+    pub(crate) digests: HashMap<String, u64>,
 }
 
 /// How many deltas a `Mounting` slot keeps (review finding 5).
@@ -160,6 +165,7 @@ impl MountLifecycles {
                     note: None,
                     queued: Vec::new(),
                     queue_overflowed: false,
+                    digests: HashMap::new(),
                 }))
             })
             .clone();
@@ -205,6 +211,7 @@ impl MountLifecycles {
         slot.note = None;
         slot.queued.clear();
         slot.queue_overflowed = false;
+        slot.digests.clear();
         slot.last_snapshot = 0;
         slot.seen.clear();
         slot.generation = self.generations.fetch_add(1, Ordering::SeqCst) + 1;
