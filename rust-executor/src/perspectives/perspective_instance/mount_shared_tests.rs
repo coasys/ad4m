@@ -99,3 +99,108 @@ async fn mount_shapes_are_signed_by_the_caller() {
     );
     assert_eq!(index[0].status, Some(LinkStatus::Shared));
 }
+
+// --- Step 2: the shared mount entry (design §2.2-2.6) ------------------------
+
+/// Every `ad4m://dna -[ad4m://mount]->` link in the store.
+async fn entry_links(p: &PerspectiveInstance) -> Vec<DecoratedLinkExpression> {
+    p.get_links(&LinkQuery {
+        source: Some(super::mount_entry::MOUNT_ENTRY_SOURCE.to_string()),
+        predicate: Some(super::mount_entry::MOUNT_ENTRY_PREDICATE.to_string()),
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+}
+
+/// A mount writes one Shared entry, signed by the agent that mounts, that
+/// names the purpose, the language, the shapes version and the classes.
+#[tokio::test]
+async fn a_mount_writes_a_shared_entry_with_its_shapes() {
+    let lang = load_mount_test_language().await;
+    let (mut p, _shapes, _ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let email = format!("entry-{}@example.org", uuid::Uuid::new_v4().simple());
+    let alice_did = crate::test_utils::create_test_user(&email);
+    p.persisted.update(|h| h.add_owner(&alice_did)).await;
+    let alice = AgentContext::managed(alice_did.clone());
+
+    p.mount_purpose_by(&lang, Some("tasks"), &alice)
+        .await
+        .unwrap();
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+
+    let links = entry_links(&p).await;
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert_eq!(links[0].author, alice_did);
+    assert_eq!(links[0].status, Some(LinkStatus::Shared));
+    let entry = super::mount_entry::SharedMount::from_link(&links[0].data).unwrap();
+    assert_eq!(entry.purpose, "tasks");
+    assert_eq!(entry.language.as_deref(), Some(lang.as_str()));
+    assert_eq!(entry.shapes_version.as_deref(), Some("2"));
+    assert_eq!(entry.classes, vec!["mounttest://MountThing".to_string()]);
+    // The shapes are there, by the same author.
+    let index = class_index(&p, "mounttest://MountThing").await;
+    assert_eq!(index[0].author, alice_did);
+}
+
+/// A refused mount writes no entry (the shapes and the entry are one diff).
+#[tokio::test]
+async fn a_refused_mount_writes_no_entry() {
+    let lang = load_mount_test_language().await;
+    interact(
+        &format!("{lang}://project"),
+        "setShapes",
+        json!({"shapes": [{"name": "Wrong", "target": "mounttest://MountThing"}]}),
+    )
+    .await
+    .unwrap();
+    let (mut p, _shapes, _ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    p.mount(&lang).await.unwrap_err();
+    assert!(entry_links(&p).await.is_empty());
+}
+
+/// `perspective.mounts` lists each purpose in force with its language,
+/// shapes version, classes, phase, author and time. Without a purpose the
+/// mount uses the language's name, or its address when it has none.
+#[tokio::test]
+async fn mounts_lists_the_purposes_in_force() {
+    let lang = load_mount_test_language().await;
+    let (mut p, _ctx) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+
+    let list = p.mount_list().await.unwrap();
+    assert_eq!(list.len(), 1, "{list:?}");
+    let info = &list[0];
+    assert!(!info.purpose.is_empty());
+    assert_eq!(info.language, lang);
+    assert_eq!(info.shapes_version.as_deref(), Some("2"));
+    assert_eq!(info.classes, vec!["mounttest://MountThing".to_string()]);
+    assert_eq!(
+        info.phase,
+        crate::languages::mount_types::MountState::Active
+    );
+    assert_eq!(
+        info.author,
+        crate::agent::did_for_context(&AgentContext::main_agent()).unwrap()
+    );
+}
+
+/// H1: only an owner of the perspective may change its mounts.
+#[tokio::test]
+async fn a_caller_who_is_not_an_owner_may_not_mount() {
+    let lang = load_mount_test_language().await;
+    let (mut p, _shapes, _ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let email = format!("stranger-{}@example.org", uuid::Uuid::new_v4().simple());
+    let stranger = AgentContext::managed(crate::test_utils::create_test_user(&email));
+
+    let error = p
+        .mount_purpose_by(&lang, Some("tasks"), &stranger)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("owner"), "{error}");
+    assert!(entry_links(&p).await.is_empty());
+    assert!(class_index(&p, "mounttest://MountThing").await.is_empty());
+}
