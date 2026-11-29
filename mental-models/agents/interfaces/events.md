@@ -1,6 +1,6 @@
 # Events
 
-An **event** is a typed JSON message (`{ type, …payload }`, no `id`) that the executor pushes on a client's RPC socket. Executor code publishes each change as an `Event` that names its topic, its **audience** (some DIDs, everyone, or the operator) and the capability a receiver needs. Each socket's event stream delivers the events that its session may receive, and only the event types in its **event interest**, which the client sets with `events.watch`.
+An **event** is a typed JSON message (`{ type, …payload }`, no `id`) that the executor pushes on a client's RPC socket. Executor code publishes each change as an `Event` that names its topic, its **audience** (some DIDs, everyone, the operator, or the operator on this machine) and the capability a receiver needs. Each socket's event stream delivers the events that its session may receive, and only the event types in its **event interest**, which the client sets with `events.watch`.
 
 **Why:** A change (a link write, a sync-state change, a call roster) must reach every interested client, and the writer must not need to know who listens. The publisher holds the data, so it names the audience, and a socket only compares. One executor serves several agents and apps whose events must not mix. The capability check gives a session no event whose data the matching RPC method would refuse it. `events.watch` keeps a client from receiving traffic it never asked for.
 
@@ -35,11 +35,12 @@ socket: /api/v1/ws (the only event socket)
 | `ai-session-changed` | the session's owner |
 | `ai-endpoint-status` | the main agent |
 | `ai-local-progress`, `config-changed` | the operator |
-| `identity-fork` | the local agents that speak for the identity ([Person identity](../identity/person-identity.md)) |
+| `identity-fork` | the local agents that speak for the identity ([Person identity](../identity/person-identity/README.md)) |
+| `link-ticket`, `inbox-message` ([Person identity](../identity/person-identity/README.md)) | the operator on this machine, and the custody service |
 | `model-status`, other exceptions | everyone |
 
-1. Only an authenticated session (operator or a grant) gets a stream. An anonymous socket gets none.
-2. `Session::may_receive`: a DID audience matches the DID that the session acts as (`acts_as_did`). The operator acts as the main agent, so it gets the main agent's events, not other agents'. The session must also hold the event's capability: the one that the RPC method for the same data checks (`Topic::capability`). A per-perspective event needs the query capability on its perspective, a signal neighbourhood READ on it.
+1. Only an authenticated session (operator, custody service or a grant) gets a stream. An anonymous socket gets none.
+2. `Session::may_receive`: a DID audience matches the DID that the session acts as (`acts_as_did`). The operator acts as the main agent, so it gets the main agent's events, not other agents'. The session must also hold the event's capability: the one that the RPC method for the same data checks (`Topic::capability`). A per-perspective event needs the query capability on its perspective, a signal neighbourhood READ on it. A custody session gets only the events for the operator on this machine, and needs no capability for them.
 3. `events.watch` replaces the socket's interest; `events.unwatch` clears it. Some event types carry `perspectiveUuid` (`EventSpec.scoped`). For those, a list of UUIDs narrows the interest to those perspectives.
 4. A socket that falls more than 10 000 events behind loses them. It then gets `{ "type": "query-subscription-update", "lagged": true }`, and the client resyncs its live queries. Other lost events are only logged.
 5. `event_specs()` names every event and its payload type, keyed by `Topic`. A unit test writes them to the SDK's `Events.ts`.
