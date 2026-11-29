@@ -26,12 +26,14 @@ Rules:
   method a bot should call means adding it to `reach` and to the matrix walk's lists.
 - **An event is a read.** `events.watch` passes the grant (`admit_watch`), and each event of
   a perspective a bot's socket gets passes `delivery` again, as the grant and the owner's log
-  are then: paused, expired, narrowed or a key scope without `read` withholds it — and ends
-  the bot's live queries on that perspective with a `subscription-ended` control event to
-  the connection (`{subscriptionIds, perspectiveUuid, reason}`; the withheld result is
-  never sent); revoking the bot or its key ends the stream. A grant change (`bot.setGrant`,
-  pause, narrowing) and a key-scope expiry end the bot's live queries on the affected
-  perspectives promptly through the same event, so no query work keeps running for it
+  are then: paused, expired, narrowed or a key scope without `read` withholds it. A withheld
+  live-query update (an event that carries a connection) also ends the bot's live queries on
+  that perspective on that connection, with a `subscription-ended` control event to it
+  (`{subscriptionIds, perspectiveUuid, reason}`; the withheld result is never sent); other
+  withheld events are only dropped. `subscription-ended` itself skips `delivery`. Revoking the bot or its key ends the stream. Any grant
+  change (`bot.setGrant`, a widening or a resume too) and a key-scope expiry end the bot's
+  live queries on the affected perspectives promptly through the same event, so no query work
+  of the old grant or an expired key keeps running
   (`end_agent_subscriptions`; the key-expiry path is the key session re-check). The SDK's
   `LiveQuery` stops on `subscription-ended`, reports `{state: 'ended', reason}` and
   resubscribes only when its owner calls `resubscribe` — no automatic polling. Revoking the
@@ -47,8 +49,10 @@ Rules:
   (`CheckedLink::by_bot`, stored as the reifier's `ad4m://ontology/byBot`), so a reader can
   tell the person's own links from their bot's. In a flow's authority checks a bot never
   acts as its owner: its links count under the bot's own `did:key` only.
-- **Only dispatch records** (`record: true`); `HandlerMap::admit` (MCP's pre-check) does not.
-  A refusal by the bot check is logged at once; an admitted write or join gets one entry
+- **Who records:** `dispatch` (`record: true`) and `admit_watch` (a refused `events.watch`).
+  `HandlerMap::admit` (a check without the call, as MCP's pre-check) records nothing, nor does
+  MCP's refusal of a tool outside `BOT_MCP_TOOLS`. An allowed read or own-session call gets no
+  entry. A refusal by the bot check is logged at once; an admitted write or join gets one entry
   (`log::Pending`): the attempt writes `started` before the call runs — a call that cannot
   write its attempt is refused `503 log-unavailable` and never runs — and the same row
   settles with the answer: `allowed`, `failed:<status>` when the method's guard or handler

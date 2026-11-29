@@ -202,8 +202,9 @@ impl PerspectiveInstance {
 
     /// End every subscription `subscriber` (a managed agent's DID) opened on this
     /// perspective, telling each connection that held one with `subscription-ended`
-    /// (`reason`): its grant paused, narrowed or expired, so no query work keeps running
-    /// for it. Returns how many ended.
+    /// (`reason`). Called when `bot.setGrant` changes a bot's grant (any change, a widening
+    /// or a resume too) and when the key re-check finds its key expired. Returns how many
+    /// ended.
     pub(crate) async fn end_agent_subscriptions(&self, subscriber: &str, reason: &str) -> usize {
         self.end_subscriptions_where(|_, q| q.subscriber.as_deref() == Some(subscriber), reason)
             .await

@@ -80,7 +80,8 @@ map.method::<AiIdParams, bool>("ai.removeTask", remove_task)
 (400) → for a session on a bot's agent, the bot's grant (`bots::admit`: 403 `bot-grant`,
 `bot-paused`, `not-in-can`, ...; see `src/bots/AGENTS.md`) → the guard's capability (403) →
 the guard's rule (403, or 404 for a resource) → the handler. `HandlerMap::admit` runs the
-steps before the handler alone; only `dispatch` writes the bot's activity log.
+steps before the handler alone and writes nothing to the bot's activity log; `dispatch`
+writes it, and so does `bots::admit_watch` (a refused `events.watch`).
 
 | Guard | Rule after the capability |
 |---|---|
