@@ -151,3 +151,38 @@ async fn a_mount_needs_the_caller_to_be_the_single_owner() {
         }
     }
 }
+
+/// Finding 4: `perspective.unmount` goes through the same gate as
+/// `perspective.mount` (hook H1: the caller must own the perspective), and
+/// `perspective.syncMount` needs the caller to be its owner. An app acting
+/// as the main agent on Alice's perspective can do neither; Alice can.
+#[tokio::test]
+async fn unmount_and_sync_mount_refuse_a_caller_who_is_not_an_owner() {
+    let lang = load_mount_test_language().await;
+    let alice_did = crate::test_utils::create_test_user("aliceunmountgate@mount.test");
+    let alice = alice_did.as_str();
+    let as_alice = || RequestContext::user_for_test(alice, update_everywhere());
+    let as_main = || RequestContext::app_for_test(update_everywhere());
+    let p = registered_perspective(&[]).await;
+    let perspective = crate::perspectives::get_perspective(&p.0).unwrap();
+    perspective.persisted.update(|h| h.add_owner(alice)).await;
+    let params = json!({ "uuid": p.0, "languageAddress": lang });
+    call_as(as_alice(), "perspective.mount", params.clone())
+        .await
+        .unwrap();
+
+    for method in ["perspective.unmount", "perspective.syncMount"] {
+        let refused = call_as(as_main(), method, params.clone()).await;
+        assert!(refused.is_err(), "{method} by a non-owner went through");
+    }
+    assert_eq!(perspective.mounts().await.unwrap(), vec![lang.clone()]);
+
+    call_as(as_alice(), "perspective.syncMount", params.clone())
+        .await
+        .unwrap();
+    call_as(as_alice(), "perspective.unmount", params.clone())
+        .await
+        .unwrap();
+    assert!(perspective.mounts().await.unwrap().is_empty());
+    crate::perspectives::unregister_mount(&lang, &p.0);
+}

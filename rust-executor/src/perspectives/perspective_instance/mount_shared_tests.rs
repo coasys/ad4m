@@ -167,7 +167,7 @@ async fn a_refused_mount_writes_no_entry() {
 #[tokio::test]
 async fn mounts_lists_the_purposes_in_force() {
     let lang = load_mount_test_language().await;
-    let (mut p, _ctx) = mounted(&lang).await;
+    let (p, _ctx) = mounted(&lang).await;
     crate::perspectives::unregister_mount(&lang, &p.uuid);
 
     let list = p.mount_list().await.unwrap();
@@ -438,4 +438,113 @@ fn the_untrusted_install_refusal_names_the_author() {
         Some("did:key:z6MkAuthor")
     );
     assert_eq!(super::mounts::untrusted_author("timeout"), None);
+}
+
+// --- Step 4: findings 2 and 5 (findings 4 and 6: mount_ws_tests, mount_init) --
+
+/// Finding 2: one bad record does not freeze the mirror. The others are
+/// written; the bad one is skipped and reported.
+#[tokio::test]
+async fn a_bad_record_is_skipped_and_the_others_are_written() {
+    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "a"})).await;
+    interact(
+        &format!("{lang}://project"),
+        "setSnapshotFault",
+        json!({"extra": [{"class": "NoSuchClass", "address": "bad", "data": {}}]}),
+    )
+    .await
+    .unwrap();
+    let (mut p, _ctx) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    assert_eq!(things(&p).await.len(), 1);
+
+    let report = p.sync_mount(&lang).await.unwrap();
+    assert_eq!(report.skipped.len(), 1, "{report:?}");
+    assert_eq!(report.skipped[0].address, "bad");
+    assert_eq!(report.skipped[0].class, "NoSuchClass");
+    assert!(
+        report.skipped[0].reason.contains("NoSuchClass"),
+        "{report:?}"
+    );
+}
+
+/// Finding 2: a skipped record keeps its last good mirror version; the
+/// sweep does not remove it.
+#[tokio::test]
+async fn a_skipped_record_keeps_its_last_good_version() {
+    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "a"})).await;
+    create(&lang, json!({"title": "b"})).await;
+    let (mut p, _ctx) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    assert_eq!(things(&p).await.len(), 2);
+
+    // t2 turns bad in the language: its record names no class it holds.
+    interact(
+        &format!("{lang}://project"),
+        "outsideRemove",
+        json!({"address": "t2"}),
+    )
+    .await
+    .unwrap();
+    interact(
+        &format!("{lang}://project"),
+        "setSnapshotFault",
+        json!({"extra": [{"class": "NoSuchClass", "address": "t2", "data": {}}]}),
+    )
+    .await
+    .unwrap();
+    let report = p.sync_mount(&lang).await.unwrap();
+
+    assert_eq!(report.skipped.len(), 1, "{report:?}");
+    let instances = things(&p).await;
+    assert_eq!(
+        instances.len(),
+        2,
+        "the skipped record lost its mirror: {instances:?}"
+    );
+}
+
+/// Finding 5: a delta that arrives while the mount is `Mounting` is queued
+/// and applied right after the first snapshot, without waiting a tick.
+#[tokio::test]
+async fn a_delta_during_mounting_is_visible_right_after_activation() {
+    use super::mount_gates::{gates, MountPoint};
+    use crate::languages::mount_types::{MountDelta, MountEntry};
+    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "a"})).await;
+    let (p, _shapes, _ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    crate::perspectives::register_perspective(p.uuid.clone(), p.clone());
+
+    let gate = gates::arm(&lang, MountPoint::InitialSnapshotFetched);
+    let mut mounting = p.clone();
+    let l = lang.clone();
+    let mount = tokio::spawn(async move { mounting.mount(&l).await });
+    gate.arrived().await;
+    crate::perspectives::handle_mount_delta_from_language_impl(
+        MountDelta {
+            address: Some("t1".to_string()),
+            changed: vec![MountEntry {
+                r#class: "MountThing".to_string(),
+                address: "t1".to_string(),
+                data: json!({"title": "pushed"}),
+            }],
+            removed: vec![],
+        },
+        lang.clone(),
+        AgentContext::main_agent(),
+    )
+    .await;
+    gate.release();
+    mount.await.unwrap().unwrap();
+
+    let instances = things(&p).await;
+    crate::perspectives::remove_perspective(&p.uuid).await;
+    assert_eq!(instances.len(), 1, "{instances:?}");
+    assert_eq!(
+        instances[0]["title"], "pushed",
+        "the queued delta was dropped"
+    );
 }
