@@ -6,7 +6,7 @@ A **grant** (`LiveGrant`, table `grants`) is the executor's record behind a toke
 2. The agent's owner approves, possibly with fewer capabilities, and receives a six-digit code (`agent.permitCapability`).
 3. The app trades the request id and the code for the JWT (`agent.generateJwt`). This mints the grant.
 
-Grants are the one allowlist of tokens: a token opens a session only while its grant exists, is active and has not expired ([Sessions](sessions.md)). A password or email-code login mints an auto-approved grant on the user's managed agent the same way ([Managed agents](../executor/managed-agents.md)). A key login mints a grant that is bound to the device key and can carry the operator role ([Key login](../identity/key-login.md)).
+Grants are the one allowlist of tokens: a token opens a session only while its grant exists, is active and has not expired ([Sessions](sessions.md)). A password or email-code login mints an auto-approved grant on the user's managed agent the same way ([Managed agents](../executor/managed-agents.md)). A key login mints a grant that is bound to the device key and can carry the operator role ([Key login](../identity/key-login.md)). `bot.createAgent` mints an approved grant on the bot's agent ([Bots](../identity/person-identity/bots/README.md)).
 
 **Why:** The code shown to the person ties the token to the app that asked, even when the app runs on another device. A signed token alone opens nothing, so revoking or removing its grant ends the token at once. The app name and domain are whatever the caller declares, so a request never approves itself.
 

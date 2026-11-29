@@ -105,7 +105,9 @@ causes no side effect.
   (in the MCP matrix tests) runs each of them as every matrix caller; a new perspective tool
   without an RPC method goes into its `perspective_tools()` list.
 - `auth_status` reports the same resolved session (principal, did, capabilities,
-  or the `AuthError`), so `authenticated` is true exactly when a tool call passes.
+  or the `AuthError`), so `authenticated` is true exactly when `call_tool`'s session
+  check passes. A tool's own check can still refuse the call, and so can a bot's
+  tool list and grant (above).
 
 ## Tool files (`tools/`)
 

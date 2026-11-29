@@ -20,7 +20,7 @@ Built-in sets:
 |---|---|---|
 | `ALL_CAPABILITY` | operator | `{*, [*], [*]}` |
 | `anonymous_capabilities()` | no token | `agent/AUTHENTICATE`, `runtime.user_management/READ` on pointer `enabled`; plus `CREATE`, `LOGIN`, `VERIFY` on user management when multi-user mode is on |
-| `get_user_default_capabilities()` | every password or email-code login; a key login on an agent whose app asks for none | agent read/create/update/sign/subscribe, expressions, languages, perspectives `*`, neighbourhoods, runtime social features, hosting, AI read/create/prompt/transcribe; `agent/PERMIT`, for requests on the user's own agent; not `user_management/READ` or `runtime/QUIT` |
+| `get_user_default_capabilities()` | every password or email-code login; a key login on an agent whose app asks for none; the token of a [bot](../identity/person-identity/bots/README.md) | agent read/create/update/sign/subscribe, expressions, languages, perspectives `*`, neighbourhoods, runtime social features, hosting, AI read/create/prompt/transcribe; `agent/PERMIT`, for requests on the user's own agent; not `user_management/READ` or `runtime/QUIT` |
 | the app's request | an approved app | what the approver approved, within the approver's own and, on a managed agent, within that user's |
 | an approved app that asked for none | — | `agent/AUTHENTICATE` only |
 

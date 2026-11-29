@@ -26,7 +26,7 @@ Refusal at the door, by transport:
 | RPC WebSocket `/api/v1/ws` | `?token=` | close 1013 | close 1008 |
 | REST, OpenAI-compatible `/v1` | `Authorization: Bearer`, or `?token=` | HTTP 503 | HTTP 401 |
 
-On the RPC WebSocket, the inline control messages `events.watch`, `events.unwatch` and `request.cancel` are answered before `Session::check()` runs. They read or change only the connection's own state. Every delivered event runs the check again.
+On the RPC WebSocket, the inline control messages `events.watch`, `events.unwatch` and `request.cancel` are answered before `Session::check()` runs. They read or change only the connection's own state. A bot's `events.watch` first passes its [bot grant](../identity/person-identity/bots/grant.md) check, and a refusal goes to its [activity log](../identity/person-identity/bots/activity-log.md). Every delivered event runs the session check again.
 
 `Session` fields:
 
@@ -42,7 +42,7 @@ On the RPC WebSocket, the inline control messages `events.watch`, `events.unwatc
 
 `is_operator_on_this_machine()` (the operator on a loopback listener, not from a key login) is the one test of a `.local_only()` method for every caller but the custody service, whose method list takes its place ([Access checks](checks.md)).
 
-The request context (`RequestContext`) wraps one `Arc<Session>`, a per-request cancel token, the RPC connection id and the caller's address. It carries no token. Interpretation hands the caller's `Session` to its in-process MCP client, or an in-process session for a pass without a caller.
+The request context (`RequestContext`) wraps one `Arc<Session>`, a per-request cancel token, the RPC connection id, the call's reason (`meta.reason`, for a [bot](../identity/person-identity/bots/README.md)) and the caller's address. It carries no token. Interpretation hands the caller's `Session` to its in-process MCP client, or an in-process session for a pass without a caller.
 
 Revocation: `Session::check()` asks the session's grant (`LiveGrant::holds`: not revoked or removed, not expired) on every request and event; it takes no lock and needs no wallet. Revoking or removing the grant also cancels its `ended` token. Each socket of the session watches `Session::ended()` and `Session::over()` (which also completes at the grant's expiry; a renewal moves it) and then closes at once with 1008, also when idle.
 
