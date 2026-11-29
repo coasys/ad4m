@@ -35,8 +35,8 @@ export interface QueryLagged {
  *  the delay before the next one, and `open` once a re-open succeeds after
  *  one failed. Until then the query is not live, even though its last result
  *  is still readable. `ended` when the executor ended the subscription
- *  (`subscription-ended`, `reason` e.g. `not-authorized` — its grant no
- *  longer admits the read): the query holds no subscription and never
+ *  (`subscription-ended`, `reason` e.g. `not-authorized` when a bot's grant
+ *  changed, `bot-expired` when its key expired): the query holds no subscription and never
  *  re-opens on its own; the owner resubscribes with {@link LiveQuery.resubscribe}. */
 export type LiveQueryStatus =
     | { state: 'reopening', error: unknown, retryInMs: number }

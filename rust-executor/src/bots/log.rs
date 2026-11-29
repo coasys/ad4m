@@ -1,6 +1,8 @@
-//! The bot activity log: every write and join a bot made and every call refused, with the
-//! reason the bot gave. Bounded twice: [`KEEP_PER_BOT`] entries per bot (the oldest go on
-//! insert) and [`MAX_AGE`] (an hourly sweep). Revoking a bot keeps its log.
+//! The bot activity log: every write and join the bot check let through and every call it
+//! refused at dispatch or at `events.watch`, with the reason the bot gave. Allowed reads and
+//! own-session calls are not kept, nor are MCP's own refusals (its pre-check, a tool a bot
+//! may not call). Bounded twice: [`KEEP_PER_BOT`] entries per bot (the oldest go on insert)
+//! and [`MAX_AGE`] (an hourly sweep). Revoking a bot keeps its log.
 
 use std::time::Duration;
 

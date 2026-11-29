@@ -1233,9 +1233,10 @@ pub struct QuerySubscriptionUpdate {
 }
 
 /// `subscription-ended`: the executor ended these live query subscriptions on the
-/// connection that opened them (its grant no longer admits the read — e.g.
-/// `not-authorized`, `bot-paused`, `bot-expired`). Never a content event: the withheld
-/// update is not sent. The client resubscribes for a fresh baseline.
+/// connection that opened them. `reason`: `not-authorized` (`bot.setGrant`, on any change,
+/// a widening or a resume too), `bot-expired` (the bot's key expired), or the code that
+/// withheld an update (e.g. `bot-paused`). Never a content event: a withheld update is not
+/// sent. The client resubscribes for a fresh baseline.
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct SubscriptionEndedEvent {
