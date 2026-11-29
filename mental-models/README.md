@@ -66,6 +66,7 @@ Beside agents, languages and perspectives, the executor holds AI, SFU, Holochain
       - [Signing and verification](agents/identity/signing-and-verification.md)
       - [Agent profiles](agents/identity/profiles.md)
       - [Person identity](agents/identity/person-identity.md)
+      - [Key login](agents/identity/key-login.md)
     - [Executor](agents/executor/README.md)
       - [Executor startup](agents/executor/startup.md)
       - [Executor config](agents/executor/config.md)
