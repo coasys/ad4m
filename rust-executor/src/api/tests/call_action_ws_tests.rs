@@ -10,24 +10,14 @@ use crate::agent::capabilities::{perspective_update_capability, EXPRESSION_UPDAT
 use crate::api::tests::support::{admin_ctx, Registered};
 use crate::api::ws_handler::build_handler_map;
 use crate::languages::mount_tests::{interact, load_mount_test_language, mount_thing_shape};
-use crate::perspectives::perspective_instance::SdnaType;
 use crate::types::RequestContext;
 
-/// A registered perspective with `shape` as the SDNA of `MountThing`, by
-/// that name. `registerShapes` would name the class after its target class
-/// IRI instead, as a mount does not.
+/// A registered perspective with `shape` as the SDNA of `MountThing`
+/// (`registerShapes` names it after its target class `mounttest://MountThing`).
 async fn mount_thing_perspective(shape: &str) -> Registered {
     let (mut p, _shapes, ctx) =
         crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
-    p.add_sdna(
-        "MountThing".to_string(),
-        String::new(),
-        SdnaType::SubjectClass,
-        Some(shape.to_string()),
-        &ctx,
-    )
-    .await
-    .unwrap();
+    p.register_shape_json(shape, &ctx).await.unwrap();
     let uuid = p.persisted.load().uuid.clone();
     crate::perspectives::register_perspective(uuid.clone(), p);
     Registered(uuid)

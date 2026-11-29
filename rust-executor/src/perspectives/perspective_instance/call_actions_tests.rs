@@ -30,19 +30,21 @@ async fn thing_shape(lang: &str) -> String {
     shape.to_string()
 }
 
-/// A private perspective with `shape` registered as `class_name`'s SDNA.
+/// A private perspective with `shape` registered through `registerShapes`.
+/// The class name is the last segment of the target class IRI, so
+/// `class_name` must be it (`mounttest://MountThing` → `MountThing`).
 async fn mounted(class_name: &str, shape: String) -> (PerspectiveInstance, AgentContext) {
     let (mut p, _, ctx) =
         crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
-    p.add_sdna(
-        class_name.to_string(),
-        String::new(),
-        SdnaType::SubjectClass,
-        Some(shape),
-        &ctx,
-    )
-    .await
-    .unwrap();
+    let target: Value = serde_json::from_str(&shape).unwrap();
+    assert!(
+        target["target_class"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/{class_name}")),
+        "{class_name} is not the target class name"
+    );
+    p.register_shape_json(&shape, &ctx).await.unwrap();
     (p, ctx)
 }
 
@@ -207,7 +209,7 @@ async fn a_call_inside_a_caller_batch_is_refused() {
 async fn a_constructor_must_return_an_address() {
     let lang = load_mount_test_language().await;
     let mut shape: Value = serde_json::from_str(&thing_shape(&lang).await).unwrap();
-    shape["target_class"] = json!("mounttest://Bad");
+    shape["target_class"] = json!("mounttest://MountBad");
     // `calls` exists on `project` but answers an array, not a delta: no
     // address to name the new instance.
     shape["constructor_actions"] = json!([{
@@ -522,7 +524,7 @@ async fn an_abstract_collection_call_carries_every_member() {
         Link {
             source: base.clone(),
             predicate: Some("rdf://type".to_string()),
-            target: "mounttest://Thing".to_string(),
+            target: "mounttest://MountThing".to_string(),
         },
         LinkStatus::Local,
         None,
@@ -613,7 +615,7 @@ async fn abstract_update_groups_by_concrete_name() {
         Link {
             source: base.clone(),
             predicate: Some("rdf://type".to_string()),
-            target: "mounttest://Thing".to_string(),
+            target: "mounttest://MountThing".to_string(),
         },
         LinkStatus::Local,
         None,
@@ -673,7 +675,7 @@ async fn an_abstract_call_adder_never_runs_the_link_resolver() {
         Link {
             source: base.clone(),
             predicate: Some("rdf://type".to_string()),
-            target: "mounttest://Thing".to_string(),
+            target: "mounttest://MountThing".to_string(),
         },
         LinkStatus::Local,
         None,
