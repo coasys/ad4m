@@ -20,18 +20,25 @@ reader ◄── record and receipt ── identity store: check, keep, sign a r
 3. The writer signs the whole envelope: a device key without the bot mark that is valid at the head, or the current master key.
 4. The store keeps a write only when the signature verifies at the head, the record key is sealed to exactly the readers, and the version is the stored one plus one.
 5. The recovery key derives from the 12 words. It counts only with an attestation by the current master key. A device write must keep the recovery key that counts, and carries none when none counts. Only a master write installs, replaces or drops it. After a `rotate`, it counts again when the new master key attests it.
-6. The store signs a **record receipt** with its head key: the version, the envelope hash and the log seq of the write. A reader checks the receipt, then the writer at that seq (`open_record`). So the record stays readable after its writer is revoked or the master key rotates.
+6. The store signs a **record receipt** with its head key: the version, the envelope hash and the log seq of the write. A reader checks the receipt, then the writer at that seq (`decrypt_record`). So the record stays readable after its writer is revoked or the master key rotates.
 7. A signed request of a device key without the bot mark, or of the current master key, reads and writes the record.
-8. `identity.record` and `identity.recordPut` pass through the agent language, with the signed request that the caller passes, else one that the agent's device key signs. The executor does not open a record.
+8. `identity.record` and `identity.recordPut` pass through the agent language, with the signed request that the caller passes, else one that the agent's device key signs. The executor never decrypts a record.
+9. A holder reads and writes the record as the device of its executor. The app decrypts the record with the record key of that device's entry. A custody service opens that record key with its own key when the log lists that key for the device ([Custody channel](custody-channel.md)). Where the log lists the wallet's key, `identity.unwrapRecordKey` (the operator on this machine, or the custody service) opens the main agent's entry in the wallet.
+10. The app writes an envelope that names the device key as writer and has an empty `sig`. `identity.recordPut` signs it with that key, and refuses an unsigned envelope that names another writer.
+11. The client library reads and writes the record in one module (`read`, `write`). `read` refuses a version below the highest one that its vault saw. `write` applies its changes to the newest version and drops the entries and pending revocations of keys that are not valid at the head. After a stale version or a change of readers it reads and merges again, in at most 4 attempts.
+12. A holder writes the record after a link, a revocation and an unlink that the master key signs. `holdsMaster` is `false`, `"offered"` (a holder sent the key) or `true` (the device stored it). The flows never write `"offered"` over `true`.
 
 </details>
 
 <details><summary>Where in the code</summary>
 
-- [ad4m-identity-core/src/record.rs](../../../../ad4m-identity-core/src/record.rs): `PrivateRecord`, `SealedRecord`, `readers`, `seal_record`, `open_record`, `check_sealed`, `RecordReceipt`, `recovery_of`.
+- [ad4m-identity-core/src/record.rs](../../../../ad4m-identity-core/src/record.rs): `PrivateRecord`, `SealedRecord`, `readers`, `seal_unsigned`, `unwrap_key`, `decrypt_record`, `check_sealed`, `RecordReceipt`, `recovery_of`.
 - [ad4m-identity-core/src/words.rs](../../../../ad4m-identity-core/src/words.rs): `recovery_secret`.
 - [identity-store/src/private.rs](../../../../identity-store/src/private.rs): `get_record`, `put_record`.
 - [rust-executor/src/identity/record.rs](../../../../rust-executor/src/identity/record.rs): the executor's calls, `DevicePosition`.
+- [rust-executor/src/wallet.rs](../../../../rust-executor/src/wallet.rs): `unwrap_record_key`.
+- [ad4m-identity-client/src/record.rs](../../../../ad4m-identity-client/src/record.rs): `read`, `write`, `write_if`, `Change`.
+- [ad4m-identity-client/src/flows/revoke.rs](../../../../ad4m-identity-client/src/flows/revoke.rs), [unlink.rs](../../../../ad4m-identity-client/src/flows/unlink.rs): `revoke`, `unlink_key`.
 - [docs-src/identity/did-scid-coasys-1.md](../../../../docs-src/identity/did-scid-coasys-1.md): section 17.
 
 </details>

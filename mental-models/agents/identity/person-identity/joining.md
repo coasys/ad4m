@@ -22,6 +22,9 @@
 5. `identity.cancelJoin` and `identity.endPrepared` cancel a claim that has not bound the agent. The executor does not tell the store.
 6. When the offer is spent, `identity.joinStatus` reads the log and binds the agent (`bind_agent_if_listed`). `identity.publish` of the key's `add` follows the same claim: a held or cancelled claim binds nothing.
 7. CLI: `ad4m-executor claim <offer>` claims an offer link and accepts a held claim itself. `ad4m-executor link-code` shows the device string as text and QR code, asks the person to accept a held claim, and waits for the confirmation.
+8. The holder's side is one `LinkFlow`, under one unlock of the vault. `open` opens an offer that the current master key signs. `scan` refuses a device string that is expired or names another store. Then it opens an offer bound to the string's signing key and puts the offer ticket into that pre-join inbox ([Device inbox](device-inbox.md)).
+9. `wait_for_claim` checks that the device's co-signature covers the claim, and gives the match code. After the person sees the same code, `confirm` does these steps in order: publish the `add`; write the device's entry in the [Private record](private-record.md) with `holdsMaster: false`; send the master key, if the person chose it.
+10. The person can choose it only for a `device` offer whose claim says `canKeepMaster` (`may_keep`). If the entry write fails, the send waits on the retry list, and `confirm` tries the entry again. The `add` stays when a later step fails. If the store took the `add` but the holder got no answer, a second `confirm` publishes nothing and runs the later steps.
 
 </details>
 
@@ -33,6 +36,7 @@
 - [rust-executor/src/identity/service.rs](../../../../rust-executor/src/identity/service.rs): `bind_agent_if_listed`.
 - [rust-executor/src/db/identity.rs](../../../../rust-executor/src/db/identity.rs): the `identity_joins` table.
 - [cli/src/identity.rs](../../../../cli/src/identity.rs): `claim`, `link_code`.
+- [ad4m-identity-client/src/flows/link.rs](../../../../ad4m-identity-client/src/flows/link.rs): `LinkFlow`, `Linked`.
 - [docs-src/identity/did-scid-coasys-1.md](../../../../docs-src/identity/did-scid-coasys-1.md): the specification.
 
 </details>

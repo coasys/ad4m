@@ -28,6 +28,10 @@ sender                              identity store                    device
 4. A list request deletes nothing. It can wait for a message (`?wait=`).
 5. The device opens a message (`open`) and checks it against its replayed log (`check_payload`). The result is `ClaimOffer`, `KeepMaster`, or `Stale` for a master key that is not the current one.
 6. An executor reads the inboxes of its main agent's key. While a device string is valid, it opens the pre-join messages with the wallet key (`open_sealed`) ([Joining](joining.md)). Once the agent has a device position, it reads the joined inbox at start, at unlock, at binding, every 15 minutes (`run_pull`) and on `identity.inbox`, and opens no message there. With the [custody channel](custody-channel.md) it keeps each message and sends `inbox-message` once. Without it, it deletes each message and logs an error. `identity.inboxPut` passes a sender's write through the agent language.
+7. A holder sends the current master key only to a device key that is valid at the head, has an encryption key and no bot mark, and may keep it by the log (`may_keep_master`). That is a standing key of the `incept`, or a standing key whose `add` co-signs a claim with `canKeepMaster`. The private record does not decide this.
+8. A holder sends it at a link ([Joining](joining.md)), when the person chooses it (`send_master`), or to answer a `send-master` request ([Request box](request-box.md)). The master key seals itself to the encryption key that the log lists for the device (`seal_self`). After the store takes it, the holder marks the device `holdsMaster: "offered"` in the [Private record](private-record.md).
+9. The vault puts each send on a **retry list** before the write. A send stays there when the store or the executor is unreachable or busy (5xx, 429). Each other result removes it. `retry_pushes` sends what is left to the devices that may still keep the key.
+10. On the device, the app opens the messages with its own key (`take_master`, [Custody channel](custody-channel.md)). It checks the oldest current master key against the log, stores it in its vault, acknowledges the message and marks its device `holdsMaster: true`. The app also acknowledges each message before that one that does not open, is stale or fails the check. A locked key drops nothing.
 
 </details>
 
@@ -36,6 +40,9 @@ sender                              identity store                    device
 - [ad4m-identity-core/src/inbox.rs](../../../../ad4m-identity-core/src/inbox.rs): `InboxPayload`, `seal`, `open`, `check_payload`, `Accept`, `PreInboxAuth`.
 - [ad4m-identity-core/src/seal.rs](../../../../ad4m-identity-core/src/seal.rs): the HPKE seal.
 - [identity-store/src/inbox.rs](../../../../identity-store/src/inbox.rs): `inbox_put_pre`, `inbox_put_joined`, `check_pre_reader`, `check_joined_reader`, `purge_ended`.
+- [ad4m-identity-core/src/link.rs](../../../../ad4m-identity-core/src/link.rs): `may_keep_master`.
+- [ad4m-identity-client/src/flows/master.rs](../../../../ad4m-identity-client/src/flows/master.rs): `send_master`, `retry_pushes`, `take_master`.
+- [ad4m-identity-client/src/enc.rs](../../../../ad4m-identity-client/src/enc.rs): `take_from`.
 - [rust-executor/src/identity/inbox.rs](../../../../rust-executor/src/identity/inbox.rs): `pull_inbox`, `run_pull`, `take_ticket`, `inbox_put`.
 - [docs-src/identity/did-scid-coasys-1.md](../../../../docs-src/identity/did-scid-coasys-1.md): section 17.
 
