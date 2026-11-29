@@ -130,8 +130,7 @@ async fn mounted_links_are_local_and_never_committed() {
     .await;
     let (p, _ctx) = mounted(&lang).await;
 
-    // Every link under the language's address space is a Local cache link —
-    // including the mount's own bookkeeping under `<lang>://project`.
+    // Every link under the language's address space is a Local cache link.
     let links = lang_links(&p, &lang).await;
     assert!(!links.is_empty());
     for link in &links {
@@ -143,8 +142,8 @@ async fn mounted_links_are_local_and_never_committed() {
         );
     }
 
-    // The mount link is Local too: a mount is this agent's own.
-    let mount_links = p
+    // The mount entry is the shared part: no local mount link is written.
+    let local_mount_links = p
         .get_links(&LinkQuery {
             source: Some("ad4m://self".to_string()),
             predicate: Some("ad4m://mount".to_string()),
@@ -152,16 +151,19 @@ async fn mounted_links_are_local_and_never_committed() {
         })
         .await
         .unwrap();
-    assert_eq!(mount_links.len(), 1);
-    assert_eq!(mount_links[0].status, Some(LinkStatus::Local));
+    assert!(local_mount_links.is_empty());
 
-    // No mount write may have queued anything for a commit.
+    // Only the shapes and the entry were queued for a commit, no record.
     let (diff, _ids) = crate::db_backend::db_backend()
         .get_pending_diffs(&p.uuid, None)
         .unwrap();
+    let prefix = format!("{lang}://");
     assert!(
-        diff.additions.is_empty() && diff.removals.is_empty(),
-        "mount writes queued pending diffs: {diff:?}"
+        diff.additions
+            .iter()
+            .chain(diff.removals.iter())
+            .all(|l| !l.data.source.starts_with(&prefix)),
+        "mirror writes queued pending diffs: {diff:?}"
     );
 }
 
@@ -477,18 +479,14 @@ async fn a_version_change_reinstalls_shapes() {
     )
     .await
     .unwrap();
-    p.restore_mounts().await;
+    // A member adopts the new version by mounting again: a new entry in
+    // the same purpose, with the new shapes (design §2.4).
+    p.mount(&lang).await.unwrap();
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
 
-    let versions = p
-        .get_links(&LinkQuery {
-            source: Some(format!("{lang}://project")),
-            predicate: Some("ad4m://mount_shapes_version".to_string()),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(versions.len(), 1, "{versions:?}");
-    assert_eq!(versions[0].data.target, "literal:string:3");
+    let list = p.mount_list().await.unwrap();
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0].shapes_version.as_deref(), Some("3"));
 }
 
 /// Design R4: the first sync of a large language must not take minutes.
@@ -1005,6 +1003,10 @@ async fn pending_sync_read_times_out_and_resync_reaches_next_language() {
 async fn restore_continues_past_pending_mount_read() {
     use super::mount_gates::{gates::arm, MountPoint};
     let (p, _ctx, stuck, healthy) = deadline_mount_pair().await;
+    // A restarted node: both entries in force, nothing active here.
+    for lang in [&stuck, &healthy] {
+        p.clone().deactivate(lang).await.unwrap();
+    }
     let gate = arm(&stuck, MountPoint::SnapshotReading);
     let mut restoring = p.clone();
     let restore = tokio::spawn(async move { restoring.restore_mounts().await });

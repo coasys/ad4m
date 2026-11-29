@@ -170,6 +170,14 @@ impl EntryLink {
     }
 }
 
+/// Whether a diff touches a mount entry: the node then reconciles its
+/// mounts (`persist_remote_diff`).
+pub(crate) fn touches_mount<'a>(links: impl IntoIterator<Item = &'a Link>) -> bool {
+    links.into_iter().any(|l| {
+        l.source == MOUNT_ENTRY_SOURCE && l.predicate.as_deref() == Some(MOUNT_ENTRY_PREDICATE)
+    })
+}
+
 /// The SHA-256 (hex) of an entry link's author, timestamp, link and
 /// signature: the same on every node that holds the link.
 pub(crate) fn entry_hash(author: &str, timestamp: &str, link: &Link, signature: &str) -> String {

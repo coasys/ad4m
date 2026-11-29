@@ -11,6 +11,7 @@ use super::mount_gates::MountPoint;
 use super::mounts_tests::{class, create, lang_links, mounted, mounted_and_registered, things};
 use super::*;
 use crate::languages::mount_tests::{interact, load_mount_test_language};
+use crate::languages::mount_types::MountState;
 use crate::languages::mount_types::{MountDelta, MountEntry};
 use crate::perspectives::handle_mount_delta_from_language_impl;
 use serde_json::{json, Value};
@@ -144,6 +145,8 @@ async fn a_restore_blocked_across_an_unmount_brings_nothing_back() {
     let lang = load_mount_test_language().await;
     create(&lang, json!({"title": "a"})).await;
     let (mut p, _ctx) = mounted(&lang).await;
+    // A restarted node: the entry is in force, nothing is active here.
+    p.deactivate(&lang).await.unwrap();
 
     let gate = gates::arm(&lang, MountPoint::SnapshotFetched);
     let mut restoring = p.clone();
@@ -376,7 +379,8 @@ async fn a_version_refresh_cannot_take_another_mounts_class() {
         ]}),
     )
     .await;
-    let error = p.sync_mount(&lang2).await.unwrap_err();
+    // A member adopts a new shapes version by mounting again (design §2.4).
+    let error = p.mount(&lang2).await.unwrap_err();
     assert!(error.to_string().contains("MountThing"), "{error}");
     let instances = things(&p).await;
     assert_eq!(instances.len(), 1, "{instances:?}");
@@ -532,23 +536,22 @@ async fn an_invalid_entry_leaves_no_records_and_a_retry_works() {
         json!({"extra": [{"class": "NoSuchClass", "address": "bad", "data": {}}]}),
     )
     .await;
+    // The language answered, so the entry is written; the mirror is not.
     assert!(p.mount(&lang).await.is_err());
-    let records: Vec<_> = lang_links(&p, &lang)
-        .await
-        .into_iter()
-        .filter(|l| l.data.source != format!("{lang}://project"))
-        .collect();
+    let records = lang_links(&p, &lang).await;
     assert!(
         records.is_empty(),
         "a failed mount wrote records: {records:?}"
     );
+    let list = p.mount_list().await.unwrap();
     assert!(
-        p.mounts().await.unwrap().is_empty(),
-        "a failed mount is listed"
+        matches!(list[0].phase, MountState::Waiting { .. }),
+        "{list:?}"
     );
 
+    // Fixed in the language: the next reconcile mirrors it.
     project(&lang, "setSnapshotFault", json!({})).await;
-    p.mount(&lang).await.unwrap();
+    p.reconcile_mounts().await;
     let instances = things(&p).await;
     crate::perspectives::unregister_mount(&lang, &p.uuid);
     assert_eq!(
@@ -560,43 +563,54 @@ async fn an_invalid_entry_leaves_no_records_and_a_retry_works() {
 
 // --- An interrupted first mount leaves nothing behind -----------------------
 
-/// A first mount writes its pending mark before any record, and drops it
-/// once the mount link is written.
-#[tokio::test]
-async fn a_first_mount_is_pending_until_its_mount_link() {
-    let lang = load_mount_test_language().await;
-    create(&lang, json!({"title": "a"})).await;
-    let (p, _shapes, _ctx) =
-        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
-
-    let gate = gates::arm(&lang, MountPoint::EntryRead);
-    let mut mounting = p.clone();
-    let l = lang.clone();
-    let mount = tokio::spawn(async move { mounting.mount(&l).await });
-    gate.arrived().await;
-    let pending = links_at(&p, &format!("{lang}://project"), "ad4m://mount_pending").await;
-    gate.release();
-    mount.await.unwrap().unwrap();
-    crate::perspectives::unregister_mount(&lang, &p.uuid);
-
-    assert_eq!(
-        pending.len(),
-        1,
-        "no pending mark while the records were written"
-    );
-    assert!(
-        links_at(&p, &format!("{lang}://project"), "ad4m://mount_pending")
-            .await
-            .is_empty(),
-        "the pending mark outlived the mount"
-    );
+/// Reopen `p` from its handle, as a restart does, once nothing else holds
+/// its store.
+async fn reopen(p: PerspectiveInstance) -> PerspectiveInstance {
+    let handle = (*p.persisted.load()).clone();
+    let store = p.sparql_store.clone();
+    drop(p);
+    for _ in 0..200 {
+        if std::sync::Arc::strong_count(&store) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(store);
+    PerspectiveInstance::new(handle, None)
 }
 
-/// A start that finds a pending first mount without its mount link (the
-/// executor stopped between the records and the mount link) removes what
-/// that mount wrote.
+/// A restart restores a mount from the entries alone: no local mount
+/// link, no version link, no claims (design §7.3 step 3).
 #[tokio::test]
-async fn a_restart_removes_what_an_interrupted_first_mount_wrote() {
+async fn a_restart_restores_mounts_from_the_entries_alone() {
+    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "a"})).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let previous = crate::perspectives::get_app_data_path();
+    crate::perspectives::set_app_data_path(dir.path().to_str().unwrap().to_string());
+
+    let check = async {
+        let (p, _ctx) = mounted(&lang).await;
+        let uuid = p.uuid.clone();
+        crate::perspectives::unregister_mount(&lang, &uuid);
+        let mut reopened = reopen(p).await;
+        reopened.restore_mounts().await;
+        let list = reopened.mount_list().await.unwrap();
+        crate::perspectives::unregister_mount(&lang, &uuid);
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(list[0].phase, MountState::Active);
+        assert_eq!(things(&reopened).await.len(), 1);
+    }
+    .await;
+    *crate::perspectives::APP_DATA_PATH.write().unwrap() = previous;
+    check
+}
+
+/// A start removes the mirror of a language no entry in force names (what
+/// an interrupted or abandoned mount left), and a new mount works.
+#[tokio::test]
+async fn a_restart_removes_a_mirror_no_entry_names() {
     let lang = load_mount_test_language().await;
     create(&lang, json!({"title": "a"})).await;
 
@@ -606,10 +620,11 @@ async fn a_restart_removes_what_an_interrupted_first_mount_wrote() {
 
     let check = async {
         let (mut p, _ctx) = mounted(&lang).await;
-        // What a first mount leaves when the executor stops before its
-        // mount link: its records, its version link and its pending mark.
-        let mount_links: Vec<LinkExpression> = p
+        let uuid = p.uuid.clone();
+        // Drop the entry locally: the mirror is left with nothing naming it.
+        let entries: Vec<LinkExpression> = p
             .get_links(&LinkQuery {
+                source: Some("ad4m://dna".to_string()),
                 predicate: Some("ad4m://mount".to_string()),
                 ..Default::default()
             })
@@ -618,42 +633,30 @@ async fn a_restart_removes_what_an_interrupted_first_mount_wrote() {
             .into_iter()
             .map(LinkExpression::from)
             .collect();
-        p.remove_links(mount_links, None).await.unwrap();
-        p.add_mount_links(
-            &lang,
-            vec![Link {
-                source: format!("{lang}://project"),
-                predicate: Some("ad4m://mount_pending".to_string()),
-                target: "literal:string:pending".to_string(),
-            }],
-        )
-        .await
-        .unwrap();
+        p.remove_links(entries, None).await.unwrap();
         assert!(!lang_links(&p, &lang).await.is_empty());
-
-        let handle = (*p.persisted.load()).clone();
-        let uuid = handle.uuid.clone();
-        let store = p.sparql_store.clone();
         crate::perspectives::unregister_mount(&lang, &uuid);
-        drop(p);
-        for _ in 0..200 {
-            if std::sync::Arc::strong_count(&store) == 1 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        drop(store);
 
-        let mut reopened = PerspectiveInstance::new(handle, None);
+        let mut reopened = reopen(p).await;
         reopened.restore_mounts().await;
         let left = lang_links(&reopened, &lang).await;
-        assert!(
-            left.is_empty(),
-            "the interrupted mount's links stayed: {left:?}"
-        );
+        assert!(left.is_empty(), "the orphaned mirror stayed: {left:?}");
         assert!(things(&reopened).await.is_empty());
 
-        // A new mount works.
+        // A new mount works (the shapes are still registered, by hand now:
+        // remove them first, as an unmount would).
+        let shapes: Vec<LinkExpression> = reopened
+            .get_links(&LinkQuery {
+                source: Some("mounttest://MountThing".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .map(LinkExpression::from)
+            .collect();
+        reopened.remove_links(shapes, None).await.unwrap();
+        reopened.clear_shape_cache();
         reopened.mount(&lang).await.unwrap();
         crate::perspectives::unregister_mount(&lang, &uuid);
         assert_eq!(things(&reopened).await.len(), 1);

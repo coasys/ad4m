@@ -1,8 +1,9 @@
 //! Each mount's lifecycle in this perspective: whether it is active, and
-//! its generation. The mount link in the store is the persisted intent;
-//! this is the in-memory state every apply checks. `mount`, `unmount` and
-//! a restore move a mount between phases, and every move takes a new
-//! generation.
+//! its generation. The mount entries in force are the persisted intent
+//! (`mount_entry`); this is the in-memory state every apply checks.
+//! `mount`, `unmount` and `reconcile_mounts` move a mount between phases,
+//! and every move takes a new generation. An inactive slot keeps a note of
+//! why it is not active (waiting, pending the user's approval, refused).
 //!
 //! Each mount has one apply lock (its `MountSlot` mutex). Every write of
 //! the mount — a snapshot, a pushed delta, a call's delta, the shape
@@ -19,16 +20,18 @@
 //! and the shapes it installs before they are asked for. A delta applies
 //! to a record only when it is newer than what the record last got
 //! (`seen`) and than the last applied snapshot; a snapshot skips a record a newer delta wrote and is dropped
-//! whole, shapes included, when a newer snapshot or newer shapes were
-//! applied. So an older delta never regresses a record, a snapshot read
-//! before a delta never sweeps the delta's record, and an older sync never
-//! rolls the schema back.
+//! whole when a newer snapshot was applied. So an older delta never
+//! regresses a record, and a snapshot read before a delta never sweeps the
+//! delta's record. (Syncs never write shapes: only the member who mounts
+//! does, with a new entry.)
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
+
+use crate::languages::mount_types::MountState;
 
 /// The order of everything mounted languages report (see the module doc).
 /// One counter for all languages; only the order matters.
@@ -58,11 +61,12 @@ pub(crate) struct MountSlot {
     pub(crate) generation: u64,
     /// The sequence number of the last applied snapshot.
     last_snapshot: u64,
-    /// The sequence number of the sync whose shapes were installed last.
-    last_schema: u64,
     /// Per record address, the sequence number of the delta that last
     /// wrote it, kept only while newer than `last_snapshot`.
     seen: HashMap<String, u64>,
+    /// Why an inactive mount is not active, and the hash of the entry the
+    /// note is about (a new entry clears a refusal).
+    pub(crate) note: Option<(MountState, String)>,
 }
 
 impl MountSlot {
@@ -81,15 +85,10 @@ impl MountSlot {
         self.seen.insert(address.to_string(), seq);
     }
 
-    /// Whether a sync taken at `seq` is older than a snapshot or shapes
-    /// already applied: it writes nothing.
+    /// Whether a sync taken at `seq` is older than a snapshot already
+    /// applied: it writes nothing.
     pub(crate) fn snapshot_is_stale(&self, seq: u64) -> bool {
-        seq < self.last_snapshot || seq < self.last_schema
-    }
-
-    /// Record that the shapes of a sync taken at `seq` were installed.
-    pub(crate) fn schema_installed(&mut self, seq: u64) {
-        self.last_schema = self.last_schema.max(seq);
+        seq < self.last_snapshot
     }
 
     /// Whether a delta newer than a snapshot taken at `seq` wrote `address`:
@@ -117,6 +116,9 @@ pub(crate) struct MountLifecycles {
     /// install (`install_mount_shapes`). Taken under a slot's lock, never
     /// the other way round.
     install: AsyncMutex<()>,
+    /// Wakes the resync loop for a reconcile: a remote diff brought a mount
+    /// entry (`touches_mount`), or a local change wants its peers' state.
+    pub(crate) reconcile: Arc<Notify>,
 }
 
 impl MountLifecycles {
@@ -132,8 +134,8 @@ impl MountLifecycles {
                     phase: MountPhase::Inactive,
                     generation: 0,
                     last_snapshot: 0,
-                    last_schema: 0,
                     seen: HashMap::new(),
+                    note: None,
                 }))
             })
             .clone();
@@ -152,6 +154,22 @@ impl MountLifecycles {
         false
     }
 
+    /// Every language that has a slot, with its phase.
+    pub(crate) async fn phases(&self) -> Vec<(String, MountPhase)> {
+        let slots: Vec<_> = self
+            .slots
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(lang, slot)| (lang.clone(), slot.clone()))
+            .collect();
+        let mut phases = Vec::with_capacity(slots.len());
+        for (lang, slot) in slots {
+            phases.push((lang, slot.lock().await.phase.clone()));
+        }
+        phases
+    }
+
     /// The perspective's shape install lock (see `install`).
     pub(crate) async fn install_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.install.lock().await
@@ -160,8 +178,8 @@ impl MountLifecycles {
     /// Move `slot` to `phase` under a new generation; returns it.
     pub(crate) fn enter(&self, slot: &mut MountSlot, phase: MountPhase) -> u64 {
         slot.phase = phase;
+        slot.note = None;
         slot.last_snapshot = 0;
-        slot.last_schema = 0;
         slot.seen.clear();
         slot.generation = self.generations.fetch_add(1, Ordering::SeqCst) + 1;
         slot.generation

@@ -2359,6 +2359,26 @@ impl SparqlStore {
             .collect()
     }
 
+    /// Every language whose mount ledger marks at least one link, sorted.
+    pub(crate) fn mounted_languages(&self) -> Result<Vec<String>, Error> {
+        let mut langs: Vec<String> = self
+            .store
+            .quads_for_pattern(
+                None,
+                Some(NamedNodeRef::new_unchecked(ONT_MOUNTED_BY)),
+                None,
+                Some(GraphNameRef::DefaultGraph),
+            )
+            .filter_map(|q| match q.ok()?.object {
+                Term::Literal(l) => Some(l.value().to_string()),
+                _ => None,
+            })
+            .collect();
+        langs.sort();
+        langs.dedup();
+        Ok(langs)
+    }
+
     /// The name of `link`'s reifier, as [`Self::mount_written`] lists it.
     pub(crate) fn reifier_of(link: &LinkExpression) -> String {
         make_reifier_iri(link).to_string()

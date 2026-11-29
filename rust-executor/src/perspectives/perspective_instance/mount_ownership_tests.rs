@@ -234,36 +234,22 @@ async fn a_caller_cannot_make_its_link_mount_written() {
 
 // --- A stale sync never rolls the schema back -------------------------------
 
+/// Only the member who mounts writes shapes: a sync that reads a new
+/// shapes version writes no shape link and keeps the entry's version.
 #[tokio::test]
-async fn an_older_sync_does_not_roll_back_newer_shapes() {
+async fn a_sync_never_writes_shapes() {
     let lang = load_mount_test_language().await;
-    let (p, _ctx) = mounted(&lang).await;
+    let (mut p, _ctx) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    let before = links_at(&p, "mounttest://MountThing", "ad4m://shape").await;
 
-    // Sync A reads version 2 and stops; sync B reads version 3 and applies.
-    let gate = gates::arm(&lang, MountPoint::SnapshotFetched);
-    let mut older = p.clone();
-    let l = lang.clone();
-    let a = tokio::spawn(async move { older.sync_mount(&l).await });
-    gate.arrived().await;
     project(&lang, "setVersion", json!({"version": "3"})).await;
-    p.clone().sync_mount(&lang).await.unwrap();
-    gate.release();
-    let _ = a.await.unwrap();
+    p.sync_mount(&lang).await.unwrap();
 
-    let versions: Vec<String> = links_at(
-        &p,
-        &format!("{lang}://project"),
-        "ad4m://mount_shapes_version",
-    )
-    .await
-    .into_iter()
-    .map(|l| l.data.target)
-    .collect();
-    assert_eq!(
-        versions,
-        vec!["literal:string:3".to_string()],
-        "the older sync reinstalled its shapes"
-    );
+    let after = links_at(&p, "mounttest://MountThing", "ad4m://shape").await;
+    assert_eq!(before.len(), after.len());
+    let list = p.mount_list().await.unwrap();
+    assert_eq!(list[0].shapes_version.as_deref(), Some("2"));
 }
 
 // --- Shape nodes and declared names are owned too ---------------------------
@@ -308,74 +294,6 @@ async fn one_shape_set_naming_a_class_twice_is_refused() {
 
     let error = p.mount(&lang).await.unwrap_err();
     assert!(error.to_string().contains("Dup"), "{error}");
-}
-
-// --- A mirror an older build wrote is not adopted ---------------------------
-
-/// A perspective holding what a pre-A10 build left of a mount of `lang`:
-/// the mount link, and a version link and a record link written as
-/// ordinary Local links. (Those builds wrote the mount link Shared; it is
-/// Local here so a restore reaches the older-build check.)
-async fn mirror_from_an_older_build(lang: &str) -> PerspectiveInstance {
-    let (mut p, _shapes, ctx) =
-        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
-    p.add_links(
-        vec![Link {
-            source: "ad4m://self".to_string(),
-            predicate: Some("ad4m://mount".to_string()),
-            target: format!("{lang}://project"),
-        }],
-        LinkStatus::Local,
-        None,
-        &ctx,
-    )
-    .await
-    .unwrap();
-    p.add_links(
-        vec![
-            Link {
-                source: format!("{lang}://project"),
-                predicate: Some("ad4m://mount_shapes_version".to_string()),
-                target: "literal:string:2".to_string(),
-            },
-            Link {
-                source: format!("{lang}://t1"),
-                predicate: Some("mounttest://title".to_string()),
-                target: "literal:string:old".to_string(),
-            },
-        ],
-        LinkStatus::Local,
-        None,
-        &ctx,
-    )
-    .await
-    .unwrap();
-    p
-}
-
-#[tokio::test]
-async fn a_restore_refuses_a_mirror_from_an_older_build() {
-    let lang = load_mount_test_language().await;
-    create(&lang, json!({"title": "new"})).await;
-    let mut p = mirror_from_an_older_build(&lang).await;
-
-    p.restore_mounts().await;
-    let registered = crate::perspectives::perspectives_for_mount(&lang);
-    crate::perspectives::unregister_mount(&lang, &p.uuid);
-    assert!(registered.is_empty(), "the old mirror was activated");
-    let titles = links_at(&p, &format!("{lang}://t1"), "mounttest://title").await;
-    assert_eq!(titles.len(), 1, "the old mirror was synced: {titles:?}");
-}
-
-#[tokio::test]
-async fn a_mount_refuses_a_mirror_from_an_older_build() {
-    let lang = load_mount_test_language().await;
-    create(&lang, json!({"title": "new"})).await;
-    let mut p = mirror_from_an_older_build(&lang).await;
-
-    let error = p.mount(&lang).await.unwrap_err();
-    crate::perspectives::unregister_mount(&lang, &p.uuid);
-    assert!(error.to_string().contains("fresh perspective"), "{error}");
 }
 
 // --- The ownership check and the install are one SDNA change ----------------

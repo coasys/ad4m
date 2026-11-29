@@ -12,7 +12,6 @@
 //! same triple as a mounted value — is never swept or adopted, and a
 //! `Shared` link on a bookkeeping predicate is never touched.
 
-use std::collections::HashMap;
 use std::collections::HashSet;
 
 use deno_core::error::AnyError;
@@ -49,41 +48,12 @@ impl MountWritten {
     }
 }
 
-/// [`MountWritten`] per mounted language, read once per language.
-pub(super) struct MountWrittenByLanguage<'a> {
-    perspective: &'a PerspectiveInstance,
-    read: HashMap<String, MountWritten>,
-}
-
-impl MountWrittenByLanguage<'_> {
-    /// Whether the mount of `lang` wrote `link`.
-    pub(super) fn wrote(
-        &mut self,
-        lang: &str,
-        link: &DecoratedLinkExpression,
-    ) -> Result<bool, AnyError> {
-        if !self.read.contains_key(lang) {
-            let written = self.perspective.mount_written(lang)?;
-            self.read.insert(lang.to_string(), written);
-        }
-        Ok(self.read[lang].contains(link))
-    }
-}
-
 impl PerspectiveInstance {
     /// The links the mount of `lang` wrote.
     pub(super) fn mount_written(&self, lang: &str) -> Result<MountWritten, AnyError> {
         #[cfg(test)]
         LEDGER_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(MountWritten(self.sparql_store.mount_written(lang)?))
-    }
-
-    /// A [`MountWrittenByLanguage`] over this perspective.
-    pub(super) fn mount_written_by_language(&self) -> MountWrittenByLanguage<'_> {
-        MountWrittenByLanguage {
-            perspective: self,
-            read: HashMap::new(),
-        }
     }
 
     /// Write `links` as the mount of `lang`'s own `Local` links, signed by
