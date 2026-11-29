@@ -250,12 +250,15 @@ async fn an_older_sync_does_not_roll_back_newer_shapes() {
     gate.release();
     let _ = a.await.unwrap();
 
-    let versions: Vec<String> =
-        links_at(&p, &format!("{lang}://project"), "ad4m://mount_shapes_version")
-            .await
-            .into_iter()
-            .map(|l| l.data.target)
-            .collect();
+    let versions: Vec<String> = links_at(
+        &p,
+        &format!("{lang}://project"),
+        "ad4m://mount_shapes_version",
+    )
+    .await
+    .into_iter()
+    .map(|l| l.data.target)
+    .collect();
     assert_eq!(
         versions,
         vec!["literal:string:3".to_string()],
@@ -295,8 +298,8 @@ async fn one_shape_set_naming_a_class_twice_is_refused() {
         &lang,
         "setShapes",
         json!({"shapes": [
-            {"name": "Dup", "target": "mounttest://DupA"},
-            {"name": "Dup", "target": "mounttest://DupB"}
+            {"name": "Dup", "target": "mounttest://Dup"},
+            {"name": "Dup", "target": "mounttest://Dup"}
         ]}),
     )
     .await;
@@ -433,20 +436,15 @@ async fn a_record_of_a_class_the_mount_did_not_install_writes_nothing() {
     create(&lang, json!({"title": "a"})).await;
     let (mut p, ctx) = mounted(&lang).await;
     crate::perspectives::unregister_mount(&lang, &p.uuid);
-    p.add_sdna(
-        "AppNote".to_string(),
-        String::new(),
-        SdnaType::SubjectClass,
-        Some(
-            json!({
+    p.register_shape_json(
+        &json!({
                 "target_class": "app://AppNote",
                 "properties": [
                     {"path": "rdf://type", "name": "type", "has_value": "app://AppNote", "min_count": 1, "max_count": 1},
                     {"path": "app://title", "name": "title", "max_count": 1}
                 ]
             })
-            .to_string(),
-        ),
+        .to_string(),
         &ctx,
     )
     .await

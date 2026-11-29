@@ -8,9 +8,7 @@
 
 use super::mount_gates::gates;
 use super::mount_gates::MountPoint;
-use super::mounts_tests::{
-    class, create, lang_links, mounted, mounted_and_registered, things,
-};
+use super::mounts_tests::{class, create, lang_links, mounted, mounted_and_registered, things};
 use super::*;
 use crate::languages::mount_tests::{interact, load_mount_test_language};
 use crate::languages::mount_types::{MountDelta, MountEntry};
@@ -135,7 +133,10 @@ async fn a_call_result_after_an_unmount_brings_nothing_back() {
     let _ = update.await.unwrap();
 
     let left = lang_links(&p, &lang).await;
-    assert!(left.is_empty(), "the call's delta brought links back: {left:?}");
+    assert!(
+        left.is_empty(),
+        "the call's delta brought links back: {left:?}"
+    );
 }
 
 #[tokio::test]
@@ -201,7 +202,11 @@ async fn two_concurrent_scalar_updates_leave_one_value() {
     let titles = links_at(&p, &format!("{lang}://t1"), "mounttest://title").await;
     crate::perspectives::remove_perspective(&p.uuid).await;
     let values: Vec<&str> = titles.iter().map(|l| l.data.target.as_str()).collect();
-    assert_eq!(values, vec!["literal:string:c"], "a scalar holds {values:?}");
+    assert_eq!(
+        values,
+        vec!["literal:string:c"],
+        "a scalar holds {values:?}"
+    );
 }
 
 #[tokio::test]
@@ -234,7 +239,11 @@ async fn a_snapshot_taken_before_a_delta_keeps_the_delta_record() {
     let _ = sync.await.unwrap();
     let instances = things(&p).await;
     crate::perspectives::remove_perspective(&p.uuid).await;
-    assert_eq!(instances.len(), 1, "the older snapshot swept t1: {instances:?}");
+    assert_eq!(
+        instances.len(),
+        1,
+        "the older snapshot swept t1: {instances:?}"
+    );
     assert_eq!(instances[0]["title"], "new");
 }
 
@@ -272,50 +281,76 @@ async fn an_older_delta_after_a_newer_one_does_not_regress() {
 
 // --- A mount owns only its own classes ----------------------------------------
 
+/// A class is its IRI: a mount refuses a class IRI someone registered by
+/// hand, and leaves that class as it was.
 #[tokio::test]
 async fn mounting_over_an_existing_class_is_refused() {
     let lang = load_mount_test_language().await;
     let (mut p, _shapes, ctx) =
         crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
-    p.add_sdna(
-        "MountThing".to_string(),
-        String::new(),
-        SdnaType::SubjectClass,
-        Some(
-            json!({
-                "target_class": "todo://MountThing",
-                "properties": [{"path": "todo://title", "name": "title", "max_count": 1}]
-            })
-            .to_string(),
-        ),
+    p.register_shape_json(
+        &json!({
+            "target_class": "mounttest://MountThing",
+            "properties": [{"path": "todo://title", "name": "title", "max_count": 1}]
+        })
+        .to_string(),
         &ctx,
     )
     .await
     .unwrap();
 
     let error = p.mount(&lang).await.unwrap_err();
-    assert!(error.to_string().contains("MountThing"), "{error}");
-    assert_eq!(
-        p.get_shape("MountThing").unwrap().target_class,
-        "todo://MountThing",
+    assert!(
+        error.to_string().contains("mounttest://MountThing"),
+        "{error}"
+    );
+    let shape = p.get_shape("mounttest://MountThing").unwrap();
+    assert!(
+        shape
+            .properties
+            .iter()
+            .any(|prop| prop.predicate == "todo://title"),
         "the refused mount replaced the existing class"
     );
 }
 
+/// Two classes may share a bare name (`todo://MountThing` and
+/// `mounttest://MountThing`): the mount does not refuse a class of
+/// another IRI.
 #[tokio::test]
-async fn a_second_name_for_a_mounted_class_iri_is_refused() {
+async fn a_class_of_the_same_name_and_another_iri_does_not_block_a_mount() {
+    let lang = load_mount_test_language().await;
+    let (mut p, _shapes, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    p.register_shape_json(
+        &json!({
+            "target_class": "todo://MountThing",
+            "properties": [{"path": "todo://title", "name": "title", "max_count": 1}]
+        })
+        .to_string(),
+        &ctx,
+    )
+    .await
+    .unwrap();
+
+    p.mount(&lang).await.unwrap();
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    assert!(p.get_shape("todo://MountThing").is_ok());
+    assert!(p.get_shape("mounttest://MountThing").is_ok());
+}
+
+#[tokio::test]
+async fn another_mount_of_a_held_class_iri_is_refused() {
     let lang = load_mount_test_language().await;
     let lang2 = load_mount_test_language().await;
-    project(
-        &lang2,
-        "setShapes",
-        json!({"shapes": [{"name": "OtherThing", "target": "mounttest://Thing"}]}),
-    )
-    .await;
     let (mut p, _ctx) = mounted(&lang).await;
 
     let error = p.mount(&lang2).await.unwrap_err();
-    assert!(error.to_string().contains("mounttest://Thing"), "{error}");
+    assert!(
+        error.to_string().contains("mounttest://MountThing"),
+        "{error}"
+    );
+    assert!(error.to_string().contains(&lang), "{error}");
 }
 
 #[tokio::test]
@@ -326,7 +361,7 @@ async fn a_version_refresh_cannot_take_another_mounts_class() {
     project(
         &lang2,
         "setShapes",
-        json!({"shapes": [{"name": "OtherThing", "target": "mounttest://Other"}]}),
+        json!({"shapes": [{"name": "Other", "target": "mounttest://Other"}]}),
     )
     .await;
     let (mut p, _ctx) = mounted(&lang).await;
@@ -336,8 +371,8 @@ async fn a_version_refresh_cannot_take_another_mounts_class() {
         &lang2,
         "setShapes",
         json!({"version": "3", "shapes": [
-            {"name": "OtherThing", "target": "mounttest://Other"},
-            {"name": "MountThing", "target": "mounttest://Stolen"}
+            {"name": "Other", "target": "mounttest://Other"},
+            {"name": "MountThing", "target": "mounttest://MountThing"}
         ]}),
     )
     .await;
@@ -370,9 +405,17 @@ async fn a_foreign_local_link_under_the_prefix_survives_sync_and_unmount() {
     .unwrap();
 
     p.sync_mount(&lang).await.unwrap();
-    assert_eq!(links_at(&p, &source, "ex://note").await.len(), 1, "sync removed it");
+    assert_eq!(
+        links_at(&p, &source, "ex://note").await.len(),
+        1,
+        "sync removed it"
+    );
     p.unmount(&lang).await.unwrap();
-    assert_eq!(links_at(&p, &source, "ex://note").await.len(), 1, "unmount removed it");
+    assert_eq!(
+        links_at(&p, &source, "ex://note").await.len(),
+        1,
+        "unmount removed it"
+    );
 }
 
 #[tokio::test]
@@ -459,14 +502,21 @@ async fn a_failed_snapshot_leaves_no_mount_and_a_retry_works() {
     project(&lang, "setSnapshotFault", json!({"fail": "boom"})).await;
     let error = p.mount(&lang).await.unwrap_err();
     assert!(error.to_string().contains("boom"), "{error}");
-    assert!(p.mounts().await.unwrap().is_empty(), "a failed mount is listed");
+    assert!(
+        p.mounts().await.unwrap().is_empty(),
+        "a failed mount is listed"
+    );
     assert!(crate::perspectives::perspectives_for_mount(&lang).is_empty());
 
     project(&lang, "setSnapshotFault", json!({})).await;
     p.mount(&lang).await.unwrap();
     let instances = things(&p).await;
     crate::perspectives::unregister_mount(&lang, &p.uuid);
-    assert_eq!(instances.len(), 1, "the retry imported nothing: {instances:?}");
+    assert_eq!(
+        instances.len(),
+        1,
+        "the retry imported nothing: {instances:?}"
+    );
 }
 
 #[tokio::test]
@@ -488,14 +538,24 @@ async fn an_invalid_entry_leaves_no_records_and_a_retry_works() {
         .into_iter()
         .filter(|l| l.data.source != format!("{lang}://project"))
         .collect();
-    assert!(records.is_empty(), "a failed mount wrote records: {records:?}");
-    assert!(p.mounts().await.unwrap().is_empty(), "a failed mount is listed");
+    assert!(
+        records.is_empty(),
+        "a failed mount wrote records: {records:?}"
+    );
+    assert!(
+        p.mounts().await.unwrap().is_empty(),
+        "a failed mount is listed"
+    );
 
     project(&lang, "setSnapshotFault", json!({})).await;
     p.mount(&lang).await.unwrap();
     let instances = things(&p).await;
     crate::perspectives::unregister_mount(&lang, &p.uuid);
-    assert_eq!(instances.len(), 1, "the retry imported nothing: {instances:?}");
+    assert_eq!(
+        instances.len(),
+        1,
+        "the retry imported nothing: {instances:?}"
+    );
 }
 
 // --- An interrupted first mount leaves nothing behind -----------------------
@@ -571,7 +631,7 @@ async fn a_restart_removes_what_an_interrupted_first_mount_wrote() {
         .unwrap();
         assert!(!lang_links(&p, &lang).await.is_empty());
 
-        let handle = p.persisted.lock().await.clone();
+        let handle = (*p.persisted.load()).clone();
         let uuid = handle.uuid.clone();
         let store = p.sparql_store.clone();
         crate::perspectives::unregister_mount(&lang, &uuid);
@@ -653,9 +713,10 @@ async fn a_dropped_mount_can_be_retried() {
 #[tokio::test]
 async fn a_pushed_delta_reaches_only_the_emitting_agents_perspectives() {
     let lang = load_mount_test_language().await;
-    let alice = "did:key:z6MkAliceDeltaOwner";
+    let alice_did = crate::test_utils::create_test_user("alicedeltaowner@mount.test");
+    let alice = alice_did.as_str();
     let (alices, _) = mounted_and_registered(&lang).await;
-    alices.persisted.lock().await.add_owner(alice);
+    alices.persisted.update(|h| h.add_owner(alice)).await;
     let (mains, _) = mounted_and_registered(&lang).await;
 
     let as_alice = crate::agent::AgentContext::managed(alice.to_string());
@@ -697,10 +758,11 @@ async fn a_pushed_delta_reaches_only_the_emitting_agents_perspectives() {
 #[tokio::test]
 async fn a_mount_reads_the_language_as_the_perspectives_owner() {
     let lang = load_mount_test_language().await;
-    let alice = "did:key:z6MkAliceMountOwner";
+    let alice_did = crate::test_utils::create_test_user("alicemountowner@mount.test");
+    let alice = alice_did.as_str();
     let (mut p, _shapes, _ctx) =
         crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
-    p.persisted.lock().await.add_owner(alice);
+    p.persisted.update(|h| h.add_owner(alice)).await;
     p.mount(&lang).await.unwrap();
     p.sync_mount(&lang).await.unwrap();
 
@@ -743,7 +805,8 @@ async fn snapshot_reads(lang: &str) -> usize {
 #[tokio::test]
 async fn a_perspective_with_two_owners_mounts_nothing() {
     let lang = load_mount_test_language().await;
-    let alice = "did:key:z6MkAliceTwoOwners";
+    let alice_did = crate::test_utils::create_test_user("alicetwoowners@mount.test");
+    let alice = alice_did.as_str();
     let bob = "did:key:z6MkBobTwoOwners";
     for owners in [
         vec![main_did(), alice.to_string()],
@@ -752,7 +815,7 @@ async fn a_perspective_with_two_owners_mounts_nothing() {
         let (mut p, _shapes, _ctx) =
             crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
         for owner in &owners {
-            p.persisted.lock().await.add_owner(owner);
+            p.persisted.update(|h| h.add_owner(owner)).await;
         }
         let reads = snapshot_reads(&lang).await;
         let mounted = p.mount(&lang).await;
@@ -777,14 +840,15 @@ async fn a_perspective_with_two_owners_mounts_nothing() {
 #[tokio::test]
 async fn a_second_owner_stops_syncs_and_deltas() {
     let lang = load_mount_test_language().await;
-    let alice = "did:key:z6MkAliceFirstOwner";
+    let alice_did = crate::test_utils::create_test_user("alicefirstowner@mount.test");
+    let alice = alice_did.as_str();
     let bob = "did:key:z6MkBobSecondOwner";
     let (mut p, _shapes, _ctx) =
         crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
-    p.persisted.lock().await.add_owner(alice);
+    p.persisted.update(|h| h.add_owner(alice)).await;
     p.mount(&lang).await.unwrap();
     crate::perspectives::register_perspective(p.uuid.clone(), p.clone());
-    p.persisted.lock().await.add_owner(bob);
+    p.persisted.update(|h| h.add_owner(bob)).await;
 
     interact(
         &format!("{lang}://project"),
@@ -826,17 +890,22 @@ async fn a_second_owner_stops_syncs_and_deltas() {
 #[tokio::test]
 async fn joining_a_mounted_neighbourhood_is_refused() {
     let lang = load_mount_test_language().await;
-    let alice = "did:key:z6MkAliceMountedHood";
+    let alice_did = crate::test_utils::create_test_user("alicemountedhood@mount.test");
+    let alice = alice_did.as_str();
     let bob = "did:key:z6MkBobJoinsLate";
     let (p, _shapes, _ctx) =
         crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
     let url = format!("neighbourhood://mounted-{}", uuid::Uuid::new_v4());
     {
-        let mut handle = p.persisted.lock().await;
-        handle.add_owner(alice);
-        handle.shared_url = Some(url.clone());
-        handle.state = PerspectiveState::Synced;
-        crate::db::Ad4mDb::with_global_instance(|db| db.add_perspective(&handle)).unwrap();
+        p.persisted
+            .update(|handle| {
+                handle.add_owner(alice);
+                handle.shared_url = Some(url.clone());
+                handle.state = PerspectiveState::Synced;
+                crate::db::Ad4mDb::with_global_instance(|db| db.add_perspective(&handle)).unwrap();
+                handle.clone()
+            })
+            .await;
     }
     let mut p = p;
     p.mount(&lang).await.unwrap();
@@ -850,7 +919,7 @@ async fn joining_a_mounted_neighbourhood_is_refused() {
         &crate::agent::AgentContext::main_agent(),
     )
     .await;
-    let owners = p.persisted.lock().await.get_owners();
+    let owners = p.persisted.load().get_owners();
     let as_alice = crate::agent::AgentContext::managed(alice.to_string());
     let alice_rejoined =
         crate::neighbourhoods::install_neighbourhood_with_context(url.clone(), &as_alice).await;
@@ -871,9 +940,10 @@ async fn joining_a_mounted_neighbourhood_is_refused() {
 #[tokio::test]
 async fn a_delta_with_no_call_token_reaches_no_mirror() {
     let lang = load_mount_test_language().await;
-    let alice = "did:key:z6MkAliceNoToken";
+    let alice_did = crate::test_utils::create_test_user("alicenotoken@mount.test");
+    let alice = alice_did.as_str();
     let (alices, _) = mounted_and_registered(&lang).await;
-    alices.persisted.lock().await.add_owner(alice);
+    alices.persisted.update(|h| h.add_owner(alice)).await;
     let (mains, _) = mounted_and_registered(&lang).await;
 
     crate::languages::LanguageController::global_instance()
@@ -913,17 +983,22 @@ async fn a_delta_with_no_call_token_reaches_no_mirror() {
 async fn joining_during_the_first_mount_snapshot_is_refused() {
     let lang = load_mount_test_language().await;
     create(&lang, json!({"title": "private snapshot"})).await;
-    let alice = "did:key:z6MkAliceMountPreparing";
+    let alice_did = crate::test_utils::create_test_user("alicemountpreparing@mount.test");
+    let alice = alice_did.as_str();
     let bob = "did:key:z6MkBobJoinsDuringSnapshot";
     let (p, _shapes, _ctx) =
         crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
     let url = format!("neighbourhood://preparing-{}", uuid::Uuid::new_v4());
     {
-        let mut handle = p.persisted.lock().await;
-        handle.add_owner(alice);
-        handle.shared_url = Some(url.clone());
-        handle.state = PerspectiveState::Synced;
-        crate::db::Ad4mDb::with_global_instance(|db| db.add_perspective(&handle)).unwrap();
+        p.persisted
+            .update(|handle| {
+                handle.add_owner(alice);
+                handle.shared_url = Some(url.clone());
+                handle.state = PerspectiveState::Synced;
+                crate::db::Ad4mDb::with_global_instance(|db| db.add_perspective(&handle)).unwrap();
+                handle.clone()
+            })
+            .await;
     }
     crate::perspectives::register_perspective(p.uuid.clone(), p.clone());
     let gate = gates::arm(&lang, MountPoint::InitialSnapshotFetched);
@@ -942,7 +1017,7 @@ async fn joining_during_the_first_mount_snapshot_is_refused() {
         ),
     )
     .await;
-    let owners = p.persisted.lock().await.get_owners();
+    let owners = p.persisted.load().get_owners();
     gate.release();
     let mounted = tokio::time::timeout(Duration::from_secs(10), mount)
         .await

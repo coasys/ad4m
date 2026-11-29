@@ -31,7 +31,9 @@ async fn mount_shapes_are_registered_classes() {
     let (p, _ctx) = mounted(&lang).await;
     crate::perspectives::unregister_mount(&lang, &p.uuid);
 
-    let shapes = p.shapes(Some(vec!["mounttest://MountThing".into()])).unwrap();
+    let shapes = p
+        .shapes(Some(vec!["mounttest://MountThing".into()]))
+        .unwrap();
     assert_eq!(shapes.len(), 1, "{shapes:?}");
     assert_eq!(shapes[0].name, "MountThing");
     let old_writer = p
@@ -64,7 +66,10 @@ async fn a_shape_name_that_is_not_its_class_segment_is_refused() {
 
     let error = p.mount(&lang).await.unwrap_err().to_string();
     for part in ["mounttest://Thing", "MountThing", "Thing"] {
-        assert!(error.contains(part), "the refusal must name {part}: {error}");
+        assert!(
+            error.contains(part),
+            "the refusal must name {part}: {error}"
+        );
     }
     assert!(class_index(&p, "mounttest://Thing").await.is_empty());
     assert!(p.mounts().await.unwrap().is_empty());
@@ -88,6 +93,9 @@ async fn mount_shapes_are_signed_by_the_caller() {
 
     let index = class_index(&p, "mounttest://MountThing").await;
     assert_eq!(index.len(), 1, "{index:?}");
-    assert_eq!(index[0].author, alice_did, "shape links signed by the main agent");
+    assert_eq!(
+        index[0].author, alice_did,
+        "shape links signed by the main agent"
+    );
     assert_eq!(index[0].status, Some(LinkStatus::Shared));
 }

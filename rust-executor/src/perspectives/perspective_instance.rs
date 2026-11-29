@@ -33,6 +33,7 @@ use crate::types::{
     PerspectiveExpression, PerspectiveHandle, PerspectiveLinkEvent, PerspectiveLinkUpdatedEvent,
     PerspectiveState, PerspectiveStateFilter,
 };
+#[cfg(test)]
 use ad4m_client::literal::Literal;
 use chrono::DateTime;
 use deno_core::anyhow::anyhow;
@@ -83,17 +84,13 @@ mod mount_classes;
 mod mount_links;
 pub(crate) use mount_lifecycle::next_mount_seq;
 // Test seam: deterministic pause points in the mount engine's runs.
-pub(crate) mod mount_gates;
 mod containment;
+pub(crate) mod mount_gates;
 // Class registration and the registry of shapes.
 mod shapes;
-// Name-keyed SDNA writes: `add_sdna`/`add_sdna_batch`, kept for mount
-// installs (their class names are not the target-class basename).
-mod sdna_writes;
 #[cfg(test)]
 pub(crate) use abstract_classes::faults::fail_next_index;
 pub use call_actions::with_interact_grant;
-pub use sdna_writes::SdnaType;
 pub use shapes::{RegisterResult, ShapeSummary};
 mod runner;
 #[cfg(test)]

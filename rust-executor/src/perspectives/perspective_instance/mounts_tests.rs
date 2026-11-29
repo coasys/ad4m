@@ -88,7 +88,10 @@ async fn calls(lang: &str) -> Vec<Value> {
 }
 
 /// Every stored link whose source sits under `lang`.
-pub(super) async fn lang_links(p: &PerspectiveInstance, lang: &str) -> Vec<DecoratedLinkExpression> {
+pub(super) async fn lang_links(
+    p: &PerspectiveInstance,
+    lang: &str,
+) -> Vec<DecoratedLinkExpression> {
     let prefix = format!("{lang}://");
     p.get_links(&LinkQuery::default())
         .await
@@ -101,7 +104,11 @@ pub(super) async fn lang_links(p: &PerspectiveInstance, lang: &str) -> Vec<Decor
 #[tokio::test]
 async fn mounted_records_are_instances() {
     let lang = load_mount_test_language().await;
-    create(&lang, json!({"title": "a", "done": true, "tags": ["x", "y"]})).await;
+    create(
+        &lang,
+        json!({"title": "a", "done": true, "tags": ["x", "y"]}),
+    )
+    .await;
     let (p, _ctx) = mounted(&lang).await;
 
     let instances = things(&p).await;
@@ -116,7 +123,11 @@ async fn mounted_records_are_instances() {
 #[tokio::test]
 async fn mounted_links_are_local_and_never_committed() {
     let lang = load_mount_test_language().await;
-    create(&lang, json!({"title": "a", "done": true, "tags": ["x", "y"]})).await;
+    create(
+        &lang,
+        json!({"title": "a", "done": true, "tags": ["x", "y"]}),
+    )
+    .await;
     let (p, _ctx) = mounted(&lang).await;
 
     // Every link under the language's address space is a Local cache link —
@@ -277,15 +288,14 @@ async fn unmount_leaves_nothing_under_the_language() {
 
     assert!(lang_links(&p, &lang).await.is_empty());
     // The mount link itself is gone.
-    assert!(
-        p.get_links(&LinkQuery {
+    assert!(p
+        .get_links(&LinkQuery {
             predicate: Some("ad4m://mount".to_string()),
             ..Default::default()
         })
         .await
         .unwrap()
-        .is_empty()
-    );
+        .is_empty());
     assert!(p.mounts().await.unwrap().is_empty());
     assert!(crate::perspectives::perspectives_for_mount(&lang).is_empty());
 }
@@ -310,7 +320,7 @@ async fn a_mount_survives_a_restart() {
         // hold clones of the instance, so hold a handle on the store and
         // wait for their clones to go before reopening (a second store on
         // the path while one is open is a RocksDB LOCK failure).
-        let handle = p.persisted.lock().await.clone();
+        let handle = (*p.persisted.load()).clone();
         let uuid = handle.uuid.clone();
         let store = p.sparql_store.clone();
         crate::perspectives::unregister_mount(&lang, &uuid);
@@ -374,8 +384,16 @@ async fn a_subscription_fires_on_sync() {
     // subscribed_queries_loop is not running; drive one pass over the
     // links the sync wrote (its -a +b title change).
     let mut writes = subscription_triggers::Writes::new();
-    writes.record(&format!("{lang}://t1"), "mounttest://title", "literal:string:a");
-    writes.record(&format!("{lang}://t1"), "mounttest://title", "literal:string:b");
+    writes.record(
+        &format!("{lang}://t1"),
+        "mounttest://title",
+        "literal:string:a",
+    );
+    writes.record(
+        &format!("{lang}://t1"),
+        "mounttest://title",
+        "literal:string:b",
+    );
     p.check_subscribed_queries(ChangedPredicates::Specific(writes))
         .await;
 
@@ -395,7 +413,10 @@ async fn a_subscription_fires_on_sync() {
     })
     .await
     .expect("the subscription never pushed the sync's change");
-    assert!(update.contains("\"b\""), "update misses the new title: {update}");
+    assert!(
+        update.contains("\"b\""),
+        "update misses the new title: {update}"
+    );
 }
 
 #[tokio::test]
@@ -429,10 +450,7 @@ async fn a_language_without_mount_exports_is_refused() {
     let (mut p, _shapes, _ctx) =
         crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
     let error = p.mount(&lang).await.unwrap_err();
-    assert!(
-        error.to_string().contains("cannot be mounted"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("cannot be mounted"), "{error}");
     assert!(
         p.get_links(&LinkQuery {
             predicate: Some("ad4m://mount".to_string()),
@@ -479,8 +497,11 @@ async fn a_version_change_reinstalls_shapes() {
 async fn two_thousand_records_first_sync() {
     let lang = load_mount_test_language().await;
     for i in 0..2000 {
-        create(&lang, json!({"title": format!("record {i}"), "done": i % 2 == 0, "tags": ["a", "b"]}))
-            .await;
+        create(
+            &lang,
+            json!({"title": format!("record {i}"), "done": i % 2 == 0, "tags": ["a", "b"]}),
+        )
+        .await;
     }
     let (mut p, _shapes, _ctx) =
         crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
@@ -896,33 +917,6 @@ async fn a_resync_reads_the_ledger_once_per_snapshot() {
         reads <= 3,
         "an unchanged sync of ten records read the ledger {reads} times"
     );
-}
-
-/// A mount shape whose name is not its target class's basename
-/// (`MountThing`, `mounttest://Thing`) gets its name node from `add_sdna`:
-/// one class-type link and one shape link, and queries by the name work.
-#[tokio::test]
-async fn a_mounted_class_name_gets_one_alias_node() {
-    let lang = load_mount_test_language().await;
-    create(&lang, json!({"title": "a"})).await;
-    let (p, _ctx) = mounted(&lang).await;
-    crate::perspectives::unregister_mount(&lang, &p.uuid);
-
-    let node = "literal:string:shacl://MountThing".to_string();
-    for predicate in ["rdf://type", "ad4m://shape"] {
-        let links = p
-            .get_links(&LinkQuery {
-                source: Some(node.clone()),
-                predicate: Some(predicate.to_string()),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        assert_eq!(links.len(), 1, "{predicate} on the name node: {links:?}");
-    }
-    let instances = things(&p).await;
-    assert_eq!(instances.len(), 1, "{instances:?}");
-    assert_eq!(instances[0]["title"], "a");
 }
 
 // Two distinct classes allow both languages to be mounted in one perspective.

@@ -31,16 +31,19 @@ use deno_core::error::AnyError;
 use serde_json::Value;
 use tokio::time::sleep;
 
+use super::mount_classes::parse_mount_shapes;
 use super::mount_gates::{pause, MountPoint};
 use super::mount_lifecycle::{next_mount_seq, MountPhase, MountSlot};
 use super::mount_links::MountWritten;
-use super::{PerspectiveInstance, SdnaType};
+use super::PerspectiveInstance;
 use crate::agent::AgentContext;
 use crate::languages::mount_types::{MountDelta, MountEntry, MountShapes, MountSyncReport};
 use crate::languages::LanguageController;
 use crate::perspectives::model_query::utils::{literal_target, parse_literal_value};
 use crate::perspectives::{register_mount, unregister_mount};
-use crate::types::{DecoratedLinkExpression, Link, LinkExpression, LinkQuery, LinkStatus};
+use crate::types::{
+    DecoratedLinkExpression, Link, LinkExpression, LinkMutations, LinkQuery, LinkStatus,
+};
 
 /// The mount link: `ad4m://self -[ad4m://mount]-> <lang>://project`,
 /// `Local`. Only a `Local` one counts as a mount (`mount_links`).
@@ -170,9 +173,9 @@ impl PerspectiveInstance {
                 MountPhase::Mounting => {
                     return Err(anyhow!("{lang_address} is already being mounted"))
                 }
-                MountPhase::Inactive => self
-                    .mount_lifecycles
-                    .enter(&mut slot, MountPhase::Mounting),
+                MountPhase::Inactive => {
+                    self.mount_lifecycles.enter(&mut slot, MountPhase::Mounting)
+                }
             }
         };
         let mut abandoned = AbandonedMount {
@@ -292,7 +295,8 @@ impl PerspectiveInstance {
                 "{lang_address} was unmounted while it was being mounted"
             ));
         }
-        self.install_mount_shapes(lang_address, &shapes).await?;
+        self.install_mount_shapes(lang_address, &shapes, &owner)
+            .await?;
         let written = async {
             // Written before any record: a start that finds it without a
             // mount link removes what this mount wrote.
@@ -390,10 +394,7 @@ impl PerspectiveInstance {
     /// Refused for a language this perspective has not mounted. The
     /// language is asked first; the result is applied under the mount's
     /// apply lock only if the mount is still the one the sync started on.
-    pub async fn sync_mount(
-        &mut self,
-        lang_address: &str,
-    ) -> Result<MountSyncReport, AnyError> {
+    pub async fn sync_mount(&mut self, lang_address: &str) -> Result<MountSyncReport, AnyError> {
         let Some(generation) = self.active_mount_generation(lang_address).await else {
             return Err(anyhow!(
                 "language {lang_address} is not mounted in perspective {}",
@@ -428,7 +429,8 @@ impl PerspectiveInstance {
             return Ok(MountSyncReport::default());
         }
         if self.mounted_version(lang_address).await?.as_deref() != Some(shapes.version.as_str()) {
-            self.install_mount_shapes(lang_address, &shapes).await?;
+            self.install_mount_shapes(lang_address, &shapes, &owner)
+                .await?;
             slot.schema_installed(seq);
         }
         let own = self.mount_own_classes(lang_address).await?;
@@ -532,7 +534,7 @@ impl PerspectiveInstance {
     /// owners refuses mounts, syncs and deltas: another owner would read the mirror of this
     /// one's snapshot.
     pub(crate) async fn mount_owner(&self) -> Result<AgentContext, AnyError> {
-        let owners = self.persisted.lock().await.get_owners();
+        let owners = self.persisted.load().get_owners();
         let mut agents: Vec<AgentContext> = Vec::new();
         for owner in owners {
             let agent = owner_context_of(Some(owner));
@@ -571,9 +573,7 @@ impl PerspectiveInstance {
     /// result takes it before it goes to the language (or as it arrives)
     /// and hands it to `apply_mount_delta`.
     pub(crate) async fn active_mount_generation(&self, lang_address: &str) -> Option<u64> {
-        self.mount_lifecycles
-            .active_generation(lang_address)
-            .await
+        self.mount_lifecycles.active_generation(lang_address).await
     }
 
     /// Apply one delta (`changed` records re-expanded, `removed` addresses
@@ -880,41 +880,34 @@ impl PerspectiveInstance {
         log::debug!("Mount resync loop ended for perspective {}", uuid);
     }
 
-    /// Install `shapes` (one SubjectClass per shape, Shared as `add_sdna`
-    /// writes them) once `check_class_ownership` lets this language install
-    /// them and it claimed them, then rewrite the mount's version link. The
-    /// check, the claim and the install hold the perspective's install lock,
-    /// so two mounts cannot both pass the check for the same class, and its
-    /// `sdna_change_mutex`, so no `register_shapes` or `add_sdna` lands
-    /// between the check and the install.
+    /// Install `shapes` through `register_shapes` (mount design §2.4,
+    /// #1981): each class is named after the last segment of its target
+    /// class, the shape links are written Shared in one diff, and they are
+    /// signed by `context`, the agent that mounts. Before that,
+    /// `check_class_ownership` must let this language install them, and it
+    /// claims them. The check, the claim and the install hold the
+    /// perspective's install lock, so two mounts cannot both pass the check
+    /// for the same class, and its `sdna_change_mutex`, so no other
+    /// `register_shapes` lands between the check and the install. Then the
+    /// mount's version link is rewritten.
     async fn install_mount_shapes(
         &mut self,
         lang_address: &str,
         shapes: &MountShapes,
+        context: &AgentContext,
     ) -> Result<(), AnyError> {
+        let parsed = parse_mount_shapes(lang_address, shapes)?;
         let lifecycles = self.mount_lifecycles.clone();
         let _installing = lifecycles.install_lock().await;
         let sdna = self.sdna_change_mutex.clone();
         let sdna_changing = sdna.lock().await;
-        self.check_class_ownership(lang_address, shapes).await?;
+        self.check_class_ownership(lang_address, &parsed).await?;
         pause(lang_address, MountPoint::OwnershipChecked).await;
         // Claimed before they are installed: an install that fails halfway
         // leaves classes this language may still install over on a retry.
-        self.claim_mount_classes(lang_address, shapes).await?;
-        let context = AgentContext::main_agent();
-        let entries = shapes
-            .shapes
-            .iter()
-            .map(|s| {
-                (
-                    s.name.clone(),
-                    String::new(),
-                    SdnaType::SubjectClass,
-                    Some(s.shape.to_string()),
-                )
-            })
-            .collect();
-        self.add_sdna_batch_locked(entries, &context).await?;
+        self.claim_mount_classes(lang_address, &parsed).await?;
+        self.register_shapes_holding_sdna_lock(parsed, LinkMutations::default(), &[], context)
+            .await?;
         drop(sdna_changing);
 
         self.remove_bookkeeping(lang_address).await?;
