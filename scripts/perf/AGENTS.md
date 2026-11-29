@@ -45,7 +45,7 @@ trend page. The full contract is the header of `scripts/perf/perf.mjs`.
   - `integration-tests-sfu`: every scenario writes `$PERF_RESULTS_DIR/sfu-<id>.json`
     (`tests/js/helpers/sfu/perf.ts`), and the step adds `sfu.suite.duration_ms`.
   - `integration-tests-sfu-capacity`: `tests/js/tests/sfu-capacity.test.ts` writes
-    `$PERF_RESULTS_DIR/sfu-capacity.json`: per call size (params `{participants}`)
+    `$PERF_RESULTS_DIR/sfu-capacity.json`: per call size and camera size (params `{participants, video}`, video as `320x240`)
     `sfu_capacity.cpu_percent`, `.datagrams_per_s`, `.loop_iterations_per_s` and
     `.cpu_ms_per_kdatagram`. The datagram and pass counts are `sfu.status` counters.
     Their limits are a factor of 1.2 (see `thresholds.json`).

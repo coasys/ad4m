@@ -28,7 +28,7 @@ import { startWorld, type World } from "../helpers/sfu/e2e/world.js";
  * the space falls back to mesh when the SFU fails, and that is not what is measured.
  *
  * The numbers go to `$PERF_RESULTS_DIR/sfu-capacity.json` for the nightly
- * history (`scripts/perf/AGENTS.md`), one series per call size. Without
+ * history (`scripts/perf/AGENTS.md`), one series per call size and camera size. Without
  * `PERF_RESULTS_DIR` they are printed only. Run after
  * `pnpm run prepare-test-local`:
  *
@@ -76,12 +76,12 @@ interface Measurement {
 }
 
 interface PerfMetric {
-  metric: string; value: number; unit: string; better: "lower" | "higher"; params: { participants: number };
+  metric: string; value: number; unit: string; better: "lower" | "higher"; params: { participants: number; video: string };
 }
 
-/** What the nightly history records for one measurement. */
+/** What the nightly history records for one measurement. A run with another camera size starts its own series. */
 function perfMetrics(m: Measurement): PerfMetric[] {
-  const params = { participants: m.participants };
+  const params = { participants: m.participants, video: `${VIDEO_W}x${VIDEO_H}` };
   return [
     { metric: "sfu_capacity.cpu_percent", value: m.cpuPercent, unit: "percent", better: "lower", params },
     { metric: "sfu_capacity.datagrams_per_s", value: m.datagramsPerS, unit: "datagrams/s", better: "higher", params },
