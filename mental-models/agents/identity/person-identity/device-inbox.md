@@ -27,6 +27,7 @@ sender                              identity store                    device
 3. A pre-join inbox holds at most 2 messages per writing identity, and one offer backs at most 2 messages. A joined inbox holds at most 16. A sealed message is at most 8 KiB.
 4. A list request deletes nothing. It can wait for a message (`?wait=`).
 5. The device opens a message (`open`) and checks it against its replayed log (`check_payload`). The result is `ClaimOffer`, `KeepMaster`, or `Stale` for a master key that is not the current one.
+6. An executor reads the inboxes of its main agent's key. While a device string is valid, it opens the pre-join messages with the wallet key (`open_sealed`) ([Joining](joining.md)). Once the agent has a device position, it reads the joined inbox at start, at unlock, at binding, every 15 minutes (`run_pull`) and on `identity.inbox`, and opens no message there. With the [custody channel](custody-channel.md) it keeps each message and sends `inbox-message` once. Without it, it deletes each message and logs an error. `identity.inboxPut` passes a sender's write through the agent language.
 
 </details>
 
@@ -35,6 +36,7 @@ sender                              identity store                    device
 - [ad4m-identity-core/src/inbox.rs](../../../../ad4m-identity-core/src/inbox.rs): `InboxPayload`, `seal`, `open`, `check_payload`, `Accept`, `PreInboxAuth`.
 - [ad4m-identity-core/src/seal.rs](../../../../ad4m-identity-core/src/seal.rs): the HPKE seal.
 - [identity-store/src/inbox.rs](../../../../identity-store/src/inbox.rs): `inbox_put_pre`, `inbox_put_joined`, `check_pre_reader`, `check_joined_reader`, `purge_ended`.
+- [rust-executor/src/identity/inbox.rs](../../../../rust-executor/src/identity/inbox.rs): `pull_inbox`, `run_pull`, `take_ticket`, `inbox_put`.
 - [docs-src/identity/did-scid-coasys-1.md](../../../../docs-src/identity/did-scid-coasys-1.md): section 17.
 
 </details>
