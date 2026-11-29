@@ -105,7 +105,10 @@ const PACKET_OVERHEAD_BYTES: u64 = 32;
 /// app-limited estimate stays within about 1.5 times the traffic acked (the
 /// estimator's ramp-up bound): at full state it read 1.2 times the traffic at
 /// p10 and 1.5 at p50, so a rule that steps down above the traffic is
-/// unstable. H only keeps an upgrade from landing on the traffic.
+/// unstable. H only keeps an upgrade from landing on the traffic. A lower H
+/// was measured worse: at 1.05 (with an immediate step-down line at 0.85 of
+/// the traffic) upgrades landed on the line and stepped straight back down,
+/// and e9 on a loaded host passed 9 of 12 runs, against 10 of 12 at 1.25.
 const UPGRADE_HEADROOM: f64 = 1.25;
 /// Step down at once when E is at or under this fraction of C + F.
 ///
