@@ -193,7 +193,7 @@ impl Unlocked {
 /// lock, since one process holds it.
 ///
 /// **The custody note** ([`Vault::custody_note`], [`CustodyNote`]): one small, non-secret value
-/// per identity *and per device key* — the key id of the executor the app speaks through, the
+/// per identity *and per device key* — the key id of the device key the app speaks with, the
 /// same key the record's device entry is keyed by. The key is shared by every app on the
 /// computer; the note is not: app A's release and app B's take on the same vault are two device
 /// entries in the record and two notes here, so neither overwrites the other. Apps that speak

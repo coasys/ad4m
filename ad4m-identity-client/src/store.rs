@@ -38,7 +38,7 @@
 //! | `identity.*` | Route |
 //! |---|---|
 //! | `status` | `GET /v1/keys/{deviceKey}`, then `GET /v1/logs/{scid}` for `keyId`, `revoked`, `head` |
-//! | `log` | `GET /v1/logs/{scid}?from=` paged to the head |
+//! | `log` | `GET /v1/logs/{scid}` paged from 0 to the head; `from` only trims the answer |
 //! | `keyOwner` | `GET /v1/keys/{key}` (`404` → `null`) |
 //! | `publish` | `POST /v1/logs/{scid}/events` (`409` → head when the log holds the events) |
 //! | `openOffer` | `POST /v1/offers/{scid}` |
@@ -157,8 +157,7 @@ fn no_identity() -> RpcError {
 fn no_store_keys() -> RpcError {
     error(
         503,
-        "no-store-keys: the phone trusts no store key, so it accepts no head from the store"
-            .to_string(),
+        "no-store-keys: the phone trusts no store key, so it signs and commits nothing".to_string(),
     )
 }
 
@@ -375,8 +374,8 @@ pub struct StoreEndpoint {
     /// refused when an offer's store is not this one).
     pub url: String,
     /// The store keys (Ed25519 multikeys) a signed head must be signed by — the executor's
-    /// `identity.storeKeys`. Empty: `ViaStore` accepts no head, so every call that signs or
-    /// commits refuses `no-store-keys`.
+    /// `identity.storeKeys`. Empty: reads take the store's heads unchecked, and every call that
+    /// signs or commits refuses `no-store-keys`.
     pub keys: Vec<String>,
 }
 
@@ -1505,8 +1504,9 @@ impl ViaStore {
                     "matchCode": claim["matchCode"],
                 })))
             }
-            // As `take_ticket` on the executor: a claim that the store refuses is logged by
-            // the caller; the message is acknowledged and the read goes on.
+            // As `take_ticket` on the executor: after a failed claim the message is
+            // acknowledged and the read goes on. The error is not reported: the holder sees the
+            // offer still open and can send it again.
             Err(_) => Ok(None),
         }
     }
