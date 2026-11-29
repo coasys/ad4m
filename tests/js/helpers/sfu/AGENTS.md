@@ -268,22 +268,50 @@ it, F its fixed traffic. Constants (measured with the e2e source below):
   from the selector or a gap. A receiver's own PLI is not limited.
 - F: per audio track the larger of `AUDIO_RESERVE_BPS` 64 kbit/s and its
   measured rate, plus each video without simulcast; it is never touched.
-- `UPGRADE_HEADROOM` H = 1.25, `UPGRADE_HOLD` 4 s: the band between the
-  step-down line (C + F > E) and the upgrade line (E >= H * (C + F + step)).
-  The step-down line is the traffic itself: with no bottleneck, str0m's
-  estimate settles near the traffic it carries (about 1.5 times at full
-  state), and a line below the estimate (the earlier 0.85 * E) stepped
-  receivers down after almost every upgrade.
+- `UPGRADE_HEADROOM` H = 1.25, `UPGRADE_HOLD` 4 s, `STEP_DOWN_IMMEDIATE`
+  0.50, `STEP_DOWN_CONFIRM` 4 s (`2 * RATE_WINDOW`). A shortfall is an
+  estimate strictly under the traffic (E < C + F). At the traffic a link
+  with no bottleneck settles, and that is not a cap. At or under 0.50 of
+  the traffic the step is immediate and backdated by `STEP_DOWN_CONFIRM`,
+  so the next layer does not wait while the collapse continues. Above that
+  and under the traffic the same step waits until two fresh rate windows
+  have both shown the shortfall. Downlink NACKs are not a separate signal:
+  str0m emits `MediaEgressStats` on this same 30 s stats timer, and a NACK
+  in that interval can predate the shortfall. The upgrade line is
+  E >= H * (C + F + step). An estimate under the
+  traffic cannot meet it, so a step does not oscillate with the climb back.
+  With no bottleneck, str0m's estimate settles near the traffic it carries
+  (about 1.5 times at full state). An overuse sets the estimate to 0.85 of
+  the observed throughput and holds it there. That reading is under the
+  traffic, so a cap that holds it for two windows is stepped down, and a
+  single window of it is not: a loaded runner's send-rate spike sat in the
+  old 0.50–0.80 band for about 4 s and then recovered (one of them at 0.86
+  of the traffic, two seconds after a grant). Stepping at the first window,
+  or at the traffic itself, undid that grant and the climb back outlasted
+  the e2e waits. A shaped downlink still forwarding layers the cap cannot
+  carry is far below the immediate line (700 kbit/s against two high layers
+  is about 0.2).
 
 Rules, per receiver, run on an estimate event, a track-set or ceiling change,
 a committed switch, a change in a track's set of live layers (a layer starts,
 or stops after `LAYER_TIMEOUT`), a layer or video that resumes after
 `LAYER_TIMEOUT`, or a deadline. There is no periodic tick: the earliest
-deadline (the hold's end, or the moment a live layer's rate is first measured)
-lowers the loop's timeout.
+deadline (the hold's end, the step-down confirmation's next rate window, or
+the moment a live layer's rate is first measured) lowers the loop's timeout.
 
-- When C + F > E, one video track drops one live layer (largest saving first,
-  ties by stable id), one per run.
+- When E <= 0.50 * (C + F) (`STEP_DOWN_IMMEDIATE`), one video track drops
+  one live layer at once (largest saving first, ties by stable id), one per
+  run, and the shortfall is backdated by `STEP_DOWN_CONFIRM`. A network cut
+  and a shaped link still forwarding the high layers land on the immediate
+  line. When the estimate is above half and strictly under the traffic, the
+  same step waits for two fresh `RATE_WINDOW`s (`STEP_DOWN_CONFIRM`, 4 s).
+  The window that armed the shortfall is `(since - RATE_WINDOW, since]`.
+  The next window, `(since, since + RATE_WINDOW]`, already shares no
+  packets with it. The loop wakes there and does not step. The step is one
+  window later. While the shortfall keeps holding, the next layer does not
+  wait again. One fresh window under the traffic, including a reading on
+  the 0.85 floor, does not step down. No estimate, or zero traffic, clears
+  the timers and never steps.
 - Upgrades: the receiver has one hold (`hold_since`). It runs while the
   cheapest step fits E >= H * (C + F + step), is re-checked at every run, and
   a dip, ceiling change, track-set change or completed switch resets it. When
