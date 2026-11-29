@@ -386,11 +386,14 @@ async fn a_record_of_a_class_the_mount_did_not_install_writes_nothing() {
                 generation,
                 super::mount_lifecycle::next_mount_seq(),
             )
-            .await;
-        assert!(
-            result.is_err(),
+            .await
+            .unwrap();
+        assert_eq!(
+            result.skipped.len(),
+            1,
             "a record of {class} was applied: {result:?}"
         );
+        assert_eq!(result.added, 0);
     }
     let forged = p
         .get_links(&LinkQuery {

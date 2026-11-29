@@ -42,7 +42,7 @@ use super::mount_links::MountWritten;
 use super::PerspectiveInstance;
 use crate::agent::AgentContext;
 use crate::languages::mount_types::{
-    MountDelta, MountEntry, MountInfo, MountShapes, MountState, MountSyncReport,
+    MountDelta, MountEntry, MountInfo, MountShapes, MountState, MountSyncReport, SkippedRecord,
 };
 use crate::languages::LanguageController;
 use crate::perspectives::model_query::utils::literal_target;
@@ -182,6 +182,10 @@ impl PerspectiveInstance {
                 }
             }
         };
+        if generation.is_some() {
+            // Deltas reach a `Mounting` slot and queue (review finding 5).
+            register_mount(lang_address, &self.uuid);
+        }
         let Some(generation) = generation else {
             return match self.purpose_of(lang_address).await? {
                 Some(p) if p == purpose => self.adopt_shapes(lang_address, purpose).await,
@@ -203,6 +207,9 @@ impl PerspectiveInstance {
             if slot.generation == generation && slot.phase == MountPhase::Mounting {
                 self.mount_lifecycles.enter(&mut slot, MountPhase::Inactive);
             }
+            if slot.phase != MountPhase::Active {
+                unregister_mount(lang_address, &self.uuid);
+            }
         } else {
             // The same path as on every peer (design §2.5 step 6): a language
             // this entry replaced in its purpose is deactivated.
@@ -220,6 +227,7 @@ impl PerspectiveInstance {
             return;
         }
         self.mount_lifecycles.enter(&mut slot, MountPhase::Inactive);
+        unregister_mount(lang_address, &self.uuid);
         if let Err(e) = self.remove_written_under(lang_address).await {
             log::warn!(
                 "perspective {}: cleaning up the abandoned mount of {lang_address} failed: {e}",
@@ -233,12 +241,19 @@ impl PerspectiveInstance {
     /// the same purpose (one diff). This is how a member adopts a new
     /// version; a sync never writes shapes.
     async fn adopt_shapes(&mut self, lang_address: &str, purpose: &str) -> Result<(), AnyError> {
-        let controller = LanguageController::global_instance();
         let owner = self.mount_owner().await?;
-        let shapes = crate::languages::mount_init::read_mount(lang_address, || async {
-            controller.mount_shapes(lang_address, &owner).await
-        })
-        .await?;
+        let shapes = {
+            let (l, o) = (lang_address.to_string(), owner.clone());
+            crate::languages::mount_init::read_mount(lang_address, move || {
+                let (l, o) = (l.clone(), o.clone());
+                async move {
+                    LanguageController::global_instance()
+                        .mount_shapes(&l, &o)
+                        .await
+                }
+            })
+            .await?
+        };
         let in_force = self.purposes_in_force().await?;
         let current = in_force
             .get(purpose)
@@ -259,15 +274,9 @@ impl PerspectiveInstance {
         generation: u64,
     ) -> Result<(), AnyError> {
         let seq = next_mount_seq();
-        let controller = LanguageController::global_instance();
         let owner = self.mount_owner().await?;
         // Only preparation is retried: never replay local writes or user actions.
-        let (shapes, snapshot) = crate::languages::mount_init::read_mount(lang_address, || async {
-            let shapes = controller.mount_shapes(lang_address, &owner).await?;
-            let snapshot = controller.mount_snapshot(lang_address, &owner).await?;
-            Ok((shapes, snapshot))
-        })
-        .await?;
+        let (shapes, snapshot) = read_language(lang_address, &owner).await?;
         pause(lang_address, MountPoint::InitialSnapshotFetched).await;
 
         let mut slot = self.mount_lifecycles.lock(lang_address).await;
@@ -279,36 +288,48 @@ impl PerspectiveInstance {
         // From here the mount is in force: the entry is written.
         self.install_mount_shapes(lang_address, purpose, &shapes, &owner)
             .await?;
-        if let Err(e) = self
+        match self
             .write_first_snapshot(lang_address, &mut slot, &snapshot.entries, seq)
             .await
         {
-            // The entry stands; reconcile retries the mirror each tick.
-            self.mount_lifecycles.enter(&mut slot, MountPhase::Inactive);
-            slot.note = Some((
-                MountState::Waiting {
-                    reason: format!("writing the mirror failed: {e}"),
-                },
-                String::new(),
-            ));
-            return Err(e);
+            Ok(needs_sync) => {
+                drop(slot);
+                if needs_sync {
+                    self.sync_mount(lang_address).await?;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                // The entry stands; reconcile retries the mirror each tick.
+                self.mount_lifecycles.enter(&mut slot, MountPhase::Inactive);
+                unregister_mount(lang_address, &self.uuid);
+                slot.note = Some((
+                    MountState::Waiting {
+                        reason: format!("writing the mirror failed: {e}"),
+                    },
+                    String::new(),
+                ));
+                Err(e)
+            }
         }
-        Ok(())
     }
 
-    /// Mirror the first snapshot of a mount and make it `Active`. On
-    /// failure what it wrote is removed again.
+    /// Mirror the first snapshot of a mount, apply the deltas that arrived
+    /// while it was `Mounting` and are newer than the snapshot (review
+    /// finding 5), and make it `Active`. On failure what it wrote is removed
+    /// again. Returns whether a sync should follow (the delta queue
+    /// overflowed).
     async fn write_first_snapshot(
         &mut self,
         lang_address: &str,
         slot: &mut MountSlot,
         entries: &[MountEntry],
         seq: u64,
-    ) -> Result<(), AnyError> {
+    ) -> Result<bool, AnyError> {
         let written = async {
             let own = self.mount_own_classes(lang_address).await?;
-            let records = self.stage_records(lang_address, &own, entries)?;
-            self.write_snapshot(lang_address, slot, records, seq)
+            let (records, skipped) = self.stage_records(lang_address, &own, entries);
+            self.write_snapshot(lang_address, slot, records, skipped, seq)
                 .await?;
             Ok::<(), AnyError>(())
         }
@@ -322,10 +343,23 @@ impl PerspectiveInstance {
             }
             return Err(e);
         }
+        let queued = std::mem::take(&mut slot.queued);
+        let overflowed = std::mem::replace(&mut slot.queue_overflowed, false);
+        for (delta, delta_seq) in queued {
+            if let Err(e) = self
+                .apply_delta_in(lang_address, slot, &delta, delta_seq)
+                .await
+            {
+                log::warn!(
+                    "perspective {}: a delta queued while {lang_address} mounted failed: {e}",
+                    self.uuid
+                );
+            }
+        }
         slot.phase = MountPhase::Active;
         slot.note = None;
         register_mount(lang_address, &self.uuid);
-        Ok(())
+        Ok(overflowed)
     }
 
     /// Remove every link the mount wrote under `<lang>://` (records and
@@ -412,14 +446,8 @@ impl PerspectiveInstance {
             ));
         };
         let seq = next_mount_seq();
-        let controller = LanguageController::global_instance();
         let owner = self.mount_owner().await?;
-        let (shapes, snapshot) = crate::languages::mount_init::read_mount(lang_address, || async {
-            let shapes = controller.mount_shapes(lang_address, &owner).await?;
-            let snapshot = controller.mount_snapshot(lang_address, &owner).await?;
-            Ok((shapes, snapshot))
-        })
-        .await?;
+        let (shapes, snapshot) = read_language(lang_address, &owner).await?;
         pause(lang_address, MountPoint::SnapshotFetched).await;
         self.note_shapes_behind(lang_address, &shapes.version).await;
 
@@ -436,8 +464,8 @@ impl PerspectiveInstance {
             return Ok(MountSyncReport::default());
         }
         let own = self.mount_own_classes(lang_address).await?;
-        let records = self.stage_records(lang_address, &own, &snapshot.entries)?;
-        self.write_snapshot(lang_address, &mut slot, records, seq)
+        let (records, skipped) = self.stage_records(lang_address, &own, &snapshot.entries);
+        self.write_snapshot(lang_address, &mut slot, records, skipped, seq)
             .await
     }
 
@@ -467,38 +495,52 @@ impl PerspectiveInstance {
         }
     }
 
-    /// Expand `entries` into the records they want, before any is
-    /// written: an entry that does not expand fails them all. An entry's
-    /// `class` must be one of `own`, the classes this mount installed
-    /// (`mount_own_classes`): a language writes no flag or property links for
-    /// another app's class, or a core one.
+    /// Expand `entries` into the records they want, before any is written.
+    /// An entry that does not expand is skipped and reported (review
+    /// finding 2), not a reason to fail the others: an entry's `class` must
+    /// be one of `own`, the classes its purpose holds (`mount_own_classes`),
+    /// so a language writes no flag or property links for another app's
+    /// class or a core one; and its data must expand.
     fn stage_records(
         &self,
         lang_address: &str,
         own: &HashSet<String>,
         entries: &[MountEntry],
-    ) -> Result<Vec<StagedRecord>, AnyError> {
-        entries
-            .iter()
-            .map(|entry| {
-                if !own.contains(&entry.r#class) {
-                    return Err(anyhow!(
-                        "mounted record {}: class {} is not a class {lang_address} installed",
-                        entry.address,
-                        entry.r#class
-                    ));
-                }
-                let source = format!("{lang_address}://{}", entry.address);
-                let links = self
-                    .expand_entry(entry, &source)
-                    .map_err(|e| anyhow!("mounted record {}: {e}", entry.address))?;
-                Ok(StagedRecord {
+    ) -> (Vec<StagedRecord>, Vec<SkippedRecord>) {
+        let mut staged = Vec::with_capacity(entries.len());
+        let mut skipped = Vec::new();
+        for entry in entries {
+            let skip = |reason: String| SkippedRecord {
+                address: entry.address.clone(),
+                class: entry.r#class.clone(),
+                reason,
+            };
+            if !own.contains(&entry.r#class) {
+                skipped.push(skip(format!(
+                    "class {} is not a class {lang_address} installed",
+                    entry.r#class
+                )));
+                continue;
+            }
+            let source = format!("{lang_address}://{}", entry.address);
+            match self.expand_entry(entry, &source) {
+                Ok(links) => staged.push(StagedRecord {
                     address: entry.address.clone(),
                     source,
                     links,
-                })
-            })
-            .collect()
+                }),
+                Err(e) => skipped.push(skip(e.to_string())),
+            }
+        }
+        for s in &skipped {
+            log::warn!(
+                "perspective {}: mounted record {} of {lang_address} skipped: {}",
+                self.uuid,
+                s.address,
+                s.reason
+            );
+        }
+        (staged, skipped)
     }
 
     /// Write a snapshot taken at `seq` (its `records` staged): diff each
@@ -512,13 +554,20 @@ impl PerspectiveInstance {
         lang_address: &str,
         slot: &mut MountSlot,
         records: Vec<StagedRecord>,
+        skipped: Vec<SkippedRecord>,
         seq: u64,
     ) -> Result<MountSyncReport, AnyError> {
         if slot.snapshot_is_stale(seq) {
             return Ok(MountSyncReport::default());
         }
         let mut report = MountSyncReport::default();
-        let mut wanted_sources = HashSet::new();
+        // A skipped record keeps its last mirrored version: the sweep below
+        // leaves its source alone.
+        let mut wanted_sources: HashSet<String> = skipped
+            .iter()
+            .map(|s| format!("{lang_address}://{}", s.address))
+            .collect();
+        report.skipped = skipped;
         // The ledger is read once per snapshot; `write_record` adds what it
         // writes.
         let mut written = self.mount_written(lang_address)?;
@@ -629,10 +678,33 @@ impl PerspectiveInstance {
             );
             return Ok(MountSyncReport::default());
         };
+        self.apply_delta_in(lang_address, &mut slot, delta, seq)
+            .await
+    }
+
+    /// A pushed delta for a mount that is not active: kept if the mount is
+    /// `Mounting` (review finding 5), dropped otherwise.
+    pub(crate) async fn queue_mount_delta(&self, lang_address: &str, delta: &MountDelta, seq: u64) {
+        let mut slot = self.mount_lifecycles.lock(lang_address).await;
+        if slot.phase == MountPhase::Mounting {
+            slot.queue_delta(delta, seq);
+        }
+    }
+
+    /// [`Self::apply_mount_delta`]'s work, under the apply lock `slot`.
+    async fn apply_delta_in(
+        &mut self,
+        lang_address: &str,
+        slot: &mut MountSlot,
+        delta: &MountDelta,
+        seq: u64,
+    ) -> Result<MountSyncReport, AnyError> {
         let mut report = MountSyncReport::default();
         let own = self.mount_own_classes(lang_address).await?;
         let mut written = self.mount_written(lang_address)?;
-        for record in self.stage_records(lang_address, &own, &delta.changed)? {
+        let (records, skipped) = self.stage_records(lang_address, &own, &delta.changed);
+        report.skipped = skipped;
+        for record in records {
             if !slot.delta_applies(&record.address, seq) {
                 continue;
             }
@@ -744,6 +816,7 @@ impl PerspectiveInstance {
             }
             self.mount_lifecycles.enter(&mut slot, MountPhase::Mounting)
         };
+        register_mount(lang_address, &self.uuid);
         if let Err(state) = self.activate_as(lang_address, entry, generation).await {
             log::info!(
                 "perspective {}: mount of {lang_address} is not active: {state:?}",
@@ -753,6 +826,9 @@ impl PerspectiveInstance {
             if slot.generation == generation && slot.phase == MountPhase::Mounting {
                 self.mount_lifecycles.enter(&mut slot, MountPhase::Inactive);
                 slot.note = Some((state, entry.hash.clone()));
+            }
+            if slot.phase != MountPhase::Active {
+                unregister_mount(lang_address, &self.uuid);
             }
         }
     }
@@ -798,13 +874,9 @@ impl PerspectiveInstance {
             .await
             .map_err(|e| waiting(e.to_string()))?;
         let seq = next_mount_seq();
-        let (shapes, snapshot) = crate::languages::mount_init::read_mount(lang_address, || async {
-            let shapes = controller.mount_shapes(lang_address, &owner).await?;
-            let snapshot = controller.mount_snapshot(lang_address, &owner).await?;
-            Ok((shapes, snapshot))
-        })
-        .await
-        .map_err(|e| waiting(format!("reading the language failed: {e}")))?;
+        let (shapes, snapshot) = read_language(lang_address, &owner)
+            .await
+            .map_err(|e| waiting(format!("reading the language failed: {e}")))?;
         pause(lang_address, MountPoint::SnapshotFetched).await;
         if entry.entry.shapes_version.as_deref() != Some(shapes.version.as_str()) {
             log::info!(
@@ -827,9 +899,20 @@ impl PerspectiveInstance {
             // Unmounted meanwhile: that wins.
             return Ok(());
         }
-        self.write_first_snapshot(lang_address, &mut slot, &snapshot.entries, seq)
+        let needs_sync = self
+            .write_first_snapshot(lang_address, &mut slot, &snapshot.entries, seq)
             .await
-            .map_err(|e| waiting(format!("writing the mirror failed: {e}")))
+            .map_err(|e| waiting(format!("writing the mirror failed: {e}")))?;
+        drop(slot);
+        if needs_sync {
+            if let Err(e) = self.sync_mount(lang_address).await {
+                log::warn!(
+                    "perspective {}: sync after activating {lang_address} failed: {e}",
+                    self.uuid
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Deactivate `lang` here: a new generation (whatever is in flight
@@ -1256,6 +1339,25 @@ impl PerspectiveInstance {
             },
         }
     }
+}
+
+/// Read `mountShapes()` and `mountSnapshot()` of `lang` as `owner`, bounded
+/// and single-flight per language (`mount_init::read_mount`).
+async fn read_language(
+    lang_address: &str,
+    owner: &AgentContext,
+) -> Result<(MountShapes, crate::languages::mount_types::MountSnapshot), AnyError> {
+    let (l, o) = (lang_address.to_string(), owner.clone());
+    crate::languages::mount_init::read_mount(lang_address, move || {
+        let (l, o) = (l.clone(), o.clone());
+        async move {
+            let controller = LanguageController::global_instance();
+            let shapes = controller.mount_shapes(&l, &o).await?;
+            let snapshot = controller.mount_snapshot(&l, &o).await?;
+            Ok((shapes, snapshot))
+        }
+    })
+    .await
 }
 
 /// The purpose a mount takes when the caller names none: the language's

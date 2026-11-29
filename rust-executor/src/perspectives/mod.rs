@@ -623,6 +623,8 @@ async fn apply_pushed_mount_delta(
                 continue;
             }
             let Some(generation) = p.active_mount_generation(&language_address).await else {
+                // A mount still reading its first snapshot keeps it.
+                p.queue_mount_delta(&language_address, &delta, seq).await;
                 continue;
             };
             if let Err(e) = p

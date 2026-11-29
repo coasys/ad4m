@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
 
-use crate::languages::mount_types::MountState;
+use crate::languages::mount_types::{MountDelta, MountState};
 
 /// The order of everything mounted languages report (see the module doc).
 /// One counter for all languages; only the order matters.
@@ -67,7 +67,16 @@ pub(crate) struct MountSlot {
     /// Why an inactive mount is not active, and the hash of the entry the
     /// note is about (a new entry clears a refusal).
     pub(crate) note: Option<(MountState, String)>,
+    /// Deltas that arrived while the mount was `Mounting`, with their
+    /// sequence numbers (review finding 5); applied after the first
+    /// snapshot. At most [`MAX_QUEUED_DELTAS`]; on overflow the queue is
+    /// dropped and one sync runs after activation.
+    pub(crate) queued: Vec<(MountDelta, u64)>,
+    pub(crate) queue_overflowed: bool,
 }
+
+/// How many deltas a `Mounting` slot keeps (review finding 5).
+pub(crate) const MAX_QUEUED_DELTAS: usize = 256;
 
 impl MountSlot {
     /// Whether a run that started at `generation` may still apply.
@@ -95,6 +104,19 @@ impl MountSlot {
     /// the snapshot leaves it alone.
     pub(crate) fn newer_than_snapshot(&self, address: &str, seq: u64) -> bool {
         self.seen.get(address).is_some_and(|s| *s > seq)
+    }
+
+    /// Keep a delta that arrived while `Mounting` (see `queued`).
+    pub(crate) fn queue_delta(&mut self, delta: &MountDelta, seq: u64) {
+        if self.queue_overflowed {
+            return;
+        }
+        if self.queued.len() >= MAX_QUEUED_DELTAS {
+            self.queued.clear();
+            self.queue_overflowed = true;
+            return;
+        }
+        self.queued.push((delta.clone(), seq));
     }
 
     /// Record that a snapshot taken at `seq` was applied.
@@ -136,6 +158,8 @@ impl MountLifecycles {
                     last_snapshot: 0,
                     seen: HashMap::new(),
                     note: None,
+                    queued: Vec::new(),
+                    queue_overflowed: false,
                 }))
             })
             .clone();
@@ -179,6 +203,8 @@ impl MountLifecycles {
     pub(crate) fn enter(&self, slot: &mut MountSlot, phase: MountPhase) -> u64 {
         slot.phase = phase;
         slot.note = None;
+        slot.queued.clear();
+        slot.queue_overflowed = false;
         slot.last_snapshot = 0;
         slot.seen.clear();
         slot.generation = self.generations.fetch_add(1, Ordering::SeqCst) + 1;

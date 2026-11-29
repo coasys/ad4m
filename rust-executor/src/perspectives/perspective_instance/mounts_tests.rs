@@ -218,7 +218,8 @@ async fn sync_applies_a_change_as_one_link() {
         report,
         MountSyncReport {
             added: 1,
-            removed: 1
+            removed: 1,
+            skipped: vec![],
         }
     );
 
@@ -976,18 +977,20 @@ async fn pending_sync_read_times_out_and_resync_reaches_next_language() {
         Some(MountError::ReadTimeout { language_address, after_ms: 75_000 })
         if language_address == &stuck));
 
-    // Exercise the real sequential resync loop, with the first language stuck again.
-    let gate = arm(&stuck, MountPoint::SnapshotReading);
+    // Review finding 6: the timed-out read still holds the language, so the
+    // real sequential resync loop starts no second read of it and reaches
+    // the next language in the same pass.
     let next = arm(&healthy, MountPoint::SnapshotFetched);
     super::mounts::set_mount_resync_interval_for_test(Duration::from_millis(1));
     let instance = p.clone();
     let loop_handle = tokio::spawn(async move { instance.mount_resync_loop().await });
-    expire_mount_read(&gate).await;
-    super::mounts::set_mount_resync_interval_for_test(Duration::from_secs(15));
     tokio::time::timeout(Duration::from_secs(5), next.arrived())
         .await
         .expect("resync must reach the next language in the same pass");
+    super::mounts::set_mount_resync_interval_for_test(Duration::from_secs(15));
     next.release();
+    // Let the stuck read settle.
+    gate.release();
     p.teardown_background_tasks().await;
     loop_handle.await.unwrap();
     assert!(lang_links(&p, &healthy)

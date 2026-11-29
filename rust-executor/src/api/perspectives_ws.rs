@@ -1140,19 +1140,34 @@ async fn mount_handler(params: Value, ctx: Arc<RequestContext>) -> Result<Value,
     Ok(Value::Bool(true))
 }
 
-async fn unmount_handler(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+/// The same gate as `perspective.mount` (hook H1, mount review finding 4).
+async fn unmount_handler(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let language_address = params.require_str("languageAddress")?;
     let mut perspective = guarded_perspective(&params).await?;
     perspective
-        .unmount(&language_address)
+        .unmount_by(&language_address, &ctx.acts_as())
         .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
+        .map_err(|e| {
+            if e.to_string().contains("only an owner") {
+                WsRpcError::forbidden(e.to_string())
+            } else {
+                WsRpcError::internal(e.to_string())
+            }
+        })?;
     Ok(Value::Bool(true))
 }
 
-async fn sync_mount_handler(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+/// A sync reads the language as the perspective's owner, so only its owner
+/// may ask for one (mount review finding 4).
+async fn sync_mount_handler(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let language_address = params.require_str("languageAddress")?;
     let mut perspective = guarded_perspective(&params).await?;
+    if !perspective.is_owned_as(&ctx.acts_as()).await {
+        return Err(WsRpcError::forbidden(format!(
+            "only the owner of perspective {} may sync its mounts",
+            perspective.uuid
+        )));
+    }
     let report = perspective
         .sync_mount(&language_address)
         .await

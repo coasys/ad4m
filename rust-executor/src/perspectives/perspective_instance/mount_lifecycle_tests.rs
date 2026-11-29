@@ -523,44 +523,6 @@ async fn a_failed_snapshot_leaves_no_mount_and_a_retry_works() {
     );
 }
 
-#[tokio::test]
-async fn an_invalid_entry_leaves_no_records_and_a_retry_works() {
-    let lang = load_mount_test_language().await;
-    create(&lang, json!({"title": "a"})).await;
-    let (mut p, _shapes, _ctx) =
-        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
-
-    project(
-        &lang,
-        "setSnapshotFault",
-        json!({"extra": [{"class": "NoSuchClass", "address": "bad", "data": {}}]}),
-    )
-    .await;
-    // The language answered, so the entry is written; the mirror is not.
-    assert!(p.mount(&lang).await.is_err());
-    let records = lang_links(&p, &lang).await;
-    assert!(
-        records.is_empty(),
-        "a failed mount wrote records: {records:?}"
-    );
-    let list = p.mount_list().await.unwrap();
-    assert!(
-        matches!(list[0].phase, MountState::Waiting { .. }),
-        "{list:?}"
-    );
-
-    // Fixed in the language: the next reconcile mirrors it.
-    project(&lang, "setSnapshotFault", json!({})).await;
-    p.reconcile_mounts().await;
-    let instances = things(&p).await;
-    crate::perspectives::unregister_mount(&lang, &p.uuid);
-    assert_eq!(
-        instances.len(),
-        1,
-        "the retry imported nothing: {instances:?}"
-    );
-}
-
 // --- An interrupted first mount leaves nothing behind -----------------------
 
 /// Reopen `p` from its handle, as a restart does, once nothing else holds

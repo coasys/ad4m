@@ -39,11 +39,24 @@ pub struct MountSnapshot {
 /// What a mount sync reports back: how many links the expansion added to
 /// and removed from the perspective's store (one link per changed property
 /// value — a title edit is `{added: 1, removed: 1}`).
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, TS)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, TS)]
 #[ts(export)]
 pub struct MountSyncReport {
     pub added: usize,
     pub removed: usize,
+    /// Records the sync did not write (mount review finding 2): each keeps
+    /// its last mirrored version.
+    #[serde(default)]
+    pub skipped: Vec<SkippedRecord>,
+}
+
+/// One record a sync or delta skipped, and why.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, TS)]
+#[ts(export)]
+pub struct SkippedRecord {
+    pub address: String,
+    pub class: String,
+    pub reason: String,
 }
 
 /// What a `call` action's interaction returns: the address of the primary
