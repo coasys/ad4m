@@ -27,13 +27,13 @@ fn update_everywhere() -> Vec<crate::agent::capabilities::Capability> {
 async fn a_managed_users_mount_and_sync_read_the_language_as_that_user() {
     let lang = load_mount_test_language().await;
     let p = registered_perspective(&[]).await;
-    let alice = "did:key:z6MkAliceMountUser";
+    let alice_did = crate::test_utils::create_test_user("alicemountuser@mount.test");
+    let alice = alice_did.as_str();
     crate::perspectives::get_perspective(&p.0)
         .unwrap()
         .persisted
-        .lock()
-        .await
-        .add_owner(alice);
+        .update(|h| h.add_owner(alice))
+        .await;
     let params = json!({ "uuid": p.0, "languageAddress": lang });
 
     for method in ["perspective.mount", "perspective.syncMount"] {
@@ -113,7 +113,8 @@ fn a_mount_and_a_sync_get_the_long_timeout() {
 #[tokio::test]
 async fn a_mount_needs_the_caller_to_be_the_single_owner() {
     let lang = load_mount_test_language().await;
-    let alice = "did:key:z6MkAliceSingleOwner";
+    let alice_did = crate::test_utils::create_test_user("alicesingleowner@mount.test");
+    let alice = alice_did.as_str();
     let bob = "did:key:z6MkBobSingleOwner";
     let main_did =
         crate::agent::did_for_context(&crate::agent::AgentContext::main_agent()).unwrap();
@@ -136,7 +137,7 @@ async fn a_mount_needs_the_caller_to_be_the_single_owner() {
             let p = registered_perspective(&[]).await;
             let perspective = crate::perspectives::get_perspective(&p.0).unwrap();
             for owner in &owners {
-                perspective.persisted.lock().await.add_owner(owner);
+                perspective.persisted.update(|h| h.add_owner(owner)).await;
             }
             let params = json!({ "uuid": p.0, "languageAddress": lang });
             let result = call_as(ctx, "perspective.mount", params).await;
