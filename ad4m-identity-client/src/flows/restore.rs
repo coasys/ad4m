@@ -462,7 +462,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
                 return Ok(id.clone());
             }
             return Err(ClientError::Protocol(format!(
-                "this device's key was revoked from {}; it cannot join again",
+                "this device's key was revoked or unlinked from {}; it cannot join again",
                 self.did
             )));
         }
