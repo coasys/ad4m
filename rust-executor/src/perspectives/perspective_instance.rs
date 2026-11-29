@@ -145,6 +145,10 @@ mod mount_lifecycle_tests;
 mod mount_ownership_tests;
 
 #[cfg(test)]
+#[path = "perspective_instance/mount_shared_tests.rs"]
+mod mount_shared_tests;
+
+#[cfg(test)]
 #[path = "perspective_instance_join_tests.rs"]
 mod join_tests;
 
