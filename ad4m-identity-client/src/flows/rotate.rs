@@ -68,7 +68,8 @@ pub struct Rotated {
     /// Master *n*+1 put into each kept holder's inbox, by device key id: the message id, or why
     /// the push failed (a failure that may pass later stays on the vault's retry list).
     pub pushes: Vec<(KeyId, Result<String, ClientError>)>,
-    /// The record write after the pushes. The rotation stands either way.
+    /// The record write: the one before the pushes (none go when it fails), or the marking
+    /// write after them when a push went out. The rotation stands either way.
     pub record: Result<u64, ClientError>,
     /// The index of the master key the vault keeps after this rotation ([`Vault::promote_master`]
     /// or the vault rule of [`Vault::store_master`]): this rotation's *n*+1, or a later one

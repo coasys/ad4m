@@ -1,0 +1,40 @@
+# Person identity
+
+A person's identity is a `did:scid:coasys:1` DID: a key log signed by the person's master keys. A device key signs only one event: the `unlink` of itself. An agent's `did:key` can be a **device key** in that log, and then it speaks for the person, except a key with the bot mark, which belongs to a [bot](bots/README.md). The executor holds device keys only; the master keys and the 12 words stay in the person's apps. The identity store also holds what a person's devices leave for each other: device inboxes, the private record and the request box.
+
+**Why:** A master key that never reaches an executor cannot leak from it. The person adds and removes devices in the log, and every executor checks a key against the same log. Logs arrive through the agent language (the identity store), so a deployment can change the store without a change to the executor.
+
+**Parent:** [Identity](../README.md)
+
+## Parts
+- [Store data](store-data/README.md): what the identity store holds for the devices besides key logs.
+- [Joining](joining.md): how the main agent claims an offer, by link or device string, and binds.
+- [Custody channel](custody-channel.md): the calls of the desktop app's custody service.
+- [Master key](master-key/README.md): who keeps it, and how it is rotated, restored or removed.
+- [Bots](bots/README.md): agents that act for the person under a bot grant.
+
+<details><summary>How it works</summary>
+
+1. `KelCache` keeps each log the executor checked (`SqliteChainStore` `coasys:kel`, and the accepted head in `identity_heads`). The **trusted seq** is the seq of the store-signed head it accepted under a key of `identity.storeKeys` (`KelCache::trusted`). `IdentitySettings::from_config` takes `identity.storeUrl` and `identity.storeKeys` from the config, else the bootstrap seed's `identityStore`. A configured store URL never takes the seed's keys: it needs its own `identity.storeKeys`, else `identity.publish` and `identity.claimOffer` refuse with `no-store-keys`.
+2. `record_agent_if_listed` binds a local agent's `did:key` to the SCID in `identity_agents` when the key is valid at the trusted seq and carries no bot mark. On the first binding it publishes the **person profile** ([Agent profiles](../profiles.md)). For the main agent, the claim that listed the key can hold or stop this binding ([Joining](joining.md)). `identity_of_agent` reads the binding; `agent.get` and `agent.status` carry it as `identity`.
+3. `LanguageController::verify_expression_proof` checks a profile by a `did:scid` author with `identity::verify_expression`: the signing key must be valid at the record's anchor ([Signing and verification](../signing-and-verification.md)). Links are judged at their own anchor ([Link verdicts](../../../perspectives/links/verdicts.md)).
+4. A device joins when a holder confirms the claim of its key. For the main agent, the operator record limits the first link ([Joining](joining.md)).
+5. A different valid event at a held seq is a fork: the executor sends `identity-fork` to the local agents that speak for the identity. `identity.resetLog` drops the cached log.
+6. `identity.rekey` (local only) gives the main agent a new wallet key; nothing changes in a log ([Wallet and keys](../wallet-and-keys.md)). It revokes the main agent's grants, moves owners from the retired DID, and republishes the profile.
+7. `identity.unlinkSelf` publishes an `unlink` that the agent's device key signs (`identity/unlink.rs`). The executor then takes the key out of use and deletes its secret. The main agent gets a new key, as with `identity.rekey`. A managed agent's key is retired, and its grants end. When the log that a local agent speaks for shows its key unlinked or revoked, the key ends the same way.
+8. A **holder** is an app that keeps the master key ([Master key](master-key/README.md)). It runs the flows of `ad4m-identity-client`, which reach the store through the `identity.*` calls of its executor. The flows link a device ([Joining](joining.md)), send it the master key ([Device inbox](store-data/device-inbox.md)), write the [Private record](store-data/private-record.md), answer the [Request box](store-data/request-box.md), revoke or unlink device keys, and [rotate](master-key/rotation.md), [restore](master-key/restore.md) or remove the master key.
+
+RPC calls: `identity.status`, `log`, `resolve`, `keyOwner`, `resetLog`, `cosignIncept`, `publish`, `unlinkSelf`, `openOffer`, `offers`, `claimOffer`, `joinStatus`, `acceptJoin`, `cancelJoin`, `prepareDevice`, `endPrepared`, `inbox`, `inboxSealed`, `inboxAck`, `inboxPut`, `record`, `recordPut`, `unwrapRecordKey`, `requests`, `postRequest`, `deleteRequest`, `devices`, `rekey`, `custodyStatus`.
+
+</details>
+
+<details><summary>Where in the code</summary>
+
+- [rust-executor/src/identity/](../../../../rust-executor/src/identity): the executor's side; file map and rules in its [AGENTS.md](../../../../rust-executor/src/identity/AGENTS.md).
+- [rust-executor/src/api/identity_ws.rs](../../../../rust-executor/src/api/identity_ws.rs): the `identity.*` methods and their guards.
+- [rust-executor/src/db/identity.rs](../../../../rust-executor/src/db/identity.rs): `operator_record`, `identity_agents`, `identity_joins`.
+- [ad4m-hash-chain/](../../../../ad4m-hash-chain), [ad4m-identity-core/](../../../../ad4m-identity-core): the log and its rules. [ad4m-identity-client/](../../../../ad4m-identity-client): the holder's side (`flows/`, `Vault`, `WithEncKey`). [identity-store/](../../../../identity-store): the store.
+- [core/src/identity/IdentityClient.ts](../../../../core/src/identity/IdentityClient.ts): the SDK calls. [cli/src/identity.rs](../../../../cli/src/identity.rs): `init --operator`, `claim`, `link-code`, `rekey`.
+- [docs-src/identity/did-scid-coasys-1.md](../../../../docs-src/identity/did-scid-coasys-1.md): the DID method spec.
+
+</details>

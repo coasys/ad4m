@@ -1,0 +1,45 @@
+# Private record
+
+The **private record** is the encrypted description of the devices of a person's identity. The identity store holds one per identity and cannot open it.
+
+**Why:** Device names, addresses and the devices that hold the master key stay out of the key log. A writer takes the device keys from the log, so it encrypts to every device without an old copy of the record. A revoked device cannot read a later version.
+
+**Parent:** [Store data](README.md)
+
+<details><summary>How it works</summary>
+
+```
+PrivateRecord ── encrypt, fresh record key per version ──► SealedRecord (signed by the writer)
+                 record key sealed to each reader                 │
+                                                                  ▼
+reader ◄── record and receipt ── identity store: check, keep, sign a receipt
+```
+
+1. The plaintext (`PrivateRecord`) holds, per device key, its name, kind, place and address, whether it runs an executor, its operator, whether it holds the master key, and the index of that master key (`masterIndex`). It also holds the time of the last check of the 12 words and the pending revocations.
+2. The record key is sealed to every device key that is valid at the head, has an encryption key and carries no bot mark. It is also sealed to the **recovery key** when the record names one (`readers`).
+3. The writer signs the whole envelope: a device key without the bot mark that is valid at the head, or the current master key.
+4. The store keeps a write only when the signature verifies at the head, the record key is sealed to exactly the readers, and the version is the stored one plus one.
+5. The recovery key derives from the 12 words. It counts only with an attestation by the current master key. A device write must keep the recovery key that counts, and carries none when none counts. Only a master write installs, replaces or drops it. After a `rotate`, it counts again when the new master key attests it. Until then the client library refuses a device write (`RecoveryNeedsReattest`), because that write would drop the recovery key. A write that the master key signs attests it again (`reattest_recovery`).
+6. The store signs a **record receipt** with its head key: the version, the envelope hash and the log seq of the write. A reader checks the receipt, then the writer and the recovery attestation at that seq (`decrypt_record`). So the record stays readable after its writer is revoked or the master key rotates.
+7. A signed request of a device key without the bot mark, or of the current master key, reads and writes the record.
+8. `identity.record` and `identity.recordPut` pass through the agent language, with the signed request that the caller passes, else one that the agent's device key signs. A caller's request names the identity, so `identity.record`, and `identity.recordPut` of a signed envelope, also serve an agent that is bound to no identity (a restore). The executor refuses a caller's request for another path or method (`400`). The executor never decrypts a record.
+9. A holder reads and writes the record as the device of its executor. The app decrypts the record with the record key of that device's entry. A custody service opens that record key with its own key when the log lists that key for the device ([Custody channel](../custody-channel.md)). Where the log lists the wallet's key, `identity.unwrapRecordKey` (the operator on this machine, or the custody service) opens the main agent's entry in the wallet.
+10. The app writes an envelope that names the device key as writer and has an empty `sig`. `identity.recordPut` signs it with that key, and refuses an unsigned envelope that names another writer.
+11. The client library reads and writes the record in one module (`read`, `write`). `read` refuses a version below the highest one that its vault saw. `write` applies its changes to the newest version and drops the entries and pending revocations of keys that are not valid at the head. After a stale version or a change of readers it reads and merges again, in at most 4 attempts. `read_as` and `write_as` take a `Reader`. `Reader::Executor` is the device. `Reader::Master` reads as the device and signs the write with the master key. `Reader::Recovery` signs the read and the write with the master key, and opens the record with the recovery key, else with the device's entry.
+12. A holder writes the record when it creates the identity, and after a link, a revocation, an unlink, a rotation, a restore and a removal of the master key. `holdsMaster` is `false`, `"offered"` (a holder sent the key) or `true` (the device stored it). A `true` carries `masterIndex`. A write of `"offered"` keeps a `true` that names the sent master key or a later one.
+
+</details>
+
+<details><summary>Where in the code</summary>
+
+- [ad4m-identity-core/src/record.rs](../../../../../ad4m-identity-core/src/record.rs): `PrivateRecord`, `SealedRecord`, `readers`, `seal_unsigned`, `unwrap_key`, `decrypt_record`, `check_sealed`, `RecordReceipt`, `recovery_of`.
+- [ad4m-identity-core/src/words.rs](../../../../../ad4m-identity-core/src/words.rs): `recovery_secret`.
+- [identity-store/src/private.rs](../../../../../identity-store/src/private.rs): `get_record`, `put_record`.
+- [rust-executor/src/identity/record.rs](../../../../../rust-executor/src/identity/record.rs): the executor's calls, `DevicePosition`.
+- [rust-executor/src/wallet.rs](../../../../../rust-executor/src/wallet.rs): `unwrap_record_key`.
+- [ad4m-identity-client/src/record.rs](../../../../../ad4m-identity-client/src/record.rs): `read`, `write`, `read_as`, `write_as`, `write_if`, `Reader`, `Change`.
+- [ad4m-identity-client/src/flows/revoke.rs](../../../../../ad4m-identity-client/src/flows/revoke.rs), [unlink.rs](../../../../../ad4m-identity-client/src/flows/unlink.rs): `revoke`, `unlink_key`.
+- [ad4m-identity-client/src/flows/master.rs](../../../../../ad4m-identity-client/src/flows/master.rs): `reattest_recovery`.
+- [docs-src/identity/did-scid-coasys-1.md](../../../../../docs-src/identity/did-scid-coasys-1.md): section 17.
+
+</details>
