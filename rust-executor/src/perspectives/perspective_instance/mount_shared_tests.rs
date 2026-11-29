@@ -548,3 +548,88 @@ async fn a_delta_during_mounting_is_visible_right_after_activation() {
         "the queued delta was dropped"
     );
 }
+
+// --- Step 5: finding 1 (cost of a resync) -------------------------------------
+
+/// Finding 1: a resync whose snapshot did not change reads no link and the
+/// ledger not at all, and writes nothing.
+#[tokio::test]
+async fn an_unchanged_resync_reads_and_writes_nothing() {
+    use std::sync::atomic::Ordering;
+    let lang = load_mount_test_language().await;
+    for i in 0..10 {
+        create(&lang, json!({"title": format!("t{i}")})).await;
+    }
+    let (mut p, _ctx) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+
+    let reads = super::mounts::MIRROR_READS.load(Ordering::SeqCst);
+    let ledger = super::mount_links::LEDGER_READS.load(Ordering::SeqCst);
+    let report = p.sync_mount(&lang).await.unwrap();
+    assert_eq!((report.added, report.removed), (0, 0));
+    assert_eq!(
+        super::mounts::MIRROR_READS.load(Ordering::SeqCst) - reads,
+        0,
+        "an unchanged resync read mirror links"
+    );
+    assert_eq!(
+        super::mount_links::LEDGER_READS.load(Ordering::SeqCst) - ledger,
+        0,
+        "an unchanged resync read the ledger"
+    );
+
+    // A changed record is written; a record that left the snapshot goes.
+    interact(
+        &format!("{lang}://project"),
+        "outsideChange",
+        json!({"address": "t1", "data": {"title": "changed"}}),
+    )
+    .await
+    .unwrap();
+    interact(
+        &format!("{lang}://project"),
+        "outsideRemove",
+        json!({"address": "t2"}),
+    )
+    .await
+    .unwrap();
+    let report = p.sync_mount(&lang).await.unwrap();
+    assert_eq!(report.added, 1, "{report:?}");
+    let instances = things(&p).await;
+    assert_eq!(instances.len(), 9, "{instances:?}");
+    assert!(instances.iter().any(|i| i["title"] == "changed"));
+}
+
+/// Finding 1: cleanup reads the mirror through the ledger mark, not by a
+/// scan of every link: with many unrelated links in the perspective an
+/// unmount removes exactly the mirror.
+#[tokio::test]
+async fn an_unmount_removes_only_marked_links_among_many_others() {
+    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "a"})).await;
+    let (mut p, ctx) = mounted(&lang).await;
+    let unrelated: Vec<Link> = (0..200)
+        .map(|i| Link {
+            source: format!("ex://note/{i}"),
+            predicate: Some("ex://says".to_string()),
+            target: format!("literal:string:{i}"),
+        })
+        .collect();
+    p.add_links(unrelated, LinkStatus::Local, None, &ctx)
+        .await
+        .unwrap();
+    let before = p.get_links(&LinkQuery::default()).await.unwrap().len();
+    let mirror = lang_links(&p, &lang).await.len();
+
+    p.unmount(&lang).await.unwrap();
+    assert!(lang_links(&p, &lang).await.is_empty());
+    let notes = p
+        .get_links(&LinkQuery {
+            predicate: Some("ex://says".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(notes.len(), 200);
+    assert!(before > mirror);
+}
