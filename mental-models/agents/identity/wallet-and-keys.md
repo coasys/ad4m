@@ -37,7 +37,7 @@ When a local agent's device key ends (`identity.unlinkSelf`, or its `unlink` or 
 
 DID documents leave the wallet with public keys only (`DID_DOCUMENT_CONFIG`). `AgentService::load` strips any private key it finds in `agent.json`.
 
-A locked wallet makes `Session::open` fail with `AuthError::Locked` for every token except the admin credential. The WebSocket closes with 1013; HTTP answers 503 ([Sessions](../access/sessions.md)).
+A locked wallet makes `Session::open` fail with `AuthError::Locked` for every token except the admin credential and the custody credential. The WebSocket closes with 1013; HTTP answers 503 ([Sessions](../access/sessions.md)).
 
 </details>
 

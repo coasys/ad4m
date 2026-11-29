@@ -1,6 +1,6 @@
 # Access
 
-Access decides what each caller may do on the executor. Each connection opens one **session** from its token: a **principal** (operator, one agent, or anonymous) plus its capabilities. An agent's token works only while its **grant** does, and the grant holds its capabilities; the operator holds every capability without a grant, and an anonymous session has no token. Before each handler, the method's **method guard** makes its **access checks**: a capability covers the call (`Cap`, `CapAnyPointer`, `Executor`, `UserOrOperator`, `Owns`), and the session's agent owns the data (`Owns`). `Open` makes neither; `Operator` admits the operator only. A `.local_only()` method admits only the operator on this machine.
+Access decides what each caller may do on the executor. Each connection opens one **session** from its token: a **principal** (operator, one agent, the custody service, or anonymous) plus its capabilities. A JWT works only while its **grant** does, and the grant holds its capabilities or the operator role; an operator without a JWT needs no grant, and an anonymous session has no token. Before each handler, the method's **method guard** makes its **access checks**: a capability covers the call (`Cap`, `CapAnyPointer`, `Executor`, `UserOrOperator`, `Owns`), and the session's agent owns the data (`Owns`). `Open` makes neither; `Operator` admits the operator only. A `.local_only()` method admits only the operator on this machine. For the custody service, a fixed method list takes the place of the guard and of this check ([Custody channel](../identity/person-identity/custody-channel.md)).
 
 **Why:** Each call raises four questions: who is this, what kind of action, whose data, and who may hear about it. `Session` answers the first in one place. The method guard that each RPC method registers answers the next two; each event names who may hear it.
 
@@ -8,7 +8,7 @@ Access decides what each caller may do on the executor. Each connection opens on
 
 ## Parts
 - [Sessions](sessions.md): how a token becomes a `Session`, and when it stops working.
-- [Operator and main agent](operator-and-main-agent.md): the admin-credential role and the main agent it acts as.
+- [Operator and main agent](operator-and-main-agent.md): the administrator role and the main agent it acts as.
 - [Capabilities](capabilities.md): the `Capability` type, the built-in sets, the match rule.
 - [App grants](app-grants.md): grants, the allowlist of tokens; how an app gets one when an agent's owner approves; revocation.
 - [Access checks](checks.md): where RPC, MCP, events and language ops apply the rules.
@@ -37,7 +37,7 @@ token ──► Session::open ──► Principal  ─┐
 | Whose data? | the `Guard`: `Owns` (`guards::owns`, `can_access_perspective_with_did`), `Executor`, `UserOrOperator`, `Operator` |
 | Who may hear? | the audience and capability of each event, checked by `Session::may_receive` ([Events](../interfaces/events.md)) |
 
-The MCP server opens one `Session` per MCP session with the same `Session::open`, and its tools run the same guards ([Access checks](checks.md)). In multi-user mode a login gives a fixed capability set (`get_user_default_capabilities`, [Capabilities](capabilities.md)), and a user approves apps for its own agent ([App grants](app-grants.md)).
+The MCP server opens one `Session` per MCP session with the same `Session::open`, and its tools run the same guards ([Access checks](checks.md)). In multi-user mode a password or email-code login gives a fixed capability set (`get_user_default_capabilities`, [Capabilities](capabilities.md)), and a user approves apps for its own agent ([App grants](app-grants.md)). A device key also opens a session ([Key login](../identity/key-login.md)).
 
 </details>
 

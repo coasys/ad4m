@@ -169,16 +169,16 @@ pub struct Ad4mConfig {
     /// so the executor never outlives it (`--watch-stdin`).
     pub watch_stdin: Option<bool>,
     /// This executor serves the custody channel: the desktop app's custody service, which keeps
-    /// the master key, reads the main agent's device keys from it and takes a master key sent to
-    /// this computer, which the executor opens from its inbox and passes on without storing it;
-    /// with the custody credential on a loopback listener (`--custody-channel`). Never together
+    /// the master key, reads the main agent's device keys from it and reads the sealed messages
+    /// of the main agent's joined inbox, which the executor keeps for it and never opens (a
+    /// master key in them is sealed to the custody service's own key); with the custody credential on a loopback listener (`--custody-channel`). Never together
     /// with multi-user mode ([`refuse_custody_channel_with_multi_user`]), never without a custody
     /// credential ([`refuse_custody_channel_without_its_credential`]).
     pub custody_channel: Option<bool>,
     /// The custody channel's own credential: the first line of stdin at start
     /// ([`read_custody_credential`]), never the environment or a flag, which other processes
-    /// can read. Not a config file key. The operator on this machine, like the admin credential,
-    /// and the only caller the custody channel admits: the admin credential, which an app's
+    /// can read. Not a config file key. It opens a custody session (`Principal::Custody`), not
+    /// the operator, and it is the only caller the custody channel admits: the admin credential, which an app's
     /// window may hold, never reaches it. Must differ from the admin credential. Serialises as
     /// `"<redacted>"`.
     #[serde(serialize_with = "crate::secret::serialize_redacted")]
@@ -536,8 +536,8 @@ pub fn refuse_multi_user_from_db(
 }
 
 /// The custody channel and multi-user mode never run together: the channel hands a master key
-/// to whoever holds the admin credential, and on a multi-user executor that is a host, not the
-/// person whose key it is. The one place of this rule: the CLI (exit 78), `run` (with the mode
+/// to the process that started the executor, and on a multi-user executor that is a host, not
+/// the person whose key it is. The one place of this rule: the CLI (exit 78), `run` (with the mode
 /// read from the database) and `user.setMultiUserEnabled` all call it.
 pub fn refuse_custody_channel_with_multi_user(
     custody_channel: bool,
@@ -657,7 +657,7 @@ pub fn is_custody_credential(token: &str) -> bool {
 /// Why an executor refuses the custody channel with multi-user mode.
 pub const CUSTODY_CHANNEL_WITH_MULTI_USER_ERROR: &str =
     "Refusing the custody channel with multi-user mode: the channel gives a master key to the \
-     holder of the admin credential, which on a multi-user executor is not the key's owner. \
+     process that started the executor, which on a multi-user executor is not the key's owner. \
      Start without --custody-channel, or turn multi-user mode off.";
 
 /// Why `run` refused to start; names both ways out.
