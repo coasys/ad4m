@@ -5458,7 +5458,7 @@ async fn collection_tools_run_a_call_adder_and_remover() {
     .unwrap();
     let (mut perspective, _shapes, _ctx) = setup_perspective_no_llm(&[]).await;
     perspective.mount(&lang).await.unwrap();
-    let uuid = perspective.persisted.lock().await.uuid.clone();
+    let uuid = perspective.persisted.load().uuid.clone();
     register_perspective(uuid.clone(), perspective);
     let _guard = PerspectiveGuard(uuid.clone());
     let handler = Ad4mMcpHandler::new(admin_context(false));

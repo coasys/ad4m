@@ -1081,23 +1081,18 @@ mod instance_writes {
     /// An app's abstract class the mount's `TextContent` alias answers to
     /// (the built-in `ad4m://TextContent` is not an instance* class).
     async fn register_text_content(p: &mut PerspectiveInstance, ctx: &AgentContext) {
-        p.add_sdna(
-            "TextContent".to_string(),
-            String::new(),
-            SdnaType::SubjectClass,
-            Some(
-                json!({
-                    "target_class": "app://TextContent",
-                    "abstract": true,
-                    "properties": [{
-                        "path": "app://text", "name": "text", "datatype": "xsd:string",
-                        "max_count": 1, "writable": true,
-                        "setter": [{"action": "setSingleTarget", "source": "this",
-                                    "predicate": "app://text", "target": "value"}],
-                    }],
-                })
-                .to_string(),
-            ),
+        p.register_shape_json(
+            &json!({
+                "target_class": "app://TextContent",
+                "abstract": true,
+                "properties": [{
+                    "path": "app://text", "name": "text", "datatype": "xsd:string",
+                    "max_count": 1, "writable": true,
+                    "setter": [{"action": "setSingleTarget", "source": "this",
+                                "predicate": "app://text", "target": "value"}],
+                }],
+            })
+            .to_string(),
             ctx,
         )
         .await
@@ -1273,24 +1268,19 @@ mod instance_writes {
     /// `expressionCreate` on the language. A node is a Note when it has the
     /// `app://is_note` flag link (`make_note`).
     async fn register_note(p: &mut PerspectiveInstance, ctx: &AgentContext, lang: &str) {
-        p.add_sdna(
-            "Note".to_string(),
-            String::new(),
-            SdnaType::SubjectClass,
-            Some(
-                json!({
-                    "target_class": "app://Note",
-                    "properties": [
-                        {"path": "app://is_note", "name": "isNote", "has_value": "app://Note",
-                         "min_count": 1, "max_count": 1},
-                        {"path": "app://note_text", "name": "text", "datatype": "xsd:string",
-                         "max_count": 1, "writable": true, "resolve_language": lang,
-                         "setter": [{"action": "setSingleTarget", "source": "this",
-                                     "predicate": "app://note_text", "target": "value"}]},
-                    ],
-                })
-                .to_string(),
-            ),
+        p.register_shape_json(
+            &json!({
+                "target_class": "app://Note",
+                "properties": [
+                    {"path": "app://is_note", "name": "isNote", "has_value": "app://Note",
+                     "min_count": 1, "max_count": 1},
+                    {"path": "app://note_text", "name": "text", "datatype": "xsd:string",
+                     "max_count": 1, "writable": true, "resolve_language": lang,
+                     "setter": [{"action": "setSingleTarget", "source": "this",
+                                 "predicate": "app://note_text", "target": "value"}]},
+                ],
+            })
+            .to_string(),
             ctx,
         )
         .await
@@ -1489,12 +1479,7 @@ async fn removing_a_call_backed_record_keeps_a_sibling_model() {
     let lang = load_mount_test_language().await;
     let (mut p, ctx) = mounted("MountThing", thing_shape(&lang).await).await;
     let base = created_thing(&lang, &ctx, &mut p).await;
-    p.add_sdna(
-        "LocalNote".to_string(),
-        String::new(),
-        SdnaType::SubjectClass,
-        Some(
-            json!({
+    p.register_shape_json(&json!({
                 "target_class": "local://LocalNote",
                 "constructor_actions": [
                     {"action": "addLink", "source": "this", "predicate": "rdf://type", "target": "local://LocalNote"}
@@ -1507,11 +1492,7 @@ async fn removing_a_call_backed_record_keeps_a_sibling_model() {
                     {"path": "local://text", "name": "text", "max_count": 1, "writable": true,
                      "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "local://text", "target": "value"}]}
                 ]
-            })
-            .to_string(),
-        ),
-        &ctx,
-    )
+            }).to_string(), &ctx)
     .await
     .unwrap();
     p.create_subject(
