@@ -669,6 +669,8 @@ export class PerspectiveProxy {
      * language's `mountShapes()`, reads `mountSnapshot()`, and keeps the
      * records in step as local links — model queries, SPARQL and
      * subscriptions then see them like any other instances.
+     * Missing or empty record authors fall back to the language address;
+     * missing or empty timestamps fall back to the mirror write time.
      *
      * The mount is a neighbourhood decision: one shared, signed entry under
      * `ad4m://dna` names the `purpose` (what the language is for, e.g.

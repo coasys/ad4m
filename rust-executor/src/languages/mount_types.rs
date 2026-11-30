@@ -30,10 +30,10 @@ pub struct MountEntry {
     pub data: serde_json::Value,
     /// Who wrote the record, in the language's terms: a DID, a key
     /// (`<lang>://key/<pubkey>`) or an account (`<lang>://user/<name>`).
-    /// Absent: the language address (mount design §6.3).
+    /// Absent or empty: the language address (mount design §6.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
-    /// When, by the language's clock (ISO 8601). Absent: the mirror write.
+    /// When, by the language's clock (ISO 8601). Absent or empty: the mirror write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<String>,
 }
