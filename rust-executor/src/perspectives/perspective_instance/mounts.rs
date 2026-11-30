@@ -12,7 +12,8 @@
 //! unmount, when a remote diff brings an entry (`touches_mount`), and on
 //! every resync tick.
 //!
-//! `sync_mount` re-reads the snapshot and diffs it against the store;
+//! `sync_mount` re-reads the snapshot and diffs it against the store,
+//! reading the changed records' existing links in one batched query;
 //! `apply_mount_delta` applies the same expansion to one delta (`call`
 //! writes and language-emitted changes). Only the member who mounts writes
 //! shapes: a node whose language reports another shapes version than the
@@ -46,6 +47,7 @@ use crate::languages::mount_types::{
 };
 use crate::languages::LanguageController;
 use crate::perspectives::model_query::utils::literal_target;
+use crate::perspectives::sparql_store::EvalStop;
 use crate::perspectives::{register_mount, unregister_mount};
 use crate::types::{DecoratedLinkExpression, Link, LinkExpression, LinkMutations, LinkQuery};
 
@@ -569,8 +571,9 @@ impl PerspectiveInstance {
 
     /// Write a snapshot taken at `seq` (its `records` staged), under the
     /// mount's apply lock (`slot`). A record whose links have the digest it
-    /// last wrote is left alone with no store read; the others are diffed
-    /// (`write_record`). An address that left the snapshot is swept: on the
+    /// last wrote is left alone with no store read; the others share one
+    /// batched link read and are diffed in snapshot order (`write_record`).
+    /// An address that left the snapshot is swept: on the
     /// first snapshot of a slot every marked link not in the snapshot (read
     /// through the ledger mark), afterwards only the addresses the slot knows
     /// (review finding 1). A snapshot older than the last one applied writes
@@ -596,21 +599,45 @@ impl PerspectiveInstance {
         // The ledger is read at most once per snapshot, and only when a
         // record changed; `write_record` adds what it writes.
         let mut written: Option<MountWritten> = None;
+        let mut changed = Vec::new();
+        // Track the digests this pass will write without advancing the slot
+        // before those writes succeed. Repeated addresses must still apply
+        // in order, including a later entry restoring the original digest.
+        let mut staged_digests = BTreeMap::new();
         for record in records {
             wanted.insert(record.address.clone());
             if slot.newer_than_snapshot(&record.address, seq) {
                 continue;
             }
             let digest = digest_of(&record.links);
-            if slot.digests.get(&record.address) == Some(&digest) {
+            if staged_digests
+                .get(&record.address)
+                .or_else(|| slot.digests.get(&record.address))
+                == Some(&digest)
+            {
                 continue;
             }
+            staged_digests.insert(record.address.clone(), digest);
+            changed.push((record, digest));
+        }
+        let sources: Vec<_> = changed.iter().map(|(r, _)| r.source.clone()).collect();
+        #[cfg(test)]
+        if !sources.is_empty() {
+            MIRROR_READS.fetch_add(1, Ordering::SeqCst);
+        }
+        let mut current_by_source = self
+            .sparql_store
+            .query_links_by_sources(&EvalStop::none(), &sources)?;
+        for (record, digest) in changed {
             let address = record.address.clone();
             let ledger = match written.as_mut() {
                 Some(w) => w,
                 None => written.insert(self.mount_written(lang_address)?),
             };
-            let r = self.write_record(lang_address, ledger, record).await?;
+            let current = current_by_source.entry(record.source.clone()).or_default();
+            let r = self
+                .write_record(lang_address, ledger, record, current)
+                .await?;
             slot.digests.insert(address, digest);
             report.added += r.added;
             report.removed += r.removed;
@@ -760,8 +787,18 @@ impl PerspectiveInstance {
             }
             let address = record.address.clone();
             let digest = digest_of(&record.links);
+            // Deltas still read per record: a later changed entry can name
+            // the same source, and must see the preceding write.
+            #[cfg(test)]
+            MIRROR_READS.fetch_add(1, Ordering::SeqCst);
+            let mut current = self
+                .get_links(&LinkQuery {
+                    source: Some(record.source.clone()),
+                    ..Default::default()
+                })
+                .await?;
             let r = self
-                .write_record(lang_address, &mut written, record)
+                .write_record(lang_address, &mut written, record, &mut current)
                 .await?;
             slot.delta_applied(&address, seq);
             slot.digests.insert(address, digest);
@@ -1142,20 +1179,22 @@ impl PerspectiveInstance {
             .collect())
     }
 
-    /// Diff one record against the store: current = the links the mount
+    /// Diff one record against its read: current = the links the mount
     /// wrote with exactly this source, wanted = the expansion. `current −
     /// wanted` is removed, `wanted − current` added; equal links stay
     /// untouched (no subscription noise). Anyone else's link under the
     /// source is neither adopted nor removed. `written` is the mount's
     /// ledger, read once by the caller; the links this writes join it.
+    /// Update `current` so another snapshot entry for this source sees the
+    /// result of this write without another store read.
     async fn write_record(
         &mut self,
         lang_address: &str,
         written: &mut MountWritten,
         record: StagedRecord,
+        current: &mut Vec<DecoratedLinkExpression>,
     ) -> Result<MountSyncReport, AnyError> {
         let StagedRecord {
-            source,
             links: wanted,
             author,
             timestamp,
@@ -1166,26 +1205,23 @@ impl PerspectiveInstance {
             .map(|l| (l.predicate.clone(), l.target.clone()))
             .collect();
 
-        #[cfg(test)]
-        MIRROR_READS.fetch_add(1, Ordering::SeqCst);
-        let current = self
-            .get_links(&LinkQuery {
-                source: Some(source.clone()),
-                ..Default::default()
-            })
-            .await?
-            .into_iter()
-            .filter(|l| written.contains(l))
-            .collect::<Vec<_>>();
+        current.retain(|l| written.contains(l));
+        // The per-record get_links path chooses the oldest copy of a
+        // wanted triple. Preserve that order for batched reads too.
+        current.sort_by_key(|l| {
+            chrono::DateTime::parse_from_rfc3339(&l.timestamp).unwrap_or_default()
+        });
         pause(lang_address, MountPoint::EntryRead).await;
 
         // A wanted link already in the store stays; `claimed` also dedupes
         // surplus identical links so a doubled link loses its copy.
         let mut claimed = HashSet::new();
         let mut doomed = Vec::new();
-        for link in &current {
+        let mut kept = Vec::new();
+        for link in current.iter() {
             let key = (link.data.predicate.clone(), link.data.target.clone());
             if wanted_set.contains(&key) && claimed.insert(key) {
+                kept.push(link.clone());
                 continue;
             }
             doomed.push(LinkExpression::from(link.clone()));
@@ -1204,6 +1240,7 @@ impl PerspectiveInstance {
         if !doomed.is_empty() {
             report.removed += self.remove_links(doomed, None).await?.len();
         }
+        *current = kept;
         if !additions.is_empty() {
             let added = self
                 .add_mount_links_by(
@@ -1215,6 +1252,11 @@ impl PerspectiveInstance {
                 .await?;
             report.added += added.len();
             written.extend(&added);
+            current.extend(
+                added
+                    .into_iter()
+                    .map(|l| DecoratedLinkExpression::from((l, crate::types::LinkStatus::Local))),
+            );
         }
         Ok(report)
     }

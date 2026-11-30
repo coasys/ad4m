@@ -1312,7 +1312,8 @@ pub struct SparqlStore {
     /// go through the query log.
     #[cfg(test)]
     link_scans: Arc<std::sync::atomic::AtomicUsize>,
-    /// Test-only: source sets passed to link reads, shared across clones.
+    /// Test-only: source sets passed to full-record link reads (no predicate
+    /// or target filter), shared across clones. Excludes removal lookups.
     #[cfg(test)]
     link_source_reads: Arc<Mutex<Vec<Vec<String>>>>,
 }
@@ -2467,7 +2468,7 @@ impl SparqlStore {
         #[cfg(test)]
         self.count_link_scan();
         #[cfg(test)]
-        if let Some(source) = source {
+        if let Some(source) = source.filter(|_| predicate.is_none() && target.is_none()) {
             self.link_source_reads
                 .lock()
                 .unwrap()
@@ -2496,6 +2497,46 @@ impl SparqlStore {
             },
         )?;
         Ok(links)
+    }
+
+    /// Read links for a set of sources in one SELECT, grouped by source.
+    /// Empty input reads nothing; repeated sources do not duplicate links.
+    /// Uses the same wire-target and metadata decoder as `get_all_links`.
+    pub(crate) fn query_links_by_sources(
+        &self,
+        stop: &EvalStop,
+        sources: &[String],
+    ) -> Result<HashMap<String, Vec<DecoratedLinkExpression>>, Error> {
+        if sources.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut seen = HashSet::new();
+        let sources: Vec<_> = sources.iter().filter(|s| seen.insert(s.as_str())).collect();
+        let values = sources
+            .iter()
+            .map(|s| NamedNode::new(s.as_str()).map(|n| n.to_string()))
+            .collect::<Result<Vec<_>, _>>()?
+            .join(" ");
+        #[cfg(test)]
+        self.link_source_reads
+            .lock()
+            .unwrap()
+            .push(sources.iter().map(|s| s.to_string()).collect());
+        let links = self.query_decorated_links(
+            stop,
+            &decorated_links_query(&format!("VALUES ?source {{ {values} }}"), "true"),
+        )?;
+        let mut by_source: HashMap<String, Vec<DecoratedLinkExpression>> = HashMap::new();
+        for link in links {
+            // Match the index reader's exclusion of store metadata.
+            if !is_link_metadata(link.data.predicate.as_deref().unwrap_or("")) {
+                by_source
+                    .entry(link.data.source.clone())
+                    .or_default()
+                    .push(link);
+            }
+        }
+        Ok(by_source)
     }
 
     /// Returns at most `limit` links matching the filters, sorted by RFC3339
@@ -3546,7 +3587,7 @@ impl SparqlStore {
         self.link_scans.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Test-only: source sets read by link queries, in call order.
+    /// Test-only: source sets read by full-record link queries, in call order.
     #[cfg(test)]
     pub(crate) fn link_source_reads(&self) -> Vec<Vec<String>> {
         self.link_source_reads.lock().unwrap().clone()
