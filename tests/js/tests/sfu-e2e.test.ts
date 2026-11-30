@@ -37,12 +37,13 @@ import { e21TabGivesUp } from "../helpers/sfu/e2e/scenarios/e21-tab-gives-up.js"
 import { e22TwoDevices } from "../helpers/sfu/e2e/scenarios/e22-two-devices.js";
 import { e23MainAgentDevices } from "../helpers/sfu/e2e/scenarios/e23-main-agent-devices.js";
 import { e24ReceiverBandwidth } from "../helpers/sfu/e2e/scenarios/e24-receiver-bandwidth.js";
-import { e2eSet, inSet, setsProblem } from "../helpers/sfu/e2e/sets.js";
+import { e2eSet, HOLD_SCENARIOS, inSet, runsHolds, setsProblem, TIMED_SCENARIOS } from "../helpers/sfu/e2e/sets.js";
 import type { Scenario } from "../helpers/sfu/scenario.js";
 
 /**
- * `SFU_E2E_SET` picks the scenarios (helpers/sfu/e2e/sets.ts); unset, all of
- * them. `E2E_ONLY=e19,e21` runs only those, of that set.
+ * `SFU_E2E_SET` picks the scenarios and whether their holds run
+ * (helpers/sfu/e2e/sets.ts); unset, all of them in full. `E2E_ONLY=e19,e21`
+ * runs only those, of that set.
  */
 const set = e2eSet(process.env.SFU_E2E_SET);
 const only = process.env.E2E_ONLY?.split(",").map((id) => id.trim()).filter(Boolean);
@@ -298,6 +299,37 @@ describe("SFU: end to end through the SDK", function () {
       check(snapshot({ did: users.u2.did, tone: toneFor(1) }, 900), snapshot({ did: users.u1.did, tone: toneFor(1) }), true),
       "a wrong tone always counts",
     ).to.deep.equal([`u2 hears ${toneFor(1)} Hz (u2's tone) from u1, who sends ${toneFor(0)} Hz`]);
+  });
+
+  it("the PR set runs every scenario not timed throughout, without its holds; the timing set runs every timed part", async () => {
+    const ids = ["e1", ...TIMED_SCENARIOS, ...HOLD_SCENARIOS];
+    const runs = (set: "pr" | "timing" | "all") => ids.filter((id) => inSet(set, id));
+    expect(runs("pr")).to.deep.equal(["e1", ...HOLD_SCENARIOS]);
+    expect(runs("timing")).to.deep.equal([...TIMED_SCENARIOS, ...HOLD_SCENARIOS]);
+    expect(runs("all")).to.deep.equal(ids);
+    for (const id of HOLD_SCENARIOS) {
+      expect(runsHolds("pr", id), id).to.equal(false);
+      expect(runsHolds("timing", id), id).to.equal(true);
+      expect(runsHolds("all", id), id).to.equal(true);
+    }
+    expect(() => runsHolds("pr", "e1"), "a hold no set would run").to.throw(/not in HOLD_SCENARIOS/);
+    expect(setsProblem(ids)).to.equal(null);
+    expect(setsProblem(["e1"])).to.match(/names no scenario/);
+
+    // A skipped hold checks its condition once, at once, and fails on a problem.
+    const call = (runs: boolean) => new Call({ users: {} } as unknown as World, "space", "room", () => {}, null, [], () => runs);
+    let checks = 0;
+    const started = Date.now();
+    await call(false).holds(() => (checks++, []), 600_000, "skipped");
+    expect(checks).to.equal(1);
+    expect(Date.now() - started, "a skipped hold waits for nothing").to.be.below(60_000);
+    let failed: unknown;
+    await call(false).holds(() => ["u1 hears nothing"], 600_000, "skipped").catch((e) => (failed = e));
+    expect(String(failed)).to.contain("skipped: broke — u1 hears nothing");
+    // Where holds run, the check repeats until the period ends.
+    checks = 0;
+    await call(true).holds(() => (checks++, []), 600, "held");
+    expect(checks).to.be.at.least(2);
   });
 
   it("a participant's SDK sees each ICE state the binding reports, also one the binding's event read too early", async function () {

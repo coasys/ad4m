@@ -195,6 +195,15 @@ logged "squash PR with author" '#102 fix: thing \(@bob\)'
 logged "direct push listed by commit" "$DIRECT chore: direct push"
 logged "run link" 'https://ci.example/10'
 not_logged "no assignees yet" 'assignees'
+logged "names the job and its workflow" 'The job `integration-tests-sfu-e2e` \(workflow `dev-2-hourly`\) failed on dev'
+
+# A nightly timing job reports through the same issue, with its own workflow's last green.
+echo "[$(row dev-2-hourly integration-tests-sfu-e2e "$OLD" 8),$(row nightly-llm-e2e integration-tests-sfu-e2e "$GREEN" 7)]" > "$FIX/tree-nightly-green.json"
+routes "GET /tree/dev tree-nightly-green.json" "GET issues?state=open issues-none.json" \
+  "POST /repos/coasys/ad4m/issues issue.json" "${STD_PRS[@]}"
+check "red: DEV_TIER_WORKFLOW=nightly-llm-e2e opens the issue" 0 '^opened https://github.com/coasys/ad4m/issues/42' red DEV_TIER_WORKFLOW=nightly-llm-e2e
+logged "nightly: names its workflow" 'The job `integration-tests-sfu-e2e` \(workflow `nightly-llm-e2e`\) failed on dev'
+logged "nightly: last green of that workflow, not of the 2-hourly tier" "Last green commit of this tier: $GREEN"
 
 routes "GET /tree/dev tree-green.json" "GET /issues/41/comments comments-none.json" "GET issues?state=open issues-open.json" \
   "POST /repos/coasys/ad4m/issues/41/comments comment.json" "${STD_PRS[@]}"

@@ -208,18 +208,23 @@ commands:
             exit 0
 
   dev_tier_report:
-    description: "Last steps of a 2-hourly dev tier job: open or comment the 'dev red: <job>' issue"
+    description: "Last steps of a 2-hourly dev tier or nightly timing job: open or comment the 'dev red: <job>' issue"
+    parameters:
+      # The workflow whose runs of this job give "last green" (DEV_TIER_WORKFLOW).
+      workflow:
+        type: string
+        default: dev-2-hourly
     steps:
       - run:
           # GITHUB_TOKEN (Issues: write) comes from the dev-tier-github context. Without
           # it the step prints the issue text and opens nothing.
           name: 'Report a red run (GitHub issue "dev red: <job>")'
           when: on_fail
-          command: bash .circleci/scripts/dev-tier.sh red "$CIRCLE_JOB"
+          command: DEV_TIER_WORKFLOW=<< parameters.workflow >> bash .circleci/scripts/dev-tier.sh red "$CIRCLE_JOB"
       - run:
           name: Note a green run on an open "dev red" issue
           when: on_success
-          command: bash .circleci/scripts/dev-tier.sh green "$CIRCLE_JOB"
+          command: DEV_TIER_WORKFLOW=<< parameters.workflow >> bash .circleci/scripts/dev-tier.sh green "$CIRCLE_JOB"
 
   draft_gate:
     description: "Halt a light job (green) on a draft PR"
@@ -1000,8 +1005,10 @@ jobs:
   # The rust-executor tests that depend on wall-clock time (.config/timing-tests.txt: ratios
   # of elapsed times, time budgets, counts over a fixed window, holds past a production
   # bound), with their production values. Nightly against `dev`, in `nightly-llm-e2e`;
-  # rust-tests runs every other test. Same nextest profile as rust-tests. It builds its own
-  # compile inputs (the dapp and the Deno snapshot): that pipeline has no `build` job.
+  # rust-tests runs every other test, and the functional part of each of these as a test
+  # of its own. Same nextest profile as rust-tests. It builds its own compile inputs (the
+  # dapp and the Deno snapshot): that pipeline has no `build` job. A red run opens or
+  # comments the issue "dev red: rust-tests-timing" (dev_tier_report).
   rust-tests-timing:
     machine: true
     resource_class: coasys/marvin
@@ -1020,6 +1027,8 @@ jobs:
           no_output_timeout: 30m
       - store_test_results:
           path: target/nextest/ci/junit.xml
+      - dev_tier_report:
+          workflow: nightly-llm-e2e
 
   # The Rust client: unit tests plus its real-executor integration test.
   # ad4m-executor comes from the build job's stash; AD4M_REQUIRE_EXECUTOR
@@ -1125,9 +1134,11 @@ jobs:
   # SFU and mesh calls end to end through the SDK: managed users on one
   # executor, local languages (no Holochain). `set` picks the scenarios
   # (SFU_E2E_SET, tests/js/helpers/sfu/e2e/sets.ts): `pr` on PRs and in the dev
-  # tier, `timing` (the scenarios that hold past a production time bound or
-  # measure a rate over a fixed window) in the nightly, as
-  # integration-tests-sfu-e2e-timing. E6, a timing scenario, shapes the
+  # tier (every scenario not timed throughout, its holds skipped), `timing` in
+  # the nightly, as integration-tests-sfu-e2e-timing (every scenario with a
+  # timed part, in full). `report` names the workflow whose "last green" a red
+  # run's "dev red: <job>" issue cites (dev_tier_report); empty, no report.
+  # E6, a timing scenario, shapes the
   # loopback with `tc` for its own ports only (runners share the host), and
   # skips where passwordless sudo is missing.
   # On a PR it halts green only when every file the PR changes is on skip_paths
@@ -1159,6 +1170,9 @@ jobs:
       build_binaries:
         type: boolean
         default: false
+      report:
+        type: string
+        default: ""
       skip_paths:
         type: string
         default: >-
@@ -1198,9 +1212,10 @@ jobs:
           path: test-artifacts
           destination: test-logs
       - when:
-          condition: << parameters.dev_tier >>
+          condition: << parameters.report >>
           steps:
-            - dev_tier_report
+            - dev_tier_report:
+                workflow: << parameters.report >>
 
   # SFU and mesh calls in real Chromium, Firefox and WebKit, mixed, through the
   # SDK's browser build (tests/js/tests/sfu-browsers.test.ts). One executor,
@@ -2071,14 +2086,19 @@ workflows:
           serial-group: << pipeline.project.slug >>/nightly-feed-scale
       - agent-scale:
           serial-group: << pipeline.project.slug >>/nightly-agent-scale
-      # The timing tests that leave the PR jobs rust-tests and integration-tests-sfu-e2e.
+      # The timed parts the PR jobs rust-tests and integration-tests-sfu-e2e leave out.
+      # A red run opens or comments the GitHub issue "dev red: <job>", as a dev-2-hourly
+      # job does, with the contexts that tier uses (below).
       - rust-tests-timing:
+          context: [nightly-llm-e2e, dev-tier-github]
           serial-group: << pipeline.project.slug >>/nightly-rust-tests-timing
       - integration-tests-sfu-e2e:
           name: integration-tests-sfu-e2e-timing
           set: timing
           build_binaries: true
           skip_paths: ""
+          report: nightly-llm-e2e
+          context: [nightly-llm-e2e, dev-tier-github]
           serial-group: << pipeline.project.slug >>/nightly-sfu-e2e-timing
 
   # The 2-hourly dev tier. A scheduled pipeline on dev (Project Settings → Triggers)
@@ -2097,6 +2117,7 @@ workflows:
       - integration-tests-sfu-e2e:
           dev_tier: true
           build_binaries: true
+          report: dev-2-hourly
           context: [nightly-llm-e2e, dev-tier-github]
           serial-group: << pipeline.project.slug >>/dev-2-hourly-sfu-e2e
       - integration-tests-mcp:

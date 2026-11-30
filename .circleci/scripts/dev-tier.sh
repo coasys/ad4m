@@ -39,7 +39,9 @@
 #
 # `moved` is also the skip-if-unchanged check of the nightly llm-e2e job
 # (DEV_TIER_WORKFLOW=nightly-llm-e2e): one answer to "did this commit already
-# pass this job".
+# pass this job". `red` and `green` are also the last steps of the nightly's
+# timing jobs (DEV_TIER_WORKFLOW=nightly-llm-e2e), whose "last green" is then
+# their own last green nightly run.
 #
 # Issues are opened only for dev. On any other branch (a run by hand) and
 # without GITHUB_TOKEN, `red` prints the text it would post and exits 0.
@@ -277,7 +279,7 @@ else
   compare=""
 fi
 
-body="The 2-hourly dev tier job \`$job\` (workflow \`$workflow\`) failed on dev.
+body="The job \`$job\` (workflow \`$workflow\`) failed on dev.
 
 - First red commit: $sha ([run]($run_url))
 - Last green commit of this tier: $green_line${compare:+
