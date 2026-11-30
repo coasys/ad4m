@@ -23,6 +23,7 @@ function setup() {
         if (type === 'perspective.modelQuery') return JSON.stringify({ instances: [{ id: 'one-shot' }], totalCount: 1 })
         if (type === 'perspective.querySparql') return JSON.stringify([{ s: 'one-shot' }])
         if (type === 'perspective.addLinks') return []
+        if (type === 'perspective.mutate') return { results: [] }
         throw new Error(`unexpected ${type}`)
     })
     const api = {
@@ -377,6 +378,18 @@ describe('live entries of the mirror', () => {
             push({ subscriptionId: subscriptionId(), revision: 1, ids: ['a', 'b'], upsert: [{ id: 'b' }], totalCount: 2 })
             const answer = await client.modelQuery('p1', model.className, model.queryJson)
             expect(answer.instances.map((i: any) => i.id)).toEqual(['a', 'b'])
+            expect(calls('perspective.modelQuery')).toBe(1)
+        })
+
+        it('a mutate write closes the result as a link write does, until an update changes it', async () => {
+            const { client, calls, push, subscriptionId } = setup()
+            await client.liveQuery('p1', model, project).first
+            await client.mutate('p1', [])
+            await client.modelQuery('p1', model.className, model.queryJson)
+            expect(calls('perspective.modelQuery')).toBe(1)
+
+            push({ subscriptionId: subscriptionId(), revision: 1, ids: ['a', 'b'], upsert: [{ id: 'b' }], totalCount: 2 })
+            await client.modelQuery('p1', model.className, model.queryJson)
             expect(calls('perspective.modelQuery')).toBe(1)
         })
 
