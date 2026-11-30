@@ -16,8 +16,9 @@ The CI step "Test paths-changed.sh and dev-tier.sh" runs both scripts' tests.
 
 ## PR pipeline (`build-and-test`)
 
-- "Build bootstrap languages" fails after 5 min without output (a normal run takes
-  about 2 min).
+- "Build bootstrap languages" fails after 15 min without output. A normal run takes
+  about 2 min, and its WASM cargo builds can wait up to 10 min, silent, on the host's
+  shared `~/.cargo` package-cache lock.
 - `publish-executor` (light pool, after `build`) publishes the stashed executor at
   `https://executor.ad4m.dev/<commit>/manifest.json`. No job requires it.
 - `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,
