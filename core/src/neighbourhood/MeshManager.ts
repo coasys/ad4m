@@ -884,8 +884,9 @@ export class MeshManager {
                         if (!this.slotCurrent(peerId, slot, pc) || slot.senders.get(kind) !== sender) this.releaseSender(sender)
                     } else if (track) {
                         if (!this.slotCurrent(peerId, slot, pc)) return
-                        // Only reachable if `addTransceiver` failed. This fires
-                        // `negotiationneeded`, which perfect negotiation resolves.
+                        // No section to send on: `addTransceiver` failed, or the
+                        // peer rejected it. This fires `negotiationneeded`, which
+                        // perfect negotiation resolves.
                         const clone = track.clone()
                         try {
                             const added = slot.pc.addTrack(clone, new MediaStream([clone]))
@@ -1425,6 +1426,29 @@ export class MeshManager {
         return !this.closed && this.slots.get(peerId) === slot && slot.pc === pc
     }
 
+    /**
+     * Release the senders of sections a description rejected, and forget
+     * them. The browser stops such a transceiver: `replaceTrack` on its sender
+     * rejects and `getSenders` leaves it out, so no teardown would reach a
+     * clone on it. An answer also takes the transceiver out of
+     * `getTransceivers`, so a held sender that no transceiver carries is one
+     * of them.
+     */
+    private releaseRejectedSenders(slot: PeerSlot): void {
+        const pc = slot.pc
+        if (typeof pc.getTransceivers !== "function") return
+        const transceivers = pc.getTransceivers()
+        const rejected = transceivers
+            .filter((transceiver) => transceiver.direction === "stopped")
+            .map((transceiver) => transceiver.sender)
+        for (const [kind, sender] of slot.senders) {
+            if (transceivers.some((item) => item.sender === sender && item.direction !== "stopped")) continue
+            slot.senders.delete(kind)
+            rejected.push(sender)
+        }
+        this.releaseSenders(rejected)
+    }
+
     private sectionKind(transceiver: RTCRtpTransceiver): "audio" | "video" | null {
         const kind = transceiver.receiver?.track?.kind ?? transceiver.sender?.track?.kind
         return kind === "audio" || kind === "video" ? kind : null
@@ -1539,15 +1563,6 @@ export class MeshManager {
             }
             slot.senders.set(kind, sender)
         }
-
-        // A section the offer rejected is stopped, and by the spec `getSenders`
-        // leaves its sender out. The map above has let go of it too, so no
-        // teardown would reach a clone `replaceTrack` has not accepted.
-        this.releaseSenders(
-            pc.getTransceivers()
-                .filter((transceiver) => transceiver.direction === "stopped")
-                .map((transceiver) => transceiver.sender),
-        )
 
         for (const transceiver of adopted) {
             if (!this.slotCurrent(peerId, slot, pc)) return
@@ -1751,6 +1766,7 @@ export class MeshManager {
                  */
                 if (description.type === "offer" && this.shouldReseatForOffer(slot)) this.reseat(peerId, slot)
                 await slot.pc.setRemoteDescription(description)
+                this.releaseRejectedSenders(slot)
                 if (description.type === "offer") slot.remoteOffer = message.offer
                 // An answer settles this side's offer, and accepting the
                 // peer's offer rolled it back. Either way none is pending.

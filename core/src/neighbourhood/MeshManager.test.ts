@@ -183,6 +183,8 @@ class FakePeerConnection {
 
     /** A local offer stays pending until this resolves, so the peer's can arrive during it. */
     static offerGate: Promise<void> | null = null
+    /** A local offer of this connection reached {@link offerGate}. */
+    heldAtOfferGate = false
 
     /** The next N `replaceTrack` calls reject, as a closed connection's can. */
     static rejectNextReplace = 0
@@ -340,7 +342,10 @@ class FakePeerConnection {
 
     async setLocalDescription(description?: RTCSessionDescriptionInit) {
         this.negotiationNeeded = false
-        if (description?.type === "offer" && FakePeerConnection.offerGate) await FakePeerConnection.offerGate
+        if (description?.type === "offer" && FakePeerConnection.offerGate) {
+            this.heldAtOfferGate = true
+            await FakePeerConnection.offerGate
+        }
         // With no argument the browser picks offer or answer from the signaling state.
         const type = description?.type ?? (this.signalingState === "have-remote-offer" ? "answer" : "offer")
         // As a browser does: an offer only from stable, an answer only to an offer.
@@ -395,7 +400,7 @@ class FakePeerConnection {
             )
         }
         if (description.type === "offer" && offerSeq) this.remoteOfferSeq = offerSeq
-        const answers = tail?.split(">")[1]
+        const answers = tail?.split("\n")[0].split(">")[1]
         if (description.type === "answer" && answers && answers !== this.localDescription?.sdp?.split("@")[1]) {
             throw new Error(
                 "InvalidAccessError: Failed to set remote answer sdp: The order of m-lines in answer doesn't match order in offer. Rejecting answer.",
@@ -432,12 +437,16 @@ class FakePeerConnection {
             }
         }
         // As the spec has it: a rejected m-line (port 0) stops its transceiver,
-        // and `getSenders` leaves a stopped one's sender out.
+        // `getSenders` leaves a stopped one's sender out, and `replaceTrack`
+        // on that sender rejects. An answer completes the exchange, which also
+        // takes the transceiver out of the connection's set.
         for (const mid of sectionsDescribed(description.sdp ?? "").filter((item) => item.rejected).map((item) => item.mid)) {
             const stopped = this.transceivers.find((item) => item.mid === mid)
             if (!stopped) continue
             stopped.direction = "stopped"
+            stopped.sender!.replaceTrack = () => Promise.reject(new Error("InvalidStateError: the transceiver is stopped"))
             this.senders = this.senders.filter((sender) => sender !== stopped.sender)
+            if (description.type === "answer") this.transceivers = this.transceivers.filter((item) => item !== stopped)
         }
         this.remoteDescription = description
         this.signalingState = description.type === "offer" ? "have-remote-offer" : "stable"
@@ -1702,6 +1711,59 @@ describe("call mesh", () => {
         }
     })
 
+    it("stops the clone on a section the peer's answer rejects, and keeps the accepted one", async () => {
+        // The stopped sender leaves `getSenders` and `getTransceivers`, so
+        // only the mesh still remembers it. A later mute must not reach it:
+        // `replaceTrack` on it rejects.
+        FakePeerConnection.separateSections = true
+        FakePeerConnection.deferNegotiation = true
+        const camera = new FakeTrack("video")
+        const alice = await makeMesh(bus, "did:alice", CALL_ID, {
+            localStream: stream(track("audio"), camera as unknown as MediaStreamTrack),
+        })
+        // Bob's answer is held back, to be delivered with a section rejected.
+        const bob = await makeMesh(bus, "did:bob", CALL_ID, {
+            localStream: stream(track("audio"), track("video")),
+            drop: (payload) => (payload as Partial<SentDescription>).description?.type === "answer",
+        })
+        alice.mesh.setRoster(["did:alice", "did:bob"])
+        await settleAll()
+        bob.mesh.setRoster(["did:alice", "did:bob"])
+        await settleAll()
+
+        const offering = alice.live()
+        const [audio, video] = offering.transceivers
+        const mic = asFake(audio.sender?.track)
+        const held = asFake(video.sender?.track)
+        expect(held.clonedFrom).toBe(camera)
+        const [answer] = descriptions(bob.sent)
+        const sdp = [
+            answer.description.sdp,
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+            `a=mid:${audio.mid}`,
+            "m=video 0 UDP/TLS/RTP/SAVPF 96",
+            `a=mid:${video.mid}`,
+        ].join("\n")
+        bus.deliver("did:bob", { ...answer, description: { type: "answer", sdp } })
+        await settleAll()
+
+        expect(offering.signalingState).toBe("stable")
+        expect(offering.transceivers).toEqual([audio])
+        expect(held.readyState).toBe("ended")
+        expect(audio.sender?.track).toBe(mic)
+        expect(mic.readyState).toBe("live")
+
+        await alice.mesh.replaceTrack("video", null)
+        expect(alice.errors).toEqual([])
+        // The accepted sender is still the one a mute reaches.
+        await alice.mesh.replaceTrack("audio", null)
+        expect(audio.sender?.track).toBeNull()
+        expect(mic.readyState).toBe("ended")
+        expect(camera.readyState).toBe("live")
+        expect(alice.errors).toEqual([])
+        expect(bob.errors).toEqual([])
+    })
+
     it.each(["set", "still being set"])(
         "answers a colliding first offer on its own sections when this side's offer is %s",
         async (state) => {
@@ -1733,6 +1795,8 @@ describe("call mesh", () => {
                 await settleAll()
                 const first = bob.connections[0]
                 expect(first.signalingState).toBe(state === "set" ? "have-local-offer" : "stable")
+                // `stable` alone would also hold before any offer was started.
+                expect(first.heldAtOfferGate).toBe(state === "still being set")
                 const retired = asFake(first.getSenders()[1].track)
                 const [aliceOffer] = descriptions(alice.sent)
                 const bobOffers = descriptions(bob.sent)
