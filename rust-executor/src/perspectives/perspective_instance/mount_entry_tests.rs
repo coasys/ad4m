@@ -83,6 +83,23 @@ fn a_null_language_empties_the_purpose() {
 }
 
 #[test]
+fn a_null_language_claims_no_classes_even_if_its_entry_lists_them() {
+    let purposes = mounts_in_force(
+        vec![
+            entry("files", Some("QmFiles"), &["a://X"], 0, "a"),
+            entry("files", None, &["a://X"], 1, "b"),
+            entry("notes", Some("QmNotes"), &["a://X"], 2, "c"),
+        ],
+        at(100),
+    );
+    assert_eq!(lang_of(&purposes, "files"), None);
+    assert!(purposes["files"].classes().is_empty());
+    assert_eq!(lang_of(&purposes, "notes").as_deref(), Some("QmNotes"));
+    assert_eq!(purposes["notes"].classes(), &["a://X".to_string()]);
+    assert!(purposes["notes"].refused.is_empty());
+}
+
+#[test]
 fn an_unknown_entry_version_is_ignored() {
     let mut future = SharedMount::mount("files", "QmA", None, vec![]);
     future.v = 2;
