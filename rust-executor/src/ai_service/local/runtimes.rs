@@ -998,9 +998,10 @@ mod tests {
             .arg("60")
             .spawn()
             .unwrap();
-        // Ignores SIGTERM, as a runtime stuck in a model load may.
+        // Ignores SIGTERM, as a runtime stuck in a model load may. `exec` keeps it one
+        // process: a forked grandchild would outlive the SIGKILL holding the test's stdout.
         let mut stubborn = std::process::Command::new("/bin/sh")
-            .args(["-c", "trap '' TERM; while true; do sleep 0.1; done"])
+            .args(["-c", "trap '' TERM; exec sleep 60"])
             .spawn()
             .unwrap();
         std::thread::sleep(Duration::from_millis(200));
