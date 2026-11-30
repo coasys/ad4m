@@ -90,7 +90,9 @@ share nothing. Views read an entry through `Live<T>` (`getSnapshot`,
   read. An event or write on a list that is not fresh makes it stale instead
   (no sound base to patch). An own `update` compares the list's handle before and after the
   call; with no fresh list before it, the reply is not applied and the list is made stale
-  (a perspective removed meanwhile does not come back). The hosting account (`hosting.info`,
+  (a perspective removed meanwhile does not come back). `neighbourhood.publishFromPerspective`
+  changes a handle (shared URL, state) but returns only the URL, so it makes the list stale,
+  done or failed: a read after it asks the executor. The hosting account (`hosting.info`,
   `client.agent.hostingUserInfo()` / `client.agent.live.hostingUserInfo()`) is
   pushed: `hosting-user-info-changed` for its own email replaces it, an event
   for another email (an operator hears every user's) and `setHotWalletAddress`

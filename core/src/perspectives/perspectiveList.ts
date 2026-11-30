@@ -6,7 +6,8 @@ import { PerspectiveHandle } from './PerspectiveHandle'
  * The one `perspective.all` entry of a client's mirror, pushed: the executor's
  * `perspective-added`, `perspective-updated` and `perspective-removed` events change
  * the list, and so do the handles an own write returns ({@link keepPerspective},
- * {@link forgetPerspective}), so a reader never asks again. The handles are shared:
+ * {@link forgetPerspective}), so a reader never asks again. A publish returns no handle: it
+ * invalidates the entry (`NeighbourhoodClient.publishFromPerspective`). The handles are shared:
  * do not change them.
  */
 export function perspectiveList(apiClient: ApiClient): Entry<PerspectiveHandle[]> {

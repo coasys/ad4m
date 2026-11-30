@@ -4,7 +4,7 @@ import { DID } from "../DID"
 import { OnlineAgent, TelepresenceSignalCallback } from "../language/Language"
 import { Perspective, PerspectiveExpression, PerspectiveUnsignedInput } from "../perspectives/Perspective"
 import { PerspectiveHandle } from "../perspectives/PerspectiveHandle"
-import { keepPerspective } from "../perspectives/perspectiveList"
+import { keepPerspective, perspectiveList } from "../perspectives/perspectiveList"
 import { NeighbourhoodProxy } from "./NeighbourhoodProxy"
 import type {
     CallSessionInfo,
@@ -37,9 +37,15 @@ export class NeighbourhoodClient {
         meta: Perspective,
         options?: CallOptions,
     ): Promise<string> {
-        return this.#apiClient.call('neighbourhood.publish', {
-            perspectiveUuid: perspectiveUUID, linkLanguage, meta: Perspective.toWire(meta)
-        }, options)
+        // The publish changes the perspective's handle (shared URL, state), but its reply is only
+        // the URL: the held list is stale, and the next read asks the executor.
+        try {
+            return await this.#apiClient.call('neighbourhood.publish', {
+                perspectiveUuid: perspectiveUUID, linkLanguage, meta: Perspective.toWire(meta)
+            }, options)
+        } finally {
+            perspectiveList(this.#apiClient).invalidate()
+        }
     }
 
     async joinFromUrl(url: string, options?: CallOptions): Promise<PerspectiveHandle> {

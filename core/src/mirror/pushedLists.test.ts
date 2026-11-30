@@ -1,4 +1,5 @@
 import { Ad4mClient } from '../Ad4mClient'
+import { Perspective } from '../perspectives/Perspective'
 
 type Msg = Record<string, any>
 
@@ -97,6 +98,16 @@ describe('perspective.all, a pushed entry', () => {
         emit({ type: 'perspective-added', perspectiveUuid: 'n', perspective: { ...handle('n'), sharedUrl: 'neighbourhood://n', state: 'SYNCED' } })
         expect(await names(ad4m)).toEqual(['b:b', 'c:renamed', 'n:n'])
         expect(asks('perspective.all')).toBe(1)
+    })
+
+    it('a publish makes the list stale: its reply carries no handle, so the next read asks and sees the shared URL', async () => {
+        await names(ad4m)
+        const before = Sock.handle
+        Sock.handle = (msg, sock) => msg.type === 'neighbourhood.publish' ? 'neighbourhood://a' : before(msg, sock)
+        const url = await ad4m.neighbourhood.publishFromPerspective('a', 'lang', new Perspective([]))
+        stored = [{ ...handle('a'), sharedUrl: url, state: 'NEIGHBOURHOOD_CREATION_INITIATED' }, handle('b')]
+        expect((await ad4m.perspective.all()).find((p) => p.uuid === 'a')?.sharedUrl).toBe('neighbourhood://a')
+        expect(asks('perspective.all')).toBe(2)
     })
 
     it('the reply of an own update does not overwrite a newer perspective-updated event that arrived before it', async () => {
