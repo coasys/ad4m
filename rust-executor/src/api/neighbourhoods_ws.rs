@@ -461,4 +461,73 @@ mod tests {
             json!({ "kind": "invalid", "reason": "badSignature" })
         );
     }
+
+    /// The `broadcast.slow` line a broadcast past the 1 s bound gets, from the phases it
+    /// recorded: one warning, each phase in its own field, `language_other` the language
+    /// hand-off less its queue and call, the total, the payload's size, the caller and the
+    /// outcome. The real wait past the bound is
+    /// `broadcast_diag_tests::a_slow_broadcast_logs_its_phases_and_names_the_largest`.
+    #[test]
+    fn a_slow_broadcast_line_names_each_phase() {
+        use crate::call_diag::capture;
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        let phases = [
+            ("perspective_lookup", ms(1)),
+            ("sign", ms(2)),
+            ("handle_lock", ms(3)),
+            ("local_delivery", ms(4)),
+            ("link_language_lock", ms(1200)),
+            ("language", ms(30)),
+            ("language_queue", ms(10)),
+            ("language_call", ms(15)),
+        ];
+        let ctx = RequestContext::operator_for_test();
+        let ok_uuid = uuid::Uuid::new_v4().to_string();
+        let params = json!({ "uuid": ok_uuid, "payload": { "links": [] } });
+        log_slow_broadcast(&params, &ctx, &phases, ms(1300), &Ok(()));
+
+        let lines = capture::lines("broadcast.slow", &[&format!("perspective={ok_uuid}")]);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].level, log::Level::Warn);
+        let line = &lines[0].line;
+        capture::assert_format(line);
+        let field =
+            |key: &str| capture::field(line, key).unwrap_or_else(|| panic!("no {key} in {line}"));
+        for (key, value) in [
+            ("perspective_lookup_ms", "1"),
+            ("sign_ms", "2"),
+            ("handle_lock_ms", "3"),
+            ("local_delivery_ms", "4"),
+            ("link_language_lock_ms", "1200"),
+            ("language_queue_ms", "10"),
+            ("language_call_ms", "15"),
+            ("language_other_ms", "5"),
+            ("total_ms", "1300"),
+            ("did", "admin"),
+            ("outcome", "ok"),
+        ] {
+            assert_eq!(field(key), value, "{key} in {line}");
+        }
+        assert_eq!(
+            field("payload_bytes"),
+            params["payload"].to_string().len().to_string()
+        );
+
+        let failed_uuid = uuid::Uuid::new_v4().to_string();
+        let failed = json!({ "uuid": failed_uuid, "payload": { "links": [] } });
+        log_slow_broadcast(
+            &failed,
+            &ctx,
+            &phases,
+            ms(1300),
+            &Err(WsRpcError::internal("x")),
+        );
+        let lines = capture::lines("broadcast.slow", &[&format!("perspective={failed_uuid}")]);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(
+            capture::field(&lines[0].line, "outcome").as_deref(),
+            Some(format!("error:{}", WsRpcError::internal("x").code).as_str())
+        );
+    }
 }
