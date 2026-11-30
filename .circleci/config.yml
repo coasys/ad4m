@@ -351,11 +351,14 @@ commands:
       # nightly and the dev tier, which have no `build` job, run this themselves.
       # Rollup bundles + Holochain wasm DNAs packed with build_adam's pinned `hc`.
       # The longest normal run is about 2 min; a hung rollup prints nothing, so
-      # the build fails after 5 min without output.
+      # the build fails after 15 min without output. The limit stays above the
+      # waits of up to 10 min that the WASM cargo builds in this step
+      # (hc-dna-build.sh, agent-language) can spend silent on the host's shared
+      # ~/.cargo package-cache lock.
       - run:
           name: Build bootstrap languages
           command: pnpm run build-languages
-          no_output_timeout: 5m
+          no_output_timeout: 15m
 
   restore_binaries:
     description: "Restore the ad4m + ad4m-executor binaries that build stashed on this host"
