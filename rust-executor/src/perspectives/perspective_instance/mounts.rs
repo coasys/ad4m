@@ -138,8 +138,8 @@ impl PerspectiveInstance {
 
     /// `perspective.mount` with a purpose (`None`: the language's name).
     /// Hook H1 (`authorise_mount_change`) decides whether `caller` may
-    /// write the entry; until mount storage is per agent the caller must
-    /// also be the perspective's single owner (`mount_owner`).
+    /// write the entry (any owner may). The shapes and the entry are signed
+    /// by `caller`.
     pub async fn mount_purpose_by(
         &mut self,
         lang_address: &str,
@@ -152,35 +152,19 @@ impl PerspectiveInstance {
         };
         self.authorise_mount_change(caller, &SharedMount::empty(purpose.clone()))
             .await?;
-        let owner = self.mount_owner().await?;
-        if &owner != caller {
-            return Err(anyhow!(
-                "only the owner of perspective {} may mount {lang_address} in it",
-                self.uuid
-            ));
-        }
-        self.mount_purpose(lang_address, &purpose).await
+        self.mount_purpose(lang_address, &purpose, caller).await
     }
 
-    /// Mount a language: refuse when it does not export `mountShapes()` /
-    /// `mountSnapshot()` or when its classes are not its own to install
-    /// (`check_class_ownership`); install the shapes; write the first
-    /// snapshot; then write the mount link and register for pushed deltas.
-    /// Every record is expanded before any is written, and the mount link
-    /// comes last: a mount that fails leaves no mount link and none of its
-    /// records (its class claims stay, so a retry may install over its own
-    /// shapes), and a retry runs it all again. While it runs the mount is
-    /// `Mounting`: no sync or delta applies, and an `unmount` meanwhile
-    /// wins. A pending mark written before the records lets a start clean
-    /// up a mount the executor stopped in (`clean_interrupted_mounts`), and
-    /// a dropped `mount` future is cleaned up like a failed mount
-    /// (`AbandonedMount`).
+    /// Mount a language as this perspective's owner, in the purpose that
+    /// already holds it or else its default purpose
+    /// ([`Self::mount_purpose`]).
     pub async fn mount(&mut self, lang_address: &str) -> Result<(), AnyError> {
         let purpose = match self.purpose_of(lang_address).await? {
             Some(purpose) => purpose,
             None => default_purpose(lang_address).await,
         };
-        self.mount_purpose(lang_address, &purpose).await
+        let owner = self.mount_owner().await?;
+        self.mount_purpose(lang_address, &purpose, &owner).await
     }
 
     /// [`Self::mount`] in `purpose`: read the language as this
@@ -194,10 +178,9 @@ impl PerspectiveInstance {
         &mut self,
         lang_address: &str,
         purpose: &str,
+        caller: &AgentContext,
     ) -> Result<(), AnyError> {
         let generation = {
-            let _membership = self.mount_membership_lock().await;
-            self.mount_owner().await?;
             let mut slot = self.mount_lifecycles.lock(lang_address).await;
             match slot.phase {
                 MountPhase::Active => None,
@@ -215,7 +198,7 @@ impl PerspectiveInstance {
         }
         let Some(generation) = generation else {
             return match self.purpose_of(lang_address).await? {
-                Some(p) if p == purpose => self.adopt_shapes(lang_address, purpose).await,
+                Some(p) if p == purpose => self.adopt_shapes(lang_address, purpose, caller).await,
                 Some(p) => Err(anyhow!(
                     "{lang_address} is mounted in purpose {p}; unmount it first"
                 )),
@@ -227,7 +210,9 @@ impl PerspectiveInstance {
             lang_address: lang_address.to_string(),
             generation,
         };
-        let result = self.mount_as(lang_address, purpose, generation).await;
+        let result = self
+            .mount_as(lang_address, purpose, generation, caller)
+            .await;
         abandoned.perspective = None;
         if result.is_err() {
             let mut slot = self.mount_lifecycles.lock(lang_address).await;
@@ -267,7 +252,12 @@ impl PerspectiveInstance {
     /// version than the entry in force, write its shapes and a new entry in
     /// the same purpose (one diff). This is how a member adopts a new
     /// version; a sync never writes shapes.
-    async fn adopt_shapes(&mut self, lang_address: &str, purpose: &str) -> Result<(), AnyError> {
+    async fn adopt_shapes(
+        &mut self,
+        lang_address: &str,
+        purpose: &str,
+        caller: &AgentContext,
+    ) -> Result<(), AnyError> {
         let owner = self.mount_owner().await?;
         let shapes = {
             let (l, o) = (lang_address.to_string(), owner.clone());
@@ -289,7 +279,7 @@ impl PerspectiveInstance {
         if current.as_deref() == Some(shapes.version.as_str()) {
             return Ok(());
         }
-        self.install_mount_shapes(lang_address, purpose, &shapes, &owner)
+        self.install_mount_shapes(lang_address, purpose, &shapes, caller)
             .await
     }
 
@@ -299,6 +289,7 @@ impl PerspectiveInstance {
         lang_address: &str,
         purpose: &str,
         generation: u64,
+        caller: &AgentContext,
     ) -> Result<(), AnyError> {
         let seq = next_mount_seq();
         let owner = self.mount_owner().await?;
@@ -313,7 +304,8 @@ impl PerspectiveInstance {
             ));
         }
         // From here the mount is in force: the entry is written.
-        self.install_mount_shapes(lang_address, purpose, &shapes, &owner)
+        // Signed by the caller; the language is read as the owner.
+        self.install_mount_shapes(lang_address, purpose, &shapes, caller)
             .await?;
         match self
             .write_first_snapshot(lang_address, &mut slot, &snapshot.entries, seq)
@@ -671,45 +663,33 @@ impl PerspectiveInstance {
         Ok(report)
     }
 
-    /// The agent a mount of this perspective reads its language as (#1775), and the only one
-    /// it mirrors for: its single owner, a managed user or the main agent (no owner, or the
-    /// main agent's DID). Mount storage is not per agent yet, so a perspective with several
-    /// owners refuses mounts, syncs and deltas: another owner would read the mirror of this
-    /// one's snapshot.
+    /// The agent a mount of this perspective reads its language as (#1775,
+    /// design §4.1 step 8): the least owner DID (sorted), a managed user or
+    /// the main agent (no owner, or the main agent's DID). One
+    /// per-neighbourhood language gives every local owner the same records,
+    /// so one mirror serves them all; writes still run as their caller (call
+    /// actions). A language whose reads differ per user keeps a
+    /// single-owner limit until it can declare that (design §8).
     pub(crate) async fn mount_owner(&self) -> Result<AgentContext, AnyError> {
-        let owners = self.persisted.load().get_owners();
-        let mut agents: Vec<AgentContext> = Vec::new();
-        for owner in owners {
-            let agent = owner_context_of(Some(owner));
-            if !agents.contains(&agent) {
-                agents.push(agent);
-            }
-        }
-        match agents.len() {
-            0 => Ok(AgentContext::main_agent()),
-            1 => Ok(agents.remove(0)),
-            n => Err(anyhow!(
-                "perspective {} has {n} owners; a mount needs a single owner until mount \
-                 storage is per agent",
-                self.uuid
-            )),
-        }
+        let mut owners = self.persisted.load().get_owners();
+        owners.sort();
+        Ok(owners
+            .into_iter()
+            .next()
+            .map(|owner| owner_context_of(Some(owner)))
+            .unwrap_or_else(AgentContext::main_agent))
     }
 
-    /// Serialize joining with reserving a first mount, without holding `persisted`
-    /// across awaits or a mount's apply lock across a language call.
-    pub(crate) async fn mount_membership_lock(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        self.mount_lifecycles.membership.clone().lock_owned().await
-    }
-
-    /// Called under `mount_membership_lock`, including before any mount link exists.
-    pub(crate) async fn mount_is_preparing(&self) -> bool {
-        self.mount_lifecycles.is_preparing().await
-    }
-
-    /// Whether `agent` is this perspective's single owner ([`Self::mount_owner`]).
+    /// Whether `agent` owns this perspective: one of its owners, or the
+    /// main agent of a perspective with no owner.
     pub(crate) async fn is_owned_as(&self, agent: &AgentContext) -> bool {
-        self.mount_owner().await.ok().as_ref() == Some(agent)
+        let owners = self.persisted.load().get_owners();
+        if owners.is_empty() {
+            return agent.is_main_agent();
+        }
+        owners
+            .into_iter()
+            .any(|owner| &owner_context_of(Some(owner)) == agent)
     }
 
     /// The generation of `lang`'s mount while it is active: a delta or call
@@ -871,7 +851,6 @@ impl PerspectiveInstance {
     /// it back. A failure moves the slot back to inactive with a note.
     async fn activate(&mut self, lang_address: &str, entry: &EntryLink) {
         let generation = {
-            let _membership = self.mount_membership_lock().await;
             let mut slot = self.mount_lifecycles.lock(lang_address).await;
             if slot.phase != MountPhase::Inactive {
                 return;

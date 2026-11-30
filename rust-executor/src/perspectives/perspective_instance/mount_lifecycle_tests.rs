@@ -748,157 +748,44 @@ async fn a_mount_reads_the_language_as_the_perspectives_owner() {
     }
 }
 
-// --- Until mount storage is per agent, a mount needs a single owner (#1775) --
+// --- Several owners on one node (design step 8) -----------------------------
 
-fn main_did() -> String {
-    crate::agent::did_for_context(&crate::agent::AgentContext::main_agent()).unwrap()
-}
-
-/// How often the language's `mountSnapshot` ran so far.
-async fn snapshot_reads(lang: &str) -> usize {
-    let agents = interact(&format!("{lang}://project"), "agents", json!({}))
-        .await
-        .unwrap();
-    agents
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|a| a["what"] == "mountSnapshot")
-        .count()
-}
-
-/// A perspective owned by main + Alice, or by Bob + Alice, mounts nothing: the language's
-/// snapshot would be read as one owner into a store the other one queries.
+/// Design step 8: another local agent may join a mounted neighbourhood. It
+/// becomes an owner and reads the same mirror; the mount stays active.
 #[tokio::test]
-async fn a_perspective_with_two_owners_mounts_nothing() {
+async fn joining_a_mounted_neighbourhood_works() {
     let lang = load_mount_test_language().await;
-    let alice_did = crate::test_utils::create_test_user("alicetwoowners@mount.test");
-    let alice = alice_did.as_str();
-    let bob = "did:key:z6MkBobTwoOwners";
-    for owners in [
-        vec![main_did(), alice.to_string()],
-        vec![bob.to_string(), alice.to_string()],
-    ] {
-        let (mut p, _shapes, _ctx) =
-            crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
-        for owner in &owners {
-            p.persisted.update(|h| h.add_owner(owner)).await;
-        }
-        let reads = snapshot_reads(&lang).await;
-        let mounted = p.mount(&lang).await;
-        crate::perspectives::unregister_mount(&lang, &p.uuid);
-        assert!(
-            mounted.is_err(),
-            "owners {owners:?}: the mount went through"
-        );
-        assert!(p.mounts().await.unwrap().is_empty(), "owners {owners:?}");
-        assert!(lang_links(&p, &lang).await.is_empty(), "owners {owners:?}");
-        assert_eq!(
-            snapshot_reads(&lang).await,
-            reads,
-            "owners {owners:?}: the snapshot was read"
-        );
-    }
-}
-
-/// A second owner added to a mounted perspective stops its syncs, pushed deltas and call
-/// results (which apply through `apply_mount_delta`): none writes the first owner's records
-/// where the second one reads.
-#[tokio::test]
-async fn a_second_owner_stops_syncs_and_deltas() {
-    let lang = load_mount_test_language().await;
-    let alice_did = crate::test_utils::create_test_user("alicefirstowner@mount.test");
-    let alice = alice_did.as_str();
-    let bob = "did:key:z6MkBobSecondOwner";
-    let (mut p, _shapes, _ctx) =
-        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
-    p.persisted.update(|h| h.add_owner(alice)).await;
-    p.mount(&lang).await.unwrap();
-    crate::perspectives::register_perspective(p.uuid.clone(), p.clone());
-    p.persisted.update(|h| h.add_owner(bob)).await;
-
-    interact(
-        &format!("{lang}://project"),
-        "outsideChange",
-        json!({"address": "t1", "data": {"title": "alice's"}, "emit": false}),
-    )
-    .await
-    .unwrap();
-    let synced = p.sync_mount(&lang).await;
-    handle_mount_delta_from_language_impl(
-        delta_for("t2", json!({"title": "pushed"})),
-        lang.clone(),
-        crate::agent::AgentContext::managed(alice.to_string()),
-    )
-    .await;
-    let generation = p.active_mount_generation(&lang).await.unwrap();
-    let applied = p
-        .apply_mount_delta(
-            &lang,
-            &delta_for("t3", json!({"title": "call result"})),
-            generation,
-            super::next_mount_seq(),
-        )
-        .await;
-    let seen = things(&p).await;
-    crate::perspectives::remove_perspective(&p.uuid).await;
-
-    assert!(synced.is_err(), "a sync with two owners went through");
-    assert!(
-        applied.is_err(),
-        "a call result with two owners was applied"
-    );
-    assert!(seen.is_empty(), "records written with two owners: {seen:?}");
-}
-
-/// Another local agent joining a neighbourhood whose perspective mounts a language is
-/// refused, so it never reads the mirror of the owner's snapshot. The owner itself may
-/// rejoin.
-#[tokio::test]
-async fn joining_a_mounted_neighbourhood_is_refused() {
-    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "a"})).await;
     let alice_did = crate::test_utils::create_test_user("alicemountedhood@mount.test");
     let alice = alice_did.as_str();
-    let bob = "did:key:z6MkBobJoinsLate";
+    let bob_did = crate::test_utils::create_test_user("bobjoinslate@mount.test");
     let (p, _shapes, _ctx) =
         crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
     let url = format!("neighbourhood://mounted-{}", uuid::Uuid::new_v4());
-    {
-        p.persisted
-            .update(|handle| {
-                handle.add_owner(alice);
-                handle.shared_url = Some(url.clone());
-                handle.state = PerspectiveState::Synced;
-                crate::db::Ad4mDb::with_global_instance(|db| db.add_perspective(&handle)).unwrap();
-                handle.clone()
-            })
-            .await;
-    }
+    p.persisted
+        .update(|handle| {
+            handle.add_owner(alice);
+            handle.shared_url = Some(url.clone());
+            handle.state = PerspectiveState::Synced;
+            crate::db::Ad4mDb::with_global_instance(|db| db.add_perspective(&handle)).unwrap();
+        })
+        .await;
     let mut p = p;
     p.mount(&lang).await.unwrap();
     crate::perspectives::register_perspective(p.uuid.clone(), p.clone());
 
-    let as_bob = crate::agent::AgentContext::managed(bob.to_string());
+    let as_bob = crate::agent::AgentContext::managed(bob_did.clone());
     let bob_joined =
         crate::neighbourhoods::install_neighbourhood_with_context(url.clone(), &as_bob).await;
-    let main_joined = crate::neighbourhoods::install_neighbourhood_with_context(
-        url.clone(),
-        &crate::agent::AgentContext::main_agent(),
-    )
-    .await;
     let owners = p.persisted.load().get_owners();
-    let as_alice = crate::agent::AgentContext::managed(alice.to_string());
-    let alice_rejoined =
-        crate::neighbourhoods::install_neighbourhood_with_context(url.clone(), &as_alice).await;
+    let active = p.active_mount_generation(&lang).await.is_some();
+    let mirrored = things(&p).await;
     crate::perspectives::remove_perspective(&p.uuid).await;
 
-    assert!(bob_joined.is_err(), "Bob joined a mounted neighbourhood");
-    assert!(
-        main_joined.is_err(),
-        "the main agent joined Alice's mounted neighbourhood"
-    );
-    assert_eq!(owners, vec![alice.to_string()]);
-    assert!(alice_rejoined.is_ok(), "{:?}", alice_rejoined.err());
+    assert!(bob_joined.is_ok(), "{:?}", bob_joined.err());
+    assert!(owners.contains(&bob_did), "{owners:?}");
+    assert!(active, "the join stopped the mount");
+    assert_eq!(mirrored.len(), 1);
 }
 
 /// A `mountDelta` emitted with the async context cleared (no call token) is dropped: it
@@ -942,65 +829,4 @@ async fn a_delta_with_no_call_token_reaches_no_mirror() {
         in_alices.is_empty(),
         "Alice's mirror changed: {in_alices:?}"
     );
-}
-
-/// A join between the first snapshot read and its writes must not acquire access to
-/// the owner's mirror, even though no mount link has been written yet.
-#[tokio::test]
-async fn joining_during_the_first_mount_snapshot_is_refused() {
-    let lang = load_mount_test_language().await;
-    create(&lang, json!({"title": "private snapshot"})).await;
-    let alice_did = crate::test_utils::create_test_user("alicemountpreparing@mount.test");
-    let alice = alice_did.as_str();
-    let bob = "did:key:z6MkBobJoinsDuringSnapshot";
-    let (p, _shapes, _ctx) =
-        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
-    let url = format!("neighbourhood://preparing-{}", uuid::Uuid::new_v4());
-    {
-        p.persisted
-            .update(|handle| {
-                handle.add_owner(alice);
-                handle.shared_url = Some(url.clone());
-                handle.state = PerspectiveState::Synced;
-                crate::db::Ad4mDb::with_global_instance(|db| db.add_perspective(&handle)).unwrap();
-                handle.clone()
-            })
-            .await;
-    }
-    crate::perspectives::register_perspective(p.uuid.clone(), p.clone());
-    let gate = gates::arm(&lang, MountPoint::InitialSnapshotFetched);
-    let mut mounting = p.clone();
-    let l = lang.clone();
-    let mount = tokio::spawn(async move { mounting.mount(&l).await });
-    tokio::time::timeout(Duration::from_secs(10), gate.arrived())
-        .await
-        .expect("the first snapshot never reached the gate");
-    assert!(p.mounts().await.unwrap().is_empty());
-    let joined = tokio::time::timeout(
-        Duration::from_secs(5),
-        crate::neighbourhoods::install_neighbourhood_with_context(
-            url,
-            &AgentContext::managed(bob.to_string()),
-        ),
-    )
-    .await;
-    let owners = p.persisted.load().get_owners();
-    gate.release();
-    let mounted = tokio::time::timeout(Duration::from_secs(10), mount)
-        .await
-        .expect("mount deadlocked")
-        .unwrap();
-    crate::perspectives::remove_perspective(&p.uuid).await;
-
-    let error = joined
-        .expect("join waited on the snapshot")
-        .expect_err("Bob became an owner between the private snapshot read and its writes");
-    assert!(
-        error
-            .to_string()
-            .contains("another local agent cannot join"),
-        "{error}"
-    );
-    assert_eq!(owners, vec![alice.to_string()]);
-    mounted.unwrap();
 }
