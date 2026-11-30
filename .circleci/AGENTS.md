@@ -2,6 +2,62 @@
 
 CI config (`config.yml`) and its scripts.
 
+`integration-tests-mcp` and `integration-tests-email-verification` run on dev
+pushes only (a branch filter in `build-and-test`), from `build`'s stash. To run
+one on a PR, run its script locally. `integration-tests-sfu-e2e` runs on every
+PR that passes `heavy_gate`, except one whose changed files are all on
+`.circleci/sfu-e2e-skip-paths` (the "Path gate" step,
+`.circleci/scripts/paths-changed.sh`; syntax in its header), and on every dev
+push. The `full-ci` label or `[full-ci]` makes `heavy_gate` answer `force:` and
+write `CI_FULL_CI` to `$BASH_ENV`, so the path gate runs the job too.
+
+These three jobs end with the `dev_red_report` command (parameter `workflow`).
+On dev, a red run opens the GitHub issue `dev red: <job>`, or comments on it when
+it is open, with the first-parent commits since the job's last green run (from
+CircleCI's v1.1 API, read without a token). A green run comments "Green again"
+and closes it, but only when its commit contains every commit the issue names as
+"Red at" (`git merge-base --is-ancestor`): dev pushes overlap, and an older green
+leaves a newer red open. Two red runs at the same moment can open two issues.
+Other branches report nothing (`.circleci/scripts/dev-red.sh`).
+The token is the project environment variable `DEV_RED_GITHUB_TOKEN` (Issues:
+read and write on coasys/ad4m), not a context: a job that names a context does
+not start on a fork PR. Without it the step prints the issue text and passes.
+The CI step "Test paths-changed.sh and dev-red.sh" runs both scripts' tests;
+the first also checks that every skip-list entry matches a tracked file and none
+matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
+
+## PR pipeline (`build-and-test`)
+
+- "Build bootstrap languages" fails after 15 min without output. A normal run takes
+  about 2 min, and its WASM cargo builds can wait up to 10 min, silent, on the host's
+  shared `~/.cargo` package-cache lock.
+- `publish-executor` (light pool, after `build`) publishes the stashed executor at
+  `https://executor.ad4m.dev/<commit>/manifest.json`. No job requires it.
+- `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,
+  profile `ci`), then the serial `cargo test --release -- --test-threads=1`, on the
+  same compile. The serial run runs when nextest failed too; the job fails if either
+  failed. Both leave out the timing tests on `.config/timing-tests.txt`, which run
+  only in the nightly `rust-tests-timing`.
+- The timed parts of tests run only in the nightly, with their production values. A
+  part is timed when it holds a fixed wall-clock period past a time bound, or
+  asserts on elapsed time, a ratio or a rate over a fixed window. A wait for a state
+  under a timeout is not. The functional checks of a timed test stay on PRs, in a
+  test of their own or in the same scenario without its holds. There is one list per
+  runner:
+  - Rust: `.config/timing-tests.txt`. `scripts/timing-tests.sh` turns it into
+    nextest's `-E` filter and the serial run's `--skip` args. `rust-tests` runs
+    `not (<filter>)` and the nightly `<filter>`, so every test runs in one of the two;
+    a stale name selects nothing, and a renamed test runs in `rust-tests`.
+  - sfu-e2e: two lists in `tests/js/helpers/sfu/e2e/sets.ts`, chosen with
+    `SFU_E2E_SET=pr|timing|all` (unset: `all`). `TIMED_SCENARIOS` are timed
+    throughout; `HOLD_SCENARIOS` are timed only in their holds (`call.holds`). The
+    `pr` set runs every scenario not in `TIMED_SCENARIOS`, and a hold there checks its
+    condition once and logs the skip; the `timing` set runs both lists in full.
+    `integration-tests-sfu-e2e` runs its `set` parameter (default `pr`). The suite
+    refuses an id that names no scenario or is in both lists, and fails a hold in the
+    `pr` set of a scenario on neither list.
+  - To move a test, add it to its list; to bring one back, remove it.
+
 ## Nightly (`nightly-llm-e2e` workflow)
 
 A pipeline with `run-nightly-llm: true` runs only this workflow, on `coasys/marvin`.
@@ -10,8 +66,13 @@ share `nightly-llm`. The jobs: `llm-e2e`,
 `integration-tests-sfu`, `integration-tests-sfu-browsers` (see below),
 `integration-tests-sfu-capacity` (executor CPU for 3, 8 and 16 participants,
 recorded in the perf history),
-`coasys-spaces`, `integration-tests-agent-harness`, `feed-scale` and `agent-scale`
-(see "Agent-scale wind tunnel" in `tests/js/AGENTS.md`).
+`coasys-spaces`, `integration-tests-agent-harness`, `feed-scale`, `agent-scale`
+(see "Agent-scale wind tunnel" in `tests/js/AGENTS.md`), and the two timing jobs
+(see "PR pipeline" above): `rust-tests-timing` and
+`integration-tests-sfu-e2e-timing` (`integration-tests-sfu-e2e` with `set: timing`).
+Both build their own binaries. A red run of either opens or comments the GitHub issue
+`dev red: <job>` (`dev_red_report` with `workflow: nightly-llm-e2e`, so "last green"
+is the job's last green nightly run).
 
 `llm-e2e` runs the ignored Rust interpretation suites and the JS suites gated
 by `LLM_E2E=1`. It does not start a model server. It prompts staging's
@@ -41,7 +102,7 @@ already that large is used as it is. The job also sets
 WE's real tier (we#468) registers them on the endpoint. The 900s limit
 includes time queued on the one slot. It uses this commit's executor and SDK:
 
-- The executor is the one the `build` job published for the commit
+- The executor is the one the `publish-executor` job published for the commit
   (`$EXECUTOR_PUBLISH_DIR/<sha>/manifest.json`, sha256 checked). If there is none,
   the job builds it.
 - `core` and `connect` are built and packed. WE's ad4m pin (root `pnpm.overrides`)
@@ -121,7 +182,7 @@ curl -X POST https://circleci.com/api/v2/project/circleci/VRkXSnZDyBKHhkHKBHTmLj
        "parameters": {"run-nightly-llm": true, "we-ref": "<WE branch>"}}'
 ```
 
-This runs all seven nightly jobs.
+This runs all nine nightly jobs.
 
 
 ## K2 bootstrap server in CI (`install-hc-toolchain`)
