@@ -29,13 +29,17 @@ async fn mount_resync_batches_changed_record_reads_and_matches_deltas() {
     .await
     .unwrap();
     // Five changed records and one unchanged record, which must not be read.
-    for i in 1..=6 {
+    for i in 1..=5 {
         create(
             &lang,
             json!({"title": format!("old {i}"), "tags": ["a", "b"]}),
         )
         .await;
     }
+    // The fixture changes provenance for every record. Keep this one's
+    // ordered collection empty: its ordering links would otherwise change
+    // with the author even though its data stays the same.
+    create(&lang, json!({"title": "unchanged"})).await;
     let (mut batched, _) = mounted(&lang).await;
     let (mut reference, _) = mounted(&lang).await;
     for p in [&mut batched, &mut reference] {
