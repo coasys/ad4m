@@ -220,6 +220,115 @@ async fn mount_snapshot_repeated_addresses_see_preceding_writes() {
 }
 
 #[tokio::test]
+async fn mount_snapshot_repeated_address_with_empty_author_stays_visible() {
+    repeated_address_with_empty_provenance(true).await;
+}
+
+#[tokio::test]
+async fn mount_snapshot_repeated_address_with_empty_timestamp_stays_visible() {
+    repeated_address_with_empty_provenance(false).await;
+}
+
+async fn repeated_address_with_empty_provenance(empty_author: bool) {
+    let lang = load_mount_test_language().await;
+    let (mut batched, _) = mounted(&lang).await;
+    let (mut reference, _) = mounted(&lang).await;
+    for p in [&batched, &reference] {
+        crate::perspectives::unregister_mount(&lang, &p.uuid);
+    }
+    let author = "mounttest://user/original";
+    let timestamp = "2026-11-20T10:00:00.000Z";
+    let entries: Vec<_> = ["first", "second"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, title)| MountEntry {
+            r#class: "MountThing".to_string(),
+            address: "t1".to_string(),
+            data: json!({"title": title}),
+            author: Some(if i == 0 && empty_author { "" } else { author }.to_string()),
+            timestamp: Some(
+                if i == 0 && !empty_author {
+                    ""
+                } else {
+                    timestamp
+                }
+                .to_string(),
+            ),
+        })
+        .collect();
+    let own = batched.mount_own_classes(&lang).await.unwrap();
+    let (records, skipped) = batched.stage_records(&lang, &own, &entries);
+    assert!(skipped.is_empty());
+    let started = chrono::Utc::now().timestamp_millis();
+    let mut slot = batched.mount_lifecycles.lock(&lang).await;
+    let actual = batched
+        .write_snapshot(&lang, &mut slot, records, skipped, next_mount_seq())
+        .await
+        .unwrap();
+    drop(slot);
+    let generation = reference.active_mount_generation(&lang).await.unwrap();
+    let expected = reference
+        .apply_mount_delta(
+            &lang,
+            &MountDelta {
+                changed: entries,
+                ..Default::default()
+            },
+            generation,
+            next_mount_seq(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        actual, expected,
+        "cached and freshly read links must yield the same diff"
+    );
+    let finished = chrono::Utc::now().timestamp_millis();
+    let mut mirrors = Vec::new();
+    for p in [&batched, &reference] {
+        let instances = things(p).await;
+        assert_eq!(
+            instances.len(),
+            1,
+            "the repeated record must remain a class instance"
+        );
+        assert_eq!(instances[0]["title"], "second");
+        let mut links = lang_links(p, &lang).await;
+        assert_eq!(
+            links.len(),
+            2,
+            "the type flag and final title must be visible"
+        );
+        assert_eq!(
+            p.sparql_store.mount_written(&lang).unwrap().len(),
+            links.len() + 1,
+            "only record links and the version link remain owned"
+        );
+        for link in &mut links {
+            let is_flag = link.data.predicate.as_deref() == Some("rdf://type");
+            assert_eq!(
+                link.author,
+                if is_flag && empty_author {
+                    &lang
+                } else {
+                    author
+                }
+            );
+            if is_flag && !empty_author {
+                let time = chrono::DateTime::parse_from_rfc3339(&link.timestamp).unwrap();
+                assert!((started..=finished).contains(&time.timestamp_millis()));
+                // Each mirror writes at its own time. Compare all other decoration.
+                link.timestamp = timestamp.to_string();
+            } else {
+                assert_eq!(link.timestamp, timestamp);
+            }
+        }
+        mirrors.push(canonical(links));
+    }
+    assert_eq!(mirrors[0], mirrors[1]);
+}
+
+#[tokio::test]
 async fn mount_resync_with_non_iri_source_matches_deltas() {
     let lang = load_mount_test_language().await;
     let project = format!("{lang}://project");
