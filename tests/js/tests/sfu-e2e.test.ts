@@ -37,19 +37,29 @@ import { e21TabGivesUp } from "../helpers/sfu/e2e/scenarios/e21-tab-gives-up.js"
 import { e22TwoDevices } from "../helpers/sfu/e2e/scenarios/e22-two-devices.js";
 import { e23MainAgentDevices } from "../helpers/sfu/e2e/scenarios/e23-main-agent-devices.js";
 import { e24ReceiverBandwidth } from "../helpers/sfu/e2e/scenarios/e24-receiver-bandwidth.js";
+import { e2eSet, inSet, setsProblem } from "../helpers/sfu/e2e/sets.js";
 import type { Scenario } from "../helpers/sfu/scenario.js";
 
-/** `E2E_ONLY=e19,e21` runs only those scenarios; unset, all of them. */
+/**
+ * `SFU_E2E_SET` picks the scenarios (helpers/sfu/e2e/sets.ts); unset, all of
+ * them. `E2E_ONLY=e19,e21` runs only those, of that set.
+ */
+const set = e2eSet(process.env.SFU_E2E_SET);
 const only = process.env.E2E_ONLY?.split(",").map((id) => id.trim()).filter(Boolean);
 const registered: string[] = [];
 const scenario = (s: Scenario, timeoutMs: number) => {
   registered.push(s.id);
-  if (!only?.length || only.includes(s.id)) sfuScenario(s, timeoutMs);
+  if (inSet(set, s.id) && (!only?.length || only.includes(s.id))) sfuScenario(s, timeoutMs);
 };
-/** An `E2E_ONLY` id that names no scenario would run none and pass: refuse it. */
-const checkOnly = () => {
-  const unknown = only?.filter((id) => !registered.includes(id)) ?? [];
-  if (unknown.length) throw new Error(`E2E_ONLY names no scenario: ${unknown.join(", ")} (known: ${registered.join(", ")})`);
+/**
+ * A scenario that falls out of both sets would run nowhere, and an `E2E_ONLY`
+ * id outside the set would run none and pass: refuse both.
+ */
+const checkSelection = () => {
+  const problem = setsProblem(registered);
+  if (problem) throw new Error(problem);
+  const unknown = only?.filter((id) => !registered.includes(id) || !inSet(set, id)) ?? [];
+  if (unknown.length) throw new Error(`E2E_ONLY names no scenario of the ${set} set: ${unknown.join(", ")} (known: ${registered.join(", ")})`);
 };
 
 /**
@@ -366,5 +376,5 @@ describe("SFU: end to end through the SDK", function () {
   scenario(e22TwoDevices, 600_000);
   scenario(e23MainAgentDevices, 600_000);
   scenario(e24ReceiverBandwidth, 900_000);
-  checkOnly();
+  checkSelection();
 });

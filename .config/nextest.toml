@@ -1,7 +1,9 @@
 # cargo-nextest runs each test in its own process, so the suite can run in parallel
 # (`cargo test` needs `--test-threads=1`: the services are global singletons). `ci` is
-# the profile of the CI job rust-tests, which runs nextest and then the serial
-# `cargo test --release -- --test-threads=1` on the same compile.
+# the profile of two CI jobs. The PR job rust-tests runs nextest and then the serial
+# `cargo test --release -- --test-threads=1` on the same compile, both without the
+# timing tests on `.config/timing-tests.txt`. The nightly job rust-tests-timing runs
+# only those, under this profile too.
 [profile.ci]
 retries = 0
 fail-fast = false
@@ -10,7 +12,8 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 
 # This test measures wall-clock time: 4 re-checks side by side must finish in under 60%
 # of the time they take one after another. Next to other test processes it can miss the
-# bound, so it runs with no other test beside it.
+# bound, so it runs with no other test beside it. It is on the timing list, so this
+# applies in rust-tests-timing.
 [[profile.ci.overrides]]
 filter = "test(=perspectives::perspective_instance::subscription_recheck_tests::independent_rechecks_run_side_by_side)"
 threads-required = "num-test-threads"

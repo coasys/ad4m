@@ -3,7 +3,7 @@
 CI config (`config.yml`) and its scripts.
 
 `integration-tests-mcp` and `integration-tests-email-verification` do not run on
-PRs. They run with `integration-tests-sfu-e2e` in the 2-hourly dev tier
+PRs. They run with `integration-tests-sfu-e2e` (its `pr` set) in the 2-hourly dev tier
 (workflow `dev-2-hourly`, pipeline parameter `run-dev-2-hourly`), only when dev
 has moved or the last run on its head was red. They build their own binaries
 (that pipeline has no `build` job). A red job there (a red build too) opens the
@@ -23,7 +23,21 @@ The CI step "Test paths-changed.sh and dev-tier.sh" runs both scripts' tests.
 - `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,
   profile `ci`), then the serial `cargo test --release -- --test-threads=1`, on the
   same compile. The serial run runs when nextest failed too; the job fails if either
-  failed.
+  failed. Both leave out the timing tests on `.config/timing-tests.txt`, which run
+  only in the nightly `rust-tests-timing`.
+- Timing-related tests run only in the nightly, with their production values. A test
+  is timing related when it holds a fixed wall-clock period past a time bound, or
+  asserts on elapsed time, a ratio or a rate over a fixed window. A test that only
+  bounds a wait with a timeout is not. There is one list per runner:
+  - Rust: `.config/timing-tests.txt`. `scripts/timing-tests.sh` turns it into
+    nextest's `-E` filter and the serial run's `--skip` args. `rust-tests` runs
+    `not (<filter>)` and the nightly `<filter>`, so every test runs in one of the two;
+    a stale name selects nothing, and a renamed test runs in `rust-tests`.
+  - sfu-e2e: `TIMING_SCENARIOS` in `tests/js/helpers/sfu/e2e/sets.ts`, chosen with
+    `SFU_E2E_SET=pr|timing|all` (unset: `all`). `integration-tests-sfu-e2e` runs its
+    `set` parameter (default `pr`); the `pr` set is every scenario not in the timing
+    set. The suite refuses a timing id that names no scenario.
+  - To move a test, add it to its list; to bring one back, remove it.
 
 ## Nightly (`nightly-llm-e2e` workflow)
 
@@ -31,8 +45,11 @@ A pipeline with `run-nightly-llm: true` runs only this workflow, on `coasys/marv
 Each job has its own serial group, except `llm-e2e` and `coasys-spaces`, which
 share `nightly-llm`. The jobs: `llm-e2e`,
 `integration-tests-sfu`, `integration-tests-sfu-browsers` (see below),
-`coasys-spaces`, `integration-tests-agent-harness`, `feed-scale` and `agent-scale`
-(see "Agent-scale wind tunnel" in `tests/js/AGENTS.md`).
+`coasys-spaces`, `integration-tests-agent-harness`, `feed-scale`, `agent-scale`
+(see "Agent-scale wind tunnel" in `tests/js/AGENTS.md`), and the two timing jobs
+(see "PR pipeline" above): `rust-tests-timing` and
+`integration-tests-sfu-e2e-timing` (`integration-tests-sfu-e2e` with `set: timing`).
+Both build their own binaries.
 
 `llm-e2e` runs the ignored Rust interpretation suites and the JS suites gated
 by `LLM_E2E=1`. It does not start a model server. It prompts staging's
@@ -142,7 +159,7 @@ curl -X POST https://circleci.com/api/v2/project/circleci/VRkXSnZDyBKHhkHKBHTmLj
        "parameters": {"run-nightly-llm": true, "we-ref": "<WE branch>"}}'
 ```
 
-This runs all seven nightly jobs.
+This runs all nine nightly jobs.
 
 
 ## K2 bootstrap server in CI (`install-hc-toolchain`)
