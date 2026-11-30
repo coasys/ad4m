@@ -464,6 +464,33 @@ mod mutate_rules {
         );
     }
 
+    /// An id that is an IRI without `//` (`urn:uuid:…`, WE's channel ids) is stored as that
+    /// IRI, as the instance's subject and as a parent's link source, not as a string literal.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_urn_id_is_stored_as_an_iri() {
+        let (mut p, _s, ctx) = setup_perspective_no_llm(&[("Note", NOTE_SDNA)]).await;
+        let folder = "urn:uuid:02bae54a-0f41-8293-b798-ab3caf6746d1";
+        run(
+            &mut p,
+            &ctx,
+            json!([
+                {"op":"create","class":"Note","id":folder,"values":{"title":"f"}},
+                {"op":"create","class":"Note","id":"ns://child","values":{"title":"c"},
+                 "parent":{"id":folder,"relation":"children"}}
+            ]),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("op {:?}: {:?}", e.op_index, e.error));
+        assert_eq!(
+            stored_targets(&p, folder, "ns://note_child").await,
+            vec!["ns://child"]
+        );
+        assert_eq!(
+            stored_targets(&p, folder, "ns://note_title").await,
+            vec!["literal:string:f"]
+        );
+    }
+
     /// `remove` names the one member of a single-valued relation (the SDK's `removeOwner(id)`):
     /// it drops that link and leaves the relation empty; `add` on it is refused, the SDK sends a
     /// `set` for it.

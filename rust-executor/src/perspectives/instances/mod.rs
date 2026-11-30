@@ -697,14 +697,15 @@ pub(crate) fn decoded_literal(target: &str) -> String {
 
 /// URI-or-literal encoding for link targets, shared with the per-class tools.
 ///
-/// Anything that already is a URI passes through: `scheme://…`, the single-colon `literal:…`
-/// form the store hands back as link targets (so an id read from `get_children` /
-/// `instance_get` can be passed straight back in without being wrapped a second time), and
-/// `did:…`. Everything else is a bare string and becomes a literal URI. The legacy
-/// `literal://…` spelling is normalised first ([`normalize_legacy_literal`]).
+/// Anything that already is a URI passes through: `scheme://…`, any other well-formed absolute
+/// IRI (`did:…`, `urn:uuid:…`; [`is_safe_iri_target`]), and the single-colon `literal:…` form
+/// the store hands back as link targets (so an id read from `get_children` / `instance_get` can
+/// be passed straight back in without being wrapped a second time). Everything else is a bare
+/// string and becomes a literal URI. The legacy `literal://…` spelling is normalised first
+/// ([`normalize_legacy_literal`]).
 pub(crate) fn link_target(value: &str) -> String {
     let value = normalize_legacy_literal(value);
-    if value.contains("://") || value.starts_with("literal:") || value.starts_with("did:") {
+    if value.contains("://") || value.starts_with("literal:") || is_safe_iri_target(&value) {
         value.into_owned()
     } else {
         encode_literal(&value)
