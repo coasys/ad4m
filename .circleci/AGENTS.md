@@ -15,7 +15,10 @@ These three jobs end with the `dev_red_report` command (parameter `workflow`).
 On dev, a red run opens the GitHub issue `dev red: <job>`, or comments on it when
 it is open, with the first-parent commits since the job's last green run (from
 CircleCI's v1.1 API, read without a token). A green run comments "Green again"
-and closes it. Other branches report nothing (`.circleci/scripts/dev-red.sh`).
+and closes it, but only when its commit contains every commit the issue names as
+"Red at" (`git merge-base --is-ancestor`): dev pushes overlap, and an older green
+leaves a newer red open. Two red runs at the same moment can open two issues.
+Other branches report nothing (`.circleci/scripts/dev-red.sh`).
 The token is the project environment variable `DEV_RED_GITHUB_TOKEN` (Issues:
 read and write on coasys/ad4m), not a context: a job that names a context does
 not start on a fork PR. Without it the step prints the issue text and passes.

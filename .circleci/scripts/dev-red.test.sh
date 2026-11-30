@@ -87,6 +87,12 @@ jq -cn '[range(100) | {number:(1000 + .), title:"something else \(.)"}]' > "$FIX
 jq -cn --arg t "dev red: $JOB" '[{number:41, title:$t}]' > "$FIX/issues-page2.json"
 echo '{"number":42,"html_url":"https://github.com/coasys/ad4m/issues/42"}' > "$FIX/issue.json"
 echo '{"id":1}' > "$FIX/ok.json"
+# Issue #41 as red opened it, at RED; its comments: none, or a later red at a commit
+# this checkout does not have (a newer push).
+jq -cn --arg r "$RED" '{number:41, body:"failed on dev.\n\n- Red at: \($r) ([run](x))"}' > "$FIX/issue-41.json"
+echo '[]' > "$FIX/comments-none.json"
+jq -cn '[{body:"- Red at: 0fedcba9876543210fedcba9876543210fedcba9 ([run](y))"}]' > "$FIX/comments-newer-red.json"
+echo '{"number":41,"body":"opened by hand"}' > "$FIX/issue-41-no-red.json"
 
 routes() { printf '%s\n' "$@" > "$TMP/routes"; }
 
@@ -203,21 +209,38 @@ routes "GET /tree/dev tree-green.json" "GET /issues?state=open issues-none.json"
 check "red, open refused: exits 1" 1 'could not open the issue' red
 
 # --- green.
-routes "GET /issues?state=open issues-open.json" "POST /issues/41/comments ok.json" "PATCH /issues/41 ok.json"
-check "green, issue open: comments and closes it" 0 '^closed #41$' green
+OPEN41=("GET /issues?state=open issues-open.json" "GET /issues/41/comments comments-none.json" "GET /issues/41 issue-41.json")
+routes "${OPEN41[@]}" "POST /issues/41/comments ok.json" "PATCH /issues/41 ok.json"
+check "green on the red commit: comments and closes it" 0 '^closed #41$' green
+logged "reads the issue's comments" "^GET $GH/repos/coasys/ad4m/issues/41/comments\?per_page=100&page=1$"
 logged "comments green again" "data: \{\"body\":\"Green again at $RED \(\[run\]\(https://ci.example/10\)\)\.\"\}"
 logged "closes it" "^PATCH $GH/repos/coasys/ad4m/issues/41$"
 logged "with state closed" 'data: \{"state":"closed"\}'
 not_logged "green reads no CircleCI" "$CIRCLE"
+(cd "$REPO" && commit "fix: after the red")
+AFTER="$(git -C "$REPO" rev-parse HEAD)"
+check "green on a descendant of the red commit: closes it" 0 '^closed #41$' green CIRCLE_SHA1="$AFTER"
+routes "${OPEN41[@]}"
+check "green on an older commit (an overlapping push, a re-run): stays open" 0 \
+  "^#41 stays open: $GREEN does not contain the red commit $RED$" green CIRCLE_SHA1="$GREEN"
+not_logged "an older green writes nothing" '^(POST|PATCH)'
+routes "GET /issues?state=open issues-open.json" "GET /issues/41/comments comments-newer-red.json" "GET /issues/41 issue-41.json"
+check "green before a later red in the comments: stays open" 0 '^#41 stays open: .* the red commit 0fedcba9' green CIRCLE_SHA1="$AFTER"
+not_logged "no write before a later red" '^(POST|PATCH)'
+routes "GET /issues?state=open issues-open.json" "GET /issues/41/comments comments-none.json" "GET /issues/41 issue-41-no-red.json"
+check "green on an issue that names no red commit: stays open" 0 '^#41 names no red commit' green
+routes "GET /issues?state=open issues-open.json" "GET /issues/41/comments unauthorized.json" "GET /issues/41 issue-41.json"
+check "green, comments unreadable: stays open" 0 '^could not read #41: not closed$' green
+not_logged "no write when the issue is unreadable" '^(POST|PATCH)'
 routes "GET /issues?state=open issues-none.json"
 check "green, no open issue: nothing" 0 '^no open issue' green
 not_logged "no write" '^(POST|PATCH)'
 routes
 check "green, issue list fails: exits 0" 0 'could not list' green
-routes "GET /issues?state=open issues-open.json"
+routes "${OPEN41[@]}"
 check "green, comment refused: exits 0, does not close" 0 'could not comment on or close #41' green
 not_logged "no close after a refused comment" '^PATCH'
-routes "GET /issues?state=open issues-open.json" "POST /issues/41/comments ok.json"
+routes "${OPEN41[@]}" "POST /issues/41/comments ok.json"
 check "green, close refused: exits 0" 0 'could not comment on or close #41' green
 check "green without a token: nothing" 0 'DEV_RED_GITHUB_TOKEN is not set' green DEV_RED_GITHUB_TOKEN=
 not_logged "no request without a token" '.'

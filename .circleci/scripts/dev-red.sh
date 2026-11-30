@@ -9,9 +9,10 @@
 #                                       dev's first-parent line between the two.
 #                                       Exits 1 when GitHub refuses (the text is
 #                                       in the log then).
-#   dev-red.sh green <job> <workflow>   on success. When the issue is open,
-#                                       comments "Green again at <sha>" and
-#                                       closes it. Never fails.
+#   dev-red.sh green <job> <workflow>   on success. When the issue is open and
+#                                       this commit contains every commit it
+#                                       names as "Red at", comments "Green again
+#                                       at <sha>" and closes it. Never fails.
 #
 # <workflow> is the workflow the job runs in (CircleCI exposes no name for it).
 # "Last green" is the newest successful run of <job> in <workflow> on dev, from
@@ -103,10 +104,34 @@ open_issue() {
 
 comment() { gh POST "/repos/$repo/issues/$1/comments" "$(jq -cn --arg b "$2" '{body:$b}')" >/dev/null; }
 
+# Prints each commit that issue #$1 names as "Red at" (its body and comments).
+# Fails when a read fails.
+red_commits() {
+  local page body
+  body="$(gh GET "/repos/$repo/issues/$1")" || return 1
+  jq -r '.body // ""' <<<"$body" 2>/dev/null || return 1
+  for page in $(seq 1 30); do
+    body="$(gh GET "/repos/$repo/issues/$1/comments?per_page=100&page=$page")" || return 1
+    jq -r '.[].body // ""' <<<"$body" 2>/dev/null || return 1
+    [ "$(jq length <<<"$body")" -lt 100 ] && return 0
+  done
+  return 1
+}
+
 if [ "$mode" = green ]; then
   [ -n "${DEV_RED_GITHUB_TOKEN:-}" ] || { echo "DEV_RED_GITHUB_TOKEN is not set: nothing to close"; exit 0; }
   n="$(open_issue)" || { echo "could not list GitHub issues: nothing closed"; exit 0; }
   [ -n "$n" ] || { echo "no open issue \"$title\""; exit 0; }
+  # Dev pushes overlap, and a run can be re-run: close only when this commit is
+  # every red commit of the issue or a descendant of it, so an older green leaves
+  # a newer red open.
+  texts="$(red_commits "$n")" || { echo "could not read #$n: not closed"; exit 0; }
+  reds="$(grep -oE 'Red at: [0-9a-f]{40}' <<<"$texts" | cut -d' ' -f3 | sort -u)"
+  [ -n "$reds" ] || { echo "#$n names no red commit: not closed"; exit 0; }
+  for red in $reds; do
+    git merge-base --is-ancestor "$red" "$sha" 2>/dev/null \
+      || { echo "#$n stays open: $sha does not contain the red commit $red"; exit 0; }
+  done
   if comment "$n" "Green again at $sha ([run]($run_url))." \
     && gh PATCH "/repos/$repo/issues/$n" '{"state":"closed"}' >/dev/null; then
     echo "closed #$n"
