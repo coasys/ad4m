@@ -23,13 +23,6 @@ import type { HostingUserInfo as HostingUserInfoData } from "../generated/api/Ho
 import type { AgentSignature } from "../generated/api/AgentSignature";
 import type { AgentWithIdentity } from "../generated/api/AgentWithIdentity";
 
-export interface InitializeArgs {
-  did: string;
-  didDocument: string;
-  keystore: string;
-  passphrase: string;
-}
-
 function toAgent(data: AgentData | AgentWithIdentity | null): Agent | null {
   return data ? Agent.fromWire(data) : null;
 }
@@ -197,11 +190,6 @@ export class AgentClient {
    *  `generate` never replaces the existing keys and DID. */
   async generate(passphrase: string, options?: CallOptions): Promise<AgentStatus> {
     const result = await this.#apiClient.call('agent.generate', { passphrase }, options);
-    return this.#keepStatus(result);
-  }
-
-  async import(args: InitializeArgs): Promise<AgentStatus> {
-    const result = await this.#apiClient.call('agent.import', { ...args });
     return this.#keepStatus(result);
   }
 

@@ -169,12 +169,11 @@ describe('the caller DID and the SFU status, per client', () => {
         expect(asks('agent.status')).toBe(1)
     })
 
-    it('the result of unlock, lock, generate and import is the status, with no new request', async () => {
+    it('the result of unlock, lock and generate is the status, with no new request', async () => {
         const answers: Record<string, unknown> = {
             'agent.unlock': status('did:test:a'),
             'agent.lock': status('did:test:a', false),
             'agent.generate': status('did:test:b'),
-            'agent.import': status('did:test:c'),
         }
         Sock.handle = (msg) => answers[msg.type] ?? status('did:test:me')
         await ad4m.agent.unlock('pw')
@@ -183,8 +182,6 @@ describe('the caller DID and the SFU status, per client', () => {
         expect((await ad4m.agent.status()).isUnlocked).toBe(false)
         await ad4m.agent.generate('pw')
         expect(await ad4m.agent.did()).toBe('did:test:b')
-        await ad4m.agent.import({ did: 'did:test:c', didDocument: '', keystore: '', passphrase: '' })
-        expect(await ad4m.agent.did()).toBe('did:test:c')
         expect(asks('agent.status')).toBe(0)
     })
 
