@@ -26,6 +26,18 @@ The CI step "Test paths-changed.sh and dev-red.sh" runs both scripts' tests;
 the first also checks that every skip-list entry matches a tracked file and none
 matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
 
+## PR pipeline (`build-and-test`)
+
+- "Build bootstrap languages" fails after 15 min without output. A normal run takes
+  about 2 min, and its WASM cargo builds can wait up to 10 min, silent, on the host's
+  shared `~/.cargo` package-cache lock.
+- `publish-executor` (light pool, after `build`) publishes the stashed executor at
+  `https://executor.ad4m.dev/<commit>/manifest.json`. No job requires it.
+- `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,
+  profile `ci`), then the serial `cargo test --release -- --test-threads=1`, on the
+  same compile. The serial run runs when nextest failed too; the job fails if either
+  failed.
+
 ## Nightly (`nightly-llm-e2e` workflow)
 
 A pipeline with `run-nightly-llm: true` runs only this workflow, on `coasys/marvin`.
@@ -65,7 +77,7 @@ already that large is used as it is. The job also sets
 WE's real tier (we#468) registers them on the endpoint. The 900s limit
 includes time queued on the one slot. It uses this commit's executor and SDK:
 
-- The executor is the one the `build` job published for the commit
+- The executor is the one the `publish-executor` job published for the commit
   (`$EXECUTOR_PUBLISH_DIR/<sha>/manifest.json`, sha256 checked). If there is none,
   the job builds it.
 - `core` and `connect` are built and packed. WE's ad4m pin (root `pnpm.overrides`)
