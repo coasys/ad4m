@@ -209,7 +209,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-264 methods: Cap 89, CapAnyPointer 1, Executor 48, Open 9, Operator 39, Owns 73, UserLoginOrOperator 1, UserOrOperator 4. Local only (the operator on this machine): 14.
+255 methods: Cap 89, CapAnyPointer 1, Executor 48, Open 9, Operator 39, Owns 64, UserLoginOrOperator 1, UserOrOperator 4. Local only (the operator on this machine): 14.
 
 | Method | Guard |
 |---|---|
