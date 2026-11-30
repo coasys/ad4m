@@ -2,17 +2,26 @@
 
 CI config (`config.yml`) and its scripts.
 
-`integration-tests-mcp` and `integration-tests-email-verification` do not run on
-PRs. They run with `integration-tests-sfu-e2e` in the 2-hourly dev tier
-(workflow `dev-2-hourly`, pipeline parameter `run-dev-2-hourly`), only when dev
-has moved or the last run on its head was red. They build their own binaries
-(that pipeline has no `build` job). A red job there (a red build too) opens the
-GitHub issue `dev red: <job>` with the PRs merged since the tier's last green
-commit, and comments on it only for a new red commit or a change of state (a
-green counts only from the red commit or a newer one, by GitHub's compare)
-(`.circleci/scripts/dev-tier.sh`; the same `moved` check lets `llm-e2e` skip a
-commit it already passed). To run one on a PR, run its script locally.
-The CI step "Test paths-changed.sh and dev-tier.sh" runs both scripts' tests.
+`integration-tests-mcp` and `integration-tests-email-verification` run on dev
+pushes only (a branch filter in `build-and-test`), from `build`'s stash. To run
+one on a PR, run its script locally. `integration-tests-sfu-e2e` runs on every
+PR that passes `heavy_gate`, except one whose changed files are all on
+`.circleci/sfu-e2e-skip-paths` (the "Path gate" step,
+`.circleci/scripts/paths-changed.sh`; syntax in its header), and on every dev
+push. The `full-ci` label or `[full-ci]` makes `heavy_gate` answer `force:` and
+write `CI_FULL_CI` to `$BASH_ENV`, so the path gate runs the job too.
+
+These three jobs end with the `dev_red_report` command (parameter `workflow`).
+On dev, a red run opens the GitHub issue `dev red: <job>`, or comments on it when
+it is open, with the first-parent commits since the job's last green run (from
+CircleCI's v1.1 API, read without a token). A green run comments "Green again"
+and closes it. Other branches report nothing (`.circleci/scripts/dev-red.sh`).
+The token is the project environment variable `DEV_RED_GITHUB_TOKEN` (Issues:
+read and write on coasys/ad4m), not a context: a job that names a context does
+not start on a fork PR. Without it the step prints the issue text and passes.
+The CI step "Test paths-changed.sh and dev-red.sh" runs both scripts' tests;
+the first also checks that every skip-list entry matches a tracked file and none
+matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
 
 ## PR pipeline (`build-and-test`)
 
@@ -32,6 +41,8 @@ A pipeline with `run-nightly-llm: true` runs only this workflow, on `coasys/marv
 Each job has its own serial group, except `llm-e2e` and `coasys-spaces`, which
 share `nightly-llm`. The jobs: `llm-e2e`,
 `integration-tests-sfu`, `integration-tests-sfu-browsers` (see below),
+`integration-tests-sfu-capacity` (executor CPU for 3, 8 and 16 participants,
+recorded in the perf history),
 `coasys-spaces`, `integration-tests-agent-harness`, `feed-scale` and `agent-scale`
 (see "Agent-scale wind tunnel" in `tests/js/AGENTS.md`).
 

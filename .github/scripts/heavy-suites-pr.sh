@@ -102,8 +102,8 @@ case "$rc" in
   10) verdict=skip ;;
   *) verdict=unsure ;;
 esac
-override=false # the gate's answer names the label or [full-ci]
-case "$line" in *full-ci*) override=true ;; esac
+override=false # "force:": the gate ran by override (the label or [full-ci])
+case "$line" in "force: "*) override=true ;; esac
 reason="${line#*: }"
 reason="${reason%%$'\n'*}"
 reason="${reason%% (http*}" # the request URL, too long for a status
@@ -154,7 +154,7 @@ start_pipeline() {
 # a light job is never counted as a heavy one. A job that passed Stack gate and
 # finished with the "Path gate" step last halted there (every changed file on its
 # skip list): it counts as ran, unless the PR now has the override ($o is
-# "true": the label or [full-ci]), which that run did not see: then it halted.
+# "true": the gate answered "force:"), which that run did not see: then it halted.
 # shellcheck disable=SC2016 # jq's $g, not the shell's
 JOB_STATE='if (.steps | type) != "array" then "unread" else
   ([.steps[]?.name] | map(startswith($p)) | index(true)) as $g
