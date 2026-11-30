@@ -335,6 +335,167 @@ async fn repeated_address_with_empty_provenance(empty_author: bool) {
 }
 
 #[tokio::test]
+async fn mount_equal_timestamp_resync_keeps_same_provenance_as_delta() {
+    let lang = load_mount_test_language().await;
+    let timestamp = "2026-11-20T10:00:00.000Z";
+    let project = format!("{lang}://project");
+    interact(
+        &project,
+        "setProvenance",
+        json!({
+            "author": "mounttest://user/z", "timestamp": timestamp
+        }),
+    )
+    .await
+    .unwrap();
+    create(&lang, json!({"title": "old"})).await;
+    let (mut batched, _) = mounted(&lang).await;
+    let (mut reference, _) = mounted(&lang).await;
+    for p in [&batched, &reference] {
+        crate::perspectives::unregister_mount(&lang, &p.uuid);
+        p.sparql_store
+            .add_mount_links(
+                &[LinkExpression {
+                    author: "mounttest://user/a".to_string(),
+                    timestamp: timestamp.to_string(),
+                    data: Link {
+                        source: format!("{lang}://t1"),
+                        predicate: Some("rdf://type".to_string()),
+                        target: "mounttest://MountThing".to_string(),
+                    },
+                    proof: ExpressionProof::default(),
+                    status: Some(LinkStatus::Local),
+                }],
+                &lang,
+            )
+            .unwrap();
+    }
+    let entry = MountEntry {
+        r#class: "MountThing".to_string(),
+        address: "t1".to_string(),
+        data: json!({"title": "new", "done": false, "tags": []}),
+        author: Some("mounttest://user/z".to_string()),
+        timestamp: Some(timestamp.to_string()),
+    };
+    interact(
+        &project,
+        "outsideChange",
+        json!({"address": "t1", "data": entry.data}),
+    )
+    .await
+    .unwrap();
+    let actual = batched.sync_mount(&lang).await.unwrap();
+    let generation = reference.active_mount_generation(&lang).await.unwrap();
+    let expected = reference
+        .apply_mount_delta(
+            &lang,
+            &MountDelta {
+                changed: vec![entry],
+                ..Default::default()
+            },
+            generation,
+            next_mount_seq(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!((actual.added, actual.removed), (1, 2));
+    assert_eq!(
+        canonical(lang_links(&batched, &lang).await),
+        canonical(lang_links(&reference, &lang).await)
+    );
+    assert_eq!(
+        batched.sparql_store.mount_written(&lang).unwrap(),
+        reference.sparql_store.mount_written(&lang).unwrap()
+    );
+    for p in [&batched, &reference] {
+        let flags = p
+            .get_links(&LinkQuery {
+                source: Some(format!("{lang}://t1")),
+                predicate: Some("rdf://type".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(flags.len(), 1);
+        assert_eq!(flags[0].author, "mounttest://user/a");
+    }
+}
+
+#[tokio::test]
+async fn mount_equal_timestamp_winner_is_independent_of_reader_order() {
+    let lang = load_mount_test_language().await;
+    let (mut batched, _) = mounted(&lang).await;
+    let (mut reference, _) = mounted(&lang).await;
+    let source = format!("{lang}://t1");
+    let copies: Vec<_> = ["mounttest://user/a", "mounttest://user/z"]
+        .into_iter()
+        .map(|author| LinkExpression {
+            author: author.to_string(),
+            timestamp: "2026-11-20T10:00:00.000Z".to_string(),
+            data: Link {
+                source: source.clone(),
+                predicate: Some("rdf://type".to_string()),
+                target: "mounttest://MountThing".to_string(),
+            },
+            proof: ExpressionProof::default(),
+            status: Some(LinkStatus::Local),
+        })
+        .collect();
+    for (p, batch) in [(&mut batched, true), (&mut reference, false)] {
+        crate::perspectives::unregister_mount(&lang, &p.uuid);
+        p.sparql_store.add_mount_links(&copies, &lang).unwrap();
+        let mut current = if batch {
+            p.sparql_store
+                .query_links_by_sources(&EvalStop::none(), &[source.clone()])
+                .unwrap()
+                .remove(&source)
+                .unwrap()
+        } else {
+            p.get_links(&LinkQuery {
+                source: Some(source.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+        };
+        // Neither reader promises an order for equal timestamps. Exercise
+        // opposite legal orders explicitly instead of depending on the index layout.
+        current.sort_by(|a, b| a.author.cmp(&b.author));
+        if batch {
+            current.reverse();
+        }
+        let mut written = p.mount_written(&lang).unwrap();
+        let report = p
+            .write_record(
+                &lang,
+                &mut written,
+                StagedRecord {
+                    address: "t1".to_string(),
+                    source: source.clone(),
+                    links: vec![copies[0].data.clone()],
+                    author: None,
+                    timestamp: None,
+                },
+                &mut current,
+            )
+            .await
+            .unwrap();
+        assert_eq!((report.added, report.removed), (0, 1));
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].author, copies[0].author);
+    }
+    assert_eq!(
+        canonical(lang_links(&batched, &lang).await),
+        canonical(lang_links(&reference, &lang).await)
+    );
+    assert_eq!(
+        batched.sparql_store.mount_written(&lang).unwrap(),
+        reference.sparql_store.mount_written(&lang).unwrap()
+    );
+}
+
+#[tokio::test]
 async fn mount_resync_with_non_iri_source_matches_deltas() {
     let lang = load_mount_test_language().await;
     let project = format!("{lang}://project");
