@@ -821,3 +821,128 @@ async fn two_owners_share_one_mirror_and_write_as_themselves() {
         .cloned();
     assert_eq!(create.unwrap()["agent"], json!(other), "{agents}");
 }
+
+// --- Step 7: purposes in use (design §3.3, §3.4) ------------------------------
+
+/// A language whose `expressionCreate` answers `counted://<n>`.
+async fn load_counting_language() -> String {
+    let source = format!(
+        "export const name = \"counting-purpose\";\n\
+         let count = 0;\n\
+         export async function init() {{}}\n\
+         export function isPublic() {{ return false; }}\n\
+         export async function expressionCreate(content) {{ count++; return \"counted://\" + count; }}\n\
+         export function interactions(a) {{ return []; }}\n\
+         // instance {}\n",
+        uuid::Uuid::new_v4()
+    );
+    let controller = crate::languages::LanguageController::global_instance();
+    let (_, path) = controller.save_language_bundle(&source, None).unwrap();
+    controller.load_language(path, false).await.unwrap()
+}
+
+/// A perspective with class `Doc` whose `file` property names
+/// `resolveLanguage: "purpose:files"`.
+async fn doc_perspective() -> (PerspectiveInstance, AgentContext) {
+    let (mut p, _shapes, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    p.register_shape_json(
+        &json!({
+            "target_class": "app://Doc",
+            "properties": [
+                {"path": "rdf://type", "name": "type", "has_value": "app://Doc", "min_count": 1, "max_count": 1},
+                {"path": "app://file", "name": "file", "max_count": 1, "writable": true,
+                 "resolve_language": "purpose:files"}
+            ]
+        })
+        .to_string(),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    (p, ctx)
+}
+
+/// `resolveLanguage: "purpose:<name>"` writes through the language the
+/// purpose holds in this neighbourhood.
+#[tokio::test]
+async fn a_purpose_resolve_language_writes_through_the_mounted_language() {
+    let files = load_counting_language().await;
+    let (mut p, ctx) = doc_perspective().await;
+    let entry = super::mount_entry::SharedMount::mount("files", files.clone(), None, vec![]);
+    p.add_links(vec![entry.to_link().unwrap()], LinkStatus::Shared, None, &ctx)
+        .await
+        .unwrap();
+
+    let stored = p
+        .resolve_property_value("Doc", "file", &json!("hello"), &ctx)
+        .await
+        .unwrap();
+    assert!(stored.starts_with("counted://"), "{stored}");
+}
+
+/// Without a mount for the purpose the write fails with a clear error.
+#[tokio::test]
+async fn a_purpose_with_no_mount_refuses_the_write() {
+    let (p, ctx) = doc_perspective().await;
+    let error = p
+        .resolve_property_value("Doc", "file", &json!("hello"), &ctx)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("purpose files"), "{error}");
+}
+
+/// A mount from a template: the executor builds the language locally and
+/// the entry carries the template, so a peer can build the same address.
+#[tokio::test]
+async fn a_template_mount_carries_its_template_in_the_entry() {
+    let source = load_mount_test_language().await;
+    create(&source, json!({"title": "a"})).await;
+    let (mut p, _shapes, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let template = super::mount_entry::MountTemplate {
+        source: source.clone(),
+        data: json!({"uid": uuid::Uuid::new_v4().to_string()}),
+    };
+    let lang = p
+        .mount_template_by(template.clone(), Some("things"), &ctx)
+        .await
+        .unwrap();
+    let links = entry_links(&p).await;
+    let entry = super::mount_entry::SharedMount::from_link(&links[0].data).unwrap();
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    assert_eq!(entry.language.as_deref(), Some(lang.as_str()));
+    assert_eq!(entry.template, Some(template));
+}
+
+/// A peer builds the language from the entry's template; when the result
+/// is not the address the entry names, the mount is refused (a retry does
+/// not help until a new entry).
+#[tokio::test]
+async fn a_template_that_gives_another_address_is_refused() {
+    use crate::languages::mount_types::MountState;
+    let source = load_mount_test_language().await;
+    let (mut p, _shapes, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let mut entry = super::mount_entry::SharedMount::mount(
+        "things",
+        "QmNotWhatTheTemplateGives",
+        Some("2".to_string()),
+        vec![],
+    );
+    entry.template = Some(super::mount_entry::MountTemplate {
+        source,
+        data: json!({"uid": "x"}),
+    });
+    p.add_links(vec![entry.to_link().unwrap()], LinkStatus::Shared, None, &ctx)
+        .await
+        .unwrap();
+
+    p.reconcile_mounts().await;
+    let list = p.mount_list().await.unwrap();
+    assert!(
+        matches!(&list[0].phase, MountState::Refused { reason } if reason.contains("template")),
+        "{list:?}"
+    );
+}
