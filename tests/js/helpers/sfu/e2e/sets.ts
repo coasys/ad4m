@@ -4,7 +4,8 @@
  *
  * The timing set holds the scenarios whose pass depends on wall-clock time,
  * with their production values: they hold a call past a production time bound,
- * or measure a rate over a fixed window. CI runs them in the nightly
+ * hold it for a fixed period to show it stays steady, or measure a rate over a
+ * fixed window. CI runs them in the nightly
  * (integration-tests-sfu-e2e-timing); the PR job runs the `pr` set, every
  * other scenario. A scenario that only waits for a state under a deadline is
  * not timing related.
@@ -14,6 +15,12 @@ export const TIMING_SCENARIOS: readonly string[] = [
   "e6",
   // A hold of 120 s past the 90 s device stale bound.
   "e23",
+  // Holds of 15 s and 10 s: the call stays steady with a second tab open, then closed.
+  "e19",
+  // A 15 s hold: nobody flaps after a tab takes over the call.
+  "e20",
+  // A 20 s hold: the call stays up after the other tabs give up.
+  "e21",
   // A 20 s hold under the receiver's cap, whose rate is measured over that window.
   "e24",
 ];
