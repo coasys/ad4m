@@ -96,6 +96,8 @@ mod order_appended;
 // A batch's effective view of the graph for the validated write core.
 mod batch_view;
 pub(crate) use batch_view::MergeOutcome;
+// Bulk-loading a perspective-export file straight into the SPARQL store.
+mod import;
 // Remote telepresence broadcasts, off the link-language queue's critical path.
 mod language_broadcasts;
 
@@ -122,6 +124,10 @@ mod broadcast_diag_tests;
 #[cfg(test)]
 #[path = "perspective_instance_pending_diffs_tests.rs"]
 mod pending_diffs_tests;
+
+#[cfg(test)]
+#[path = "perspective_instance_import_tests.rs"]
+mod import_tests;
 
 #[cfg(test)]
 #[path = "perspective_instance_telepresence_tests.rs"]

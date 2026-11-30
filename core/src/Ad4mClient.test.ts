@@ -1,5 +1,6 @@
 import { Ad4mClient } from './Ad4mClient';
 import { ApiClient, RpcError } from './apiClient';
+import type { FlowRefusal } from './generated/api';
 import { Perspective } from './perspectives/Perspective';
 import { LinkQuery } from './perspectives/LinkQuery';
 import type { EventMap, EventName } from './generated/api/Events';
@@ -129,6 +130,12 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
                 }] },
             } }
             : { ids: (p.ops as { id?: string }[]).map(o => o.id ?? 'ad4m://obj/new') },
+    // A move to `nowhere` is refused as the executor refuses it: 409 with the FlowRefusal as data.
+    'perspective.proposeFlowTransition': () => ({ [RPC_ERROR]: {
+        code: 409,
+        message: '`nowhere` is not reachable from `identified` - no proposal written',
+        data: { kind: 'not-reachable', from: 'identified', to: 'nowhere' },
+    } }),
     'perspective.getSubjectData': '{"name":"test"}',
     'perspective.createBatch': 'batch-id-1',
     'perspective.commitBatch': { additions: [], removals: [] },
@@ -169,7 +176,7 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'neighbourhood.otherAgents': ['did:other:1', 'did:other:2'],
     'neighbourhood.hasTelepresence': true,
     'neighbourhood.onlineAgents': [{ did: 'did:test:1', status: new Perspective() }],
-    'sfu.status': { reachability: 'nat', isPublic: false, bindAddress: '127.0.0.1:9000', detail: 'nat' },
+    'sfu.status': { reachability: 'nat', isPublic: false, bindAddress: '127.0.0.1:9000', detail: 'nat', loopIterations: 0, datagramsSent: 0 },
     'sfu.servesAllMembers': true,
     'neighbourhood.ownOnlineStatus': null,
     'neighbourhood.setOnlineStatus': true,
@@ -231,7 +238,7 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'runtime.setConfig': (p: Record<string, unknown>) => ({ restartPending: true, refused: p.unset ? [{ key: 'port', reason: 'local-only' }] : [] }),
     'runtime.verifySignature': true,
     'runtime.exportData': true,
-    'runtime.importData': { success: true, count: 5 },
+    'runtime.importData': { imported: 5, skipped: 0 },
     'runtime.freeHostingEnabled': false,
     'runtime.setFreeHostingEnabled': true,
     'runtime.computeLog': [],
@@ -688,6 +695,17 @@ describe('PerspectiveClient', () => {
         expect(data.errors[0].problem.kind).toBe('unknownProperty');
     });
 
+    test('a refused flow move rejects with the FlowRefusal as RpcError.data', async () => {
+        const error = await ad4m.perspective
+            .proposeFlowTransition('uuid-1', 'ad4m://flow/instance/1', 'nowhere')
+            .then(() => null, (e: unknown) => e);
+        expect(error).toBeInstanceOf(RpcError);
+        const rpcError = error as RpcError;
+        expect(rpcError.status).toBe(409);
+        const data = rpcError.data as FlowRefusal;
+        expect(data.kind).toBe('not-reachable');
+        expect(data).toEqual({ kind: 'not-reachable', from: 'identified', to: 'nowhere' });
+    });
 
     test('updateLink() updates a link', async () => {
         const link = await ad4m.perspective.updateLink('uuid-1',
