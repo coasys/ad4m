@@ -5506,11 +5506,15 @@ impl PerspectiveInstance {
             } else if let Some(rest) = target.strip_prefix("literal:string:") {
                 rest
             } else {
-                return Ok(Some(target.clone()));
+                return self.resolve_language_ref(target.clone()).await.map(Some);
             };
             let decoded = urlencoding::decode(encoded_value)
                 .map_err(|e| anyhow!("Failed to decode resolve language value: {}", e))?;
-            return Ok(Some(decoded.to_string()));
+            // `purpose:<name>` names the language a mount holds (mounts.rs).
+            return self
+                .resolve_language_ref(decoded.to_string())
+                .await
+                .map(Some);
         }
 
         Ok(None)

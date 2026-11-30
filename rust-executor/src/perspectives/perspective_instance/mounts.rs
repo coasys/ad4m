@@ -33,8 +33,8 @@ use serde_json::Value;
 
 use super::mount_classes::parse_mount_shapes;
 use super::mount_entry::{
-    languages_in_force, mounts_in_force, EntryLink, PurposeInForce, SharedMount,
-    MOUNT_ENTRY_PREDICATE, MOUNT_ENTRY_SOURCE,
+    languages_in_force, mounts_in_force, EntryLink, MountTemplate, PurposeInForce, SharedMount,
+    MOUNT_ENTRY_PREDICATE, MOUNT_ENTRY_SOURCE, PURPOSE_PREFIX,
 };
 use super::mount_gates::{pause, MountPoint};
 use super::mount_lifecycle::{next_mount_seq, MountPhase, MountSlot};
@@ -155,6 +155,54 @@ impl PerspectiveInstance {
         self.mount_purpose(lang_address, &purpose, caller).await
     }
 
+    /// `perspective.mount` with a template instead of an address (design
+    /// §3.4): build the language on this node with
+    /// `apply_template_local(source, data)` (the source installs under the
+    /// trust rule), mount it, and put the template in the entry so every
+    /// member builds the same address. Secret template data (a project
+    /// passphrase, a network seed) is as private as the neighbourhood: its
+    /// members read the entry. Returns the language address.
+    pub async fn mount_template_by(
+        &mut self,
+        template: MountTemplate,
+        purpose: Option<&str>,
+        caller: &AgentContext,
+    ) -> Result<String, AnyError> {
+        let lang_address = build_from_template(&template).await.map_err(|state| {
+            anyhow!("cannot mount from template {}: {state:?}", template.source)
+        })?;
+        let purpose = match purpose {
+            Some(p) => p.to_string(),
+            None => default_purpose(&lang_address).await,
+        };
+        self.authorise_mount_change(caller, &SharedMount::empty(purpose.clone()))
+            .await?;
+        self.mount_purpose_from(&lang_address, &purpose, Some(template), caller)
+            .await?;
+        Ok(lang_address)
+    }
+
+    /// The language a `resolveLanguage` value names: `purpose:<name>` is the
+    /// language the purpose holds in this perspective (design §3.3), any
+    /// other value is an address as before. A purpose with no language in
+    /// force is an error that names it.
+    pub(crate) async fn resolve_language_ref(&self, value: String) -> Result<String, AnyError> {
+        let Some(purpose) = value.strip_prefix(PURPOSE_PREFIX) else {
+            return Ok(value);
+        };
+        self.purposes_in_force()
+            .await?
+            .get(purpose)
+            .and_then(|p| p.language().map(str::to_string))
+            .ok_or_else(|| {
+                anyhow!(
+                    "resolveLanguage {value}: no language is mounted for purpose {purpose} in \
+                     perspective {}",
+                    self.uuid
+                )
+            })
+    }
+
     /// Mount a language as this perspective's owner, in the purpose that
     /// already holds it or else its default purpose
     /// ([`Self::mount_purpose`]).
@@ -178,6 +226,19 @@ impl PerspectiveInstance {
         &mut self,
         lang_address: &str,
         purpose: &str,
+        caller: &AgentContext,
+    ) -> Result<(), AnyError> {
+        self.mount_purpose_from(lang_address, purpose, None, caller)
+            .await
+    }
+
+    /// [`Self::mount_purpose`] for a language built from `template`, which
+    /// the entry then carries (design §3.4).
+    async fn mount_purpose_from(
+        &mut self,
+        lang_address: &str,
+        purpose: &str,
+        template: Option<MountTemplate>,
         caller: &AgentContext,
     ) -> Result<(), AnyError> {
         let generation = {
@@ -211,7 +272,7 @@ impl PerspectiveInstance {
             generation,
         };
         let result = self
-            .mount_as(lang_address, purpose, generation, caller)
+            .mount_as(lang_address, purpose, template, generation, caller)
             .await;
         abandoned.perspective = None;
         if result.is_err() {
@@ -272,14 +333,14 @@ impl PerspectiveInstance {
             .await?
         };
         let in_force = self.purposes_in_force().await?;
-        let current = in_force
-            .get(purpose)
-            .and_then(|p| p.entry.as_ref())
-            .and_then(|e| e.entry.shapes_version.clone());
-        if current.as_deref() == Some(shapes.version.as_str()) {
+        let current = in_force.get(purpose).and_then(|p| p.entry.as_ref());
+        if current.and_then(|e| e.entry.shapes_version.as_deref()) == Some(shapes.version.as_str())
+        {
             return Ok(());
         }
-        self.install_mount_shapes(lang_address, purpose, &shapes, caller)
+        // The new entry keeps the template of the one it replaces.
+        let template = current.and_then(|e| e.entry.template.clone());
+        self.install_mount_shapes(lang_address, purpose, &shapes, caller, template.as_ref())
             .await
     }
 
@@ -288,6 +349,7 @@ impl PerspectiveInstance {
         &mut self,
         lang_address: &str,
         purpose: &str,
+        template: Option<MountTemplate>,
         generation: u64,
         caller: &AgentContext,
     ) -> Result<(), AnyError> {
@@ -305,7 +367,7 @@ impl PerspectiveInstance {
         }
         // From here the mount is in force: the entry is written.
         // Signed by the caller; the language is read as the owner.
-        self.install_mount_shapes(lang_address, purpose, &shapes, caller)
+        self.install_mount_shapes(lang_address, purpose, &shapes, caller, template.as_ref())
             .await?;
         match self
             .write_first_snapshot(lang_address, &mut slot, &snapshot.entries, seq)
@@ -904,11 +966,23 @@ impl PerspectiveInstance {
             {
                 return Err(waiting("the language is still loading".to_string()));
             }
-            // The install path joining a neighbourhood uses: a trusted
-            // author, or a template of a trusted source, installs with no
-            // prompt; anything else publishes the "agent is untrusted"
-            // exception the UI turns into the install prompt.
-            if let Err(e) = controller.language_by_ref(lang_address).await {
+            // A local clone: build it from the entry's template. The
+            // source installs under the trust rule; the same data gives the
+            // same address, so another address is refused until a new entry.
+            if let Some(template) = &entry.entry.template {
+                let built = build_from_template(template).await?;
+                if built != lang_address {
+                    return Err(MountState::Refused {
+                        reason: format!(
+                            "the template gives language {built}, the entry names {lang_address}"
+                        ),
+                    });
+                }
+            } else if let Err(e) = controller.language_by_ref(lang_address).await {
+                // The install path joining a neighbourhood uses: a trusted
+                // author, or a template of a trusted source, installs with no
+                // prompt; anything else publishes the "agent is untrusted"
+                // exception the UI turns into the install prompt.
                 let message = e.to_string();
                 return Err(match untrusted_author(&message) {
                     Some(author) => MountState::PendingApproval {
@@ -1081,15 +1155,17 @@ impl PerspectiveInstance {
         purpose: &str,
         shapes: &MountShapes,
         context: &AgentContext,
+        template: Option<&MountTemplate>,
     ) -> Result<(), AnyError> {
         let parsed = parse_mount_shapes(lang_address, shapes)?;
         let classes: Vec<String> = parsed.iter().map(|s| s.target_class.clone()).collect();
-        let entry = SharedMount::mount(
+        let mut entry = SharedMount::mount(
             purpose,
             lang_address,
             Some(shapes.version.clone()),
             classes.clone(),
         );
+        entry.template = template.cloned();
         let lifecycles = self.mount_lifecycles.clone();
         let _installing = lifecycles.install_lock().await;
         let sdna = self.sdna_change_mutex.clone();
@@ -1404,6 +1480,44 @@ impl PerspectiveInstance {
             },
         }
     }
+}
+
+/// Build the language a template describes on this node: install its
+/// source under the trust rule (an untrusted author waits for the install
+/// prompt, `PendingApproval`), then `apply_template_local`.
+async fn build_from_template(template: &MountTemplate) -> Result<String, MountState> {
+    let controller = LanguageController::global_instance();
+    if !controller.is_language_loaded(&template.source).await {
+        if let Err(e) = controller.language_by_ref(&template.source).await {
+            let message = e.to_string();
+            return Err(match untrusted_author(&message) {
+                Some(author) => MountState::PendingApproval {
+                    language: template.source.clone(),
+                    author,
+                },
+                None => MountState::Waiting {
+                    reason: format!(
+                        "installing template source {} failed: {message}",
+                        template.source
+                    ),
+                },
+            });
+        }
+    }
+    let data = match &template.data {
+        serde_json::Value::Object(map) => map.clone(),
+        other => {
+            return Err(MountState::Refused {
+                reason: format!("template data is not an object: {other}"),
+            })
+        }
+    };
+    controller
+        .apply_template_local(&template.source, data)
+        .await
+        .map_err(|e| MountState::Refused {
+            reason: format!("applying the template of {} failed: {e}", template.source),
+        })
 }
 
 /// Read `mountShapes()` and `mountSnapshot()` of `lang` as `owner`, bounded

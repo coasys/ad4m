@@ -37,6 +37,8 @@ use crate::types::{DecoratedLinkExpression, Link};
 pub(crate) const MOUNT_ENTRY_SOURCE: &str = "ad4m://dna";
 /// The predicate of every mount entry.
 pub(crate) const MOUNT_ENTRY_PREDICATE: &str = "ad4m://mount";
+/// `resolveLanguage: "purpose:<name>"` names the language a purpose holds.
+pub(crate) const PURPOSE_PREFIX: &str = "purpose:";
 /// The entry format this build reads and writes.
 pub(crate) const MOUNT_ENTRY_VERSION: u32 = 1;
 

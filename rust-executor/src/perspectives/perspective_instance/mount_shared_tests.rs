@@ -870,15 +870,23 @@ async fn a_purpose_resolve_language_writes_through_the_mounted_language() {
     let files = load_counting_language().await;
     let (mut p, ctx) = doc_perspective().await;
     let entry = super::mount_entry::SharedMount::mount("files", files.clone(), None, vec![]);
-    p.add_links(vec![entry.to_link().unwrap()], LinkStatus::Shared, None, &ctx)
-        .await
-        .unwrap();
+    p.add_links(
+        vec![entry.to_link().unwrap()],
+        LinkStatus::Shared,
+        None,
+        &ctx,
+    )
+    .await
+    .unwrap();
 
     let stored = p
         .resolve_property_value("Doc", "file", &json!("hello"), &ctx)
         .await
         .unwrap();
-    assert!(stored.starts_with("counted://"), "{stored}");
+    assert!(
+        stored.starts_with(&format!("{files}://")) && stored.contains("counted://"),
+        "{stored}"
+    );
 }
 
 /// Without a mount for the purpose the write fails with a clear error.
@@ -935,9 +943,14 @@ async fn a_template_that_gives_another_address_is_refused() {
         source,
         data: json!({"uid": "x"}),
     });
-    p.add_links(vec![entry.to_link().unwrap()], LinkStatus::Shared, None, &ctx)
-        .await
-        .unwrap();
+    p.add_links(
+        vec![entry.to_link().unwrap()],
+        LinkStatus::Shared,
+        None,
+        &ctx,
+    )
+    .await
+    .unwrap();
 
     p.reconcile_mounts().await;
     let list = p.mount_list().await.unwrap();
