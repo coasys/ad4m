@@ -267,18 +267,24 @@ async fn repeated_address_with_empty_provenance(empty_author: bool) {
         .unwrap();
     drop(slot);
     let generation = reference.active_mount_generation(&lang).await.unwrap();
-    let expected = reference
-        .apply_mount_delta(
-            &lang,
-            &MountDelta {
-                changed: entries,
-                ..Default::default()
-            },
-            generation,
-            next_mount_seq(),
-        )
-        .await
-        .unwrap();
+    let mut expected = MountSyncReport::default();
+    for entry in entries {
+        let report = reference
+            .apply_mount_delta(
+                &lang,
+                &MountDelta {
+                    changed: vec![entry],
+                    ..Default::default()
+                },
+                generation,
+                next_mount_seq(),
+            )
+            .await
+            .unwrap();
+        expected.added += report.added;
+        expected.removed += report.removed;
+        assert!(report.skipped.is_empty());
+    }
     assert_eq!(
         actual, expected,
         "cached and freshly read links must yield the same diff"
