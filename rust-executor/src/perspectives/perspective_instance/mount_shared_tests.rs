@@ -5,7 +5,7 @@ use super::mounts_tests::{create, lang_links, mounted, things};
 use super::*;
 use crate::languages::mount_tests::{interact, load_mount_test_language};
 use crate::perspectives::shacl_parser::SUBJECT_CLASS;
-use serde_json::json;
+use serde_json::{json, Value};
 
 /// Every link `rdf://type ad4m://SubjectClass` on `class`.
 async fn class_index(p: &PerspectiveInstance, class: &str) -> Vec<DecoratedLinkExpression> {
@@ -530,6 +530,8 @@ async fn a_delta_during_mounting_is_visible_right_after_activation() {
                 r#class: "MountThing".to_string(),
                 address: "t1".to_string(),
                 data: json!({"title": "pushed"}),
+                author: None,
+                timestamp: None,
             }],
             removed: vec![],
         },
@@ -632,4 +634,106 @@ async fn an_unmount_removes_only_marked_links_among_many_others() {
         .unwrap();
     assert_eq!(notes.len(), 200);
     assert!(before > mirror);
+}
+
+// --- Step 6: provenance (design §6) -------------------------------------------
+
+/// The instances of `class` a model query returns without `includeUnverified`.
+async fn default_query(p: &PerspectiveInstance, class: &str) -> Vec<Value> {
+    let result = p.model_query(class, "{}").await.expect("model_query");
+    serde_json::from_str::<Value>(&result).unwrap()["instances"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+/// A mirror link carries the record's author and time, as the language gave
+/// them, and no signature: its stored verdict is false. The default model
+/// query still returns the mirrored instance.
+#[tokio::test]
+async fn mirror_links_carry_the_records_provenance_and_no_signature() {
+    let lang = load_mount_test_language().await;
+    let author = "mounttest://user/octocat";
+    let time = "2026-11-20T10:00:00.000Z";
+    interact(
+        &format!("{lang}://project"),
+        "setProvenance",
+        json!({"author": author, "timestamp": time}),
+    )
+    .await
+    .unwrap();
+    create(&lang, json!({"title": "a"})).await;
+    let (p, _ctx) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+
+    let links = lang_links(&p, &lang).await;
+    assert!(!links.is_empty());
+    for link in &links {
+        assert_eq!(link.author, author, "{link:?}");
+        assert_eq!(link.timestamp, time, "{link:?}");
+        assert_ne!(
+            link.proof.valid,
+            Some(true),
+            "a mirror link verified: {link:?}"
+        );
+    }
+    assert_eq!(
+        default_query(&p, "MountThing").await.len(),
+        1,
+        "the default query hid the mirror"
+    );
+}
+
+/// A record without provenance is shown as said by the language: its
+/// address is the author, never this node's agent.
+#[tokio::test]
+async fn a_record_without_provenance_is_authored_by_the_language() {
+    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "a"})).await;
+    let (p, _ctx) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    let main = crate::agent::did_for_context(&AgentContext::main_agent()).unwrap();
+    for link in lang_links(&p, &lang).await {
+        assert_eq!(link.author, lang, "{link:?}");
+        assert_ne!(link.author, main);
+    }
+}
+
+/// The exemption is the ledger mark, not "unsigned": an unsigned Local link
+/// a caller wrote by hand stays hidden from the default model query.
+#[tokio::test]
+async fn a_hand_written_unsigned_link_stays_hidden() {
+    let (mut p, _shapes, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    p.register_shape_json(
+        &json!({
+            "target_class": "app://Note",
+            "properties": [
+                {"path": "rdf://type", "name": "type", "has_value": "app://Note", "min_count": 1, "max_count": 1}
+            ]
+        })
+        .to_string(),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    let unsigned = LinkExpression {
+        author: "did:key:z6MkNobodySigned".to_string(),
+        timestamp: "2026-11-20T10:00:00.000Z".to_string(),
+        data: Link {
+            source: "app://note/1".to_string(),
+            predicate: Some("rdf://type".to_string()),
+            target: "app://Note".to_string(),
+        },
+        proof: Default::default(),
+        status: Some(LinkStatus::Local),
+    };
+    p.add_link_expression(unsigned, LinkStatus::Local, None)
+        .await
+        .unwrap();
+    let rows = default_query(&p, "Note").await;
+    assert!(
+        rows.is_empty(),
+        "an unsigned hand-written link showed: {rows:?}"
+    );
 }
