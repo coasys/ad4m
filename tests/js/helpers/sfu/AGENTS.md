@@ -117,7 +117,10 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   lost offer event (E28), a lost answer reply (E29, `replyTo(method)`), and the
   state events eaten while only the `sfu.callResume` reply may bring them (E30).
   Matching raw RPCs on the wire is exempt from the "no raw call RPCs" rule: the
-  participants still call only through the SDK. `RunChecks`
+  participants still call only through the SDK. They settle at full size
+  first; after the fault they accept video on any layer, as E17 does after its
+  switch: they test the signalling's recovery, not the bandwidth estimate
+  (E9 and E24 cover the layer choice). `RunChecks`
   (`faults/checks.ts`) samples media through each fault window and fails on a
   departure or a media stall; it is the seed of the shared Monitor of #1891
   slice 2b. An `uninterrupted` window with no sample that could judge media
