@@ -2,6 +2,30 @@
 
 CI config (`config.yml`) and its scripts.
 
+`integration-tests-mcp` and `integration-tests-email-verification` run on dev
+pushes only (a branch filter in `build-and-test`), from `build`'s stash. To run
+one on a PR, run its script locally. `integration-tests-sfu-e2e` runs on every
+PR that passes `heavy_gate`, except one whose changed files are all on
+`.circleci/sfu-e2e-skip-paths` (the "Path gate" step,
+`.circleci/scripts/paths-changed.sh`; syntax in its header), and on every dev
+push. The `full-ci` label or `[full-ci]` makes `heavy_gate` answer `force:` and
+write `CI_FULL_CI` to `$BASH_ENV`, so the path gate runs the job too.
+
+These three jobs end with the `dev_red_report` command (parameter `workflow`).
+On dev, a red run opens the GitHub issue `dev red: <job>`, or comments on it when
+it is open, with the first-parent commits since the job's last green run (from
+CircleCI's v1.1 API, read without a token). A green run comments "Green again"
+and closes it, but only when its commit contains every commit the issue names as
+"Red at" (`git merge-base --is-ancestor`): dev pushes overlap, and an older green
+leaves a newer red open. Two red runs at the same moment can open two issues.
+Other branches report nothing (`.circleci/scripts/dev-red.sh`).
+The token is the project environment variable `DEV_RED_GITHUB_TOKEN` (Issues:
+read and write on coasys/ad4m), not a context: a job that names a context does
+not start on a fork PR. Without it the step prints the issue text and passes.
+The CI step "Test paths-changed.sh and dev-red.sh" runs both scripts' tests;
+the first also checks that every skip-list entry matches a tracked file and none
+matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
+
 ## Nightly (`nightly-llm-e2e` workflow)
 
 A pipeline with `run-nightly-llm: true` runs only this workflow, on `coasys/marvin`.

@@ -34,6 +34,11 @@ references:
 #   Rust (fmt). More runners, with small working dirs.
 # Only `build` gates the integration tests. clippy and rust-tests start after it and run
 # next to the integration tests. fmt, js-unit-tests and plugin-ad4m-tests start at once.
+# integration-tests-sfu-e2e halts on a PR only when every file the PR changes is on its skip
+# list (.circleci/sfu-e2e-skip-paths, read by .circleci/scripts/paths-changed.sh).
+# integration-tests-mcp and integration-tests-email-verification run on dev pushes only. On
+# dev, a red run of these three opens the GitHub issue "dev red: <job>"
+# (.circleci/scripts/dev-red.sh).
 # No CI runs on a draft PR: every job of the PR pipeline starts with a gate and halts green
 # at once (.circleci/scripts/should-run-heavy.sh). The light jobs (build, clippy, fmt,
 # js-unit-tests, plugin-ad4m-tests, deploy-scripts) use `draft_gate`: they halt on a draft only.
@@ -174,17 +179,45 @@ commands:
           # until a pipeline of the commit runs the heavy jobs, and starts one when the
           # PR gets ready, is reopened, retargeted to dev or labeled full-ci without a
           # push. Its script tells a halted job from one that ran by this step's name
-          # (it starts with "Stack gate") and whether a step follows it: keep both.
+          # (it starts with "Stack gate") and whether a step follows it: keep both. An override
+          # (the label, [full-ci], the nightly) is written to $BASH_ENV as CI_FULL_CI, so a later
+          # path gate in the job (sfu-e2e) honours the same decision. That path gate must stay
+          # after this step, and its step name must start with "Path gate": heavy-suites-pr.sh
+          # counts a job as halted when this step is its last, and a job whose last step is the
+          # Path gate as path-halted: ran (so ci/heavy-suites can turn green) unless the PR now
+          # has the override, which that run did not see: then halted, and a pipeline starts.
           name: Stack gate (heavy suites only for non-draft PRs to dev)
           environment:
             HEAVY_GATE_FORCE: << pipeline.parameters.run-nightly-llm >>
           command: |
             rc=0
-            bash .circleci/scripts/should-run-heavy.sh || rc=$?
+            HEAVY_GATE_EXPORT="$BASH_ENV" bash .circleci/scripts/should-run-heavy.sh || rc=$?
             if [ "$rc" = 10 ]; then
               circleci-agent step halt
             fi
             exit 0
+
+  dev_red_report:
+    description: >-
+      Last steps of a job: on dev, a red run opens or comments the GitHub issue
+      "dev red: <job>", a green run closes it (.circleci/scripts/dev-red.sh). Other
+      branches report nothing.
+    parameters:
+      workflow:
+        description: The workflow the job runs in (the last green run is looked up there).
+        type: string
+    steps:
+      - run:
+          # DEV_RED_GITHUB_TOKEN (Issues: write) is a project environment variable, not a
+          # context: a job that names a context does not start on a fork PR. Without it
+          # the step prints the issue text and opens nothing.
+          name: 'Report a red run on dev (GitHub issue "dev red: <job>")'
+          when: on_fail
+          command: bash .circleci/scripts/dev-red.sh red "$CIRCLE_JOB" "<< parameters.workflow >>"
+      - run:
+          name: Close the "dev red" issue on a green run on dev
+          when: on_success
+          command: bash .circleci/scripts/dev-red.sh green "$CIRCLE_JOB" "<< parameters.workflow >>"
 
   draft_gate:
     description: "Halt a light job (green) on a draft PR"
@@ -502,11 +535,31 @@ commands:
           may be gone.
         type: boolean
         default: false
+      skip_list:
+        description: >-
+          A skip list file (syntax in the header of .circleci/scripts/paths-changed.sh).
+          When set, the job halts green on a PR whose own changed files are all on it.
+        type: string
+        default: ""
     steps:
       - fix_workdir
       - checkout
       - test_artifacts_dir
       - heavy_gate
+      - when:
+          condition: << parameters.skip_list >>
+          steps:
+            - run:
+                # Anything but the script's "skip" answer runs the job. heavy_gate's
+                # full-ci decision (CI_FULL_CI in $BASH_ENV) runs it too.
+                name: Path gate (on a PR, skip only when every changed file is on the skip list)
+                command: |
+                  rc=0
+                  bash .circleci/scripts/paths-changed.sh "<< parameters.skip_list >>" || rc=$?
+                  if [ "$rc" = 10 ]; then
+                    circleci-agent step halt
+                  fi
+                  exit 0
       - when:
           condition: << parameters.local >>
           steps:
@@ -609,6 +662,12 @@ jobs:
           # Fake curl with fixture PRs, no network; about a second. The heavy_gate decision.
           name: Test should-run-heavy.sh
           command: bash .circleci/scripts/should-run-heavy.test.sh
+      - run:
+          # Scratch git repos and a fake curl, no network; about 5 seconds.
+          name: Test paths-changed.sh and dev-red.sh (sfu-e2e path gate, dev red issue)
+          command: |
+            bash .circleci/scripts/paths-changed.test.sh
+            bash .circleci/scripts/dev-red.test.sh
       - run:
           # Fake curl for the GitHub and CircleCI APIs, no network; about 15 seconds. The
           # ci/heavy-suites status: CircleCI reads, the new pipeline, every pending (heavy-suites.yml).
@@ -995,12 +1054,18 @@ jobs:
   # executor, local languages (no Holochain). About 4 minutes. E6 shapes the
   # loopback with `tc` for its own ports only (runners share the host), and
   # skips where passwordless sudo is missing.
+  # On a PR it halts green only when every file the PR changes is on its skip list,
+  # .circleci/sfu-e2e-skip-paths (syntax: the header of paths-changed.sh); any other
+  # file, a new one too, runs it. On dev, staging, main and tags it runs. The list
+  # holds only what the job cannot read; .circleci/scripts/paths-changed.test.sh
+  # checks it against the suite's imports and against the tracked files.
   integration-tests-sfu-e2e:
     machine: true
     resource_class: coasys/marvin
     steps:
       - setup_integration_test_environment:
           local: true
+          skip_list: .circleci/sfu-e2e-skip-paths
       - run:
           name: Run SFU end-to-end tests (local languages, no Holochain)
           command: |
@@ -1012,6 +1077,8 @@ jobs:
           when: always
           path: test-artifacts
           destination: test-logs
+      - dev_red_report:
+          workflow: build-and-test
 
   # SFU and mesh calls in real Chromium, Firefox and WebKit, mixed, through the
   # SDK's browser build (tests/js/tests/sfu-browsers.test.ts). One executor,
@@ -1210,6 +1277,7 @@ jobs:
           command: cd ./tests/js && ./test-multi-user-with-setup.sh
           no_output_timeout: 30m
 
+  # On dev pushes only (the workflow's branch filter).
   integration-tests-email-verification:
     machine: true
     resource_class: coasys/marvin-light
@@ -1220,7 +1288,10 @@ jobs:
           name: Run email-verification integration tests (local)
           command: cd ./tests/js && ./email-verification-test-with-setup.sh --local
           no_output_timeout: 30m
+      - dev_red_report:
+          workflow: build-and-test
 
+  # On dev pushes only (the workflow's branch filter).
   integration-tests-mcp:
     machine: true
     resource_class: coasys/marvin-light
@@ -1231,6 +1302,8 @@ jobs:
           name: Run MCP integration tests (local)
           command: cd ./tests/js && pnpm install && pnpm run test-mcp
           no_output_timeout: 30m
+      - dev_red_report:
+          workflow: build-and-test
 
   integration-tests-model:
     machine: true
@@ -1415,9 +1488,9 @@ jobs:
   # and network baselines, over Holochain. Several scenarios sleep on
   # purpose (30s media/RTT, 35s TTL). That is a nightly measurement, not a
   # merge check, so this job is only in `nightly-llm-e2e`; the single-executor
-  # calls run on every push in `integration-tests-sfu-e2e`. It builds its own
-  # binaries: that pipeline has no `build` job, and `build` deletes stashes
-  # older than 12 hours.
+  # calls run in `integration-tests-sfu-e2e` (every PR unless all its files are on the
+  # job's skip list, and every dev push). It builds its own binaries: that
+  # pipeline has no `build` job, and `build` deletes stashes older than 12 hours.
   integration-tests-sfu:
     machine: true
     resource_class: coasys/marvin
@@ -1861,6 +1934,7 @@ workflows:
       - integration-tests-js:
           requires:
             - build
+      # On a PR unless every changed file is on its skip list (the job's path gate).
       - integration-tests-sfu-e2e:
           requires:
             - build
@@ -1879,9 +1953,15 @@ workflows:
       - integration-tests-email-verification:
           requires:
             - build
+          filters:
+            branches:
+              only: dev
       - integration-tests-mcp:
           requires:
             - build
+          filters:
+            branches:
+              only: dev
       - integration-tests-model:
           requires:
             - build
