@@ -24,6 +24,8 @@ fn delta_for(address: &str, data: Value) -> MountDelta {
             r#class: "MountThing".to_string(),
             address: address.to_string(),
             data,
+            author: None,
+            timestamp: None,
         }],
         removed: vec![],
     }

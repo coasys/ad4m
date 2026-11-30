@@ -490,12 +490,26 @@ pub(super) fn link_status_filter(status: Option<&LinkStatus>) -> String {
 /// `getters::verify_relation_getter`; a hand-written getter runs as written.
 ///
 /// Empty when the query opts in with `includeUnverified`.
-pub(super) fn proof_valid_filter(include_unverified: Option<bool>) -> &'static str {
+pub(super) fn proof_valid_filter(include_unverified: Option<bool>) -> String {
     if include_unverified.unwrap_or(false) {
-        ""
+        String::new()
     } else {
-        "    ?_reifier <ad4m://ontology/proofValid> \"true\" .\n"
+        format!("   {}\n", verified_on("?_reifier"))
     }
+}
+
+/// The verdict check on `reifier`: the link's proof checked, or the mount
+/// engine wrote it. A mirrored record carries the language's provenance and
+/// no signature (mount design §6.2), so it is shown and marked (its link has
+/// `proof.valid: false` and the ledger mark) instead of hidden. Only the
+/// mount engine can write the mark, and the language it names is in the
+/// SDNA by a signed entry. Flows do not use this: a mirrored record is not
+/// evidence (`flow_evaluator`).
+pub(super) fn verified_on(reifier: &str) -> String {
+    format!(
+        " {{ {reifier} <ad4m://ontology/proofValid> \"true\" . }} UNION \
+         {{ {reifier} <ad4m://ontology/mountedBy> [] . }}"
+    )
 }
 
 /// Which links a read may use: the query's `linkStatus` (#1116) and
@@ -550,9 +564,7 @@ impl<'a> LinkGuard<'a> {
             ));
         }
         if !self.include_unverified.unwrap_or(false) {
-            out.push_str(&format!(
-                " {reifier} <ad4m://ontology/proofValid> \"true\" ."
-            ));
+            out.push_str(&verified_on(reifier));
         }
         out
     }

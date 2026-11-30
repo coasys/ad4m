@@ -376,6 +376,8 @@ async fn a_record_of_a_class_the_mount_did_not_install_writes_nothing() {
                 r#class: class.to_string(),
                 address: "t9".to_string(),
                 data: json!({"title": "forged"}),
+                author: None,
+                timestamp: None,
             }],
             removed: vec![],
         };

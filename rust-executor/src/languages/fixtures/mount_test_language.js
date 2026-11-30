@@ -23,6 +23,8 @@ let shapeClasses = [{ name: CLASS, target: "mounttest://MountThing" }];
 let snapshotFailure = null;
 // entries mountSnapshot() lists after the records (setSnapshotFault)
 let extraEntries = [];
+// provenance mountSnapshot() and deltas give every record: { author, timestamp } (setProvenance)
+let provenance = {};
 
 export async function init() {}
 export function isPublic() { return false; }
@@ -89,6 +91,9 @@ export function interactions(address) {
           extraEntries = p.extra ?? [];
           return true;
         } },
+      // Give every record this provenance ({ author, timestamp }); {} clears it.
+      { label: "Set provenance", name: "setProvenance", parameters: [],
+        execute: async (params) => { provenance = plain(params); return true; } },
       // Change a record "from outside" (like a stock Acorn user would). Emits a delta only if emit is true.
       { label: "Outside change", name: "outsideChange", parameters: [],
         execute: async (params) => {
@@ -171,7 +176,7 @@ export function mountShapes() {
 export function mountSnapshot() {
   ranAs("mountSnapshot");
   if (snapshotFailure) throw new Error("mountSnapshot: " + snapshotFailure);
-  const entries = [...records.entries()].map(([address, data]) => ({ class: CLASS, address, data }));
+  const entries = [...records.entries()].map(([address, data]) => ({ class: CLASS, address, data, ...provenance }));
   return { entries: entries.concat(extraEntries) };
 }
 

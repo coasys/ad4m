@@ -17,10 +17,10 @@ use std::collections::HashSet;
 use deno_core::error::AnyError;
 
 use super::PerspectiveInstance;
-use crate::agent::{create_signed_expression, AgentContext};
 use crate::perspectives::sparql_store::SparqlStore;
 use crate::types::{
-    DecoratedLinkExpression, DecoratedPerspectiveDiff, Link, LinkExpression, LinkStatus,
+    DecoratedLinkExpression, DecoratedPerspectiveDiff, ExpressionProof, Link, LinkExpression,
+    LinkStatus,
 };
 
 /// How often a test's mounts read the ledger (`mount_written`).
@@ -56,24 +56,47 @@ impl PerspectiveInstance {
         Ok(MountWritten(self.sparql_store.mount_written(lang)?))
     }
 
-    /// Write `links` as the mount of `lang`'s own `Local` links, signed by
-    /// the main agent: stored and marked in one transaction (under
-    /// `persist_lock`, as every store write), then Prolog facts and the
-    /// link events as for any write (`Local`: no commit). Returns the links
-    /// it wrote.
+    /// [`Self::add_mount_links_by`] with the language as the author and now
+    /// as the time.
     pub(super) async fn add_mount_links(
         &mut self,
         lang: &str,
         links: Vec<Link>,
     ) -> Result<Vec<LinkExpression>, AnyError> {
-        let context = AgentContext::main_agent();
+        self.add_mount_links_by(lang, links, None, None).await
+    }
+
+    /// Write `links` as the mount of `lang`'s own `Local` links with the
+    /// record's provenance (mount design §6.2): `author` (absent: the
+    /// language address) and `timestamp` (absent: now), and no signature.
+    /// The executor never signs a mirror link as an agent: it only repeats
+    /// what the language said, so the stored verdict is false, which is
+    /// true. Stored and marked in one transaction (under `persist_lock`, as
+    /// every store write), then Prolog facts and the link events as for any
+    /// write (`Local`: no commit). Returns the links it wrote.
+    pub(super) async fn add_mount_links_by(
+        &mut self,
+        lang: &str,
+        links: Vec<Link>,
+        author: Option<&str>,
+        timestamp: Option<&str>,
+    ) -> Result<Vec<LinkExpression>, AnyError> {
+        let author = author
+            .map(str::to_string)
+            .unwrap_or_else(|| lang.to_string());
+        let timestamp = timestamp.map(str::to_string).unwrap_or_else(|| {
+            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        });
         let mut expressions = Vec::with_capacity(links.len());
         for link in links {
             link.validate()?;
-            let mut expression =
-                LinkExpression::from(create_signed_expression(link.normalize(), &context)?);
-            expression.status = Some(LinkStatus::Local);
-            expressions.push(expression);
+            expressions.push(LinkExpression {
+                author: author.clone(),
+                timestamp: timestamp.clone(),
+                data: link.normalize(),
+                proof: ExpressionProof::default(),
+                status: Some(LinkStatus::Local),
+            });
         }
         {
             let _persisting = self

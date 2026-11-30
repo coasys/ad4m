@@ -84,7 +84,7 @@ fn the_guard_checks_stay_on_the_probe_reifier() {
         "status check on the probe reifier: {probe}"
     );
     assert!(
-        probe.contains("?_r <ad4m://ontology/proofValid> \"true\" ."),
+        probe.contains("{ ?_r <ad4m://ontology/proofValid> \"true\" . }"),
         "verdict check on the probe reifier: {probe}"
     );
 }

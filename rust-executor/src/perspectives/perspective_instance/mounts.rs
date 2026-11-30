@@ -96,6 +96,9 @@ struct StagedRecord {
     address: String,
     source: String,
     links: Vec<Link>,
+    /// The record's provenance as the language gave it (design §6.3).
+    author: Option<String>,
+    timestamp: Option<String>,
 }
 
 /// Moves a mount left `Mounting` back to `Inactive`, and removes what it
@@ -551,6 +554,8 @@ impl PerspectiveInstance {
                     address: entry.address.clone(),
                     source,
                     links,
+                    author: entry.author.clone(),
+                    timestamp: entry.timestamp.clone(),
                 }),
                 Err(e) => skipped.push(skip(e.to_string())),
             }
@@ -1169,6 +1174,8 @@ impl PerspectiveInstance {
         let StagedRecord {
             source,
             links: wanted,
+            author,
+            timestamp,
             ..
         } = record;
         let wanted_set: HashSet<(Option<String>, String)> = wanted
@@ -1215,7 +1222,14 @@ impl PerspectiveInstance {
             report.removed += self.remove_links(doomed, None).await?.len();
         }
         if !additions.is_empty() {
-            let added = self.add_mount_links(lang_address, additions).await?;
+            let added = self
+                .add_mount_links_by(
+                    lang_address,
+                    additions,
+                    author.as_deref(),
+                    timestamp.as_deref(),
+                )
+                .await?;
             report.added += added.len();
             written.extend(&added);
         }
@@ -1290,7 +1304,7 @@ impl PerspectiveInstance {
                         for ordering_entry in strategy.generate_full(
                             &targets,
                             &prop.predicate,
-                            &crate::agent::did(),
+                            entry.author.as_deref().unwrap_or(source),
                             0,
                         ) {
                             match crate::perspectives::ordering::encode_ordering_entry(
