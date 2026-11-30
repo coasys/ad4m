@@ -1161,13 +1161,15 @@ mod instance_writes {
         assert_eq!(things(&p).await[0]["title"], "bye");
     }
 
-    /// Round 6 (We's Acorn "Untag"): the frame We sends, by the mount's alias
-    /// class IRI (`literal:string:shacl://<Name>`), `tags: []` on a record
-    /// that has a tag, reaches the language's setter as `{tags: []}` and the
-    /// record reads back with no tags. Pins the executor half; the live
-    /// failure was the SDK sending no frame at all (`cdd52af8c`).
+    /// Round 6 (We's Acorn "Untag"): the frame We sends, by the mounted
+    /// class's IRI, `tags: []` on a record that has a tag, reaches the
+    /// language's setter as `{tags: []}` and the record reads back with no
+    /// tags. Pins the executor half; the live failure was the SDK sending no
+    /// frame at all (`cdd52af8c`). (A mounted class is named after its target
+    /// class now (#1981), so there is no alias IRI any more: the class IRI
+    /// `mounttest://MountThing` is what We sends.)
     #[tokio::test(flavor = "multi_thread")]
-    async fn untag_by_the_alias_iri_clears_the_collection_in_the_language() {
+    async fn untag_by_the_class_iri_clears_the_collection_in_the_language() {
         let lang = load_mount_test_language().await;
         create_in_language(&lang, json!({"title": "a", "tags": ["x"]})).await;
         let (mut p, ctx) = mounted(&lang).await;
@@ -1177,7 +1179,7 @@ mod instance_writes {
             &mut p,
             &ctx,
             InstanceUpdate {
-                class_name: "literal:string:shacl://MountThing".into(),
+                class_name: "mounttest://MountThing".into(),
                 base_uri: format!("{lang}://t1"),
                 properties: Map::from_iter([("tags".to_string(), json!([]))]),
                 batch_id: None,
@@ -1205,7 +1207,7 @@ mod instance_writes {
         interact(
             &format!("{lang}://project"),
             "setShapes",
-            json!({"shapes": [{"name": "MountThing", "target": "mounttest://Thing", "tags": {
+            json!({"shapes": [{"name": "MountThing", "target": "mounttest://MountThing", "tags": {
                 "setter": null,
                 "adder": [{"action": "call", "source": "this", "predicate": "addTags", "target": "{}"}],
                 "remover": [{"action": "call", "source": "this", "predicate": "removeTags", "target": "{}"}],
@@ -1506,7 +1508,7 @@ async fn removing_a_call_backed_record_keeps_a_sibling_model() {
     .unwrap();
     assert_eq!(sibling_links(&p, &base).await, 2);
 
-    p.remove_subject(class("mounttest://Thing"), base.clone(), None, &ctx)
+    p.remove_subject(class("mounttest://MountThing"), base.clone(), None, &ctx)
         .await
         .unwrap();
 

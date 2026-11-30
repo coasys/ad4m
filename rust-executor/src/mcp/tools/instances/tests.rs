@@ -5441,7 +5441,7 @@ async fn collection_tools_run_a_call_adder_and_remover() {
     interact(
         &project,
         "setShapes",
-        json!({"shapes": [{"name": "MountThing", "target": "mounttest://Thing", "tags": {
+        json!({"shapes": [{"name": "MountThing", "target": "mounttest://MountThing", "tags": {
             "setter": null,
             "adder": [{"action": "call", "source": "this", "predicate": "addTags", "target": "{}"}],
             "remover": [{"action": "call", "source": "this", "predicate": "removeTags", "target": "{}"}],
