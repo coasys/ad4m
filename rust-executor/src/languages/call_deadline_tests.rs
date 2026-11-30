@@ -579,6 +579,66 @@ async fn a_read_does_not_wait_for_a_slow_call() {
     assert_eq!(slow.expect("the slow call answers").trim(), "slow");
 }
 
+/// A JS expression that resolves once `globalThis.__release` is set: a call that stays
+/// pending until the test lets it end.
+fn pending_until_released_js() -> String {
+    "await new Promise((resolve) => { const t = setInterval(() => { \
+       if (globalThis.__release) { clearInterval(t); resolve(); } }, 2); })"
+        .to_string()
+}
+
+/// A read is not queued behind a call to its language that is still pending, an ordered
+/// call or another read: it answers while both are pending, by order, with no time bound
+/// (`reads_to_one_language_overlap` measures the overlap in the nightly). Read one at a time,
+/// the second read would wait for calls that end only after it, and never answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_answers_while_other_calls_to_its_language_are_pending() {
+    let (handle, _dir) = spawn_runtime("QmConcurrentPending");
+    let pending = |kind: CallKind, value: &str| {
+        let handle = handle.clone();
+        let script = format!("({}, \"{value}\")", pending_until_released_js());
+        tokio::spawn(async move { handle.call(script, AgentContext::main_agent(), kind).await })
+    };
+    let ordered = pending(CallKind::Ordered, "ordered");
+    ordered_call_started(&handle).await;
+    let first_read = pending(CallKind::Concurrent, "first read");
+    concurrent_calls_started(&handle, 1).await;
+
+    let read = within(
+        Duration::from_secs(10),
+        "the read beside the pending calls",
+        concurrent(&handle, "1 + 1".into()),
+    )
+    .await;
+    assert_eq!(read.expect("the read answers").trim(), "2");
+    assert!(
+        !ordered.is_finished(),
+        "the ordered call ended before its release"
+    );
+    assert!(
+        !first_read.is_finished(),
+        "the first read ended before its release"
+    );
+
+    concurrent(&handle, "(globalThis.__release = true, 0)".into())
+        .await
+        .expect("the release answers");
+    let (ordered, first_read) = within(
+        Duration::from_secs(10),
+        "the released calls",
+        futures::future::join(ordered, first_read),
+    )
+    .await;
+    assert_eq!(
+        ordered.unwrap().expect("the ordered call answers").trim(),
+        "ordered"
+    );
+    assert_eq!(
+        first_read.unwrap().expect("the first read answers").trim(),
+        "first read"
+    );
+}
+
 /// Reads overlap each other: 8 reads that each await 250 ms end together.
 #[tokio::test(flavor = "multi_thread")]
 async fn reads_to_one_language_overlap() {

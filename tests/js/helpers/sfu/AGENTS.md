@@ -4,8 +4,9 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
 
 | Suite | Languages | CI |
 |---|---|---|
-| `test-sfu-e2e`: single executor, end to end (about 4 min) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-e2e` does both) | every push, `integration-tests-sfu-e2e` |
+| `test-sfu-e2e`: single executor, end to end (about 4 min) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-e2e` does both) | `SFU_E2E_SET=pr\|timing\|all` (unset: `all`) picks the scenarios and whether their holds run (`e2e/sets.ts`): `pr` runs every scenario but the timed-throughout `TIMED_SCENARIOS` (E6: outages past the disconnect grace; E24: a rate over a 20 s window), and a hold (`call.holds`) there checks its condition once and logs the skip; `timing` runs, in full, `TIMED_SCENARIOS` and `HOLD_SCENARIOS` (E19, E20, E21, E23: timed only in their holds, E23's one past the 90 s stale bound). Nightly, `integration-tests-sfu-e2e-timing` runs the `timing` set. `integration-tests-sfu-e2e` runs the `pr` set: on every PR that passes `heavy_gate` (a draft PR, or one not targeting dev, halts there first), except one whose changed files are all on `.circleci/sfu-e2e-skip-paths` (docs, other apps, other suites; syntax in the header of `.circleci/scripts/paths-changed.sh`; the path gate runs only after `heavy_gate`), and on every dev push. The `full-ci` label or `[full-ci]` forces it through the path gate (`CI_FULL_CI`, written to `$BASH_ENV` by `heavy_gate`). A red run of either job on dev opens the GitHub issue `dev red: <job>` (`.circleci/AGENTS.md`) |
 | `test-sfu-browsers`: SFU and mesh calls in real Chromium, Firefox and WebKit, mixed (about 1 min past the world's start) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-browsers` does both) | nightly, `integration-tests-sfu-browsers` |
+| `test-sfu-capacity`: the executor's CPU, datagrams sent and media-loop passes per second for calls of 3, 8 and 16 participants in Chromium (under 2 min after the prepare step) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-capacity` does both) | nightly, `integration-tests-sfu-capacity` |
 | `test-sfu`: `sfu-cascade`, `sfu-session` (T20, T21), `sfu-mesh` (network baselines) | Holochain: `pnpm run prepare-test` | nightly, `integration-tests-sfu` |
 
 - **Browser suite (`tests/js/tests/sfu-browsers.test.ts`, helpers in
@@ -18,6 +19,22 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   canvas (not black; headless WebKit never plays a `<video>`, so not there).
   On the SFU, Chromium + Firefox also asserts the payload types differ per
   leg and each receiver gets its own numbers (#1684).
+- **Capacity measurement (`tests/js/tests/sfu-capacity.test.ts`).** Not a
+  pass/fail suite: it fails only when a call does not converge, a tab stops
+  receiving in the window or the counters do not move. Per call size, once every
+  tab receives every other, it reads `sfu.status` and the executor's `/proc`
+  CPU time before and after `SFU_CAP_STEADY_S` (30) seconds and records, per
+  size (`SFU_CAP_SIZES`, default `3,8,16`; camera `SFU_CAP_VIDEO`,
+  `320x240`): `sfu_capacity.cpu_percent` (of one core), `datagrams_per_s`
+  (UDP datagrams the SFU sent: RTP, RTCP and ICE), `loop_iterations_per_s` (passes of
+  `SfuServer::event_loop`) and `cpu_ms_per_kdatagram`. The counters are
+  `MediaCounters` in `rust-executor/src/sfu/server.rs`, reported as
+  `loopIterations` and `datagramsSent` by `sfu.status`: monotonic since the
+  SFU started, so a reader divides a difference by the time. The window runs on
+  one host with the browsers, so the CPU figure holds the executor only
+  (`/proc/<pid>/stat`), not the tabs. 16 tabs need two Chromium processes: one
+  headless Chromium starts at most 16 fake microphones, the test puts 8 tabs to
+  a process. Set `PERF_RESULTS_DIR` to get `sfu-capacity.json`.
 - The page keeps one muted `<video>` per session (`participantId`), as an
   app keeps one tile per participant, and removes it when the session
   leaves the list. Never one per agent DID: an agent listed twice (two
@@ -76,7 +93,7 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   (`setNetemOnPorts`: executor API and SFU UDP), and skips without
   passwordless `sudo -n tc`. Never impair the whole of `lo` in a PR job:
   machine runners on one host share it, and every other job's localhost
-  RPC times out (seen as `executeCommands`/`otherAgents` 30 s timeouts).
+  RPC times out (seen as `otherAgents` 30 s timeouts).
 - E14 runs the SFU behind a simulated NAT: the executor binds 127.0.0.1 on a
   fixed port and advertises 127.0.0.2 (`executorEnv` in the world spec);
   `reachOnlyThrough` DNATs 127.0.0.2:P to 127.0.0.1:P and drops direct UDP
@@ -268,22 +285,50 @@ it, F its fixed traffic. Constants (measured with the e2e source below):
   from the selector or a gap. A receiver's own PLI is not limited.
 - F: per audio track the larger of `AUDIO_RESERVE_BPS` 64 kbit/s and its
   measured rate, plus each video without simulcast; it is never touched.
-- `UPGRADE_HEADROOM` H = 1.25, `UPGRADE_HOLD` 4 s: the band between the
-  step-down line (C + F > E) and the upgrade line (E >= H * (C + F + step)).
-  The step-down line is the traffic itself: with no bottleneck, str0m's
-  estimate settles near the traffic it carries (about 1.5 times at full
-  state), and a line below the estimate (the earlier 0.85 * E) stepped
-  receivers down after almost every upgrade.
+- `UPGRADE_HEADROOM` H = 1.25, `UPGRADE_HOLD` 4 s, `STEP_DOWN_IMMEDIATE`
+  0.50, `STEP_DOWN_CONFIRM` 4 s (`2 * RATE_WINDOW`). A shortfall is an
+  estimate strictly under the traffic (E < C + F). At the traffic a link
+  with no bottleneck settles, and that is not a cap. At or under 0.50 of
+  the traffic the step is immediate and backdated by `STEP_DOWN_CONFIRM`,
+  so the next layer does not wait while the collapse continues. Above that
+  and under the traffic the same step waits until two fresh rate windows
+  have both shown the shortfall. Downlink NACKs are not a separate signal:
+  str0m emits `MediaEgressStats` on this same 30 s stats timer, and a NACK
+  in that interval can predate the shortfall. The upgrade line is
+  E >= H * (C + F + step). An estimate under the
+  traffic cannot meet it, so a step does not oscillate with the climb back.
+  With no bottleneck, str0m's estimate settles near the traffic it carries
+  (about 1.5 times at full state). An overuse sets the estimate to 0.85 of
+  the observed throughput and holds it there. That reading is under the
+  traffic, so a cap that holds it for two windows is stepped down, and a
+  single window of it is not: a loaded runner's send-rate spike sat in the
+  old 0.50–0.80 band for about 4 s and then recovered (one of them at 0.86
+  of the traffic, two seconds after a grant). Stepping at the first window,
+  or at the traffic itself, undid that grant and the climb back outlasted
+  the e2e waits. A shaped downlink still forwarding layers the cap cannot
+  carry is far below the immediate line (700 kbit/s against two high layers
+  is about 0.2).
 
 Rules, per receiver, run on an estimate event, a track-set or ceiling change,
 a committed switch, a change in a track's set of live layers (a layer starts,
 or stops after `LAYER_TIMEOUT`), a layer or video that resumes after
 `LAYER_TIMEOUT`, or a deadline. There is no periodic tick: the earliest
-deadline (the hold's end, or the moment a live layer's rate is first measured)
-lowers the loop's timeout.
+deadline (the hold's end, the step-down confirmation's next rate window, or
+the moment a live layer's rate is first measured) lowers the loop's timeout.
 
-- When C + F > E, one video track drops one live layer (largest saving first,
-  ties by stable id), one per run.
+- When E <= 0.50 * (C + F) (`STEP_DOWN_IMMEDIATE`), one video track drops
+  one live layer at once (largest saving first, ties by stable id), one per
+  run, and the shortfall is backdated by `STEP_DOWN_CONFIRM`. A network cut
+  and a shaped link still forwarding the high layers land on the immediate
+  line. When the estimate is above half and strictly under the traffic, the
+  same step waits for two fresh `RATE_WINDOW`s (`STEP_DOWN_CONFIRM`, 4 s).
+  The window that armed the shortfall is `(since - RATE_WINDOW, since]`.
+  The next window, `(since, since + RATE_WINDOW]`, already shares no
+  packets with it. The loop wakes there and does not step. The step is one
+  window later. While the shortfall keeps holding, the next layer does not
+  wait again. One fresh window under the traffic, including a reading on
+  the 0.85 floor, does not step down. No estimate, or zero traffic, clears
+  the timers and never steps.
 - Upgrades: the receiver has one hold (`hold_since`). It runs while the
   cheapest step fits E >= H * (C + F + step), is re-checked at every run, and
   a dip, ceiling change, track-set change or completed switch resets it. When
