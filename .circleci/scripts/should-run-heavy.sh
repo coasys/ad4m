@@ -8,8 +8,9 @@
 #   light          every other job of a PR pipeline (build, fmt, clippy, ...).
 #                  Only a draft PR halts them.
 #
-# Prints one line, "run: <reason>" or "skip: <reason>", and exits 0 to run or
-# 10 to skip. Every lookup that fails also answers "run", with exit 11: run,
+# Prints one line, "run: <reason>", "force: <reason>" or "skip: <reason>", and
+# exits 0 to run ("force:" is a run by override: HEAVY_GATE_FORCE, [full-ci] or
+# the full-ci label) or 10 to skip. Every lookup that fails also answers "run", with exit 11: run,
 # but only because the PR state is unknown. Any other exit is a failure of this
 # script. heavy_gate runs the suite on anything but 10 (fails open); the GitHub
 # workflow heavy-suites.yml shows 11 as a pending status, not a green one.
@@ -40,10 +41,10 @@
 #   HEAVY_GATE_REPO         owner/repo; default from CIRCLE_REPOSITORY_URL, else coasys/ad4m
 #   HEAVY_GATE_API          default https://api.github.com
 #   HEAVY_GATE_CACHE_DIR    default $CI_ARTIFACT_DIR/heavy-gate (no cache when not writable)
-#   HEAVY_GATE_EXPORT       a file ($BASH_ENV in CI). When the answer is an override
-#                           (HEAVY_GATE_FORCE, [full-ci], the full-ci label; cached or
-#                           not), it gets `export CI_FULL_CI=<reason>`, so later steps of
-#                           the job (the sfu-e2e path gate) honour the same decision.
+#   HEAVY_GATE_EXPORT       a file ($BASH_ENV in CI). When the answer is "force:"
+#                           (cached or not), it gets `export CI_FULL_CI=<reason>`, so
+#                           later steps of the job (the sfu-e2e path gate) honour the
+#                           same decision.
 #
 # Test: bash .circleci/scripts/should-run-heavy.test.sh
 set -uo pipefail
@@ -59,7 +60,7 @@ read_cache() {
   local line
   if [ "$mode" = light ]; then line="$(sed -n 2p "$cache")"; else line="$(sed -n 1p "$cache")"; fi
   case "$line" in
-    "run: "*"has the full-ci label") forced "${line#run: }" "(cached for this workflow)" ;;
+    "force: "*) forced "${line#force: }" "(cached for this workflow)" ;;
     "run: "*) echo "$line (cached for this workflow)"; exit 0 ;;
     "skip: "*) echo "$line (cached for this workflow)"; exit 10 ;;
     "unsure: "*) echo "run: ${line#unsure: } (cached for this workflow)"; exit 11 ;;
@@ -83,7 +84,8 @@ forced() {
   if [ -n "${HEAVY_GATE_EXPORT:-}" ]; then
     printf 'export CI_FULL_CI=%q\n' "$1" >> "$HEAVY_GATE_EXPORT" 2>/dev/null || true
   fi
-  run "$1${2:+ $2}"
+  echo "force: $1${2:+ $2}"
+  exit 0
 }
 unsure() {
   write_cache "unsure: $*" "unsure: $*" || read_cache # another job may have answered first
@@ -152,13 +154,13 @@ verdicts="$(jq -r '
     | if ($open | length) == 0 then "skip: no open PR for this branch", "run: no open PR for this branch"
       else
         (if any($open[]; fullci) then
-          "run: PR #\([$open[] | select(fullci) | .number][0]) has the full-ci label"
+          "force: PR #\([$open[] | select(fullci) | .number][0]) has the full-ci label"
         elif any($open[]; .draft != true and .base.ref == "dev") then
           "run: PR #\([$open[] | select(.draft != true and .base.ref == "dev") | .number][0]) targets dev"
         else "skip: " + ([$open[] | "PR #\(.number) " + (if .draft == true then "is a draft" else "targets \(.base.ref), not dev" end)] | join(", "))
         end),
         (if any($open[]; fullci) then
-          "run: PR #\([$open[] | select(fullci) | .number][0]) has the full-ci label"
+          "force: PR #\([$open[] | select(fullci) | .number][0]) has the full-ci label"
         elif any($open[]; .draft != true) then
           "run: PR #\([$open[] | select(.draft != true) | .number][0]) is ready for review"
         else "skip: " + ([$open[] | "PR #\(.number) is a draft"] | join(", "))
@@ -172,7 +174,7 @@ esac
 heavy_v="$(sed -n 1p <<<"$verdicts")"
 light_v="$(sed -n 2p <<<"$verdicts")"
 case "$heavy_v:$light_v" in
-  "run: "*:"run: "*|"run: "*:"skip: "*|"skip: "*:"run: "*|"skip: "*:"skip: "*) ;;
+  "force: "*:"force: "*|"run: "*:"run: "*|"run: "*:"skip: "*|"skip: "*:"run: "*|"skip: "*:"skip: "*) ;;
   *) unsure "could not read the GitHub API answer" ;;
 esac
 if ! write_cache "$heavy_v" "$light_v"; then
@@ -185,7 +187,7 @@ if ! write_cache "$heavy_v" "$light_v"; then
 fi
 if [ "$mode" = light ]; then verdict="$light_v"; else verdict="$heavy_v"; fi
 case "$verdict" in
-  "run: "*"has the full-ci label") forced "${verdict#run: }" ;;
+  "force: "*) forced "${verdict#force: }" ;;
 esac
 echo "$verdict"
 case "$verdict" in

@@ -4,8 +4,9 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
 
 | Suite | Languages | CI |
 |---|---|---|
-| `test-sfu-e2e`: single executor, end to end (about 4 min) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-e2e` does both) | `SFU_E2E_SET=pr\|timing\|all` (unset: `all`) picks the scenarios and whether their holds run (`e2e/sets.ts`): `pr` runs every scenario but the timed-throughout `TIMED_SCENARIOS` (E6: outages past the disconnect grace; E24: a rate over a 20 s window), and a hold (`call.holds`) there checks its condition once and logs the skip; `timing` runs, in full, `TIMED_SCENARIOS` and `HOLD_SCENARIOS` (E19, E20, E21, E23: timed only in their holds, E23's one past the 90 s stale bound). Nightly, `integration-tests-sfu-e2e-timing` runs the `timing` set; a red run opens or comments the issue `dev red: integration-tests-sfu-e2e-timing`. `integration-tests-sfu-e2e` runs the `pr` set: on every PR that passes `heavy_gate` (a draft PR, or one not targeting dev, halts there first), except one whose changed files are all on the job's `skip_paths` (docs, other apps, other suites; syntax in the header of `.circleci/scripts/paths-changed.sh`; the path gate runs only after `heavy_gate`), on dev every 2 hours (`dev-2-hourly`), not on dev pushes. The `full-ci` label or `[full-ci]` forces it through the path gate (`CI_FULL_CI`, written to `$BASH_ENV` by `heavy_gate`) |
+| `test-sfu-e2e`: single executor, end to end (about 4 min) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-e2e` does both) | `SFU_E2E_SET=pr\|timing\|all` (unset: `all`) picks the scenarios and whether their holds run (`e2e/sets.ts`): `pr` runs every scenario but the timed-throughout `TIMED_SCENARIOS` (E6: outages past the disconnect grace; E24: a rate over a 20 s window), and a hold (`call.holds`) there checks its condition once and logs the skip; `timing` runs, in full, `TIMED_SCENARIOS` and `HOLD_SCENARIOS` (E19, E20, E21, E23: timed only in their holds, E23's one past the 90 s stale bound). Nightly, `integration-tests-sfu-e2e-timing` runs the `timing` set. `integration-tests-sfu-e2e` runs the `pr` set: on every PR that passes `heavy_gate` (a draft PR, or one not targeting dev, halts there first), except one whose changed files are all on `.circleci/sfu-e2e-skip-paths` (docs, other apps, other suites; syntax in the header of `.circleci/scripts/paths-changed.sh`; the path gate runs only after `heavy_gate`), and on every dev push. The `full-ci` label or `[full-ci]` forces it through the path gate (`CI_FULL_CI`, written to `$BASH_ENV` by `heavy_gate`). A red run of either job on dev opens the GitHub issue `dev red: <job>` (`.circleci/AGENTS.md`) |
 | `test-sfu-browsers`: SFU and mesh calls in real Chromium, Firefox and WebKit, mixed (about 1 min past the world's start) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-browsers` does both) | nightly, `integration-tests-sfu-browsers` |
+| `test-sfu-capacity`: the executor's CPU, datagrams sent and media-loop passes per second for calls of 3, 8 and 16 participants in Chromium (under 2 min after the prepare step) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-capacity` does both) | nightly, `integration-tests-sfu-capacity` |
 | `test-sfu`: `sfu-cascade`, `sfu-session` (T20, T21), `sfu-mesh` (network baselines) | Holochain: `pnpm run prepare-test` | nightly, `integration-tests-sfu` |
 
 - **Browser suite (`tests/js/tests/sfu-browsers.test.ts`, helpers in
@@ -18,6 +19,22 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   canvas (not black; headless WebKit never plays a `<video>`, so not there).
   On the SFU, Chromium + Firefox also asserts the payload types differ per
   leg and each receiver gets its own numbers (#1684).
+- **Capacity measurement (`tests/js/tests/sfu-capacity.test.ts`).** Not a
+  pass/fail suite: it fails only when a call does not converge, a tab stops
+  receiving in the window or the counters do not move. Per call size, once every
+  tab receives every other, it reads `sfu.status` and the executor's `/proc`
+  CPU time before and after `SFU_CAP_STEADY_S` (30) seconds and records, per
+  size (`SFU_CAP_SIZES`, default `3,8,16`; camera `SFU_CAP_VIDEO`,
+  `320x240`): `sfu_capacity.cpu_percent` (of one core), `datagrams_per_s`
+  (UDP datagrams the SFU sent: RTP, RTCP and ICE), `loop_iterations_per_s` (passes of
+  `SfuServer::event_loop`) and `cpu_ms_per_kdatagram`. The counters are
+  `MediaCounters` in `rust-executor/src/sfu/server.rs`, reported as
+  `loopIterations` and `datagramsSent` by `sfu.status`: monotonic since the
+  SFU started, so a reader divides a difference by the time. The window runs on
+  one host with the browsers, so the CPU figure holds the executor only
+  (`/proc/<pid>/stat`), not the tabs. 16 tabs need two Chromium processes: one
+  headless Chromium starts at most 16 fake microphones, the test puts 8 tabs to
+  a process. Set `PERF_RESULTS_DIR` to get `sfu-capacity.json`.
 - The page keeps one muted `<video>` per session (`participantId`), as an
   app keeps one tile per participant, and removes it when the session
   leaves the list. Never one per agent DID: an agent listed twice (two

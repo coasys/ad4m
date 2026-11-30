@@ -575,6 +575,14 @@ path_skipped; new_pipeline "$(jobs build:20:success sfu-e2e:21:running)" running
 check "full-ci label added after a path skip: new pipeline" 0 'success: .*pipeline 4242' \
   FAKE_PULLS="[$(pr 30 false dev full-ci)]" "${CCI[@]}"
 logged "$RUN_URL" "the label after a path skip started no pipeline"
+# Only the gate's "force:" answer is the override, not a "full-ci" in its text:
+# here the failed lookup's URL holds the branch name.
+fx_reset
+event synchronize false dev '| .pull_request.head.ref = "docs/full-ci-notes"'
+path_skipped
+check "\"full-ci\" in the branch name, lookup fails, path skip: success, no pipeline" 0 '^success: ' \
+  FAKE_PULLS_FAIL=1 "${CCI[@]}"
+not_logged "$RUN_URL" "a branch name with full-ci counted as the override"
 
 # Without the CircleCI secret: no trigger, a log line, never green without a run.
 fx_reset
