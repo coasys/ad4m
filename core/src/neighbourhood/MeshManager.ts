@@ -513,7 +513,7 @@ interface PeerSlot {
  *  saying so leaves its tracks `live` but `muted`. */
 const isLive = (track: MediaStreamTrack) => track.readyState !== "ended" && !track.muted
 
-/** Direction an offer gave one media section. Omitted means sendrecv, per RFC 3264. */
+/** Direction an offer gives one media section. */
 type OfferDirection = "sendrecv" | "sendonly" | "recvonly" | "inactive"
 
 /** The offerer receives on this section, so the answer may send. RFC 3264 §6.1. */
@@ -521,8 +521,9 @@ const offerAcceptsSend = (direction: OfferDirection) => direction === "sendrecv"
 
 /**
  * Direction of each `a=mid` in an offer. A media section with no direction
- * line is sendrecv. An offer with no m-lines yields an empty map, and a mid
- * that is absent is treated the same way by the caller.
+ * line takes the one stated for the session, above the first m-line, and is
+ * sendrecv when neither states one (RFC 3264 §6.1). An offer with no m-lines
+ * yields an empty map, and the caller treats an absent mid as sendrecv.
  */
 const offeredDirections = (sdp: string | undefined): Map<string, OfferDirection> => {
     const found = new Map<string, OfferDirection>()
@@ -530,9 +531,10 @@ const offeredDirections = (sdp: string | undefined): Map<string, OfferDirection>
     let inMedia = false
     let mid: string | null = null
     let direction: OfferDirection | null = null
+    let sessionDirection: OfferDirection = "sendrecv"
     const finish = () => {
         if (!inMedia || !mid) return
-        found.set(mid, direction ?? "sendrecv")
+        found.set(mid, direction ?? sessionDirection)
     }
     for (const line of sdp.split(/\r?\n/)) {
         if (line.startsWith("m=")) {
@@ -542,14 +544,13 @@ const offeredDirections = (sdp: string | undefined): Map<string, OfferDirection>
             direction = null
             continue
         }
-        if (!inMedia) continue
-        if (line.startsWith("a=mid:")) {
-            mid = line.slice("a=mid:".length).trim()
+        if (line === "a=sendrecv" || line === "a=sendonly" || line === "a=recvonly" || line === "a=inactive") {
+            const stated = line.slice("a=".length) as OfferDirection
+            if (inMedia) direction = stated
+            else sessionDirection = stated
             continue
         }
-        if (line === "a=sendrecv" || line === "a=sendonly" || line === "a=recvonly" || line === "a=inactive") {
-            direction = line.slice("a=".length) as OfferDirection
-        }
+        if (inMedia && line.startsWith("a=mid:")) mid = line.slice("a=mid:".length).trim()
     }
     finish()
     return found
@@ -578,17 +579,17 @@ export class MeshManager {
     /**
      * A clone minted for a `replaceTrack` that has not accepted it yet.
      * Closing the connection aborts that call without settling its promise, so
-     * {@link releaseClones} stops these itself. See {@link putTrack}.
+     * {@link releaseSenders} stops these itself. See {@link putTrack}.
      */
     private inflight = new Map<RTCRtpSender, MediaStreamTrack>()
     /**
      * Replacements of one sender, one at a time. The `sender.track` check and
      * live-clone reuse both read what the previous replacement committed.
-     * Dropped when that sender's connection is closed or replaced, so a call
-     * queued behind one the browser will never settle does not wait on it.
+     * Dropped with the sender ({@link dropSenderWork}), so a call queued behind
+     * one the browser will never settle does not wait on it.
      */
     private senderTail = new Map<RTCRtpSender, Promise<void>>()
-    /** Senders whose connection has been closed or replaced. */
+    /** Senders that will not send again: connection closed or replaced, or section rejected. */
     private droppedSenders = new WeakSet<RTCRtpSender>()
     /** Wakes a `replaceTrack` that is still pending when its sender is dropped. */
     private droppedWaiters = new Map<RTCRtpSender, Array<() => void>>()
@@ -1047,10 +1048,11 @@ export class MeshManager {
          * delivers the new section's packets to the first (bug 1874471) and
          * this side stops receiving video, while audio on its own section
          * and the ICE transport keep going. Attaching the track here makes
-         * the first offer sendrecv. An offer that arrives before this side
-         * has offered is answered on a new connection ({@link reseat}), so
-         * Firefox and Chromium — which will not reuse these sections — cannot
-         * leave them beside the offer's. Stopping the unused ones instead
+         * the first offer sendrecv. A peer's first offer that arrives before
+         * this side has offered, or that the polite side accepts across its
+         * own, is answered on a new connection ({@link reseat}), so Firefox and
+         * Chromium — which will not reuse these sections — cannot leave them
+         * beside the offer's. Stopping the unused ones instead
          * makes `negotiationneeded` fire on every return to stable: an offer
          * cannot name a section that never had a mid, so the need is never
          * met and the pair renegotiates until the browser falls over.
@@ -1211,10 +1213,11 @@ export class MeshManager {
      * the new track. A refusal stops the clone that was just minted and leaves
      * the one the sender still holds. The source is never stopped.
      *
-     * A fresh clone is remembered in {@link inflight} for the await. Disconnect
-     * and reseat stop it there. The browser aborts a pending `replaceTrack`
-     * when the connection closes and does not settle the promise, so this
-     * resolves without waiting for it and does not reject. The caller has
+     * A fresh clone is remembered in {@link inflight} for the await. Disconnect,
+     * reseat and an offer that rejects the sender's section stop it there. The
+     * browser aborts a pending `replaceTrack` when the connection closes and
+     * does not settle the promise, so this resolves without waiting for it
+     * and does not reject. The caller has
      * already stored the track, and the connection that takes over sends it.
      * A replacement queued on that sender finds the sender gone and does not
      * mint a clone.
@@ -1266,9 +1269,9 @@ export class MeshManager {
     }
 
     /**
-     * `sender.replaceTrack`, or a resolution when the sender's connection is
-     * dropped first. The native promise is left pending in that case. The
-     * browser does not settle it, and a later rejection must not surface.
+     * `sender.replaceTrack`, or a resolution when the sender is dropped first.
+     * The native promise is left pending in that case. The browser does not
+     * settle it, and a later rejection must not surface.
      */
     private async replaceOrDrop(sender: RTCRtpSender, track: MediaStreamTrack | null): Promise<void> {
         let wake = () => {}
@@ -1291,7 +1294,7 @@ export class MeshManager {
         }
     }
 
-    /** `sender` is still on a connection this mesh has not closed or replaced. */
+    /** `sender` is not dropped, and is on a connection this mesh still holds. */
     private senderLive(sender: RTCRtpSender): boolean {
         if (this.closed || this.droppedSenders.has(sender)) return false
         for (const slot of this.slots.values()) {
@@ -1308,7 +1311,7 @@ export class MeshManager {
         if (waiters.length === 0) this.droppedWaiters.delete(sender)
     }
 
-    /** Unblock replacements on senders whose connection is going away, and drop their queue. */
+    /** Unblock replacements on senders that will not send again, and drop their queue. */
     private dropSenderWork(senders: RTCRtpSender[]): void {
         for (const sender of senders) {
             this.droppedSenders.add(sender)
@@ -1399,7 +1402,11 @@ export class MeshManager {
      * has not accepted. The sources stay live for the others.
      */
     private releaseClones(slot: PeerSlot): void {
-        const senders = this.sendersOf(slot)
+        this.releaseSenders(this.sendersOf(slot))
+    }
+
+    /** {@link releaseClones} for some senders: ones that will not send again. */
+    private releaseSenders(senders: RTCRtpSender[]): void {
         for (const sender of senders) {
             const pending = this.inflight.get(sender)
             if (pending) {
@@ -1424,17 +1431,19 @@ export class MeshManager {
     }
 
     /**
-     * The peer's offer got here before this side offered, and this side had
-     * already created sections for its own offer. Firefox and Chromium will
-     * not reuse those, so answer on a connection that has none. A connection
-     * that has already applied a remote description is renegotiating: its
-     * sections have mids and the offer names them.
+     * This is the first description from the peer, and this side had already
+     * created sections for an offer of its own: not made yet, or crossing the
+     * peer's, which applying the peer's rolls back. A rollback only takes their
+     * mids away, and a remote offer does not reuse an `addTransceiver` section,
+     * so answer on a connection that has none.
+     * A connection that has already applied a remote description is
+     * renegotiating: its sections have mids and the offer names them.
      */
     private shouldReseatForOffer(slot: PeerSlot): boolean {
         const pc = slot.pc
-        if (slot.makingOffer || pc.remoteDescription) return false
+        if (pc.remoteDescription) return false
         if (typeof pc.getTransceivers !== "function") return false
-        return pc.getTransceivers().some((transceiver) => transceiver.mid == null && transceiver.direction !== "stopped")
+        return pc.getTransceivers().some((transceiver) => transceiver.direction !== "stopped")
     }
 
     /** Swap in a connection with no sections. The slot, and its generation, stay. */
@@ -1530,6 +1539,15 @@ export class MeshManager {
             }
             slot.senders.set(kind, sender)
         }
+
+        // A section the offer rejected is stopped, and by the spec `getSenders`
+        // leaves its sender out. The map above has let go of it too, so no
+        // teardown would reach a clone `replaceTrack` has not accepted.
+        this.releaseSenders(
+            pc.getTransceivers()
+                .filter((transceiver) => transceiver.direction === "stopped")
+                .map((transceiver) => transceiver.sender),
+        )
 
         for (const transceiver of adopted) {
             if (!this.slotCurrent(peerId, slot, pc)) return
