@@ -2191,12 +2191,26 @@ export class Ad4mModel {
       await this.callCreate(batchId);
       return;
     }
-    let batchCreatedHere = false;
-    if(!batchId) {
-      batchId = await this.perspective.createBatch()
-      batchCreatedHere = true;
+
+    // With a caller's batch, the caller commits; take a snapshot so a later
+    // save() in the same batch updates instead of creating again (two
+    // competing "title" values).
+    if (batchId) {
+      await this.createIn(batchId);
+      this.takeSnapshot();
+      return;
     }
 
+    // Otherwise the create gets its own batch, discarded if any step fails.
+    await Ad4mModel.transaction(this.perspective, ({ batchId }) => this.createIn(batchId));
+    // The record now exists: snapshot first, so if the re-read below fails a
+    // retried save() updates instead of creating a second copy.
+    this.takeSnapshot();
+    await this.getData();
+  }
+
+  /** Stage the writes that create this instance in `batchId`. */
+  private async createIn(batchId: string) {
     const metadata = (this.constructor as typeof Ad4mModel).getModelMetadata();
 
     // Track properties resolved through expression_create — a signed literal
@@ -2251,19 +2265,6 @@ export class Ad4mModel {
       }
     }
     await this.sendWrites(writes, batchId);
-
-    // If we got a batchId passed in, we let the caller decide when to commit.
-    // We can't call getData() since the instance won't exist in the perspective
-    // until the batch is committed.
-    if (batchCreatedHere) {
-      await this.perspective.commitBatch(batchId)
-      await this.getData();
-    } else {
-      // Take a snapshot so that a subsequent save() within the same batch
-      // routes through the UPDATE path instead of CREATE, avoiding duplicate
-      // links (e.g. two competing "title" values).
-      this.takeSnapshot();
-    }
   }
 
   /** Create on a call-backed class (see {@link callBacked}): one validated
