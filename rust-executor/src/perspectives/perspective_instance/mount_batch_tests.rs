@@ -301,8 +301,8 @@ async fn repeated_address_with_empty_provenance(empty_author: bool) {
         );
         assert_eq!(
             p.sparql_store.mount_written(&lang).unwrap().len(),
-            links.len() + 1,
-            "only record links and the version link remain owned"
+            links.len(),
+            "only visible record links remain owned"
         );
         for link in &mut links {
             let is_flag = link.data.predicate.as_deref() == Some("rdf://type");
