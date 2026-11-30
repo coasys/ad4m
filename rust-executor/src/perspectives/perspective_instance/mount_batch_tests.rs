@@ -215,10 +215,96 @@ async fn mount_snapshot_repeated_addresses_see_preceding_writes() {
     );
 }
 
-#[test]
-fn mount_batch_store_read_matches_single_source_metadata() {
-    use crate::perspectives::sparql_store::SparqlStore;
-    let store = SparqlStore::new(None).unwrap();
+#[tokio::test]
+async fn mount_resync_with_non_iri_source_matches_deltas() {
+    let lang = load_mount_test_language().await;
+    let project = format!("{lang}://project");
+    let author = "mounttest://user/original";
+    let timestamp = "2026-11-20T10:00:00.000Z";
+    interact(
+        &project,
+        "setProvenance",
+        json!({"author": author, "timestamp": timestamp}),
+    )
+    .await
+    .unwrap();
+    // Mount empty first so the reference mirror can be seeded entirely
+    // through the per-record path, including the non-numeric port ID.
+    let (mut batched, _) = mounted(&lang).await;
+    let (mut reference, _) = mounted(&lang).await;
+    let entries = |title: &str| -> Vec<MountEntry> {
+        ["one", "string:xyz", "two"]
+            .into_iter()
+            .map(|address| MountEntry {
+                r#class: "MountThing".to_string(),
+                address: address.to_string(),
+                data: json!({"title": title, "tags": ["b", "a"]}),
+                author: Some(author.to_string()),
+                timestamp: Some(timestamp.to_string()),
+            })
+            .collect()
+    };
+    assert!(oxigraph::model::NamedNode::new(format!("{lang}://string:xyz")).is_err());
+    for p in [&mut batched, &mut reference] {
+        crate::perspectives::unregister_mount(&lang, &p.uuid);
+        let generation = p.active_mount_generation(&lang).await.unwrap();
+        p.apply_mount_delta(
+            &lang,
+            &MountDelta {
+                changed: entries("old"),
+                ..Default::default()
+            },
+            generation,
+            next_mount_seq(),
+        )
+        .await
+        .unwrap();
+    }
+    let changed = entries("new");
+    for entry in &changed {
+        interact(
+            &project,
+            "outsideChange",
+            json!({"address": entry.address, "data": entry.data}),
+        )
+        .await
+        .unwrap();
+    }
+    let actual = batched
+        .sync_mount(&lang)
+        .await
+        .expect("one non-IRI source must not fail the snapshot");
+    let generation = reference.active_mount_generation(&lang).await.unwrap();
+    let expected = reference
+        .apply_mount_delta(
+            &lang,
+            &MountDelta {
+                changed,
+                ..Default::default()
+            },
+            generation,
+            next_mount_seq(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(actual, expected);
+    assert!(actual.added > 0 && actual.removed > 0);
+    assert!(actual.skipped.is_empty());
+    assert_eq!(
+        canonical(lang_links(&batched, &lang).await),
+        canonical(lang_links(&reference, &lang).await)
+    );
+    assert_eq!(
+        batched.sparql_store.mount_written(&lang).unwrap(),
+        reference.sparql_store.mount_written(&lang).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn mount_batch_store_read_matches_get_links_metadata_and_visibility() {
+    let (perspective, _, _) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let store = &perspective.sparql_store;
     for source in ["mounttest://one", "mounttest://two", "other://unrelated"] {
         for (i, target) in [
             "literal:string:hello%20world",
@@ -250,6 +336,42 @@ fn mount_batch_store_read_matches_single_source_metadata() {
                 .unwrap();
         }
     }
+    // These are stored but the index reader excludes empty required metadata.
+    // A removed link, and legacy links without proof/wire-target annotations,
+    // must also have the same visibility and decoration through both readers.
+    for (author, timestamp, target) in [
+        ("", "2026-11-20T10:00:00.000Z", "test://empty-author"),
+        ("did:key:author", "", "test://empty-timestamp"),
+        (
+            "did:key:author",
+            "2026-11-20T10:00:00.000Z",
+            "test://removed",
+        ),
+        (
+            "did:key:author",
+            "2026-11-20T10:00:00.000Z",
+            "literal:string:hello world",
+        ),
+    ] {
+        let link = LinkExpression {
+            author: author.to_string(),
+            timestamp: timestamp.to_string(),
+            data: Link {
+                source: "mounttest://one".to_string(),
+                predicate: None,
+                target: target.to_string(),
+            },
+            proof: ExpressionProof::default(),
+            status: Some(LinkStatus::Local),
+        };
+        store.add_link(&link).unwrap();
+        if target == "test://removed" {
+            store.remove_link(&link).unwrap();
+        } else if target == "literal:string:hello world" {
+            store.remove_proof_valid_annotation(&link).unwrap();
+            store.remove_wire_target_annotation(&link).unwrap();
+        }
+    }
     let sources: Vec<_> = [
         "mounttest://one",
         "mounttest://two",
@@ -263,17 +385,16 @@ fn mount_batch_store_read_matches_single_source_metadata() {
         .query_links_by_sources(&EvalStop::none(), &sources)
         .unwrap();
     for source in &sources {
-        let expected = store
-            .query_links(
-                &EvalStop::none(),
-                Some(source),
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
+        let expected = perspective
+            .get_links(&LinkQuery {
+                source: Some(source.clone()),
+                ..Default::default()
+            })
+            .await
             .unwrap();
+        assert!(expected.iter().all(|l| !l.author.is_empty()
+            && !l.timestamp.is_empty()
+            && l.data.target != "test://removed"));
         assert_eq!(
             canonical(batch.get(source).cloned().unwrap_or_default()),
             canonical(expected)
@@ -288,4 +409,51 @@ fn mount_batch_store_read_matches_single_source_metadata() {
         .unwrap()
         .is_empty());
     assert_eq!(store.link_source_reads().len(), before);
+}
+
+#[test]
+fn mount_batch_store_read_accepts_unchecked_source_ids() {
+    use crate::perspectives::sparql_store::SparqlStore;
+    let store = SparqlStore::new(None).unwrap();
+    let sources: Vec<String> = [
+        "mounttest://valid",
+        "literal://string:xyz",
+        "mounttest://has spaces\"<>",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    for source in &sources {
+        store
+            .add_link(&LinkExpression {
+                author: "did:key:author".to_string(),
+                timestamp: "2026-11-20T10:00:00.000Z".to_string(),
+                data: Link {
+                    source: source.clone(),
+                    predicate: Some("test://value".to_string()),
+                    target: "literal:string:hello".to_string(),
+                },
+                proof: ExpressionProof::default(),
+                status: Some(LinkStatus::Local),
+            })
+            .unwrap();
+    }
+    let mut requested = sources.clone();
+    requested.push(sources[1].clone());
+    let batch = store
+        .query_links_by_sources(&EvalStop::none(), &requested)
+        .unwrap();
+    assert_eq!(batch.len(), sources.len());
+    assert_eq!(
+        store.link_source_reads(),
+        sources.iter().map(|s| vec![s.clone()]).collect::<Vec<_>>(),
+        "batch valid IDs once and fall back once per distinct unchecked ID"
+    );
+    for source in &sources {
+        let expected = store
+            .get_links_by_source(&EvalStop::none(), source)
+            .unwrap();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(canonical(batch[source].clone()), canonical(expected));
+    }
 }
