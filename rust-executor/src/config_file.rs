@@ -10,9 +10,11 @@
 //!  AD4M_*_FILE, AD4M_SMTP_PASSWORD ─> ExecutorSecrets ──────┘
 //! ```
 //!
-//! The file holds no secret values, only paths to them: an inline
-//! `admin_credential` or `smtp_config.password` fails the parse, and so does
-//! any other key this module does not know. That check lives in
+//! The file holds no secret of the executor's own, only paths to them: an
+//! inline `admin_credential` or `smtp_config.password` fails the parse, and so
+//! does any other key this module does not know. (A TURN credential in
+//! `sfu_ice_servers` is inline: `sfu.getConfig` hands it to every member who
+//! calls through this executor.) That check lives in
 //! [`ExecutorConfigFile::parse`], not on the types: the launcher reads its
 //! `launcher-state.json` through [`MultiUserSettings`] and [`TlsSettings`]
 //! too, and must keep reading a file a later launcher added keys to.
@@ -26,6 +28,7 @@ use crate::ai_service::endpoints::config::{
 };
 use crate::config::{Ad4mConfig, SmtpConfig, TlsConfig, DEFAULT_PORT};
 use crate::secret::Secret;
+use crate::sfu::IceServer;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
@@ -179,6 +182,26 @@ pub struct MultiUserSettings<Smtp = SmtpSettings> {
     pub tls_config: Option<TlsSettings>,
 }
 
+/// The JSON array `--sfu-ice-servers` / `AD4M_SFU_ICE_SERVERS` takes: the
+/// file's `sfu_ice_servers`, with the file's refusal of unknown keys and blank
+/// strings. No error quotes a value, which may be a credential.
+pub fn parse_ice_servers(json: &str) -> Result<Vec<IceServer>, String> {
+    let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    if let Some(key) = first_blank_string(&value, "") {
+        return Err(format!("`{key}` is empty or only whitespace"));
+    }
+    let mut unknown = None;
+    let servers = serde_ignored::deserialize(value, |path| {
+        unknown.get_or_insert_with(|| key_path(&path));
+    })
+    // serde's own message quotes the value it refused.
+    .map_err(|_| "not a JSON array of {urls, username?, credential?} objects".to_string())?;
+    match unknown {
+        Some(key) => Err(format!("unknown key `{key}`")),
+        None => Ok(servers),
+    }
+}
+
 /// The config file. Every key is optional; an unset key keeps the
 /// executor's default.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -226,6 +249,10 @@ pub struct ExecutorConfigFile {
     /// address. Unset: no probe.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sfu_stun_server: Option<String>,
+    /// ICE servers (STUN and TURN) callers get from `sfu.getConfig`, for mesh
+    /// and SFU calls. Unset: none, and the SDK uses public STUN.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sfu_ice_servers: Option<Vec<IceServer>>,
     /// `identity.storeUrl` and `identity.storeKeys`: the identity store the agent language
     /// reaches and the keys its heads must be signed by.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -568,6 +595,7 @@ impl ExecutorConfigFile {
             sfu_udp_port: self.sfu_udp_port,
             sfu_public_addr: self.sfu_public_addr.clone(),
             sfu_stun_server: self.sfu_stun_server.clone(),
+            sfu_ice_servers: self.sfu_ice_servers.clone(),
             identity_store_url: self.identity.as_ref().and_then(|i| i.store_url.clone()),
             identity_store_keys: self.identity.as_ref().and_then(|i| i.store_keys.clone()),
             identity_allow_private_src: self.identity.as_ref().and_then(|i| i.allow_private_src),
@@ -658,6 +686,57 @@ mod tests {
             .unwrap();
         assert_eq!(unset.sfu_udp_port, None);
         assert_eq!(unset.sfu_public_addr, None);
+    }
+
+    /// `sfu_ice_servers` reaches the executor's config; a misspelt key inside a
+    /// server entry is refused like any other, and so is a blank value.
+    #[test]
+    fn sfu_ice_servers_reach_the_executor_config() {
+        let file = parse(
+            r#"{"sfu_ice_servers": [
+                {"urls": ["stun:stun.example.org:3478"]},
+                {"urls": ["turn:turn.example.org:3478", "turns:turn.example.org:5349"],
+                 "username": "caller", "credential": "turn-secret"}]}"#,
+        )
+        .unwrap();
+        let config = file.to_ad4m_config(&ExecutorSecrets::default()).unwrap();
+        assert_eq!(
+            config.sfu_ice_servers,
+            Some(vec![
+                IceServer {
+                    urls: vec!["stun:stun.example.org:3478".into()],
+                    username: None,
+                    credential: None,
+                },
+                IceServer {
+                    urls: vec![
+                        "turn:turn.example.org:3478".into(),
+                        "turns:turn.example.org:5349".into(),
+                    ],
+                    username: Some("caller".into()),
+                    credential: Some("turn-secret".into()),
+                },
+            ])
+        );
+        assert_eq!(
+            parse("{}")
+                .unwrap()
+                .to_ad4m_config(&ExecutorSecrets::default())
+                .unwrap()
+                .sfu_ice_servers,
+            None
+        );
+
+        let misspelt = parse(r#"{"sfu_ice_servers": [{"urls": ["turn:t"], "credentail": "c"}]}"#);
+        assert!(
+            matches!(misspelt, Err(ConfigFileError::UnknownKey { ref key, .. }) if key.contains("credentail")),
+            "{misspelt:?}"
+        );
+        let blank = parse(r#"{"sfu_ice_servers": [{"urls": [" "]}]}"#);
+        assert!(
+            matches!(blank, Err(ConfigFileError::EmptyValue { .. })),
+            "{blank:?}"
+        );
     }
 
     /// The AI keys reach the executor config; a key itself has no place in the file.

@@ -9,10 +9,11 @@
 //! Of the creator's validly signed config links the newest wins; anyone
 //! else's are ignored. A new write removes the creator's earlier ones.
 //!
-//! Nothing else of `SfuConfig` is stored here. Which nodes run an SFU and
-//! how big they are is executor config (`SfuService::get_config` adds it),
-//! and ICE credentials never go into a link every member syncs. A link an
-//! older build wrote with those fields is read for its policy only.
+//! Nothing else of `SfuConfig` is stored here. Which nodes run an SFU, how
+//! big they are and which ICE servers callers use is executor config
+//! (`SfuService::get_config` adds it): ICE credentials never go into a link
+//! every member syncs. A link that carries those fields is read for its
+//! policy only.
 
 use deno_core::error::AnyError;
 use lazy_static::lazy_static;
