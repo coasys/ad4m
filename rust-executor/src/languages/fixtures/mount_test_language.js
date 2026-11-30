@@ -84,7 +84,7 @@ export function interactions(address) {
       { label: "Who", name: "who", parameters: [],
         execute: async () => agentDid() },
       { label: "Reset", name: "reset", parameters: [],
-        execute: async () => { records.clear(); expressions.clear(); calls.length = 0; counter = 0; return true; } },
+        execute: async () => { records.clear(); expressions.clear(); calls.length = 0; agents.length = 0; counter = 0; return true; } },
       { label: "Address", name: "address", parameters: [],
         execute: async () => languageAddress() },
       // Change the version mountShapes() reports (tests re-install on version change).
