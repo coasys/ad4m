@@ -48,7 +48,7 @@ use crate::languages::mount_types::{
 };
 use crate::languages::LanguageController;
 use crate::perspectives::model_query::utils::literal_target;
-use crate::perspectives::sparql_store::EvalStop;
+use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
 use crate::perspectives::{register_mount, unregister_mount};
 use crate::types::{DecoratedLinkExpression, Link, LinkExpression, LinkMutations, LinkQuery};
 
@@ -1208,10 +1208,14 @@ impl PerspectiveInstance {
             .collect();
 
         current.retain(|l| written.contains(l));
-        // The per-record get_links path chooses the oldest copy of a
-        // wanted triple. Preserve that order for batched reads too.
-        current.sort_by_key(|l| {
-            chrono::DateTime::parse_from_rfc3339(&l.timestamp).unwrap_or_default()
+        // Keep the oldest copy, breaking ties independently of the reader's
+        // row order so snapshots and deltas retain the same provenance.
+        current.sort_by_cached_key(|l| {
+            (
+                chrono::DateTime::parse_from_rfc3339(&l.timestamp).unwrap_or_default(),
+                l.author.clone(),
+                SparqlStore::reifier_of(&LinkExpression::from(l.clone())),
+            )
         });
         pause(lang_address, MountPoint::EntryRead).await;
 

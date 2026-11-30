@@ -687,7 +687,8 @@ export class PerspectiveProxy {
 
     /**
      * Re-read the mounted language's snapshot and apply the diff.
-     * Returns how many links the sync added and removed.
+     * Returns how many links the sync added and removed. Duplicate owned
+     * triples keep the oldest copy, then the least author and reifier on ties.
      */
     async syncMount(languageAddress: string): Promise<MountSyncReport> {
         return await this.#client.syncMount(this.#handle.uuid, languageAddress);
