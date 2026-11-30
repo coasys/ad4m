@@ -62,6 +62,11 @@ pub enum ConfigFileError {
         path: PathBuf,
         key: String,
     },
+    /// `sfu_ice_servers` has the wrong shape. serde's message would quote the
+    /// value, which may hold a TURN credential, so this one names only the key.
+    IceServersShape {
+        path: PathBuf,
+    },
     /// A string value that is empty or only whitespace.
     EmptyValue {
         path: PathBuf,
@@ -85,6 +90,12 @@ impl fmt::Display for ConfigFileError {
             Self::InlineSecret { path, message } => {
                 write!(f, "invalid config file {}: {}", path.display(), message)
             }
+            Self::IceServersShape { path } => write!(
+                f,
+                "invalid config file {}: `sfu_ice_servers` is {}",
+                path.display(),
+                ICE_SERVERS_SHAPE
+            ),
             Self::SecretFileMode { path, mode } => write!(
                 f,
                 "secret file {} has mode {:04o}; it must not be readable by group or others \
@@ -139,6 +150,9 @@ impl ConfigFileError {
                 path: file.to_path_buf(),
                 key,
             },
+            Self::IceServersShape { .. } => Self::IceServersShape {
+                path: file.to_path_buf(),
+            },
             Self::EmptyValue { key, .. } => Self::EmptyValue {
                 path: file.to_path_buf(),
                 key,
@@ -182,6 +196,9 @@ pub struct MultiUserSettings<Smtp = SmtpSettings> {
     pub tls_config: Option<TlsSettings>,
 }
 
+/// What `sfu_ice_servers` must be, for errors that may not quote its value.
+const ICE_SERVERS_SHAPE: &str = "not a JSON array of {urls, username?, credential?} objects";
+
 /// The JSON array `--sfu-ice-servers` / `AD4M_SFU_ICE_SERVERS` takes: the
 /// file's `sfu_ice_servers`, with the file's refusal of unknown keys and blank
 /// strings. No error quotes a value, which may be a credential.
@@ -195,7 +212,7 @@ pub fn parse_ice_servers(json: &str) -> Result<Vec<IceServer>, String> {
         unknown.get_or_insert_with(|| key_path(&path));
     })
     // serde's own message quotes the value it refused.
-    .map_err(|_| "not a JSON array of {urls, username?, credential?} objects".to_string())?;
+    .map_err(|_| ICE_SERVERS_SHAPE.to_string())?;
     match unknown {
         Some(key) => Err(format!("unknown key `{key}`")),
         None => Ok(servers),
@@ -513,11 +530,20 @@ impl ExecutorConfigFile {
             });
         }
         let blank = first_blank_string(&json, "");
+        // serde's shape error quotes the value; for ICE servers that may be a credential.
+        let ice_servers_misshaped = json
+            .get("sfu_ice_servers")
+            .is_some_and(|servers| Option::<Vec<IceServer>>::deserialize(servers).is_err());
         let mut unknown = None;
         let file = serde_ignored::deserialize(json, |path| {
             unknown.get_or_insert_with(|| key_path(&path));
         })
-        .map_err(unlocated)?;
+        .map_err(|error| match ice_servers_misshaped {
+            true => ConfigFileError::IceServersShape {
+                path: PathBuf::new(),
+            },
+            false => unlocated(error),
+        })?;
         if let Some(key) = unknown {
             return Err(ConfigFileError::UnknownKey {
                 path: PathBuf::new(),
@@ -737,6 +763,20 @@ mod tests {
             matches!(blank, Err(ConfigFileError::EmptyValue { .. })),
             "{blank:?}"
         );
+
+        // The array quoted by mistake: the error names the key, never the credential.
+        let quoted = parse(
+            r#"{"sfu_ice_servers": "[{\"urls\":[\"turn:t\"],\"credential\":\"turn-secret\"}]"}"#,
+        )
+        .unwrap_err()
+        .at(Path::new("/etc/ad4m.json"));
+        assert!(
+            matches!(quoted, ConfigFileError::IceServersShape { .. }),
+            "{quoted:?}"
+        );
+        let shown = format!("{quoted} {quoted:?}");
+        assert!(shown.contains("sfu_ice_servers"), "{shown}");
+        assert!(!shown.contains("turn-secret"), "{shown}");
     }
 
     /// The AI keys reach the executor config; a key itself has no place in the file.

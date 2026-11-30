@@ -1188,6 +1188,16 @@ pub(crate) mod tests {
             assert!(error.contains("AD4M_SFU_ICE_SERVERS"), "{error}");
             assert!(!error.contains("turn-secret"), "{error}");
         }
+
+        // The same quoted array in the config file: the start error names the key only.
+        let dir = scratch_dir("ice-servers");
+        let quoted = serde_json::json!({ "sfu_ice_servers": json }).to_string();
+        let config = write_config(&dir, &quoted);
+        let error = resolve(&["--config", &config], &[]).err().expect("refused");
+        let error = format!("{error:#}");
+        assert!(error.contains("sfu_ice_servers"), "{error}");
+        assert!(!error.contains("turn-secret"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
