@@ -173,8 +173,9 @@ A triggered `rpc.slow` also carries `sparql_ms` and `sparql_n`: the time and the
 SPARQL queries (`SparqlStore::query_async`) the call awaited, reported as the `sparql` phase
 of `call_diag::phase`. They say whether a slow model call spent its time in the store. The
 text of each query is not in `rpc.slow`; turn on the `query_timing` target at debug
-(`RUST_LOG=…,query_timing=debug`, or `runtime.setLogFilter`) to log every store query and model
-query with its time and its text. That text holds ids and `where` values, so it is for a
+(`RUST_LOG=…,query_timing=debug`, or `runtime.setLogFilter`) to log every store query
+(`event=store.query`, with its time and its text) and every model query (`event=model.query`,
+time and class only). That text holds ids and `where` values, so it is for a
 developer's machine or a short, deliberate window, not a standing setting.
 
 Raw field limits in UTF-8 bytes: shape 2048, classes 512, perspective 128. Truncated

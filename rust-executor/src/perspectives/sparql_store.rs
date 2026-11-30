@@ -325,12 +325,15 @@ fn timed<T>(text: &str, run: impl FnOnce() -> Result<T, Error>) -> Result<T, Err
         log::log_enabled!(target: "query_timing", log::Level::Debug).then(std::time::Instant::now);
     let result = run();
     if let Some(started) = started {
-        log::debug!(
-            target: "query_timing",
-            "store {}ms len={} q={}",
-            started.elapsed().as_millis(),
-            text.len(),
-            one_line(text)
+        crate::call_diag::emit(
+            log::Level::Debug,
+            "query_timing",
+            "store.query",
+            &[
+                ("ms", started.elapsed().as_millis().to_string()),
+                ("len", text.len().to_string()),
+                ("q", one_line(text)),
+            ],
         );
     }
     result
