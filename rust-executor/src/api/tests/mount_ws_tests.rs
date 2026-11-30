@@ -107,49 +107,44 @@ fn a_mount_and_a_sync_get_the_long_timeout() {
     }
 }
 
-/// `perspective.mount` runs as its caller, who must be the perspective's single owner (#1775):
-/// a perspective owned by main + Alice or Bob + Alice mounts nothing, whoever asks, and
-/// another agent cannot mount Alice's perspective as her.
+/// `perspective.mount` runs as its caller, who must own the perspective
+/// (hook H1; design step 8: any owner, several owners share one mirror). An
+/// app acting as the main agent cannot mount Alice's perspective; Alice can
+/// mount one she owns together with Bob.
 #[tokio::test]
-async fn a_mount_needs_the_caller_to_be_the_single_owner() {
+async fn a_mount_needs_the_caller_to_be_an_owner() {
     let lang = load_mount_test_language().await;
-    let alice_did = crate::test_utils::create_test_user("alicesingleowner@mount.test");
+    let alice_did = crate::test_utils::create_test_user("aliceanowner@mount.test");
     let alice = alice_did.as_str();
-    let bob = "did:key:z6MkBobSingleOwner";
-    let main_did =
-        crate::agent::did_for_context(&crate::agent::AgentContext::main_agent()).unwrap();
+    let bob_did = crate::test_utils::create_test_user("bobanowner@mount.test");
     let as_alice = || RequestContext::user_for_test(alice, update_everywhere());
-    let as_bob = || RequestContext::user_for_test(bob, update_everywhere());
     let as_main = || RequestContext::app_for_test(update_everywhere());
-    let cases: Vec<(Vec<String>, Vec<(&str, RequestContext)>)> = vec![
-        (
-            vec![main_did.clone(), alice.to_string()],
-            vec![("alice", as_alice()), ("main", as_main())],
-        ),
-        (
-            vec![bob.to_string(), alice.to_string()],
-            vec![("alice", as_alice()), ("bob", as_bob())],
-        ),
-        (vec![alice.to_string()], vec![("main", as_main())]),
-    ];
-    for (owners, callers) in cases {
-        for (who, ctx) in callers {
-            let p = registered_perspective(&[]).await;
-            let perspective = crate::perspectives::get_perspective(&p.0).unwrap();
-            for owner in &owners {
-                perspective.persisted.update(|h| h.add_owner(owner)).await;
-            }
-            let params = json!({ "uuid": p.0, "languageAddress": lang });
-            let result = call_as(ctx, "perspective.mount", params).await;
-            let mounts = perspective.mounts().await.unwrap();
-            crate::perspectives::unregister_mount(&lang, &p.0);
-            assert!(
-                result.is_err(),
-                "owners {owners:?}: {who}'s mount went through"
-            );
-            assert!(mounts.is_empty(), "owners {owners:?}, caller {who}");
-        }
+
+    let p = registered_perspective(&[]).await;
+    let perspective = crate::perspectives::get_perspective(&p.0).unwrap();
+    perspective.persisted.update(|h| h.add_owner(alice)).await;
+    let params = json!({ "uuid": p.0, "languageAddress": lang });
+    let refused = call_as(as_main(), "perspective.mount", params).await;
+    assert!(
+        refused.is_err(),
+        "the main agent mounted Alice's perspective"
+    );
+    assert!(perspective.mounts().await.unwrap().is_empty());
+
+    let shared = registered_perspective(&[]).await;
+    let perspective = crate::perspectives::get_perspective(&shared.0).unwrap();
+    for owner in [alice, bob_did.as_str()] {
+        perspective.persisted.update(|h| h.add_owner(owner)).await;
     }
+    let params = json!({ "uuid": shared.0, "languageAddress": lang, "purpose": "things" });
+    call_as(as_alice(), "perspective.mount", params)
+        .await
+        .unwrap();
+    let list = perspective.mount_list().await.unwrap();
+    crate::perspectives::unregister_mount(&lang, &shared.0);
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0].purpose, "things");
+    assert_eq!(list[0].author, alice_did);
 }
 
 /// Finding 4: `perspective.unmount` goes through the same gate as
