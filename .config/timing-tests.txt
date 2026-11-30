@@ -29,3 +29,9 @@ perspectives::auto_processor::event_driven_tests::with_no_model_the_watch_loop_s
 api::tests::connection_tests::a_slow_rpc_logs_one_warning_with_its_timings
 # A lock held 1.2 s past the 1 s slow-broadcast bound.
 perspectives::perspective_instance::broadcast_diag_tests::a_slow_broadcast_logs_its_phases_and_names_the_largest
+# Two waits spend one budget: elapsed at least the budget and under 1.4 times it.
+perspectives::perspective_instance::tests::test_model_query_include_waits_share_one_budget
+# Fewer than 300 signal-loop iterations over a fixed period.
+holochain_service::tests::test_signal_loop_performance
+# Reads to one language overlap: a read under 500 ms beside a slow call, ten reads under 1 s.
+languages::call_deadline_tests::reads_to_one_language_overlap
