@@ -42,6 +42,7 @@ export class Call {
   /**
    * `clients` names the participants beyond one per user: `user:client`, another
    * client of that user (a second tab, a phone), sending its own tone.
+   * `runsHolds` says whether `holds` waits out its period (helpers/sfu/e2e/sets.ts).
    */
   constructor(
     private world: World,
@@ -50,6 +51,7 @@ export class Call {
     private onStart: (participant: Participant) => void = () => {},
     private video: Size | null = CAMERA,
     clients: string[] = [],
+    private runsHolds: () => boolean = () => true,
   ) {
     // Every participant the call may ever hold gets its tone up front, so receivers can name them all.
     for (const [index, name] of [...Object.keys(world.users), ...clients].entries()) this.tones.set(name, toneFor(index));
@@ -187,8 +189,17 @@ export class Call {
     throw new Error(`${label}: not true — ${shown}`);
   }
 
-  /** `check` stays true for all of `durationMs`: the first problem fails it. */
+  /**
+   * `check` stays true for all of `durationMs`: the first problem fails it.
+   * Where holds do not run (the PR set), `check` must hold once, now.
+   */
   async holds(check: Check, durationMs: number, label: string): Promise<void> {
+    if (!this.runsHolds()) {
+      const problems = check(await this.snapshots(), true);
+      if (problems.length) throw new Error(`${label}: broke — ${problems.slice(0, 12).join("; ")}`);
+      console.log(`[${this.room}] hold of ${durationMs} ms skipped (${label}): checked once; the timing set runs it`);
+      return;
+    }
     const until = Date.now() + durationMs;
     while (Date.now() < until) {
       const problems = check(await this.snapshots(), true);
