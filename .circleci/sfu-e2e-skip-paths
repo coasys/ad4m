@@ -29,6 +29,7 @@ docker-entrypoint.sh
 setVersion.js
 .npmignore
 .config/nextest.toml
+.config/timing-tests.txt
 
 # Top-level Markdown and licence files.
 *.md

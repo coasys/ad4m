@@ -40,6 +40,10 @@ references:
 # integration-tests-mcp and integration-tests-email-verification run on dev pushes only. On
 # dev, a red run of these three opens the GitHub issue "dev red: <job>"
 # (.circleci/scripts/dev-red.sh).
+# A test whose pass depends on wall-clock time runs in the nightly only, with its production
+# values: the Rust ones on .config/timing-tests.txt in rust-tests-timing, the sfu-e2e
+# scenarios of the `timing` set in integration-tests-sfu-e2e-timing. A red run of either
+# opens its "dev red: <job>" issue too.
 # No CI runs on a draft PR: every job of the PR pipeline starts with a gate and halts green
 # at once (.circleci/scripts/should-run-heavy.sh). The light jobs (build, clippy, fmt,
 # js-unit-tests, plugin-ad4m-tests, deploy-scripts, publish-executor) use `draft_gate`: they
@@ -624,6 +628,26 @@ commands:
             rm -rf dapp/dist
             tar -xf "$src"
 
+  install_nextest:
+    description: >-
+      cargo-nextest 0.9.152 on PATH: a pinned release, checked against its SHA-256, kept
+      in the runner's workdir (not the shared ~/.cargo/bin)
+    steps:
+      - run:
+          name: Install cargo-nextest 0.9.152
+          command: |
+            set -euo pipefail
+            bin="$PWD/target/nextest-bin"
+            if ! "$bin/cargo-nextest" nextest --version 2>/dev/null | grep -q '^cargo-nextest 0.9.152 '; then
+              dir=$(mktemp -d)
+              curl -fsSL -o "$dir/nextest.tar.gz" https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz
+              echo "d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a  $dir/nextest.tar.gz" | sha256sum -c -
+              mkdir -p "$bin"
+              tar -xzf "$dir/nextest.tar.gz" -C "$bin"
+              rm -rf "$dir"
+            fi
+            echo "export PATH=\"$bin:\$PATH\"" >> "$BASH_ENV"
+
 jobs:
   build:
     machine: true
@@ -917,8 +941,9 @@ jobs:
   # same process. Both use --release and the default features in rust-executor/, so the
   # serial run reuses the test binaries nextest built. It runs when nextest failed too, and
   # the job fails if either run failed. The JUnit report of the nextest run gives per-test
-  # times in the job's Tests tab. nextest is a pinned release, checked against its SHA-256,
-  # kept in the runner's workdir (not the shared ~/.cargo/bin).
+  # times in the job's Tests tab. Neither run takes the tests that depend on wall-clock time
+  # (.config/timing-tests.txt): rust-tests-timing runs them in the nightly. The PR filter is
+  # `not (<list>)` and the nightly's is `<list>`, so every test runs in one of the two.
   rust-tests:
     machine: true
     resource_class: coasys/marvin
@@ -932,37 +957,57 @@ jobs:
           # The WASM language the runtime's ordering tests load; without the bundle they skip.
           name: Build test WASM language
           command: bash tests/rust-languages/build.sh && test -f tests/rust-languages/test-wasm-language/build/bundle.js
-      - run:
-          name: Install cargo-nextest 0.9.152
-          command: |
-            set -euo pipefail
-            bin="$PWD/target/nextest-bin"
-            if ! "$bin/cargo-nextest" nextest --version 2>/dev/null | grep -q '^cargo-nextest 0.9.152 '; then
-              dir=$(mktemp -d)
-              curl -fsSL -o "$dir/nextest.tar.gz" https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz
-              echo "d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a  $dir/nextest.tar.gz" | sha256sum -c -
-              mkdir -p "$bin"
-              tar -xzf "$dir/nextest.tar.gz" -C "$bin"
-              rm -rf "$dir"
-            fi
-            echo "export PATH=\"$bin:\$PATH\"" >> "$BASH_ENV"
+      - install_nextest
       - run:
           # The report is removed first: the workdir keeps the last job's, and a run that
           # fails to compile writes none.
           name: rust-executor tests (nextest, profile ci)
           command: |
             rm -f target/nextest/ci/junit.xml
-            cd rust-executor && cargo nextest run --release --profile ci
+            cd rust-executor
+            cargo nextest run --release --profile ci -E "not ($(bash ../.circleci/scripts/timing-tests.sh filter))"
           no_output_timeout: 30m
       - run:
-          # Unit tests, the crate's integration tests and doc-tests, one at a time; the same
-          # command as the crate's `pnpm test` script.
+          # Unit tests, the crate's integration tests and doc-tests, one at a time; the
+          # crate's `pnpm test` script, without the timing tests.
           name: rust-executor tests
           when: always
-          command: cd rust-executor && cargo test --release -- --test-threads=1
+          command: |
+            set -euo pipefail
+            cd rust-executor
+            mapfile -t skip < <(bash ../.circleci/scripts/timing-tests.sh skip)
+            cargo test --release -- --test-threads=1 "${skip[@]}"
           no_output_timeout: 30m
       - store_test_results:
           path: target/nextest/ci/junit.xml
+
+  # The rust-executor tests that depend on wall-clock time (.config/timing-tests.txt: ratios
+  # of elapsed times, time budgets, counts over a fixed window, holds past a production
+  # bound), with their production values. Nightly against `dev`, in `nightly-llm-e2e`;
+  # rust-tests runs every other test, and the functional part of each of these as a test
+  # of its own. Same nextest profile as rust-tests. It builds its own compile inputs (the
+  # dapp and the Deno snapshot): that pipeline has no `build` job. A red run opens or
+  # comments the issue "dev red: rust-tests-timing" (dev_red_report).
+  rust-tests-timing:
+    machine: true
+    resource_class: coasys/marvin
+    steps:
+      - fix_workdir
+      - checkout
+      - setup_env
+      - build_adam
+      - install_nextest
+      - run:
+          name: rust-executor timing tests (nextest, profile ci)
+          command: |
+            rm -f target/nextest/ci/junit.xml
+            cd rust-executor
+            cargo nextest run --release --profile ci -E "$(bash ../.circleci/scripts/timing-tests.sh filter)"
+          no_output_timeout: 30m
+      - store_test_results:
+          path: target/nextest/ci/junit.xml
+      - dev_red_report:
+          workflow: nightly-llm-e2e
 
   # The Rust client: unit tests plus its real-executor integration test.
   # ad4m-executor comes from the build job's stash; AD4M_REQUIRE_EXECUTOR
@@ -1066,7 +1111,11 @@ jobs:
           destination: test-logs
 
   # SFU and mesh calls end to end through the SDK: managed users on one
-  # executor, local languages (no Holochain). About 4 minutes. E6 shapes the
+  # executor, local languages (no Holochain). `set` picks the scenarios
+  # (SFU_E2E_SET, tests/js/helpers/sfu/e2e/sets.ts): `pr` on PRs and dev pushes
+  # (every scenario not timed throughout, its holds skipped), `timing` in the
+  # nightly, as integration-tests-sfu-e2e-timing (every scenario with a timed
+  # part, in full). E6, a timing scenario, shapes the
   # loopback with `tc` for its own ports only (runners share the host), and
   # skips where passwordless sudo is missing.
   # On a PR it halts green only when every file the PR changes is on its skip list,
@@ -1077,15 +1126,30 @@ jobs:
   integration-tests-sfu-e2e:
     machine: true
     resource_class: coasys/marvin
+    parameters:
+      set:
+        type: enum
+        enum: [pr, timing, all]
+        default: pr
+      # The nightly pipeline has no `build` job, so its run builds the binaries.
+      build_binaries:
+        type: boolean
+        default: false
+      # The workflow the job runs in, for the "last green" of its dev red report.
+      workflow:
+        type: string
+        default: build-and-test
     steps:
       - setup_integration_test_environment:
           local: true
+          build_binaries: << parameters.build_binaries >>
           skip_list: .circleci/sfu-e2e-skip-paths
       - run:
-          name: Run SFU end-to-end tests (local languages, no Holochain)
+          name: Run SFU end-to-end tests, set << parameters.set >> (local languages, no Holochain)
           command: |
             mkdir -p "${TEST_ARTIFACTS:?}"
             set -o pipefail
+            export SFU_E2E_SET=<< parameters.set >>
             cd ./tests/js && pnpm run test-main-sfu-e2e 2>&1 | tee "$TEST_ARTIFACTS/mocha.log"
           no_output_timeout: 20m
       - store_artifacts:
@@ -1093,7 +1157,7 @@ jobs:
           path: test-artifacts
           destination: test-logs
       - dev_red_report:
-          workflow: build-and-test
+          workflow: << parameters.workflow >>
 
   # SFU and mesh calls in real Chromium, Firefox and WebKit, mixed, through the
   # SDK's browser build (tests/js/tests/sfu-browsers.test.ts). One executor,
@@ -1504,8 +1568,9 @@ jobs:
   # purpose (30s media/RTT, 35s TTL). That is a nightly measurement, not a
   # merge check, so this job is only in `nightly-llm-e2e`; the single-executor
   # calls run in `integration-tests-sfu-e2e` (every PR unless all its files are on the
-  # job's skip list, and every dev push). It builds its own binaries: that
-  # pipeline has no `build` job, and `build` deletes stashes older than 12 hours.
+  # job's skip list, and every dev push; its timing scenarios nightly). It builds its
+  # own binaries: that pipeline has no `build` job, and `build` deletes stashes older
+  # than 12 hours.
   integration-tests-sfu:
     machine: true
     resource_class: coasys/marvin
@@ -1985,10 +2050,11 @@ workflows:
   # Same resource class (Marvin). llm-e2e and coasys-spaces both prompt
   # staging's llama-server, which already holds the GPU, and neither loads
   # a model. llm-e2e's embeddings stay on Ollama (:11434). The agent harness
-  # uses its own mock LLM. feed-scale and agent-scale need no model. llm-e2e, the SFU wind
-  # tunnel, coasys-spaces, the agent harness, feed-scale and agent-scale start together
-  # and do not build on each other's result: one failing must not skip the
-  # others. Three API triggers fire this pipeline every night on one host.
+  # uses its own mock LLM. feed-scale, agent-scale and the timing tests need no model.
+  # llm-e2e, the SFU wind tunnel, the SFU browsers, coasys-spaces, the agent harness,
+  # feed-scale, agent-scale and the two timing jobs start together and do not build on
+  # each other's result: one failing must not skip the others. Three API triggers fire
+  # this pipeline every night on one host.
   # Each job has its own serial group, so a second trigger waits instead of
   # sharing ports, DIDs and the GPU with the first. llm-e2e and coasys-spaces
   # share one group (`nightly-llm`) so they do not run at once on that one slot.
@@ -2014,3 +2080,13 @@ workflows:
           serial-group: << pipeline.project.slug >>/nightly-feed-scale
       - agent-scale:
           serial-group: << pipeline.project.slug >>/nightly-agent-scale
+      # The timed parts the PR jobs rust-tests and integration-tests-sfu-e2e leave out.
+      # A red run opens or comments the GitHub issue "dev red: <job>" (dev_red_report).
+      - rust-tests-timing:
+          serial-group: << pipeline.project.slug >>/nightly-rust-tests-timing
+      - integration-tests-sfu-e2e:
+          name: integration-tests-sfu-e2e-timing
+          set: timing
+          build_binaries: true
+          workflow: nightly-llm-e2e
+          serial-group: << pipeline.project.slug >>/nightly-sfu-e2e-timing
