@@ -97,6 +97,23 @@ fn an_unknown_entry_version_is_ignored() {
 }
 
 #[test]
+fn a_mount_entry_requires_both_the_dna_source_and_mount_predicate() {
+    let mount = SharedMount::mount("files", "QmFiles", None, vec![]);
+    let link = mount.to_link().unwrap();
+    assert_eq!(SharedMount::from_link(&link), Some(mount));
+
+    let mut wrong_source = link.clone();
+    wrong_source.source = "ad4m://other".into();
+    assert_eq!(SharedMount::from_link(&wrong_source), None);
+
+    for predicate in [Some("ad4m://other".into()), None] {
+        let mut wrong_predicate = link.clone();
+        wrong_predicate.predicate = predicate;
+        assert_eq!(SharedMount::from_link(&wrong_predicate), None);
+    }
+}
+
+#[test]
 fn a_class_conflict_keeps_the_older_purpose_and_the_newer_falls_back() {
     let purposes = mounts_in_force(
         vec![
