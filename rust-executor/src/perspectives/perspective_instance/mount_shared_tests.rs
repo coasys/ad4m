@@ -301,6 +301,44 @@ async fn a_remote_unmount_empties_the_peers_mirror_and_shapes() {
     assert!(crate::perspectives::perspectives_for_mount(&lang).is_empty());
 }
 
+/// An empty snapshot leaves no mirror ledger entries. Reconcile must
+/// still find the active mount and stop routing deltas to it on unmount.
+#[tokio::test]
+async fn a_remote_unmount_deactivates_a_peer_with_an_empty_mirror() {
+    let lang = load_mount_test_language().await;
+    let (mut p1, _ctx) = mounted(&lang).await;
+    let before = shared_links(&p1).await;
+    let mut p2 = peer_with(before.clone()).await;
+    p2.reconcile_mounts().await;
+    assert!(p2.active_mount_generation(&lang).await.is_some());
+    assert!(p2.sparql_store.mounted_languages().unwrap().is_empty());
+    assert!(crate::perspectives::perspectives_for_mount(&lang).contains(&p2.uuid));
+
+    p1.unmount(&lang).await.unwrap();
+    let after = shared_links(&p1).await;
+    p2.persist_remote_diff(crate::types::PerspectiveDiff {
+        additions: after
+            .iter()
+            .filter(|link| !before.contains(link))
+            .cloned()
+            .collect(),
+        removals: before
+            .iter()
+            .filter(|link| !after.contains(link))
+            .cloned()
+            .collect(),
+    })
+    .unwrap();
+    assert!(p2.mounts().await.unwrap().is_empty());
+
+    p2.reconcile_mounts().await;
+    let active = p2.active_mount_generation(&lang).await.is_some();
+    let registered = crate::perspectives::perspectives_for_mount(&lang).contains(&p2.uuid);
+    crate::perspectives::unregister_mount(&lang, &p2.uuid);
+    assert!(!active, "an empty mirror left the peer's mount active");
+    assert!(!registered, "an empty mirror left the peer registered");
+}
+
 /// Finding 3: the unmount entry is written first, so reconcile never
 /// activates the language again, and a mirror link left behind (a cleanup
 /// that failed) is removed on the next run.
