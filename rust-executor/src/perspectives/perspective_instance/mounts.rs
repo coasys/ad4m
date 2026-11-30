@@ -49,6 +49,10 @@ use crate::perspectives::model_query::utils::literal_target;
 use crate::perspectives::{register_mount, unregister_mount};
 use crate::types::{DecoratedLinkExpression, Link, LinkExpression, LinkMutations, LinkQuery};
 
+#[cfg(test)]
+#[path = "mount_batch_tests.rs"]
+mod batch_tests;
+
 /// The interval between resync passes over a perspective's mounts
 /// (design §1.5: 15 s), in milliseconds. An `AtomicU64` so a test can
 /// shorten it through `set_mount_resync_interval_for_test`.

@@ -1312,6 +1312,9 @@ pub struct SparqlStore {
     /// go through the query log.
     #[cfg(test)]
     link_scans: Arc<std::sync::atomic::AtomicUsize>,
+    /// Test-only: source sets passed to link reads, shared across clones.
+    #[cfg(test)]
+    link_source_reads: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
 /// The SELECT behind [`SparqlStore::get_all_links`] and other link reads that
@@ -2072,6 +2075,8 @@ impl SparqlStore {
             query_rows: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
             link_scans: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            link_source_reads: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -2461,6 +2466,13 @@ impl SparqlStore {
         use std::ops::ControlFlow;
         #[cfg(test)]
         self.count_link_scan();
+        #[cfg(test)]
+        if let Some(source) = source {
+            self.link_source_reads
+                .lock()
+                .unwrap()
+                .push(vec![source.to_string()]);
+        }
         // Bail out early on the zero-page case: the closure below pushes first,
         // then checks `links.len() >= lim`, so without this guard `Some(0)`
         // would return one element instead of zero.
@@ -3532,6 +3544,12 @@ impl SparqlStore {
     #[cfg(test)]
     pub(crate) fn link_scans_run(&self) -> usize {
         self.link_scans.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test-only: source sets read by link queries, in call order.
+    #[cfg(test)]
+    pub(crate) fn link_source_reads(&self) -> Vec<Vec<String>> {
+        self.link_source_reads.lock().unwrap().clone()
     }
 
     #[cfg(test)]
