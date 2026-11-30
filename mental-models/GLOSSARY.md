@@ -42,7 +42,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Auto-processor** (`AutoProcessorConfig`, `auto_processor_supervisor`): An instance in a perspective that makes the executor run interpretation on new messages in a scope, with no caller. Example: "The auto-processor runs interpretation on each new message in the channel." [Auto-processor](perspectives/social-dna/interpretation/auto-processor.md)
 
-**Base** (`FlowInstance.subject`, `expression_address` in `create_subject`): The URI that an instance, an interpretation overlay or a flow instance is about. Write "base", or "base URI" where a type name needs it. Example: "A flow instance binds one flow to one base." [Flows](perspectives/social-dna/flows/README.md) — not: base expression
+**Base** (`FlowInstance.subject`, `expression_address` in `create_subject_raw`): The URI that an instance, an interpretation overlay or a flow instance is about. Write "base", or "base URI" where a type name needs it. Example: "A flow instance binds one flow to one base." [Flows](perspectives/social-dna/flows/README.md) — not: base expression
 
 **Batch** (`create_batch`, `commit_batch`, `batch_store`): A set of link changes in memory that the executor stores and commits as one perspective diff. Example: "The batch commits 40 link additions as one perspective diff." [Link write path](perspectives/links/write-path.md)
 
@@ -106,7 +106,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Installing (a language)** (`language_by_ref`, `install_language`, `install_language_from_address`): Getting a bundle by its address, checking its hash, saving it and loading it into a language isolate. Example: "Installing a language checks the bundle's hash against its address." [Installing languages](languages/runtime/installing/README.md)
 
-**Instance** (`create_subject`, `update_subject`, MCP `instance_*` tools): A base whose links match the shape of a subject class. The full name is subject instance. Example: "`instance_create` makes an instance of `Message`." [Subject classes](perspectives/social-dna/subject-classes.md)
+**Instance** (`perspective.mutate`, MCP `instance_*` tools): A base whose links match the shape of a subject class. The full name is subject instance. Example: "`instance_create` makes an instance of `Message`." [Subject classes](perspectives/social-dna/subject-classes.md)
 
 **Interpretation** (`run_interpretation`, `InterpretationRun`): An executor pass that sends a transcript and the perspective's subject classes to an LLM and writes what the LLM extracts as instances. Each run stores an `InterpretationRun` with the model, prompt version, time and sources. Example: "The interpretation run extracted three tasks from the call transcript." [Interpretation](perspectives/social-dna/interpretation/README.md)
 
