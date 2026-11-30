@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Tests for .circleci/scripts/paths-changed.sh. Scratch git repos (a bare one is
-# `origin`), no network. The skip list is the real one: read from
-# integration-tests-sfu-e2e's `skip_paths` default in .circleci/config.yml, so a
-# change to that list is tested here. About 6 seconds.
+# Tests for .circleci/scripts/paths-changed.sh and the real skip list,
+# .circleci/sfu-e2e-skip-paths: every entry matches a tracked file, and none
+# matches a file that tests/js/tests/sfu-e2e.test.ts imports (its relative-import
+# closure). Scratch git repos (a bare one is `origin`), no network, no
+# node_modules. About 10 seconds.
 # Run: bash .circleci/scripts/paths-changed.test.sh
 
 set -uo pipefail
@@ -11,6 +12,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT="$HERE/paths-changed.sh"
 HEAVY="$HERE/should-run-heavy.sh"
 CONFIG="$HERE/../config.yml"
+ROOT="$(cd "$HERE/../.." && pwd)"
+LIST="$ROOT/.circleci/sfu-e2e-skip-paths"
 FAILED=0
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -19,30 +22,106 @@ fail() { echo "  FAIL: $*"; FAILED=1; }
 
 # paths-changed.sh bounds its fetch with GNU `timeout` (not on stock macOS).
 if ! command -v timeout >/dev/null 2>&1; then
-  echo "skip: GNU timeout is not installed (macOS: brew install coreutils); paths-changed.sh needs it"
-  exit 0
+  echo "FAIL: GNU timeout is not installed (macOS: brew install coreutils); paths-changed.sh needs it"
+  exit 1
 fi
 
-# The `default: >-` block of `skip_paths:` under the job integration-tests-sfu-e2e.
+# The list's entries, as paths-changed.sh reads them.
 SKIP=()
-read -ra SKIP <<<"$(awk '
-  /^  integration-tests-sfu-e2e:$/ { job = 1; next }
-  job && /^  [^ ]/ { exit }
-  job && /^      skip_paths:$/ { param = 1; next }
-  param && /^        default: >-$/ { block = 1; next }
-  block && /^          [^ ]/ { printf "%s ", $0; next }
-  block { exit }
-' "$CONFIG")"
+while IFS= read -r entry; do SKIP+=("$entry"); done < <(grep -vE '^(#|$)' "$LIST")
 
 echo "paths-changed.sh"
 if [ "${#SKIP[@]}" -lt 10 ]; then
-  fail "read ${#SKIP[@]} skip_paths entries from $CONFIG (want the job's list): ${SKIP[*]}"
+  fail "read ${#SKIP[@]} entries from $LIST (want the job's list): ${SKIP[*]}"
 else
-  echo "  ok: ${#SKIP[@]} skip_paths entries from config.yml"
+  echo "  ok: ${#SKIP[@]} entries in sfu-e2e-skip-paths"
 fi
-# The job must hand that list to the script, unglobbed.
-grep -qF 'bash .circleci/scripts/paths-changed.sh << parameters.skip_paths >>' "$CONFIG" \
-  || fail "config.yml does not pass << parameters.skip_paths >> to paths-changed.sh"
+# The job must hand that list to the script.
+grep -qF 'skip_list: .circleci/sfu-e2e-skip-paths' "$CONFIG" \
+  || fail "config.yml does not give integration-tests-sfu-e2e the list .circleci/sfu-e2e-skip-paths"
+grep -qF 'bash .circleci/scripts/paths-changed.sh "<< parameters.skip_list >>"' "$CONFIG" \
+  || fail "config.yml does not pass << parameters.skip_list >> to paths-changed.sh"
+
+# Every entry matches at least one tracked file (a "!" entry: what it puts back).
+TRACKED="$(git -C "$ROOT" ls-files)" || { fail "git ls-files failed in $ROOT"; TRACKED=""; }
+unmatched=()
+for p in "${SKIP[@]}"; do
+  printf '%s\n' "${p#!}" > "$TMP/one-entry"
+  [ -n "$(bash "$SCRIPT" --skipped "$TMP/one-entry" <<<"$TRACKED")" ] || unmatched+=("$p")
+done
+if [ "${#unmatched[@]}" -gt 0 ]; then fail "entries that match no tracked file: ${unmatched[*]}"
+else echo "  ok: every entry matches a tracked file"; fi
+
+# The relative-import closure of the suite: every file it reaches through
+# `from "./..."`, `import("../...")`, `require("./...")` and `import "./..."`,
+# repo-relative. A .js specifier resolves to the .ts file beside it, as tsc does.
+# norm <path>: the path without . and .. segments.
+norm() {
+  local part out=()
+  local IFS=/
+  for part in $1; do
+    case "$part" in
+      "" | .) ;;
+      ..) [ "${#out[@]}" -gt 0 ] && unset 'out[-1]' ;;
+      *) out+=("$part") ;;
+    esac
+  done
+  echo "${out[*]}"
+}
+# resolve <importing file> <specifier>: the file it names, or nothing.
+resolve() {
+  local p c
+  p="$(norm "${1%/*}/$2")"
+  case "$p" in
+    *.js) set -- "${p%.js}.ts" "$p" ;;
+    *.*) set -- "$p" ;;
+    *) set -- "$p.ts" "$p.js" "$p/index.ts" "$p/index.js" ;;
+  esac
+  for c in "$@"; do [ -f "$ROOT/$c" ] && { echo "$c"; return; }; done
+}
+# closure <entry file>: prints the closure, one file per line; fails on an import
+# it cannot resolve.
+closure() {
+  local queue=("$1") f spec r rc=0
+  local -A seen=(["$1"]=1)
+  while [ "${#queue[@]}" -gt 0 ]; do
+    f="${queue[0]}"
+    queue=("${queue[@]:1}")
+    echo "$f"
+    case "$f" in *.ts | *.js | *.mjs | *.cjs | *.tsx) ;; *) continue ;; esac
+    while IFS= read -r spec; do
+      r="$(resolve "$f" "$spec")"
+      if [ -z "$r" ]; then echo "unresolved: $f imports $spec" >&2; rc=1; continue; fi
+      [ -n "${seen[$r]:-}" ] && continue
+      seen["$r"]=1
+      queue+=("$r")
+    done < <(grep -oE "(from|import|require)[[:space:]]*\(?[[:space:]]*[\"'][.][.]?/[^\"']+[\"']" "$ROOT/$f" \
+      | grep -oE "[\"'][.][.]?/[^\"']+" | cut -c2-)
+  done
+  return "$rc"
+}
+CLOSURE="$(closure tests/js/tests/sfu-e2e.test.ts)" || fail "the suite's import closure has unresolved imports (above)"
+n_closure="$(wc -l <<<"$CLOSURE")"
+# The closure must reach through the harness into the helpers it needs.
+for f in tests/js/helpers/sfu/harness.ts tests/js/helpers/sfu/executor.ts tests/js/helpers/ports.ts tests/js/utils/utils.ts; do
+  grep -qxF "$f" <<<"$CLOSURE" || fail "the closure ($n_closure files) misses $f"
+done
+# closure_skipped <list>: the closure files that list skips.
+closure_skipped() { bash "$SCRIPT" --skipped "$1" <<<"$CLOSURE"; }
+hit="$(closure_skipped "$LIST")"
+if [ -n "$hit" ]; then fail "the skip list skips files the suite imports: $(tr '\n' ' ' <<<"$hit")"
+else echo "  ok: no entry matches a file of the suite's import closure ($n_closure files)"; fi
+# The check catches an entry that does: a copy of the list with a helper on it.
+cp "$LIST" "$TMP/list-with-harness"
+echo tests/js/helpers/sfu/harness.ts >> "$TMP/list-with-harness"
+hit="$(closure_skipped "$TMP/list-with-harness")"
+if grep -qxF tests/js/helpers/sfu/harness.ts <<<"$hit"; then echo "  ok: a list that skips tests/js/helpers/sfu/harness.ts is caught"
+else fail "a list that skips tests/js/helpers/sfu/harness.ts: caught '$hit'"; fi
+
+# --skipped needs a readable list.
+bash "$SCRIPT" --skipped "$TMP/no-such-list" </dev/null >/dev/null 2>&1; rc=$?
+if [ "$rc" = 2 ]; then echo "  ok: --skipped without a readable list exits 2"
+else fail "--skipped without a readable list: exit $rc"; fi
 
 G=(git -c user.name=t -c user.email=t@example.org -c commit.gpgsign=false -c init.defaultBranch=dev)
 
@@ -66,13 +145,13 @@ change() {
 }
 
 # check <name> <expected exit> <expected output pattern> [VAR=value ...]
-# Runs the script with the job's skip list in a clean environment.
+# Runs the script with the job's skip list (or $CHECK_LIST) in a clean environment.
 check() {
   local name="$1" want_rc="$2" want_out="$3"
   shift 3
   local out rc=0
   out="$(env -i PATH="$PATH" HOME="$TMP" \
-    "$@" bash "$SCRIPT" "${SKIP[@]}" 2>&1)" || rc=$?
+    "$@" bash "$SCRIPT" "${CHECK_LIST-$LIST}" 2>&1)" || rc=$?
   if [ "$rc" != "$want_rc" ] || ! grep -qE "$want_out" <<<"$out"; then
     fail "$name: exit $rc (want $want_rc), output: $out"
   else
@@ -95,7 +174,7 @@ pr() {
 }
 
 # Branches and overrides, before any diff is read.
-check "push to dev runs (the 2-hourly tier)" 0 '^run: push to dev' CIRCLE_BRANCH=dev
+check "push to dev runs" 0 '^run: push to dev' CIRCLE_BRANCH=dev
 check "push to staging runs" 0 '^run: push to staging' CIRCLE_BRANCH=staging
 check "push to main runs" 0 '^run: push to main' CIRCLE_BRANCH=main
 check "tag runs" 0 '^run: tag v1' CIRCLE_TAG=v1
@@ -174,7 +253,7 @@ for label in "" full-ci; do
     HEAVY_GATE_CACHE_DIR="$TMP/cache" HEAVY_GATE_EXPORT="$TMP/bash_env" FAKE_BODY="$body" \
     bash "$HEAVY" >/dev/null 2>&1
   out="$(env -i PATH="$PATH" HOME="$TMP" BASH_ENV="$TMP/bash_env" CIRCLE_BRANCH=labelled \
-    bash "$SCRIPT" "${SKIP[@]}" 2>&1)"; rc=$?
+    bash "$SCRIPT" "$LIST" 2>&1)"; rc=$?
   if [ -n "$label" ]; then
     if [ "$rc" = 0 ] && grep -q '^run: full-ci: PR #7 has the full-ci label' <<<"$out"; then
       echo "  ok: full-ci-labelled PR touching only skipped paths runs -> $out"
@@ -224,8 +303,12 @@ echo x > x
 "${G[@]}" add x
 "${G[@]}" commit -qm "unrelated"
 check "no merge base runs" 0 '^run: no merge base' CIRCLE_BRANCH=unrelated
-out="$(cd "$TMP" && env -i PATH="$PATH" HOME="$TMP" CIRCLE_BRANCH=feat/x bash "$SCRIPT" docs/ 2>&1)"; rc=$?
-if [ "$rc" = 0 ] && grep -q '^run: ' <<<"$out"; then echo "  ok: outside a git repository runs -> $out"
+CHECK_LIST="$TMP/no-such-list" check "an unreadable skip list runs" 0 '^run: cannot read the skip list' CIRCLE_BRANCH=feat/z
+: > "$TMP/empty-list"
+CHECK_LIST="$TMP/empty-list" check "an empty skip list runs" 0 '^run: cannot read the skip list .*or it is empty' CIRCLE_BRANCH=feat/z
+CHECK_LIST="" check "no skip list argument runs" 0 '^run: cannot read the skip list' CIRCLE_BRANCH=feat/z
+out="$(cd "$TMP" && env -i PATH="$PATH" HOME="$TMP" CIRCLE_BRANCH=feat/x bash "$SCRIPT" "$LIST" 2>&1)"; rc=$?
+if [ "$rc" = 0 ] && grep -q '^run: could not fetch' <<<"$out"; then echo "  ok: outside a git repository runs -> $out"
 else fail "outside a git repository: exit $rc, output: $out"; fi
 
 if [ "$FAILED" != 0 ]; then
