@@ -152,7 +152,9 @@ back to when it cannot send UDP to the other end. `sfu.getConfig` returns the
 list to the members of a neighbourhood, and the SDK takes a call's ICE servers
 from there only: no neighbourhood or app sets them. The list replaces the
 SDK's public STUN, so include a STUN server if callers need one. The executor
-does not use the list for its own media.
+does not use the list for its own media. Put a relay's user name and password
+in `username` and `credential`: a URL that holds them (`turn:user:pass@host`,
+as some relays' quick-starts print) stops the start.
 
 ```json
 { "sfu_ice_servers": [

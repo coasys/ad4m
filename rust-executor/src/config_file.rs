@@ -78,6 +78,10 @@ pub enum ConfigFileError {
     },
     MissingSmtpPassword,
     TlsPortOverflow,
+    /// A `sfu_ice_servers` URL holds a user name or password
+    /// (`turn:user:pass@host`). ICE URLs have no such part (RFC 7064, 7065),
+    /// browsers refuse it, and it would escape redaction.
+    IceServerUrlUserinfo,
 }
 
 impl fmt::Display for ConfigFileError {
@@ -128,6 +132,11 @@ impl fmt::Display for ConfigFileError {
             Self::TlsPortOverflow => write!(
                 f,
                 "tls_config.tls_port is unset and port + 1 is above 65535; set tls_port"
+            ),
+            Self::IceServerUrlUserinfo => write!(
+                f,
+                "a sfu_ice_servers URL holds a user name or password; \
+                 put them in `username` and `credential`"
             ),
         }
     }
@@ -563,6 +572,15 @@ impl ExecutorConfigFile {
     /// file does not set stays unset, and `run` gives it its default (see
     /// [`Ad4mConfig::prepare`]); the TLS port defaults to `port + 1`.
     pub fn to_ad4m_config(&self, secrets: &ExecutorSecrets) -> Result<Ad4mConfig, ConfigFileError> {
+        if self
+            .sfu_ice_servers
+            .iter()
+            .flatten()
+            .flat_map(|server| &server.urls)
+            .any(|url| url.contains('@'))
+        {
+            return Err(ConfigFileError::IceServerUrlUserinfo);
+        }
         let multi_user = self.multi_user_config.as_ref();
 
         let tls = match multi_user.and_then(|m| m.tls_config.as_ref()) {
@@ -776,6 +794,20 @@ mod tests {
         );
         let shown = format!("{quoted} {quoted:?}");
         assert!(shown.contains("sfu_ice_servers"), "{shown}");
+        assert!(!shown.contains("turn-secret"), "{shown}");
+
+        // A relay quick-start's `turn:user:pass@host` URL: refused, the password never shown.
+        let userinfo = parse(
+            r#"{"sfu_ice_servers": [{"urls": ["turn:caller:turn-secret@turn.example.org:3478"]}]}"#,
+        )
+        .unwrap()
+        .to_ad4m_config(&ExecutorSecrets::default())
+        .unwrap_err();
+        assert!(
+            matches!(userinfo, ConfigFileError::IceServerUrlUserinfo),
+            "{userinfo:?}"
+        );
+        let shown = format!("{userinfo} {userinfo:?}");
         assert!(!shown.contains("turn-secret"), "{shown}");
     }
 

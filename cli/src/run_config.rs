@@ -1198,6 +1198,15 @@ pub(crate) mod tests {
         assert!(error.contains("sfu_ice_servers"), "{error}");
         assert!(!error.contains("turn-secret"), "{error}");
         std::fs::remove_dir_all(&dir).unwrap();
+
+        // A password inside a URL: refused at start, and never shown.
+        let userinfo = r#"[{"urls":["turn:caller:turn-secret@turn.example.org:3478"]}]"#;
+        let error = resolve(&["--sfu-ice-servers", userinfo], &[])
+            .err()
+            .expect("refused");
+        let error = format!("{error:#}");
+        assert!(error.contains("sfu_ice_servers"), "{error}");
+        assert!(!error.contains("turn-secret"), "{error}");
     }
 
     #[test]
