@@ -56,6 +56,8 @@ export const SAMPLE_MS = 500;
  * a counter that does not move over it is a stall, not frame spacing.
  */
 export const GROWTH_MS = 1_000;
+/** An open window holds a sample that can judge media within this: a baseline ages GROWTH_MS and the next sample starts SAMPLE_MS later; the factor is slack for slow snapshots on a loaded host. */
+export const JUDGED_SAMPLE_MS = 4 * (GROWTH_MS + SAMPLE_MS);
 /** Media flows on every pair again within this of a fault window's end: a redial, then one ping tick for the SDK to repair the call's signalling on the new socket. */
 export const RUN_RECOVER_MS = REDIAL_MS + SETTLE_MS;
 /** `participant-left` events a session may fire over a run: a fault is nobody leaving. */

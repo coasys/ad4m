@@ -60,6 +60,8 @@ export function socketFaultRow(row: SocketFaultRow): ReturnType<typeof e2eScenar
           if (faulted.length === 0) throw new Error(`carol had no connection to fault (${row.kind})`);
           await reconnected(proxy, call.who("carol"), faulted, row.reconnectMs);
           await call.holds(all(call.hearsEveryone(), call.seesEveryone(CAMERA)), SETTLE_MS, "media on the new socket");
+          // Where the hold is skipped, a quick redial would end the window before any sample in it could judge media.
+          await checks!.untilJudged(fault);
           fault.end();
         });
         await step("the call kept carol, and media still flows on every pair", async () => {

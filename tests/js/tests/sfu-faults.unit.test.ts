@@ -12,6 +12,7 @@ import { Call, type Check } from "../helpers/sfu/e2e/call.js";
 import { Hearing } from "../helpers/sfu/e2e/media.js";
 import type { Snapshot } from "../helpers/sfu/e2e/protocol.js";
 import { FrameParser, RunChecks, WsShaper, matchEvent, parse, replyTo, type FaultWindow } from "../helpers/sfu/faults/index.js";
+import { GROWTH_MS, JUDGED_SAMPLE_MS, RUN_RECOVER_MS, SAMPLE_MS } from "../helpers/sfu/faults/timing.js";
 
 /** One RFC 6455 frame. `ext` forces the length's wire form: 0 (7 bits), 2 (16 bits) or 8 (64 bits). */
 function frame(payload: Buffer, { opcode = 0x1, fin = true, ext = 0, mask }: { opcode?: number; fin?: boolean; ext?: 0 | 2 | 8; mask?: Buffer } = {}): Buffer {
@@ -298,6 +299,63 @@ describe("SFU fault layer: RunChecks baselines come from whole collections", () 
     // 5200 + 1000 = 6200 > 6150: one participant's two observations can be under GROWTH_MS apart
     expect(recovered([sample(5_100, 5_200), sample(6_150, 6_250)])).to.equal(null);
     expect(recovered([sample(5_100, 5_200), sample(6_200, 6_250)])).to.not.equal(null);
+  });
+});
+
+describe("SFU fault layer: RunChecks keeps a window open until a sample can judge it", () => {
+  // A fake clock: the sampler's cadence and the wait's bound run on controlled time.
+  let clock: sinon.SinonFakeTimers;
+  beforeEach(() => {
+    clock = sinon.useFakeTimers();
+  });
+  afterEach(() => clock.restore());
+
+  const healthy = async () => new Map(["alice", "carol"].map((name) => [name, { left: [], departures: 0 } as unknown as Snapshot]));
+  const callOf = (snapshots: () => Promise<Map<string, Snapshot>>): Call =>
+    ({ present: new Set(["alice", "carol"]), who: (name: string) => ({ did: `did:${name}` }), snapshots, hearsEveryone: () => () => [], seesEveryone: () => () => [], framesGrow: () => () => [] }) as unknown as Call;
+
+  /** A started run with an uninterrupted window just opened. */
+  async function opened(snapshots = healthy) {
+    const checks = new RunChecks(callOf(snapshots));
+    await checks.start();
+    return { checks, w: checks.fault("socket-cut", ["carol"], { uninterrupted: true }) };
+  }
+
+  /** End the window now and judge the run. */
+  async function judged({ checks, w }: Awaited<ReturnType<typeof opened>>): Promise<string[]> {
+    w.end();
+    const violations = checks.stop();
+    await clock.tickAsync(RUN_RECOVER_MS);
+    return violations;
+  }
+
+  it("a window ended at once has no evidence media flowed", async () => {
+    expect(await judged(await opened())).to.deep.equal(["no sample inside socket-cut on carol could judge media: no evidence it flowed"]);
+  });
+
+  it("untilJudged returns once a sample inside the window has a baseline, and the window then passes", async () => {
+    const run = await opened();
+    let done = false;
+    const waiting = run.checks.untilJudged(run.w).then(() => (done = true));
+    await clock.tickAsync(GROWTH_MS - 1);
+    expect(done).to.equal(false);
+    await clock.tickAsync(SAMPLE_MS);
+    expect(done).to.equal(true);
+    await waiting;
+    expect(await judged(run)).to.deep.equal([]);
+  });
+
+  it("untilJudged fails at its bound when no sample can judge, naming the failed snapshot", async () => {
+    let taken = 0;
+    const run = await opened(() => (taken++ === 0 ? healthy() : Promise.reject(new Error("carol did not answer"))));
+    let failure: Error | undefined;
+    const waiting = run.checks.untilJudged(run.w).catch((e: Error) => (failure = e));
+    await clock.tickAsync(JUDGED_SAMPLE_MS - 1);
+    expect(failure).to.equal(undefined);
+    await clock.tickAsync(1);
+    await waiting;
+    expect(failure?.message).to.equal(`no sample inside socket-cut could judge media within ${JUDGED_SAMPLE_MS}ms: carol did not answer`);
+    await run.checks.abort();
   });
 });
 

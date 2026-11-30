@@ -120,9 +120,12 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   participants still call only through the SDK. `RunChecks`
   (`faults/checks.ts`) samples media through each fault window and fails on a
   departure or a media stall; it is the seed of the shared Monitor of #1891
-  slice 2b. Every bound is in `faults/timing.ts`, with its source named. Unit
-  tests of the frame parser and the whole-message drop: `tests/sfu-faults.unit.test.ts`
-  (`test-perf-unit`).
+  slice 2b. An `uninterrupted` window with no sample that could judge media
+  fails too, so E25 and E26 wait for one (`untilJudged`) before they end
+  theirs: the PR set skips the hold that would otherwise cover it. Every bound
+  is in `faults/timing.ts`, with its source named. Unit tests of the frame
+  parser, the whole-message drop and `RunChecks`:
+  `tests/sfu-faults.unit.test.ts` (`test-perf-unit`).
 - `@roamhq/wrtc` fires `iceconnectionstatechange` when libwebrtc's legacy
   ICE state changes, but `iceConnectionState` returns the standardized
   state, which libwebrtc changes just after. On a loaded host a listener
