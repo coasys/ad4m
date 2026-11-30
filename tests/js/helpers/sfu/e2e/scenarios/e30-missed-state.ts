@@ -127,6 +127,7 @@ export const e30MissedState = e2eScenario({
           .map(([me, other]) => `${me} had no frame counters for ${other} in the baseline`);
         const grow: Check = (snaps, holding) => call.framesGrow(baseline, Date.now() - since, ["carol", "dave"])(snaps, holding);
         await call.eventually(all(baselined, grow, call.hearsEveryone(["carol", "dave"]), call.seesEveryone(undefined, ["carol", "dave"])), left(), "frames");
+        await checks!.untilJudged(fault);
         fault.end();
       });
 

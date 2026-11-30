@@ -124,8 +124,9 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   (`faults/checks.ts`) samples media through each fault window and fails on a
   departure or a media stall; it is the seed of the shared Monitor of #1891
   slice 2b. An `uninterrupted` window with no sample that could judge media
-  fails too, so E25 and E26 wait for one (`untilJudged`) before they end
-  theirs: the PR set skips the hold that would otherwise cover it. Every bound
+  fails too, so every row (E25-E30) waits for one (`untilJudged`) before it
+  ends its window: the PR set skips the holds, and a quick recovery would end
+  the window before a sample could judge media. Every bound
   is in `faults/timing.ts`, with its source named. Unit tests of the frame
   parser, the whole-message drop and `RunChecks`:
   `tests/sfu-faults.unit.test.ts` (`test-perf-unit`).

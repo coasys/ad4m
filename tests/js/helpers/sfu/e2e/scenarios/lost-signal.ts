@@ -91,6 +91,8 @@ export function lostSignalRow(row: LostSignalRow): ReturnType<typeof e2eScenario
 
         await step("the call holds past the dropped call's timeout", async () => {
           await call.holds(everyone, Math.max(0, droppedAt + row.holdMs - Date.now()), "the call after the drop");
+          // Where the hold is skipped, a quick recovery would end the window before any sample in it could judge media.
+          await checks!.untilJudged(fault);
           fault.end();
           await call.now(everyone, "after the hold");
         });
