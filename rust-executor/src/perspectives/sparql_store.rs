@@ -2499,41 +2499,60 @@ impl SparqlStore {
         Ok(links)
     }
 
-    /// Read links for a set of sources in one SELECT, grouped by source.
-    /// Empty input reads nothing; repeated sources do not duplicate links.
-    /// Uses the same wire-target and metadata decoder as `get_all_links`.
+    /// Read links for a set of sources, grouped by source. Parseable IRIs
+    /// share one SELECT; other IDs use the index reader, which accepts the
+    /// same unchecked source terms as writes. Empty input reads nothing;
+    /// repeated sources do not duplicate links.
+    ///
+    /// Matches `query_links`' metadata exclusions and decoration. Ordering
+    /// is left to the caller (`get_links` and mount diffs sort by timestamp).
     pub(crate) fn query_links_by_sources(
         &self,
         stop: &EvalStop,
         sources: &[String],
     ) -> Result<HashMap<String, Vec<DecoratedLinkExpression>>, Error> {
-        if sources.is_empty() {
-            return Ok(HashMap::new());
-        }
         let mut seen = HashSet::new();
-        let sources: Vec<_> = sources.iter().filter(|s| seen.insert(s.as_str())).collect();
-        let values = sources
+        let (sources, unchecked): (Vec<_>, Vec<_>) = sources
             .iter()
-            .map(|s| NamedNode::new(s.as_str()).map(|n| n.to_string()))
-            .collect::<Result<Vec<_>, _>>()?
-            .join(" ");
-        #[cfg(test)]
-        self.link_source_reads
-            .lock()
-            .unwrap()
-            .push(sources.iter().map(|s| s.to_string()).collect());
-        let links = self.query_decorated_links(
-            stop,
-            &decorated_links_query(&format!("VALUES ?source {{ {values} }}"), "true"),
-        )?;
+            .filter(|s| seen.insert(s.as_str()))
+            .partition(|s| super::model_query::utils::emittable_iri(s));
         let mut by_source: HashMap<String, Vec<DecoratedLinkExpression>> = HashMap::new();
-        for link in links {
-            // Match the index reader's exclusion of store metadata.
-            if !is_link_metadata(link.data.predicate.as_deref().unwrap_or("")) {
-                by_source
-                    .entry(link.data.source.clone())
-                    .or_default()
-                    .push(link);
+        if !sources.is_empty() {
+            let values = sources
+                .iter()
+                .map(|s| format!("<{s}>"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            #[cfg(test)]
+            self.link_source_reads
+                .lock()
+                .unwrap()
+                .push(sources.iter().map(|s| s.to_string()).collect());
+            let links = self.query_decorated_links(
+                stop,
+                &decorated_links_query(&format!("VALUES ?source {{ {values} }}"), "true"),
+            )?;
+            for link in links {
+                // The index reader skips empty required metadata as well as
+                // store metadata predicates. Keep exactly that read view.
+                if !link.author.is_empty()
+                    && !link.timestamp.is_empty()
+                    && !is_link_metadata(link.data.predicate.as_deref().unwrap_or(""))
+                {
+                    by_source
+                        .entry(link.data.source.clone())
+                        .or_default()
+                        .push(link);
+                }
+            }
+        }
+        // Do not embed unchecked IDs in SPARQL text: even an otherwise
+        // harmless non-numeric port makes an IRIREF fail to parse. Keeping
+        // these reads separate preserves indexed seeks for the valid IDs.
+        for source in unchecked {
+            let links = self.get_links_by_source(stop, source)?;
+            if !links.is_empty() {
+                by_source.insert(source.clone(), links);
             }
         }
         Ok(by_source)

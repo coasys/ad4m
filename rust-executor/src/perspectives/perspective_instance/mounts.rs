@@ -13,7 +13,8 @@
 //! every resync tick.
 //!
 //! `sync_mount` re-reads the snapshot and diffs it against the store,
-//! reading the changed records' existing links in one batched query;
+//! reading the changed records' existing links in one batched query
+//! (non-IRI source IDs use individual index reads);
 //! `apply_mount_delta` applies the same expansion to one delta (`call`
 //! writes and language-emitted changes). Only the member who mounts writes
 //! shapes: a node whose language reports another shapes version than the
@@ -572,7 +573,8 @@ impl PerspectiveInstance {
     /// Write a snapshot taken at `seq` (its `records` staged), under the
     /// mount's apply lock (`slot`). A record whose links have the digest it
     /// last wrote is left alone with no store read; the others share one
-    /// batched link read and are diffed in snapshot order (`write_record`).
+    /// batched link read (non-IRI source IDs use individual index reads)
+    /// and are diffed in snapshot order (`write_record`).
     /// An address that left the snapshot is swept: on the
     /// first snapshot of a slot every marked link not in the snapshot (read
     /// through the ledger mark), afterwards only the addresses the slot knows
