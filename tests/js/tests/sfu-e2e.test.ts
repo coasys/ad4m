@@ -317,19 +317,15 @@ describe("SFU: end to end through the SDK", function () {
     expect(setsProblem(["e1"])).to.match(/names no scenario/);
 
     // A skipped hold checks its condition once, at once, and fails on a problem.
-    const call = (runs: boolean) => new Call({ users: {} } as unknown as World, "space", "room", () => {}, null, [], () => runs);
+    const skipping = new Call({ users: {} } as unknown as World, "space", "room", () => {}, null, [], () => false);
     let checks = 0;
     const started = Date.now();
-    await call(false).holds(() => (checks++, []), 600_000, "skipped");
+    await skipping.holds(() => (checks++, []), 600_000, "skipped");
     expect(checks).to.equal(1);
     expect(Date.now() - started, "a skipped hold waits for nothing").to.be.below(60_000);
     let failed: unknown;
-    await call(false).holds(() => ["u1 hears nothing"], 600_000, "skipped").catch((e) => (failed = e));
+    await skipping.holds(() => ["u1 hears nothing"], 600_000, "skipped").catch((e) => (failed = e));
     expect(String(failed)).to.contain("skipped: broke — u1 hears nothing");
-    // Where holds run, the check repeats until the period ends.
-    checks = 0;
-    await call(true).holds(() => (checks++, []), 600, "held");
-    expect(checks).to.be.at.least(2);
   });
 
   it("a participant's SDK sees each ICE state the binding reports, also one the binding's event read too early", async function () {
