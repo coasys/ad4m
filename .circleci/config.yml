@@ -35,10 +35,11 @@ references:
 # - coasys/marvin: every job that compiles Rust (build, clippy, rust-tests) and llm-e2e
 #   (local Ollama). Few runners, each with a warm ~28GB target/ cache.
 # - coasys/marvin-light: every job that compiles no Rust. These jobs restore the stashed
-#   binaries (integration tests, CLI), run Node only (js-unit-tests, plugin) or only parse
-#   Rust (fmt). More runners, with small working dirs.
-# Only `build` gates the integration tests. clippy and rust-tests start after it and run
-# next to the integration tests. fmt, js-unit-tests and plugin-ad4m-tests start at once.
+#   binaries (integration tests, CLI, publish-executor), run Node only (js-unit-tests,
+#   plugin) or only parse Rust (fmt). More runners, with small working dirs.
+# Only `build` gates the integration tests. clippy, rust-tests and publish-executor start
+# after it and run next to the integration tests. fmt, js-unit-tests and plugin-ad4m-tests
+# start at once.
 # Tiers (CI-PLAN section 3): integration-tests-sfu-e2e skips on a PR only when every file
 # the PR changes is on its skip list (.circleci/scripts/paths-changed.sh). It does not run
 # on dev pushes. It, integration-tests-mcp and integration-tests-email-verification run on
@@ -46,7 +47,8 @@ references:
 # the GitHub issue "dev red: <job>" (.circleci/scripts/dev-tier.sh).
 # No CI runs on a draft PR: every job of the PR pipeline starts with a gate and halts green
 # at once (.circleci/scripts/should-run-heavy.sh). The light jobs (build, clippy, fmt,
-# js-unit-tests, plugin-ad4m-tests, deploy-scripts) use `draft_gate`: they halt on a draft only.
+# js-unit-tests, plugin-ad4m-tests, deploy-scripts, publish-executor) use `draft_gate`: they
+# halt on a draft only.
 # The heavy jobs (rust-tests, rust-client-tests, the integration suites) use `heavy_gate`: they
 # also halt on a PR whose base is not dev, or a branch with no PR. The full-ci label or [full-ci]
 # in the commit message runs everything anyway; a branch with no PR runs the light jobs. A new
@@ -336,14 +338,16 @@ commands:
           name: Clear stale bootstrap-language build cache (cross-branch shared workdir)
           command: |
             rm -rf .turbo bootstrap-languages/*/.turbo bootstrap-languages/*/build
+      # Built ONCE in `build` instead of in every integration job (Nico,
+      # 2026-09-25); the integration jobs restore the outputs. Only the
+      # nightly and the dev tier, which have no `build` job, run this themselves.
+      # Rollup bundles + Holochain wasm DNAs packed with build_adam's pinned `hc`.
+      # The longest normal run is about 2 min; a hung rollup prints nothing, so
+      # the build fails after 5 min without output.
       - run:
-          # Built ONCE in `build` instead of in every integration job (Nico,
-          # 2026-09-25); the integration jobs restore the outputs. Only the
-          # nightly, which has no `build` job, runs this itself. Rollup
-          # bundles + Holochain wasm DNAs packed with build_adam's pinned `hc`.
           name: Build bootstrap languages
           command: pnpm run build-languages
-          no_output_timeout: 30m
+          no_output_timeout: 5m
 
   restore_binaries:
     description: "Restore the ad4m + ad4m-executor binaries that build stashed on this host"
@@ -721,72 +725,6 @@ jobs:
               cp "target/release/$bin" "$dst/$name.tmp" || exit 1
               mv "$dst/$name.tmp" "$dst/$name"
             done
-      # The executor for this commit, for use outside this host. Written on the runner's
-      # magnetic disk and served at https://executor.ad4m.dev/<commit>/manifest.json.
-      # Not a CircleCI artifact: that storage is billed, and one file is about 90 MB per push.
-      #
-      # A consumer (coasys/we scripts/ad4m-executor-download.mjs) fetches the manifest, then the
-      # file it names, and checks the sha256. The manifest schema is unchanged: commit, platform,
-      # file, sha256, glibc, size. Directories older than 35 days are removed, which covers the
-      # month a pkg.pr.new snapshot of the commit is kept. A missing file is a reason to compile.
-      #
-      # zstd -19: about 90 MB from 370, against 130 MB with gzip. Debug symbols are kept.
-      # gzip only if zstd is missing, so a missing tool cannot fail the job every other job
-      # waits on. The directory is swapped into place, so a reader sees the previous set or the
-      # new set, never a mix (a mixed set fails the consumer's checksum instead of falling back).
-      #
-      # Linux x64 only. The binary needs the glibc the previous step reports.
-      - run:
-          name: Publish the executor on this host
-          command: |
-            set -euo pipefail
-            root="${EXECUTOR_PUBLISH_DIR:-/mnt/hdd/executor-artifacts}"
-            if ! printf '%s' "$CIRCLE_SHA1" | grep -Eq '^[0-9a-f]{40}$'; then
-              echo "refusing to publish: CIRCLE_SHA1 is not 40 hex"
-              exit 1
-            fi
-            if [ ! -d "$root" ] || [ ! -w "$root" ]; then
-              echo "publish dir $root is not writable"
-              exit 1
-            fi
-            bin=target/release/ad4m-executor
-            test -s "$bin"
-            stage=$(mktemp -d "$root/.staging.XXXXXX")
-            trap 'rm -rf "$stage"' EXIT
-            if command -v zstd >/dev/null; then
-              file=ad4m-executor.zst
-              zstd -19 -T0 -q -c "$bin" > "$stage/$file"
-            else
-              echo "zstd not installed: falling back to gzip"
-              file=ad4m-executor.gz
-              gzip -6 -c "$bin" > "$stage/$file"
-            fi
-            (cd "$stage" && sha256sum "$file" > "$file.sha256")
-            floor="$(objdump -T "$bin" 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 || true)"
-            printf '{\n  "commit": "%s",\n  "platform": "linux-x64",\n  "file": "%s",\n  "sha256": "%s",\n  "glibc": "%s",\n  "size": %s\n}\n' \
-              "$CIRCLE_SHA1" "$file" "$(cut -d' ' -f1 "$stage/$file.sha256")" "${floor#GLIBC_}" \
-              "$(stat -c %s "$bin")" > "$stage/manifest.json"
-            dest="$root/$CIRCLE_SHA1"
-            if [ -e "$dest" ]; then
-              old=$(mktemp -d "$root/.old.XXXXXX")
-              mv "$dest" "$old/prev"
-              mv "$stage" "$dest"
-              rm -rf "$old"
-            else
-              mv "$stage" "$dest"
-            fi
-            trap - EXIT
-            # mktemp makes the directory 700. nginx reads it as www-data.
-            chmod 755 "$dest"
-            chmod 644 "$dest"/*
-            # Cleanup only: the publish above is done. Builds publish here at the same time,
-            # and another build's .staging/.old dir can go away while find reads the dir.
-            # find then exits 1 (-ignore_readdir_race does not cover it). The next build
-            # removes whatever this one skipped.
-            find "$root" -mindepth 1 -maxdepth 1 -regextype posix-extended -regex '.*/[0-9a-f]{40}' -mtime +35 -exec rm -rf {} + || true
-            find "$root" -mindepth 1 -maxdepth 1 \( -name '.staging.*' -o -name '.old.*' \) -mmin +60 -exec rm -rf {} + || true
-            echo "published https://executor.ad4m.dev/$CIRCLE_SHA1/manifest.json"
-            ls -l "$dest" && cat "$dest/manifest.json"
       - run:
           # clippy and rust-tests compile on other runners. These generated files are
           # embedded by that compile (include_bytes!/include!/include_dir!) and are
@@ -841,6 +779,84 @@ jobs:
               .hc-toolchain/.installed_kitsune_version
             mv "$dst.tmp" "$dst"
             ls -l "$CI_ARTIFACT_DIR/${CIRCLE_SHA1}/"
+
+  # The executor for this commit, for use outside this host: the binary `build` stashed,
+  # written on the runner's magnetic disk and served at
+  # https://executor.ad4m.dev/<commit>/manifest.json. Not a CircleCI artifact: that storage is
+  # billed, and one file is about 90 MB per push. No job requires this one.
+  #
+  # A consumer (coasys/we scripts/ad4m-executor-download.mjs) fetches the manifest, then the
+  # file it names, and checks the sha256. The manifest schema is unchanged: commit, platform,
+  # file, sha256, glibc, size. Directories older than 35 days are removed, which covers the
+  # month a pkg.pr.new snapshot of the commit is kept. A missing file is a reason to compile.
+  #
+  # zstd -19: about 90 MB from 370, against 130 MB with gzip. Debug symbols are kept.
+  # gzip only if zstd is missing, so a missing tool cannot fail the job. The directory is
+  # swapped into place, so a reader sees the previous set or the new set, never a mix (a mixed
+  # set fails the consumer's checksum instead of falling back).
+  #
+  # Linux x64 only. The binary needs the glibc that build's "Report the executor's glibc
+  # floor" step reports. It compiles nothing and needs only system tools, so it runs on the
+  # light pool, on the same host as build's stash and the publish dir.
+  publish-executor:
+    machine: true
+    resource_class: coasys/marvin-light
+    steps:
+      - fix_workdir
+      - checkout
+      - draft_gate
+      - restore_binaries
+      - run:
+          name: Publish the executor on this host
+          command: |
+            set -euo pipefail
+            root="${EXECUTOR_PUBLISH_DIR:-/mnt/hdd/executor-artifacts}"
+            if ! printf '%s' "$CIRCLE_SHA1" | grep -Eq '^[0-9a-f]{40}$'; then
+              echo "refusing to publish: CIRCLE_SHA1 is not 40 hex"
+              exit 1
+            fi
+            if [ ! -d "$root" ] || [ ! -w "$root" ]; then
+              echo "publish dir $root is not writable"
+              exit 1
+            fi
+            bin=target/release/ad4m-executor
+            test -s "$bin"
+            stage=$(mktemp -d "$root/.staging.XXXXXX")
+            trap 'rm -rf "$stage"' EXIT
+            if command -v zstd >/dev/null; then
+              file=ad4m-executor.zst
+              zstd -19 -T0 -q -c "$bin" > "$stage/$file"
+            else
+              echo "zstd not installed: falling back to gzip"
+              file=ad4m-executor.gz
+              gzip -6 -c "$bin" > "$stage/$file"
+            fi
+            (cd "$stage" && sha256sum "$file" > "$file.sha256")
+            floor="$(objdump -T "$bin" 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 || true)"
+            printf '{\n  "commit": "%s",\n  "platform": "linux-x64",\n  "file": "%s",\n  "sha256": "%s",\n  "glibc": "%s",\n  "size": %s\n}\n' \
+              "$CIRCLE_SHA1" "$file" "$(cut -d' ' -f1 "$stage/$file.sha256")" "${floor#GLIBC_}" \
+              "$(stat -c %s "$bin")" > "$stage/manifest.json"
+            dest="$root/$CIRCLE_SHA1"
+            if [ -e "$dest" ]; then
+              old=$(mktemp -d "$root/.old.XXXXXX")
+              mv "$dest" "$old/prev"
+              mv "$stage" "$dest"
+              rm -rf "$old"
+            else
+              mv "$stage" "$dest"
+            fi
+            trap - EXIT
+            # mktemp makes the directory 700. nginx reads it as www-data.
+            chmod 755 "$dest"
+            chmod 644 "$dest"/*
+            # Cleanup only: the publish above is done. Other pipelines publish here at the same
+            # time, and another job's .staging/.old dir can go away while find reads the dir.
+            # find then exits 1 (-ignore_readdir_race does not cover it). The next publish
+            # removes whatever this one skipped.
+            find "$root" -mindepth 1 -maxdepth 1 -regextype posix-extended -regex '.*/[0-9a-f]{40}' -mtime +35 -exec rm -rf {} + || true
+            find "$root" -mindepth 1 -maxdepth 1 \( -name '.staging.*' -o -name '.old.*' \) -mmin +60 -exec rm -rf {} + || true
+            echo "published https://executor.ad4m.dev/$CIRCLE_SHA1/manifest.json"
+            ls -l "$dest" && cat "$dest/manifest.json"
 
   # Clippy and the Rust tests outside rust-executor. They run here, beside rust-tests,
   # because rust-executor's single-threaded suite alone fills rust-tests; both jobs are
@@ -912,6 +928,14 @@ jobs:
           name: cargo fmt --check
           command: cargo fmt --check
 
+  # rust-executor's tests twice, on one compile: cargo-nextest first (one process per test,
+  # in parallel; .config/nextest.toml, profile `ci`), then the serial `cargo test`, which
+  # also runs the doc-tests and catches a test that fails only after other tests ran in the
+  # same process. Both use --release and the default features in rust-executor/, so the
+  # serial run reuses the test binaries nextest built. It runs when nextest failed too, and
+  # the job fails if either run failed. The JUnit report of the nextest run gives per-test
+  # times in the job's Tests tab. nextest is a pinned release, checked against its SHA-256,
+  # kept in the runner's workdir (not the shared ~/.cargo/bin).
   rust-tests:
     machine: true
     resource_class: coasys/marvin
@@ -925,29 +949,6 @@ jobs:
           # The WASM language the runtime's ordering tests load; without the bundle they skip.
           name: Build test WASM language
           command: bash tests/rust-languages/build.sh && test -f tests/rust-languages/test-wasm-language/build/bundle.js
-      - run:
-          # Unit tests, the crate's integration tests and doc-tests; the same command as
-          # the crate's `pnpm test` script.
-          name: rust-executor tests
-          command: cd rust-executor && cargo test --release -- --test-threads=1
-          no_output_timeout: 30m
-
-  # Trial, not a required check: the same suite under cargo-nextest, one process per
-  # test, in parallel (.config/nextest.toml, profile `ci`). On one box it took about 30 s
-  # against about 6 min for rust-tests. It runs beside rust-tests for a few days so the
-  # two can be compared on these runners; rust-tests stays the gate. nextest runs no
-  # doc-tests (rust-executor has 9, all ignored). The JUnit report gives
-  # per-test times in the job's Tests tab. nextest is a pinned release, checked against
-  # its SHA-256, kept in the runner's workdir (not the shared ~/.cargo/bin).
-  rust-tests-nextest:
-    machine: true
-    resource_class: coasys/marvin
-    steps:
-      - fix_workdir
-      - checkout
-      - heavy_gate
-      - setup_env
-      - restore_rust_compile_inputs
       - run:
           name: Install cargo-nextest 0.9.152
           command: |
@@ -963,8 +964,19 @@ jobs:
             fi
             echo "export PATH=\"$bin:\$PATH\"" >> "$BASH_ENV"
       - run:
+          # The report is removed first: the workdir keeps the last job's, and a run that
+          # fails to compile writes none.
           name: rust-executor tests (nextest, profile ci)
-          command: cd rust-executor && cargo nextest run --release --profile ci
+          command: |
+            rm -f target/nextest/ci/junit.xml
+            cd rust-executor && cargo nextest run --release --profile ci
+          no_output_timeout: 30m
+      - run:
+          # Unit tests, the crate's integration tests and doc-tests, one at a time; the same
+          # command as the crate's `pnpm test` script.
+          name: rust-executor tests
+          when: always
+          command: cd rust-executor && cargo test --release -- --test-threads=1
           no_output_timeout: 30m
       - store_test_results:
           path: target/nextest/ci/junit.xml
@@ -1935,11 +1947,10 @@ workflows:
       - clippy:
           requires:
             - build
-      - rust-tests:
+      - publish-executor:
           requires:
             - build
-      # Trial beside rust-tests; not a required check (see the job).
-      - rust-tests-nextest:
+      - rust-tests:
           requires:
             - build
       - rust-client-tests:

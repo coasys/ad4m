@@ -14,6 +14,17 @@ green counts only from the red commit or a newer one, by GitHub's compare)
 commit it already passed). To run one on a PR, run its script locally.
 The CI step "Test paths-changed.sh and dev-tier.sh" runs both scripts' tests.
 
+## PR pipeline (`build-and-test`)
+
+- "Build bootstrap languages" fails after 5 min without output (a normal run takes
+  about 2 min).
+- `publish-executor` (light pool, after `build`) publishes the stashed executor at
+  `https://executor.ad4m.dev/<commit>/manifest.json`. No job requires it.
+- `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,
+  profile `ci`), then the serial `cargo test --release -- --test-threads=1`, on the
+  same compile. The serial run runs when nextest failed too; the job fails if either
+  failed.
+
 ## Nightly (`nightly-llm-e2e` workflow)
 
 A pipeline with `run-nightly-llm: true` runs only this workflow, on `coasys/marvin`.
@@ -51,7 +62,7 @@ already that large is used as it is. The job also sets
 WE's real tier (we#468) registers them on the endpoint. The 900s limit
 includes time queued on the one slot. It uses this commit's executor and SDK:
 
-- The executor is the one the `build` job published for the commit
+- The executor is the one the `publish-executor` job published for the commit
   (`$EXECUTOR_PUBLISH_DIR/<sha>/manifest.json`, sha256 checked). If there is none,
   the job builds it.
 - `core` and `connect` are built and packed. WE's ad4m pin (root `pnpm.overrides`)
