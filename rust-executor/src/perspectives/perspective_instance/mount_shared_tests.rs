@@ -843,12 +843,17 @@ async fn mount_list_exposes_shapes_behind_until_adoption() {
 
 /// A language whose `expressionCreate` answers `counted://<n>`.
 async fn load_counting_language() -> String {
+    crate::test_utils::init_v8_platform();
+    crate::test_utils::test_languages_directory();
+    crate::test_utils::setup_wallet();
+    crate::test_utils::setup_agent();
     let source = format!(
         "export const name = \"counting-purpose\";\n\
-         let count = 0;\n\
+         let count = 0; const values = new Map();\n\
          export async function init() {{}}\n\
          export function isPublic() {{ return false; }}\n\
-         export async function expressionCreate(content) {{ count++; return \"counted://\" + count; }}\n\
+         export async function expressionCreate(content) {{ count++; const id = \"counted://\" + count; values.set(id, content); return id; }}\n\
+         export async function expressionGet(id) {{ return {{ author: \"did:key:counting\", timestamp: new Date(0).toISOString(), data: values.get(id), proof: {{ signature: \"\", key: \"\" }} }}; }}\n\
          export function interactions(a) {{ return []; }}\n\
          // instance {}\n",
         uuid::Uuid::new_v4()
@@ -886,15 +891,20 @@ async fn doc_perspective() -> (PerspectiveInstance, AgentContext) {
 async fn a_purpose_resolve_language_writes_through_the_mounted_language() {
     let files = load_counting_language().await;
     let (mut p, ctx) = doc_perspective().await;
-    let entry = super::mount_entry::SharedMount::mount("files", files.clone(), None, vec![]);
-    p.add_links(
-        vec![entry.to_link().unwrap()],
-        LinkStatus::Shared,
-        None,
-        &ctx,
-    )
-    .await
-    .unwrap();
+    p.mount_purpose_by(&files, Some("files"), &ctx)
+        .await
+        .unwrap();
+    let list = serde_json::to_value(p.mount_list().await.unwrap()).unwrap();
+    assert_eq!(list[0]["mirrors"], false);
+    assert_eq!(list[0]["phase"]["kind"], "active");
+    assert_eq!(list[0]["classes"], json!([]));
+    assert!(list[0].get("shapesVersion").is_none());
+    let entries = entry_links(&p).await;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].status, Some(LinkStatus::Shared));
+    assert_eq!(entries[0].proof.valid, Some(true));
+    assert!(p.sparql_store.mounted_languages().unwrap().is_empty());
+    assert!(crate::perspectives::perspectives_for_mount(&files).is_empty());
 
     let stored = p
         .resolve_property_value("Doc", "file", &json!("hello"), &ctx)
@@ -903,6 +913,50 @@ async fn a_purpose_resolve_language_writes_through_the_mounted_language() {
     assert!(
         stored.starts_with(&format!("{files}://")) && stored.contains("counted://"),
         "{stored}"
+    );
+    p.add_links(
+        vec![
+            Link {
+                source: "app://doc".into(),
+                predicate: Some("rdf://type".into()),
+                target: "app://Doc".into(),
+            },
+            Link {
+                source: "app://doc".into(),
+                predicate: Some("app://file".into()),
+                target: stored,
+            },
+        ],
+        LinkStatus::Shared,
+        None,
+        &ctx,
+    )
+    .await
+    .unwrap();
+    let data: Value =
+        serde_json::from_str(&p.model_query("app://Doc", "{}").await.unwrap()).unwrap();
+    assert_eq!(data["instances"][0]["file"], "hello");
+
+    // Reconcile and unmount must not enter the mirror at all.
+    super::mounts::MIRROR_READS.store(0, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(p.sync_mount(&files).await.unwrap(), Default::default());
+    p.mount_purpose_by(&files, Some("files"), &ctx)
+        .await
+        .unwrap();
+    p.deactivate(&files).await.unwrap();
+    p.reconcile_mounts().await;
+    assert_eq!(
+        p.mount_list().await.unwrap()[0].phase,
+        crate::languages::mount_types::MountState::Active
+    );
+    assert!(crate::perspectives::perspectives_for_mount(&files).is_empty());
+    p.unmount_purpose_by("files", &ctx).await.unwrap();
+    p.reconcile_mounts().await;
+    assert!(p.mount_list().await.unwrap().is_empty());
+    assert!(p.sparql_store.mounted_languages().unwrap().is_empty());
+    assert_eq!(
+        super::mounts::MIRROR_READS.load(std::sync::atomic::Ordering::SeqCst),
+        0
     );
 }
 
