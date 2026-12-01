@@ -395,3 +395,44 @@ describe("hasCallActions reads the shape each time", () => {
     expect(methods(sent).filter((m) => m.startsWith("instance"))).toEqual([]);
   });
 });
+
+describe("purpose-resolved properties use perspective instance writes", () => {
+  @Model({ name: "FileDocument", namespace: "files://" })
+  class FileDocument extends Ad4mModel {
+    @Property({ through: "files://file", resolveLanguage: "purpose:file-storage" })
+    file: any;
+  }
+  const file = { name: "hello.txt", data_base64: "aGVsbG8=" };
+
+  it("creates with raw content so the executor resolves the current purpose", async () => {
+    const { proxy, sent } = proxyWith({ id: MINTED, file });
+    const row = new FileDocument(proxy);
+    row.file = file;
+    await row.save();
+    expect(bodies(sent, "instanceCreate")).toEqual([
+      { className: "files://FileDocument", baseUri: expect.any(String), properties: { file } },
+    ]);
+    expect(methods(sent)).not.toContain("createExpression");
+    expect(methods(sent)).not.toContain("createSubject");
+  });
+
+  it("updates through the executor after hydration", async () => {
+    const { proxy, sent } = proxyWith({ id: MINTED, file: { ...file, name: "old.txt" } });
+    const row = await fetched(FileDocument, proxy);
+    row.file = file;
+    await row.save();
+    expect(bodies(sent, "instanceUpdate")).toEqual([
+      { className: "files://FileDocument", baseUri: MINTED, properties: { file } },
+    ]);
+    expect(methods(sent)).not.toContain("createExpression");
+  });
+
+  it("property setters preserve the caller's batch", async () => {
+    const { proxy, sent } = proxyWith({ id: MINTED, file });
+    const row = await fetched(FileDocument, proxy);
+    await (row as any).setProperty("file", file, "caller-batch");
+    expect(bodies(sent, "instanceUpdate")).toEqual([
+      { className: "files://FileDocument", baseUri: MINTED, properties: { file }, batchId: "caller-batch" },
+    ]);
+  });
+});
