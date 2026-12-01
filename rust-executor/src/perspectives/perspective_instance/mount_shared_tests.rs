@@ -859,3 +859,36 @@ async fn two_owners_share_one_mirror_and_write_as_themselves() {
         .cloned();
     assert_eq!(create.unwrap()["agent"], json!(other), "{agents}");
 }
+
+#[tokio::test]
+async fn mount_h2_requires_shared_and_verified_through_storage() {
+    use super::mount_entry::SharedMount;
+    use crate::agent::signatures::TestSigner;
+    let (mut p, _, _) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    for (purpose, status, signed) in [
+        ("signed-shared", LinkStatus::Shared, true),
+        ("signed-local", LinkStatus::Local, true),
+        ("unsigned-shared", LinkStatus::Shared, false),
+        ("unsigned-local", LinkStatus::Local, false),
+    ] {
+        let data = SharedMount::mount(purpose, "test-language", None, vec![])
+            .to_link()
+            .unwrap();
+        let mut link = LinkExpression::from(TestSigner::generate().sign(data));
+        if !signed {
+            link.proof.signature.clear();
+        }
+        p.add_link_expression(link, status, None).await.unwrap();
+    }
+    assert_eq!(
+        entry_links(&p).await.len(),
+        4,
+        "all expressions reached real storage"
+    );
+    let purposes = p.purposes_in_force().await.unwrap();
+    assert_eq!(
+        purposes.keys().cloned().collect::<Vec<_>>(),
+        vec!["signed-shared"]
+    );
+}
