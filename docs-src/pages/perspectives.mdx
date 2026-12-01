@@ -146,8 +146,8 @@ perspective proxies. Show it; do not decide on it. `await` waits for the
 executor, except for `byDID(did)`, which can resolve with a stored profile.
 Everything stored, profiles, expressions and live query results included, belongs
 to the client's token: a client with another token, after a new login too, gets
-none of it. `agent.logout()` removes the token's stored copies from the browser, also when
-the call fails, and the client stores nothing more.
+none of it. `agent.logout()` removes the token's stored copies from the browser before
+it calls the executor, also when the call fails, and the client stores nothing more.
 
 ### SPARQL Query Engine
 

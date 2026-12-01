@@ -1027,12 +1027,13 @@ export class ApiClient {
     }
 
     /**
-     * Revokes the token (`user.logout`), then treats it as refused, as a refusal by the executor
-     * would: the mirror clears this token's stored copies and no later value is stored. It does so
-     * also when the call fails (the executor is unreachable), and the call's error still reaches
-     * the caller.
+     * Clears this token's stored copies and stops later writes before it sends `user.logout`, so
+     * the local clear does not wait for the network. After the reply, or when the call fails (the
+     * executor is unreachable), it treats the token as refused, as a refusal by the executor would.
+     * The call's error still reaches the caller.
      */
     async logout(): Promise<boolean> {
+        this.mirror.refuse()
         try {
             return await this.call('user.logout', {})
         } finally {

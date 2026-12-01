@@ -868,19 +868,39 @@ describe('logout', () => {
         await until(() => stored().every((n) => n === 0));
     });
 
-    test('a value that arrives after logout is not stored', async () => {
+    test('clears before the executor answers user.logout', async () => {
         const { c } = await sessionWithAll();
-        hold('agent.byDIDs', 'expression.get');
-        const late = [c.agent.byDID('did:test:late'), c.expression.get(`${EXPRESSION}2`)];
-        void late.map((p) => p.then(undefined, () => {}));
-        await until(() => calls('agent.byDIDs').length > 0 && calls('expression.get').length > 1);
+        hold('user.logout');
 
-        await c.agent.logout();
+        const out = c.agent.logout();
+        await until(() => calls('user.logout').length > 0);
         await until(() => stored().every((n) => n === 0));
+        release('user.logout');
+
+        expect(await out).toBe(true);
+    });
+
+    test('a value that arrives after logout began is not stored, in any of the four stores', async () => {
+        const { c } = await sessionWithAll();
+        hold('agent.byDIDs', 'expression.get', 'hosting.info', 'user.logout');
+        const late = [c.agent.byDID('did:test:late'), c.expression.get(`${EXPRESSION}2`)];
+        const hosting = c.agent.hostingUserInfo();
+        hosting.subscribe(() => {});
+        await until(() => calls('agent.byDIDs').length > 0 && calls('expression.get').length > 1 && calls('hosting.info').length > 0);
+
+        const out = c.agent.logout();
+        await until(() => stored().every((n) => n === 0));
+        // The socket is still open while user.logout waits: these replies reach the client.
         release('agent.byDIDs');
         release('expression.get');
-        // The sentinel: a reply that comes after the held ones.
-        await c.agent.status().then(undefined, () => {});
+        release('hosting.info');
+        const id = calls('perspective.subscribe').find((s) => s.params.uuid === 'p1')!.params.subscriptionId;
+        FakeWebSocket.instances[0].emit({ type: 'query-subscription-update', perspectiveUuid: 'p1', subscriptionId: id, revision: 1, result: [{ s: 'late' }] });
+        const answered = await Promise.allSettled(late);
+        expect(answered.map((a) => a.status)).toEqual(['fulfilled', 'fulfilled']);
+        await turn();
+        release('user.logout');
+        await out;
         await turn();
 
         expect(stored()).toEqual([0, 0, 0, 0]);
