@@ -641,3 +641,11 @@ async fn m1b_alias_rewrites_incremental_collection_members() {
     assert_eq!(links.len(), 1);
     assert_eq!(links[0].data.target, format!("{lang}://t1"));
 }
+
+#[tokio::test]
+async fn m1b_invalid_removal_target_precedes_any_setter_call() {
+    let (lang, p, id) = m1b_collection_fixture(false).await;
+    let err = call("perspective.mutate", json!({"uuid":p.0,"ops":[{"op":"update","class":"MountThing","id":id,"set":{"title":"changed"},"remove":{"children":["not an IRI"]}}]})).await.unwrap_err();
+    assert!(err.1.contains("children"), "{err:?}");
+    assert_eq!(call_count(&lang).await, 1);
+}
