@@ -2775,6 +2775,23 @@ impl SparqlStore {
             .collect()
     }
 
+    /// Whether this exact link carries the mount engine's private ledger mark.
+    /// A language URL or an unsigned local link alone is not mount provenance.
+    pub(crate) fn is_mount_link(&self, link: &DecoratedLinkExpression) -> Result<bool, Error> {
+        let reifier = make_reifier_iri(&LinkExpression::from(link.clone()));
+        Ok(self
+            .store
+            .quads_for_pattern(
+                Some(reifier.as_ref().into()),
+                Some(NamedNodeRef::new_unchecked(ONT_MOUNTED_BY)),
+                None,
+                Some(GraphNameRef::DefaultGraph),
+            )
+            .next()
+            .transpose()?
+            .is_some())
+    }
+
     /// Every link the mount ledger marks for `lang`, read through the mark
     /// (one query; no scan of the perspective's other links).
     pub(crate) fn mount_marked_links(

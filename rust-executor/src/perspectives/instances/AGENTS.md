@@ -53,7 +53,7 @@ Invariants:
   with an initial value, else every declared predicate (`model_query::existence_predicates`,
   the same tiers the query matches by) — BEFORE it checks the id is absent, so a create that commits between
   the two shows in the check or changes what was read) — plus the committed members of a
-  required collection that `require_members_left` counted on (`get_links`, one read: it is
+  required graph-backed collection that `require_members_left` counted on (`get_links`, one read: it is
   recorded and the batch's staged work is overlaid on that same read (`overlay_batch`), so the
   decision and the expectation agree; two calls each removing a different member must not both
   commit and empty it) — plus, for removals by id that no such read covers (`remove`), what the store
@@ -68,7 +68,9 @@ Invariants:
   all initial values and returns the minted URL; later targets, parents and relation/collection
   values use it. A failure after an interaction attempt is `PartialEffects`, with known minted
   ids and the underlying cause: it is not safe to repeat. Required call-backed removals check
-  intended final membership; an absent or potentially stale mirror without a set is refused.
+  intended final membership using signed links or the mount engine's marked links; an absent
+  or potentially stale mirror without a set is refused. This preflight does not record a graph
+  commit expectation: the call's delta may replace those members before the graph commits.
   Its own batch is discarded on failure. With a caller's
   batch it works in a private fork of it (`fork_batch`: a copy, so its reads see the caller's
   work plus its own) and, when every op succeeded, merges what the fork changed into the

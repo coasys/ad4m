@@ -1792,5 +1792,8 @@ Language effects cannot be rolled back with links. A later failure returns
 `partialEffects`, including `mintedIds` where known and the underlying `cause`;
 the mutate is not safe to repeat. Required collection removals count additions
 in the same update and refuse when authoritative membership is unavailable.
+Their preflight accepts signed members and unsigned members marked by the mount
+engine. The call's delta may refresh those members before the graph batch commits.
+Flow evidence queries still accept only signed links.
 Do not use a caller-owned batch or `Ad4mModel.transaction` for these writes: the
 executor refuses the call before invoking the language.
