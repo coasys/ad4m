@@ -1,6 +1,6 @@
 //! The validated writes against a real perspective.
 
-use super::write::{
+use super::{
     add_to_collection, create, remove_from_collection, InstanceAddToCollection, InstanceCreate,
     InstanceRemoveFromCollection,
 };
