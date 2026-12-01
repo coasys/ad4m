@@ -223,3 +223,54 @@ async fn a_second_owner_cannot_join_a_mounted_neighbourhood_over_rpc() {
     assert_eq!(perspective.mounts().await.unwrap(), vec![lang.clone()]);
     crate::perspectives::unregister_mount(&lang, &p.0);
 }
+
+#[tokio::test]
+async fn m2d_mount_cleanup_retry_requires_the_owner_even_for_the_operator() {
+    use crate::perspectives::perspective_instance::mount_gates::gates;
+    let lang = load_mount_test_language().await;
+    crate::languages::mount_tests::interact(
+        &format!("{lang}://class/MountThing"),
+        "create",
+        json!({"title":"private"}),
+    )
+    .await
+    .unwrap();
+    let alice = crate::test_utils::create_test_user("m2d-cleanup@mount.test");
+    let p = registered_perspective(&[]).await;
+    let perspective = crate::perspectives::get_perspective(&p.0).unwrap();
+    perspective.persisted.update(|h| h.add_owner(&alice)).await;
+    let params = json!({"uuid": p.0, "languageAddress": lang});
+    let owner = || RequestContext::user_for_test(&alice, update_everywhere());
+    call_as(owner(), "perspective.mount", params.clone())
+        .await
+        .unwrap();
+    gates::fail_next_cleanup(&lang);
+    let failed = call_as(owner(), "perspective.unmount", params.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        failed.1.contains("injected mirror cleanup failure"),
+        "{failed:?}"
+    );
+    assert!(perspective.mounts().await.unwrap().is_empty());
+    assert!(perspective.active_mount_generation(&lang).await.is_none());
+    let before = perspective.sparql_store.mount_marked_links(&lang).unwrap();
+    assert!(!before.is_empty());
+    let denied = call_as(
+        RequestContext::operator_for_test(),
+        "perspective.unmount",
+        params.clone(),
+    )
+    .await;
+    let after = perspective.sparql_store.mount_marked_links(&lang).unwrap();
+    call_as(owner(), "perspective.unmount", params)
+        .await
+        .unwrap();
+    assert_eq!(denied.unwrap_err().0, 403);
+    assert_eq!(after, before, "non-owner removed residual mirror data");
+    assert!(perspective
+        .sparql_store
+        .mount_marked_links(&lang)
+        .unwrap()
+        .is_empty());
+}

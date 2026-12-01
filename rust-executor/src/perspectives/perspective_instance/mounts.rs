@@ -817,6 +817,7 @@ impl PerspectiveInstance {
     /// A pushed delta for a mount that is not active: kept if the mount is
     /// `Mounting` (review finding 5), dropped otherwise.
     pub(crate) async fn queue_mount_delta(&self, lang_address: &str, delta: &MountDelta, seq: u64) {
+        pause(lang_address, MountPoint::DeltaQueue).await;
         let mut slot = self.mount_lifecycles.lock(lang_address).await;
         if slot.phase == MountPhase::Mounting {
             slot.queue_delta(delta, seq);

@@ -15,6 +15,8 @@ pub(crate) enum MountPoint {
     SnapshotReading,
     /// The first mount, after its snapshot read and before any writes.
     InitialSnapshotFetched,
+    /// A pushed delta observed a non-active slot, before taking its queue lock.
+    DeltaQueue,
     /// A delta (pushed or a call's result), before it is applied.
     DeltaReceived,
     /// The per-record diff, after it read the record's current links and
