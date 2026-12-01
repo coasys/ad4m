@@ -1,8 +1,10 @@
-//! A perspective's link-language lifecycle on the web executor (S13b): attach,
-//! detach, attach another language. The instance's attached language slot and
-//! the emit routing follow the handle's `neighbourhood`: a detached
-//! perspective ingests nothing the language emits and stays Private, and a
-//! re-attached one commits through the new language — not the old one.
+//! A perspective's link-language lifecycle on the web executor (S13b): one
+//! attach per perspective, ever. A second attach with a different address is
+//! refused — the error says to reload the Worker to change it — and
+//! re-attaching the same address is a no-op. Detach is refused: the only way
+//! to end a link language is to tear its perspective down, and even a
+//! perspective re-created under a uuid this Worker attached keeps that
+//! uuid's address.
 #![cfg(target_arch = "wasm32")]
 
 use std::cell::RefCell;
@@ -16,19 +18,11 @@ use rust_executor::languages::capability::Capability;
 use rust_executor::perspectives;
 use rust_executor::perspectives::perspective_instance::PerspectiveInstance;
 use rust_executor::rt;
-use rust_executor::types::{
-    Link, LinkExpression, LinkStatus, PerspectiveDiff, PerspectiveHandle, PerspectiveState,
-};
+use rust_executor::types::{Link, LinkStatus, PerspectiveDiff, PerspectiveHandle, PerspectiveState};
 use rust_executor::web::boot;
 use serde_json::{json, Value as JsonValue};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_test::wasm_bindgen_test;
-
-#[wasm_bindgen]
-extern "C" {
-    #[wasm_bindgen(js_namespace = console)]
-    fn log(s: &str);
-}
 
 /// Two rooms, one language address each.
 const ROOM_A: &str = "QmWebLifecycleRoomA";
@@ -171,21 +165,6 @@ async fn attached(perspective: &PerspectiveInstance) {
     .await;
 }
 
-/// A signed link expression, as a real diff's addition is signed by its
-/// author: `retain_ingestible` drops an unverifiable one.
-fn signed_link(target: &str) -> LinkExpression {
-    rust_executor::agent::create_signed_expression(
-        Link {
-            source: "test://lifecycle/source".to_string(),
-            predicate: Some("test://lifecycle/predicate".to_string()),
-            target: target.to_string(),
-        },
-        &AgentContext::main_agent(),
-    )
-    .expect("the test agent signs")
-    .into()
-}
-
 fn test_link(target: &str) -> Link {
     Link {
         source: "test://lifecycle/source".to_string(),
@@ -214,153 +193,136 @@ async fn link_reaches(perspective: &mut PerspectiveInstance, room: &str, target:
     .await;
 }
 
-/// attach room A, detach, attach room B: the link made after that must go to
-/// room B and NOT to room A (finding 1). A stale attached language would keep
-/// committing through A.
+/// Attach room B on a perspective already on room A: the second attach is
+/// refused — a perspective never moves rooms in one Worker — and the first
+/// language still syncs.
 #[wasm_bindgen_test]
-async fn a_reattached_perspective_commits_through_the_new_language() {
+async fn a_second_attach_with_another_address_is_refused() {
     init_state();
-    let mut perspective = new_perspective("lifecycle-reattach").await;
+    let mut perspective = new_perspective("lifecycle-attach-refused").await;
 
     boot::attach_link_language(&perspective.uuid, ROOM_A, false)
         .await
         .expect("attach room A");
     attached(&perspective).await;
-    link_reaches(&mut perspective, ROOM_A, "test://lifecycle/before-detach").await;
 
-    boot::detach_link_language(&perspective.uuid)
+    let error = boot::attach_link_language(&perspective.uuid, ROOM_B, false)
         .await
-        .expect("detach");
-    boot::attach_link_language(&perspective.uuid, ROOM_B, false)
-        .await
-        .expect("attach room B");
-
-    link_reaches(&mut perspective, ROOM_B, "test://lifecycle/after-reattach").await;
+        .expect_err("a second attach with a different address is refused");
     assert!(
-        !has_target(ROOM_A, "test://lifecycle/after-reattach"),
-        "the post-reattach link went to room A: {:?}",
+        error.contains("reload the Worker"),
+        "the refusal says to reload the Worker: {error}"
+    );
+
+    // Room A's attach is untouched: the perspective still syncs through it.
+    link_reaches(&mut perspective, ROOM_A, "test://lifecycle/after-refused").await;
+    assert!(
+        !has_target(ROOM_B, "test://lifecycle/after-refused"),
+        "a link reached the refused room: {:?}",
+        commits_for(ROOM_B),
+    );
+}
+
+/// Re-attaching the address the perspective already has is a no-op: the
+/// handle is not rewritten (its state stays Synced, no neighbourhood write
+/// wakes the attach loop again) and nothing new commits.
+#[wasm_bindgen_test]
+async fn reattaching_the_same_address_is_a_noop() {
+    init_state();
+    let mut perspective = new_perspective("lifecycle-attach-noop").await;
+
+    boot::attach_link_language(&perspective.uuid, ROOM_A, false)
+        .await
+        .expect("attach room A");
+    attached(&perspective).await;
+    link_reaches(&mut perspective, ROOM_A, "test://lifecycle/noop-before").await;
+    let commits_before = commits_for(ROOM_A).len();
+
+    boot::attach_link_language(&perspective.uuid, ROOM_A, false)
+        .await
+        .expect("re-attaching the same address answers Ok");
+    assert_eq!(
+        perspective.persisted.lock().await.state,
+        PerspectiveState::Synced,
+        "a real second attach would have reset the state",
+    );
+    rt::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        commits_for(ROOM_A).len(),
+        commits_before,
+        "the no-op attach sent commits of its own: {:?}",
         commits_for(ROOM_A),
     );
+
+    link_reaches(&mut perspective, ROOM_A, "test://lifecycle/noop-after").await;
 }
 
-/// attach room B directly on a perspective whose link language is room A: the
-/// second attach is a transition — the slot and route move to B, so the next
-/// link commits through B (finding 1).
+/// Detach is refused — the only way to end a link language is to tear the
+/// perspective down — and the attached perspective keeps working.
 #[wasm_bindgen_test]
-async fn a_second_attach_transitions_to_the_new_language() {
+async fn detach_is_refused_and_the_perspective_keeps_syncing() {
     init_state();
-    let mut perspective = new_perspective("lifecycle-transition").await;
+    let mut perspective = new_perspective("lifecycle-detach-refused").await;
 
     boot::attach_link_language(&perspective.uuid, ROOM_A, false)
         .await
         .expect("attach room A");
     attached(&perspective).await;
-    link_reaches(
-        &mut perspective,
-        ROOM_A,
-        "test://lifecycle/transition-before",
-    )
-    .await;
 
-    boot::attach_link_language(&perspective.uuid, ROOM_B, false)
+    let error = boot::detach_link_language(&perspective.uuid)
         .await
-        .expect("attach room B while room A is attached");
-    link_reaches(
-        &mut perspective,
-        ROOM_B,
-        "test://lifecycle/transition-after",
-    )
-    .await;
+        .expect_err("detach is refused");
     assert!(
-        !has_target(ROOM_A, "test://lifecycle/transition-after"),
-        "the post-transition link went to room A",
+        error.contains("tear the perspective down"),
+        "the refusal names the only way out: {error}"
     );
+    assert_eq!(
+        perspective.persisted.lock().await.state,
+        PerspectiveState::Synced,
+        "a refused detach still changed the handle",
+    );
+
+    link_reaches(&mut perspective, ROOM_A, "test://lifecycle/detach-refused").await;
 }
 
-/// After detach: nothing the language emits is routed in (the route cache
-/// entry is gone), the state does not flip back from Private (the sync loop
-/// idles), and a local link write returns without queueing — the queue is
-/// for a neighbourhood's commits, which a private perspective has none of
-/// (finding 2).
+/// The Worker remembers an address even after its perspective is gone: a
+/// perspective re-created under a uuid that was attached before still cannot
+/// take another address — and re-attaching the one it had is a no-op, so the
+/// re-created perspective gets no neighbourhood back.
 #[wasm_bindgen_test]
-async fn a_detached_perspective_ingests_nothing_and_stays_private() {
-    log("M0 before init");
+async fn a_uuid_that_had_a_language_keeps_it_after_teardown() {
     init_state();
-    log("M1 after init");
-    let mut perspective = new_perspective("lifecycle-detach").await;
-    log("M2 after new_perspective");
+    let name = "lifecycle-ever-had";
+    let perspective = new_perspective(name).await;
+    let uuid = perspective.uuid.clone();
 
-    boot::attach_link_language(&perspective.uuid, ROOM_A, false)
+    boot::attach_link_language(&uuid, ROOM_A, false)
         .await
         .expect("attach room A");
-    log("M3 after attach");
     attached(&perspective).await;
-    link_reaches(&mut perspective, ROOM_A, "test://lifecycle/detach-before").await;
 
-    boot::detach_link_language(&perspective.uuid)
+    perspectives::remove_perspective(&uuid)
         .await
-        .expect("detach");
+        .expect("the perspective is torn down");
+    let mut handle = PerspectiveHandle::new_from_name(name.to_string());
+    handle.uuid = uuid.clone();
+    perspectives::add_perspective(handle, None)
+        .await
+        .expect("a perspective re-added under the same uuid");
+    let perspective = perspectives::get_perspective(&uuid).expect("the new instance");
+
+    let error = boot::attach_link_language(&uuid, ROOM_B, false)
+        .await
+        .expect_err("a uuid this Worker attached to A is refused room B");
+    assert!(error.contains("reload the Worker"), "{error}");
+
+    boot::attach_link_language(&uuid, ROOM_A, false)
+        .await
+        .expect("the address it had is a no-op");
+    rt::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         perspective.persisted.lock().await.state,
         PerspectiveState::Private,
-    );
-
-    // The language still emits: its address's route is gone, so the diff and
-    // the sync-state change reach no perspective.
-    host::language_emit_perspective_diff(
-        ROOM_A.to_string(),
-        serde_json::to_string(&PerspectiveDiff {
-            additions: vec![signed_link("test://lifecycle/detached-remote")],
-            removals: vec![],
-        })
-        .unwrap(),
-    )
-    .expect("the emit answers");
-    host::language_emit_sync_state(ROOM_A.to_string(), "Synced".to_string())
-        .expect("the sync-state emit answers");
-
-    // Give the spawned ingest task and the sync loop their chance to flip
-    // the state: on the bug both run and land their writes.
-    rt::time::sleep(Duration::from_millis(500)).await;
-
-    assert_eq!(
-        perspective.persisted.lock().await.state,
-        PerspectiveState::Private,
-        "the state flipped back from Private",
-    );
-    let links = perspective
-        .get_links(&Default::default())
-        .await
-        .expect("get_links");
-    assert!(
-        !links
-            .iter()
-            .any(|l| l.data.target == "test://lifecycle/detached-remote"),
-        "a diff arrived after detach: {links:?}",
-    );
-
-    // A link written on the detached perspective returns without queueing:
-    // `commit` answers early for a private perspective.
-    perspective
-        .add_link(
-            test_link("test://lifecycle/detached-local"),
-            LinkStatus::Shared,
-            None,
-            &AgentContext::main_agent(),
-        )
-        .await
-        .expect("add_link");
-    rt::time::sleep(Duration::from_millis(200)).await;
-    let pending_ids = rust_executor::db_backend::db_backend()
-        .get_pending_diffs(&perspective.uuid, Some(10))
-        .map(|(_, ids)| ids)
-        .unwrap_or_default();
-    assert!(
-        pending_ids.is_empty(),
-        "the detached commit queued diffs: {pending_ids:?}",
-    );
-    assert!(
-        !has_target(ROOM_A, "test://lifecycle/detached-local"),
-        "the post-detach link went to room A",
+        "the no-op attach gave the re-created perspective a neighbourhood",
     );
 }
