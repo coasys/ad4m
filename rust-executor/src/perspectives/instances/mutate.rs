@@ -148,6 +148,7 @@ pub(crate) struct Mutated {
     pub class_name: String,
     pub id: String,
     pub deleted: bool,
+    pub links_removed: usize,
 }
 
 fn call_error(error: InstanceError) -> MutateError {
@@ -765,6 +766,7 @@ async fn run_op(
                 class_name: created.class_name,
                 id: created.base_uri,
                 deleted: false,
+                links_removed: 0,
             })
         }
         MutateOp::Update {
@@ -820,6 +822,7 @@ async fn run_op(
                 class_name = updated.class_name;
                 base_uri = updated.base_uri;
             }
+            let mut links_removed = 0;
             let mut emptied = Vec::new();
             let called = remove_calls
                 .run(perspective, agent, batch.as_deref())
@@ -854,6 +857,7 @@ async fn run_op(
                     if target_class == class {
                         class_name = removed.class_name;
                     }
+                    links_removed += removed.links_removed;
                     base_uri = removed.base_uri;
                 }
             }
@@ -918,6 +922,7 @@ async fn run_op(
                 class_name,
                 id: base_uri,
                 deleted: false,
+                links_removed,
             })
         }
         MutateOp::Delete { class, id } => {
@@ -936,6 +941,7 @@ async fn run_op(
                 class_name: removed.class_name,
                 id: removed.base_uri,
                 deleted: true,
+                links_removed: removed.links_removed,
             })
         }
     }

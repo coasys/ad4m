@@ -1134,7 +1134,42 @@ pub async fn remove_from_collection(
     agent: &AgentContext,
     params: InstanceRemoveFromCollection,
 ) -> Result<CollectionItemRemoved, InstanceError> {
-    remove_from_collection_with(perspective, agent, params, &Pending::default()).await
+    let (class_name, shape) = resolve_writable_class(perspective, &params.class_name).await?;
+    let infos = class_properties(&shape);
+    let collection = resolve_collection(
+        &class_name,
+        &infos,
+        &params.collection,
+        &params.item_uri,
+        true,
+    )
+    .map_err(|error| invalid(&class_name, vec![error]))?
+    .name()
+    .to_string();
+    let mut result = super::mutate(
+        perspective,
+        agent,
+        vec![super::MutateOp::Update {
+            class: class_name,
+            id: params.base_uri,
+            set: Map::new(),
+            add: Default::default(),
+            remove: [(collection.clone(), vec![params.item_uri.clone()])]
+                .into_iter()
+                .collect(),
+        }],
+        params.batch_id,
+    )
+    .await
+    .map_err(|error| error.error)?;
+    let result = result.remove(0);
+    Ok(CollectionItemRemoved {
+        class_name: result.class_name,
+        base_uri: result.id,
+        collection,
+        item_uri: params.item_uri,
+        links_removed: result.links_removed,
+    })
 }
 
 /// [`remove_from_collection`], with what the earlier ops of the same `mutate` call did.
