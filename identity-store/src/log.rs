@@ -681,7 +681,8 @@ impl Store {
         }
         // The inboxes and requests of keys this append ended, and the messages of a replaced
         // master, go with it.
-        inbox::purge_ended(&tx, chain.state(), head.seq)?;
+        let first_seq = entries.first().map_or(head.seq, |e| e.seq);
+        inbox::purge_ended(&tx, chain.state(), first_seq, head.seq)?;
         let signed = self.key.sign_head(scid, head.seq, &head.hash, now);
         db::put_head(&tx, &signed)?;
         tx.commit()?;

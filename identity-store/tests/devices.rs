@@ -172,6 +172,100 @@ async fn the_master_writes_a_joined_inbox_and_only_its_device_reads_and_acknowle
 }
 
 #[tokio::test]
+async fn an_inbox_read_pages_by_a_rising_seq_within_a_byte_budget_and_the_reader_continues() {
+    let t = TestStore::with_identity_burst(100);
+    let alice = Person::new("alice");
+    t.publish(&alice).await;
+    let path = format!("/v1/inbox/{}/d1", alice.scid());
+    let d1 = ("d1", &alice.device_key(1));
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let reply = master_put_joined(&t, &alice, "d1", &alice.seal_master("d1")).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+        ids.push(reply.body["id"].as_str().unwrap().to_string());
+    }
+    let address = identity_store::inbox::joined_address(&alice.scid(), "d1");
+
+    // A page holds whole messages within the budget, and at least one whatever the budget.
+    let all = t.store.inbox_page(&address, 0, usize::MAX).unwrap();
+    assert_eq!(
+        all.iter().map(|m| &m.id).collect::<Vec<_>>(),
+        ids.iter().collect::<Vec<_>>()
+    );
+    assert!(all.windows(2).all(|w| w[0].seq < w[1].seq));
+    let one = serde_json::to_vec(&all[0]).unwrap().len();
+    for budget in [0, one, one + 1] {
+        let page = t.store.inbox_page(&address, 0, budget).unwrap();
+        assert_eq!(page.len(), 1, "budget {budget}");
+    }
+    // Two messages fit when the budget is theirs, and not three.
+    let two = one + serde_json::to_vec(&all[1]).unwrap().len();
+    assert_eq!(t.store.inbox_page(&address, 0, two).unwrap().len(), 2);
+
+    // The reader continues from the last seq it has until a page is empty: every message once.
+    let (mut after, mut seen) = (0, Vec::new());
+    loop {
+        let page = t.store.inbox_page(&address, after, one + 1).unwrap();
+        let Some(last) = page.last() else { break };
+        after = last.seq;
+        seen.extend(page.into_iter().map(|m| m.id));
+    }
+    assert_eq!(seen, ids);
+
+    // The route takes the same cursor, and a bad one is 400.
+    // The signed path is the path without its query.
+    let read = |query: String| {
+        let header = alice.request("d1", d1.1, "GET", &path, b"", t.now() + 60);
+        let uri = format!("{path}?{query}");
+        let t = &t;
+        async move { t.send("GET", &uri, None, Some(header)).await }
+    };
+    let reply = read(format!("after={}", all[0].seq)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body.as_array().unwrap().len(), 2);
+    assert_eq!(reply.body[0]["id"], ids[1].as_str());
+    assert_eq!(reply.body[0]["seq"], all[1].seq);
+    let reply = read("after=x".to_string()).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+
+    // An acknowledgement never makes a later message reuse a seq.
+    let ack = format!("{path}/{}", ids[2]);
+    assert_eq!(
+        signed(&t, &alice, "DELETE", &ack, d1).await.status,
+        StatusCode::NO_CONTENT
+    );
+    let reply = master_put_joined(&t, &alice, "d1", &alice.seal_master("d1")).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    let later = t
+        .store
+        .inbox_page(&address, all[2].seq, usize::MAX)
+        .unwrap();
+    assert_eq!(later.len(), 1);
+    assert!(later[0].seq > all[2].seq);
+}
+
+#[tokio::test]
+async fn a_refused_acknowledgement_spends_no_nonce() {
+    let t = TestStore::with_identity_burst(100);
+    let alice = Person::new("alice");
+    t.publish(&alice).await;
+    let ack = format!("/v1/inbox/{}/d1/nosuchmessage", alice.scid());
+    let header = alice.request(
+        "d1",
+        &alice.device_key(1),
+        "DELETE",
+        &ack,
+        b"",
+        t.now() + 60,
+    );
+    let first = t.send("DELETE", &ack, None, Some(header.clone())).await;
+    assert_eq!(first.status, StatusCode::NOT_FOUND);
+    // The 404 rolled the nonce back with the delete: the same request answers the same.
+    let again = t.send("DELETE", &ack, None, Some(header)).await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.body);
+}
+
+#[tokio::test]
 async fn a_joined_write_needs_the_current_master_and_a_valid_device_key_without_the_bot_mark() {
     let t = TestStore::with_identity_burst(100);
     let (mut alice, phone) = alice_with_phone(&t).await;
@@ -364,7 +458,8 @@ async fn a_rotate_drops_the_messages_the_replaced_master_wrote() {
     let t = TestStore::with_identity_burst(100);
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
-    master_put_joined(&t, &alice, "d1", &alice.seal_master("d1")).await;
+    let first = master_put_joined(&t, &alice, "d1", &alice.seal_master("d1")).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.body);
     let rotate = alice.rotate(&[]);
     assert_eq!(
         t.append_push(&mut alice, rotate).await.status,

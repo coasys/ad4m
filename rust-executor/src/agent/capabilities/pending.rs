@@ -323,58 +323,78 @@ impl PendingRequests {
     }
 
     /// Drops the approved requests that `ends` (the approvals a revocation ends with their
-    /// session), under the lock a redemption mints under: a redemption either finished before
-    /// (its grant exists for the revocation that follows to end) or finds no request. Call it
-    /// before ending the grants. An unapproved request has no approver and stays. Returns
-    /// how many went.
-    fn drop_approved(&self, ends: impl Fn(&PendingRequest) -> bool) -> usize {
+    /// session), then runs `then` with the lock still held: a redemption mints under that
+    /// lock, so it either finished before (its grant exists for `then` to select and end)
+    /// or finds no request. `then` selects and ends the grants (in memory; no store write)
+    /// and must not touch these requests. An unapproved request has no approver and stays.
+    fn drop_approved<T>(
+        &self,
+        ends: impl Fn(&PendingRequest) -> bool,
+        then: impl FnOnce() -> T,
+    ) -> T {
         let mut pending = self.lock();
-        let before = pending.len();
         pending.retain(|_, request| request.code.is_none() || !ends(request));
-        before - pending.len()
+        then()
     }
 
-    /// Drops the approvals of sessions bound to the device key `key` of the identity `scid`:
-    /// [`crate::agent::grants::Grants::revoke_key`]'s selection.
-    pub fn drop_key(&self, scid: &str, key: &str) -> usize {
-        self.drop_approved(|r| {
-            r.approval
-                .as_ref()
-                .is_some_and(|a| a.key.scid == scid && a.key.key == key)
-        })
+    /// Drops the approvals of sessions bound to the device key `key` of the identity `scid`,
+    /// then runs `then` under the lock: [`crate::agent::grants::Grants::revoke_key`]'s
+    /// selection.
+    pub fn drop_key<T>(&self, scid: &str, key: &str, then: impl FnOnce() -> T) -> T {
+        self.drop_approved(
+            |r| {
+                r.approval
+                    .as_ref()
+                    .is_some_and(|a| a.key.scid == scid && a.key.key == key)
+            },
+            then,
+        )
     }
 
     /// Drops the approvals of sessions bound to the identity `scid`, except those of the
-    /// session `keep` and approvals made at or after `before`:
-    /// [`crate::agent::grants::Grants::revoke_identity`]'s selection.
-    pub fn drop_identity(&self, scid: &str, keep: Option<&TokenId>, before: Option<u64>) -> usize {
-        self.drop_approved(|r| {
-            r.approval.as_ref().is_some_and(|a| {
-                a.key.scid == scid
-                    && Some(&a.grant) != keep
-                    && before.is_none_or(|before| r.approved_at < before)
-            })
-        })
+    /// session `keep` and approvals made at or after `before`, then runs `then` under the
+    /// lock: [`crate::agent::grants::Grants::revoke_identity`]'s selection.
+    pub fn drop_identity<T>(
+        &self,
+        scid: &str,
+        keep: Option<&TokenId>,
+        before: Option<u64>,
+        then: impl FnOnce() -> T,
+    ) -> T {
+        self.drop_approved(
+            |r| {
+                r.approval.as_ref().is_some_and(|a| {
+                    a.key.scid == scid
+                        && Some(&a.grant) != keep
+                        && before.is_none_or(|before| r.approved_at < before)
+                })
+            },
+            then,
+        )
     }
 
     /// Drops the approved requests for `agent`, except those the session `keep` approved and
-    /// approvals made at or after `before`: the selection of
+    /// approvals made at or after `before`, then runs `then` under the lock: the selection of
     /// [`crate::agent::grants::Grants::revoke_agent_except`], which ends every grant on the
     /// agent, approved apps included.
-    pub fn drop_agent(
+    pub fn drop_agent<T>(
         &self,
         agent: &AgentContext,
         keep: Option<&TokenId>,
         before: Option<u64>,
-    ) -> usize {
-        self.drop_approved(|r| {
-            r.target == RequestTarget::Agent(agent.clone())
-                && r.approval
-                    .as_ref()
-                    .map(|a| &a.grant)
-                    .is_none_or(|g| Some(g) != keep)
-                && before.is_none_or(|before| r.approved_at < before)
-        })
+        then: impl FnOnce() -> T,
+    ) -> T {
+        self.drop_approved(
+            |r| {
+                r.target == RequestTarget::Agent(agent.clone())
+                    && r.approval
+                        .as_ref()
+                        .map(|a| &a.grant)
+                        .is_none_or(|g| Some(g) != keep)
+                    && before.is_none_or(|before| r.approved_at < before)
+            },
+            then,
+        )
     }
 
     /// Redeems the request when `code` is its code, in one step under the lock: `mint` gets

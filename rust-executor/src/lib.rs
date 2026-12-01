@@ -691,6 +691,13 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
                     &config.admin_credential,
                 )
             })
+            .and_then(|()| {
+                crate::config::refuse_custody_channel_without_loopback_listener(
+                    config.custody_channel == Some(true),
+                    config.localhost,
+                    &config.tls,
+                )
+            })
     {
         return refused_start(
             exit::StartRefused::new(exit::ExitReason::ConfigRefused, reason).into(),

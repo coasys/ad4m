@@ -361,7 +361,7 @@ export interface FlatLanguageExports {
     identityClaimOffer?(did: string, offerId: string, claim: Claim): Promise<ClaimReceipt>;
     identityOfferState?(did: string, offerId: string, key: string, waitSec?: number): Promise<OfferProgress>;
     identityInboxPut?(address: InboxAddress, write: InboxWrite, req: SignedRequest): Promise<InboxStored>;
-    identityInboxList?(address: InboxAddress, auth: SignedRequest | PreInboxAuth, waitSec?: number): Promise<InboxMessage[]>;
+    identityInboxList?(address: InboxAddress, auth: SignedRequest | PreInboxAuth, waitSec?: number, after?: number): Promise<InboxMessage[]>;
     identityInboxAck?(address: InboxAddress, id: string, auth: SignedRequest | PreInboxAuth): Promise<void>;
     identityGetRecord?(did: string, req: SignedRequest): Promise<StoredRecord | null>;
     identityPutRecord?(did: string, record: SealedRecord, req: SignedRequest): Promise<RecordStored>;

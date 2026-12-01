@@ -640,6 +640,7 @@ impl IdentityService {
                 publish(
                     Topic::LinkTicket,
                     LinkTicketEvent {
+                        device: prepared.device.clone(),
                         did,
                         offer_id: claim.offer_id,
                         match_code: claim.match_code,
@@ -654,6 +655,11 @@ impl IdentityService {
                     ticket.offer_id,
                     e.message
                 );
+                // A rate limit or a store that is down may pass: the ticket stays for the next
+                // round. The other refusals (first-link, cancelled, 400, 403, 410) never will.
+                if e.code == 429 || e.code >= 500 {
+                    return false;
+                }
                 false
             }
         };
@@ -1313,6 +1319,41 @@ mod tests {
         .await;
         assert!(store.claims.lock().unwrap().is_empty());
         assert!(inbox_events(&mut events).is_empty());
+        ends(&service);
+    }
+
+    /// A claim that fails for a reason that may pass (the store is down or rate-limits) leaves
+    /// the ticket in the inbox: the next round claims it. A permanent refusal deletes it.
+    #[tokio::test]
+    async fn a_ticket_whose_claim_failed_for_a_retryable_reason_is_kept() {
+        let log = TestLog::new(92);
+        let (service, store) = holder_store(&log);
+        let _record = OperatorRecord::set(&did_of(&log.scid()));
+        store
+            .claim_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut events = crate::pubsub::get_global_pubsub().await.subscribe_events();
+        let prepared = prepare_device(&service, None).await.unwrap();
+        let device = DeviceString::parse(&prepared.device).unwrap();
+        let offer_id = push_ticket(&log, &store, &device);
+
+        // Two attempts: the failed one left the ticket for the next round.
+        until("the retry", || store.claims.lock().unwrap().len() >= 2).await;
+        assert!(store.acks.lock().unwrap().is_empty());
+        assert_eq!(store.inbox.lock().unwrap().len(), 1, "the ticket waits");
+        assert!(inbox_events(&mut events).is_empty());
+
+        store
+            .claim_down
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        until("the acknowledgement", || {
+            !store.acks.lock().unwrap().is_empty()
+        })
+        .await;
+        let announced = inbox_events(&mut events);
+        assert_eq!(announced.len(), 1);
+        let event: LinkTicketEvent = serde_json::from_value(announced[0].payload.clone()).unwrap();
+        assert_eq!(event.offer_id, offer_id);
         ends(&service);
     }
 

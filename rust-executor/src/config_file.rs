@@ -310,6 +310,11 @@ pub(crate) const INLINE_SECRETS: &[(&str, &str)] = &[
         "custody_credential is not allowed in the config file; with --custody-channel the \
          custody service writes it as the first line of the executor's stdin",
     ),
+    (
+        "/custodyCredential",
+        "custody_credential is not allowed in the config file; with --custody-channel the \
+         custody service writes it as the first line of the executor's stdin",
+    ),
 ];
 
 /// The secret values, resolved outside the config file. `Debug` shows only
@@ -407,6 +412,17 @@ fn secret_from_env(
             .map(|path| read_secret_file(Path::new(path)))
             .transpose(),
     }
+}
+
+/// `std::env::var` as the lookup [`ExecutorSecrets::from_env`] takes, with one difference: a
+/// custody credential variable ([`crate::config::CUSTODY_CREDENTIAL_VARIABLES`]) set to a
+/// non-Unicode value reads as set (lossy), not as unset, so the start still refuses it. The
+/// value of those variables is never used.
+pub fn process_env(name: &str) -> Option<String> {
+    if crate::config::CUSTODY_CREDENTIAL_VARIABLES.contains(&name) {
+        return std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
+    }
+    std::env::var(name).ok()
 }
 
 /// Reads a secret from `path`, which must not be readable by group or
@@ -970,6 +986,21 @@ mod tests {
         let echoed = crate::config_rpc::runtime_config(Some(&file), &[]).unwrap();
         assert!(!echoed.values.contains_key("custody_credential"));
         assert_eq!(echoed.values["port"], 4000);
+
+        // The spelling of the executor's own JSON config is refused and left out as well.
+        let err = parse(r#"{"custodyCredential": "pasted-custody"}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("custody_credential is not allowed"), "{err}");
+        assert!(!err.contains("pasted-custody"), "{err}");
+        std::fs::write(
+            &file,
+            r#"{"port": 4000, "custodyCredential": "pasted-custody"}"#,
+        )
+        .unwrap();
+        let echoed = crate::config_rpc::runtime_config(Some(&file), &[]).unwrap();
+        assert!(!echoed.values.contains_key("custodyCredential"));
+        assert_eq!(echoed.values["port"], 4000);
     }
 
     #[test]
@@ -1153,6 +1184,21 @@ mod tests {
             assert!(message.contains(variable), "{message}");
             assert!(message.contains("first line of stdin"), "{message}");
             assert!(!message.contains("\"custody\""), "{message}");
+        }
+
+        // A non-Unicode value is still a set variable.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            for variable in crate::config::CUSTODY_CREDENTIAL_VARIABLES {
+                std::env::set_var(variable, std::ffi::OsStr::from_bytes(b"cus\xFFtody"));
+                let error = ExecutorSecrets::from_env(process_env, &file);
+                std::env::remove_var(variable);
+                let message = error
+                    .expect_err("a non-Unicode custody variable is refused")
+                    .to_string();
+                assert!(message.contains(variable), "{message}");
+            }
         }
 
         let path = |p: &PathBuf| p.to_string_lossy().into_owned();

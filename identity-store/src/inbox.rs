@@ -22,7 +22,7 @@ use ad4m_identity_core::inbox::{
     MAX_JOINED_MESSAGES, MAX_PRE_MESSAGES, MAX_SEALED_BYTES, PRE_AUTH_MAX_AHEAD_S,
 };
 use ad4m_identity_core::KeyState;
-use ad4m_ldk::identity::{InboxMessage, InboxWrite, InboxWriter};
+use ad4m_ldk::identity::{InboxMessage, InboxWrite, InboxWriter, MAX_INBOX_PAGE_BYTES};
 use rusqlite::{params, Connection, TransactionBehavior};
 use serde_json::{json, Value};
 
@@ -124,17 +124,24 @@ pub(crate) fn drop_closed_offer_messages(conn: &Connection, scid: &str) -> Resul
     Ok(())
 }
 
-/// After an append: deletes the joined inboxes and the requests of every key the log no
-/// longer holds valid at `head_seq`, and every joined message written by a master key that is
-/// no longer the current one.
+/// After an append whose first event is `first_seq`: deletes the joined inboxes and the
+/// requests of every key this append ended (unlinked or revoked at `first_seq` or later, so
+/// not valid at `head_seq`), and every joined message written by a master key that is no
+/// longer the current one.
 pub(crate) fn purge_ended(
     conn: &Connection,
     state: &KeyState,
+    first_seq: u64,
     head_seq: u64,
 ) -> Result<(), ApiError> {
     let scid = &state.scid;
     for record in state.keys.values() {
-        if !state.key_valid_at(&record.id, head_seq) {
+        let ended = [record.revoked, record.unlinked]
+            .into_iter()
+            .flatten()
+            .min()
+            .is_some_and(|seq| seq >= first_seq);
+        if ended && !state.key_valid_at(&record.id, head_seq) {
             conn.execute(
                 "DELETE FROM inbox WHERE scid = ?1 AND key_id = ?2",
                 params![scid, record.id],
@@ -199,9 +206,11 @@ impl Store {
             ApiError::invalid("malformed", "a pre-join write names its offer in bind")
         })?;
         let did = ad4m_identity_core::did_of(&bind.scid);
-        let now = self.now();
         let mut conn = self.db.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // The clock is read once the write lock is held: the offer's expiry is judged at the
+        // time the message is stored.
+        let now = self.now();
         // The request, the offer and the writer are checked against the log and the offers as
         // this transaction sees them.
         let verified = self.verify_request_in(&tx, incoming, Some(&did), Signer::AnyKey)?;
@@ -258,9 +267,9 @@ impl Store {
             ));
         }
         let did = ad4m_identity_core::did_of(scid);
-        let now = self.now();
         let mut conn = self.db.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = self.now();
         // The writer and the receiver are checked against the log as this transaction sees it.
         let verified = self.verify_request_in(&tx, incoming, Some(&did), Signer::AnyKey)?;
         let chain = &verified.chain;
@@ -304,8 +313,23 @@ impl Store {
         key_id: &str,
         incoming: &Incoming<'_>,
     ) -> Result<(), ApiError> {
+        let mut conn = self.db.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.check_joined_reader_in(&tx, scid, key_id, incoming)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// [`Store::check_joined_reader`] inside the caller's transaction, nonce included.
+    fn check_joined_reader_in(
+        &self,
+        conn: &Connection,
+        scid: &str,
+        key_id: &str,
+        incoming: &Incoming<'_>,
+    ) -> Result<(), ApiError> {
         let did = ad4m_identity_core::did_of(scid);
-        let verified = self.verify_request(incoming, Some(&did), Signer::AnyKey)?;
+        let verified = self.verify_request_in(conn, incoming, Some(&did), Signer::AnyKey)?;
         if verified.key_id != key_id || !verified.chain.state().keys.contains_key(key_id) {
             return Err(reader_refused("only the inbox's own device key reads it"));
         }
@@ -317,6 +341,22 @@ impl Store {
     /// address, method and path, not expired, with a fresh nonce.
     pub fn check_pre_reader(
         &self,
+        address: &str,
+        header: Option<&str>,
+        method: &str,
+        path: &str,
+    ) -> Result<(), ApiError> {
+        let mut conn = self.db.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.check_pre_reader_in(&tx, address, header, method, path)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// [`Store::check_pre_reader`] inside the caller's transaction, nonce included.
+    fn check_pre_reader_in(
+        &self,
+        conn: &Connection,
         address: &str,
         header: Option<&str>,
         method: &str,
@@ -343,26 +383,39 @@ impl Store {
                 "the read has expired or expires more than 5 minutes ahead",
             ));
         }
-        let mut conn = self.db.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        take_nonce(&tx, &auth.nonce, now)?;
-        tx.commit()?;
+        take_nonce(conn, &auth.nonce, now)?;
         Ok(())
     }
 
-    /// The live messages at `address` (`pre:<a>` or `<scid>/<keyId>`), oldest first.
-    pub fn inbox_list(&self, address: &str) -> Result<Vec<InboxMessage>, ApiError> {
+    /// One page of the live messages at `address` (`pre:<a>` or `<scid>/<keyId>`) with `seq`
+    /// above `after`, oldest first, at most `MAX_INBOX_PAGE_BYTES` serialized (always at least
+    /// one message when any is there). A reader passes the last `seq` it has as `after` until a
+    /// page is empty, so no number of writers makes one reply too large and no message is hidden.
+    pub fn inbox_list(&self, address: &str, after: u64) -> Result<Vec<InboxMessage>, ApiError> {
+        self.inbox_page(address, after, MAX_INBOX_PAGE_BYTES)
+    }
+
+    /// [`Store::inbox_list`] with a page budget of `budget` serialized bytes.
+    pub fn inbox_page(
+        &self,
+        address: &str,
+        after: u64,
+        budget: usize,
+    ) -> Result<Vec<InboxMessage>, ApiError> {
         let now = to_sql(self.now())?;
         let conn = self.db.lock()?;
         let mut stmt = conn.prepare_cached(
-            "SELECT id, sealed, scid, key_id, offer_id, writer_key, stored_at, expires FROM inbox
-             WHERE address = ?1 AND expires > ?2 ORDER BY stored_at, rowid",
+            "SELECT seq, id, sealed, scid, key_id, offer_id, writer_key, stored_at, expires FROM inbox
+             WHERE address = ?1 AND expires > ?2 AND seq > ?3 ORDER BY seq",
         )?;
-        let rows = stmt.query_map(params![address, now], |r| {
-            let scid: String = r.get(2)?;
-            let key_id: Option<String> = r.get(3)?;
-            let offer_id: Option<String> = r.get(4)?;
-            let writer_key: String = r.get(5)?;
+        let mut rows = stmt.query(params![address, now, to_sql(after)?])?;
+        let mut page = Vec::new();
+        let mut bytes = 0;
+        while let Some(r) = rows.next()? {
+            let scid: String = r.get(3)?;
+            let key_id: Option<String> = r.get(4)?;
+            let offer_id: Option<String> = r.get(5)?;
+            let writer_key: String = r.get(6)?;
             let writer = match (key_id, offer_id) {
                 (_, Some(offer_id)) => InboxWriter::Offer { scid, offer_id },
                 _ => InboxWriter::Master {
@@ -370,26 +423,67 @@ impl Store {
                     key_id: writer_key,
                 },
             };
-            Ok(InboxMessage {
-                id: r.get(0)?,
-                sealed: r.get(1)?,
+            let message = InboxMessage {
+                seq: from_sql(r.get(0)?),
+                id: r.get(1)?,
+                sealed: r.get(2)?,
                 writer,
-                stored_at: from_sql(r.get(6)?),
-                expires: from_sql(r.get(7)?),
-            })
-        })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+                stored_at: from_sql(r.get(7)?),
+                expires: from_sql(r.get(8)?),
+            };
+            bytes += serde_json::to_vec(&message)
+                .map_err(|e| ApiError::internal(e.to_string()))?
+                .len();
+            if !page.is_empty() && bytes > budget {
+                break;
+            }
+            page.push(message);
+        }
+        Ok(page)
     }
 
-    /// Acknowledges message `id` at `address`: it goes. `404` when it is not there.
-    pub fn inbox_ack(&self, address: &str, id: &str) -> Result<(), ApiError> {
+    /// `DELETE` of message `id` of the pre-join inbox `address`: the reader's check, its nonce
+    /// and the delete commit together, so a refused or missing message spends no nonce.
+    pub fn inbox_ack_pre(
+        &self,
+        address: &str,
+        header: Option<&str>,
+        method: &str,
+        path: &str,
+        id: &str,
+    ) -> Result<(), ApiError> {
+        let mut conn = self.db.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.check_pre_reader_in(&tx, address, header, method, path)?;
+        self.ack_in(&tx, &pre_text(address), id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// `DELETE` of message `id` of the joined inbox `<scid>/<keyId>`: the reader's check, its
+    /// nonce and the delete commit together.
+    pub fn inbox_ack_joined(
+        &self,
+        scid: &str,
+        key_id: &str,
+        incoming: &Incoming<'_>,
+        id: &str,
+    ) -> Result<(), ApiError> {
+        let mut conn = self.db.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.check_joined_reader_in(&tx, scid, key_id, incoming)?;
+        self.ack_in(&tx, &joined_address(scid, key_id), id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Deletes message `id` at `address`: `404` when it is not there.
+    fn ack_in(&self, conn: &Connection, address: &str, id: &str) -> Result<(), ApiError> {
         let now = to_sql(self.now())?;
-        let conn = self.db.lock()?;
         let gone = conn.execute(
             "DELETE FROM inbox WHERE address = ?1 AND id = ?2 AND expires > ?3",
             params![address, id, now],
         )?;
-        drop(conn);
         if gone == 0 {
             return Err(ApiError::not_found("no such message"));
         }

@@ -173,13 +173,16 @@ pub trait IdentityCapability: Language {
         write: InboxWrite,
         req: SignedRequest,
     ) -> impl std::future::Future<Output = LanguageResult<InboxStored>>;
-    /// `GET` of an inbox `?wait=` (0–8 seconds), with a pre-join read for `{pre}` or a signed
-    /// request by the device key for `{scid, keyId}`.
+    /// `GET` of an inbox `?wait=` (0–8 seconds) `&after=`, with a pre-join read for `{pre}` or
+    /// a signed request by the device key for `{scid, keyId}`. One page of the messages whose
+    /// `seq` is above `after` (0 reads from the start), at most `MAX_INBOX_PAGE_BYTES`; the
+    /// reader asks again with the last `seq` until a page is empty.
     fn identity_inbox_list(
         &mut self,
         address: InboxAddress,
         auth: InboxAuth,
         wait_s: u8,
+        after: u64,
     ) -> impl std::future::Future<Output = LanguageResult<Vec<InboxMessage>>>;
     /// `DELETE` of message `id` of an inbox, authenticated as for a list.
     fn identity_inbox_ack(

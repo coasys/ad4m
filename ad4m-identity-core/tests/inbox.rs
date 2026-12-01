@@ -150,7 +150,7 @@ fn a_master_secret_for_another_index_is_refused() {
     let body = InboxBody::Master {
         did: log.chain.state().did.clone(),
         index: 0,
-        secret: bs58::encode(master(1).to_bytes()).into_string(),
+        secret: bs58::encode(master(1).to_bytes()).into_string().into(),
     };
     let p = sign_payload(mk(&dev(1)), body, LINK_NOW, signed_by(&log), &master(0)).unwrap();
     assert_eq!(
@@ -160,7 +160,7 @@ fn a_master_secret_for_another_index_is_refused() {
     let body = InboxBody::Master {
         did: log.chain.state().did.clone(),
         index: 5,
-        secret: bs58::encode(master(5).to_bytes()).into_string(),
+        secret: bs58::encode(master(5).to_bytes()).into_string().into(),
     };
     let p = sign_payload(mk(&dev(1)), body, LINK_NOW, signed_by(&log), &master(0)).unwrap();
     assert_eq!(
@@ -175,7 +175,7 @@ fn a_master_of_another_identity_is_refused() {
     let body = InboxBody::Master {
         did: "did:scid:coasys:1:QmOther".into(),
         index: 0,
-        secret: bs58::encode(master(0).to_bytes()).into_string(),
+        secret: bs58::encode(master(0).to_bytes()).into_string().into(),
     };
     let p = sign_payload(mk(&dev(1)), body, LINK_NOW, signed_by(&log), &master(0)).unwrap();
     assert_eq!(
@@ -192,6 +192,11 @@ fn debug_output_never_shows_a_master_secret() {
         panic!("a master payload");
     };
     assert!(!format!("{p:?}").contains(secret.as_str()));
+    assert!(!format!("{:?}", p.body).contains(secret.as_str()));
+    // On the wire it is the plain base58btc text, as before.
+    let wire = serde_json::to_value(&p.body).unwrap();
+    assert_eq!(wire["secret"], secret.as_str());
+    assert_eq!(serde_json::from_value::<InboxBody>(wire).unwrap(), p.body);
 }
 
 #[test]

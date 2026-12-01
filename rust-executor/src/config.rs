@@ -572,6 +572,28 @@ pub fn refuse_custody_channel_without_its_credential(
     Ok(())
 }
 
+/// The custody channel needs a loopback listener: the custody credential opens a session only
+/// there. The cleartext listener binds loopback when `localhost` is on or TLS is configured (TLS
+/// adds a separate listener), and 0.0.0.0 otherwise, where the custody service could never call
+/// `identity.inboxSealed`. `localhost` unset counts as on. `run` calls it.
+pub fn refuse_custody_channel_without_loopback_listener(
+    custody_channel: bool,
+    localhost: Option<bool>,
+    tls: &Option<TlsConfig>,
+) -> Result<(), String> {
+    if custody_channel && localhost == Some(false) && tls.is_none() {
+        return Err(CUSTODY_CHANNEL_WITHOUT_LOOPBACK_ERROR.to_string());
+    }
+    Ok(())
+}
+
+/// Why an executor refuses the custody channel with no loopback listener.
+pub const CUSTODY_CHANNEL_WITHOUT_LOOPBACK_ERROR: &str =
+    "Refusing the custody channel without a loopback listener: with --localhost false and no TLS \
+     the API binds only the network, where the custody credential opens no session. Keep \
+     --localhost on, configure TLS (which adds a loopback listener), or start without \
+     --custody-channel.";
+
 /// Reads the custody credential of `--custody-channel` from `input`, the executor's stdin: its
 /// first line, without the line ending (`\n` or `\r\n`). Only that line is consumed; a
 /// buffered `input` keeps what follows for the next reader (`--watch-stdin`'s watcher).
@@ -982,6 +1004,27 @@ mod tests {
         );
         assert!(refuse_custody_channel_without_its_credential(false, &None, &None).is_ok());
         assert!(CUSTODY_CHANNEL_WITHOUT_CREDENTIAL_ERROR.contains("first line of stdin"));
+    }
+
+    /// The custody channel needs a loopback listener: refused with `localhost` off and no TLS;
+    /// TLS, `localhost` on or unset, or no channel all pass.
+    #[test]
+    fn the_custody_channel_needs_a_loopback_listener() {
+        let tls = Some(TlsConfig {
+            cert_file_path: "cert.pem".into(),
+            key_file_path: "key.pem".into(),
+            tls_port: 8443,
+        });
+        assert_eq!(
+            refuse_custody_channel_without_loopback_listener(true, Some(false), &None).unwrap_err(),
+            CUSTODY_CHANNEL_WITHOUT_LOOPBACK_ERROR
+        );
+        assert!(refuse_custody_channel_without_loopback_listener(true, Some(false), &tls).is_ok());
+        assert!(refuse_custody_channel_without_loopback_listener(true, Some(true), &None).is_ok());
+        assert!(refuse_custody_channel_without_loopback_listener(true, None, &None).is_ok());
+        assert!(
+            refuse_custody_channel_without_loopback_listener(false, Some(false), &None).is_ok()
+        );
     }
 
     /// The custody credential is stdin's first line, without its line ending; the rest stays in
