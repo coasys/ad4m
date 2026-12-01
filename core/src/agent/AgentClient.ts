@@ -146,11 +146,9 @@ export class AgentClient {
    * and the results of {@link generate}, {@link import}, {@link lock} and {@link unlock}
    * replace it, and a reconnect makes the next read ask the executor again. Concurrent
    * reads share one request. The returned object is shared: do not change it.
-   * It is never the status stored by an earlier page load, which only
-   * `live.status()` shows: callers decide on it whether the client may go on.
    */
   async status(): Promise<AgentStatus> {
-    return this.#statusEntry().current();
+    return this.#statusEntry().read();
   }
 
   /**
@@ -267,7 +265,7 @@ export class AgentClient {
 
   async mutatePublicPerspective({ additions, removals }: LinkMutations): Promise<Agent> {
     const added = additions.length > 0 ? await this.#signLinks(additions) : [];
-    const { perspective } = await this.#meEntry().current();
+    const { perspective } = await this.me();
     const kept = (perspective?.links ?? []).filter(link => !removals.some(r => linkEqual(link, r as LinkExpression)));
     return this.updatePublicPerspective({ links: [...kept, ...added] } as PerspectiveInput);
   }
@@ -278,7 +276,7 @@ export class AgentClient {
    * nothing when the perspective already says exactly that, so it can be called on every start.
    */
   async setKind(kind: string | null): Promise<Agent> {
-    const me = await this.#meEntry().current();
+    const me = await this.me();
     const said = (me.perspective?.links ?? []).filter(
       (l) => l.data.source === me.did && l.data.predicate === AGENT_KIND,
     );

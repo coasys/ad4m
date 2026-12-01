@@ -7,9 +7,7 @@ share nothing. Views read an entry through `Live<T>` (`getSnapshot`,
 `subscribe`, `read`).
 
 - States: `unknown | loading | fresh | stale | error`. A read of an unknown,
-  stale or failed entry sends one request; concurrent reads share it (the first
-  read of an entry with a stored copy is the exception, see "Copies across
-  reloads"). A value push (`entry.push`) replaces the value and notifies unless
+  stale or failed entry sends one request; concurrent reads share it. A value push (`entry.push`) replaces the value and notifies unless
   it is equal; an invalidation or the
   `lagged` marker (`{"type":"query-subscription-update","lagged":true}`; the socket
   is up) calls `invalidate`: the entry is stale and reloads at once only if it
@@ -116,7 +114,8 @@ share nothing. Views read an entry through `Live<T>` (`getSnapshot`,
   is the one the client already knows (the status entry, never a request), so a cold read
   waits on nothing, and while it is unknown nothing is stored or read (Node has none).
   `clear()` removes only the `origin|DID|` prefix of this client. A profile loaded from the
-  tier is shown `stale` and read again once per session (`persistentStale`); an expression
+  tier is shown `stale` and read again once per session (`persistentStale`; the `get()`
+  that finds it resolves with it); an expression
   is used as fresh while younger than `persistentMaxAgeMs`. `markAllStale()` skips caches
   with `staleOnReconnect: false`.
 - Copies across reloads (`persisted.ts`, `Persisted`). In a browser, the mirror stores in
@@ -134,12 +133,10 @@ share nothing. Views read an entry through `Live<T>` (`getSnapshot`,
     status. When the status first gives a DID, the mirror asks again (`Mirror.#named`): it
     drops the live results of the perspectives this client wrote, applies the last
     perspective list, and stores each watched value that it holds and that is usable.
-  - Entry: the first read shows the copy as `stale` and loads once. A `read()` that starts or
-    joins that first read answers with the copy, as `get()` of a `persistentStale` key does;
-    a later one waits for the load. `Entry.current()` never answers with the copy.
-    `agent.status()`, `agent.did()`, `setKind`, `mutatePublicPerspective` and
-    `NeighbourhoodProxy.createSession` use it. `agent.me()`, `perspective.all()`,
-    `agent.hostingUserInfo()`, `runtime.sfuStatus()` and `live.*().read()` use `read()`.
+  - Entry: the first read shows the copy as `stale`, then loads once. Only `subscribe` and
+    `getSnapshot` see the copy: a `read()`, and so `agent.me()`, `agent.status()` and every
+    other getter of an entry, resolves with what the load answers. A subscriber that resets or
+    invalidates the entry on seeing the copy stops the load, unless a `read()` waits for it.
     A loss, a push or a reset made while the copy loads wins over the copy.
   - Live result: while a new subscription has no result, its views have `status: 'stale'`
     with the stored data (not after an own write that settled while the copy loaded). The

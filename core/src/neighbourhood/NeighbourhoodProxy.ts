@@ -120,7 +120,7 @@ export class NeighbourhoodProxy {
         const [agentDid, sfuStatus] = await Promise.all([
             readAgentDid(this.#apiClient),
             // Non-fatal: a session works without the SFU status.
-            sfuStatusEntry(this.#apiClient).current().catch((): undefined => undefined),
+            sfuStatusEntry(this.#apiClient).read().catch((): undefined => undefined),
         ])
         if (!agentDid) {
             throw new Error("Cannot create a call session: the executor reports no agent DID")

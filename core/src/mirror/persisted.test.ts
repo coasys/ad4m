@@ -1,6 +1,6 @@
 /**
  * The mirror across a reload: a new client over the same IndexedDB shows what the last one
- * kept, as `stale`, reads once, and never answers a decision from storage.
+ * kept, as `stale`, to its subscribers, reads once, and resolves no read from storage.
  */
 import { Ad4mClient } from '../Ad4mClient';
 import { Agent } from '../agent/Agent';
@@ -249,19 +249,53 @@ describe('after a reload', () => {
         expect(live.getSnapshot()).toMatchObject({ status: 'ready', initial: true });
     });
 
-    test('read() of an entry answers its stored value once, as persistentStale profiles do, and the next read waits for the load', async () => {
+    test('awaiting agent.me() resolves the value of the executor, not the stored copy, which a subscriber sees as stale first', async () => {
+        await sessionOfMe();
+        dids.alice = 'did:test:renewed';
+        hold('agent.get');
+        const c = client();
+        const seen: [string, string | undefined][] = [];
+        c.agent.live.me().subscribe((s) => seen.push([s.state, s.value?.did]));
+        let resolved: string | undefined;
+        const read = c.agent.me().then((me) => { resolved = me.did; });
+
+        await until(() => calls('agent.get').length === 1);
+        await turn();
+        expect(seen).toContainEqual(['stale', 'did:test:alice']);
+        expect(resolved).toBeUndefined();
+        release('agent.get');
+        await read;
+        expect(resolved).toBe('did:test:renewed');
+        expect(seen).toEqual([
+            ['loading', undefined],
+            ['stale', 'did:test:alice'],
+            ['loading', 'did:test:alice'],
+            ['fresh', 'did:test:renewed'],
+        ]);
+        expect(calls('agent.get')).toHaveLength(1);
+    });
+
+    test('reads made while the stored value is shown share one request and resolve with its answer', async () => {
         end((await session()).c);
         hold('perspective.all');
         perspectives = ['p9'];
         const c = client();
         const list = c.perspective.live.all();
+        const answered: string[][] = [];
+        const read = () => list.read().then((handles) => { answered.push(handles.map((h) => h.uuid)); });
+        // The first read of the entry: it starts the load of the stored copy.
+        const first = read();
+        const seen: [string, string[] | undefined][] = [];
+        list.subscribe((s) => seen.push([s.state, s.value?.map((h) => h.uuid)]));
 
-        expect((await list.read()).map((h) => h.uuid)).toEqual(['p1', 'p2']);
-        expect(list.getSnapshot().state).toBe('loading');
-        const next = list.read();
         await until(() => calls('perspective.all').length === 1);
+        const second = read();
+        await turn();
+        expect(seen).toEqual([['stale', ['p1', 'p2']], ['loading', ['p1', 'p2']]]);
+        expect(answered).toEqual([]);
         release('perspective.all');
-        expect((await next).map((h) => h.uuid)).toEqual(['p9']);
+        await Promise.all([first, second]);
+        expect(answered).toEqual([['p9'], ['p9']]);
         expect(calls('perspective.all')).toHaveLength(1);
     });
 
@@ -291,12 +325,18 @@ describe('after a reload', () => {
 
         hold('agent.status', 'agent.get', 'hosting.info', 'perspective.all');
         const c = client();
-        expect(await c.agent.live.status().read()).toBeInstanceOf(AgentStatus);
-        expect(await c.agent.hostingUserInfo()).toBeInstanceOf(HostingUserInfo);
-        expect((await c.perspective.live.all().read())[0]).toBeInstanceOf(PerspectiveHandle);
-        const me = await c.agent.me();
-        expect(me).toBeInstanceOf(Agent);
-        expect(me.perspective!.get(new LinkQuery({}))).toEqual([]);
+        const status = c.agent.live.status();
+        const me = c.agent.live.me();
+        const hosting = c.agent.live.hostingUserInfo();
+        const list = c.perspective.live.all();
+        const lives = [status, me, hosting, list];
+        for (const live of lives) live.subscribe(() => {});
+        await until(() => lives.every((live) => live.getSnapshot().value !== undefined));
+        expect(status.getSnapshot().value).toBeInstanceOf(AgentStatus);
+        expect(hosting.getSnapshot().value).toBeInstanceOf(HostingUserInfo);
+        expect(list.getSnapshot().value![0]).toBeInstanceOf(PerspectiveHandle);
+        expect(me.getSnapshot().value).toBeInstanceOf(Agent);
+        expect(me.getSnapshot().value!.perspective!.get(new LinkQuery({}))).toEqual([]);
     });
 
     test('status() and did() do not answer from storage while a stored status is shown', async () => {
@@ -522,7 +562,7 @@ describe('what drops a stored value', () => {
         expect(kept(LIVE, before.did, '"p2"')).toHaveLength(1);
     });
 
-    test('a pushed change of an unwatched list drops its stored copy: a read after reload does not see the old one', async () => {
+    test('a pushed change of an unwatched list drops its stored copy, so a reload does not show the old one', async () => {
         const before = await session();
         end(before.c);
         const c = client();

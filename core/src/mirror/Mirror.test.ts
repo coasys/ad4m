@@ -50,6 +50,33 @@ describe('Entry with a stored copy', () => {
         expect(load).not.toHaveBeenCalled()
     })
 
+    it.each<[string, boolean]>([
+        ['that starts the restore', true],
+        ["that joins a subscriber's restore", false],
+    ])('a read %s loads although a subscriber resets on seeing the copy', async (_, readFirst) => {
+        const { entry, copies, load, asks } = stored()
+        const started = readFirst ? entry.read() : undefined
+        entry.subscribe((s) => { if (s.state === 'stale') entry.markStale(false) })
+        const read = started ?? entry.read()
+        copies[0]('old')
+        await turn()
+        expect(load).toHaveBeenCalledTimes(1)
+        asks[0].resolve('new')
+        expect(await read).toBe('new')
+    })
+
+    it('a subscriber that reads on seeing the copy shares the one load', async () => {
+        const { entry, copies, load, asks } = stored()
+        let inner: Promise<string> | undefined
+        entry.subscribe((s) => { if (s.state === 'stale') inner = entry.read() })
+        const outer = entry.read()
+        copies[0]('old')
+        await turn()
+        asks[0].resolve('new')
+        expect(await Promise.all([outer, inner])).toEqual(['new', 'new'])
+        expect(load).toHaveBeenCalledTimes(1)
+    })
+
     it('an invalidation drops the copy; a value that only may be old keeps it', () => {
         const { entry, copy } = stored()
         entry.markStale()

@@ -39,8 +39,8 @@ export function canonical(value: unknown): string {
  * makes it `fresh`; a pushed value replaces it; an invalidation, a reconnect or a lag marker
  * makes it `stale`. An answer is kept only when nothing changed the entry since its request
  * went out, so one sent before a reconnect reaches its readers once and is dropped.
- * A failure is never kept. With a stored copy, the first read shows the copy as `stale` and
- * loads once, as a `persistentStale` key of a `KeyedCache` does. The other rules of a keyed
+ * A failure is never kept. With a stored copy, the first read shows the copy to subscribers
+ * as `stale` and then loads once; no read resolves with the copy. The other rules of a keyed
  * store (age, size limits) are not here: see `KeyedCache`.
  */
 export class Entry<T> implements Live<T> {
@@ -55,8 +55,8 @@ export class Entry<T> implements Live<T> {
     #listeners = new Set<(snapshot: Snapshot<T>) => void>()
     #snapshot: Snapshot<T>
     #copy?: StoredCopy<T>
-    /** The value that came from the stored copy, if one did. */
-    #stored?: T
+    /** Whether a {@link read} waits for the restore on its way, and not only a subscriber. */
+    #awaited = false
 
     constructor(load: () => Promise<T>, copy?: StoredCopy<T>) {
         this.#load = load
@@ -93,18 +93,20 @@ export class Entry<T> implements Live<T> {
 
     read(): Promise<T> {
         if (this.#state === 'fresh') return Promise.resolve(this.#value as T)
+        const flight = this.#flight()
+        this.#awaited = true
+        return flight
+    }
+
+    /** The read on its way, or a new one. */
+    #flight(): Promise<T> {
         if (this.#inflight) return this.#inflight
         return this.#copy && !this.#hasValue ? this.#restore(this.#copy) : this.#request()
     }
 
-    /** The value for a decision or a write: never the stored copy that {@link read} may answer with. */
-    current(): Promise<T> {
-        return this.read().then((value) => (value === this.#stored ? this.read() : value))
-    }
-
     /**
-     * The first read of an entry with a stored copy: the copy is shown `stale`, the load
-     * starts, and this read, with those that joined it, answers with the copy.
+     * The first read of an entry with a stored copy: the copy is loaded and shown `stale`,
+     * then the value is read. That read's answer, never the copy, settles this one.
      */
     #restore(copy: StoredCopy<T>): Promise<T> {
         const version = this.#version
@@ -113,13 +115,14 @@ export class Entry<T> implements Live<T> {
             if (version !== this.#version) return this.read()
             this.#inflight = null
             if (stored === undefined) return this.#request()
-            this.#stored = this.#value = stored
+            this.#value = stored
             this.#hasValue = true
             this.#set('stale')
-            // Not after a subscriber told of the copy reset or invalidated the entry.
-            if (version === this.#version) this.#refetch()
-            return stored
+            // A subscriber told of the copy reset or invalidated the entry: only a waiting read() still loads.
+            if (version !== this.#version && !this.#awaited) throw new Error('Mirror entry reset while its stored copy was shown')
+            return this.read()
         })
+        this.#awaited = false
         this.#inflight = request
         this.#error = undefined
         this.#set('loading')
@@ -212,7 +215,7 @@ export class Entry<T> implements Live<T> {
     }
 
     #refetch(): void {
-        this.read().catch(() => {})
+        this.#flight().catch(() => {})
     }
 
     #makeSnapshot(): Snapshot<T> {
