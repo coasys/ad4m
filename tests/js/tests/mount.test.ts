@@ -103,6 +103,29 @@ describe("Mount integration", () => {
       }
     });
 
+    it("requires the owner even when unmount only retries cleanup", async () => {
+      await ad4m.runtime.setMultiUserEnabled(true);
+      const email = "mount-cleanup-owner@example.com";
+      const created = await ad4m.agent.createUser(email, "mount-cleanup");
+      expect(created.success, created.error ?? "create owner").to.equal(true);
+      await ad4m.runtime.setUserFreeAccess(email, true);
+      const token = await ad4m.agent.loginUser(email, "mount-cleanup");
+      const owner = new Ad4mClient(baseUrl(ports[0]), token);
+      const perspective = await owner.perspective.add("cleanup owner");
+      try {
+        await perspective.mount(language);
+        await perspective.unmount(language);
+        let error: unknown;
+        try { await ad4m.perspective.unmount(perspective.uuid, language); } catch (e) { error = e; }
+        expect(String(error)).to.contain("only an owner");
+        expect(await perspective.unmount(language)).to.equal(true);
+        expect(await perspective.mounts()).to.have.length(0);
+      } finally {
+        await owner.perspective.remove(perspective.uuid);
+        owner.close();
+      }
+    });
+
     it("reports shape mismatch until an owner adopts the new version", async () => {
       await interact("setVersion", {version: "2"});
       const perspective = await ad4m.perspective.add("mount versions");
