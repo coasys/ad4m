@@ -649,3 +649,23 @@ async fn m1b_invalid_removal_target_precedes_any_setter_call() {
     assert!(err.1.contains("children"), "{err:?}");
     assert_eq!(call_count(&lang).await, 1);
 }
+
+#[tokio::test]
+async fn m1b_invalid_call_source_precedes_remover_call() {
+    let (lang, p, id) = m1b_collection_fixture(false).await;
+    let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
+    shape["properties"][4]["remover"] = shape["properties"][1]["setter"].clone();
+    shape["properties"][4]["adder"] = json!([
+        {"action":"call","source":"not-an-expression","predicate":"update","target":"{}"}
+    ]);
+    crate::perspectives::get_perspective(&p.0)
+        .unwrap()
+        .register_shape_json(
+            &shape.to_string(),
+            &crate::agent::AgentContext::main_agent(),
+        )
+        .await
+        .unwrap();
+    call("perspective.mutate", json!({"uuid":p.0,"ops":[{"op":"update","class":"MountThing","id":id,"remove":{"children":["test://sole"]},"add":{"children":["test://replacement"]}}]})).await.unwrap_err();
+    assert_eq!(call_count(&lang).await, 1);
+}
