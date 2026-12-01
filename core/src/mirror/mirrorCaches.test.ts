@@ -1,7 +1,7 @@
 /**
  * The mirror's keyed caches (profiles, expressions): one set per client, the expressions
- * kept through a reconnect, a persistent tier keyed by origin + acting DID + key whose
- * values are shown stale and read once per session.
+ * kept through a reconnect, and a persistent tier keyed by origin + token fingerprint + key
+ * whose profiles are shown stale and read once per session.
  */
 import { Ad4mClient } from '../Ad4mClient';
 import { AgentClient } from '../agent/AgentClient';
@@ -11,8 +11,7 @@ import { ExpressionClient } from '../expression/ExpressionClient';
 import { KeyedCache } from '../cache/KeyedCache';
 import { Mirror } from './Mirror';
 import { ApiClient } from '../apiClient';
-import { agentStatusEntry } from '../agent/statusEntry';
-import { AgentStatus } from '../agent/AgentStatus';
+import { Persisted } from './persisted';
 
 // An in-memory IndexedDB: one map per database and store name, shared by every client.
 const databases = new Map<string, Map<string, unknown>>();
@@ -36,14 +35,20 @@ jest.mock('../cache/PersistentCache', () => ({
 
 const ORIGIN = 'http://127.0.0.1:12000';
 const agentStore = () => databases.get('ad4m-agent-cache/agents')!;
+/** What the stored keys of a client start with. */
+const scope = (token = 'alice', origin = ORIGIN) => new Persisted(() => origin, () => token).scope();
 
 async function until(condition: () => boolean): Promise<void> {
     while (!condition()) await new Promise(r => setTimeout(r, 1));
 }
 
-// ===================== a socket that answers as two managed users =====================
+// ===================== a socket that answers each token as its own agent, unless told otherwise =====================
 
 let rpcLog: { type: string; token: string; params: any }[] = [];
+/** The DID of a token that is not `did:test:<token>`. */
+let dids: Record<string, string> = {};
+/** The methods the executor refuses a token: it holds no capability for them. */
+let refusals: Record<string, string[]> = {};
 
 class FakeWebSocket {
     static instances: FakeWebSocket[] = [];
@@ -69,11 +74,12 @@ class FakeWebSocket {
         if (type === 'ping') { setTimeout(() => this.onmessage?.({ data: JSON.stringify({ type: 'pong' }) }), 0); return; }
         rpcLog.push({ type, token: this.token, params });
         const result =
-            type === 'agent.status' ? { did: `did:test:${this.token}`, isInitialized: true, isUnlocked: true }
+            type === 'agent.status' ? { did: dids[this.token] ?? `did:test:${this.token}`, isInitialized: true, isUnlocked: true }
             : type === 'agent.byDIDs' ? params.dids.map((did: string) => ({ did, perspective: null, directMessageLanguage: 'lang://net' }))
             : type === 'expression.get' ? { author: 'did:x', timestamp: 't', data: params.url, language: { address: 'l' }, proof: { valid: true } }
             : true;
-        setTimeout(() => this.onmessage?.({ data: JSON.stringify({ id, result }) }), 0);
+        const reply = refusals[this.token]?.includes(type) ? { id, error: { code: 403, message: 'capability missing' } } : { id, result };
+        setTimeout(() => this.onmessage?.({ data: JSON.stringify(reply) }), 0);
     }
 }
 
@@ -82,6 +88,8 @@ beforeAll(() => { (global as any).WebSocket = FakeWebSocket; });
 afterAll(() => { (global as any).WebSocket = originalWebSocket; });
 beforeEach(() => {
     rpcLog = [];
+    dids = {};
+    refusals = {};
     FakeWebSocket.instances = [];
     databases.clear();
 });
@@ -94,11 +102,8 @@ describe('two clients share nothing', () => {
         const bob = new Ad4mClient(ORIGIN, 'bob');
         // Alice's earlier session left a stored profile of the DID both will read.
         databases.set('ad4m-agent-cache/agents', new Map([
-            [`${ORIGIN}|did:test:alice|did:test:friend`, { ts: Date.now(), value: { did: 'did:test:friend', directMessageLanguage: 'lang://alice-stored' } }],
+            [`${scope('alice')}did:test:friend`, { ts: Date.now(), value: { did: 'did:test:friend', directMessageLanguage: 'lang://alice-stored' } }],
         ]));
-        // The persistent tier is keyed by the DID the client already knows.
-        await alice.agent.status();
-        await bob.agent.status();
 
         // Bob sees nothing of Alice's stored value: he reads from the executor.
         expect((await bob.agent.byDID('did:test:friend')).directMessageLanguage).toBe('lang://net');
@@ -111,12 +116,12 @@ describe('two clients share nothing', () => {
         expect(alice.agent.byDID('did:test:friend').getSnapshot().value?.directMessageLanguage).toBe('lang://net');
         expect(calls('agent.byDIDs').map(c => c.token)).toEqual(['bob', 'alice']);
 
-        // What each client wrote is under its own origin + DID.
-        await until(() => agentStore().has(`${ORIGIN}|did:test:bob|did:test:friend`));
+        // What each client wrote is under its own origin + token.
+        await until(() => agentStore().has(`${scope('bob')}did:test:friend`));
         expect([...agentStore().keys()].sort()).toEqual([
-            `${ORIGIN}|did:test:alice|did:test:friend`,
-            `${ORIGIN}|did:test:bob|did:test:friend`,
-        ]);
+            `${scope('alice')}did:test:friend`,
+            `${scope('bob')}did:test:friend`,
+        ].sort());
 
         // And in memory: a read by one client is no read for the other.
         const reads = () => calls('agent.byDIDs').filter(c => c.params.dids.includes('did:test:other')).map(c => c.token);
@@ -128,14 +133,41 @@ describe('two clients share nothing', () => {
         bob.close();
     });
 
+    test.each<[string, string, (client: Ad4mClient) => PromiseLike<unknown>]>([
+        ['a profile', 'agent.byDIDs', (client) => client.agent.byDID('did:test:friend')],
+        ['an expression', 'expression.get', (client) => client.expression.get('lang://x/Qm1')],
+    ])('two tokens of one agent: a token refused %s read is never answered from the other\'s stored value', async (_, method, read) => {
+        dids = { reader: 'did:test:agent', limited: 'did:test:agent' };
+        refusals = { limited: [method] };
+        // As an app does, each client reads its status first: both name the same DID.
+        const session = async (token: string) => {
+            const client = new Ad4mClient(ORIGIN, token);
+            await client.agent.status();
+            return client;
+        };
+        const first = await session('reader');
+        await read(first);
+        first.close();
+
+        const limited = await session('limited');
+        await expect(read(limited)).rejects.toMatchObject({ status: 403 });
+        expect(calls(method).map(c => c.token)).toEqual(['reader', 'limited']);
+        limited.close();
+
+        // The value was stored, and the token that was given it reads it after a reload, refused by now or not.
+        refusals.reader = [method];
+        const again = await session('reader');
+        await expect(read(again)).resolves.toBeTruthy();
+        again.close();
+    });
+
     test('a stored profile comes back as an Agent whose perspective has its query helpers', async () => {
         const alice = new Ad4mClient(ORIGIN, 'alice');
         // IndexedDB's structured clone leaves plain objects: no prototypes.
         const link = { author: 'did:x', timestamp: 't', data: { source: 's', predicate: 'p', target: 't' }, proof: { key: 'k', signature: 'sig' } };
         databases.set('ad4m-agent-cache/agents', new Map([
-            [`${ORIGIN}|did:test:alice|did:test:friend`, { ts: Date.now(), value: { did: 'did:test:friend', directMessageLanguage: 'lang://stored', perspective: { links: [link] } } }],
+            [`${scope()}did:test:friend`, { ts: Date.now(), value: { did: 'did:test:friend', directMessageLanguage: 'lang://stored', perspective: { links: [link] } } }],
         ]));
-        await alice.agent.status();
         const stored = await alice.agent.byDID('did:test:friend');
         expect(stored).toBeInstanceOf(Agent);
         expect(stored.perspective!.get(new LinkQuery({ predicate: 'p' }))).toHaveLength(1);
@@ -146,37 +178,30 @@ describe('two clients share nothing', () => {
     test('another executor origin is another key', async () => {
         const here = new Ad4mClient(ORIGIN, 'alice');
         const there = new Ad4mClient('http://10.0.0.5:12000', 'alice');
-        await here.agent.status();
-        await there.agent.status();
         await here.agent.byDID('did:test:friend');
         await there.agent.byDID('did:test:friend');
         await until(() => agentStore().size === 2);
         expect([...agentStore().keys()].sort()).toEqual([
-            'http://10.0.0.5:12000|did:test:alice|did:test:friend',
-            `${ORIGIN}|did:test:alice|did:test:friend`,
-        ]);
+            `${scope('alice', 'http://10.0.0.5:12000')}did:test:friend`,
+            `${scope()}did:test:friend`,
+        ].sort());
         here.close();
         there.close();
     });
 });
 
 describe('the persistent tier never waits on a request', () => {
-    test('a cold byDID() sends no agent.status before agent.byDIDs, and stores nothing while the DID is unknown', async () => {
+    test('a cold byDID() of a reloaded client resolves with the stored profile and sends no agent.status', async () => {
         const client = new Ad4mClient(ORIGIN, 'alice');
         databases.set('ad4m-agent-cache/agents', new Map([
-            [`${ORIGIN}|did:test:alice|did:test:friend`, { ts: Date.now(), value: { did: 'did:test:friend', directMessageLanguage: 'lang://stored' } }],
+            [`${scope()}did:test:friend`, { ts: Date.now(), value: { did: 'did:test:friend', directMessageLanguage: 'lang://stored' } }],
         ]));
 
         const agent = await client.agent.byDID('did:test:friend');
 
-        expect(rpcLog.map(c => c.type).filter(t => t === 'agent.status' || t === 'agent.byDIDs')).toEqual(['agent.byDIDs']);
-        expect(agent.directMessageLanguage).toBe('lang://net');
-        expect(agentStore().size).toBe(1);
-
-        // Once the status entry holds the DID, the tier is used.
-        await client.agent.status();
-        await client.agent.byDID('did:test:other');
-        await until(() => agentStore().has(`${ORIGIN}|did:test:alice|did:test:other`));
+        expect(agent.directMessageLanguage).toBe('lang://stored');
+        await until(() => calls('agent.byDIDs').length === 1);
+        expect(calls('agent.status')).toEqual([]);
         client.close();
     });
 });
@@ -185,9 +210,8 @@ describe('closeAll() while a stored profile is read again', () => {
     test('the refresh of a profile that is only watched asks the executor nothing', async () => {
         const client = new Ad4mClient(ORIGIN, 'alice');
         databases.set('ad4m-agent-cache/agents', new Map([
-            [`${ORIGIN}|did:test:alice|did:test:friend`, { ts: Date.now(), value: { did: 'did:test:friend', directMessageLanguage: 'lang://stored' } }],
+            [`${scope()}did:test:friend`, { ts: Date.now(), value: { did: 'did:test:friend', directMessageLanguage: 'lang://stored' } }],
         ]));
-        await client.agent.status();
         let closed = false;
         client.agent.byDID('did:test:friend').subscribe(snapshot => {
             // The stored value is shown and its refresh has started, but not gone out.
@@ -213,8 +237,9 @@ describe('profile memory limits', () => {
             expect(reads()).toBe(4);
             await client.agent.byDID('did:test:p4');
             expect(reads()).toBe(4);
+            // Gone from memory: the stored copy answers, and the executor is asked again.
             await client.agent.byDID('did:test:p1');
-            expect(reads()).toBe(5);
+            await until(() => reads() === 5);
         } finally {
             AgentClient.MAX_MEM_ENTRIES = original;
             client.close();
@@ -232,8 +257,9 @@ describe('profile memory limits', () => {
             // The newest stays, the older one went out to make room.
             await client.agent.byDID('did:test:big2');
             expect(calls('agent.byDIDs')).toHaveLength(2);
+            // Gone from memory: the stored copy answers, and the executor is asked again.
             await client.agent.byDID('did:test:big');
-            expect(calls('agent.byDIDs')).toHaveLength(3);
+            await until(() => calls('agent.byDIDs').length === 3);
         } finally {
             AgentClient.MAX_MEM_BYTES = original;
             client.close();
@@ -267,10 +293,9 @@ describe('expressions are fresh for EXPRESSION_TTL_MS', () => {
 
     test('in the persistent tier: a stored expression older than the TTL is not used', async () => {
         const client = new Ad4mClient(ORIGIN, 'alice');
-        await client.agent.status();
         const stored = { author: 'did:x', timestamp: 't', data: 'stored', language: { address: 'l' }, proof: { valid: true } };
         const store = new Map<string, unknown>([
-            [`${ORIGIN}|did:test:alice|${url}`, { ts: Date.now() - ExpressionClient.EXPRESSION_TTL_MS - 1000, value: stored }],
+            [`${scope()}${url}`, { ts: Date.now() - ExpressionClient.EXPRESSION_TTL_MS - 1000, value: stored }],
         ]);
         databases.set('ad4m-expression-cache/expressions', store);
         try {
@@ -279,8 +304,7 @@ describe('expressions are fresh for EXPRESSION_TTL_MS', () => {
 
             // Within the TTL a stored expression is used, with no request.
             const other = new Ad4mClient(ORIGIN, 'alice');
-            await other.agent.status();
-            store.set(`${ORIGIN}|did:test:alice|${url}`, { ts: Date.now(), value: stored });
+            store.set(`${scope()}${url}`, { ts: Date.now(), value: stored });
             expect((await other.expression.get(url)).data).toBe('stored');
             expect(calls('expression.get')).toHaveLength(1);
             other.close();
@@ -291,16 +315,8 @@ describe('expressions are fresh for EXPRESSION_TTL_MS', () => {
 });
 
 describe('Mirror', () => {
-    test('persistent() keeps nothing while the acting DID is unknown', async () => {
-        const mirror = new Mirror(() => ORIGIN, () => {}, () => null, () => '');
-        const store = mirror.persistent<string>('db', 'store');
-        await store.put('k', 'v');
-        expect(await store.get('k')).toBeUndefined();
-        expect(databases.get('db/store')!.size).toBe(0);
-    });
-
     test('markAllStale() leaves a staleOnReconnect:false cache alone and makes the others stale', async () => {
-        const mirror = new Mirror(() => ORIGIN, () => {}, () => null, () => '');
+        const mirror = new Mirror(() => ORIGIN, () => {}, () => '');
         const loads = { kept: 0, stale: 0 };
         const kept = mirror.cache<string>({ method: 'a', staleOnReconnect: false, options: () => ({
             loadMany: async keys => keys.map(k => { loads.kept++; return k; }) }) });
@@ -318,7 +334,7 @@ describe('Mirror', () => {
 
     test('a cache spec registers its on handlers once, with the cache', async () => {
         const handlers: Record<string, (event: any) => void> = {};
-        const mirror = new Mirror(() => ORIGIN, ((name: string, handler: (event: any) => void) => { handlers[name] = handler; }) as any, () => null, () => '');
+        const mirror = new Mirror(() => ORIGIN, ((name: string, handler: (event: any) => void) => { handlers[name] = handler; }) as any, () => '');
         const spec = {
             method: 'm',
             options: () => ({ loadMany: async (keys: string[]) => keys.map(() => 'loaded') }),
@@ -332,10 +348,9 @@ describe('Mirror', () => {
         expect(Object.keys(handlers)).toEqual(['agent-updated']);
     });
 
-    test('persistent().clear() removes only the keys of its origin and acting DID', async () => {
-        let did: string | null = 'did:a';
-        const a = new Mirror(() => ORIGIN, () => {}, () => did, () => '');
-        const b = new Mirror(() => ORIGIN, () => {}, () => 'did:b', () => '');
+    test('persistent().clear() removes only the keys of its origin and token', async () => {
+        const a = new Mirror(() => ORIGIN, () => {}, () => 'a');
+        const b = new Mirror(() => ORIGIN, () => {}, () => 'b');
         const storeA = a.persistent<string>('db', 'store');
         const storeB = b.persistent<string>('db', 'store');
         await storeA.put('k', 'a');
@@ -343,16 +358,13 @@ describe('Mirror', () => {
 
         await storeA.clear();
 
-        expect([...databases.get('db/store')!.keys()]).toEqual([`${ORIGIN}|did:b|k`]);
-        did = null;
-        await storeA.clear();
-        expect(databases.get('db/store')!.size).toBe(1);
+        expect([...databases.get('db/store')!.keys()]).toEqual([`${scope('b')}k`]);
     });
 
     test('a cache is one per RPC kind, and a mirror has its own', () => {
         const options = () => ({ loadMany: async (keys: string[]) => keys });
-        const one = new Mirror(() => '', () => {}, () => null, () => '');
-        const two = new Mirror(() => '', () => {}, () => null, () => '');
+        const one = new Mirror(() => '', () => {}, () => '');
+        const two = new Mirror(() => '', () => {}, () => '');
         expect(one.cache({ method: 'm', options })).toBe(one.cache({ method: 'm', options }));
         expect(one.cache({ method: 'm', options })).not.toBe(two.cache({ method: 'm', options }));
     });
@@ -418,7 +430,6 @@ describe('KeyedCache views', () => {
 describe('the persistent scope of a client', () => {
     async function keysWritten(baseUrl: string): Promise<string[]> {
         const api = new ApiClient(baseUrl);
-        agentStatusEntry(api).push(new AgentStatus({ did: 'did:test:scope' }));
         const store = api.mirror.persistent<string>('scope-db', 'scope-store');
         const db = databases.get('scope-db/scope-store');
         db?.clear();
@@ -432,6 +443,6 @@ describe('the persistent scope of a client', () => {
         const [slash] = await keysWritten('http://host:1/one/');
         expect(one).not.toBe(two);
         expect(slash).toBe(one);
-        expect(await keysWritten('http://host:1')).toEqual(['http://host:1|did:test:scope|k']);
+        expect(await keysWritten('http://host:1')).toEqual([expect.stringMatching(/^http:\/\/host:1\|#[0-9a-z]+\|k$/)]);
     });
 });

@@ -9,7 +9,7 @@ function loader<T>() {
 }
 
 function setup<T>() {
-    const mirror = new Mirror(() => '', () => {}, () => null, () => '')
+    const mirror = new Mirror(() => '', () => {}, () => '')
     const { load, asks } = loader<T>()
     const entry = mirror.entry<T>({ method: 'agent.status', load })
     return { mirror, entry, load, asks }
@@ -170,7 +170,7 @@ describe('Mirror entry transitions', () => {
     })
 
     it('markAllStale: an entry without subscribers waits for a read; one with subscribers refetches', async () => {
-        const mirror = new Mirror(() => '', () => {}, () => null, () => '')
+        const mirror = new Mirror(() => '', () => {}, () => '')
         const make = (method: string) => {
             const { load, asks } = loader<string>()
             return { entry: mirror.entry<string>({ method, load }), load, asks }
@@ -214,7 +214,7 @@ describe('Mirror entry transitions', () => {
     })
 
     it('one method is one entry; another method is another', () => {
-        const mirror = new Mirror(() => '', () => {}, () => null, () => '')
+        const mirror = new Mirror(() => '', () => {}, () => '')
         const a = mirror.entry({ method: 'm', load: async () => 1 })
         expect(mirror.entry({ method: 'm', load: async () => 2 })).toBe(a)
         expect(mirror.entry({ method: 'n', load: async () => 1 })).not.toBe(a)
@@ -225,7 +225,7 @@ describe('Mirror entry events', () => {
     it('registers each event of an entry spec once, whatever the number of reads, and hands the handler the entry', () => {
         const handlers: Record<string, (event: any) => void> = {}
         const listen = jest.fn((name: string, handler: (event: any) => void) => { handlers[name] = handler })
-        const mirror = new Mirror(() => '', listen as any, () => null, () => '')
+        const mirror = new Mirror(() => '', listen as any, () => '')
         const spec = (): any => ({
             method: 'agent.status', load: async () => 'loaded',
             on: { 'agent-status-changed': (event: { agent: string }, entry: any) => entry.push(event.agent) },
@@ -245,7 +245,7 @@ describe('Mirror.oneShot', () => {
         mirror.oneShot({ perspective: 'p', method: 'perspective.querySparql', params, request })
 
     it('identical concurrent calls share one request; nothing is kept after it settles', async () => {
-        const mirror = new Mirror(() => '', () => {}, () => null, () => '')
+        const mirror = new Mirror(() => '', () => {}, () => '')
         const { load, asks } = loader<string>()
         const a = spec(mirror, load)
         const b = spec(mirror, load, { q: 1 })
@@ -259,7 +259,7 @@ describe('Mirror.oneShot', () => {
     })
 
     it('different params do not share', async () => {
-        const mirror = new Mirror(() => '', () => {}, () => null, () => '')
+        const mirror = new Mirror(() => '', () => {}, () => '')
         const { load, asks } = loader<string>()
         const a = spec(mirror, load, { q: 1 })
         const b = spec(mirror, load, { q: 2 })
@@ -269,7 +269,7 @@ describe('Mirror.oneShot', () => {
     })
 
     it('a call after a settled write does not join a request sent before it', async () => {
-        const mirror = new Mirror(() => '', () => {}, () => null, () => '')
+        const mirror = new Mirror(() => '', () => {}, () => '')
         const { load, asks } = loader<string>()
         const before = spec(mirror, load)
         mirror.wrote('p')
@@ -296,7 +296,7 @@ describe('Mirror entry review round', () => {
     })
 
     it('a loader that throws before it returns a promise fails the read, and the next read retries', async () => {
-        const mirror = new Mirror(() => '', () => {}, () => null, () => '')
+        const mirror = new Mirror(() => '', () => {}, () => '')
         let attempts = 0
         const entry = mirror.entry<string>({ method: 'agent.status', load: () => {
             if (++attempts === 1) throw new Error('sync boom')
@@ -343,7 +343,7 @@ describe('Mirror entry review round', () => {
     })
 
     it('a reset made by a subscriber while the socket-open reload runs stops the reads that follow', async () => {
-        const mirror = new Mirror(() => '', () => {}, () => null, () => '')
+        const mirror = new Mirror(() => '', () => {}, () => '')
         const a = loader<string>()
         const b = loader<string>()
         const keyed = jest.fn(async (keys: string[]) => keys.map((k) => `v:${k}`))
@@ -380,7 +380,7 @@ describe('Mirror entry review round', () => {
     })
 
     it('a one-shot made right after reset() sends its own request', async () => {
-        const mirror = new Mirror(() => '', () => {}, () => null, () => '')
+        const mirror = new Mirror(() => '', () => {}, () => '')
         const { load, asks } = loader<string>()
         const spec = () => mirror.oneShot({ perspective: 'p', method: 'perspective.querySparql', params: {}, request: load })
         const before = spec()
@@ -399,7 +399,7 @@ describe('Mirror.refuse', () => {
     const refused = () => Object.assign(new Error('refused'), { status: 401 })
 
     it('a cache created after the refusal is refused too: its persistent tier is not read', async () => {
-        const mirror = new Mirror(() => '', () => {}, () => null, () => '')
+        const mirror = new Mirror(() => '', () => {}, () => '')
         mirror.refuse()
         const stored = { value: 'from store', ts: Date.now() }
         const persistent = { get: jest.fn(async () => stored), put: jest.fn(async () => {}), delete: jest.fn(async () => {}), clear: jest.fn(async () => {}) }
@@ -410,7 +410,7 @@ describe('Mirror.refuse', () => {
     })
 
     it('no value reads as fresh while the refusal notifies: a subscriber reading another entry or a cache key reaches the source', async () => {
-        const mirror = new Mirror(() => '', () => {}, () => null, () => '')
+        const mirror = new Mirror(() => '', () => {}, () => '')
         const a = mirror.entry<string>({ method: 'a', load: async () => 'a' })
         const bLoad = jest.fn(async () => { if (bLoad.mock.calls.length > 1) throw refused(); return 'b' })
         const b = mirror.entry<string>({ method: 'b', load: bLoad })
@@ -431,7 +431,7 @@ describe('Mirror.refuse', () => {
     })
 
     it('a cache key read by a subscriber told earlier still tells its own subscribers on the refusal', async () => {
-        const mirror = new Mirror(() => '', () => {}, () => null, () => '')
+        const mirror = new Mirror(() => '', () => {}, () => '')
         const a = mirror.entry<string>({ method: 'a', load: async () => 'a' })
         const cache = mirror.cache<string>({ method: 'c', options: () => ({ loadMany: async () => [], load: async () => 'c' }) })
         await a
@@ -446,7 +446,7 @@ describe('Mirror.refuse', () => {
     })
 
     it('a socket loss marks every entry stale before any subscriber is told', async () => {
-        const mirror = new Mirror(() => '', () => {}, () => null, () => '')
+        const mirror = new Mirror(() => '', () => {}, () => '')
         const load = jest.fn(async () => 'x')
         const a = mirror.entry<string>({ method: 'a', load })
         const b = mirror.entry<string>({ method: 'b', load })
@@ -462,7 +462,7 @@ describe('Mirror.refuse', () => {
 describe('Mirror: a reset or refusal during a drain', () => {
     // A and B are watched and fresh; the subscriber of A, told first, resets the mirror.
     async function twoWatched(act: (mirror: Mirror) => void) {
-        const mirror = new Mirror(() => '', () => {}, () => null, () => '')
+        const mirror = new Mirror(() => '', () => {}, () => '')
         const bLoad = jest.fn(async () => 'b')
         const aLoad = jest.fn(async () => 'a')
         const a = mirror.entry<string>({ method: 'a', load: aLoad })
@@ -508,7 +508,7 @@ describe('Mirror: a reset or refusal during a drain', () => {
         ['reset', (mirror: Mirror) => mirror.reset()],
         ['refusal', (mirror: Mirror) => mirror.refuse()],
     ])('a %s by the subscriber of one watched cache key stops the read of the next', async (_, act) => {
-        const mirror = new Mirror(() => '', () => {}, () => null, () => '')
+        const mirror = new Mirror(() => '', () => {}, () => '')
         const loadMany = jest.fn(async (keys: string[]) => keys)
         const cache = mirror.cache<string>({ method: 'c', options: () => ({ loadMany }) })
         await cache.getMany(['k1', 'k2'])

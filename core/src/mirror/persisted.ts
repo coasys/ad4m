@@ -135,23 +135,23 @@ export class Persisted {
 
     /** Drops the live results whose key starts with `prefix`. */
     dropLive(prefix: string): void {
-        this.#stores?.live.clear(this.#scope() + prefix)
+        this.#stores?.live.clear(this.scope() + prefix)
     }
 
     /** Drops the live results whose key starts with none of the `prefixes`. */
     retainLive(prefixes: string[]): void {
-        this.#stores?.live.retain(this.#scope(), prefixes)
+        this.#stores?.live.retain(this.scope(), prefixes)
     }
 
     /** The executor refused the token: its records go, and nothing is read or written. */
     refuse(): void {
         this.#refused = true
-        this.#stores?.entries.clear(this.#scope())
-        this.#stores?.live.clear(this.#scope())
+        this.#stores?.entries.clear(this.scope())
+        this.#stores?.live.clear(this.scope())
     }
 
     #copy<T>(store: Store, key: string, watched: () => boolean, fromJSON: (stored: any) => T): StoredCopy<T> {
-        const scoped = this.#scope() + key
+        const scoped = this.scope() + key
         return {
             load: async () => {
                 if (this.#refused) return undefined
@@ -170,8 +170,12 @@ export class Persisted {
         }
     }
 
-    /** `origin|#fingerprint|`, what every key of this client starts with. */
-    #scope(): string {
+    /**
+     * `origin|#fingerprint|`, what every key this client stores starts with: the copies here
+     * and the records of its keyed caches (`Mirror.persistent`). The executor decides per
+     * token what a read may see, so only that token reads a record back.
+     */
+    scope(): string {
         return `${this.#origin()}|#${fingerprint(this.#credential())}|`
     }
 }

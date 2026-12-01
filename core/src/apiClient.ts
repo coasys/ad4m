@@ -1,6 +1,5 @@
 import { callSafely } from './notifyListeners'
 import { Mirror } from './mirror/Mirror'
-import { agentStatusEntry } from './agent/statusEntry'
 import { LONG_METHODS, OPENS_METHODS, READ_METHODS } from './generated/api/RpcMethods'
 import type { RpcMethod, RpcMethods } from './generated/api/RpcMethods'
 import type { EventMap, EventName } from './generated/api/Events'
@@ -205,7 +204,7 @@ export class ApiClient {
     readonly mirror = new Mirror(() => {
         // The path is part of the executor's address, as in the socket URL: two executors on one host differ by it.
         try { const url = new URL(this.baseUrl); return url.origin + url.pathname.replace(/\/+$/, '') } catch { return this.baseUrl.replace(/\/+$/, '') }
-    }, (name, handler) => this._addHandler(name, handler), () => agentStatusEntry(this).getSnapshot().value?.did || null, () => this.token ?? '')
+    }, (name, handler) => this._addHandler(name, handler), () => this.token ?? '')
 
     getBaseUrl(): string { return this.baseUrl }
     getToken(): string | undefined { return this.token }

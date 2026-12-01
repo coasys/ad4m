@@ -4,7 +4,7 @@ import { KeyedCache, type KeyedCacheOptions } from '../cache/KeyedCache'
 import type { LiveQuery, LiveSubscription } from '../perspectives/LiveQuery'
 import { SharedLive } from './live'
 import { Persisted } from './persisted'
-import { createPersistentCache, NullCache, type PersistentCache } from '../cache/PersistentCache'
+import { createPersistentCache, type PersistentCache } from '../cache/PersistentCache'
 
 export type { Live, Snapshot, State, Unsubscribe } from './Entry'
 
@@ -42,9 +42,7 @@ export class Mirror {
     #resets = 0
     /** Per perspective, how many writes of this client have settled (see {@link wrote}). */
     #writes = new Map<string, number>()
-    #origin: () => string
     #listen: <K extends EventName>(name: K, handler: (event: EventMap[K]) => void) => unknown
-    #actingDid: () => string | null
     #persisted: Persisted
     /** Whether the mirror listens for removed perspectives, to drop their stored results. */
     #hearsRemovals = false
@@ -52,22 +50,16 @@ export class Mirror {
     #registrations: [EventName, (event: any) => void][] = []
 
     /**
-     * `origin` names the executor: every stored key starts with it.
-     * `listen` registers an executor event handler (`ApiClient.on`), for the `on` of an entry
-     * or cache spec. `actingDid` is the DID this client acts as, as far as the client already
-     * knows it (it never sends a request for it): `null` while unknown, and then
-     * {@link persistent} reads and writes nothing. `credential` is the client's token: the
-     * copies kept across reloads are keyed by it (see {@link Persisted}).
+     * `origin` names the executor and `credential` is the client's token: what is kept
+     * across reloads is keyed by both (see {@link Persisted.scope}). `listen` registers an
+     * executor event handler (`ApiClient.on`), for the `on` of an entry or cache spec.
      */
     constructor(
         origin: () => string,
         listen: <K extends EventName>(name: K, handler: (event: EventMap[K]) => void) => unknown,
-        actingDid: () => string | null,
         credential: () => string,
     ) {
-        this.#origin = origin
         this.#listen = listen
-        this.#actingDid = actingDid
         this.#persisted = new Persisted(origin, credential)
     }
 
@@ -100,24 +92,18 @@ export class Mirror {
     }
 
     /**
-     * A persistent store (IndexedDB in browsers) whose keys are the executor's origin, the
-     * acting DID and the key: a second user of one browser profile reads none of the first's
-     * values, and `clear()` removes only this client's own. Without an IndexedDB, or while
-     * the DID is unknown, it keeps nothing and reads nothing.
+     * A persistent store (IndexedDB in browsers) whose keys start with this client's
+     * {@link Persisted.scope}: another token reads none of its values, and `clear()` removes
+     * only its own. Without an IndexedDB it keeps nothing and reads nothing.
      */
     persistent<T>(dbName: string, storeName: string): PersistentCache<T> {
         const inner = createPersistentCache<T>(dbName, storeName)
-        if (inner instanceof NullCache) return inner
-        const prefix = () => {
-            const did = this.#actingDid()
-            return did ? `${this.#origin()}|${did}|` : null
-        }
-        const scoped = (key: string) => { const p = prefix(); return p && p + key }
+        const scoped = (key: string) => this.#persisted.scope() + key
         return {
-            get: async (key) => { const k = scoped(key); return k ? inner.get(k) : undefined },
-            put: async (key, value) => { const k = scoped(key); if (k) await inner.put(k, value) },
-            delete: async (key) => { const k = scoped(key); if (k) await inner.delete(k) },
-            clear: async () => { const p = prefix(); if (p) await inner.clear(p) },
+            get: (key) => inner.get(scoped(key)),
+            put: (key, value) => inner.put(scoped(key), value),
+            delete: (key) => inner.delete(scoped(key)),
+            clear: () => inner.clear(this.#persisted.scope()),
         }
     }
 

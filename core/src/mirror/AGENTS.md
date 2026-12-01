@@ -124,25 +124,25 @@ Each of these values has this one getter.
   never kept), `maxAgeMs`, the memory limits and the persistent tier. The limits never
   evict a key a view is subscribed to (its view would go blank): while views hold them,
   watched keys may take a cache past its limits.
-  `mirror.persistent(db, store)` is the IndexedDB tier, keyed `origin|acting DID|key`, where the
-  origin includes the executor's path (two executors on one host share nothing); the DID
-  is the one the client already knows (the status entry, never a request), so a cold read
-  waits on nothing, and while it is unknown nothing is stored or read (Node has none).
-  `clear()` removes only the `origin|DID|` prefix of this client. A profile loaded from the
-  tier is shown `stale` and read again once per session (`persistentStale`; the `get()`
-  that finds it resolves with it, and so does the `await` of `byDID(did)`); an expression
-  is used as fresh while younger than `persistentMaxAgeMs`. `markAllStale()` skips caches
-  with `staleOnReconnect: false`.
+  `mirror.persistent(db, store)` is the IndexedDB tier (Node has none), keyed
+  `origin|#fingerprint of the token|key` (`Persisted.scope`, as for the copies below: only
+  the same token on the same executor reads a record), and `clear()` removes only this
+  client's. A profile loaded from the tier is shown `stale` and read again once per session
+  (`persistentStale`; the `get()` that finds it resolves with it, and so does the `await`
+  of `byDID(did)`); an expression is used as fresh while younger than
+  `persistentMaxAgeMs`. The tier has no bounds, and the records of an old token stay.
+  `markAllStale()` skips caches with `staleOnReconnect: false`.
 - Copies across reloads (`persisted.ts`, `Persisted`). In a browser, the mirror stores in
   IndexedDB a copy of each watched `Entry` value (database `ad4m-mirror-entries`, store
   `entries`) and of the raw result of each watched live query (`ad4m-mirror-live`, `live`).
   Node has none. A copy is for display. It never makes a value fresh.
-  - Key: `origin|#fingerprint of the token|` and the mirror's own key (the RPC name of an
-    entry; the perspective uuid, RPC name and canonical params of a live result). The key
-    does not hold the token. The executor decides per token what a read may see, so only a
-    client with the same token on the same executor reads a copy: another token of the same
-    agent reads none. A new token (a new login, a rotated token) starts with no copies; the
-    records of the old one stay until the bounds evict them.
+  - Key: `origin|#fingerprint of the token|` (`Persisted.scope`) and the mirror's own key
+    (the RPC name of an entry; the perspective uuid, RPC name and canonical params of a live
+    result). The origin includes the executor's path (two executors on one host share
+    nothing). The key does not hold the token. The executor decides per token what a read may
+    see, so only a client with the same token on the same executor reads a copy: another
+    token of the same agent reads none. A new token (a new login, a rotated token) starts
+    with no copies; the records of the old one stay until the bounds evict them.
   - Entry: the first read (an `await` or a subscribe) shows the copy as `stale`, then loads
     once. Only `subscribe`, `getSnapshot` and `watch` see the copy: `await` never resolves
     with it, so `await client.agent.me()`, like the `await` of every other getter of an
@@ -175,7 +175,7 @@ Each of these values has this one getter.
     event once it has opened a live query or used the list). Each list the `perspective.all`
     entry takes from the executor (a kept answer or a pushed change; not a dropped answer or
     the stored copy) drops the live results of every perspective that is not in it
-    (`mirror.retain`). A refused token removes all its records, and the client then reads and
+    (`mirror.retain`). A refused token removes all its copies, and the client then reads and
     stores no copy. Each of these touches the records of this client's token only. A loss,
     `lagged` and `closeAll()` keep the copies: only a later fresh value replaces them.
   - A record that cannot be read counts as none. An error of the store is logged
