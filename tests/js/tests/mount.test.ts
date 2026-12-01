@@ -1,10 +1,11 @@
 import { expect } from "chai";
 import { ChildProcess } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { Ad4mClient, LanguageMetaInput } from "@coasys/ad4m";
+import { Ad4mClient, LanguageMetaInput, Perspective } from "@coasys/ad4m";
 import { startExecutor, baseUrl, gracefulShutdown } from "../utils/utils";
 import { getFreePorts, registerPorts, deregisterPorts } from "../helpers/ports.js";
 import path from "node:path";
+import { languageAddress } from "../utils/sharedStores";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -14,25 +15,32 @@ describe("Mount integration", () => {
   let executor: ChildProcess | null = null;
   let ports: number[] = [];
   let directory: string;
+  const credential = "mount-test-admin";
 
   before(async () => {
     const root = path.resolve(__dirname, "../tst-tmp");
     mkdirSync(root, { recursive: true });
     directory = mkdtempSync(path.join(root, "mount-"));
     const seed = path.join(directory, "seed.json");
+    const neighbourhoodBundle = readFileSync(path.resolve(__dirname,
+      "../../../bootstrap-languages/local/neighbourhood-language.js"), "utf8");
     writeFileSync(seed, JSON.stringify({
       trustedAgents: [], knownLinkLanguages: [], directMessageLanguage: "",
-      agentLanguage: "", perspectiveLanguage: "", neighbourhoodLanguage: "",
+      agentLanguage: "", perspectiveLanguage: "", neighbourhoodLanguage: languageAddress(neighbourhoodBundle),
       languageLanguageBundle: readFileSync(path.resolve(__dirname,
         "../../../bootstrap-languages/local/language-language.js"), "utf8"),
     }));
     ports = await getFreePorts(3);
     registerPorts(ports);
     executor = await startExecutor(path.join(directory, "agent"), seed,
-      ports[0], ports[1], ports[2], true, undefined, undefined, undefined, undefined,
+      ports[0], ports[1], ports[2], false, credential, undefined, undefined, undefined,
       false, undefined, false, false, false);
-    ad4m = new Ad4mClient(baseUrl(ports[0]));
+    ad4m = new Ad4mClient(baseUrl(ports[0]), credential);
     await ad4m.agent.generate("mount-test");
+    const neighbourhood = await ad4m.languages.publish(path.resolve(__dirname,
+      "../../../bootstrap-languages/local/neighbourhood-language.js"),
+      new LanguageMetaInput("mount-neighbourhood", "Local mount test neighbourhood store"));
+    await ad4m.languages.byAddress(neighbourhood.address);
   });
 
   after(async () => {
@@ -54,6 +62,36 @@ describe("Mount integration", () => {
       const published = await ad4m.languages.publish(fixture, new LanguageMetaInput("mount-test", "Mount provenance regression fixture"));
       language = published.address;
       await ad4m.languages.byAddress(language);
+    });
+
+    it("refuses a second owner joining a mounted neighbourhood", async () => {
+      await ad4m.runtime.setMultiUserEnabled(true);
+      const email = "mount-joiner@example.com";
+      const created = await ad4m.agent.createUser(email, "mount-joiner");
+      expect(created.success, created.error ?? "create joiner").to.equal(true);
+      await ad4m.runtime.setUserFreeAccess(email, true);
+      const token = await ad4m.agent.loginUser(email, "mount-joiner");
+      const joiner = new Ad4mClient(baseUrl(ports[0]), token);
+      const perspective = await ad4m.perspective.add("single mount owner");
+      try {
+        const linkLanguage = await ad4m.languages.publish(path.resolve(__dirname,
+          "../../../bootstrap-languages/local/link-language.js"),
+          new LanguageMetaInput("mount-links", "Local mount test links"));
+        const url = await ad4m.neighbourhood.publishFromPerspective(
+          perspective.uuid, linkLanguage.address, new Perspective([]));
+        await perspective.mount(language);
+        let error: unknown;
+        try { await joiner.neighbourhood.joinFromUrl(url); } catch (e) { error = e; }
+        expect(String(error)).to.contain("mount requires a single owner");
+        expect((await joiner.perspective.all()).some(p => p.uuid === perspective.uuid)).to.equal(false);
+        expect(await perspective.mounts()).to.have.length(1);
+        expect((await ad4m.neighbourhood.joinFromUrl(url)).uuid).to.equal(perspective.uuid);
+        await perspective.unmount(language);
+        expect((await joiner.neighbourhood.joinFromUrl(url)).uuid).to.equal(perspective.uuid);
+      } finally {
+        await ad4m.perspective.remove(perspective.uuid);
+        joiner.close();
+      }
     });
 
     it("reports shape mismatch until an owner adopts the new version", async () => {

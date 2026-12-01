@@ -354,7 +354,7 @@ A mountable Language exports both of these, or neither:
 
 | Export | Returns | Purpose |
 |---|---|---|
-| `mountShapes()` | `{ version, sharedDataset?, shapes: [{ name, shape }] }` | The SHACL shape of each class. A member adopts a changed version by mounting again; resync reports `shapesBehind` until then. |
+| `mountShapes()` | `{ version, shapes: [{ name, shape }] }` | The SHACL shape of each class. A member adopts a changed version by mounting again; resync reports `shapesBehind` until then. |
 | `mountSnapshot()` | `{ entries: [{ class, address, data, author?, timestamp? }] }` | Every record to show now. `class` is a name from `mountShapes()`. `address` is the expression address without the `<language>://` prefix. `data` is a JSON object of property values, keyed by property name. |
 
 The WIT form is `interface mount` in
@@ -560,12 +560,9 @@ a resync. A `create` must return the `address` of the new record, and
 **Who the call runs as.** A call runs as the agent who made the write, and
 that agent needs the `expression:update` capability. On a multi-user
 executor, a managed user's call runs as that user. A mount reads
-`mountSnapshot()` as the least owner DID, and any owner can mount.
-Languages are per-user by default: a second local owner cannot join a mounted
-perspective, and a perspective with several owners cannot mount that Language.
-A Language whose dataset is independent of the owner opts in by returning
-`sharedDataset: true` from `mountShapes()`. Only that declaration allows several
-owners to share one mirror; interaction calls still run as their caller.
+`mountSnapshot()` as the perspective's single owner. A second local owner cannot
+join a perspective with an active or preparing mount, and a perspective with
+several owners cannot mount a Language. Interaction calls run as their caller.
 
 Template parameters are public language metadata. Put per-user secrets, such as
 a GitHub token or a project passphrase, in local language settings, never in a

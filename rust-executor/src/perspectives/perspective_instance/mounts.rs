@@ -166,7 +166,7 @@ impl PerspectiveInstance {
 
     /// `perspective.mount` with a purpose (`None`: the language's name).
     /// Hook H1 (`authorise_mount_change`) decides whether `caller` may
-    /// write the entry; until mount storage is per agent the caller must
+    /// write the entry; the caller must
     /// also be the perspective's single owner (`mount_owner`).
     pub async fn mount_purpose_by(
         &mut self,
@@ -190,19 +190,8 @@ impl PerspectiveInstance {
         self.mount_purpose(lang_address, &purpose).await
     }
 
-    /// Mount a language: refuse when it does not export `mountShapes()` /
-    /// `mountSnapshot()` or when its classes are not its own to install
-    /// (`check_class_ownership`); install the shapes; write the first
-    /// snapshot; then write the mount link and register for pushed deltas.
-    /// Every record is expanded before any is written, and the mount link
-    /// comes last: a mount that fails leaves no mount link and none of its
-    /// records (its class claims stay, so a retry may install over its own
-    /// shapes), and a retry runs it all again. While it runs the mount is
-    /// `Mounting`: no sync or delta applies, and an `unmount` meanwhile
-    /// wins. A pending mark written before the records lets a start clean
-    /// up a mount the executor stopped in (`clean_interrupted_mounts`), and
-    /// a dropped `mount` future is cleaned up like a failed mount
-    /// (`AbandonedMount`).
+    /// Mount a language as this perspective's single owner, in the purpose that
+    /// already holds it or else its default purpose ([`Self::mount_purpose`]).
     pub async fn mount(&mut self, lang_address: &str) -> Result<(), AnyError> {
         let purpose = match self.purpose_of(lang_address).await? {
             Some(purpose) => purpose,
@@ -741,9 +730,9 @@ impl PerspectiveInstance {
         Ok(report)
     }
 
-    /// The agent a mount of this perspective reads its language as (#1775), and the only one
+    /// The agent a mount of this perspective reads its language as, and the only one
     /// it mirrors for: its single owner, a managed user or the main agent (no owner, or the
-    /// main agent's DID). Mount storage is not per agent yet, so a perspective with several
+    /// main agent's DID). Mount storage belongs to the perspective, so a perspective with several
     /// owners refuses mounts, syncs and deltas: another owner would read the mirror of this
     /// one's snapshot.
     pub(crate) async fn mount_owner(&self) -> Result<AgentContext, AnyError> {
@@ -759,8 +748,8 @@ impl PerspectiveInstance {
             0 => Ok(AgentContext::main_agent()),
             1 => Ok(agents.remove(0)),
             n => Err(anyhow!(
-                "perspective {} has {n} owners; a mount needs a single owner until mount \
-                 storage is per agent",
+                "perspective {} has {n} owners; a mount needs a single owner because mount \
+                 storage belongs to the perspective",
                 self.uuid
             )),
         }

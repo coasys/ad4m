@@ -186,3 +186,40 @@ async fn unmount_and_sync_mount_refuse_a_caller_who_is_not_an_owner() {
     assert!(perspective.mounts().await.unwrap().is_empty());
     crate::perspectives::unregister_mount(&lang, &p.0);
 }
+
+/// Joining through RPC must preserve the owner's mirror and membership on refusal.
+#[tokio::test]
+async fn a_second_owner_cannot_join_a_mounted_neighbourhood_over_rpc() {
+    let lang = load_mount_test_language().await;
+    let p = registered_perspective(&[]).await;
+    let mut perspective = crate::perspectives::get_perspective(&p.0).unwrap();
+    let alice = crate::test_utils::create_test_user("rpcmountowner@mount.test");
+    let bob = crate::test_utils::create_test_user("rpcmountjoiner@mount.test");
+    let url = format!("neighbourhood://mounted-{}", p.0);
+    perspective
+        .persisted
+        .update(|h| {
+            h.add_owner(&alice);
+            h.shared_url = Some(url.clone());
+            crate::db::Ad4mDb::with_global_instance(|db| db.add_perspective(h)).unwrap();
+        })
+        .await;
+    perspective.mount(&lang).await.unwrap();
+    let result = call_as(
+        RequestContext::user_for_test(
+            &bob,
+            vec![crate::agent::capabilities::NEIGHBOURHOOD_READ_CAPABILITY.clone()],
+        ),
+        "neighbourhood.join",
+        json!({"url": url}),
+    )
+    .await;
+    let error = result.unwrap_err();
+    assert!(
+        error.1.contains("mount requires a single owner"),
+        "{error:?}"
+    );
+    assert_eq!(perspective.persisted.load().get_owners(), vec![alice]);
+    assert_eq!(perspective.mounts().await.unwrap(), vec![lang.clone()]);
+    crate::perspectives::unregister_mount(&lang, &p.0);
+}

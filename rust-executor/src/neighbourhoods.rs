@@ -122,7 +122,7 @@ pub async fn install_neighbourhood_with_context(
             );
             // Keep the check and both owner mutations atomic with reserving a first mount.
             let _membership = p.mount_membership_lock().await;
-            // Mount storage is not per agent yet (#1775): a second owner would read the
+            // Mount storage is shared by the perspective: a second owner would read the
             // mirror of the first owner's mount. Refuse the join while the perspective mounts
             // a language and the joiner is not already its owner.
             let joiner = crate::perspectives::perspective_instance::owner_context_of(Some(
@@ -133,7 +133,7 @@ pub async fn install_neighbourhood_with_context(
             {
                 return Err(anyhow!(
                     "neighbourhood {url} mounts a language for its owner on this executor; \
-                     another local agent cannot join it until mount storage is per agent"
+                     another local agent cannot join it because a mount requires a single owner"
                 ));
             }
             if let Some(user_did) = context.managed_did().map(str::to_string) {

@@ -892,7 +892,8 @@ async fn joining_a_mounted_neighbourhood_is_refused() {
         crate::neighbourhoods::install_neighbourhood_with_context(url.clone(), &as_alice).await;
     crate::perspectives::remove_perspective(&p.uuid).await;
 
-    assert!(bob_joined.is_err(), "Bob joined a mounted neighbourhood");
+    let error = bob_joined.unwrap_err().to_string();
+    assert!(error.contains("mount requires a single owner"), "{error}");
     assert!(
         main_joined.is_err(),
         "the main agent joined Alice's mounted neighbourhood"
