@@ -38,8 +38,7 @@ pub(crate) enum MountError {
 /// finding 6: single flight per language). A read that times out keeps its
 /// entry until the underlying call settles: the timeout does not cancel a
 /// language or Holochain call, so the next tick must not start another one
-/// beside it. Real cancellation (#1937) plugs in where the timed-out read is
-/// handed to its background task.
+/// beside it. The read task owns the entry even when its caller is cancelled.
 static READS_IN_FLIGHT: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 > = std::sync::LazyLock::new(Default::default);
@@ -51,6 +50,10 @@ impl InFlight {
     fn begin(language: &str) -> Result<Self> {
         let mut reads = READS_IN_FLIGHT.lock().unwrap();
         if let Some(started) = reads.get(language) {
+            log::warn!(
+                "mount read for {language} is still running after {} ms; no second read started",
+                started.elapsed().as_millis()
+            );
             return Err(MountError::ReadStillRunning {
                 language_address: language.to_owned(),
                 since_ms: started.elapsed().as_millis() as u64,
@@ -81,9 +84,9 @@ where
 }
 
 /// [`read_mount`] with its budget: one read per language at a time. The
-/// read runs with no deadline of its own; when the budget ends first, the
-/// still-running read moves to a background task that holds the in-flight
-/// entry until it settles, and the caller gets `ReadTimeout`.
+/// read runs in a task with no deadline of its own. That task holds the
+/// in-flight entry until it settles, even if the caller is cancelled or its
+/// budget ends first. The budget limits the caller's wait (`ReadTimeout`).
 async fn read_single_flight<T, F, Fut>(
     language: &str,
     read: F,
@@ -98,20 +101,22 @@ where
     let in_flight = InFlight::begin(language)?;
     let saw_init_timeout = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut running = Box::pin(read_retrying(
+    let running_read = read_retrying(
         language.to_owned(),
         read,
         backoff,
         saw_init_timeout.clone(),
         attempts.clone(),
-    ));
+    );
+    let mut running = tokio::spawn(async move {
+        let _in_flight = in_flight;
+        running_read.await
+    });
     match tokio::time::timeout(budget, &mut running).await {
-        Ok(result) => result,
+        Ok(result) => result?,
         Err(_) => {
-            tokio::spawn(async move {
-                let _ = running.await;
-                drop(in_flight);
-            });
+            // Dropping a JoinHandle detaches the read; only its completion releases admission.
+            log::warn!("mount read for {language} exceeded its wait budget; keeping it in flight");
             let after_ms = budget.as_millis() as u64;
             let attempts = attempts.load(std::sync::atomic::Ordering::SeqCst);
             Err(

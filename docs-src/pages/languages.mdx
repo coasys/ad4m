@@ -524,7 +524,9 @@ mark.
   order after its snapshot. A change whose queue lock is reached after activation
   applies immediately. The queue holds 256 changes; overflow triggers a fresh snapshot.
   Activation rechecks the entry revision before and after writing.
-- **On demand:** `syncMount` runs the same resync at once.
+- **On demand:** `syncMount` runs the same resync at once. A read waits at most
+  75 seconds. Timeout or caller cancellation leaves its single-flight slot held
+  until the Language call settles; another read is refused and logged meanwhile.
 - **Order:** each change and each snapshot gets a sequence number when
   the executor receives it. An older change never overwrites a newer one,
   and a snapshot read before a change does not remove that change's
