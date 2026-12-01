@@ -895,3 +895,6 @@ async fn mount_h2_requires_shared_and_verified_through_storage() {
 
 #[path = "mount_revision_tests.rs"]
 mod revision_tests;
+
+#[path = "mount_provenance_tests.rs"]
+mod provenance_tests;
