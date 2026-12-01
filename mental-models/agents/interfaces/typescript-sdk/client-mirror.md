@@ -2,7 +2,7 @@
 
 Each `ApiClient` owns one `Mirror`: the values the SDK reads from its executor (agent status and DID, the own agent, other agents' profiles, expressions, the perspective list, hosting info, the SFU status) and its live queries. A value is read once, then served locally until an executor event changes it, the socket drops, or the executor's `lagged` marker says events were lost.
 
-**Why:** A round trip to the executor costs time on every view that opens. One store per client, kept fresh by the events the executor already sends, answers most reads with no request. Each client has its own mirror, so two clients, or two users in one browser profile, never read each other's values.
+**Why:** A round trip to the executor costs time on every view that opens. One store per client, kept fresh by the events the executor already sends, answers most reads with no request. Each client has its own mirror, and its copies that survive a reload are keyed by its token, so two users, or two tokens of one user, never read each other's copies (stored profiles and expressions are keyed by DID).
 
 **Parent:** [TypeScript SDK](README.md)
 
@@ -14,7 +14,7 @@ Each `ApiClient` owns one `Mirror`: the values the SDK reads from its executor (
 4. `mirror.live` keeps one executor subscription per perspective, RPC and params. Each caller gets its own `LiveQuery` view. The subscription stays open 30 s (`DEFAULT_KEEP_ALIVE_MS`) after its last view closes.
 5. `PerspectiveClient.modelQuery` and `querySparql` answer from an open live subscription with the same key. After an own write (`Mirror.wrote`) they ask the executor until an update arrives.
 6. The getter of a mirrored value (for example `agent.me`, `perspective.all`) returns a `Live` view: awaited, it gives the value; subscribed, every change. `perspective.all` gives one `PerspectiveProxy` per perspective, updated in place.
-7. In a browser, values survive a page reload in IndexedDB, keyed by the executor's address and the acting DID. The status gives that DID, so a fingerprint of the token keys its copy. After a reload the mirror shows a stored value to subscribers as `stale` and reads it once; an `await` of a getter and a live query's `first` never resolve with it. Keyed values are the exception: a stored profile answers the read that finds it, and a stored expression is fresh until its age passes. A stored live result never answers `modelQuery` or `querySparql`. An own write or a removed perspective drops its stored live results.
+7. In a browser, values survive a page reload in IndexedDB. Copies of entries and live results are keyed by the executor's address and a fingerprint of the token, because the executor decides per token what a read may see; a new token starts with none. Stored profiles and expressions are keyed by the address and the acting DID. After a reload the mirror shows a stored value to subscribers as `stale` and reads it once; an `await` of a getter and a live query's `first` never resolve with it. Keyed values are the exception: a stored profile answers the read that finds it, and a stored expression is fresh until its age passes. A stored live result never answers `modelQuery` or `querySparql`. An own write or a removed perspective drops its stored live results.
 8. The hooks in `ad4m-hooks` subscribe to the mirror's `Live` views and keep no state of their own.
 
 </details>

@@ -97,14 +97,9 @@ export class Entry<T> implements Live<T> {
     subscribe(fn: (snapshot: Snapshot<T>) => void): Unsubscribe {
         this.#listeners.add(fn)
         // A value read before anybody watched it is stored now.
-        this.keep()
+        if (this.#state === 'fresh') this.#copy?.keep(this.#value as T)
         if (this.#state !== 'fresh' && this.#state !== 'loading') this.#refetch()
         return () => { this.#listeners.delete(fn) }
-    }
-
-    /** Offers a fresh value to the stored copy, which takes it if the entry is watched. */
-    keep(): void {
-        if (this.#state === 'fresh') this.#copy?.keep(this.#value as T)
     }
 
     /** The value; a fresh entry answers locally, anything else sends one request that concurrent reads share. */

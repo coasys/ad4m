@@ -47,8 +47,11 @@ const ORIGIN = 'http://127.0.0.1:12000';
 const ENTRIES = 'ad4m-mirror-entries/entries';
 const LIVE = 'ad4m-mirror-live/live';
 const keys = (db: string) => [...(databases.get(db)?.keys() ?? [])].sort();
-/** The stored keys of one kind that belong to one DID. */
-const kept = (db: string, did: string, part = '') => keys(db).filter((k) => k.startsWith(`${ORIGIN}|${did}|`) && k.includes(part));
+/** The stored keys of one database that hold `part`. */
+const kept = (db: string, part = '') => keys(db).filter((k) => k.includes(part));
+
+/** What a stored key starts with: the executor and the token's fingerprint. */
+const scopeOf = (key: string) => `${key.split('|', 2).join('|')}|`;
 
 /** Runs what is queued behind promises: the fake storage answers within one macrotask. */
 const turn = () => new Promise<void>((r) => setImmediate(r));
@@ -78,6 +81,16 @@ let names: Record<string, string> = {};
 let neighbourhoods: Record<string, unknown> = {};
 let rows: Record<string, any[]> = {};
 let dids: Record<string, string> = {};
+/** The perspectives a token may read; one not named here reads them all. */
+let grants: Record<string, string[]> = {};
+
+/** As the executor decides it: per token, for one perspective or, for the list, any of them. */
+function refused(token: string, type: string, params: any): boolean {
+    const granted = grants[token];
+    if (!granted) return false;
+    if (type === 'perspective.all') return granted.length === 0;
+    return type.startsWith('perspective.') && !granted.includes(params.uuid);
+}
 
 function hold(...methods: string[]) { for (const m of methods) holding.add(m); }
 function release(method: string) {
@@ -116,6 +129,7 @@ class FakeWebSocket {
         const answer = () => setTimeout(() => {
             if (this.readyState !== 1) return;
             if (failing.has(type)) this.emit({ id, error: { code: 500, message: 'boom' } });
+            else if (refused(this.token, type, params)) this.emit({ id, error: { code: 403, message: 'capability missing' } });
             else this.emit({ id, result: this.result(type, params) });
         }, 0);
         if (holding.has(type)) held.set(type, [...(held.get(type) ?? []), answer]);
@@ -130,7 +144,7 @@ class FakeWebSocket {
             case 'agent.updateProfile': return { did, perspective: { links: [] }, directMessageLanguage: 'lang://net' };
             case 'hosting.info': return { userInfo: { email: 'me@test.com', credits: 5, hotWalletAddress: null, freeAccess: false } };
             case 'sfu.status': return { enabled: false };
-            case 'perspective.all': return perspectives.map(handle);
+            case 'perspective.all': return perspectives.filter((uuid) => grants[this.token]?.includes(uuid) ?? true).map(handle);
             case 'perspective.get': return handle(params.uuid);
             case 'perspective.subscribe': return { subscriptionId: params.subscriptionId, revision: 0, result: rows[params.uuid] ?? [] };
             case 'perspective.querySparql': return JSON.stringify([{ s: 'one-shot' }]);
@@ -161,6 +175,7 @@ beforeEach(() => {
     names = {};
     rows = { p1: [{ s: 'first' }], p2: [{ s: 'second' }] };
     dids = {};
+    grants = {};
     FakeWebSocket.instances = [];
     databases.clear();
     slow.clear();
@@ -184,9 +199,10 @@ async function session(token = 'alice') {
     await until(() => status.getSnapshot().state === 'fresh' && list.getSnapshot().state === 'fresh');
     const lives = ['p1', 'p2'].map((uuid) => open(c, uuid));
     await Promise.all(lives.map((l) => l.first));
-    const did = status.getSnapshot().value!.did!;
-    await until(() => kept(LIVE, did).length === 2 && kept(ENTRIES, did, 'perspective.all').length === 1);
-    return { c, status, list, lives, did };
+    // The records of this token: new keys, or the ones its last session left.
+    const stored = (db: string, part: string) => kept(db, part).length > 0;
+    await until(() => stored(LIVE, '"p1"') && stored(LIVE, '"p2"') && stored(ENTRIES, 'perspective.all'));
+    return { c, status, list, lives };
 }
 
 /** Ends a session as a closed page does. */
@@ -195,12 +211,11 @@ function end(c: Ad4mClient) {
     rpcLog = [];
 }
 
-/** A session that watched the status and the own agent. */
+/** A session that watched the own agent. */
 async function sessionOfMe() {
     const c = client();
-    c.agent.status().subscribe(() => {});
     c.agent.me().subscribe(() => {});
-    await until(() => kept(ENTRIES, 'did:test:alice', 'agent.get').length === 1);
+    await until(() => kept(ENTRIES, 'agent.get').length === 1);
     end(c);
 }
 
@@ -360,19 +375,30 @@ describe('after a reload', () => {
         expect(p1.name).toBe('renamed');
     });
 
-    // A browser store answers the first status lookup late, so these values come first.
-    test('values that arrive before the status are stored once the status names the DID', async () => {
-        hold('agent.status');
+    test('a client that never reads its status stores copies and is shown them after a reload', async () => {
+        const one = client();
+        one.perspective.all().subscribe(() => {});
+        await open(one, 'p1').first;
+        await until(() => kept(ENTRIES, 'perspective.all').length === 1 && kept(LIVE).length === 1);
+        end(one);
+
+        hold('perspective.all', 'perspective.subscribe');
         const c = client();
-        const status = c.agent.status();
-        const me = c.agent.me();
         const list = c.perspective.all();
-        for (const live of [status, me, list]) live.subscribe(() => {});
-        await open(c, 'p1').first;
-        await until(() => me.getSnapshot().state === 'fresh' && list.getSnapshot().state === 'fresh');
-        expect(keys(ENTRIES).concat(keys(LIVE))).toEqual([]);
-        release('agent.status');
-        await until(() => kept(ENTRIES, 'did:test:alice').length === 2 && kept(LIVE, 'did:test:alice').length === 1);
+        list.subscribe(() => {});
+        const live = open(c, 'p1');
+        await until(() => list.getSnapshot().value !== undefined && statusOf(live) === 'stale');
+        expect(calls('agent.status')).toHaveLength(0);
+    });
+
+    test('a record that cannot be read counts as none and is replaced', async () => {
+        end((await session()).c);
+        const [stored] = kept(ENTRIES, 'perspective.all');
+        databases.get(ENTRIES)!.set(stored, { ts: Date.now(), value: 'not JSON' });
+        const seen: [string, number | undefined][] = [];
+        client().perspective.all().subscribe((s) => seen.push([s.state, s.value?.length]));
+        await until(() => (databases.get(ENTRIES)!.get(stored) as { value: string }).value !== 'not JSON');
+        expect(seen).toEqual([['loading', undefined], ['fresh', 2]]);
     });
 
     test('a stored value is an instance of its class again, with its methods', async () => {
@@ -382,7 +408,7 @@ describe('after a reload', () => {
         before.agent.me().subscribe(() => {});
         before.agent.hostingUserInfo().subscribe(() => {});
         before.perspective.all().subscribe(() => {});
-        await until(() => kept(ENTRIES, 'did:test:alice').length === 3);
+        await until(() => kept(ENTRIES).length === 4);
         end(before);
 
         hold('agent.status', 'agent.get', 'hosting.info', 'perspective.all');
@@ -446,9 +472,8 @@ describe('after a reload', () => {
 
     test('createSession() as the very first read waits for the SFU status of the executor, not the stored one', async () => {
         const before = client();
-        before.agent.status().subscribe(() => {});
         before.runtime.sfuStatus().subscribe(() => {});
-        await until(() => kept(ENTRIES, 'did:test:alice', 'sfu.status').length === 1);
+        await until(() => kept(ENTRIES, 'sfu.status').length === 1);
         end(before);
 
         hold('sfu.status');
@@ -471,7 +496,6 @@ describe('after a reload', () => {
         const c = client();
         const me = c.agent.me();
         me.subscribe(() => {});
-        // The status copy first: it names the DID of the agent's key.
         await until(() => reads.length === 1);
         return { c, me, answer };
     }
@@ -555,10 +579,10 @@ describe('after a reload', () => {
 
 describe('what drops a stored value', () => {
     test('an own write leaves no stored live result for its perspective', async () => {
-        const { c, did } = await session();
+        const { c } = await session();
         await c.perspective.addLink('p1', { source: 'a', target: 'b' }).catch(() => {});
-        await until(() => kept(LIVE, did, '"p1"').length === 0);
-        expect(kept(LIVE, did, '"p2"')).toHaveLength(1);
+        await until(() => kept(LIVE, '"p1"').length === 0);
+        expect(kept(LIVE, '"p2"')).toHaveLength(1);
         end(c);
 
         hold('perspective.subscribe');
@@ -570,7 +594,7 @@ describe('what drops a stored value', () => {
     });
 
     test('a stored page is not shown after a write that settled while it was read', async () => {
-        const { c, did } = await session();
+        const { c } = await session();
         end(c);
         hold('perspective.subscribe');
         let answerReads!: () => void;
@@ -580,52 +604,28 @@ describe('what drops a stored value', () => {
         const other = open(next, 'p2');
         await until(() => reads.some((k) => k.includes('"p2"')));
         await next.perspective.addLink('p1', { source: 'a', target: 'b' }).catch(() => {});
-        await until(() => kept(LIVE, did, '"p1"').length === 0);
+        await until(() => kept(LIVE, '"p1"').length === 0);
         answerReads();
         // The reads answer in order: once the second page shows, the first one was answered.
         await until(() => statusOf(other) === 'stale');
         expect(statusOf(written)).toBe('loading');
     });
 
-    test('a write before the status is read drops the stored result too', async () => {
-        const { c, did } = await session();
-        end(c);
-        const next = client();
-        await next.perspective.addLink('p1', { source: 'a', target: 'b' }).catch(() => {});
-        await until(() => kept(LIVE, did, '"p1"').length === 0);
-        expect(kept(LIVE, did, '"p2"')).toHaveLength(1);
-    });
-
-    test('a write and a list read before a new token learns its DID drop the stored results then', async () => {
-        end((await session()).c);
-        dids['next'] = 'did:test:alice';
-        // p2 was removed while no client was open.
-        perspectives = ['p1'];
-        hold('agent.status', 'perspective.subscribe');
-        const c = client('next');
-        c.agent.status().subscribe(() => {});
-        await c.perspective.all();
-        await c.perspective.addLink('p1', { source: 'a://b', target: 'c://d' });
-        expect(kept(LIVE, 'did:test:alice')).toHaveLength(2);
-        release('agent.status');
-        await until(() => kept(LIVE, 'did:test:alice').length === 0);
-    });
-
     test('an update that follows the write is stored again', async () => {
-        const { c, did, lives } = await session();
+        const { c, lives } = await session();
         await c.perspective.addLink('p1', { source: 'a', target: 'b' }).catch(() => {});
-        await until(() => kept(LIVE, did, '"p1"').length === 0);
+        await until(() => kept(LIVE, '"p1"').length === 0);
         const id = calls('perspective.subscribe').find((s) => s.params.uuid === 'p1')!.params.subscriptionId;
         FakeWebSocket.instances[0].emit({ type: 'query-subscription-update', perspectiveUuid: 'p1', subscriptionId: id, revision: 1, result: [{ s: 'after' }] });
-        await until(() => kept(LIVE, did, '"p1"').length === 1);
+        await until(() => kept(LIVE, '"p1"').length === 1);
         expect(lives[0].getSnapshot().data).toEqual([{ s: 'after' }]);
     });
 
     test('a perspective-removed event leaves no stored live result and no stored list entry of it', async () => {
-        const { did, list } = await session();
+        const { list } = await session();
         FakeWebSocket.instances[0].emit({ type: 'perspective-removed', perspectiveUuid: 'p1', uuid: 'p1' });
-        await until(() => kept(LIVE, did, '"p1"').length === 0);
-        expect(kept(LIVE, did, '"p2"')).toHaveLength(1);
+        await until(() => kept(LIVE, '"p1"').length === 0);
+        expect(kept(LIVE, '"p2"')).toHaveLength(1);
         expect(list.getSnapshot().value!.map((h) => h.uuid)).toEqual(['p2']);
     });
 
@@ -633,11 +633,10 @@ describe('what drops a stored value', () => {
         const before = await session();
         end(before.c);
         const c = client();
-        c.agent.status().subscribe(() => {});
         await open(c, 'p2').first;
         FakeWebSocket.instances.at(-1)!.emit({ type: 'perspective-removed', perspectiveUuid: 'p1', uuid: 'p1' });
-        await until(() => kept(LIVE, before.did, '"p1"').length === 0);
-        expect(kept(LIVE, before.did, '"p2"')).toHaveLength(1);
+        await until(() => kept(LIVE, '"p1"').length === 0);
+        expect(kept(LIVE, '"p2"')).toHaveLength(1);
     });
 
     test('an own remove leaves no stored live result', async () => {
@@ -645,8 +644,8 @@ describe('what drops a stored value', () => {
         end(before.c);
         const c = client();
         await c.perspective.remove('p1');
-        await until(() => kept(LIVE, before.did, '"p1"').length === 0);
-        expect(kept(LIVE, before.did, '"p2"')).toHaveLength(1);
+        await until(() => kept(LIVE, '"p1"').length === 0);
+        expect(kept(LIVE, '"p2"')).toHaveLength(1);
     });
 
     test('a reloaded perspective list without a uuid drops its stored live results', async () => {
@@ -655,8 +654,8 @@ describe('what drops a stored value', () => {
         perspectives = ['p2'];
         const c = client();
         c.perspective.all().subscribe(() => {});
-        await until(() => kept(LIVE, before.did, '"p1"').length === 0);
-        expect(kept(LIVE, before.did, '"p2"')).toHaveLength(1);
+        await until(() => kept(LIVE, '"p1"').length === 0);
+        expect(kept(LIVE, '"p2"')).toHaveLength(1);
     });
 
     test('a perspective list reply that arrives after a newer one drops no stored live result', async () => {
@@ -678,15 +677,15 @@ describe('what drops a stored value', () => {
         answerOlder();
         expect(await older).toEqual([]);
         await turn();
-        expect(kept(LIVE, before.did, '"p1"')).toHaveLength(1);
-        expect(kept(LIVE, before.did, '"p2"')).toHaveLength(1);
+        expect(kept(LIVE, '"p1"')).toHaveLength(1);
+        expect(kept(LIVE, '"p2"')).toHaveLength(1);
     });
 
     test('the stored perspective list, which may be older than a stored result, drops none', async () => {
         const before = await session();
         end(before.c);
         // As another tab leaves it: a result of a perspective the stored list does not have yet.
-        const added = `${ORIGIN}|${before.did}|"p3"|perspective.subscribe`;
+        const added = `${scopeOf(keys(LIVE)[0])}"p3"|perspective.subscribe`;
         databases.get(LIVE)!.set(added, { value: '[]', ts: Date.now() });
         hold('perspective.all');
         const c = client();
@@ -704,11 +703,11 @@ describe('what drops a stored value', () => {
         const c = client();
         await c.perspective.all();
         await c.perspective.remove('p1');
-        await until(() => kept(ENTRIES, before.did, 'perspective.all').length === 0);
+        await until(() => kept(ENTRIES, 'perspective.all').length === 0);
     });
 
     test('lagged, a lost socket and closeAll() keep the stored copies', async () => {
-        const { c, did } = await session();
+        const { c } = await session();
         const stored = () => JSON.stringify([[...databases.get(ENTRIES)!].map(([k, v]: any) => [k, v.value]), [...databases.get(LIVE)!].map(([k, v]: any) => [k, v.value])]);
         const before = stored();
         hold('agent.status', 'perspective.all', 'perspective.subscribe', 'perspective.resyncSubscription');
@@ -717,25 +716,70 @@ describe('what drops a stored value', () => {
         c.close();
         await turn();
         expect(stored()).toBe(before);
-        expect(kept(LIVE, did)).toHaveLength(2);
+        expect(kept(LIVE)).toHaveLength(2);
     });
 });
 
 describe('whose value is it', () => {
-    test('a second DID in the same browser profile reads nothing of the first', async () => {
+    /**
+     * After sessions of `alice`, which reads everything: a client with a second token of the
+     * same agent, which may read only `granted`. Its reads are held. It has read its status,
+     * as an app does first. `shown` collects every value each of its views is given.
+     */
+    async function secondToken(granted: string[]) {
+        dids.narrow = 'did:test:alice';
+        grants.narrow = granted;
         end((await session()).c);
-        hold('agent.status', 'perspective.all', 'perspective.subscribe');
-        const bob = client('bob');
-        const status = bob.agent.status();
-        const list = bob.perspective.all();
-        status.subscribe(() => {});
-        list.subscribe(() => {});
-        const live = open(bob, 'p1');
-        await until(() => calls('perspective.subscribe').length === 1);
+        await sessionOfMe();
+        hold('agent.get', 'perspective.all', 'perspective.subscribe');
+        const c = client('narrow');
+        expect((await c.agent.status()).did).toBe('did:test:alice');
+        const list = c.perspective.all();
+        const lives = ['p1', 'p2'].map((uuid) => open(c, uuid));
+        const shown = { list: [] as string[][], p1: [] as unknown[], p2: [] as unknown[] };
+        list.subscribe((s) => { if (s.value) shown.list.push(s.value.map((p) => p.uuid)); });
+        lives.forEach((live, i) => live.subscribe((s) => { if (s.data) shown[i ? 'p2' : 'p1'].push(s.data); }));
+        await until(() => calls('perspective.all', 'narrow').length === 1 && calls('perspective.subscribe', 'narrow').length === 2);
         await turn();
-        expect(status.getSnapshot().value).toBeUndefined();
+        return { c, list, lives, shown };
+    }
+
+    test('a second token of one agent is never shown the stored list or live rows of the first', async () => {
+        const { c, list, lives, shown } = await secondToken(['p2']);
+        // Before its own answer.
+        expect(shown).toEqual({ list: [], p1: [], p2: [] });
+        expect(lives.map(statusOf)).toEqual(['loading', 'loading']);
+
+        release('perspective.all');
+        release('perspective.subscribe');
+        await expect(lives[0].first).rejects.toThrow('capability missing');
+        await lives[1].first;
+        await until(() => list.getSnapshot().state === 'fresh');
+        expect(shown).toEqual({ list: [['p2']], p1: [], p2: [[{ s: 'second' }]] });
+        end(c);
+
+        // What the second token may not list stays stored for the first.
+        hold('perspective.subscribe');
+        const again = open(client(), 'p1');
+        await until(() => statusOf(again) === 'stale');
+        expect(again.getSnapshot().data).toEqual([{ s: 'first' }]);
+    });
+
+    test('a second token whose reads are refused ends in error with nothing of the first', async () => {
+        const { c, list, lives, shown } = await secondToken([]);
+        failing.add('agent.get');
+        const me = c.agent.me();
+        me.subscribe(() => {});
+        await until(() => calls('agent.get', 'narrow').length === 1);
+
+        release('agent.get');
+        release('perspective.all');
+        release('perspective.subscribe');
+        for (const live of lives) await expect(live.first).rejects.toThrow('capability missing');
+        await until(() => list.getSnapshot().state === 'error' && me.getSnapshot().state === 'error');
         expect(list.getSnapshot().value).toBeUndefined();
-        expect(statusOf(live)).toBe('loading');
+        expect(me.getSnapshot().value).toBeUndefined();
+        expect(shown).toEqual({ list: [], p1: [], p2: [] });
     });
 
     test('the same token on another executor reads nothing', async () => {
@@ -752,61 +796,26 @@ describe('whose value is it', () => {
 
     test('no stored key or value holds the token', async () => {
         dids['secret-token-value'] = 'did:test:s';
-        const c = client('secret-token-value');
-        c.agent.status().subscribe(() => {});
-        await until(() => keys(ENTRIES).length === 1);
-        expect(JSON.stringify([...databases.get(ENTRIES)!])).not.toContain('secret-token-value');
+        await session('secret-token-value');
+        const stored = JSON.stringify([...databases.get(ENTRIES)!, ...databases.get(LIVE)!]);
+        expect(stored).not.toContain('secret-token-value');
     });
 
-    test('a status read once, with no subscriber, still names the DID after a reload', async () => {
-        const one = client();
-        await one.agent.status();
-        await open(one, 'p1').first;
-        await until(() => kept(LIVE, 'did:test:alice').length === 1);
-        end(one);
-        hold('perspective.subscribe');
-        const live = open(client(), 'p1');
-        await until(() => statusOf(live) === 'stale');
-    });
-
-    test('a status with no DID removes the stored one', async () => {
+    test('a refused token clears its own keys, blocks reads and leaves those of another token of the agent', async () => {
+        dids.other = 'did:test:alice';
+        end((await session('other')).c);
+        const others = [keys(ENTRIES), keys(LIVE)];
         const { c } = await session();
-        FakeWebSocket.instances[0].emit({ type: 'agent-status-changed', agent: { isInitialized: false, isUnlocked: false } });
-        await until(() => keys(ENTRIES).every((k) => !k.endsWith('agent.status')));
-        end(c);
-    });
-
-    test('a stored status that cannot be read costs the copies, not the session', async () => {
-        const logged = jest.spyOn(console, 'error').mockImplementation(() => {});
-        end((await session()).c);
-        const identity = keys(ENTRIES).find((k) => k.endsWith('agent.status') && k.includes('|#'))!;
-        databases.get(ENTRIES)!.set(identity, { ts: Date.now(), value: 'not JSON' });
-
-        // The list is read first: it drops the results of removed perspectives before the DID is known.
-        hold('agent.status');
-        const c = client();
-        await c.perspective.all();
-        await until(() => logged.mock.calls.some(([first]) => first === 'Error in the mirror store:'));
-        release('agent.status');
-        end(c);
-        // `session` waits for the values of the executor and for their new copies.
-        end((await session()).c);
-        logged.mockRestore();
-    });
-
-    test('a refused token clears this client keys, blocks reads and leaves others', async () => {
-        end((await session('bob')).c);
-        const { c, did } = await session();
-        const bobs = [...kept(ENTRIES, 'did:test:bob'), ...kept(LIVE, 'did:test:bob')];
-        expect(bobs.length).toBeGreaterThan(0);
+        // The records of the first token satisfied the wait of `session`: wait for this token's own.
+        await until(() => keys(ENTRIES).length === 2 * others[0].length && keys(LIVE).length === 2 * others[1].length);
+        const own = keys(LIVE).find((k) => !others[1].includes(k))!;
 
         hold('perspective.subscribe');
         FakeWebSocket.instances.at(-1)!.refuse();
-        await until(() => kept(ENTRIES, did).length + kept(LIVE, did).length === 0 && keys(ENTRIES).filter((k) => k.endsWith('agent.status')).length === 1);
-        expect([...kept(ENTRIES, 'did:test:bob'), ...kept(LIVE, 'did:test:bob')]).toEqual(bobs);
+        await until(() => JSON.stringify([keys(ENTRIES), keys(LIVE)]) === JSON.stringify(others));
 
         // A value stored again under this client's keys by another tab is not read.
-        databases.get(ENTRIES)!.set(`${ORIGIN}|${did}|sfu.status`, { ts: Date.now(), value: '{"enabled":true}' });
+        databases.get(ENTRIES)!.set(`${scopeOf(own)}sfu.status`, { ts: Date.now(), value: '{"enabled":true}' });
         const sfu = c.runtime.sfuStatus();
         const before = reads.length;
         await expect(sfu.then()).rejects.toThrow();
@@ -814,9 +823,8 @@ describe('whose value is it', () => {
         expect(reads.slice(before)).toEqual([]);
     });
 
-    test('a refused token before the status is read clears the keys of the stored DID', async () => {
-        const before = await session();
-        end(before.c);
+    test('a token refused before its first answer clears the records of an earlier session', async () => {
+        end((await session()).c);
         hold('agent.status');
         const c = client();
         c.agent.status().then(undefined, () => {});
@@ -828,45 +836,41 @@ describe('whose value is it', () => {
 
 describe('bounds', () => {
     test('a live result over the size cap is not stored, and an older copy goes', async () => {
-        const { c, did } = await session();
+        const { c } = await session();
         const id = calls('perspective.subscribe').find((s) => s.params.uuid === 'p1')!.params.subscriptionId;
         FakeWebSocket.instances[0].emit({ type: 'query-subscription-update', perspectiveUuid: 'p1', subscriptionId: id, revision: 1, result: [{ s: 'x'.repeat(300_000) }] });
-        await until(() => kept(LIVE, did, '"p1"').length === 0);
-        expect(kept(LIVE, did, '"p2"')).toHaveLength(1);
+        await until(() => kept(LIVE, '"p1"').length === 0);
+        expect(kept(LIVE, '"p2"')).toHaveLength(1);
         end(c);
     });
 
     test('past the count bound the oldest unwatched results go first, and no watched one', async () => {
         const c = client();
-        c.agent.status().subscribe(() => {});
-        await until(() => kept(ENTRIES, 'did:test:alice', '').length === 0 && keys(ENTRIES).length === 1);
         const watched = open(c, 'oldest', { sparql: 'watched' });
         await watched.first;
-        await until(() => kept(LIVE, 'did:test:alice', '"oldest"').length === 1);
+        await until(() => kept(LIVE, '"oldest"').length === 1);
         for (let i = 0; i < 205; i++) {
             const live = open(c, `u${i}`, { sparql: `q${i}` });
             // keepAliveMs 0: the subscription ends with its handle, so its key is unwatched.
             await live.first;
-            await until(() => kept(LIVE, 'did:test:alice', `"u${i}"`).length === 1);
+            await until(() => kept(LIVE, `"u${i}"`).length === 1);
             live.dispose();
         }
-        await until(() => kept(LIVE, 'did:test:alice').length === 200);
-        expect(kept(LIVE, 'did:test:alice', '"oldest"')).toHaveLength(1);
-        expect(kept(LIVE, 'did:test:alice', '"u0"')).toHaveLength(0);
-        expect(kept(LIVE, 'did:test:alice', '"u204"')).toHaveLength(1);
+        await until(() => kept(LIVE).length === 200);
+        expect(kept(LIVE, '"oldest"')).toHaveLength(1);
+        expect(kept(LIVE, '"u0"')).toHaveLength(0);
+        expect(kept(LIVE, '"u204"')).toHaveLength(1);
     }, 30_000);
 
     test('past the byte bound, stored results of an earlier session go before the new ones', async () => {
         databases.set(LIVE, new Map(Array.from({ length: 80 }, (_, i) => [
-            `${ORIGIN}|did:test:other|"old${i}"|perspective.subscribe|{}`,
+            `${ORIGIN}|#other|"old${i}"|perspective.subscribe|{}`,
             { ts: i, value: JSON.stringify(['y'.repeat(209_000)]) },
         ])));
         const c = client();
-        c.agent.status().subscribe(() => {});
-        await until(() => c.agent.status().getSnapshot().state === 'fresh');
         rows.p1 = [{ s: 'z'.repeat(200_000) }];
         await open(c, 'p1').first;
-        await until(() => kept(LIVE, 'did:test:alice', '"p1"').length === 1);
+        await until(() => kept(LIVE, '"p1"').length === 1);
         await until(() => keys(LIVE).every((k) => !k.includes('"old0"')));
         const size = [...databases.get(LIVE)!.values()].reduce((sum: number, r: any) => sum + r.value.length, 0);
         expect(size).toBeLessThanOrEqual(16 * 1024 * 1024);
@@ -879,7 +883,7 @@ describe('bounds', () => {
         await c.perspective.all();
         await c.runtime.sfuStatus();
         await open(c, 'p1').first;
-        await until(() => kept(LIVE, 'did:test:alice').length === 1);
-        expect(kept(ENTRIES, 'did:test:alice')).toEqual([]);
+        await until(() => kept(LIVE).length === 1);
+        expect(kept(ENTRIES)).toEqual([]);
     });
 });

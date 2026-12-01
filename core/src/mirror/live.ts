@@ -37,11 +37,11 @@ export class SharedLive {
             if (stored !== undefined && this.#written === undefined) subscription.showStored(stored)
         })
         // While the subscription tells of a result it may still apply updates to it: look after.
-        subscription.subscribe(() => { void Promise.resolve().then(() => this.keep()) })
+        subscription.subscribe(() => { void Promise.resolve().then(() => this.#keep()) })
     }
 
     /** Offers the result to the stored copy, if it may answer a one-shot read. */
-    keep(): void {
+    #keep(): void {
         const held = this.#copy && this.answer()
         if (held) this.#copy!.keep(held.result)
     }
@@ -100,7 +100,7 @@ export class SharedLive {
         this.#timer = undefined
         this.#views++
         // A result that came while nobody held a handle is stored now.
-        this.keep()
+        this.#keep()
         return new LiveView(this.subscription, project, () => this.#release(keepAliveMs))
     }
 

@@ -3,7 +3,7 @@
 Each `ApiClient` owns one `Mirror` (`apiClient.mirror`): one `Entry` per data
 point the SDK reads from the executor, keyed by scope (`executor | agent |
 {perspective} | {neighbourhood}`) + RPC name + canonical params. Two clients
-share nothing. The getters of mirrored values (`client.agent.status()`, `me()`,
+share nothing in memory (for what they keep across reloads, see below). The getters of mirrored values (`client.agent.status()`, `me()`,
 `byDID(did)`, `hostingUserInfo()`, `client.perspective.all()`,
 `client.runtime.sfuStatus()`) return a `Live<T>` (`getSnapshot`, `subscribe`,
 `then`): awaited, it reads the value through the mirror; subscribed, it follows
@@ -137,17 +137,12 @@ Each of these values has this one getter.
   IndexedDB a copy of each watched `Entry` value (database `ad4m-mirror-entries`, store
   `entries`) and of the raw result of each watched live query (`ad4m-mirror-live`, `live`).
   Node has none. A copy is for display. It never makes a value fresh.
-  - Key: `origin|acting DID|` and the mirror's own key (the RPC name of an entry; the
-    perspective uuid, RPC name and canonical params of a live result). A client with another
-    DID or another executor reads none of them.
-  - `agent.status` gives the DID, so its key is `origin|#fingerprint of the token|agent.status`
-    (the key does not hold the token). It is stored with or without a subscriber, and the
-    client never evicts its own. A status with no DID removes it. Until the client has read
-    its status, the DID of the other keys is the DID of this copy. While neither gives a DID,
-    nothing is read or stored. In the first session of a token, values can arrive before the
-    status. When the status first gives a DID, the mirror asks again (`Mirror.#named`): it
-    drops the live results of the perspectives this client wrote, applies the last
-    perspective list, and stores each watched value that it holds and that is usable.
+  - Key: `origin|#fingerprint of the token|` and the mirror's own key (the RPC name of an
+    entry; the perspective uuid, RPC name and canonical params of a live result). The key
+    does not hold the token. The executor decides per token what a read may see, so only a
+    client with the same token on the same executor reads a copy: another token of the same
+    agent reads none. A new token (a new login, a rotated token) starts with no copies; the
+    records of the old one stay until the bounds evict them.
   - Entry: the first read (an `await` or a subscribe) shows the copy as `stale`, then loads
     once. Only `subscribe`, `getSnapshot` and `watch` see the copy: `await` never resolves
     with it, so `await client.agent.me()`, like the `await` of every other getter of an
@@ -180,10 +175,9 @@ Each of these values has this one getter.
     event once it has opened a live query or used the list). Each list the `perspective.all`
     entry takes from the executor (a kept answer or a pushed change; not a dropped answer or
     the stored copy) drops the live results of every perspective that is not in it
-    (`mirror.retain`). A refused token removes the
-    `origin|DID|` records and the status copy of this client, and the client then reads and
-    stores no copy. A loss, `lagged` and `closeAll()` keep the copies: only a later fresh
-    value replaces them.
+    (`mirror.retain`). A refused token removes all its records, and the client then reads and
+    stores no copy. Each of these touches the records of this client's token only. A loss,
+    `lagged` and `closeAll()` keep the copies: only a later fresh value replaces them.
   - A record that cannot be read counts as none. An error of the store is logged
     (`Error in the mirror store:`) and costs only the copy.
 - The Mirror registers an entry's events itself: the spec's `on` map (event name to

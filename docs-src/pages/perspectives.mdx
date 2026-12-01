@@ -144,6 +144,9 @@ subscriber. After a page reload, a subscriber first gets the stored value with
 state `stale`, then the executor's; for `all()` the stored list holds
 perspective proxies. Show it; do not decide on it. `await` waits for the
 executor, except for `byDID(did)`, which can resolve with a stored profile.
+Stored values and live query results belong to the client's token: a client with
+another token, after a new login too, gets none of them. Profiles are stored per
+DID instead.
 
 ### SPARQL Query Engine
 

@@ -44,33 +44,31 @@ export class Mirror {
     #writes = new Map<string, number>()
     #origin: () => string
     #listen: <K extends EventName>(name: K, handler: (event: EventMap[K]) => void) => unknown
-    #actingDid: () => string | null | undefined
+    #actingDid: () => string | null
     #persisted: Persisted
-    /** The perspectives of the executor's last list. */
-    #listed?: string[]
     /** Whether the mirror listens for removed perspectives, to drop their stored results. */
     #hearsRemovals = false
     /** Every event handler an entry or cache registered, to register again after {@link reset}. */
     #registrations: [EventName, (event: any) => void][] = []
 
     /**
-     * `origin` names the executor: persisted values are keyed by it, the acting DID and the key.
+     * `origin` names the executor: every stored key starts with it.
      * `listen` registers an executor event handler (`ApiClient.on`), for the `on` of an entry
      * or cache spec. `actingDid` is the DID this client acts as, as far as the client already
-     * knows it (it never sends a request for it): `undefined` while the status was not read,
-     * `null` when the status has none. `credential` is the client's token, which names the
-     * stored status that gives the DID before the status is read.
+     * knows it (it never sends a request for it): `null` while unknown, and then
+     * {@link persistent} reads and writes nothing. `credential` is the client's token: the
+     * copies kept across reloads are keyed by it (see {@link Persisted}).
      */
     constructor(
         origin: () => string,
         listen: <K extends EventName>(name: K, handler: (event: EventMap[K]) => void) => unknown,
-        actingDid: () => string | null | undefined,
+        actingDid: () => string | null,
         credential: () => string,
     ) {
         this.#origin = origin
         this.#listen = listen
         this.#actingDid = actingDid
-        this.#persisted = new Persisted(origin, actingDid, credential, () => this.#named())
+        this.#persisted = new Persisted(origin, credential)
     }
 
     /**
@@ -207,16 +205,7 @@ export class Mirror {
 
     /** The executor's list of perspectives: the stored results of every other one go. */
     retain(perspectives: string[]): void {
-        this.#listed = perspectives
         this.#persisted.retainLive(perspectives.map(perspectivePrefix))
-    }
-
-    /** The status named the first DID: what was written, listed and read before reaches the stored copies now. */
-    #named(): void {
-        for (const perspective of this.#writes.keys()) this.#persisted.dropLive(perspectivePrefix(perspective))
-        if (this.#listed) this.retain(this.#listed)
-        for (const entry of this.#entries.values()) entry.keep()
-        for (const open of this.#lives.values()) for (const shared of open) shared.keep()
     }
 
     /**
@@ -267,7 +256,7 @@ export class Mirror {
     refuse(): void {
         this.#refused = true
         this.#resets++
-        // While the entries still hold the status that names the DID.
+        // Before any subscriber is told: nothing it does then reads or stores a copy.
         this.#persisted.refuse()
         // As `markAllStale`: every value is marked before any subscriber is told. The caches
         // staying fresh through a reconnect (the expressions) are refused too.

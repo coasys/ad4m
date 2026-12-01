@@ -1,7 +1,9 @@
 /**
  * What the mirror keeps across a reload: a copy of each watched value in IndexedDB, to show
- * while the value is read again. The key is the executor's origin, the acting DID and the
- * mirror's own key. A copy never makes a value fresh.
+ * while the value is read again. The key is the executor's origin, a fingerprint of the
+ * client's token and the mirror's own key: the executor decides per token what a read may
+ * see, so a copy is shown only to the token that was given the value. A copy never makes a
+ * value fresh.
  */
 import { createPersistentCache, NullCache, type ListableCache } from '../cache/PersistentCache'
 import type { StoredEntry } from '../cache/KeyedCache'
@@ -24,9 +26,6 @@ interface Bounds {
 
 const ENTRY_BOUNDS: Bounds = { records: 64, chars: 4 * 1024 * 1024, record: 1024 * 1024 }
 const LIVE_BOUNDS: Bounds = { records: 200, chars: 16 * 1024 * 1024, record: 256 * 1024 }
-
-/** The entry that names the acting DID, so it cannot be keyed by it. */
-const IDENTITY = 'agent.status'
 
 /**
  * One database of JSON records, bounded: past a bound the oldest records go first, except
@@ -102,30 +101,17 @@ class Store {
     }
 }
 
-/**
- * The stored copies of one mirror. Without an IndexedDB (Node) there are none.
- *
- * A key needs the acting DID. Until the client has read its status, the DID is the one of
- * the status stored for this token, which is kept under a fingerprint of the token. While
- * neither names a DID, nothing is read or written: `named` then tells the owner when the
- * status gives one, to ask again.
- */
+/** The stored copies of one mirror. Without an IndexedDB (Node) there are none. */
 export class Persisted {
     #stores?: { entries: Store; live: Store }
     #origin: () => string
-    #actingDid: () => string | null | undefined
     #credential: () => string
-    #named: () => void
     #refused = false
-    /** Settles when every operation asked for so far was sent to its store. */
-    #sent: Promise<unknown> = Promise.resolve()
 
-    /** `actingDid` is `undefined` while the status was not read, `null` when it has no DID. */
-    constructor(origin: () => string, actingDid: () => string | null | undefined, credential: () => string, named: () => void) {
+    /** `credential` is the client's token. */
+    constructor(origin: () => string, credential: () => string) {
         this.#origin = origin
-        this.#actingDid = actingDid
         this.#credential = credential
-        this.#named = named
         const entries = createPersistentCache<StoredEntry<string>>('ad4m-mirror-entries', 'entries')
         if (entries instanceof NullCache) return
         const live = createPersistentCache<StoredEntry<string>>('ad4m-mirror-live', 'live')
@@ -138,59 +124,39 @@ export class Persisted {
     /** The copy of the entry of one RPC method; `fromJSON` makes the value from its parsed JSON. */
     entry<T>(method: string, watched: () => boolean, fromJSON: (stored: any) => T): StoredCopy<T> | undefined {
         const stores = this.#stores
-        if (!stores) return undefined
-        if (method !== IDENTITY) return this.#copy(stores.entries, () => this.#under(method), watched, fromJSON)
-        // The status is kept whether or not it is watched, and never evicted: it names the DID
-        // of every other key. One with no DID names nobody.
-        const copy = this.#copy(stores.entries, async () => this.#identityKey(), () => true, fromJSON)
-        const keep = (value: T) => {
-            if (!(value as { did?: string }).did) return copy.drop()
-            // Asked before the entry shows this status.
-            const unnamed = !this.#actingDid()
-            copy.keep(value)
-            // Told once the entry holds it: the DID of every key comes from there.
-            if (unnamed) queueMicrotask(this.#named)
-        }
-        return { ...copy, keep }
+        return stores && this.#copy(stores.entries, method, watched, fromJSON)
     }
 
     /** The copy of one live query's raw result. */
     live(key: string, watched: () => boolean): StoredCopy<unknown> | undefined {
         const stores = this.#stores
-        return stores && this.#copy(stores.live, () => this.#under(key), watched, (stored) => stored)
+        return stores && this.#copy(stores.live, key, watched, (stored) => stored)
     }
 
     /** Drops the live results whose key starts with `prefix`. */
     dropLive(prefix: string): void {
-        const stores = this.#stores
-        if (stores) void this.#send(this.#under(prefix), (key) => stores.live.clear(key))
+        this.#stores?.live.clear(this.#scope() + prefix)
     }
 
     /** Drops the live results whose key starts with none of the `prefixes`. */
     retainLive(prefixes: string[]): void {
-        const stores = this.#stores
-        if (stores) void this.#send(this.#scope(), (scope) => stores.live.retain(scope, prefixes))
+        this.#stores?.live.retain(this.#scope(), prefixes)
     }
 
-    /** The executor refused the token: this client's records go, and nothing is read or written. */
+    /** The executor refused the token: its records go, and nothing is read or written. */
     refuse(): void {
-        const stores = this.#stores
-        if (!stores || this.#refused) return
         this.#refused = true
-        // The scope is taken before the status record that may name it goes.
-        void this.#send(this.#scope(), (scope) => {
-            stores.entries.clear(scope)
-            stores.live.clear(scope)
-        })
-        void this.#send(Promise.resolve(this.#identityKey()), (key) => stores.entries.delete(key))
+        this.#stores?.entries.clear(this.#scope())
+        this.#stores?.live.clear(this.#scope())
     }
 
-    #copy<T>(store: Store, key: () => Promise<string | null>, watched: () => boolean, fromJSON: (stored: any) => T): StoredCopy<T> {
+    #copy<T>(store: Store, key: string, watched: () => boolean, fromJSON: (stored: any) => T): StoredCopy<T> {
+        const scoped = this.#scope() + key
         return {
             load: async () => {
                 if (this.#refused) return undefined
                 try {
-                    const record = await this.#send(key(), (k) => store.get(k, watched))
+                    const record = await store.get(scoped, watched)
                     return record && !this.#refused ? fromJSON(JSON.parse(record.value)) : undefined
                 } catch {
                     // A record this version cannot read is none.
@@ -198,53 +164,15 @@ export class Persisted {
                 }
             },
             keep: (value) => {
-                if (this.#refused || !watched()) return
-                // Taken now: the value may be another by the time the key is known.
-                const json = JSON.stringify(value)
-                void this.#send(key(), (k) => store.put(k, json, watched))
+                if (!this.#refused && watched()) store.put(scoped, JSON.stringify(value), watched)
             },
-            drop: () => void this.#send(key(), (k) => store.delete(k)),
+            drop: () => store.delete(scoped),
         }
     }
 
-    /**
-     * Sends operations to the stores in the order they were asked for, though a key is known
-     * only once the DID is: each waits until the one before it was sent, not until it is done.
-     * With no key, or one that cannot be made, nothing is sent: the copies are only a cache.
-     */
-    #send<R>(key: Promise<string | null>, operation: (key: string) => R | Promise<R>): Promise<R | undefined> {
-        const sent = this.#sent
-            .then(async () => {
-                const known = await key
-                // Wrapped, so the queue does not wait for the operation's own promise.
-                return { reply: known === null ? undefined : operation(known) }
-            })
-            .catch((e) => {
-                console.error('Error in the mirror store:', e)
-                return { reply: undefined }
-            })
-        this.#sent = sent
-        return sent.then(({ reply }) => reply)
-    }
-
-    /** `origin|DID|`, the prefix of this client's keys; `null` while no DID is known. */
-    async #scope(): Promise<string | null> {
-        let did = this.#actingDid()
-        if (did === undefined) {
-            const record = await this.#stores!.entries.get(this.#identityKey(), () => true)
-            did = record ? (JSON.parse(record.value) as { did?: string }).did : null
-        }
-        return did ? `${this.#origin()}|${did}|` : null
-    }
-
-    async #under(key: string): Promise<string | null> {
-        const scope = await this.#scope()
-        return scope && scope + key
-    }
-
-    /** A DID starts with `did:`, so this key lies in no DID's scope. */
-    #identityKey(): string {
-        return `${this.#origin()}|#${fingerprint(this.#credential())}|${IDENTITY}`
+    /** `origin|#fingerprint|`, what every key of this client starts with. */
+    #scope(): string {
+        return `${this.#origin()}|#${fingerprint(this.#credential())}|`
     }
 }
 
