@@ -107,6 +107,34 @@ export default function shaclRpcTests(testContext: TestContext) {
                     const calls = await interact("project", "calls");
                     expect(calls.map(c => c.name)).to.deep.equal(["create", "update", "delete"]);
                     expect(calls[1]).to.deep.equal({ address: "t1", name: "update", params: { title: "b" } });
+                    const aliased = await p.mutate([
+                        { op: "create", class: "MountThing", id: "test://temporary", values: { title: "c" } },
+                        { op: "update", class: "MountThing", id: "test://temporary", set: { title: "d" } },
+                        { op: "delete", class: "MountThing", id: "test://temporary" },
+                    ]);
+                    expect(aliased.ids).to.deep.equal(Array(3).fill(`${lang}://t2`));
+                    const afterAlias = await interact("project", "calls");
+                    expect(afterAlias.slice(3).map(c => [c.address, c.name])).to.deep.equal([
+                        ["class/MountThing", "create"], ["t2", "update"], ["t2", "delete"],
+                    ]);
+                    await p.mutate([{ op: "create", class: "MountThing", values: { title: "e" } }]);
+                    await p.add({ source: `${lang}://t3`, predicate: "rdf://type", target: "mounttest://MountThing" });
+                    let invalid: Error | undefined;
+                    try {
+                        await p.mutate([{ op: "update", class: "MountThing", id: `${lang}://t3`, set: { title: "invalid" }, add: { unknown: ["test://kid"] } }]);
+                    } catch (e) { invalid = e as Error; }
+                    expect(invalid?.message).to.contain("unknownCollection");
+                    expect((await interact("project", "calls")).length).to.equal(7);
+                    let partial: Error | undefined;
+                    try {
+                        await p.mutate([
+                            { op: "create", class: "MountThing", values: { title: "f" } },
+                            { op: "update", class: "MountThing", id: "test://missing", set: { title: "g" } },
+                        ]);
+                    } catch (e) { partial = e as Error; }
+                    expect(partial?.message).to.contain("not safe to repeat");
+                    expect(partial?.message).to.contain(`${lang}://t4`);
+
                 });
             });
 

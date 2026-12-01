@@ -2,10 +2,10 @@
 //! destructor entry `{ "action": "call", "source": <url|"this">,
 //! "predicate": <interaction name>, "target": <JSON object text> }` calls
 //! into a language instead of writing links. `create_subject`,
-//! `update_subject` and `remove_subject` make the calls first — before any
-//! link run and outside any batch, since a language call cannot be rolled
-//! back — and hand each call's `MountDelta` to `apply_call_delta`, where
-//! A4 turns it into links.
+//! `update_subject` and `remove_subject` submit calls to this runner. In mutate,
+//! calls whose answers are not needed to stage wait until the entire op validates
+//! and stages its graph work. Language effects are outside the graph batch and
+//! cannot be rolled back. Returned deltas reach `apply_call_delta`.
 //!
 //! The action's own JSON `target` is parsed as a JSON object and the
 //! caller's values merged over it; a call never goes through
@@ -13,6 +13,7 @@
 //! (§3.4). An action list that mixes calls and link actions is an
 //! authoring error.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use deno_core::anyhow::anyhow;
@@ -46,6 +47,71 @@ pub(crate) async fn with_owned_call_batch<F: std::future::Future>(
     OWNED_CALL_BATCH.scope(batch, write).await
 }
 
+/// Effects belong to one mutate, including calls whose result could not be decoded.
+#[derive(Default)]
+pub(crate) struct CallEffects {
+    pub(crate) attempted: bool,
+    pub(crate) minted_ids: Vec<String>,
+    sources: Vec<String>,
+}
+
+tokio::task_local! {
+    static CALL_EFFECTS: RefCell<CallEffects>;
+}
+
+pub(crate) async fn track_call_effects<F: std::future::Future>(
+    write: F,
+) -> (F::Output, CallEffects) {
+    CALL_EFFECTS
+        .scope(RefCell::new(CallEffects::default()), async {
+            let result = write.await;
+            let effects = CALL_EFFECTS.with(|effects| effects.take());
+            (result, effects)
+        })
+        .await
+}
+
+/// A prior call can have changed membership without refreshing the mirror.
+pub(crate) fn called_before(source: &str) -> bool {
+    CALL_EFFECTS
+        .try_with(|effects| effects.borrow().sources.iter().any(|s| s == source))
+        .unwrap_or(false)
+}
+
+/// Calls whose answers are not needed to stage the graph wait until the entire op
+/// validates. Constructors still run immediately because their minted id is a dependency.
+pub(crate) struct DeferredCalls(Vec<CallRun>);
+
+tokio::task_local! {
+    static DEFERRED_CALLS: RefCell<Vec<CallRun>>;
+}
+
+pub(crate) async fn defer_call_actions<F: std::future::Future>(
+    write: F,
+) -> (F::Output, DeferredCalls) {
+    DEFERRED_CALLS
+        .scope(RefCell::new(Vec::new()), async {
+            let result = write.await;
+            let calls = DEFERRED_CALLS.with(|calls| calls.take());
+            (result, DeferredCalls(calls))
+        })
+        .await
+}
+
+impl DeferredCalls {
+    pub(crate) async fn run(
+        self,
+        perspective: &PerspectiveInstance,
+        batch: &str,
+        agent: &AgentContext,
+    ) -> Result<(), AnyError> {
+        perspective
+            .run_call_actions(&self.0, Some(batch), agent)
+            .await?;
+        Ok(())
+    }
+}
+
 /// Runs `request` with `granted` as whether its caller holds
 /// `expression:update`, the capability `expression.interact` needs. A call
 /// action runs a language interaction, so it needs the same.
@@ -68,7 +134,9 @@ pub(crate) fn check_call_caller(_context: &AgentContext) -> Result<(), AnyError>
 
 /// One language call a write makes: the interaction `name` on the
 /// expression URL `source` with the merged JSON object `params`.
+#[derive(Clone)]
 pub(super) struct CallRun {
+    constructor: bool,
     pub(super) source: String,
     pub(super) name: String,
     pub(super) params: Map<String, Value>,
@@ -93,6 +161,7 @@ impl CallGroup {
         let mut params = self.defaults;
         params.extend(self.values);
         CallRun {
+            constructor: false,
             source: self.source,
             name: self.name,
             params,
@@ -176,6 +245,29 @@ impl PerspectiveInstance {
             .get_property_actions_from_shacl(class, property, action)
             .await?
             .is_some_and(|actions| actions.iter().any(|c| c.action == Action::Call)))
+    }
+
+    /// Check an action list before another part of the op can call a language.
+    pub(crate) async fn validate_property_actions(
+        &self,
+        class: &str,
+        property: &str,
+        action: &str,
+        base: &str,
+    ) -> Result<(), AnyError> {
+        let actions = if action == "ad4m://setter" {
+            self.get_property_setter_actions(class, property).await?
+        } else {
+            self.get_property_actions_from_shacl(class, property, action)
+                .await?
+        }
+        .unwrap_or_default();
+        let where_ = format!("{class}.{property}");
+        let (calls, _) = Self::partition_actions(actions, &where_)?;
+        for command in calls {
+            Self::call_run(&command, Some(base), Map::new(), &where_)?;
+        }
+        Ok(())
     }
 
     /// Group all collection calls of one operation, including the concrete
@@ -271,9 +363,15 @@ impl PerspectiveInstance {
             }
             source => source.to_string(),
         };
-        let name = command.predicate.clone().ok_or_else(|| {
-            anyhow!("call action of {where_} has no predicate to name the interaction")
-        })?;
+        LanguageController::parse_expr_url(&source)
+            .map_err(|error| anyhow!("call action of {where_}: {error}"))?;
+        let name = command
+            .predicate
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .ok_or_else(|| {
+                anyhow!("call action of {where_} has no predicate to name the interaction")
+            })?;
         Ok((source, name))
     }
 
@@ -291,6 +389,7 @@ impl PerspectiveInstance {
         let mut params = Self::call_target_object(command.target.as_deref(), where_)?;
         params.extend(values);
         Ok(CallRun {
+            constructor: true,
             source,
             name,
             params,
@@ -350,6 +449,13 @@ impl PerspectiveInstance {
         }) {
             return Err(anyhow!("call actions cannot run inside a batch"));
         }
+        if calls.iter().all(|run| !run.constructor)
+            && DEFERRED_CALLS
+                .try_with(|pending| pending.borrow_mut().extend_from_slice(calls))
+                .is_ok()
+        {
+            return Ok(Vec::new());
+        }
         let mut answers = Vec::with_capacity(calls.len());
         for run in calls {
             let (lang, _) = LanguageController::parse_expr_url(&run.source)
@@ -386,6 +492,12 @@ impl PerspectiveInstance {
     ) -> Result<CallAnswer, AnyError> {
         // The call runs as the writer: what the language signs or
         // writes during it (zome calls, its own links) is the writer's.
+        // A failing interaction can have written before throwing, too.
+        let _ = CALL_EFFECTS.try_with(|effects| {
+            let mut effects = effects.borrow_mut();
+            effects.attempted = true;
+            effects.sources.push(run.source.clone());
+        });
         let result = LanguageController::global_instance()
             .expression_interact(
                 &run.source,
@@ -397,7 +509,20 @@ impl PerspectiveInstance {
             )
             .await
             .map_err(|e| anyhow!("{e}"))?;
-        Ok(parse_call_result(result.as_deref()))
+        let answer = parse_call_result(result.as_deref());
+        if run.constructor {
+            if let Some(address) = &answer.delta.address {
+                if let Ok((scheme, _)) = LanguageController::parse_expr_url(&run.source) {
+                    let _ = CALL_EFFECTS.try_with(|effects| {
+                        effects
+                            .borrow_mut()
+                            .minted_ids
+                            .push(format!("{scheme}://{address}"));
+                    });
+                }
+            }
+        }
+        Ok(answer)
     }
 
     /// Where the delta a `call` returns becomes links: the same per-record

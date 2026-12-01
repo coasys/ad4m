@@ -463,6 +463,21 @@ pub(crate) async fn create_with(
             call_adders.push((class_name.clone(), name.clone(), members.clone()));
         }
     }
+    // Action-list errors are refusals, before a resolver or constructor can interact.
+    if !call_constructor {
+        for name in initial_values.keys() {
+            perspective
+                .validate_property_actions(&class_name, name, "ad4m://setter", &base_uri)
+                .await
+                .map_err(|e| failed(&class_name, WriteStep::CreateSubject, e))?;
+        }
+        for (_, name, _) in &call_adders {
+            perspective
+                .validate_property_actions(&class_name, name, "ad4m://adder", &base_uri)
+                .await
+                .map_err(|e| failed(&class_name, WriteStep::CreateSubject, e))?;
+        }
+    }
     let batch = Batch::open(perspective, params.batch_id).await?;
     match batch
         .run(perspective.create_subject_raw(
@@ -998,6 +1013,7 @@ pub(super) async fn require_members_left(
     base_uri: &str,
     batch_id: Option<&str>,
     pending: &Pending,
+    call_changes: Option<(&[String], &[String], Option<&Value>)>,
 ) -> Result<(), InstanceError> {
     let (class_name, shape) = resolve_writable_class(perspective, class_name).await?;
     let infos = class_properties(&shape);
@@ -1059,8 +1075,39 @@ pub(super) async fn require_members_left(
     }
     // Decided from the read just recorded, not a second one: a write that lands between two
     // reads would be counted here yet be gone at the commit, which accepts the recorded set.
+    let mirrored = committed.iter().any(|link| link.proof.valid == Some(true));
     let left = perspective.overlay_batch(committed, &query, batch_id).await;
-    if left.is_empty() {
+    let mut members: Vec<String> = left
+        .into_iter()
+        .filter(|e| call_changes.is_none() || e.link.proof.valid == Some(true))
+        .map(|e| e.link.data.target)
+        .collect();
+    if let Some((remove, add, set)) = call_changes {
+        if let Some(value) = set {
+            let values = match value {
+                Value::Array(values) => values.as_slice(),
+                value => std::slice::from_ref(value),
+            };
+            members = values
+                .iter()
+                .map(|value| coerce_scalar(info, value).map(|value| value_text(&value)))
+                .collect::<Result<_, _>>()
+                .map_err(|error| invalid(&class_name, vec![error]))?;
+        } else if (!mirrored && members.is_empty())
+            || crate::perspectives::perspective_instance::called_before(&base_uri)
+        {
+            return Err(failed(&class_name, WriteStep::ReadCollection { collection: collection.to_string() },
+                anyhow!("cannot establish authoritative membership of required call-backed collection '{collection}'")));
+        }
+        for item in remove {
+            let coerced = coerce_scalar(info, &Value::String(item.clone())).ok();
+            let spellings = item_spellings(item.trim(), coerced.as_ref());
+            members.retain(|member| !target_matches(member, &spellings));
+        }
+        // Additions were validated by the same collection writer before this check.
+        members.extend(add.iter().cloned());
+    }
+    if members.is_empty() {
         return Err(invalid(
             &class_name,
             vec![super::ValidationError::on(

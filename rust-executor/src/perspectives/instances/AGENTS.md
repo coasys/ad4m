@@ -59,12 +59,16 @@ Invariants:
   commit and empty it) — plus, for removals by id that no such read covers (`remove`), what the store
   holds now, a removal no longer held failing at once.
   Links are compared in full (author, timestamp, target). Another writer that changed them
-  meanwhile makes the call fail with `ConcurrentWrite` (409, retryable): two calls that set one
+  meanwhile makes a call with no language effects fail with `ConcurrentWrite` (409, retryable): two calls that set one
   single-valued property or relation cannot both commit, whether it had a value or not.
-- `mutate` applies all staged links or none. Shape call actions run immediately as the writer;
+- `mutate` applies all staged links or none. Shape call actions run as the writer outside graph staging;
   their language effects cannot be rolled back. Only a batch owned by the write core permits
-  them (`with_owned_call_batch`); caller-owned batches refuse them. A call constructor receives
-  all initial values and returns the minted URL as the instance id.
+  them (`with_owned_call_batch`); caller-owned batches refuse them. Each op defers calls whose
+  answers are not needed until its graph work validates and stages. A call constructor receives
+  all initial values and returns the minted URL; later targets, parents and relation/collection
+  values use it. A failure after an interaction attempt is `PartialEffects`, with known minted
+  ids and the underlying cause: it is not safe to repeat. Required call-backed removals check
+  intended final membership; an absent or potentially stale mirror without a set is refused.
   Its own batch is discarded on failure. With a caller's
   batch it works in a private fork of it (`fork_batch`: a copy, so its reads see the caller's
   work plus its own) and, when every op succeeded, merges what the fork changed into the

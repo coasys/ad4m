@@ -14,7 +14,8 @@
 //!   may no longer follow from it, so nothing is merged (`BatchConflict`, retryable).
 //! - An update op writes its `set` properties, then its `remove` items, then its `add` items.
 
-//! Shape call actions execute immediately as the writer, outside link staging. Their
+//! Shape calls execute as the writer after each op stages, except constructors whose ids
+//! are needed to stage. They execute outside link staging. Their
 //! language effects cannot be rolled back on a later failure. Caller-owned batches refuse
 //! them; the write core's own batch only makes the graph writes atomic.
 
@@ -163,6 +164,27 @@ pub(crate) async fn mutate(
     ops: Vec<MutateOp>,
     batch: Option<String>,
 ) -> Result<Vec<Mutated>, MutateError> {
+    let (result, effects) = crate::perspectives::perspective_instance::track_call_effects(
+        mutate_tracked(perspective, agent, ops, batch),
+    )
+    .await;
+    result.map_err(|mut failure| {
+        if effects.attempted {
+            failure.error = InstanceError::PartialEffects {
+                minted_ids: effects.minted_ids,
+                cause: Box::new(failure.error),
+            };
+        }
+        failure
+    })
+}
+
+async fn mutate_tracked(
+    perspective: &mut PerspectiveInstance,
+    agent: &AgentContext,
+    ops: Vec<MutateOp>,
+    batch: Option<String>,
+) -> Result<Vec<Mutated>, MutateError> {
     if ops.is_empty() {
         return Ok(Vec::new());
     }
@@ -300,7 +322,18 @@ async fn run_ops(
         ..Pending::default()
     };
     let mut done = Vec::with_capacity(ops.len());
-    for (index, op) in ops.into_iter().enumerate() {
+    let mut aliases = BTreeMap::new();
+    for (index, mut op) in ops.into_iter().enumerate() {
+        rewrite_aliases(perspective, &mut op, &aliases)
+            .await
+            .map_err(|error| MutateError {
+                op_index: Some(index),
+                error,
+            })?;
+        let provisional = match &op {
+            MutateOp::Create { id, .. } => id.clone(),
+            _ => None,
+        };
         // What the id's classes were before the op: a delete through an abstract class removes
         // the classes it reads, which only the state before it can name.
         let before = match &op {
@@ -309,11 +342,31 @@ async fn run_ops(
                 .map(|id| pending.staged(&id)),
             _ => None,
         };
-        let mutated = run_op(perspective, agent, op, batch_id, &mut pending)
+        let at = |error| MutateError {
+            op_index: Some(index),
+            error,
+        };
+        let call_step = match &op {
+            MutateOp::Create { .. } => WriteStep::CreateSubject,
+            MutateOp::Update { .. } => WriteStep::UpdateSubject,
+            MutateOp::Delete { .. } => WriteStep::RemoveSubject,
+        };
+        // An op holds the large class-resolution and language futures. Keep that state
+        // off the enclosing mutate's inline frame, including when mutations nest.
+        let (mutated, calls) = crate::perspectives::perspective_instance::defer_call_actions(
+            Box::pin(run_op(perspective, agent, op, batch_id, &mut pending)),
+        )
+        .await;
+        let mutated = mutated.map_err(at)?;
+        calls
+            .run(perspective, batch_id, agent)
             .await
-            .map_err(|error| MutateError {
-                op_index: Some(index),
-                error,
+            .map_err(|error| {
+                at(InstanceError::Failed {
+                    class_name: mutated.class_name.clone(),
+                    step: call_step,
+                    error,
+                })
             })?;
         if mutated.deleted {
             let at = |error| MutateError {
@@ -353,6 +406,9 @@ async fn run_ops(
             }
             pending.removed(&shape.target_class, &mutated.id);
         }
+        if let Some(provisional) = provisional {
+            aliases.insert(link_target(provisional.trim()), mutated.id.clone());
+        }
         done.push(mutated);
         #[cfg(test)]
         if index == 0 {
@@ -363,6 +419,85 @@ async fn run_ops(
         }
     }
     Ok(done)
+}
+
+/// Rewrite only typed reference positions; a scalar string can equal a provisional id
+/// without denoting that instance.
+async fn rewrite_aliases(
+    perspective: &PerspectiveInstance,
+    op: &mut MutateOp,
+    aliases: &BTreeMap<String, String>,
+) -> Result<(), InstanceError> {
+    if aliases.is_empty() {
+        return Ok(());
+    }
+    let rewrite = |id: &mut String| {
+        if let Some(minted) = aliases.get(&link_target(id.trim())) {
+            *id = minted.clone();
+        }
+    };
+    let (class, values) = match op {
+        MutateOp::Create {
+            class,
+            values,
+            parent,
+            ..
+        } => {
+            if let Some(parent) = parent {
+                match parent {
+                    ParentRef::Relation { id, .. }
+                    | ParentRef::Predicate { id, .. }
+                    | ParentRef::Contained { id } => rewrite(id),
+                }
+            }
+            (class, values)
+        }
+        MutateOp::Update {
+            class,
+            id,
+            set,
+            add,
+            remove,
+        } => {
+            rewrite(id);
+            let (_, shape) = resolve_class(perspective, class).await?;
+            let infos = class_properties(&shape);
+            for (name, members) in add.iter_mut().chain(remove.iter_mut()) {
+                if find_property(&infos, name)
+                    .is_some_and(|info| info.collection() || info.relation().is_some())
+                {
+                    for member in members {
+                        rewrite(member);
+                    }
+                }
+            }
+            (class, set)
+        }
+        MutateOp::Delete { id, .. } => {
+            rewrite(id);
+            return Ok(());
+        }
+    };
+    let (_, shape) = resolve_class(perspective, class).await?;
+    let infos = class_properties(&shape);
+    for (name, value) in values {
+        if find_property(&infos, name)
+            .is_some_and(|info| info.collection() || info.relation().is_some())
+        {
+            match value {
+                Value::String(id) => rewrite(id),
+                Value::Array(members) => {
+                    for member in members {
+                        if let Value::String(id) = member {
+                            rewrite(id);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The class of the instance `id` that declares `relation`; one class must, or the caller
@@ -425,6 +560,91 @@ fn collection_targets(
     Ok(targets)
 }
 
+/// A constructor needs to run before its id is available, so validate its parent
+/// independently of that id. The real parent write still uses the shared write core.
+async fn preflight_parent(
+    perspective: &PerspectiveInstance,
+    parent: &ParentRef,
+    pending: &Pending,
+) -> Result<(), InstanceError> {
+    let (id, relation, model) = match parent {
+        ParentRef::Predicate { id, .. } => {
+            instance_uri("parent", id)?;
+            return Ok(());
+        }
+        ParentRef::Contained { id } => {
+            let parent = link_target(id.trim());
+            return perspective
+                .validate_container_actions(&parent, &pending.staged(&parent))
+                .await
+                .map_err(|error| InstanceError::Failed {
+                    class_name: String::new(),
+                    step: WriteStep::AddToParent { parent },
+                    error,
+                });
+        }
+        ParentRef::Relation {
+            id,
+            relation,
+            model,
+        } => (id, relation, model),
+    };
+    let model = match model {
+        Some(model) => model.clone(),
+        None => parent_class(perspective, id, relation, pending)?,
+    };
+    let (class_name, shape) = resolve_class(perspective, &model).await?;
+    let infos = class_properties(&shape);
+    let base = instance_uri("parent", id)?;
+    // Any minted child is a reference. Its actual id is filled in after the constructor.
+    let child = "ad4m://obj/child";
+    if find_property(&infos, relation)
+        .is_some_and(|info| info.relation().is_some() && !info.collection())
+    {
+        super::require_instance(
+            perspective,
+            &class_name,
+            &shape.target_class,
+            &base,
+            pending,
+        )
+        .await?;
+        let values = Map::from_iter([(relation.clone(), Value::String(child.into()))]);
+        super::validate_properties(
+            &shape,
+            &values,
+            super::WriteMode::Update,
+            pending.json_objects,
+        )
+        .map_err(|errors| InstanceError::Validation {
+            class_name: class_name.clone(),
+            errors,
+        })?;
+        let errors = super::check_setters(perspective, &shape, &values).await;
+        if !errors.is_empty() {
+            return Err(InstanceError::Validation { class_name, errors });
+        }
+        perspective
+            .validate_property_actions(&class_name, relation, "ad4m://setter", &base)
+            .await
+            .map_err(|error| InstanceError::Failed {
+                class_name,
+                step: WriteStep::UpdateSubject,
+                error,
+            })?;
+    } else {
+        super::calls::prepare_collections(
+            perspective,
+            &[(model, relation.clone(), vec![child.into()])],
+            &base,
+            false,
+            pending,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 async fn run_op(
     perspective: &mut PerspectiveInstance,
     agent: &AgentContext,
@@ -440,6 +660,19 @@ async fn run_op(
             values,
             parent,
         } => {
+            if let Some(parent) = &parent {
+                if perspective
+                    .has_call_constructor(&class)
+                    .await
+                    .map_err(|error| InstanceError::Failed {
+                        class_name: class.clone(),
+                        step: WriteStep::CreateSubject,
+                        error,
+                    })?
+                {
+                    preflight_parent(perspective, parent, pending).await?;
+                }
+            }
             let contained = match &parent {
                 Some(ParentRef::Contained { id }) => Some(id.clone()),
                 _ => None,
@@ -545,6 +778,28 @@ async fn run_op(
             }
             let (mut class_name, _) = resolve_class(perspective, &class).await?;
             let mut base_uri = instance_uri("base_uri", &id)?;
+            let mut removals = Vec::new();
+            let mut additions = Vec::new();
+            for (groups, targets) in [(&remove, &mut removals), (&add, &mut additions)] {
+                for (collection, items) in groups {
+                    for (target, own) in
+                        collection_targets(perspective, &class, &id, collection, pending)?
+                    {
+                        targets.push((target, own, items.clone()));
+                    }
+                }
+            }
+            let remove_calls =
+                super::calls::prepare_collections(perspective, &removals, &base_uri, true, pending)
+                    .await?;
+            let add_calls = super::calls::prepare_collections(
+                perspective,
+                &additions,
+                &base_uri,
+                false,
+                pending,
+            )
+            .await?;
             if !set.is_empty() {
                 let updated = update_with(
                     perspective,
@@ -552,7 +807,7 @@ async fn run_op(
                     InstanceUpdate {
                         class_name: class.clone(),
                         base_uri: id.clone(),
-                        properties: set,
+                        properties: set.clone(),
                         batch_id: batch.clone(),
                     },
                     pending,
@@ -562,30 +817,21 @@ async fn run_op(
                 base_uri = updated.base_uri;
             }
             let mut emptied = Vec::new();
-            let mut targets = Vec::new();
-            for (collection, items) in &remove {
-                for (target, own) in
-                    collection_targets(perspective, &class, &id, collection, pending)?
-                {
-                    targets.push((target, own, items.clone()));
+            let called = remove_calls
+                .run(perspective, agent, batch.as_deref())
+                .await?;
+            for (target_class, own, items) in removals {
+                if !items.is_empty() {
+                    let call_remove = called.contains(&(target_class.clone(), own.clone()));
+                    emptied.push((
+                        target_class.clone(),
+                        own.clone(),
+                        items.clone(),
+                        call_remove,
+                    ));
                 }
-            }
-            let called = super::calls::collection_calls(
-                perspective,
-                agent,
-                &targets,
-                &instance_uri("base_uri", &id)?,
-                true,
-                batch.as_deref(),
-                pending,
-            )
-            .await?;
-            for (target_class, own, items) in targets {
                 if called.contains(&(target_class.clone(), own.clone())) {
                     continue;
-                }
-                if !items.is_empty() {
-                    emptied.push((target_class.clone(), own.clone()));
                 }
                 for item in &items {
                     let removed = remove_from_collection_with(
@@ -607,25 +853,8 @@ async fn run_op(
                     base_uri = removed.base_uri;
                 }
             }
-            let mut targets = Vec::new();
-            for (collection, items) in &add {
-                for (target, own) in
-                    collection_targets(perspective, &class, &id, collection, pending)?
-                {
-                    targets.push((target, own, items.clone()));
-                }
-            }
-            let called = super::calls::collection_calls(
-                perspective,
-                agent,
-                &targets,
-                &instance_uri("base_uri", &id)?,
-                false,
-                batch.as_deref(),
-                pending,
-            )
-            .await?;
-            for (target_class, own, items) in targets {
+            let called = add_calls.run(perspective, agent, batch.as_deref()).await?;
+            for (target_class, own, items) in additions.clone() {
                 if called.contains(&(target_class.clone(), own.clone())) {
                     continue;
                 }
@@ -650,7 +879,26 @@ async fn run_op(
                 }
             }
             // After the additions: replacing the last member in one update is not emptying.
-            for (target_class, own) in emptied {
+            for (target_class, own, removed, call_remove) in emptied {
+                let call_members =
+                    call_remove || called.contains(&(target_class.clone(), own.clone()));
+                let added: Vec<String> = additions
+                    .iter()
+                    .filter(|(target, name, _)| {
+                        target == &target_class && name.eq_ignore_ascii_case(&own)
+                    })
+                    .flat_map(|(_, _, items)| items.clone())
+                    .collect();
+                let set_members = set.iter().find_map(|(name, value)| {
+                    collection_targets(perspective, &class, &id, name, pending)
+                        .ok()
+                        .filter(|targets| {
+                            targets.iter().any(|(target, property)| {
+                                target == &target_class && property.eq_ignore_ascii_case(&own)
+                            })
+                        })
+                        .map(|_| value)
+                });
                 require_members_left(
                     perspective,
                     &target_class,
@@ -658,6 +906,7 @@ async fn run_op(
                     &id,
                     batch.as_deref(),
                     pending,
+                    call_members.then_some((removed.as_slice(), added.as_slice(), set_members)),
                 )
                 .await?;
             }
