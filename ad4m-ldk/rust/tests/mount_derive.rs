@@ -227,3 +227,13 @@ impl MountCapability for MountLang {
 }
 
 ad4m_language! { language: MountLang, capabilities: [mount] }
+
+#[test]
+fn shared_dataset_scope_survives_the_mount_shapes_envelope() {
+    let per_user = MountShapes::from_classes_at("1", &[], "unused");
+    let mut shared = serde_json::to_value(per_user).unwrap();
+    assert!(shared.get("sharedDataset").is_none());
+    shared["sharedDataset"] = serde_json::json!(true);
+    let parsed: MountShapes = serde_json::from_value(shared.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), shared);
+}
