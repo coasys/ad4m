@@ -738,7 +738,9 @@ pub async fn login(
         statement.key.clone(),
         key.key_id.clone(),
         key.head_seq,
-        now,
+        // The store's last successful check, not this login's time: the outage grace of
+        // renewals and the watcher runs from the check, whichever read admitted the login.
+        key.checked_at,
     );
     let (token, grant) = grants::mint_key_grant(what, auth, binding, KEY_SESSION_TTL)
         .map_err(KeyLoginError::Internal)?;
@@ -854,6 +856,7 @@ pub async fn renew(
     // out, so the read may hold at most that long less the margin the fallback and
     // the answer take — else the end cancels the call before either runs. No room
     // even to try decides on the cache at once.
+    let started = tokio::time::Instant::now();
     let left = grant
         .expires_at()
         .saturating_add(TOKEN_EXPIRY_LEEWAY_SECONDS)
@@ -877,13 +880,18 @@ pub async fn renew(
         Err(SessionKeyError::StoreUnavailable)
             if now.saturating_sub(binding.checked_at()) < STORE_OUTAGE_GRACE =>
         {
-            (
-                service
-                    .resolver
-                    .cached_session_key(&binding.scid, &binding.key)
-                    .await,
-                binding.checked_at(),
-            )
+            let cached = service
+                .resolver
+                .cached_session_key(&binding.scid, &binding.key)
+                .await;
+            // The grace is checked again at the commit: the read above may have run its
+            // whole timeout, past the end of a grace that had begun to run out.
+            let committed = now.saturating_add(started.elapsed().as_secs());
+            if committed.saturating_sub(binding.checked_at()) >= STORE_OUTAGE_GRACE {
+                (Err(SessionKeyError::StoreUnavailable), binding.checked_at())
+            } else {
+                (cached, binding.checked_at())
+            }
         }
         other => (other, now),
     };
@@ -1242,6 +1250,23 @@ fn end_on_verdict(grants: Vec<Arc<LiveGrant>>, key: &str) -> usize {
     }
 }
 
+/// Revokes every grant bound to `key` of `scid`, ended on a definitive verdict that the key
+/// is no longer valid. Unlike [`end_on_verdict`] it also ends a grant minted after the pass
+/// listed its grants (an approval redeemed meanwhile), and the approvals still waiting for
+/// their code. Returns how many were active.
+fn end_key_on_verdict(scid: &str, key: &str) -> usize {
+    match Grants::global().revoke_key(scid, key) {
+        Ok(active) => {
+            log::info!("identity: ended {active} key session(s) of did:key:{key} on the re-check");
+            active
+        }
+        Err(e) => {
+            log::error!("identity: ending the sessions of did:key:{key}: {e}");
+            0
+        }
+    }
+}
+
 /// Reads the key of every live key-bound grant again from the store, whatever the cache's age
 /// (a cached read up to an interval old would let a revocation the cache missed stand for two
 /// intervals): a key no longer valid, or a bot's, ends its grants; a valid one records the
@@ -1337,7 +1362,7 @@ pub async fn recheck_key_grants(
                     }
                 }
                 Ok(_) | Err(SessionKeyError::NotListed) => {
-                    ended += end_on_verdict(grants, &key);
+                    ended += end_key_on_verdict(&scid, &key);
                 }
                 // The outage pass below decides it.
                 Err(SessionKeyError::StoreUnavailable) => {
@@ -1353,6 +1378,16 @@ pub async fn recheck_key_grants(
         // decides, bounded by [`STORE_OUTAGE_GRACE`].
         let to_end: Vec<Arc<LiveGrant>> =
             match service.resolver.cached_session_key(&scid, &key).await {
+                // A cached negative verdict is as definitive as a read's: every grant of
+                // the key ends, not only the ones this pass listed.
+                Ok(cached) if !cached.admits() => {
+                    ended += end_key_on_verdict(&scid, &key);
+                    continue;
+                }
+                Err(SessionKeyError::NotListed) => {
+                    ended += end_key_on_verdict(&scid, &key);
+                    continue;
+                }
                 // The cached verdict first: a revocation it already holds ends the
                 // grant now, as does a trusted log that does not list the key at
                 // all (a reset or repair moved the cache onto a branch without
@@ -1362,8 +1397,6 @@ pub async fn recheck_key_grants(
                 // log lists whose read only failed. A cache that cannot judge —
                 // unreadable, or holding no log of the identity at all — is no
                 // verdict either: the same grace holds it.
-                Ok(cached) if !cached.admits() => grants,
-                Err(SessionKeyError::NotListed) => grants,
                 Ok(_) | Err(SessionKeyError::StoreUnavailable) => {
                     let mut to_end = Vec::new();
                     for g in grants {
@@ -3737,6 +3770,48 @@ mod tests {
         no_operator();
     }
 
+    // A definitive verdict ends every grant of the key, not only the pass's snapshot: a grant
+    // that went in while the read was pending (an approval redeemed) ends with it.
+    #[tokio::test]
+    async fn a_definitive_verdict_ends_a_grant_made_while_the_read_was_pending() {
+        use tokio::sync::Notify;
+        let world = world(46).await;
+        world.operate();
+        let binding = |id: &str| {
+            LiveGrant::for_test(id, AgentContext::main_agent(), now() + 3600)
+                .operator_role()
+                .bound_to(KeyBinding::new(
+                    world.did.clone(),
+                    signing_key(99).key(),
+                    "d9".into(),
+                    0,
+                    now(),
+                ))
+        };
+        let listed = Grants::global().insert(binding("listed-before")).unwrap();
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *world.store.pause_store.lock().unwrap() = Some((entered.clone(), release.clone()));
+        world.store.store_down.store(true, Ordering::SeqCst);
+        let service = Arc::new(world.service);
+        let recheck = tokio::spawn({
+            let service = service.clone();
+            async move { recheck_key_grants(&service, now(), &RecheckAttempts::default()).await }
+        });
+        entered_store(&entered).await;
+        let later = Grants::global()
+            .insert(binding("made-during-read"))
+            .unwrap();
+        release.notify_one();
+        recheck.await.unwrap();
+        assert!(listed.is_ended());
+        assert!(
+            later.is_ended(),
+            "the grant made while the read was pending ends with the key"
+        );
+        world.store.store_down.store(false, Ordering::SeqCst);
+        no_operator();
+    }
+
     // A re-check whose store read fails asks the cached verdict next — but a cache
     // that holds no log for the identity at all is no verdict either, as an
     // `identity.resetLog` while the store is down leaves: the grant keeps its
@@ -5107,6 +5182,73 @@ mod tests {
         no_operator();
     }
 
+    // A renewal that starts inside the outage grace can wait its whole read out. If the read
+    // times out after the grace ended, the cached verdict is no longer allowed to renew.
+    #[tokio::test(start_paused = true)]
+    async fn a_cached_renewal_is_refused_when_its_read_ran_past_the_grace() {
+        use tokio::sync::Notify;
+        let world = world(232).await;
+        world.operate();
+        let result = world.login_as(&world.phone).await.unwrap();
+        let session = open(&result.token).unwrap();
+        let binding = session.key_binding().unwrap();
+        let checked = binding.checked_at();
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *world.store.pause_store.lock().unwrap() = Some((entered.clone(), release.clone()));
+        world.service.cache.note_read(&world.log.scid(), 0);
+        // Five seconds before the grace ends; the read's timeout is twenty.
+        let at = checked + STORE_OUTAGE_GRACE - 5;
+        let mut statement = world.statement(&world.phone);
+        statement.purpose = KeyPurpose::Renew;
+        statement.grant = Some(result.grant_id.clone());
+        statement.challenge = world
+            .service
+            .challenges
+            .issue(&ChallengeSource::Grant(result.grant_id.clone()), at)
+            .unwrap()
+            .0;
+        statement.issued_at = at;
+        let proof = signed(statement, &world.phone);
+        let service = Arc::new(world.service);
+        let renewing = tokio::spawn({
+            let session = session.clone();
+            async move { renew(&service, &session, proof, at).await }
+        });
+        entered_store(&entered).await;
+        tokio::time::advance(RENEW_READ_TIMEOUT + Duration::from_secs(1)).await;
+        assert_eq!(
+            renewing.await.unwrap().unwrap_err(),
+            KeyLoginError::StoreUnavailable,
+            "the grace ended while the read ran"
+        );
+        assert_eq!(binding.checked_at(), checked);
+        release.notify_one();
+        no_operator();
+    }
+
+    // A login that the cache admits after its post-mint read failed keeps the store's last
+    // successful check as the grant's `checked_at`, not the login's time.
+    #[tokio::test]
+    async fn a_login_on_the_cached_verdict_keeps_the_last_successful_check() {
+        let world = world(233).await;
+        world.operate();
+        // The admission read is recent but not now: the store answered 250 seconds ago.
+        let earlier = now() - 250;
+        world.service.cache.note_read(&world.log.scid(), earlier);
+        assert!(LOGIN_MAX_AGE > 250);
+        // The post-mint read fails: the store is down from here on.
+        world.store.store_down.store(true, Ordering::SeqCst);
+        let result = world.login_as(&world.phone).await.unwrap();
+        let session = open(&result.token).unwrap();
+        assert_eq!(
+            session.key_binding().unwrap().checked_at(),
+            earlier,
+            "the grace runs from the last successful check"
+        );
+        world.store.store_down.store(false, Ordering::SeqCst);
+        no_operator();
+    }
+
     // A renewal started in the grant's last valid seconds cannot wait a read out: its
     // read's budget is capped by what the grant has left, so the cached-verdict
     // fallback answers before the session's end could cancel the call.
@@ -5310,6 +5452,84 @@ mod tests {
         assert!(redeem(&request).await.is_err());
         assert!(
             !crate::agent::capabilities::pending::PendingRequests::global().contains(&request.0)
+        );
+        no_operator();
+    }
+
+    // An approval and its redemption that run while a revocation selects its grants must not
+    // publish a grant the revocation misses: the approval is refused or the redemption finds
+    // the approver ended, or the grant is in the set the revocation ends. The seam starts them
+    // after the pending approvals dropped and before the selection, and gives the redemption a
+    // bounded wait to pass its approver check first.
+    #[tokio::test]
+    async fn a_redemption_racing_the_selection_leaves_no_grant_of_the_key() {
+        let world = world(212).await;
+        world.operate();
+        let login = world.login_as(&world.phone).await.unwrap();
+        let session = open(&login.token).unwrap();
+        let approver = session.grant().unwrap().clone();
+        let auth = AuthInfo::try_from(app()).unwrap();
+        let request_id = crate::agent::capabilities::request_capability(
+            auth.clone(),
+            AgentContext::main_agent(),
+        )
+        .await
+        .unwrap();
+        let (checked_tx, checked_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+        *grants::BEFORE_KEY_SELECTION.lock().unwrap() = Some(Box::new(move || {
+            let redeemer = std::thread::spawn(move || {
+                let pending = crate::agent::capabilities::pending::PendingRequests::global();
+                pending
+                    .approve(
+                        &request_id,
+                        auth,
+                        crate::secret::Secret::new("123456"),
+                        now(),
+                        Some(crate::agent::capabilities::pending::Approval {
+                            key: approver.key.as_ref().unwrap().delegate(),
+                            grant: approver.id.clone(),
+                        }),
+                    )
+                    .unwrap();
+                pending.redeem(&request_id, "123456", now(), |target, auth, approval| {
+                    let approval = approval.expect("a key session approved");
+                    if Grants::global().get(&approval.grant).is_none() {
+                        return Err("the approving session has ended".to_string());
+                    }
+                    checked_tx.send(()).unwrap();
+                    // Held between the check and the insert.
+                    let _ = go_rx.recv_timeout(std::time::Duration::from_secs(10));
+                    crate::agent::grants::mint(
+                        target.clone(),
+                        auth.clone(),
+                        Some(request_id.clone()),
+                        3600,
+                        Some(approval.key.clone()),
+                    )
+                })
+            });
+            // The redemption passes its check at once when the revocation lets it; a
+            // revocation that holds the pending lock keeps it out, and the bound runs out.
+            let _ = checked_rx.recv_timeout(std::time::Duration::from_millis(300));
+            handle_tx.send(redeemer).unwrap();
+        }));
+        Grants::global()
+            .revoke_key(&world.did, &world.phone.key())
+            .unwrap();
+        let _ = go_tx.send(());
+        let redeemed = handle_rx.recv().unwrap().join().unwrap();
+        if let Ok((token, child)) = redeemed {
+            assert!(child.is_ended(), "a grant the redemption published ends");
+            assert_eq!(open(&token).unwrap_err(), AuthError::Revoked);
+        }
+        assert!(
+            Grants::global()
+                .key_bound()
+                .iter()
+                .all(|g| g.key.as_ref().is_none_or(|k| k.key != world.phone.key())),
+            "no active grant stays bound to the revoked key"
         );
         no_operator();
     }

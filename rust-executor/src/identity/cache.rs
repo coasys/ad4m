@@ -567,6 +567,9 @@ struct Gate {
     begun: AtomicU64,
     /// The number (counted in `begun`) of the last fetch that succeeded.
     succeeded: AtomicU64,
+    /// When (Unix seconds) that fetch's store read succeeded: the time a reuse of its result
+    /// counts as read, not the time the reuser got the chains lock.
+    succeeded_at: AtomicU64,
 }
 
 /// A caller's hold on one identity's fetch gate ([`KelCache::fetching`]). Its
@@ -1528,38 +1531,50 @@ impl KelCache {
         let one_fetch = self.fetch_gate(&scid);
         let gate = one_fetch.gate.as_ref().unwrap();
         let asked = gate.begun.load(Ordering::SeqCst);
+        // The chain and the time of the store read that produced it: a reuse takes the
+        // fetch's own time, never one taken after a wait on the chains lock.
         let result = {
             let _one_fetch = gate.one_fetch.lock().await;
             let reused = if gate.succeeded.load(Ordering::SeqCst) > asked {
-                self.chain(&scid).await.ok().flatten()
+                let at = gate.succeeded_at.load(Ordering::SeqCst);
+                self.chain(&scid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|chain| (chain, at))
             } else {
                 None
             };
             match reused {
-                Some(chain) => Ok(chain),
+                Some(found) => Ok(found),
                 None => {
                     let number = gate.begun.fetch_add(1, Ordering::SeqCst) + 1;
-                    let fetched = self.fetch(backend, &scid).await;
-                    if fetched.is_ok() {
+                    self.fetch(backend, &scid).await.map(|chain| {
+                        let at = now();
+                        gate.succeeded_at.store(at, Ordering::SeqCst);
                         gate.succeeded.store(number, Ordering::SeqCst);
-                    }
-                    fetched
+                        (chain, at)
+                    })
                 }
             }
         };
-        match &result {
-            Ok(_) => {
-                let at = now();
+        let result = match result {
+            Ok((chain, at)) => {
                 self.note_refreshed(&scid, at);
                 self.note_read(&scid, at);
                 self.note_behind(&scid, None);
+                Ok(chain)
             }
             // A head the store signed below the cache's is no read of the cached head:
             // it does not mark it fresh (no `note_read`), so a session is not admitted
             // on a head the store has not confirmed. The cached log stays the newer one.
-            Err(CacheError::Behind { store, .. }) => self.note_behind(&scid, Some(*store)),
-            Err(_) => {}
-        }
+            Err(e) => {
+                if let CacheError::Behind { store, .. } = &e {
+                    self.note_behind(&scid, Some(*store));
+                }
+                Err(e)
+            }
+        };
         // `one_fetch`'s drop removes the map's entry once no other caller waits
         // on the gate — the same cleanup a cancelled refresh's drop runs.
         result
@@ -1605,11 +1620,17 @@ impl KelCache {
     /// run of the executor). Session admission uses this, never
     /// [`KelCache::refreshed_within`]: a failed refresh marks an attempt, not a read.
     pub fn read_ok_within(&self, scid: &str, now: u64, window: u64) -> bool {
+        self.read_ok_at(scid)
+            .is_some_and(|at| now.saturating_sub(at) < window)
+    }
+
+    /// When (Unix seconds) the store last answered `scid`'s log in this run of the executor:
+    /// the time of the last successful check, which a verdict read from the cache carries.
+    pub fn read_ok_at(&self, scid: &str) -> Option<u64> {
         self.read_ok
             .lock()
             .ok()
             .and_then(|read_ok| read_ok.get(scid).copied())
-            .is_some_and(|at| now.saturating_sub(at) < window)
     }
 
     /// Whether `scid`'s log refreshed from the configured store within `window` seconds before
@@ -3030,6 +3051,30 @@ pub(crate) mod tests {
             ));
         }
         assert!(cache.fetching.lock().unwrap().is_empty());
+    }
+
+    /// A refresh that reuses a fetch another caller's store read made counts the log as read
+    /// at that read's time, not at the time it got the chains lock.
+    #[tokio::test]
+    async fn a_reused_fetch_stamps_the_time_of_its_store_read() {
+        let log = TestLog::new(1);
+        let store = FakeStore::new(log.events.clone());
+        let cache = in_memory(vec![store.key.multikey()]);
+        cache.refresh(&store, &log.scid()).await.unwrap();
+        let calls = store.log_calls.load(Ordering::SeqCst);
+        let scid = scid_from(&log.scid()).to_string();
+        // A fetch that began after this caller asked succeeded at second 100.
+        let held = cache.fetch_gate(&scid);
+        let gate = held.gate.as_ref().unwrap();
+        gate.succeeded.store(1, Ordering::SeqCst);
+        gate.succeeded_at.store(100, Ordering::SeqCst);
+        cache.refresh(&store, &log.scid()).await.unwrap();
+        assert_eq!(
+            store.log_calls.load(Ordering::SeqCst),
+            calls,
+            "the result was reused, not read again"
+        );
+        assert_eq!(cache.read_ok_at(&scid), Some(100));
     }
 
     /// A refresh dropped mid-fetch — the caller's timeout cancelled it, as a
