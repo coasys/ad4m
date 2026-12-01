@@ -94,7 +94,7 @@ pub enum MountState {
     /// not arrived yet, a read timed out).
     Waiting { reason: String },
     /// The language is not trusted on this node: it waits for the user's
-    /// answer to the install prompt. Not retried until then.
+    /// answer to the install prompt, a new entry, or independent installation.
     #[serde(rename_all = "camelCase")]
     PendingApproval { language: String, author: String },
     /// A retry does not fix it without a new fact (template mismatch, class

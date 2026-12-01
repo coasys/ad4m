@@ -1005,7 +1005,8 @@ impl PerspectiveInstance {
     /// Make this node follow the mount entries in force (design §4.1): each
     /// language a purpose in force names is activated, unless its slot is
     /// active already or a note says why not (pending the user's approval:
-    /// until its author is trusted; refused: until a new entry). Each
+    /// until its author is trusted, the language installs, or the entry changes;
+    /// refused: until a new entry). Each
     /// language that is active here or owns mirror links, and that no
     /// purpose in force names, is deactivated and its mirror removed. Never
     /// fails; what does not work is logged, noted on the slot and retried on
@@ -1071,8 +1072,15 @@ impl PerspectiveInstance {
                 return;
             }
             match &slot.note {
-                Some((MountState::PendingApproval { author, .. }, _))
-                    if !author_is_trusted(author) =>
+                Some((MountState::PendingApproval { author, language }, hash))
+                    if *hash == entry.hash
+                        && !author_is_trusted(author)
+                        && !LanguageController::global_instance()
+                            .is_language_loaded(lang_address)
+                            .await
+                        && !LanguageController::global_instance()
+                            .is_language_loaded(language)
+                            .await =>
                 {
                     return
                 }
