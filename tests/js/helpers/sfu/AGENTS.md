@@ -404,12 +404,19 @@ config file too; a build without them refuses them as unknown keys.
 
 Mesh signalling rules the scenarios pin (`core/src/neighbourhood/MeshManager.ts`):
 offers are numbered per connection and answers name theirs, so a late answer
-or an overtaken offer is dropped; `onnegotiationneeded` only ever offers and
+or an overtaken offer is dropped; an answer also names its sender's own last
+offer (`superseded`), so an offer it replaced is dropped when it arrives after
+it (the polite side may have closed the connection that made it);
+`onnegotiationneeded` only ever offers and
 the answering path only ever answers (an implicit description picked from the
 state swaps them during a rollback); the answerer holds its own first offer
 until the pair connects; `join` waits for the channel to listen before the
 session announces presence; the buffer for not-yet-listed peers never drops a
-description.
+description. The opening offer and answer carry both sides' media, so a
+connected pair renegotiates only for an ICE restart (a network change) or for a
+section `replaceTrack` has to add; the offerer's sweep resends such an offer
+while it stays unanswered. T20 pins that with a lost ICE restart offer, which
+it causes through `onNetworkChange`.
 
 Mesh presence (`core/src/neighbourhood/Session.ts`): each device in a mesh
 call puts two links into its agent's one online status, once, at join: a
