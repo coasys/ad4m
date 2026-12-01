@@ -3546,7 +3546,8 @@ mod tests {
     // there.
     #[tokio::test]
     async fn a_revocation_between_the_verdict_and_the_grant_ends_it() {
-        let mut world = world(255).await;
+        // Not 255: the phone's enc key would be [0; 32], a small-order point the log refuses.
+        let mut world = world(252).await;
         world.operate();
         // A fresh read admits the key: the login's `session_key` serves it from the cache.
         let key = world
