@@ -142,3 +142,34 @@ async fn m1c_alias_preflight_registers_the_first_hardwired_class() {
         "{links:?}"
     );
 }
+
+fn tool_handler() -> crate::mcp::tools::Ad4mMcpHandler {
+    crate::mcp::tools::Ad4mMcpHandler::new(
+        crate::mcp::server::McpContext::new(
+            Some("test-admin".into()),
+            crate::agent::capabilities::ListenerReach::Loopback,
+            false,
+        )
+        .with_token("test-admin"),
+    )
+}
+
+#[tokio::test]
+async fn m1c_mcp_required_collection_cannot_lose_its_last_member() {
+    let (lang, p, id) = m1b_collection_fixture(true).await;
+    let result = tool_handler().instance_remove_from_collection(rmcp::handler::server::wrapper::Parameters(
+        serde_json::from_value(json!({"perspective_id":p.0,"class_name":"MountThing","base_uri":id,"collection":"children","item_uri":"test://sole"})).unwrap()
+    )).await;
+    let result: Value = serde_json::from_str(&result).unwrap();
+    assert!(result["error"].is_string(), "{result}");
+    assert_eq!(call_count(&lang).await, 1, "the forbidden remover ran");
+}
+
+#[tokio::test]
+async fn m1c_harness_required_collection_cannot_lose_its_last_member() {
+    let (lang, p, id) = m1b_collection_fixture(true).await;
+    let result = tool_handler().call_tool_by_name("instance_remove_from_collection", json!({"perspective_id":p.0,"class_name":"MountThing","base_uri":id,"collection":"children","item_uri":"test://sole"})).await.unwrap();
+    let result: Value = serde_json::from_str(&result).unwrap();
+    assert!(result["error"].is_string(), "{result}");
+    assert_eq!(call_count(&lang).await, 1, "the forbidden remover ran");
+}
