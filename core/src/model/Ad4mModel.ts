@@ -1932,7 +1932,7 @@ export class Ad4mModel {
   }
 
   private async setProperty(key: string, value: any, batchId?: string) {
-    if (this.callBacked()) {
+    if (this.executorWrites()) {
       await this.instanceUpdate({ [key]: value }, batchId);
       return;
     }
@@ -1944,6 +1944,16 @@ export class Ad4mModel {
    *  is not read through an abstract class (those dispatch per record). */
   private callBacked(): boolean {
     return !this.abstractName() && (this.constructor as typeof Ad4mModel).hasCallActions();
+  }
+
+  /** Purpose references need the perspective's current mount entry. Send raw
+   *  values through the existing instance RPCs so the executor resolves them
+   *  with the same rule as every other property write. */
+  private executorWrites(): boolean {
+    if (this.abstractName()) return false;
+    return this.callBacked() || Object.values(
+      (this.constructor as typeof Ad4mModel).getModelMetadata().properties
+    ).some(property => property.resolveLanguage?.startsWith("purpose:"));
   }
 
   /** `perspective.instanceUpdate` on this row, under the class's target
@@ -2165,7 +2175,7 @@ export class Ad4mModel {
       const abstractName = this.abstractName();
       if (abstractName) {
         await this.perspective.updateSubject(abstractName, this._baseExpression, this.changedValuesForDispatch(), batchId);
-      } else if (this.callBacked()) {
+      } else if (this.executorWrites()) {
         await this.callUpdate(batchId);
       } else {
         await this.innerUpdate(true, batchId);
@@ -2187,7 +2197,7 @@ export class Ad4mModel {
         `a class that has its properties; querying '${name}' reads it.`
       );
     }
-    if (this.callBacked()) {
+    if (this.executorWrites()) {
       await this.callCreate(batchId);
       return;
     }
@@ -2267,7 +2277,7 @@ export class Ad4mModel {
     await this.sendWrites(writes, batchId);
   }
 
-  /** Create on a call-backed class (see {@link callBacked}): one validated
+  /** Create on a class requiring executor writes (see {@link executorWrites}): one validated
    *  `instanceCreate` under the class's target class IRI. The executor runs
    *  the declared constructor — a `call` mints the record in its language
    *  and answers the minted URL, which becomes this instance's id — and the
@@ -2315,7 +2325,7 @@ export class Ad4mModel {
     else await this.getData();
   }
 
-  /** Update on a call-backed class (see {@link callBacked}): the changed
+  /** Update on a class requiring executor writes (see {@link executorWrites}): the changed
    *  fields as one `instanceUpdate` patch, so the declared setters run in one
    *  grouped call. A forward collection is its full member list — `[]`
    *  included, which clears it in the language; an adder or remover envelope
