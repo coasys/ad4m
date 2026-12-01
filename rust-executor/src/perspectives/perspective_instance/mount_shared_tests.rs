@@ -956,7 +956,7 @@ async fn mount_list_preserves_shared_class_claims_on_in_force_and_refused_rows()
     use super::mount_entry::SharedMount;
     let mirror = load_mount_test_language().await;
     let files = load_counting_language().await;
-    let (mut p, _, ctx) =
+    let (mut p, _, _ctx) =
         crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
     // Explicit timestamps fix log order without waiting for the clock to tick.
     for (index, (purpose, language)) in [
@@ -973,24 +973,13 @@ async fn mount_list_preserves_shared_class_claims_on_in_force_and_refused_rows()
             None,
             vec!["mounttest://MountThing".into()],
         );
-        let mut link =
-            crate::agent::create_signed_expression(entry.to_link().unwrap(), &ctx).unwrap();
-        link.timestamp = format!("2026-01-01T00:00:0{index}.000Z");
-        let timestamp = chrono::DateTime::parse_from_rfc3339(&link.timestamp)
-            .unwrap()
-            .with_timezone(&chrono::Utc);
-        link.proof.signature = hex::encode(
-            crate::agent::sign_for_context(
-                &crate::agent::signatures::hash_data_and_timestamp(&link.data, &timestamp),
-                &ctx,
-            )
-            .unwrap(),
+        let link = crate::agent::signatures::TestSigner::generate().sign_at(
+            entry.to_link().unwrap(),
+            format!("2026-01-01T00:00:0{index}.000Z").parse().unwrap(),
         );
-        p.persist_remote_diff(crate::types::PerspectiveDiff {
-            additions: vec![link.into()],
-            removals: vec![],
-        })
-        .unwrap();
+        p.add_link_expression(link.into(), LinkStatus::Shared, None)
+            .await
+            .unwrap();
     }
     p.reconcile_mounts().await;
     let list = serde_json::to_value(p.mount_list().await.unwrap()).unwrap();
