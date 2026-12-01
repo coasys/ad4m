@@ -215,8 +215,9 @@ impl IdentityCapability for CentralizedAgentLanguage {
         address: InboxAddress,
         auth: InboxAuth,
         wait_s: u8,
+        after: u64,
     ) -> LanguageResult<Vec<InboxMessage>> {
-        self.store.inbox_list(&address, &auth, wait_s).await
+        self.store.inbox_list(&address, &auth, wait_s, after).await
     }
 
     async fn identity_inbox_ack(

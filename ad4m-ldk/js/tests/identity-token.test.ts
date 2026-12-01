@@ -82,6 +82,7 @@ const signedOffer: SignedOffer = {
 };
 
 const message: InboxMessage = {
+    seq: 41,
     id: "zMsg",
     sealed: "AAAA",
     writer: { kind: "master", scid: "zScid", keyId: "m1" },
@@ -146,8 +147,8 @@ function testLanguage() {
             this.calls.push(["inboxPut", [address, write, req]]);
             return { id: "zMsg", expires: 1_700_000_300 };
         },
-        async inboxList(address, auth, waitSec) {
-            this.calls.push(["inboxList", [address, auth, waitSec]]);
+        async inboxList(address, auth, waitSec, after) {
+            this.calls.push(["inboxList", [address, auth, waitSec, after]]);
             return [message];
         },
         async inboxAck(address, id, auth) { this.calls.push(["inboxAck", [address, id, auth]]); },
@@ -279,8 +280,8 @@ test("identity: inbox, record and request-box calls pass their arguments through
         address: "zPre", sign: "z6MkDev", r: "zR", store: "did:key:z6MkStore", method: "GET", path: "/v1/inbox/pre/zPre",
         nonce: "zNonce", expires: 1_700_000_060, sig: "zSig",
     };
-    assert.deepEqual(await identityInboxList!(pre, auth, 8), [message]);
-    assert.deepEqual(calls.at(-1), ["inboxList", [pre, auth, 8]]);
+    assert.deepEqual(await identityInboxList!(pre, auth, 8, 41), [message]);
+    assert.deepEqual(calls.at(-1), ["inboxList", [pre, auth, 8, 41]]);
     await identityInboxAck!(joined, "zMsg", request);
     assert.deepEqual(calls.at(-1), ["inboxAck", [joined, "zMsg", request]]);
     assert.equal(await identityGetRecord!("did:scid:zScid", request), null);

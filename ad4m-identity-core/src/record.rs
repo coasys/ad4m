@@ -57,8 +57,8 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use crate::domain::{signing_bytes, verify_signed};
-use crate::keys::{is_x25519_multikey, X25519Secret};
-use crate::seal::{self, b64, is_base64url};
+use crate::keys::{is_usable_x25519_multikey, is_x25519_multikey, X25519Secret};
+use crate::seal::{self, b64};
 use crate::{KelChain, KeyId, KeyState};
 
 /// The `info` label of a wrapped record key: `"coasys:record" ‖ 0x00 ‖ scid`.
@@ -75,6 +75,8 @@ pub const RECOVERY_ENTRY: &str = "recovery";
 pub const RECORD_KEY_LEN: usize = 32;
 /// Bytes of the XChaCha20-Poly1305 nonce.
 pub const NONCE_LEN: usize = 24;
+/// Bytes of the XChaCha20-Poly1305 tag at the end of the ciphertext.
+const AEAD_TAG_LEN: usize = 16;
 
 /// What the store keeps: the record encrypted, and its key wrapped to each reader.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -381,6 +383,11 @@ pub enum RecordError {
     Signature,
     #[error("the recovery key is not attested by the current master: {0}")]
     Attestation(String),
+    #[error(
+        "the sealed record is {size} bytes with {readers} readers, above the {limit} a store takes: revoke devices that are no longer used",
+        limit = crate::EVENT_MAX_BYTES
+    )]
+    TooLarge { size: usize, readers: usize },
 }
 
 impl RecordError {
@@ -395,6 +402,7 @@ impl RecordError {
             RecordError::Signature => "signature",
             RecordError::Attestation(_) => "attestation",
             RecordError::Receipt(_) => "receipt",
+            RecordError::TooLarge { .. } => "too-large",
         }
     }
 }
@@ -679,8 +687,8 @@ pub fn attest_recovery_key(
     key: Multikey,
     master: &dyn crate::build::Signer,
 ) -> Result<Recovery, RecordError> {
-    if !is_x25519_multikey(&key) {
-        return Err(malformed("recoveryKey is an X25519 multikey"));
+    if !is_usable_x25519_multikey(&key) {
+        return Err(malformed("recoveryKey is a usable X25519 multikey"));
     }
     let signer = master.key();
     let key_id = chain
@@ -741,6 +749,38 @@ pub fn readers(
     out
 }
 
+/// [`readers`] of a log a record may be written for: at least one reader, and no reader's key
+/// shared with another key of the log. A wrap goes to a key, not to a key id, so a revoked or
+/// bot key that holds the secret of a standing device's `enc` would still open the next
+/// version. The master revokes every key that shares an `enc` and links replacements with fresh
+/// ones before the next write; the log refuses a reused `enc` from the time it is admitted
+/// (`DuplicateKey`).
+fn writable_readers(
+    state: &KeyState,
+    head_seq: u64,
+    recovery_key: Option<&Multikey>,
+) -> Result<BTreeMap<String, Multikey>, RecordError> {
+    let out = readers(state, head_seq, recovery_key);
+    if out.is_empty() {
+        return Err(RecordError::Wrapped(
+            "the log has no reader: no standing device key and no recovery key".into(),
+        ));
+    }
+    for (entry, enc) in out.iter().filter(|(e, _)| *e != RECOVERY_ENTRY) {
+        if let Some(other) = state
+            .keys
+            .values()
+            .find(|r| r.id != *entry && r.enc.as_ref() == Some(enc))
+        {
+            return Err(RecordError::Wrapped(format!(
+                "{entry} and {} share one enc key: revoke both and link new devices",
+                other.id
+            )));
+        }
+    }
+    Ok(out)
+}
+
 /// Encrypts `record` as `version` under a fresh record key, wraps that key to every reader of
 /// the log at its head ([`readers`]), and signs the envelope with `signer`: a device key without
 /// the bot mark valid at the head, or the current master. `recovery` must carry the current
@@ -783,8 +823,8 @@ pub fn seal_unsigned<R: CryptoRng + RngCore>(
     let scid = chain.id();
     writer_at(&signer, chain, chain.head().seq)?;
     if let Some(r) = &recovery {
-        if !is_x25519_multikey(&r.key) {
-            return Err(malformed("recoveryKey is an X25519 multikey"));
+        if !is_usable_x25519_multikey(&r.key) {
+            return Err(malformed("recoveryKey is a usable X25519 multikey"));
         }
         verify_attestation(&r.key, &r.attestation, chain)?;
     }
@@ -812,7 +852,7 @@ pub fn seal_unsigned<R: CryptoRng + RngCore>(
         .map_err(|_| malformed("the record does not encrypt"))?;
     let info = wrap_info(scid);
     let mut wrapped = BTreeMap::new();
-    for (entry, enc) in readers(state, chain.head().seq, recovery_key.as_ref()) {
+    for (entry, enc) in writable_readers(state, chain.head().seq, recovery_key.as_ref())? {
         let sealed = seal::seal(&enc, &info, key.as_ref(), rng)
             .map_err(|_| malformed(format!("the enc key of {entry} is not X25519")))?;
         wrapped.insert(entry, sealed);
@@ -842,6 +882,18 @@ pub fn sign_envelope(
     }
     let bytes = envelope_signing_bytes(chain.id(), sealed)?;
     sealed.sig = ad4m_hash_chain::encode_proof_value(&signer.sign(&bytes));
+    // A store takes a body of EVENT_MAX_BYTES at most; the wraps grow with the readers, so
+    // the owner learns here, with the numbers, that the record no longer fits.
+    let size =
+        canonical_json(&serde_json::to_value(&*sealed).map_err(|e| malformed(e.to_string()))?)
+            .map_err(|e| malformed(e.to_string()))?
+            .len();
+    if size > crate::EVENT_MAX_BYTES {
+        return Err(RecordError::TooLarge {
+            size,
+            readers: sealed.wrapped.len(),
+        });
+    }
     Ok(())
 }
 
@@ -962,8 +1014,10 @@ fn decode_nonce(text: &str) -> Result<[u8; NONCE_LEN], RecordError> {
 /// by a writer the log lets write ([`verify_envelope`]), and wrapped to exactly [`readers`] of
 /// the log at its head (a key that left the log, a bot key or a missing device is refused),
 /// with `wrapped["recovery"]` exactly when `recoveryKey` is set, and a `recoveryKey` only with
-/// the current master's attestation ([`verify_attestation`]). The store cannot open it, so
-/// this is all it can check of the wraps. Answers the writer.
+/// the current master's attestation ([`verify_attestation`]). It refuses an envelope with no
+/// reader and a log whose readers share an `enc` key with another key ([`writable_readers`]).
+/// The ciphertext and every wrap must decode and have the length of a seal. The store cannot
+/// open it, so this is all it can check of the wraps. Answers the writer.
 pub fn check_sealed(sealed: &SealedRecord, chain: &KelChain) -> Result<Writer, RecordError> {
     if sealed.version > ad4m_hash_chain::MAX_SAFE_INTEGER {
         return Err(malformed("version is not a safe integer"));
@@ -976,21 +1030,34 @@ pub fn check_sealed(sealed: &SealedRecord, chain: &KelChain) -> Result<Writer, R
         return Err(malformed("recoveryKey is an X25519 multikey"));
     }
     decode_nonce(&sealed.nonce)?;
-    if !is_base64url(&sealed.ciphertext) {
-        return Err(malformed("ciphertext is base64url"));
+    // The reader decodes both with the same decoder, so the store does too and checks the
+    // lengths a seal has: a ciphertext holds at least the AEAD tag and one byte, a wrap exactly
+    // an encapsulated key, the record key and a tag.
+    if seal::decoded_len(&sealed.ciphertext).is_none_or(|n| n <= AEAD_TAG_LEN) {
+        return Err(malformed("ciphertext is base64url of more than 16 bytes"));
     }
-    if let Some((entry, _)) = sealed.wrapped.iter().find(|(_, w)| !is_base64url(w)) {
-        return Err(malformed(format!("wrapped[{entry}] is base64url")));
+    let wrap_len = seal::sealed_len(RECORD_KEY_LEN);
+    if let Some((entry, _)) = sealed
+        .wrapped
+        .iter()
+        .find(|(_, w)| seal::decoded_len(w) != Some(wrap_len))
+    {
+        return Err(malformed(format!(
+            "wrapped[{entry}] is base64url of {wrap_len} bytes"
+        )));
     }
     let writer = verify_envelope(sealed, chain)?;
     if let (Some(key), Some(attestation)) = (&sealed.recovery_key, &sealed.recovery_attestation) {
+        if !is_usable_x25519_multikey(key) {
+            return Err(malformed("recoveryKey is a usable X25519 multikey"));
+        }
         verify_attestation(key, attestation, chain)?;
     }
-    let want = readers(
+    let want = writable_readers(
         chain.state(),
         chain.head().seq,
         sealed.recovery_key.as_ref(),
-    );
+    )?;
     let have: Vec<&String> = sealed.wrapped.keys().collect();
     let want: Vec<&String> = want.keys().collect();
     if have != want {

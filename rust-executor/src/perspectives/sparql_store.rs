@@ -354,12 +354,15 @@ fn timed<T>(text: &str, run: impl FnOnce() -> Result<T, Error>) -> Result<T, Err
         log::log_enabled!(target: "query_timing", log::Level::Debug).then(std::time::Instant::now);
     let result = run();
     if let Some(started) = started {
-        log::debug!(
-            target: "query_timing",
-            "store {}ms len={} q={}",
-            started.elapsed().as_millis(),
-            text.len(),
-            one_line(text)
+        crate::call_diag::emit(
+            log::Level::Debug,
+            "query_timing",
+            "store.query",
+            &[
+                ("ms", started.elapsed().as_millis().to_string()),
+                ("len", text.len().to_string()),
+                ("q", one_line(text)),
+            ],
         );
     }
     result
@@ -3758,9 +3761,14 @@ impl SparqlStore {
         let store = self.clone();
         let stop = stop.clone();
         let query = query_string.to_string();
-        tokio::task::spawn_blocking(move || store.query(&stop, &query))
+        // The phase is recorded here, on the awaiting side: the blocking pool's thread is not
+        // in the call's task, so `call_diag::phase` would find no call there.
+        let started = std::time::Instant::now();
+        let result = tokio::task::spawn_blocking(move || store.query(&stop, &query))
             .await
-            .map_err(|e| anyhow!("spawn_blocking join error: {}", e))?
+            .map_err(|e| anyhow!("spawn_blocking join error: {}", e))?;
+        crate::call_diag::phase("sparql", started.elapsed());
+        result
     }
 
     /// `query_arbitrary` on the blocking pool under `stop` — the eval checks
@@ -4198,6 +4206,21 @@ impl SparqlStore {
 mod tests {
     use super::*;
     use crate::agent::signatures::TestSigner;
+
+    /// A store query awaited by a call is one `sparql` phase of that call (`rpc.slow` reports
+    /// `sparql_ms` / `sparql_n` from it).
+    #[tokio::test]
+    async fn a_store_query_is_a_sparql_phase_of_the_call() {
+        let store = SparqlStore::new(None).unwrap();
+        let (_, phases) = crate::call_diag::timed(async {
+            store
+                .query_async(&EvalStop::none(), "SELECT ?s WHERE { ?s ?p ?o }")
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(phases.iter().filter(|(n, _)| *n == "sparql").count(), 1);
+    }
 
     /// The timing log keeps the text's meaning: spaces stay, a line break is escaped (so a `#`
     /// comment still ends where it did), and the cut falls on a character boundary.

@@ -231,7 +231,7 @@ impl Apps {
             }
             "sealMaster" => {
                 let key_id = text(req, "keyId")?.to_string();
-                Ok(Value::String(self.person(req)?.seal_master(&key_id)))
+                Ok(Value::String(self.person(req)?.try_seal_master(&key_id)?))
             }
             "preAddress" => {
                 let device = self.device(text(req, "device")?);
@@ -263,7 +263,7 @@ impl Apps {
             }
             "sealedRecord" => {
                 let version = number(req, "version")?;
-                to_json(&self.person(req)?.sealed_record(version, None))
+                to_json(&self.person(req)?.try_sealed_record(version, None)?)
             }
             other => Err(format!("unknown op {other}")),
         }

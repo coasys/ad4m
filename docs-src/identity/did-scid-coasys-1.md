@@ -162,7 +162,14 @@ rule. Each rule names the error that the reference implementation returns
 - **K8** One key, one place: a signing multikey appears at most once in a log, as a master or a
   device key, revoked or not (`DuplicateKey`).
 - **K9** Key types: every `sign` and `master` is an Ed25519 signing multikey, every `enc` an
-  X25519 multikey (`UnsupportedKeyType`).
+  X25519 multikey that is not a small-order point (`UnsupportedKeyType`). A full check also
+  refuses an `enc` that a standing key of the log already holds (`DuplicateKey`), so revoking
+  one device never leaves its `enc` wrapped through another. A key that has ended (revoked or
+  unlinked) may pass its `enc` to a new key: reusing it needs its secret, so the holder is the
+  same, as when a computer is linked again after an unlink. A log that already shares an
+  `enc` between keys replays as stored; its owner revokes every sharing key and links new
+  devices before the next record, because a record write is refused while a standing reader's
+  `enc` is shared.
 - **K10** Proofs: each required signer has exactly one proof naming `<did>#<keyId>`, with
   `proofPurpose: "assertionMethod"`, domain `coasys:kel` and a valid signature by its key
   (`MissingProof(id)` when absent, `BadProof(id)` otherwise). A proof by any other key fails
@@ -672,8 +679,8 @@ derivation and are never signing domains; every signing API refuses them: `coasy
 ## 17. The device inbox, the private record and the request box
 
 Messages between a person's own devices, kept by a host beside the log and never in it. A host
-keeps only ciphertext and the outer fields named here; every receiver checks the inner
-signature against its own copy of the log.
+keeps only ciphertext and the outer fields named here, except a request body, which is signed
+and unencrypted; every receiver checks the inner signature against its own copy of the log.
 
 **Seals.** One construction for every sealed value: HPKE (RFC 9180) base mode, single shot,
 DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD. A sealed text is
@@ -716,6 +723,11 @@ request: a host refuses a read signed for another store (`403 store`), so a read
 replayed to a second host. A host checks the store, the method, the path (without the query),
 `expires` (at most 5 minutes ahead) and that the nonce is new.
 
+**Inbox reads.** A host answers a read with messages in a rising `seq` order after the
+`after` cursor (query, not signed), within a 4 MiB serialized page and with at least one
+message. The reader acknowledges what it handled and continues from the last `seq` until a page
+is empty.
+
 **Inbox room.** A host keeps sealed texts of at most 8 KiB. A joined inbox holds at most 16
 messages, each for 30 days. A pre-join message lives until its offer leaves `open` (at most 5
 minutes). A pre-join address holds at most 2 messages per writing identity, and one offer backs
@@ -740,7 +752,11 @@ multibase) is that key over `signing_bytes("coasys:private-record", {scid, versi
 recoveryKey, recoveryAttestation, nonce, ciphertext, signer})`, an absent `recoveryKey` or
 `recoveryAttestation` as `null`. A host checks the signature against the log at its head before
 it keeps a write: anyone can seal to the log's public keys, so an unsigned or wrongly signed
-envelope, or one by a key revoked, replaced or with the bot mark, is refused.
+envelope, or one by a key revoked, replaced or with the bot mark, is refused. A host also
+refuses an envelope with no reader (no wrap and no recovery key), a ciphertext of 16 bytes or
+less, a wrap that does not decode to 80 bytes (32-byte key, 32-byte record key, 16-byte tag), and
+one whose canonical JSON exceeds the 64 KiB event limit: a record with many devices can be
+too large to seal (`too-large`).
 
 When a host keeps a write it signs a receipt with its store key, the key that signs its heads:
 `RecordReceipt { scid, version, envelope, seq, store, sig }`, where `envelope` is the hash
@@ -874,7 +890,8 @@ a new string ends the read of the last one.
 - A master key is the only body a joined inbox carries. An executor started without the
   custody channel (a server, a host) keeps no master key: it deletes each message of its
   joined inbox unopened and logs an error. Its claims never say `canKeepMaster`.
-- On an executor with the custody channel (the desktop app's), the device key's `enc` in the
+- On an executor with the custody channel (the desktop app's) whose claim carried the custody
+  service's `enc` (`prepareDevice {enc}`, or `claimOffer` with `enc`), the device key's `enc` in the
   log is the custody service's own X25519 key, so the executor cannot open a joined message
   and never tries. It leaves each message at the host and tells the operator on its machine of
   a new one once (`inbox-message {id}`, never a body). Its custody service then calls
@@ -906,8 +923,9 @@ a new string ends the read of the last one.
   when the custody service showed the device string with that key (`identity.prepareDevice
   {enc}`, the custody credential only); otherwise with the wallet's key and without
   `canKeepMaster`. Only a
-  claim made shows the identity and the match code (`link-ticket`). The ticket is deleted
-  either way; one whose log cannot be read now waits for the next read.
+  claim made shows the device string, the identity and the match code (`link-ticket`). The
+  ticket is deleted either way; one whose log cannot be read now, or whose claim failed with a
+  rate limit or an unavailable store, waits for the next read.
 - Anyone who sees the device string can deliver a ticket, so a first-run claim is held:
   `link-ticket` and `identity.claimOffer` answer `needsAccept: true`, and
   `identity.joinStatus` answers `awaiting-accept` (the main agent is not bound, no record is

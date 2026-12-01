@@ -362,7 +362,8 @@ impl Ad4mDb {
     /// The end of a desktop app's first link, in one transaction: records that the local agent
     /// `agent_did` speaks for `scid` (as [`Ad4mDb::set_agent_identity`]) and, while the operator
     /// record is empty, that `operator_did` (the identity's DID) is the operator
-    /// (`OperatorSetBy::FirstRun`). Both or neither: a process that stops between them leaves
+    /// (`OperatorSetBy::FirstRun`). A record of another operator refuses the write, binding
+    /// included. Both or neither: a process that stops between them leaves
     /// no binding without its operator. `offer_id` is the claim that joins: it must read
     /// `accepted` inside the same transaction, so a cancel that lands first binds nothing.
     /// Answers the operator record as it stands afterwards.
@@ -388,6 +389,14 @@ impl Ad4mDb {
         set_agent_identity_in(&tx, agent_did, scid, set_at)?;
         let record =
             set_operator_record_if_empty_in(&tx, operator_did, set_at, OperatorSetBy::FirstRun)?;
+        // The main key speaks only for the operator's identity: a record of another one stops
+        // the write, and dropping `tx` takes the binding back.
+        if record.scid != operator_did {
+            return Err(anyhow::anyhow!(
+                "the operator is {}, not {operator_did}: {agent_did} is not bound to {scid}",
+                record.scid
+            ));
+        }
         tx.commit()?;
         Ok(record)
     }
@@ -642,14 +651,20 @@ mod tests {
             db.agent_identity("did:key:z6MkA").unwrap().as_deref(),
             Some("QmA")
         );
-        // A record that stands is kept: the binding lands, the record does not change.
-        let again = db
+        // A record of another identity refuses the binding and leaves nothing behind.
+        assert!(db
             .set_agent_identity_and_first_run_operator("did:key:z6MkC", "QmC", "did:scid:C", 4, "c")
+            .is_err());
+        assert_eq!(db.agent_identity("did:key:z6MkC").unwrap(), None);
+        assert_eq!(db.operator_record().unwrap(), Some(set.clone()));
+        // The recorded identity binds another of its agents: the record does not change.
+        let again = db
+            .set_agent_identity_and_first_run_operator("did:key:z6MkD", "QmA", "did:scid:A", 5, "c")
             .unwrap();
         assert_eq!(again, set);
         assert_eq!(
-            db.agent_identity("did:key:z6MkC").unwrap().as_deref(),
-            Some("QmC")
+            db.agent_identity("did:key:z6MkD").unwrap().as_deref(),
+            Some("QmA")
         );
     }
 

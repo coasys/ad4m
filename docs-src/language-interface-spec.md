@@ -430,7 +430,7 @@ path makes these calls.
 | `identityClaimOffer(did, offerId, claim)` | `string`, `string`, `Claim` | `Promise<ClaimReceipt>` | `POST /v1/offers/{scid}/{offerId}/claim` |
 | `identityOfferState(did, offerId, key, waitSec?)` | `string`, `string`, `string`, `number` | `Promise<OfferProgress>` | `GET /v1/offers/{scid}/{offerId}/state` |
 | `identityInboxPut(address, write, req)` | `InboxAddress`, `InboxWrite`, `SignedRequest` | `Promise<InboxStored>` | `PUT /v1/inbox/pre/{pre}` or `PUT /v1/inbox/{scid}/{keyId}` |
-| `identityInboxList(address, auth, waitSec?)` | `InboxAddress`, `SignedRequest \| PreInboxAuth`, `number` (0–8) | `Promise<InboxMessage[]>` | `GET` of the inbox `?wait=` |
+| `identityInboxList(address, auth, waitSec?, after?)` | `InboxAddress`, `SignedRequest \| PreInboxAuth`, `number` (0–8), `number` | `Promise<InboxMessage[]>` | `GET` of the inbox `?wait=&after=`: one page of the messages whose `seq` is above `after`; ask again with the last `seq` until a page is empty |
 | `identityInboxAck(address, id, auth)` | `InboxAddress`, `string`, `SignedRequest \| PreInboxAuth` | `Promise<void>` | `DELETE` of the inbox's `/{id}` |
 | `identityGetRecord(did, req)` | `string`, `SignedRequest` | `Promise<StoredRecord \| null>` (`{record, receipt}`) | `GET /v1/private/{scid}` |
 | `identityPutRecord(did, record, req)` | `string`, `SealedRecord`, `SignedRequest` | `Promise<RecordStored>` | `PUT /v1/private/{scid}` |
