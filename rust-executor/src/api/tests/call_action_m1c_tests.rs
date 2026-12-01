@@ -173,3 +173,117 @@ async fn m1c_harness_required_collection_cannot_lose_its_last_member() {
     assert!(result["error"].is_string(), "{result}");
     assert_eq!(call_count(&lang).await, 1, "the forbidden remover ran");
 }
+
+async fn create_tool(harness: bool, args: Value) -> Value {
+    let handler = tool_handler();
+    let text = if harness {
+        handler
+            .call_tool_by_name("instance_create", args)
+            .await
+            .unwrap()
+    } else {
+        handler
+            .instance_create(rmcp::handler::server::wrapper::Parameters(
+                serde_json::from_value(args).unwrap(),
+            ))
+            .await
+    };
+    serde_json::from_str(&text).unwrap()
+}
+
+async fn parent_preflight(harness: bool) {
+    let lang = load_mount_test_language().await;
+    let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
+    shape["properties"][4]["adder"] = json!([
+        {"action":"call","source":"this","predicate":"update","target":"{}"},
+        {"action":"addLink","source":"this","predicate":"mounttest://child","target":"value"}
+    ]);
+    let p = mount_thing_perspective(&shape.to_string()).await;
+    mirror_flag(&p, &format!("{lang}://parent")).await;
+    let result = create_tool(harness, json!({"perspective_id":p.0,"class_name":"MountThing","properties":{"title":"child"},"parent":format!("{lang}://parent")})).await;
+    assert!(result["error"].is_string(), "{result}");
+    assert_eq!(
+        call_count(&lang).await,
+        0,
+        "constructor must wait for parent preflight: {result}"
+    );
+}
+
+#[tokio::test]
+async fn m1c_mcp_create_preflights_parent() {
+    parent_preflight(false).await;
+}
+#[tokio::test]
+async fn m1c_harness_create_preflights_parent() {
+    parent_preflight(true).await;
+}
+
+async fn create_partial_effects(harness: bool, throw_in_constructor: bool) {
+    let lang = load_mount_test_language().await;
+    let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
+    if throw_in_constructor {
+        shape["constructor_actions"][0]["target"] = json!("{\"failAfterWrite\":true}");
+    } else {
+        shape["properties"][4]["adder"] = json!([{ "action":"call", "source":"this", "predicate":"update", "target":"{\"fail\":\"parent failure\"}" }]);
+    }
+    let p = mount_thing_perspective(&shape.to_string()).await;
+    interact(
+        &format!("{lang}://class/MountThing"),
+        "create",
+        json!({"title":"parent"}),
+    )
+    .await
+    .unwrap();
+    let parent = format!("{lang}://t1");
+    mirror_flag(&p, &parent).await;
+    let result = create_tool(harness, json!({"perspective_id":p.0,"class_name":"MountThing","properties":{"title":"child"},"parent":parent})).await;
+    let error = result["error"].as_str().unwrap();
+    assert!(error.contains("not safe to repeat"), "{result}");
+    assert!(
+        error.contains("No staged graph writes were published"),
+        "{result}"
+    );
+    assert!(!error.contains("nothing was created"), "{result}");
+    if !throw_in_constructor {
+        assert!(
+            error.contains(&format!("{lang}://t2")),
+            "lost minted id: {result}"
+        );
+    }
+    let snapshot = crate::languages::LanguageController::global_instance()
+        .mount_snapshot(&lang)
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot.entries.len(),
+        2,
+        "external create persists after failure"
+    );
+    let links = crate::perspectives::get_perspective(&p.0)
+        .unwrap()
+        .get_links(&crate::types::LinkQuery {
+            source: Some(parent),
+            predicate: Some("mounttest://child".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(links.is_empty(), "failed parent writes must not publish");
+}
+
+#[tokio::test]
+async fn m1c_mcp_create_reports_minted_partial_effects() {
+    create_partial_effects(false, false).await;
+}
+#[tokio::test]
+async fn m1c_harness_create_reports_minted_partial_effects() {
+    create_partial_effects(true, false).await;
+}
+#[tokio::test]
+async fn m1c_mcp_constructor_that_writes_then_throws_reports_partial_effects() {
+    create_partial_effects(false, true).await;
+}
+#[tokio::test]
+async fn m1c_harness_constructor_that_writes_then_throws_reports_partial_effects() {
+    create_partial_effects(true, true).await;
+}
