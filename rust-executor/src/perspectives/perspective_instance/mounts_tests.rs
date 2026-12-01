@@ -781,7 +781,7 @@ async fn mounted_records_read_as_containers() {
 }
 
 /// `ad4m://TextContent` names what a record has, not what it is: creating
-/// through it is refused (`refuse_abstract_create`) and no call is made.
+/// through it is refused by validation and no call is made.
 #[tokio::test]
 async fn creating_through_text_content_is_still_refused() {
     let lang = load_mount_test_language().await;
@@ -801,10 +801,11 @@ async fn creating_through_text_content_is_still_refused() {
     .await
     .err()
     .expect("abstract create must fail");
+    assert_eq!(err.op_index, Some(0));
     assert!(
         matches!(
             err.error,
-            crate::perspectives::instances::InstanceError::AbstractClass { .. }
+            crate::perspectives::instances::InstanceError::Validation { .. }
         ),
         "{err:?}"
     );

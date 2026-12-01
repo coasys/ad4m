@@ -2739,6 +2739,7 @@ impl SparqlStore {
             .lock()
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
         let mut tx = self.store.start_transaction()?;
+        let delta = added_delta(&tx, links)?;
         let mounted_by = NamedNodeRef::new_unchecked(ONT_MOUNTED_BY);
         let owner = Literal::new_simple_literal(lang);
         for link in links {
@@ -2755,6 +2756,7 @@ impl SparqlStore {
             ));
         }
         tx.commit()?;
+        self.note_write(delta);
         Ok(())
     }
 

@@ -81,7 +81,7 @@ pub(crate) use mounts::owner_context_of;
 mod mount_lifecycle;
 // Which mount owns which class.
 mod mount_classes;
-// The links a mount writes: signed at one fixed timestamp.
+// Unsigned Local mirror links and their provenance.
 mod mount_links;
 // The shared mount entry and the log rule: which mounts are in force.
 pub(crate) mod mount_entry;
