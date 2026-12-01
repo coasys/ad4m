@@ -25,6 +25,7 @@ let snapshotFailure = null;
 let extraEntries = [];
 // provenance mountSnapshot() and deltas give every record: { author, timestamp } (setProvenance)
 let provenance = {};
+let sharedDataset = false;
 
 export async function init() {}
 export function isPublic() { return false; }
@@ -91,6 +92,8 @@ export function interactions(address) {
           extraEntries = p.extra ?? [];
           return true;
         } },
+      { label: "Set dataset scope", name: "setSharedDataset", parameters: [],
+        execute: async (params) => { sharedDataset = plain(params).shared; return true; } },
       // Give every record this provenance ({ author, timestamp }); {} clears it.
       { label: "Set provenance", name: "setProvenance", parameters: [],
         execute: async (params) => { provenance = plain(params); return true; } },
@@ -153,6 +156,7 @@ export function mountShapes() {
   const update = [{ action: "call", source: "this", predicate: "update", target: "{}" }];
   return {
     version: mountVersion,
+    sharedDataset,
     shapes: shapeClasses.map(({ name, target, nodeShapeUri }) => ({
       name,
       shape: {

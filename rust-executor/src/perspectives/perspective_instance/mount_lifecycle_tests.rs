@@ -755,6 +755,13 @@ async fn a_mount_reads_the_language_as_the_perspectives_owner() {
 #[tokio::test]
 async fn joining_a_mounted_neighbourhood_works() {
     let lang = load_mount_test_language().await;
+    interact(
+        &format!("{lang}://project"),
+        "setSharedDataset",
+        json!({"shared": true}),
+    )
+    .await
+    .unwrap();
     create(&lang, json!({"title": "a"})).await;
     let alice_did = crate::test_utils::create_test_user("alicemountedhood@mount.test");
     let alice = alice_did.as_str();
@@ -829,4 +836,44 @@ async fn a_delta_with_no_call_token_reaches_no_mirror() {
         in_alices.is_empty(),
         "Alice's mirror changed: {in_alices:?}"
     );
+}
+
+#[tokio::test]
+async fn joining_a_per_user_mounted_neighbourhood_is_refused() {
+    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "a"})).await;
+    let alice_did = crate::test_utils::create_test_user("alicemountedhood@mount.test");
+    let alice = alice_did.as_str();
+    let bob_did = crate::test_utils::create_test_user("bobjoinslate@mount.test");
+    let (p, _shapes, _ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let url = format!("neighbourhood://mounted-{}", uuid::Uuid::new_v4());
+    p.persisted
+        .update(|handle| {
+            handle.add_owner(alice);
+            handle.shared_url = Some(url.clone());
+            handle.state = PerspectiveState::Synced;
+            crate::db::Ad4mDb::with_global_instance(|db| db.add_perspective(&handle)).unwrap();
+        })
+        .await;
+    let mut p = p;
+    p.mount(&lang).await.unwrap();
+    crate::perspectives::register_perspective(p.uuid.clone(), p.clone());
+
+    let as_bob = crate::agent::AgentContext::managed(bob_did.clone());
+    let bob_joined =
+        crate::neighbourhoods::install_neighbourhood_with_context(url.clone(), &as_bob).await;
+    let owners = p.persisted.load().get_owners();
+    let active = p.active_mount_generation(&lang).await.is_some();
+    let mirrored = things(&p).await;
+    crate::perspectives::remove_perspective(&p.uuid).await;
+
+    let error = bob_joined.unwrap_err().to_string();
+    assert!(
+        error.contains("per-user") && error.contains("sharedDataset"),
+        "{error}"
+    );
+    assert!(!owners.contains(&bob_did), "{owners:?}");
+    assert!(active, "the join stopped the mount");
+    assert_eq!(mirrored.len(), 1);
 }

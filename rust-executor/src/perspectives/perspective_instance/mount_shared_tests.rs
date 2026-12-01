@@ -785,6 +785,13 @@ async fn a_hand_written_unsigned_link_stays_hidden() {
 #[tokio::test]
 async fn two_owners_share_one_mirror_and_write_as_themselves() {
     let lang = load_mount_test_language().await;
+    interact(
+        &format!("{lang}://project"),
+        "setSharedDataset",
+        json!({"shared": true}),
+    )
+    .await
+    .unwrap();
     create(&lang, json!({"title": "a"})).await;
     let mut dids = vec![
         crate::test_utils::create_test_user("ownerone@mount.test"),
