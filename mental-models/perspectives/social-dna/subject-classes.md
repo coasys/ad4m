@@ -16,11 +16,11 @@ Registration:
 
 Stored shape (links): `<class> rdf://type ad4m://SubjectClass`, `<class> ad4m://shape <shape>`, `<shape> sh://property <propShape>`, plus action literals under `ad4m://constructor`, `ad4m://destructor`, `ad4m://setter`, `ad4m://adder`, `ad4m://remover`, and flags such as `ad4m://local` and `ad4m://interpretation_hint`.
 
-Writes: `perspective.mutate` is the one model write RPC (`instances::mutate`). It takes an ordered list of ops and writes them in one batch: all of them or none. Without `batch` the call commits once; with a caller's `batch` it stages into it and commits nothing. A later op sees what the earlier ones wrote. Each op is checked against the shape before it writes; a refusal carries the `InstanceError` as its data (status 422 for a failed shape check) and names the op (`opIndex`).
+Writes: `perspective.mutate` is the one model write RPC (`instances::mutate`). It takes an ordered list of ops and writes their links in one batch: all of those links or none. Without `batch` the call commits once; with a caller's `batch` it stages into it and commits nothing. A later op sees what the earlier ones wrote. Each op is checked against the shape before it writes; a refusal carries the `InstanceError` as its data (status 422 for a failed shape check) and names the op (`opIndex`).
 
 | Op | Runs |
 |---|---|
-| `create` (`class`, `id?`, `values`, `parent?`) | constructor actions, then the setter of each value; required properties must be present; `parent` adds it to a parent's relation or links it under a predicate |
+| `create` (`class`, `id?`, `values`, `parent?`) | constructor actions; a call receives all values, otherwise initial properties and collections are written; required properties must be present; `parent` adds it to a parent's relation or links it under a predicate |
 | `update` (`class`, `id`, `set`, `add`, `remove`) | setters for `set` (`null` or `""` clears; an array on a relation sets its members), then the remover and adder of each collection item |
 | `delete` (`class`, `id`) | destructor actions, else the links of the class's declared predicates; then every link that points at the instance |
 
@@ -28,7 +28,7 @@ Writes: `perspective.mutate` is the one model write RPC (`instances::mutate`). I
 
 `execute_commands` turns link-writing commands (`addLink`, `removeLink`, `setSingleTarget`, `collectionSetter`) into link writes; a command marked `local` writes a local link. A `collectionSetter` on a relation with a declared ordering strategy also writes ordering entries on the parent (`apply_collection_ordering` in [perspective_instance.rs](../../../rust-executor/src/perspectives/perspective_instance.rs), entries under [ordering/](../../../rust-executor/src/perspectives/ordering)).
 
-A `call` command (`Action::Call`) in a constructor, setter, adder, remover or destructor calls a language interaction. It runs as the writing agent, whether main or managed: `run_call_actions` passes that agent's context to `expression_interact`. The request needs the `expression:update` capability, checked by `check_call_caller` in [call_actions.rs](../../../rust-executor/src/perspectives/perspective_instance/call_actions.rs).
+A `call` command (`Action::Call`) in a constructor, setter, adder, remover or destructor calls a language interaction. It runs as the writing agent, whether main or managed: `run_call_actions` passes that agent's context to `expression_interact`. The request needs the `expression:update` capability, checked by `check_call_caller` in [call_actions.rs](../../../rust-executor/src/perspectives/perspective_instance/call_actions.rs). A call constructor receives all initial values and its minted URL becomes the id returned by `mutate` and adopted by the SDK. Calls sharing an expression and interaction are grouped, including through abstract classes. Language calls run immediately outside link staging; their effects cannot be rolled back, and a caller-owned batch refuses them.
 
 Reads go through [Model queries](../querying/model-queries.md). `perspective.subjectClassesOf` lists the classes a URI conforms to. An **abstract class** (for example the built-ins `ad4m://TextContent` and `ad4m://Mentioning`) reads several concrete classes. A write through it goes to the instance's own classes; creating one is refused.
 

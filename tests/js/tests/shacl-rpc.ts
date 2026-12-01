@@ -15,7 +15,7 @@ import {
     Property,
     PerspectiveProxy,
 } from "@coasys/ad4m";
-import { TestContext } from './integration.test'
+import type { TestContext } from './test-context'
 
 // Class registration over the executor: perspective.registerShapes and
 // perspective.shapes. Runs inside the shared "Integration tests" executor via

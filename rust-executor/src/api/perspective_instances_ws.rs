@@ -13,7 +13,7 @@
 //! not one an earlier op removed, so create-then-update, create-then-add-to-collection and
 //! create-then-delete of a new id work in one call.
 //!
-//! All or none. Without `batch` the ops stage into a batch of their own, committed at the end;
+//! Graph writes are all or none. Without `batch` the ops stage into a batch of their own, committed at the end;
 //! if any op is refused or fails, the batch is discarded and nothing is written. With `batch`
 //! the ops stage into that open batch, which the caller commits (`perspective.commitBatch`); if
 //! any op is refused or fails, the batch is put back as the call found it. Calls into one batch
@@ -31,6 +31,10 @@
 //! after the commit; it needs a call without `batch`, and, as a read of the instances, the
 //! caller's `perspective:READ` on the perspective too (`Guard::perspective` with
 //! `perspective_query_capability`, checked before anything is written).
+
+//! Shape call actions execute immediately as the writer, outside link staging. Their
+//! language effects cannot be rolled back on a later failure. Caller-owned batches refuse
+//! them; the write core's own batch only makes the graph writes atomic.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

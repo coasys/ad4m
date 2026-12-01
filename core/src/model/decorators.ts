@@ -367,9 +367,9 @@ export interface PropertyOptions {
      * so a write must reach the language, not the link graph). Example:
      * `@Property({ through: "mounttest://title", setter: { interaction: "update" } })`.
      *
-     * Call writers run only through the executor's shape actions — the
-     * SDK's own save path refuses to write a call-setter property as a
-     * link (`save()` throws rather than bypass the language).
+     * `save()` sends the value through `perspective.mutate`, which runs the
+     * stored call action as the writer. It requires `expression:update` and
+     * refuses caller-owned batches.
      */
     setter?: CallActionOptions | CallActionOptions[];
 
@@ -1043,10 +1043,9 @@ export interface RelationOptions {
      *
      * Declaring either a call `adder` or a call `remover` drops BOTH
      * generated link lists — the relation has no link-write path at all,
-     * not just the side that was declared. Call writers run only through
-     * the executor's shape actions: the SDK's own save path refuses to
-     * write such a relation as links (`save()`/`add*`/`remove*`/`set*`
-     * throw rather than bypass the language).
+     * not just the side that was declared. The SDK sends writes through
+     * `perspective.mutate`; the executor runs the declared call action.
+     * A whole-list set needs a setter; a call adder does not imply one.
      */
     adder?: CallActionOptions | CallActionOptions[];
     /**

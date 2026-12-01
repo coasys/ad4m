@@ -1770,3 +1770,19 @@ try {
   // Handle error appropriately
 }
 ```
+
+### Shape actions that call a language
+
+A shape may use `call` actions for its constructor, setters, collection adders and
+removers, and destructor. `perspective.mutate` runs these interactions as the
+writing agent and requires `expression:update` in addition to the perspective
+write capability. Setters sharing an expression and interaction run as one call;
+collection calls receive the complete member array, including through abstract
+classes.
+
+A call constructor receives the initial values and returns the new expression
+address. `mutate` returns that URL in `ids` and uses it for `rows`; `Ad4mModel.save()`
+adopts it for subsequent writes. Row reads reflect the current mirrored links.
+Language interactions happen immediately and cannot be rolled back with links.
+Do not use a caller-owned batch or `Ad4mModel.transaction` for these writes: the
+executor refuses the call before invoking the language.

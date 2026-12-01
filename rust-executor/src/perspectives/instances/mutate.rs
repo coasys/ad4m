@@ -5,7 +5,7 @@
 //! - A later op sees the earlier ones: an instance an earlier op created is found, one it
 //!   removed is not (see [`Pending`]), and the link reads of the writes see the batch's staged
 //!   links.
-//! - The call applies all its ops or none. Without a `batch` the ops stage into a batch of
+//! - The call applies all its graph writes or none. Without a `batch` the ops stage into a batch of
 //!   their own that is committed at the end and discarded on failure. With a caller's `batch`
 //!   they stage into a private copy of it, merged into the caller's batch in one step when the
 //!   call succeeds and dropped when it fails; nothing is committed. A caller's batch that is
@@ -13,6 +13,10 @@
 //!   changed since the copy (a raw add, a raw update, another call's merge): the copy's result
 //!   may no longer follow from it, so nothing is merged (`BatchConflict`, retryable).
 //! - An update op writes its `set` properties, then its `remove` items, then its `add` items.
+
+//! Shape call actions execute immediately as the writer, outside link staging. Their
+//! language effects cannot be rolled back on a later failure. Caller-owned batches refuse
+//! them; the write core's own batch only makes the graph writes atomic.
 
 use super::write::{
     add_to_collection_with, create_with, remove_from_collection_with, remove_with,
@@ -130,7 +134,7 @@ pub struct PerspectiveMutateResult {
     pub rows: Option<Vec<Option<Value>>>,
 }
 
-/// An op of a `mutate` call that was refused or failed. Nothing of the call was kept.
+/// An op of a `mutate` call that was refused or failed. No staged graph writes were kept.
 #[derive(Debug)]
 pub struct MutateError {
     /// The op that failed; `None` for the call (an unknown `batch`, a failed commit).
@@ -152,7 +156,7 @@ fn call_error(error: InstanceError) -> MutateError {
     }
 }
 
-/// Run `ops` in order, all or none; see the module doc.
+/// Run `ops` in order with atomic graph writes; see the module doc.
 pub(crate) async fn mutate(
     perspective: &mut PerspectiveInstance,
     agent: &AgentContext,
@@ -197,7 +201,12 @@ pub(crate) async fn mutate(
         None => {
             let batch_id = perspective.create_batch().await;
             let guard = DropDiscard::new(perspective, &batch_id);
-            match run_ops(perspective, agent, ops, &batch_id).await {
+            match crate::perspectives::perspective_instance::with_owned_call_batch(
+                batch_id.clone(),
+                run_ops(perspective, agent, ops, &batch_id),
+            )
+            .await
+            {
                 Ok(done) => {
                     let class_name = done.first().map(|m| m.class_name.clone());
                     // Disarmed once the commit has returned, whatever it answered: a
@@ -534,8 +543,8 @@ async fn run_op(
             {
                 return Err(InstanceError::EmptyProperties);
             }
-            let mut class_name = class.clone();
-            let mut base_uri = id.clone();
+            let (mut class_name, _) = resolve_class(perspective, &class).await?;
+            let mut base_uri = instance_uri("base_uri", &id)?;
             if !set.is_empty() {
                 let updated = update_with(
                     perspective,
@@ -553,57 +562,91 @@ async fn run_op(
                 base_uri = updated.base_uri;
             }
             let mut emptied = Vec::new();
-            for (collection, items) in remove {
-                for (target_class, own) in
-                    collection_targets(perspective, &class, &id, &collection, pending)?
+            let mut targets = Vec::new();
+            for (collection, items) in &remove {
+                for (target, own) in
+                    collection_targets(perspective, &class, &id, collection, pending)?
                 {
-                    if !items.is_empty() {
-                        emptied.push((target_class.clone(), own.clone()));
-                    }
-                    for item in &items {
-                        let removed = remove_from_collection_with(
-                            perspective,
-                            agent,
-                            InstanceRemoveFromCollection {
-                                class_name: target_class.clone(),
-                                base_uri: id.clone(),
-                                collection: own.clone(),
-                                item_uri: item.clone(),
-                                batch_id: batch.clone(),
-                            },
-                            pending,
-                        )
-                        .await?;
-                        if target_class == class {
-                            class_name = removed.class_name;
-                        }
-                        base_uri = removed.base_uri;
-                    }
+                    targets.push((target, own, items.clone()));
                 }
             }
-            for (collection, items) in add {
-                for (target_class, own) in
-                    collection_targets(perspective, &class, &id, &collection, pending)?
-                {
-                    for item in &items {
-                        let added = add_to_collection_with(
-                            perspective,
-                            agent,
-                            InstanceAddToCollection {
-                                class_name: target_class.clone(),
-                                base_uri: id.clone(),
-                                collection: own.clone(),
-                                item_uri: item.clone(),
-                                batch_id: batch.clone(),
-                            },
-                            pending,
-                        )
-                        .await?;
-                        if target_class == class {
-                            class_name = added.class_name;
-                        }
-                        base_uri = added.base_uri;
+            let called = super::calls::collection_calls(
+                perspective,
+                agent,
+                &targets,
+                &instance_uri("base_uri", &id)?,
+                true,
+                batch.as_deref(),
+                pending,
+            )
+            .await?;
+            for (target_class, own, items) in targets {
+                if called.contains(&(target_class.clone(), own.clone())) {
+                    continue;
+                }
+                if !items.is_empty() {
+                    emptied.push((target_class.clone(), own.clone()));
+                }
+                for item in &items {
+                    let removed = remove_from_collection_with(
+                        perspective,
+                        agent,
+                        InstanceRemoveFromCollection {
+                            class_name: target_class.clone(),
+                            base_uri: id.clone(),
+                            collection: own.clone(),
+                            item_uri: item.clone(),
+                            batch_id: batch.clone(),
+                        },
+                        pending,
+                    )
+                    .await?;
+                    if target_class == class {
+                        class_name = removed.class_name;
                     }
+                    base_uri = removed.base_uri;
+                }
+            }
+            let mut targets = Vec::new();
+            for (collection, items) in &add {
+                for (target, own) in
+                    collection_targets(perspective, &class, &id, collection, pending)?
+                {
+                    targets.push((target, own, items.clone()));
+                }
+            }
+            let called = super::calls::collection_calls(
+                perspective,
+                agent,
+                &targets,
+                &instance_uri("base_uri", &id)?,
+                false,
+                batch.as_deref(),
+                pending,
+            )
+            .await?;
+            for (target_class, own, items) in targets {
+                if called.contains(&(target_class.clone(), own.clone())) {
+                    continue;
+                }
+                for item in &items {
+                    let added = add_to_collection_with(
+                        perspective,
+                        agent,
+                        InstanceAddToCollection {
+                            class_name: target_class.clone(),
+                            base_uri: id.clone(),
+                            collection: own.clone(),
+                            item_uri: item.clone(),
+                            batch_id: batch.clone(),
+                        },
+                        pending,
+                    )
+                    .await?;
+                    if target_class == class {
+                        class_name = added.class_name;
+                    }
+                    base_uri = added.base_uri;
                 }
             }
             // After the additions: replacing the last member in one update is not emptying.

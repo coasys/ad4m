@@ -6,8 +6,9 @@ The validated instance writes: the one implementation behind the MCP `instance_*
 
 | File | Role |
 |---|---|
+| `calls.rs` | Validates collection call actions and groups their complete member payloads before invoking the language |
 | `write.rs` | `create`, `update`, `remove`, `add_to_collection`, `remove_from_collection`; their params (`Instance*`, camelCase, also the RPC bodies) and results |
-| `mutate.rs` | `mutate`: an ordered list of `MutateOp` (create, update with `set` / `add` / `remove`, delete) run as one all-or-nothing call over the `write.rs` functions; `ParentRef`, `Returns`, `PerspectiveMutateResult`, `MutateError` (the failing op's index and its `InstanceError`) |
+| `mutate.rs` | `mutate`: an ordered list of `MutateOp` (create, update with `set` / `add` / `remove`, delete) run with atomic graph writes over the `write.rs` functions; `ParentRef`, `Returns`, `PerspectiveMutateResult`, `MutateError` (the failing op's index and its `InstanceError`) |
 | `validate.rs` | `validate_properties` / `coerce_scalar`: types, cardinality, required, `sh:in`; `ValidationError` (typed: `ValidationProblem`, `Cardinality`, `allowedValues`) |
 | `error.rs` | `InstanceError` (tagged by `kind`, the RPC error's `data`), `WriteStep`, `CascadeStep` |
 | `mod.rs` | `PropView` over a `ModelShape`, class resolution, instance ids, `fetch_instance`, `check_setters`, `property_target`, the remove cascade, `Pending` |
@@ -60,7 +61,11 @@ Invariants:
   Links are compared in full (author, timestamp, target). Another writer that changed them
   meanwhile makes the call fail with `ConcurrentWrite` (409, retryable): two calls that set one
   single-valued property or relation cannot both commit, whether it had a value or not.
-- `mutate` applies all ops or none. Its own batch is discarded on failure. With a caller's
+- `mutate` applies all staged links or none. Shape call actions run immediately as the writer;
+  their language effects cannot be rolled back. Only a batch owned by the write core permits
+  them (`with_owned_call_batch`); caller-owned batches refuse them. A call constructor receives
+  all initial values and returns the minted URL as the instance id.
+  Its own batch is discarded on failure. With a caller's
   batch it works in a private fork of it (`fork_batch`: a copy, so its reads see the caller's
   work plus its own) and, when every op succeeded, merges what the fork changed into the
   caller's batch in one step under the batch store's write lock (`merge_batch`); on failure

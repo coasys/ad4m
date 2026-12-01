@@ -27,7 +27,7 @@ use super::{
 use crate::agent::AgentContext;
 use crate::mcp::shacl;
 use crate::perspectives::model_query::existence_predicates;
-use crate::perspectives::perspective_instance::PerspectiveInstance;
+use crate::perspectives::perspective_instance::{with_owned_call_batch, PerspectiveInstance};
 use crate::types::{Link, LinkExpression, LinkQuery, LinkStatus};
 use deno_core::anyhow::anyhow;
 use serde::{Deserialize, Serialize};
@@ -202,6 +202,13 @@ impl Batch {
         }
     }
 
+    async fn run<F: std::future::Future>(&self, write: F) -> F::Output {
+        match self {
+            Self::Own(id) => with_owned_call_batch(id.clone(), write).await,
+            Self::Caller(_) => write.await,
+        }
+    }
+
     fn id(&self) -> String {
         match self {
             Batch::Caller(id) | Batch::Own(id) => id.clone(),
@@ -234,7 +241,7 @@ impl Batch {
 }
 
 /// `BatchNotFound` unless `batch_id` is absent or names an open batch.
-async fn check_batch(
+pub(super) async fn check_batch(
     perspective: &PerspectiveInstance,
     batch_id: Option<&str>,
 ) -> Result<(), InstanceError> {
@@ -334,7 +341,11 @@ pub(crate) async fn create_with(
     // Normalize once: a bare caller-supplied id ("my-channel") becomes a literal URI here, and
     // this single value is used for the subject, the collection links AND the parent link —
     // otherwise they would target different nodes.
-    let base_uri = match params.base_uri.as_deref() {
+    let call_constructor = perspective
+        .has_call_constructor(&class_name)
+        .await
+        .map_err(|e| failed(&class_name, WriteStep::CreateSubject, e))?;
+    let mut base_uri = match params.base_uri.as_deref().filter(|_| !call_constructor) {
         Some(uri) if !uri.trim().is_empty() => link_target(uri.trim()),
         _ => generate_instance_uri(),
     };
@@ -351,7 +362,10 @@ pub(crate) async fn create_with(
     // (`commit_batch_if`, which `mutate` runs for its own batch) refuses it as `ConcurrentWrite`
     // when a create of the same id landed in between. A caller's batch commits elsewhere, so the
     // read only travels with it.
-    for predicate in existence_predicates(&shape) {
+    for predicate in existence_predicates(&shape)
+        .into_iter()
+        .filter(|_| !call_constructor)
+    {
         let query = LinkQuery {
             source: Some(base_uri.clone()),
             predicate: Some(predicate.to_string()),
@@ -382,10 +396,14 @@ pub(crate) async fn create_with(
     // found" and let the create land on top of an existing instance, merging its property
     // links.
     // An id this call removed or created as another class is not found again in the store.
-    let existing = match pending.lookup(&shape.target_class, &base_uri) {
-        Some(true) => Ok(Some(Value::Null)),
-        Some(false) => Ok(None),
-        None => fetch_instance(perspective, &class_name, &base_uri).await,
+    let existing = if call_constructor {
+        Ok(None)
+    } else {
+        match pending.lookup(&shape.target_class, &base_uri) {
+            Some(true) => Ok(Some(Value::Null)),
+            Some(false) => Ok(None),
+            None => fetch_instance(perspective, &class_name, &base_uri).await,
+        }
     };
     match existing {
         Ok(Some(_)) => {
@@ -404,11 +422,8 @@ pub(crate) async fn create_with(
         }
     }
 
-    // Resolve every collection predicate BEFORE creating the subject, so a bad collection name
-    // fails the whole call cleanly instead of leaving a live instance with partial collection
-    // membership. Collection links are written directly here, not through the collection's
-    // `adder` action, so the status has to be resolved from the property shape
-    // (`ad4m://local`) for each one.
+    // Resolve collection predicates before creating the subject. Collections without call
+    // writers use direct links, whose status comes from the property shape (`ad4m://local`).
     let mut collection_links: HashMap<String, (String, LinkStatus)> = HashMap::new();
     for (collection, _) in &validated.collections {
         let status =
@@ -427,24 +442,54 @@ pub(crate) async fn create_with(
         collection_links.insert(collection.clone(), (predicate, status));
     }
 
-    let initial_values = if validated.scalars.is_empty() {
-        None
-    } else {
-        Some(Value::Object(validated.scalars.clone()))
-    };
-
-    // One batch for the whole create — subject, collection links, and the parent link land
-    // atomically or not at all: no partially-constructed instance is ever observable, by peers
-    // or by a failed call's aftermath.
+    let mut initial_values = validated.scalars.clone();
+    let mut called_collections = std::collections::HashSet::new();
+    let mut call_adders = Vec::new();
+    for (name, members) in &validated.collections {
+        if call_constructor
+            || perspective
+                .has_call_action(&class_name, name, "ad4m://setter")
+                .await
+                .map_err(|e| failed(&class_name, WriteStep::CreateSubject, e))?
+        {
+            initial_values.insert(name.clone(), Value::Array(members.clone()));
+            called_collections.insert(name.clone());
+        } else if perspective
+            .has_call_action(&class_name, name, "ad4m://adder")
+            .await
+            .map_err(|e| failed(&class_name, WriteStep::CreateSubject, e))?
+        {
+            called_collections.insert(name.clone());
+            call_adders.push((class_name.clone(), name.clone(), members.clone()));
+        }
+    }
     let batch = Batch::open(perspective, params.batch_id).await?;
-    if let Err(e) = perspective
-        .create_subject_raw(
+    match batch
+        .run(perspective.create_subject_raw(
             subject_class(&class_name),
             base_uri.clone(),
-            initial_values,
+            Some(Value::Object(initial_values)),
             Some(batch.id()),
             agent,
-        )
+        ))
+        .await
+    {
+        Ok(Some(minted)) => base_uri = minted,
+        Ok(None) => {}
+        Err(e) => {
+            batch.abandon(perspective).await;
+            return Err(failed(&class_name, WriteStep::CreateSubject, e));
+        }
+    }
+
+    if let Err(e) = batch
+        .run(perspective.run_collection_calls(
+            call_adders,
+            "ad4m://adder",
+            &base_uri,
+            Some(&batch.id()),
+            agent,
+        ))
         .await
     {
         batch.abandon(perspective).await;
@@ -454,6 +499,13 @@ pub(crate) async fn create_with(
     // Collections: one link per item, same path as `add_to_collection`.
     let mut collections_set = Vec::with_capacity(validated.collections.len());
     for (collection, items) in &validated.collections {
+        if called_collections.contains(collection) {
+            collections_set.push(CollectionItems {
+                collection: collection.clone(),
+                items: items.iter().map(value_text).collect(),
+            });
+            continue;
+        }
         let (predicate, status) = collection_links[collection].clone();
         let mut added = Vec::with_capacity(items.len());
         let mut targets = Vec::with_capacity(items.len());
@@ -519,14 +571,14 @@ pub(crate) async fn create_with(
     let parent = params.parent.filter(|s| !s.trim().is_empty());
     if let Some(parent) = &parent {
         let parent_id = link_target(parent.trim());
-        if let Err(e) = perspective
-            .add_to_container(
+        if let Err(e) = batch
+            .run(perspective.add_to_container(
                 &parent_id,
                 &base_uri,
                 &pending.staged(&parent_id),
                 Some(batch.id()),
                 agent,
-            )
+            ))
             .await
         {
             batch.abandon(perspective).await;
@@ -625,15 +677,15 @@ pub(crate) async fn update_with(
     // (same reasoning as the per-class setters: without it a peer can observe the property as
     // unset in between).
     let batch = Batch::open(perspective, params.batch_id).await?;
-    if let Err(e) = perspective
-        .update_subject_staged(
+    if let Err(e) = batch
+        .run(perspective.update_subject_staged(
             subject_class(&class_name),
             stored,
             Value::Object(values.clone()),
             &staged,
             Some(batch.id()),
             agent,
-        )
+        ))
         .await
     {
         batch.abandon(perspective).await;
@@ -782,6 +834,32 @@ pub(crate) async fn add_to_collection_with(
     )
     .await?;
     check_batch(perspective, params.batch_id.as_deref()).await?;
+
+    if !super::calls::collection_calls(
+        perspective,
+        agent,
+        &[(
+            class_name.clone(),
+            collection.clone(),
+            vec![params.item_uri.clone()],
+        )],
+        &base_uri,
+        false,
+        params.batch_id.as_deref(),
+        pending,
+    )
+    .await?
+    .is_empty()
+    {
+        return Ok(CollectionItemAdded {
+            class_name,
+            base_uri,
+            collection,
+            item_uri: params.item_uri,
+            links_added: 0,
+            already_member: false,
+        });
+    }
 
     let predicate = shacl::resolve_property_predicate(perspective, &class_name, &collection)
         .await
@@ -1010,7 +1088,7 @@ pub async fn remove_from_collection(
 /// [`remove_from_collection`], with what the earlier ops of the same `mutate` call did.
 pub(crate) async fn remove_from_collection_with(
     perspective: &mut PerspectiveInstance,
-    _agent: &AgentContext,
+    agent: &AgentContext,
     params: InstanceRemoveFromCollection,
     pending: &Pending,
 ) -> Result<CollectionItemRemoved, InstanceError> {
@@ -1038,6 +1116,31 @@ pub(crate) async fn remove_from_collection_with(
     )
     .await?;
     check_batch(perspective, params.batch_id.as_deref()).await?;
+
+    if !super::calls::collection_calls(
+        perspective,
+        agent,
+        &[(
+            class_name.clone(),
+            collection.clone(),
+            vec![params.item_uri.clone()],
+        )],
+        &base_uri,
+        true,
+        params.batch_id.as_deref(),
+        pending,
+    )
+    .await?
+    .is_empty()
+    {
+        return Ok(CollectionItemRemoved {
+            class_name,
+            base_uri,
+            collection,
+            item_uri: params.item_uri,
+            links_removed: 0,
+        });
+    }
 
     let predicate = shacl::resolve_property_predicate(perspective, &class_name, &collection)
         .await

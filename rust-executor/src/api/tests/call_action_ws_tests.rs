@@ -1,6 +1,6 @@
 //! `perspective.mutate` on a class whose constructor is a `call`
 //! answers the URL the language minted, in `ids` (design §3.3). The call
-//! runs as the writer (#1775) and needs `expression:update`.
+//! runs as the writer and needs `expression:update`.
 
 use std::sync::Arc;
 
@@ -230,6 +230,7 @@ async fn mutate_calls_are_refused_in_a_callers_batch_before_any_call() {
 async fn mutate_set_add_remove_and_delete_call_as_the_writer() {
     let lang = load_mount_test_language().await;
     let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
+    shape["properties"][2]["datatype"] = json!("xsd:boolean");
     let update = shape["properties"][1]["setter"].clone();
     shape["properties"][4]["adder"] = update.clone();
     shape["properties"][4]["remover"] = update;

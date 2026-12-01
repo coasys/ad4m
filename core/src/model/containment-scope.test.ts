@@ -51,6 +51,7 @@ describe("create({ parent: { id } })", () => {
     const client: any = new Proxy({}, {
       get: (_t, key) => async (...args: any[]) => {
         calls.push([key, ...args]);
+        if (key === "mutate") return { ids: args[1].map((op: any) => op.id) };
         return true;
       },
     });

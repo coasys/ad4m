@@ -29,6 +29,7 @@
 // the caller to show), not a rare path to keep small.
 #![allow(clippy::result_large_err)]
 
+mod calls;
 pub mod error;
 pub mod mutate;
 pub mod validate;
@@ -306,6 +307,9 @@ pub(crate) async fn resolve_class(
     perspective: &PerspectiveInstance,
     class_name: &str,
 ) -> Result<(String, Arc<ModelShape>), InstanceError> {
+    if let Some(builtin) = super::model_query::builtin_classes::builtin(class_name) {
+        return Ok((class_name.to_string(), builtin.shape.clone()));
+    }
     if let Some(error) = ambiguous_class(perspective, class_name) {
         return Err(error);
     }

@@ -80,6 +80,7 @@ mod shapes;
 #[cfg(test)]
 pub(crate) use abstract_classes::faults::fail_next_index;
 pub use call_actions::with_interact_grant;
+pub(crate) use call_actions::with_owned_call_batch;
 pub use shapes::{RegisterResult, ShapeSummary};
 mod runner;
 #[cfg(test)]
@@ -6029,7 +6030,7 @@ impl PerspectiveInstance {
     /// Properties with no declared setter are skipped with a warning.
     ///
     /// The class-side half of a create, behind `instances::create`: it runs after that
-    /// function has validated the values. Call [`Self::create_subject`] instead.
+    /// function has validated the values. Call [`super::instances::create`] instead.
     pub(crate) async fn create_subject_raw(
         &mut self,
         subject_class: SubjectClassOption,
@@ -6248,7 +6249,7 @@ impl PerspectiveInstance {
     /// `create_subject_raw`. An empty/absent value set is a no-op.
     ///
     /// The class-side half of an update, behind `instances::update`: it runs after that
-    /// function has validated the values. Call [`Self::update_subject`] instead.
+    /// function has validated the values. Call [`super::instances::update`] instead.
     pub(crate) async fn update_subject_raw(
         &mut self,
         subject_class: SubjectClassOption,

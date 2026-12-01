@@ -33,6 +33,19 @@ tokio::task_local! {
     static CALLER_MAY_INTERACT: bool;
 }
 
+tokio::task_local! {
+    // Only the write core's own batch permits immediate language calls. A
+    // caller-owned batch must never make side effects before its commit.
+    static OWNED_CALL_BATCH: String;
+}
+
+pub(crate) async fn with_owned_call_batch<F: std::future::Future>(
+    batch: String,
+    write: F,
+) -> F::Output {
+    OWNED_CALL_BATCH.scope(batch, write).await
+}
+
 /// Runs `request` with `granted` as whether its caller holds
 /// `expression:update`, the capability `expression.interact` needs. A call
 /// action runs a language interaction, so it needs the same.
@@ -41,7 +54,7 @@ pub async fn with_interact_grant<F: std::future::Future>(granted: bool, request:
 }
 
 /// `Ok` if a write by `context` may run language calls. The call runs as
-/// the writer (#1775): whatever the language signs or writes during it is
+/// the writer: whatever the language signs or writes during it is
 /// the writer's, a managed user's own Holochain cell included. A request
 /// also needs `expression:update`, as `expression.interact` does.
 pub(crate) fn check_call_caller(_context: &AgentContext) -> Result<(), AnyError> {
@@ -143,6 +156,60 @@ pub(super) fn parse_call_result(result: Option<&str>) -> CallAnswer {
 }
 
 impl PerspectiveInstance {
+    pub(crate) async fn has_call_constructor(&self, class: &str) -> Result<bool, AnyError> {
+        Ok(self
+            .get_constructor_actions(class)
+            .await?
+            .iter()
+            .any(|c| c.action == Action::Call))
+    }
+
+    /// Whether a stored action list calls a language. Used by the validated
+    /// core before taking the direct collection-link path.
+    pub(crate) async fn has_call_action(
+        &self,
+        class: &str,
+        property: &str,
+        action: &str,
+    ) -> Result<bool, AnyError> {
+        Ok(self
+            .get_property_actions_from_shacl(class, property, action)
+            .await?
+            .is_some_and(|actions| actions.iter().any(|c| c.action == Action::Call)))
+    }
+
+    /// Group all collection calls of one operation, including the concrete
+    /// classes an abstract write reaches, before invoking any interaction.
+    pub(crate) async fn run_collection_calls(
+        &self,
+        targets: Vec<(String, String, Vec<Value>)>,
+        action: &str,
+        base: &str,
+        batch: Option<&str>,
+        agent: &AgentContext,
+    ) -> Result<(), AnyError> {
+        let mut groups = BTreeMap::new();
+        for (class, property, members) in targets {
+            let actions = self
+                .get_property_actions_from_shacl(&class, &property, action)
+                .await?
+                .unwrap_or_default();
+            let where_ = format!("{class}.{property}");
+            let (calls, _) = Self::partition_actions(actions, &where_)?;
+            if members.is_empty() {
+                continue;
+            }
+            for command in calls {
+                let mut values = Map::new();
+                values.insert(property.clone(), Value::Array(members.clone()));
+                Self::group_call(&mut groups, &command, Some(base), values, &where_)?;
+            }
+        }
+        let calls: Vec<_> = groups.into_values().map(CallGroup::into_run).collect();
+        self.run_call_actions(&calls, batch, agent).await?;
+        Ok(())
+    }
+
     /// Split `commands` into call actions and link actions. A list that
     /// contains a call must contain only calls — anything else would be a
     /// silently dropped write, so it is an error naming the list
@@ -276,7 +343,11 @@ impl PerspectiveInstance {
             return Ok(Vec::new());
         }
         check_call_caller(context)?;
-        if batch_id.is_some() {
+        if batch_id.is_some_and(|id| {
+            !OWNED_CALL_BATCH
+                .try_with(|owned| owned == id)
+                .unwrap_or(false)
+        }) {
             return Err(anyhow!("call actions cannot run inside a batch"));
         }
         let mut answers = Vec::with_capacity(calls.len());
@@ -306,7 +377,7 @@ impl PerspectiveInstance {
         run: &CallRun,
         context: &AgentContext,
     ) -> Result<CallAnswer, AnyError> {
-        // The call runs as the writer (#1775): what the language signs or
+        // The call runs as the writer: what the language signs or
         // writes during it (zome calls, its own links) is the writer's.
         let result = LanguageController::global_instance()
             .expression_interact(
