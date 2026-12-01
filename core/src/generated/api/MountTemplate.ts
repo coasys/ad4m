@@ -2,6 +2,7 @@
 
 /**
  * How a member makes the language on their own node without the language
- * language (design §3.4): a template source and its data.
+ * language: a template source and public metadata. Per-user secrets belong
+ * in local language settings, never in an entry.
  */
 export type MountTemplate = { source: string, data: Record<string, unknown>, };
