@@ -11,9 +11,16 @@ async fn one(
     op: MutateOp,
     batch: Option<String>,
 ) -> Result<mutate::Mutated, InstanceError> {
-    let mut results = mutate::mutate_validated(perspective, agent, vec![op], batch, false)
-        .await
-        .map_err(|error| error.error)?;
+    // Tool providers already nest several futures; keep the mutation frame on the heap.
+    let mut results = Box::pin(mutate::mutate_validated(
+        perspective,
+        agent,
+        vec![op],
+        batch,
+        false,
+    ))
+    .await
+    .map_err(|error| error.error)?;
     Ok(results.remove(0))
 }
 

@@ -18,7 +18,8 @@
 //! The functions here return typed results and a typed [`InstanceError`]; the callers write the
 //! text (MCP its tool strings, the RPC its error message and data).
 //!
-//! - [`write`]: create, update, remove, add to and remove from a collection
+//! - [`single`]: single-write adapters through mutate
+//! - [`write`]: validated staging primitives used by mutate
 //! - [`mutate`]: an ordered list of those writes as one all-or-nothing call
 //! - [`validate`]: SHACL-derived property validation
 //! - [`error`]: [`InstanceError`] and the step a store failure happened in
