@@ -31,7 +31,7 @@ function toAgent(data: AgentData | AgentWithIdentity | null): Agent | null {
  * A store of agents whose reads return `Agent` instances: IndexedDB keeps what structured clone
  * leaves, plain objects, so the perspective's and links' methods are rebuilt on every read.
  */
-function revivingAgents(store: PersistentCache<StoredEntry<Agent>>): PersistentCache<StoredEntry<Agent>> {
+function asAgentStore(store: PersistentCache<StoredEntry<Agent>>): PersistentCache<StoredEntry<Agent>> {
   return {
     get: async (key) => {
       const entry = await store.get(key);
@@ -133,7 +133,7 @@ export class AgentClient {
       options: () => ({
         loadMany: (dids) => this.#loadAgents(dids),
         maxBatch: MAX_DIDS_PER_CALL,
-        persistent: revivingAgents(this.#apiClient.mirror.persistent<StoredEntry<Agent>>('ad4m-agent-cache', 'agents')),
+        persistent: asAgentStore(this.#apiClient.mirror.persistent<StoredEntry<Agent>>('ad4m-agent-cache', 'agents')),
         persistentStale: true,
         maxAgeMs: () => AgentClient.REMOTE_AGENT_TTL_MS,
         limits: () => ({ entries: AgentClient.MAX_MEM_ENTRIES, bytes: AgentClient.MAX_MEM_BYTES }),
