@@ -284,17 +284,22 @@ const cases = [
     });
     const persp = await ad4mA.perspective.add('sync-a-sign-emit-pending');
     await persp.add(link('pending-sign'));
+    // Load before attach, unlike room 1: a creator attach before the load
+    // makes the link-language loop's first check fail its (unavailable on
+    // the web executor) install attempt, which marks the perspective
+    // LinkLanguageFailedToInstall — the later attach then sees no
+    // NeighbourhoodCreationInitiated and the publish push never runs. With
+    // the address already registered, the first check attaches at once.
+    await a.call('localLanguage.load', { address: room.language, bundleUrl: bundle.bundleUrl });
     await attach(a, persp.uuid, room, true);
     // The timeout bounds the background commit — not any RPC, all of which
-    // already answered: load → the attach loop's attach → the publish
-    // push's queue → the pending loop's debounce (1 s idle) → the sign-emit
+    // already answered: the attach loop's attach → the publish push's
+    // queue → the pending loop's debounce (1 s idle) → the sign-emit
     // perspectiveCommit (renewal + sign + emit under share_links_mutex) →
     // the routed emit's ingest.
-    const emitted = await withTimeout('the pending sign-emit commit', 45000, (async () => {
-      await a.call('localLanguage.load', { address: room.language, bundleUrl: bundle.bundleUrl });
-      return waitFor('the pending in-commit emit', async () =>
-        (await persp.get({ predicate: 'test://emit/in-commit' }))[0] ?? null, 30000);
-    })());
+    const emitted = await withTimeout('the pending sign-emit commit', 45000,
+      waitFor('the pending in-commit emit', async () =>
+        (await persp.get({ predicate: 'test://emit/in-commit' }))[0] ?? null, 30000));
     await verifyEmittedLink(emitted, didA);
     await a.call('localLanguage.unload', { address: room.language });
     return 'signed inside the pending commit under share_links_mutex, both verified';
