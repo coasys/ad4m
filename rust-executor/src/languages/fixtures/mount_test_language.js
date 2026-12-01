@@ -52,6 +52,7 @@ export function interactions(address) {
         const record = { title: p.title ?? null, done: p.done ?? false, tags: p.tags ?? [] };
         if (p.children !== undefined) record.children = p.children;
         records.set(id, record);
+        if (p.emptyAddress) return { address: "" };
         if (p.failAfterWrite) throw new Error("create failed after writing");
         // A result that is not a MountDelta: its changed entry has no class.
         if (p.malformed) return { address: id, changed: [{ address: id, data: records.get(id) }] };
@@ -192,4 +193,10 @@ export function mountSnapshot() {
 export async function expressionGet(address) {
   if (!records.has(address)) return null;
   return { author: "did:key:mount-test", timestamp: new Date(0).toISOString(), data: records.get(address), proof: { signature: "", key: "" } };
+}
+
+// Observable custom value resolution for mutation admission tests.
+export async function expressionCreate(content) {
+  calls.push({ address: "resolver", name: "resolve", params: content });
+  return "resolved";
 }

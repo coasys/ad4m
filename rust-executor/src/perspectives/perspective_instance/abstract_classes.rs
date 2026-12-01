@@ -385,6 +385,7 @@ impl PerspectiveInstance {
         base: &str,
         values: &Value,
         staged: &Staged,
+        batch_id: Option<&str>,
         context: &AgentContext,
     ) -> Result<AbstractWrite, AnyError> {
         let mut has_child = Vec::new();
@@ -435,6 +436,7 @@ impl PerspectiveInstance {
         let targets = self.write_targets(abstract_class, base, staged)?;
         let mut commands = Vec::new();
         let mut runs = Vec::new();
+        let mut link_plans = Vec::new();
         let mut call_groups: BTreeMap<(String, String), CallGroup> = BTreeMap::new();
         for (name, value) in values {
             let membership = memberships.contains(name.as_str());
@@ -500,34 +502,8 @@ impl PerspectiveInstance {
                         }
                     })
                     .collect();
-                if op != Op::Set {
-                    // A call adder or remover leaves no link actions: its
-                    // members are the call's payload, not values to resolve.
-                    if actions.is_empty() {
-                        continue;
-                    }
-                    for member in self.members(class, own, value, context).await? {
-                        commands.extend(actions.iter().map(|c| Command {
-                            target: Some(member.clone()),
-                            ..c.clone()
-                        }));
-                    }
-                    continue;
-                }
-                let (collection, setter): (Vec<_>, Vec<_>) = actions
-                    .into_iter()
-                    .partition(|c| c.action == Action::CollectionSetter);
-                if !setter.is_empty() {
-                    commands.extend(
-                        self.setter_commands(class, own, &setter, value, context)
-                            .await?,
-                    );
-                }
-                if !collection.is_empty() {
-                    runs.extend(
-                        self.collection_setter_runs(class, own, collection, value, context)
-                            .await?,
-                    );
+                if !actions.is_empty() {
+                    link_plans.push((class.clone(), own.to_string(), op, actions, value));
                 }
             }
             if !has_action {
@@ -537,6 +513,35 @@ impl PerspectiveInstance {
                     targets.join(", "),
                     op.what()
                 ));
+            }
+        }
+        if !call_groups.is_empty() {
+            Self::check_call_admission(batch_id, context)?;
+        }
+        for (class, own, op, actions, value) in link_plans {
+            if op != Op::Set {
+                for member in self.members(&class, &own, value, context).await? {
+                    commands.extend(actions.iter().map(|c| Command {
+                        target: Some(member.clone()),
+                        ..c.clone()
+                    }));
+                }
+                continue;
+            }
+            let (collection, setter): (Vec<_>, Vec<_>) = actions
+                .into_iter()
+                .partition(|c| c.action == Action::CollectionSetter);
+            if !setter.is_empty() {
+                commands.extend(
+                    self.setter_commands(&class, &own, &setter, value, context)
+                        .await?,
+                );
+            }
+            if !collection.is_empty() {
+                runs.extend(
+                    self.collection_setter_runs(&class, &own, collection, value, context)
+                        .await?,
+                );
             }
         }
         for command in has_child {
@@ -749,7 +754,7 @@ impl PerspectiveInstance {
         context: &AgentContext,
     ) -> Result<(), AnyError> {
         let mut commands: Vec<Command> = Vec::new();
-        let mut call_groups: BTreeMap<(String, String), CallGroup> = BTreeMap::new();
+        let mut calls = Vec::new();
         for class in &classes {
             let destructor = match self
                 .get_shape_actions_from_shacl(class, "ad4m://destructor")
@@ -796,13 +801,10 @@ impl PerspectiveInstance {
             let (call_commands, link_commands) = Self::partition_actions(destructor, &where_)?;
             for command in &call_commands {
                 // Only its own `target` params: there are no values.
-                Self::group_call(
-                    &mut call_groups,
-                    command,
-                    Some(&base),
-                    serde_json::Map::new(),
-                    &where_,
-                )?;
+                let call = Self::call_run(command, Some(&base), serde_json::Map::new(), &where_)?;
+                if !calls.contains(&call) {
+                    calls.push(call);
+                }
             }
             for command in link_commands {
                 if !commands.contains(&command) {
@@ -810,7 +812,6 @@ impl PerspectiveInstance {
                 }
             }
         }
-        let calls: Vec<CallRun> = call_groups.into_values().map(CallGroup::into_run).collect();
         self.run_call_actions(&calls, batch_id.as_deref(), context)
             .await?;
         if commands.is_empty() {
@@ -857,7 +858,14 @@ impl PerspectiveInstance {
     ) -> Result<(), AnyError> {
         let value = serde_json::json!({ "children": { "action": "adder", "value": [child] } });
         let write = self
-            .update_through_abstract(CONTAINER_URI, parent, &value, staged, context)
+            .update_through_abstract(
+                CONTAINER_URI,
+                parent,
+                &value,
+                staged,
+                batch_id.as_deref(),
+                context,
+            )
             .await?;
         self.run_call_actions(&write.calls, batch_id.as_deref(), context)
             .await?;

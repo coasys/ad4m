@@ -544,7 +544,8 @@ impl Ad4mMcpHandler {
         )
         .await
         {
-            Ok(_) => {
+            Ok(created) => {
+                let expression_address = created.base_uri;
                 // If parent is provided, add as child
                 if let Some(parent_addr) = parent {
                     let parent_encoded = Self::wrap_bare_as_literal(&parent_addr);

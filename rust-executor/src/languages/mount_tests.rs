@@ -289,3 +289,21 @@ fn the_bootstrap_copies_the_mount_exports() {
         );
     }
 }
+
+/// A language whose `expressionCreate` counts its calls; `count` on its
+/// `project` address reads the count back.
+pub(crate) async fn load_counting_resolve_language() -> String {
+    let source = format!(
+        "export const name = \"counting-resolve\";\n\
+         let count = 0;\n\
+         export async function init() {{}}\n\
+         export function isPublic() {{ return false; }}\n\
+         export async function expressionCreate(content) {{ count++; return \"counted://\" + count; }}\n\
+         export function interactions(a) {{ return a === \"project\" ? [{{ name: \"count\", label: \"count\", parameters: [], execute: async () => count }}] : []; }}\n\
+         // instance {}\n",
+        uuid::Uuid::new_v4()
+    );
+    let controller = crate::languages::LanguageController::global_instance();
+    let (_, path) = controller.save_language_bundle(&source, None).unwrap();
+    controller.load_language(path, false).await.unwrap()
+}

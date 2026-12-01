@@ -6076,6 +6076,7 @@ impl PerspectiveInstance {
             //log::info!("🎯 CREATE SUBJECT: Processing initial values...");
 
             if let serde_json::Value::Object(obj) = obj {
+                let mut link_setters = Vec::new();
                 for (prop, value) in obj.iter() {
                     //let prop_start = std::time::Instant::now();
                     if let Some(setter_commands) =
@@ -6098,93 +6099,7 @@ impl PerspectiveInstance {
                                 &where_,
                             )?;
                         }
-                        let (collection, setter_commands): (Vec<_>, Vec<_>) = setter_commands
-                            .into_iter()
-                            .partition(|c| c.action == Action::CollectionSetter);
-                        if !collection.is_empty() {
-                            collection_runs.extend(
-                                self.collection_setter_runs(
-                                    &class_name,
-                                    prop,
-                                    collection,
-                                    value,
-                                    context,
-                                )
-                                .await?,
-                            );
-                        }
-                        if setter_commands.is_empty() {
-                            continue;
-                        }
-                        // An array value on a collection whose setter actions are all
-                        // `addLink` is a collection write: one setter execution per
-                        // element, accumulating N links. Everywhere else an array
-                        // stays a single `literal:json:` value (a scalar property may
-                        // legitimately hold a JSON blob): expanding over a
-                        // `setSingleTarget` setter would run last-element-wins and
-                        // silently drop the rest, and over an `addLink` setter of a
-                        // single-valued property it would write more than one value.
-                        let expand_collection = matches!(value, serde_json::Value::Array(_))
-                            && self
-                                .get_shape(&class_name)?
-                                .properties
-                                .iter()
-                                .any(|p| p.name == *prop && p.is_collection)
-                            && setter_commands.iter().all(|c| c.action == Action::AddLink);
-                        let elements: Vec<serde_json::Value> = match (expand_collection, value) {
-                            (true, serde_json::Value::Array(items)) => items.clone(),
-                            _ => vec![value.clone()],
-                        };
-
-                        for (idx, element) in elements.iter().enumerate() {
-                            let target_value = self
-                                .resolve_property_value(&class_name, prop, element, context)
-                                .await?;
-
-                            //log::info!("🎯 CREATE SUBJECT: Property '{}' setter resolved in {:?}",
-                            //    prop, prop_start.elapsed());
-
-                            // Compare predicates between setter and constructor commands.
-                            // Only the first element may overwrite a constructor
-                            // placeholder; every further collection element must append,
-                            // or they would all collapse onto the same command.
-                            for setter_cmd in setter_commands.iter() {
-                                let mut overwritten = false;
-                                if idx == 0 {
-                                    if let Some(setter_pred) = &setter_cmd.predicate {
-                                        for cmd in commands.iter_mut() {
-                                            if let Some(pred) = &cmd.predicate {
-                                                if pred == setter_pred {
-                                                    cmd.target = Some(target_value.clone());
-                                                    // The constructor command survives this
-                                                    // merge, only its target is replaced — so
-                                                    // without carrying the setter's `local`
-                                                    // across, a property whose setter writes
-                                                    // Local links would be written Shared at
-                                                    // creation and Local on every later
-                                                    // update: the same property with two
-                                                    // different statuses depending on when it
-                                                    // was written. The setter is the
-                                                    // authority for how its own predicate is
-                                                    // stored.
-                                                    if setter_cmd.local.is_some() {
-                                                        cmd.local = setter_cmd.local;
-                                                    }
-                                                    overwritten = true;
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if !overwritten {
-                                    commands.push(Command {
-                                        target: Some(target_value.clone()),
-                                        ..setter_cmd.clone()
-                                    });
-                                }
-                            }
-                        }
+                        link_setters.push((prop, setter_commands, value));
                     } else {
                         /*
                            A value was supplied for a property with no `ad4m://setter`, and until now
@@ -6206,6 +6121,98 @@ impl PerspectiveInstance {
                             class_name,
                             prop
                         );
+                    }
+                }
+                if !call_groups.is_empty() {
+                    Self::check_call_admission(batch_id.as_deref(), context)?;
+                }
+                for (prop, setter_commands, value) in link_setters {
+                    let (collection, setter_commands): (Vec<_>, Vec<_>) = setter_commands
+                        .into_iter()
+                        .partition(|c| c.action == Action::CollectionSetter);
+                    if !collection.is_empty() {
+                        collection_runs.extend(
+                            self.collection_setter_runs(
+                                &class_name,
+                                prop,
+                                collection,
+                                value,
+                                context,
+                            )
+                            .await?,
+                        );
+                    }
+                    if setter_commands.is_empty() {
+                        continue;
+                    }
+                    // An array value on a collection whose setter actions are all
+                    // `addLink` is a collection write: one setter execution per
+                    // element, accumulating N links. Everywhere else an array
+                    // stays a single `literal:json:` value (a scalar property may
+                    // legitimately hold a JSON blob): expanding over a
+                    // `setSingleTarget` setter would run last-element-wins and
+                    // silently drop the rest, and over an `addLink` setter of a
+                    // single-valued property it would write more than one value.
+                    let expand_collection = matches!(value, serde_json::Value::Array(_))
+                        && self
+                            .get_shape(&class_name)?
+                            .properties
+                            .iter()
+                            .any(|p| p.name == *prop && p.is_collection)
+                        && setter_commands.iter().all(|c| c.action == Action::AddLink);
+                    let elements: Vec<serde_json::Value> = match (expand_collection, value) {
+                        (true, serde_json::Value::Array(items)) => items.clone(),
+                        _ => vec![value.clone()],
+                    };
+
+                    for (idx, element) in elements.iter().enumerate() {
+                        let target_value = self
+                            .resolve_property_value(&class_name, prop, element, context)
+                            .await?;
+
+                        //log::info!("🎯 CREATE SUBJECT: Property '{}' setter resolved in {:?}",
+                        //    prop, prop_start.elapsed());
+
+                        // Compare predicates between setter and constructor commands.
+                        // Only the first element may overwrite a constructor
+                        // placeholder; every further collection element must append,
+                        // or they would all collapse onto the same command.
+                        for setter_cmd in setter_commands.iter() {
+                            let mut overwritten = false;
+                            if idx == 0 {
+                                if let Some(setter_pred) = &setter_cmd.predicate {
+                                    for cmd in commands.iter_mut() {
+                                        if let Some(pred) = &cmd.predicate {
+                                            if pred == setter_pred {
+                                                cmd.target = Some(target_value.clone());
+                                                // The constructor command survives this
+                                                // merge, only its target is replaced — so
+                                                // without carrying the setter's `local`
+                                                // across, a property whose setter writes
+                                                // Local links would be written Shared at
+                                                // creation and Local on every later
+                                                // update: the same property with two
+                                                // different statuses depending on when it
+                                                // was written. The setter is the
+                                                // authority for how its own predicate is
+                                                // stored.
+                                                if setter_cmd.local.is_some() {
+                                                    cmd.local = setter_cmd.local;
+                                                }
+                                                overwritten = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !overwritten {
+                                commands.push(Command {
+                                    target: Some(target_value.clone()),
+                                    ..setter_cmd.clone()
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -6290,7 +6297,14 @@ impl PerspectiveInstance {
         // reads writes the value with its own setter.
         if self.is_abstract_class(&class_name)? {
             let write = self
-                .update_through_abstract(&class_name, &expression_address, &values, staged, context)
+                .update_through_abstract(
+                    &class_name,
+                    &expression_address,
+                    &values,
+                    staged,
+                    batch_id.as_deref(),
+                    context,
+                )
                 .await?;
             // Its calls run before the link runs, outside any batch.
             self.run_call_actions(&write.calls, batch_id.as_deref(), context)

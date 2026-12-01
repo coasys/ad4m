@@ -4,6 +4,7 @@
 //! address records every call it served, which these tests read back.
 
 use super::*;
+use crate::languages::mount_tests::load_counting_resolve_language;
 use crate::languages::mount_tests::{interact, load_mount_test_language, mount_thing_shape};
 use serde_json::{json, Value};
 
@@ -638,24 +639,6 @@ async fn abstract_update_groups_by_concrete_name() {
     let updates: Vec<&Value> = calls.iter().filter(|c| c["name"] == "update").collect();
     assert_eq!(updates.len(), 1, "one grouped update: {calls:?}");
     assert_eq!(updates[0]["params"], json!({"title": "z"}));
-}
-
-/// A language whose `expressionCreate` counts its calls; `count` on its
-/// `project` address reads the count back.
-async fn load_counting_resolve_language() -> String {
-    let source = format!(
-        "export const name = \"counting-resolve\";\n\
-         let count = 0;\n\
-         export async function init() {{}}\n\
-         export function isPublic() {{ return false; }}\n\
-         export async function expressionCreate(content) {{ count++; return \"counted://\" + count; }}\n\
-         export function interactions(a) {{ return a === \"project\" ? [{{ name: \"count\", label: \"count\", parameters: [], execute: async () => count }}] : []; }}\n\
-         // instance {}\n",
-        uuid::Uuid::new_v4()
-    );
-    let controller = crate::languages::LanguageController::global_instance();
-    let (_, path) = controller.save_language_bundle(&source, None).unwrap();
-    controller.load_language(path, false).await.unwrap()
 }
 
 #[tokio::test]

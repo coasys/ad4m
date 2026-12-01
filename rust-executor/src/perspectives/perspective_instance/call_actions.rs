@@ -134,7 +134,7 @@ pub(crate) fn check_call_caller(_context: &AgentContext) -> Result<(), AnyError>
 
 /// One language call a write makes: the interaction `name` on the
 /// expression URL `source` with the merged JSON object `params`.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct CallRun {
     constructor: bool,
     pub(super) source: String,
@@ -379,7 +379,7 @@ impl PerspectiveInstance {
     /// ("this" → the instance URL `instance`, an error when there is none
     /// yet), the interaction name from `predicate`, the fixed `target`
     /// params with `values` merged over them.
-    fn call_run(
+    pub(super) fn call_run(
         command: &Command,
         instance: Option<&str>,
         values: Map<String, Value>,
@@ -389,7 +389,7 @@ impl PerspectiveInstance {
         let mut params = Self::call_target_object(command.target.as_deref(), where_)?;
         params.extend(values);
         Ok(CallRun {
-            constructor: true,
+            constructor: false,
             source,
             name,
             params,
@@ -428,6 +428,23 @@ impl PerspectiveInstance {
         Ok(())
     }
 
+    /// Refuse a call-bearing write before resolving any link values: custom
+    /// resolvers create expressions and cannot undo them when admission fails.
+    pub(super) fn check_call_admission(
+        batch_id: Option<&str>,
+        context: &AgentContext,
+    ) -> Result<(), AnyError> {
+        check_call_caller(context)?;
+        if batch_id.is_some_and(|id| {
+            !OWNED_CALL_BATCH
+                .try_with(|owned| owned == id)
+                .unwrap_or(false)
+        }) {
+            return Err(anyhow!("call actions cannot run inside a batch"));
+        }
+        Ok(())
+    }
+
     /// Run `calls` in order and hand each returned `MountDelta` to
     /// `apply_call_delta`. A caller batch is refused before the first
     /// call: a language call cannot be rolled back with the batch's
@@ -441,14 +458,7 @@ impl PerspectiveInstance {
         if calls.is_empty() {
             return Ok(Vec::new());
         }
-        check_call_caller(context)?;
-        if batch_id.is_some_and(|id| {
-            !OWNED_CALL_BATCH
-                .try_with(|owned| owned == id)
-                .unwrap_or(false)
-        }) {
-            return Err(anyhow!("call actions cannot run inside a batch"));
-        }
+        Self::check_call_admission(batch_id, context)?;
         if calls.iter().all(|run| !run.constructor)
             && DEFERRED_CALLS
                 .try_with(|pending| pending.borrow_mut().extend_from_slice(calls))
@@ -510,7 +520,12 @@ impl PerspectiveInstance {
             .map_err(|e| anyhow!("{e}"))?;
         let answer = parse_call_result(result.as_deref());
         if run.constructor {
-            if let Some(address) = &answer.delta.address {
+            if let Some(address) = answer
+                .delta
+                .address
+                .as_ref()
+                .filter(|a| !a.trim().is_empty())
+            {
                 if let Ok((scheme, _)) = LanguageController::parse_expr_url(&run.source) {
                     let _ = CALL_EFFECTS.try_with(|effects| {
                         effects
@@ -585,7 +600,9 @@ impl PerspectiveInstance {
         let mut calls = Vec::with_capacity(call_commands.len());
         for command in &call_commands {
             // A constructor has no instance for `source: "this"` to mean.
-            calls.push(Self::call_run(command, None, values.clone(), &where_)?);
+            let mut call = Self::call_run(command, None, values.clone(), &where_)?;
+            call.constructor = true;
+            calls.push(call);
         }
         let answers = self
             .run_call_actions(&calls, batch_id.as_deref(), context)
@@ -602,6 +619,11 @@ impl PerspectiveInstance {
                 None => anyhow!("create returned no address"),
             });
         };
+        if address.trim().is_empty() {
+            return Err(anyhow!(
+                "{where_}: create returned an empty address; the record may exist, do not retry"
+            ));
+        }
         let (scheme, _) =
             LanguageController::parse_expr_url(&calls[0].source).map_err(|e| anyhow!("{e}"))?;
         Ok(Some(format!("{scheme}://{address}")))
