@@ -310,6 +310,7 @@ impl PerspectiveInstance {
         }
         self.install_mount_shapes(lang_address, purpose, &shapes, caller)
             .await
+            .map(|_| ())
     }
 
     /// `mount`'s work for the mount `generation` names (design §2.5).
@@ -336,13 +337,21 @@ impl PerspectiveInstance {
         slot.observed_shapes_version = Some(shapes.version.clone());
         // From here the mount is in force: the entry is written.
         // Signed by the caller; the language is read as the owner.
-        self.install_mount_shapes(lang_address, purpose, &shapes, caller)
+        let entry = self
+            .install_mount_shapes(lang_address, purpose, &shapes, caller)
             .await?;
+        slot.entry_revision = Some(entry.hash.clone());
         match self
             .write_first_snapshot(lang_address, &mut slot, &snapshot.entries, seq)
             .await
         {
             Ok(needs_sync) => {
+                if !self.mount_entry_is_current(&entry).await? {
+                    self.mount_lifecycles.enter(&mut slot, MountPhase::Inactive);
+                    unregister_mount(lang_address, &self.uuid);
+                    self.remove_written_under(lang_address).await?;
+                    return Err(anyhow!("mount entry changed during activation"));
+                }
                 drop(slot);
                 if needs_sync {
                     self.sync_mount(lang_address).await?;
@@ -474,7 +483,7 @@ impl PerspectiveInstance {
         self.register_shapes_with(Vec::new(), extra, &classes, caller)
             .await?;
         if let Some(lang) = language {
-            self.deactivate(&lang).await?;
+            self.deactivate_if_obsolete(&lang).await?;
         }
         Ok(())
     }
@@ -1220,7 +1229,7 @@ impl PerspectiveInstance {
         purpose: &str,
         shapes: &MountShapes,
         context: &AgentContext,
-    ) -> Result<(), AnyError> {
+    ) -> Result<EntryLink, AnyError> {
         let parsed = parse_mount_shapes(lang_address, shapes)?;
         let classes: Vec<String> = parsed.iter().map(|s| s.target_class.clone()).collect();
         let entry = SharedMount::mount(
@@ -1255,7 +1264,12 @@ impl PerspectiveInstance {
         self.register_shapes_holding_sdna_lock(parsed, extra, &dropped, context)
             .await?;
         drop(sdna_changing);
-        Ok(())
+        self.purposes_in_force()
+            .await?
+            .get(purpose)
+            .and_then(|p| p.entry.clone())
+            .filter(|current| current.entry == entry)
+            .ok_or_else(|| anyhow!("mount entry is no longer in force"))
     }
 
     /// Every record link the mount wrote under `<lang>://`, read through the

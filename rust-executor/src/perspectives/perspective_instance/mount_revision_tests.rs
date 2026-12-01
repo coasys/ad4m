@@ -133,7 +133,9 @@ async fn remote_unmount_during_local_first_mirror_write_wins() {
     let run = tokio::spawn(async move { mounting.mount_purpose_by(&l, Some("tasks"), &ctx).await });
     gate.arrived().await;
     let empty = SharedMount::empty("tasks").to_link().unwrap();
-    let mut link = LinkExpression::from(TestSigner::generate().sign(empty));
+    let mut link = LinkExpression::from(
+        TestSigner::generate().sign_at(empty, chrono::Utc::now() + chrono::Duration::seconds(1)),
+    );
     link.status = Some(LinkStatus::Shared);
     p.persist_remote_diff(crate::types::PerspectiveDiff::from_additions(vec![link]))
         .unwrap();
