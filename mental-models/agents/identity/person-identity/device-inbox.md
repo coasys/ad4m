@@ -25,7 +25,7 @@ sender                              identity store                    device
 | joined `<scid>/<keyId>`, for a device key valid at the head without the bot mark | the current master key | a signed request of that key | after 30 days, when that key is revoked, or when a `rotate` replaces the master key that wrote it |
 
 3. A pre-join inbox holds at most 2 messages per writing identity, and one offer backs at most 2 messages. A joined inbox holds at most 16. A sealed message is at most 8 KiB.
-4. A list request deletes nothing. It can wait for a message (`?wait=`).
+4. A list request deletes nothing. It can wait for a message (`?wait=`). It returns one page of at most 4 MiB, by a rising `seq`; the device continues with `?after=<last seq>` until a page is empty.
 5. The device opens a message (`open`) and checks it against its replayed log (`check_payload`). The result is `ClaimOffer`, `KeepMaster`, or `Stale` for a master key that is not the current one.
 
 </details>

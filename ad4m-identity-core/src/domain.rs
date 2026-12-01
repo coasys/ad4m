@@ -194,18 +194,36 @@ pub fn check_domain(name: &str, scheme: Scheme) -> Result<(), DomainError> {
 pub fn signing_bytes<T: Serialize>(domain: &str, value: &T) -> Result<Vec<u8>, DomainError> {
     check_domain(domain, Scheme::DomainField)?;
     let mut value = serde_json::to_value(value).map_err(|e| CanonError::Serde(e.to_string()))?;
+    let out = canonical_with_domain(domain, &mut value);
+    wipe_value(&mut value);
+    out
+}
+
+fn canonical_with_domain(domain: &str, value: &mut Value) -> Result<Vec<u8>, DomainError> {
     let map = value.as_object_mut().ok_or(DomainError::NotObject)?;
     if map.contains_key("domain") {
         return Err(DomainError::DomainMember);
     }
     map.insert("domain".into(), Value::String(domain.to_string()));
-    Ok(canonical_json(&value)?.into_bytes())
+    Ok(canonical_json(value)?.into_bytes())
+}
+
+/// Overwrites every string of `value` with zeros, in place: a JSON value that held a secret
+/// (a master key in an inbox payload) does not leave it in freed memory. Object keys stay.
+pub(crate) fn wipe_value(value: &mut Value) {
+    use zeroize::Zeroize;
+    match value {
+        Value::String(s) => s.zeroize(),
+        Value::Array(items) => items.iter_mut().for_each(wipe_value),
+        Value::Object(map) => map.values_mut().for_each(wipe_value),
+        _ => {}
+    }
 }
 
 /// True when `signature` is `key`'s Ed25519 signature (strict) of [`signing_bytes`]`(domain, value)`.
 /// False for every domain [`signing_bytes`] refuses.
 pub fn verify_signed<T: Serialize>(domain: &str, value: &T, key: &str, signature: &[u8]) -> bool {
-    let Ok(bytes) = signing_bytes(domain, value) else {
+    let Ok(bytes) = signing_bytes(domain, value).map(zeroize::Zeroizing::new) else {
         return false;
     };
     let Some(key) = decode_ed25519_multikey(key) else {
@@ -264,5 +282,20 @@ impl HeadStatement<'_> {
             return false;
         };
         verify_signed(HEAD_DOMAIN, self, key, &sig)
+    }
+}
+
+#[cfg(test)]
+mod wipe_tests {
+    use super::*;
+
+    #[test]
+    fn wiping_a_value_zeroes_every_string_and_keeps_the_shape() {
+        let mut value = serde_json::json!({"a": "secret", "b": ["x", {"c": "yy"}], "n": 5});
+        wipe_value(&mut value);
+        assert_eq!(
+            value,
+            serde_json::json!({"a": "", "b": ["", {"c": ""}], "n": 5})
+        );
     }
 }

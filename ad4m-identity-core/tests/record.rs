@@ -131,12 +131,43 @@ fn a_revoked_device_cannot_open_the_next_version() {
     );
 }
 
+/// The record key `wrap` holds for `secret`, opened here with HPKE directly.
+fn record_key(log: &Log, wrap: &str, secret: &X25519Secret) -> Vec<u8> {
+    use base64::Engine;
+    use hpke::{aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256};
+    use hpke::{Deserializable, Kem, OpModeR};
+    type Kx = X25519HkdfSha256;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(wrap)
+        .unwrap();
+    let (enc, ciphertext) = bytes.split_at(32);
+    let key = <Kx as Kem>::PrivateKey::from_bytes(&secret.to_bytes()).unwrap();
+    let enc = <Kx as Kem>::EncappedKey::from_bytes(enc).unwrap();
+    hpke::single_shot_open::<ChaCha20Poly1305, HkdfSha256, Kx>(
+        &OpModeR::Base,
+        &key,
+        &enc,
+        &wrap_info(&scid(log)),
+        ciphertext,
+        &[],
+    )
+    .unwrap()
+}
+
 #[test]
 fn every_version_has_a_fresh_record_key_and_nonce() {
     let log = devices_log();
     let (a, b) = (sealed(&log, 1, false), sealed(&log, 2, false));
     assert_ne!(a.nonce, b.nonce);
     assert_ne!(a.wrapped["d1"], b.wrapped["d1"]);
+    let (ka, kb) = (
+        record_key(&log, &a.wrapped["d1"], &enc_secret(1)),
+        record_key(&log, &b.wrapped["d1"], &enc_secret(1)),
+    );
+    assert_eq!(ka.len(), RECORD_KEY_LEN);
+    assert_ne!(ka, kb);
+    // One version wraps one record key to every reader.
+    assert_eq!(ka, record_key(&log, &a.wrapped["d2"], &enc_secret(2)));
 }
 
 #[test]
@@ -301,6 +332,252 @@ fn the_store_refuses_a_malformed_record() {
         check_sealed(&bad, &log.chain),
         Err(RecordError::Malformed(_))
     ));
+}
+
+#[test]
+fn the_store_refuses_a_ciphertext_or_wrap_a_reader_cannot_decode() {
+    use base64::Engine;
+    let log = devices_log();
+    let good = sealed(&log, 1, true);
+    let b64 = |n: usize| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(vec![7u8; n]);
+    let refused = |edit: &dyn Fn(&mut SealedRecord)| {
+        let mut bad = good.clone();
+        edit(&mut bad);
+        resign(&mut bad, &log, &dev(1));
+        assert!(
+            matches!(
+                check_sealed(&bad, &log.chain),
+                Err(RecordError::Malformed(_))
+            ),
+            "{bad:?}"
+        );
+    };
+    // One symbol is in the alphabet and decodes to nothing.
+    refused(&|s| s.ciphertext = "A".into());
+    refused(&|s| s.wrapped.insert("d1".into(), "A".into()).map(drop).unwrap());
+    refused(&|s| {
+        s.wrapped
+            .insert("recovery".into(), "A".into())
+            .map(drop)
+            .unwrap()
+    });
+    // Decodable, but not the length of a seal.
+    refused(&|s| s.ciphertext = b64(16));
+    refused(&|s| s.wrapped.insert("d2".into(), b64(79)).map(drop).unwrap());
+    refused(&|s| s.wrapped.insert("d2".into(), b64(81)).map(drop).unwrap());
+    // A well-formed ciphertext and wraps of the right lengths pass, though the store cannot open
+    // them.
+    let mut fine = good.clone();
+    fine.ciphertext = b64(17);
+    fine.wrapped.insert("d2".into(), b64(80));
+    resign(&mut fine, &log, &dev(1));
+    assert_eq!(
+        check_sealed(&fine, &log.chain),
+        Ok(Writer::Device("d1".into()))
+    );
+}
+
+#[test]
+fn a_record_with_no_reader_is_refused_and_a_recovery_only_one_is_not() {
+    let mut log = Log::new();
+    log.revoke(&["d1"]);
+    let master_key = master(log.n);
+    let seal_as_master = |recovery: Option<Recovery>| {
+        seal_record(
+            &log.chain,
+            1,
+            &record_fixture(),
+            recovery,
+            &master_key,
+            &mut TestRng::new("no reader"),
+        )
+    };
+    // No standing device and no recovery key: nobody could open it.
+    assert!(matches!(seal_as_master(None), Err(RecordError::Wrapped(_))));
+    // The same envelope with the master's attested recovery key opens with it.
+    let recovery = attest(&log, &x25519_multikey_of(&recovery_secret_fixture()));
+    let only = seal_as_master(Some(recovery)).unwrap();
+    let entries: Vec<&str> = only.wrapped.keys().map(String::as_str).collect();
+    assert_eq!(entries, [RECOVERY_ENTRY]);
+    assert_eq!(
+        check_sealed(&only, &log.chain),
+        Ok(Writer::Master("m0".into()))
+    );
+    assert_eq!(
+        open(
+            &only,
+            &log.chain,
+            RECOVERY_ENTRY,
+            &recovery_secret_fixture()
+        ),
+        Ok(record_fixture())
+    );
+    // The store refuses the envelope that drops it: signed, and wrapped to no one.
+    let mut empty = only.clone();
+    empty.wrapped.clear();
+    empty.recovery_key = None;
+    empty.recovery_attestation = None;
+    resign(&mut empty, &log, &master_key);
+    assert!(matches!(
+        check_sealed(&empty, &log.chain),
+        Err(RecordError::Wrapped(_))
+    ));
+}
+
+#[test]
+fn a_log_admits_one_standing_key_per_enc() {
+    let mut log = devices_log();
+    for (n, life) in [(4, KeyLife::Standing), (4, bot(&["read"], 1_900_000_000))] {
+        let mut key = sealable_device(n, life);
+        key.enc = x25519_multikey_of(&enc_secret(1));
+        let mut event =
+            ad4m_identity_core::build::add_unsigned(&log.chain, key, "offer-1", "z3coSig").unwrap();
+        let id = log.chain.state().current_master().unwrap().id.clone();
+        sign(&mut event, &id, &master(log.n));
+        assert_eq!(
+            log.try_push(&event).unwrap_err(),
+            ad4m_hash_chain::ChainError::Policy(ad4m_identity_core::FoldError::DuplicateKey(
+                x25519_multikey_of(&enc_secret(1))
+            ))
+        );
+    }
+    // A fresh enc key is admitted.
+    log.add_key(sealable_device(4, KeyLife::Standing));
+    // Once `d1` has ended, a new key may hold its enc: the same holder, linked again.
+    log.unlink("d1");
+    let mut again = sealable_device(5, KeyLife::Standing);
+    again.enc = x25519_multikey_of(&enc_secret(1));
+    log.add_key(again);
+}
+
+#[test]
+fn a_small_order_enc_or_recovery_key_is_refused_wherever_a_record_would_be_wrapped_to_it() {
+    use ad4m_identity_core::{encode_x25519_multikey, is_usable_x25519_multikey};
+    // The all-zero point and the order-8 point give every sender one shared secret.
+    let mut order_eight = [0u8; 32];
+    order_eight[0] = 1;
+    let weak = [
+        encode_x25519_multikey(&[0u8; 32]),
+        encode_x25519_multikey(&order_eight),
+    ];
+    assert!(is_usable_x25519_multikey(&x25519_multikey_of(&enc_secret(
+        1
+    ))));
+    let log = devices_log();
+    for enc in &weak {
+        assert!(!is_usable_x25519_multikey(enc));
+        // The log does not admit a device key with it.
+        let mut key = sealable_device(4, KeyLife::Standing);
+        key.enc = enc.clone();
+        let mut event =
+            ad4m_identity_core::build::add_unsigned(&log.chain, key, "offer-1", "z3coSig").unwrap();
+        let id = log.chain.state().current_master().unwrap().id.clone();
+        sign(&mut event, &id, &master(log.n));
+        assert_eq!(
+            log.try_push(&event).unwrap_err(),
+            ad4m_hash_chain::ChainError::Policy(ad4m_identity_core::FoldError::UnsupportedKeyType)
+        );
+        // The master does not attest it as the recovery key.
+        assert!(matches!(
+            attest_recovery_key(&log.chain, enc.clone(), &master(log.n)),
+            Err(RecordError::Malformed(_))
+        ));
+    }
+}
+
+#[test]
+fn a_record_too_large_for_a_store_is_refused_at_sealing_with_its_size() {
+    let log = Log::new();
+    let mut record = record_fixture();
+    record.devices.get_mut("d1").unwrap().name = "x".repeat(70_000);
+    let err = seal_record(
+        &log.chain,
+        1,
+        &record,
+        None,
+        &dev(1),
+        &mut TestRng::new("too large"),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, RecordError::TooLarge { size, .. } if size > ad4m_identity_core::EVENT_MAX_BYTES),
+        "{err}"
+    );
+    assert_eq!(err.name(), "too-large");
+    // The ordinary record fits.
+    assert!(seal_record(
+        &log.chain,
+        1,
+        &record_fixture(),
+        None,
+        &dev(1),
+        &mut TestRng::new("fits"),
+    )
+    .is_ok());
+}
+
+/// A log replayed as stored, whose `d1` and `d2` share the `enc` of `d1`: a log the rule that
+/// admits one `enc` per key never admitted.
+#[cfg(feature = "stored-fold")]
+fn shared_enc_log() -> Log {
+    let mut shared = sealable_device(2, KeyLife::Standing);
+    shared.enc = x25519_multikey_of(&enc_secret(1));
+    let event = incept_event(vec![sealable_device(1, KeyLife::Standing), shared]);
+    let chain = ad4m_identity_core::fold_stored(std::slice::from_ref(&event)).unwrap();
+    Log {
+        events: vec![event],
+        chain,
+        n: 0,
+    }
+}
+
+#[cfg(feature = "stored-fold")]
+#[test]
+fn a_log_that_shares_an_enc_key_takes_no_record_until_every_sharing_key_is_replaced() {
+    let mut log = shared_enc_log();
+    let write = |log: &Log| {
+        seal_record(
+            &log.chain,
+            1,
+            &record_fixture(),
+            None,
+            &dev(1),
+            &mut TestRng::new("shared"),
+        )
+    };
+    assert!(matches!(write(&log), Err(RecordError::Wrapped(_))));
+    // The store refuses an envelope wrapped to both, though it is signed by a writer of the log.
+    let donor = sealed(&devices_log(), 1, false);
+    let mut both = donor.clone();
+    both.wrapped.remove("d3");
+    resign(&mut both, &log, &dev(1));
+    assert!(matches!(
+        check_sealed(&both, &log.chain),
+        Err(RecordError::Wrapped(_))
+    ));
+    // Revoking one of the two leaves the other on a key its revoked twin holds.
+    log.revoke(&["d2"]);
+    assert!(matches!(write(&log), Err(RecordError::Wrapped(_))));
+    // Revoking both and linking a device with a fresh key lets the record through again.
+    log.revoke(&["d1"]);
+    log.add_key(sealable_device(3, KeyLife::Standing));
+    let s = seal_record(
+        &log.chain,
+        1,
+        &record_fixture(),
+        None,
+        &dev(3),
+        &mut TestRng::new("replaced"),
+    )
+    .unwrap();
+    assert_eq!(
+        s.wrapped.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["d3"]
+    );
+    assert_eq!(
+        check_sealed(&s, &log.chain),
+        Ok(Writer::Device("d3".into()))
+    );
 }
 
 // ----- the writer's signature -----
