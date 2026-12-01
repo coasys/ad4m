@@ -148,6 +148,18 @@ pub(crate) struct Mutated {
     pub class_name: String,
     pub id: String,
     pub deleted: bool,
+    pub details: WriteDetails,
+}
+
+/// Validated write results retained for the single-op tool adapters.
+#[derive(Default)]
+pub(crate) struct WriteDetails {
+    pub properties: Vec<String>,
+    pub collections: Vec<super::CollectionItems>,
+    pub parent: Option<String>,
+    pub links_added: usize,
+    pub links_removed: usize,
+    pub already_member: bool,
 }
 
 fn call_error(error: InstanceError) -> MutateError {
@@ -164,8 +176,19 @@ pub(crate) async fn mutate(
     ops: Vec<MutateOp>,
     batch: Option<String>,
 ) -> Result<Vec<Mutated>, MutateError> {
+    mutate_validated(perspective, agent, ops, batch, true).await
+}
+
+/// Shared boundary; the SDK accepts object-valued string fields, while prose tools do not.
+pub(super) async fn mutate_validated(
+    perspective: &mut PerspectiveInstance,
+    agent: &AgentContext,
+    ops: Vec<MutateOp>,
+    batch: Option<String>,
+    json_objects: bool,
+) -> Result<Vec<Mutated>, MutateError> {
     let (result, effects) = crate::perspectives::perspective_instance::track_call_effects(
-        mutate_tracked(perspective, agent, ops, batch),
+        mutate_tracked(perspective, agent, ops, batch, json_objects),
     )
     .await;
     result.map_err(|mut failure| {
@@ -184,6 +207,7 @@ async fn mutate_tracked(
     agent: &AgentContext,
     ops: Vec<MutateOp>,
     batch: Option<String>,
+    json_objects: bool,
 ) -> Result<Vec<Mutated>, MutateError> {
     if ops.is_empty() {
         return Ok(Vec::new());
@@ -197,7 +221,7 @@ async fn mutate_tracked(
                 return Err(call_error(InstanceError::BatchNotFound { batch_id }));
             };
             let guard = DropDiscard::new(perspective, &private);
-            match run_ops(perspective, agent, ops, &private).await {
+            match run_ops(perspective, agent, ops, &private, json_objects).await {
                 Ok(done) => {
                     // Disarmed only once the merge has returned: a call cancelled while
                     // the merge waits for the batch store still discards the fork.
@@ -225,7 +249,7 @@ async fn mutate_tracked(
             let guard = DropDiscard::new(perspective, &batch_id);
             match crate::perspectives::perspective_instance::with_owned_call_batch(
                 batch_id.clone(),
-                run_ops(perspective, agent, ops, &batch_id),
+                run_ops(perspective, agent, ops, &batch_id, json_objects),
             )
             .await
             {
@@ -316,14 +340,27 @@ async fn run_ops(
     agent: &AgentContext,
     ops: Vec<MutateOp>,
     batch_id: &str,
+    json_objects: bool,
 ) -> Result<Vec<Mutated>, MutateError> {
     let mut pending = Pending {
-        json_objects: true,
+        json_objects,
         ..Pending::default()
     };
     let mut done = Vec::with_capacity(ops.len());
     let mut aliases = BTreeMap::new();
     for (index, mut op) in ops.into_iter().enumerate() {
+        if let MutateOp::Create { class, .. } = &op {
+            Box::pin(super::write::prepare_create_class(
+                perspective,
+                agent,
+                class,
+            ))
+            .await
+            .map_err(|error| MutateError {
+                op_index: Some(index),
+                error,
+            })?;
+        }
         rewrite_aliases(perspective, &mut op, &aliases)
             .await
             .map_err(|error| MutateError {
@@ -463,9 +500,7 @@ async fn rewrite_aliases(
             let (_, shape) = resolve_class(perspective, class).await?;
             let infos = class_properties(&shape);
             for (name, members) in add.iter_mut().chain(remove.iter_mut()) {
-                if find_property(&infos, name)
-                    .is_some_and(|info| info.collection() || info.relation().is_some())
-                {
+                if find_property(&infos, name).is_some_and(|info| info.relation().is_some()) {
                     for member in members {
                         rewrite(member);
                     }
@@ -481,9 +516,7 @@ async fn rewrite_aliases(
     let (_, shape) = resolve_class(perspective, class).await?;
     let infos = class_properties(&shape);
     for (name, value) in values {
-        if find_property(&infos, name)
-            .is_some_and(|info| info.collection() || info.relation().is_some())
-        {
+        if find_property(&infos, name).is_some_and(|info| info.relation().is_some()) {
             match value {
                 Value::String(id) => rewrite(id),
                 Value::Array(members) => {
@@ -761,6 +794,12 @@ async fn run_op(
                 class_name: created.class_name,
                 id: created.base_uri,
                 deleted: false,
+                details: WriteDetails {
+                    properties: created.properties_set,
+                    collections: created.collections_set,
+                    parent: created.parent,
+                    ..Default::default()
+                },
             })
         }
         MutateOp::Update {
@@ -800,6 +839,7 @@ async fn run_op(
                 pending,
             )
             .await?;
+            let mut details = WriteDetails::default();
             if !set.is_empty() {
                 let updated = update_with(
                     perspective,
@@ -815,6 +855,7 @@ async fn run_op(
                 .await?;
                 class_name = updated.class_name;
                 base_uri = updated.base_uri;
+                details.properties = updated.updated_properties;
             }
             let mut emptied = Vec::new();
             let called = remove_calls
@@ -850,6 +891,7 @@ async fn run_op(
                     if target_class == class {
                         class_name = removed.class_name;
                     }
+                    details.links_removed += removed.links_removed;
                     base_uri = removed.base_uri;
                 }
             }
@@ -875,6 +917,8 @@ async fn run_op(
                     if target_class == class {
                         class_name = added.class_name;
                     }
+                    details.links_added += added.links_added;
+                    details.already_member = added.already_member;
                     base_uri = added.base_uri;
                 }
             }
@@ -914,6 +958,7 @@ async fn run_op(
                 class_name,
                 id: base_uri,
                 deleted: false,
+                details,
             })
         }
         MutateOp::Delete { class, id } => {
@@ -932,6 +977,10 @@ async fn run_op(
                 class_name: removed.class_name,
                 id: removed.base_uri,
                 deleted: true,
+                details: WriteDetails {
+                    links_removed: removed.links_removed,
+                    ..Default::default()
+                },
             })
         }
     }

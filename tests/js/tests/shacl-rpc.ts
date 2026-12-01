@@ -96,6 +96,8 @@ export default function shaclRpcTests(testContext: TestContext) {
                         properties: [
                             { path: "rdf://type", name: "type", has_value: "mounttest://MountThing", min_count: 1, max_count: 1 },
                             { path: "mounttest://title", name: "title", writable: true, max_count: 1, setter: call("this", "update") },
+                            { path: "mounttest://tag", name: "tags", datatype: "xsd:string", collection: true, writable: true,
+                                setter: call("this", "update"), adder: call("this", "update"), remover: call("this", "update") },
                         ],
                     } as any)]);
                     const { ids } = await p.mutate([{ op: "create", class: "mounttest://MountThing", id: "ignored://id", values: { title: "a" } }]);
@@ -135,6 +137,56 @@ export default function shaclRpcTests(testContext: TestContext) {
                     expect(partial?.message).to.contain("not safe to repeat");
                     expect(partial?.message).to.contain(`${lang}://t4`);
 
+                    const beforeTags = (await interact("project", "calls")).length;
+                    await p.mutate([
+                        { op: "create", class: "MountThing", id: "test://tag-alias", values: { title: "tags" } },
+                        { op: "update", class: "MountThing", id: "test://tag-alias", set: { tags: ["test://tag-alias"] } },
+                        { op: "update", class: "MountThing", id: "test://tag-alias", add: { tags: ["test://tag-alias"] } },
+                        { op: "update", class: "MountThing", id: "test://tag-alias", remove: { tags: ["test://tag-alias"] } },
+                    ]);
+                    const tagWrites = (await interact("project", "calls")).slice(beforeTags + 1);
+                    expect(tagWrites).to.have.length(3);
+                    for (const write of tagWrites) expect(write.params.tags).to.deep.equal(["test://tag-alias"]);
+
+                    await p.registerShapes([SHACLShape.fromJSON({
+                        target_class: "mounttest://MountThing",
+                        constructor_actions: call(`${lang}://class/MountThing`, "create"),
+                        properties: [
+                            { path: "rdf://type", name: "type", has_value: "mounttest://MountThing", min_count: 1, max_count: 1 },
+                            { path: "mounttest://child", name: "children", collection: true, node_kind: "IRI", relation_kind: "hasMany", min_count: 1,
+                                remover: [{ action: "call", source: `${lang}://project`, predicate: "removeChildren", target: JSON.stringify({ id: "t5" }) }] },
+                        ],
+                    } as any)]);
+                    await interact("project", "outsideChange", { address: "t5", data: { children: ["test://A", "test://B"] } });
+                    await p.add({ source: `${lang}://t5`, predicate: "rdf://type", target: "mounttest://MountThing" });
+                    for (const target of ["test://A", "test://B"]) await p.add({ source: `${lang}://t5`, predicate: "mounttest://child", target });
+                    const beforeRemovals = (await interact("project", "calls")).length;
+                    let stale: Error | undefined;
+                    try {
+                        await p.mutate([
+                            { op: "update", class: "MountThing", id: `${lang}://t5`, remove: { children: ["test://A"] } },
+                            { op: "update", class: "MountThing", id: `${lang}://t5`, remove: { children: ["test://B"] } },
+                        ]);
+                    } catch (e) { stale = e as Error; }
+                    expect(stale?.message).to.contain("authoritative membership");
+                    expect(stale?.message).to.contain("not safe to repeat");
+                    expect((await interact("project", "calls")).length).to.equal(beforeRemovals + 1);
+
+                });
+                await withPerspective("lazy-flow-registration", async p => {
+                    await p.registerShapes([SHACLShape.fromJSON({
+                        target_class: "test://Ordinary",
+                        constructor_actions: [{ action: "addLink", source: "this", predicate: "rdf://type", target: "test://Ordinary" }],
+                        properties: [{ path: "rdf://type", name: "type", has_value: "test://Ordinary", min_count: 1, max_count: 1 }],
+                    } as any)]);
+                    expect((await p.shapes()).some(shape => shape.shape.targetClass === "ad4m://FlowInstance")).to.equal(false);
+                    const result = await p.mutate([
+                        { op: "create", class: "test://Ordinary", id: "test://ordinary" },
+                        { op: "create", class: "ad4m://FlowInstance", id: "test://flow", values: { flowUri: "test://definition", subject: "test://ordinary" } },
+                    ]);
+                    expect(result.ids).to.deep.equal(["test://ordinary", "test://flow"]);
+                    const subject = await p.get(new LinkQuery({ source: "test://flow", predicate: "ad4m://flow/base" }));
+                    expect(subject.map(link => link.data.target)).to.deep.equal(["test://ordinary"]);
                 });
             });
 

@@ -789,3 +789,6 @@ async fn m1b_required_collection_allows_call_add_after_link_remove() {
         json!(["test://replacement"])
     );
 }
+
+#[path = "call_action_m1c_tests.rs"]
+mod m1c;

@@ -52,7 +52,6 @@ pub(crate) async fn with_owned_call_batch<F: std::future::Future>(
 pub(crate) struct CallEffects {
     pub(crate) attempted: bool,
     pub(crate) minted_ids: Vec<String>,
-    sources: Vec<String>,
 }
 
 tokio::task_local! {
@@ -71,10 +70,11 @@ pub(crate) async fn track_call_effects<F: std::future::Future>(
         .await
 }
 
-/// A prior call can have changed membership without refreshing the mirror.
-pub(crate) fn called_before(source: &str) -> bool {
+/// Any prior language call may have changed membership without refreshing the mirror.
+/// The interaction endpoint does not identify which records its parameters affect.
+pub(crate) fn call_attempted() -> bool {
     CALL_EFFECTS
-        .try_with(|effects| effects.borrow().sources.iter().any(|s| s == source))
+        .try_with(|effects| effects.borrow().attempted)
         .unwrap_or(false)
 }
 
@@ -496,7 +496,6 @@ impl PerspectiveInstance {
         let _ = CALL_EFFECTS.try_with(|effects| {
             let mut effects = effects.borrow_mut();
             effects.attempted = true;
-            effects.sources.push(run.source.clone());
         });
         let result = LanguageController::global_instance()
             .expression_interact(

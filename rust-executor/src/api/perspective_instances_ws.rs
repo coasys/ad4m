@@ -171,7 +171,7 @@ pub(crate) fn instance_error(error: InstanceError) -> WsRpcError {
             500,
             format!(
                 "Language effects happened or may have happened; this call is not safe to repeat. \
-                 Minted ids: {}. Failure: {}",
+                 No staged graph writes were published. Minted ids: {}. Failure: {}",
                 minted_ids.join(", "),
                 serde_json::to_string(cause).unwrap_or_default()
             ),

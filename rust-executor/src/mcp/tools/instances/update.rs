@@ -153,12 +153,11 @@ fn remove_error(error: &InstanceError) -> String {
         } => read_failure(class_name, step, error).unwrap_or_else(|| {
             error_json(format!("Error removing {class_name} instance: {error:#}"))
         }),
-        // The cascade is not batched, so on failure the links already removed stay removed:
-        // say so, with the count, instead of reporting a deletion that did not fully happen.
+        // Mutate discards the private graph batch if the cascade fails.
         InstanceError::PartiallyRemoved {
             class_name,
             base_uri,
-            removed,
+            removed: _,
             step,
             error,
         } => {
@@ -180,14 +179,12 @@ fn remove_error(error: &InstanceError) -> String {
             };
             pretty(&json!({
                 "error": format!(
-                    "Error removing {} instance at '{}': {}. {} link(s) had already been \
-                     removed, so the instance may be partially deleted — inspect what is \
-                     left with query_links (source or target = '{}') and retry.",
-                    class_name, base_uri, failure, removed, base_uri
+                    "Error removing {} instance at '{}': {}. No staged graph writes were published.",
+                    class_name, base_uri, failure
                 ),
                 "class_name": class_name,
                 "base_uri": base_uri,
-                "links_removed": removed,
+                "links_removed": 0,
             }))
         }
         other => error_json(format!("{other:?}")),
