@@ -844,7 +844,7 @@ async fn a_purpose_resolve_language_writes_through_the_mounted_language() {
         .await
         .unwrap();
     let list = serde_json::to_value(p.mount_list().await.unwrap()).unwrap();
-    assert_eq!(list[0]["mirrors"], false);
+    assert!(list[0].get("mirrors").is_none());
     assert_eq!(list[0]["phase"]["kind"], "active");
     assert_eq!(list[0]["classes"], json!([]));
     assert!(list[0].get("shapesVersion").is_none());
@@ -909,6 +909,107 @@ async fn a_purpose_resolve_language_writes_through_the_mounted_language() {
     );
 }
 
+/// Mirroring and binding-only languages share one list, including a binding
+/// built from a template. A binding contributes no classes of its own.
+#[tokio::test]
+async fn mount_list_includes_mirrors_and_template_bindings_without_a_kind_flag() {
+    let mirror = load_mount_test_language().await;
+    let files = load_counting_language().await;
+    let (mut p, _, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    p.mount_purpose_by(&mirror, Some("things"), &ctx)
+        .await
+        .unwrap();
+    let binding = p
+        .mount_template_by(
+            super::mount_entry::MountTemplate {
+                source: files,
+                data: json!({"uid": "binding-only"}),
+            },
+            Some("files"),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    crate::perspectives::unregister_mount(&mirror, &p.uuid);
+
+    let list = serde_json::to_value(p.mount_list().await.unwrap()).unwrap();
+    let rows = list.as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{list}");
+    for (purpose, language, classes) in [
+        ("things", mirror, json!(["mounttest://MountThing"])),
+        ("files", binding, json!([])),
+    ] {
+        let row = rows.iter().find(|row| row["purpose"] == purpose).unwrap();
+        assert_eq!(row["language"], language);
+        assert_eq!(row["classes"], classes);
+        assert_eq!(row["phase"]["kind"], "active");
+        assert!(row.get("mirrors").is_none(), "{row}");
+        assert!(row.get("kind").is_none(), "{row}");
+    }
+}
+
+/// The list preserves class claims from shared entries, even if a binding-only
+/// language did not supply them. Conflicting claims appear on refused rows too.
+#[tokio::test]
+async fn mount_list_preserves_shared_class_claims_on_in_force_and_refused_rows() {
+    use super::mount_entry::SharedMount;
+    let mirror = load_mount_test_language().await;
+    let files = load_counting_language().await;
+    let (mut p, _, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    // Explicit timestamps fix log order without waiting for the clock to tick.
+    for (index, (purpose, language)) in [
+        ("files", &files),
+        ("refused-things", &mirror),
+        ("refused-files", &files),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let entry = SharedMount::mount(
+            purpose,
+            language.clone(),
+            None,
+            vec!["mounttest://MountThing".into()],
+        );
+        let mut link =
+            crate::agent::create_signed_expression(entry.to_link().unwrap(), &ctx).unwrap();
+        link.timestamp = format!("2026-01-01T00:00:0{index}.000Z");
+        let timestamp = chrono::DateTime::parse_from_rfc3339(&link.timestamp)
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        link.proof.signature = hex::encode(
+            crate::agent::sign_for_context(
+                &crate::agent::signatures::hash_data_and_timestamp(&link.data, &timestamp),
+                &ctx,
+            )
+            .unwrap(),
+        );
+        p.persist_remote_diff(crate::types::PerspectiveDiff {
+            additions: vec![link.into()],
+            removals: vec![],
+        })
+        .unwrap();
+    }
+    p.reconcile_mounts().await;
+    let list = serde_json::to_value(p.mount_list().await.unwrap()).unwrap();
+    let rows = list.as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{list}");
+    for row in rows {
+        assert_eq!(row["classes"], json!(["mounttest://MountThing"]));
+        assert_eq!(
+            row["phase"]["kind"],
+            if row["purpose"] == "files" {
+                "active"
+            } else {
+                "refused"
+            }
+        );
+        assert!(row.get("mirrors").is_none(), "{row}");
+    }
+}
+
 /// Without a mount for the purpose the write fails with a clear error.
 #[tokio::test]
 async fn a_purpose_with_no_mount_refuses_the_write() {
@@ -950,32 +1051,45 @@ async fn a_template_mount_carries_its_template_in_the_entry() {
 #[tokio::test]
 async fn a_template_that_gives_another_address_is_refused() {
     use crate::languages::mount_types::MountState;
-    let source = load_mount_test_language().await;
-    let (mut p, _shapes, ctx) =
-        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
-    let mut entry = super::mount_entry::SharedMount::mount(
-        "things",
-        "QmNotWhatTheTemplateGives",
-        Some("2".to_string()),
-        vec![],
-    );
-    entry.template = Some(super::mount_entry::MountTemplate {
-        source,
-        data: json!({"uid": "x"}),
-    });
-    p.add_links(
-        vec![entry.to_link().unwrap()],
-        LinkStatus::Shared,
-        None,
-        &ctx,
-    )
-    .await
-    .unwrap();
+    for (source, classes) in [
+        (
+            load_mount_test_language().await,
+            vec!["mounttest://MountThing".to_string()],
+        ),
+        (load_counting_language().await, vec![]),
+    ] {
+        let (mut p, _shapes, ctx) =
+            crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+        let mut entry = super::mount_entry::SharedMount::mount(
+            "things",
+            "QmNotWhatTheTemplateGives",
+            None,
+            classes.clone(),
+        );
+        entry.template = Some(super::mount_entry::MountTemplate {
+            source,
+            data: json!({"uid": "x"}),
+        });
+        p.add_links(
+            vec![entry.to_link().unwrap()],
+            LinkStatus::Shared,
+            None,
+            &ctx,
+        )
+        .await
+        .unwrap();
 
-    p.reconcile_mounts().await;
-    let list = p.mount_list().await.unwrap();
-    assert!(
-        matches!(&list[0].phase, MountState::Refused { reason } if reason.contains("template")),
-        "{list:?}"
-    );
+        p.reconcile_mounts().await;
+        let list = p.mount_list().await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(
+            matches!(&list[0].phase, MountState::Refused { reason } if reason.contains("template")),
+            "{list:?}"
+        );
+        assert_eq!(list[0].classes, classes);
+        assert!(serde_json::to_value(&list[0])
+            .unwrap()
+            .get("mirrors")
+            .is_none());
+    }
 }

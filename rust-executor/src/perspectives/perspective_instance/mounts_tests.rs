@@ -459,7 +459,10 @@ async fn a_language_without_both_mount_exports_binds_without_mirroring() {
             .unwrap();
         let list = p.mount_list().await.unwrap();
         assert_eq!(list.len(), 1);
-        assert!(!list[0].mirrors);
+        assert!(serde_json::to_value(&list[0])
+            .unwrap()
+            .get("mirrors")
+            .is_none());
         assert!(list[0].classes.is_empty());
         assert!(list[0].shapes_version.is_none());
         assert!(p.sparql_store.mounted_languages().unwrap().is_empty());

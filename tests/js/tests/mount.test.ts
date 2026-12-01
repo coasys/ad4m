@@ -165,6 +165,33 @@ describe("Mount integration", () => {
       }
     });
 
+    it("lists mirroring and binding-only mounts together with their classes", async () => {
+      const fixture = path.resolve(__dirname,
+        "../../../rust-executor/src/languages/fixtures/expression_failure_test_language.js");
+      const files = (await ad4m.languages.publish(fixture,
+        new LanguageMetaInput("binding-only", "Expression-only mount fixture"))).address;
+      const perspective = await ad4m.perspective.add("mixed mounts");
+      try {
+        await perspective.mount(language, "things");
+        await perspective.mount(files, "files");
+        const mounts = await perspective.mounts();
+        expect(mounts).to.have.length(2);
+        for (const [purpose, address, classes] of [
+          ["things", language, ["mounttest://MountThing"]],
+          ["files", files, []],
+        ] as const) {
+          const mount = mounts.find(entry => entry.purpose === purpose)!;
+          expect(mount.language).to.equal(address);
+          expect(mount.classes).to.deep.equal(classes);
+          expect(mount.phase.kind).to.equal("active");
+          expect(mount).not.to.have.property("mirrors");
+          expect(mount).not.to.have.property("kind");
+        }
+      } finally {
+        await ad4m.perspective.remove(perspective.uuid);
+      }
+    });
+
     it("reports shape mismatch until an owner adopts the new version", async () => {
       await interact("setVersion", {version: "2"});
       const perspective = await ad4m.perspective.add("mount versions");
