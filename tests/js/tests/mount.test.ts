@@ -83,7 +83,7 @@ describe("Mount integration", () => {
           {class: "MountThing", address: "private", data: {title: "owner-only record"}},
         ]});
         await perspective.mount(language);
-        expect(await perspective.get({source: `${language}://private`})).not.to.be.empty;
+        expect(await perspective.get({source: `${language}://private`, includeUnverified: true})).not.to.be.empty;
         let error: unknown;
         try { await joiner.neighbourhood.joinFromUrl(url); } catch (e) { error = e; }
         expect(String(error)).to.contain("mount requires a single owner");
@@ -92,10 +92,10 @@ describe("Mount integration", () => {
         expect((await ad4m.neighbourhood.joinFromUrl(url)).uuid).to.equal(perspective.uuid);
         await perspective.unmount(language);
         expect(await perspective.mounts()).to.have.length(0);
-        expect(await perspective.get({source: `${language}://private`})).to.have.length(0);
+        expect(await perspective.get({source: `${language}://private`, includeUnverified: true})).to.have.length(0);
         const joined = await joiner.neighbourhood.joinFromUrl(url);
         expect(joined.uuid).to.equal(perspective.uuid);
-        expect(await joiner.perspective.queryLinks(joined.uuid, {source: `${language}://private`})).to.have.length(0);
+        expect(await joiner.perspective.queryLinks(joined.uuid, {source: `${language}://private`, includeUnverified: true})).to.have.length(0);
       } finally {
         await ad4m.perspective.remove(perspective.uuid);
         joiner.close();
@@ -142,7 +142,9 @@ describe("Mount integration", () => {
         const report = await perspective.syncMount(language);
         expect(report.added).to.equal(2);
         expect(report.removed).to.equal(2);
-        for (const link of await perspective.get({source: `${language}://evidence`})) {
+        const links = await perspective.get({source: `${language}://evidence`, includeUnverified: true});
+        expect(links).to.have.length(2);
+        for (const link of links) {
           expect(link.author).to.equal(updatedAuthor);
           expect(link.timestamp).to.equal(updatedTime);
           expect(link.proof.valid).not.to.equal(true);
@@ -223,7 +225,7 @@ describe("Mount integration", () => {
           const result = await perspective.modelQuery("MountThing", JSON.stringify({ includeUnverified: false }));
           expect(result.instances).to.have.length(1);
           expect(result.instances[0].title).to.equal("second");
-          const links = await perspective.get({ source: `${language}://t1` });
+          const links = await perspective.get({ source: `${language}://t1`, includeUnverified: true });
           expect(links).to.have.length(2);
           const flag = links.find(link => link.data.predicate === "rdf://type")!;
           expect(flag.author).to.equal(author);
