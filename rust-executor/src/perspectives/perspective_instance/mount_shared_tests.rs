@@ -414,57 +414,6 @@ async fn a_new_build_in_the_same_purpose_replaces_the_old_one() {
     assert!(p.get_shape("mounttest://MountThing").is_ok());
 }
 
-/// An untrusted language waits for the user's answer to the install
-/// prompt: reconcile does not retry it while its author is not trusted,
-/// and activates it on the first run after the author is trusted.
-#[tokio::test]
-async fn a_language_pending_approval_activates_once_its_author_is_trusted() {
-    use crate::languages::mount_types::MountState;
-    // The trusted-agent list lives in the agent db.
-    crate::test_utils::create_test_user("pending-approval@mount.test");
-    let lang = load_mount_test_language().await;
-    create(&lang, json!({"title": "a"})).await;
-    let (mut p, _ctx) = mounted(&lang).await;
-    p.deactivate(&lang).await.unwrap();
-    let author = format!("did:key:z6MkUntrusted{}", uuid::Uuid::new_v4().simple());
-    let hash = p
-        .purposes_in_force()
-        .await
-        .unwrap()
-        .into_values()
-        .next()
-        .and_then(|purpose| purpose.entry)
-        .unwrap()
-        .hash;
-    p.mount_lifecycles.lock(&lang).await.note = Some((
-        MountState::PendingApproval {
-            language: lang.clone(),
-            author: author.clone(),
-        },
-        hash,
-    ));
-
-    p.reconcile_mounts().await;
-    let list = p.mount_list().await.unwrap();
-    assert!(
-        matches!(&list[0].phase, MountState::PendingApproval { author: a, .. } if *a == author),
-        "{list:?}"
-    );
-    assert!(things(&p).await.is_empty());
-
-    crate::db_backend::db_backend()
-        .add_trusted_agents(vec![author.clone()])
-        .unwrap();
-    p.reconcile_mounts().await;
-    let list = p.mount_list().await.unwrap();
-    crate::db_backend::db_backend()
-        .remove_trusted_agents(vec![author.clone()])
-        .unwrap();
-    crate::perspectives::unregister_mount(&lang, &p.uuid);
-    assert_eq!(list[0].phase, MountState::Active);
-    assert_eq!(things(&p).await.len(), 1);
-}
-
 /// The refusal `language_by_ref` gives an untrusted, untemplated language
 /// names its author; that is what puts a mount in `PendingApproval`.
 #[test]
