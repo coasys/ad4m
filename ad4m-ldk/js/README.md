@@ -236,8 +236,9 @@ every 15 seconds, so a missed signal is corrected then.
   that can be a managed user, so use the host imports (`agentDid()` and
   the rest) instead of a cached identity.
 - `mountSnapshot()` runs as the mounting perspective's single owner.
-  A second local owner cannot join a perspective with an active or preparing mount,
-  and a perspective with several owners cannot mount a Language.
+  A second local owner cannot join while a mount binding is in force, local mount
+  work remains, or the store still holds marked mirror data. A perspective with
+  several owners cannot mount a Language.
 
 ## Optional extensions
 
