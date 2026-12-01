@@ -178,7 +178,8 @@ pub async fn attach_link_language(
     creator: bool,
 ) -> Result<(), String> {
     let fresh = ATTACHED_LINK_LANGUAGES.with(|attached| {
-        match attached.borrow().get(uuid) {
+        let existing = attached.borrow().get(uuid).cloned();
+        match existing {
             Some(attached) if attached == link_language => Ok(false),
             Some(attached) => Err(format!(
                 "perspective {uuid} is attached to link language {attached} in this Worker; reload the Worker to change it"
@@ -246,7 +247,8 @@ pub async fn attach_link_language(
     .await;
     if result.is_err() {
         ATTACHED_LINK_LANGUAGES.with(|attached| {
-            if attached.borrow().get(uuid).is_some_and(|a| a == link_language) {
+            let still_mine = attached.borrow().get(uuid).is_some_and(|a| a == link_language);
+            if still_mine {
                 attached.borrow_mut().remove(uuid);
             }
         });
