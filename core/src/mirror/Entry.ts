@@ -16,13 +16,16 @@ export interface Snapshot<T> {
     error: unknown
 }
 
-/** A typed view on one entry. */
-export interface Live<T> {
+/**
+ * A typed view on one value of the mirror: awaited, it gives the value; subscribed, every
+ * change of it. Nothing is requested until one of the two. A `PromiseLike`, not a `Promise`:
+ * `.catch` and `.finally` are on what `then` returns. Do not return one from an `async`
+ * function to hand on the view: that awaits it.
+ */
+export interface Live<T> extends PromiseLike<T> {
     getSnapshot(): Snapshot<T>
-    /** Calls `fn` on every change. A subscriber to an entry that is not fresh makes it load. */
+    /** Calls `fn` on every change. A subscriber to a value that is not fresh makes it load. */
     subscribe(fn: (snapshot: Snapshot<T>) => void): Unsubscribe
-    /** The value; a fresh entry answers locally, anything else sends one request that concurrent reads share. */
-    read(): Promise<T>
 }
 
 /** JSON with object keys in sorted order: equal values give equal text. */
@@ -53,9 +56,10 @@ export class Entry<T> implements Live<T> {
     #version = 0
     #inflight: Promise<T> | null = null
     #listeners = new Set<(snapshot: Snapshot<T>) => void>()
+    #watchers: ((value: T, stored?: boolean) => void)[] = []
     #snapshot: Snapshot<T>
     #copy?: StoredCopy<T>
-    /** Whether a {@link read} waits for the restore on its way, and not only a subscriber. */
+    /** Whether a read (an `await`, see {@link then}) waits for the restore on its way, and not only a subscriber. */
     #awaited = false
 
     constructor(load: () => Promise<T>, copy?: StoredCopy<T>) {
@@ -78,6 +82,18 @@ export class Entry<T> implements Live<T> {
         return this.#listeners.size > 0
     }
 
+    /**
+     * Calls `fn` with the value held, if any, then with each value the entry takes (the stored
+     * copy it starts to show, an answer, a push), before subscribers hear of it: how a value
+     * derived from this one stays in step. `stored` marks the copy as it is taken: it is older
+     * than anything the executor answered since the reload. Not a subscriber: it makes
+     * nothing load.
+     */
+    watch(fn: (value: T, stored?: boolean) => void): void {
+        this.#watchers.push(fn)
+        if (this.#hasValue) fn(this.#value as T)
+    }
+
     subscribe(fn: (snapshot: Snapshot<T>) => void): Unsubscribe {
         this.#listeners.add(fn)
         // A value read before anybody watched it is stored now.
@@ -91,7 +107,15 @@ export class Entry<T> implements Live<T> {
         if (this.#state === 'fresh') this.#copy?.keep(this.#value as T)
     }
 
-    read(): Promise<T> {
+    /** The value; a fresh entry answers locally, anything else sends one request that concurrent reads share. */
+    then<R1 = T, R2 = never>(
+        onfulfilled?: ((value: T) => R1 | PromiseLike<R1>) | null,
+        onrejected?: ((reason: any) => R2 | PromiseLike<R2>) | null,
+    ): Promise<R1 | R2> {
+        return this.#read().then(onfulfilled, onrejected)
+    }
+
+    #read(): Promise<T> {
         if (this.#state === 'fresh') return Promise.resolve(this.#value as T)
         const flight = this.#flight()
         this.#awaited = true
@@ -112,15 +136,14 @@ export class Entry<T> implements Live<T> {
         const version = this.#version
         const request: Promise<T> = copy.load().then((stored) => {
             // A push, an invalidation or a loss came meanwhile: what the entry holds now answers.
-            if (version !== this.#version) return this.read()
+            if (version !== this.#version) return this.#read()
             this.#inflight = null
             if (stored === undefined) return this.#request()
-            this.#value = stored
-            this.#hasValue = true
+            this.#hold(stored, true)
             this.#set('stale')
-            // A subscriber told of the copy reset or invalidated the entry: only a waiting read() still loads.
+            // A subscriber told of the copy reset or invalidated the entry: only a waiting read still loads.
             if (version !== this.#version && !this.#awaited) throw new Error('Mirror entry reset while its stored copy was shown')
-            return this.read()
+            return this.#read()
         })
         this.#awaited = false
         this.#inflight = request
@@ -136,8 +159,10 @@ export class Entry<T> implements Live<T> {
         try { loading = this.#load() } catch (e) { loading = Promise.reject(e) }
         const request = loading.then(
             (value) => {
-                if (version === this.#version) this.#accept(value)
-                return value
+                if (version !== this.#version) return value
+                this.#accept(value)
+                // The one held, which may be an equal object the entry had before.
+                return this.#value as T
             },
             (error) => {
                 if (version === this.#version) {
@@ -204,14 +229,18 @@ export class Entry<T> implements Live<T> {
     #accept(value: T): void {
         // An equal value stays the same object: subscribers compare snapshots by identity.
         const same = this.#listeners.size > 0 && this.#hasValue && canonical(value) === canonical(this.#value)
-        if (!same) {
-            this.#value = value
-            this.#hasValue = true
-        }
+        this.#hold(same ? this.#value as T : value)
         this.#error = undefined
         // Before the subscribers are told: one of them may invalidate, which drops it again.
         this.#copy?.keep(this.#value as T)
         if (!same || this.#state !== 'fresh') this.#set('fresh')
+    }
+
+    /** Holds a value and gives it to the watchers; the caller then tells the subscribers. */
+    #hold(value: T, stored?: boolean): void {
+        this.#value = value
+        this.#hasValue = true
+        for (const fn of this.#watchers) fn(value, stored)
     }
 
     #refetch(): void {

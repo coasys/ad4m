@@ -3,8 +3,13 @@
 Each `ApiClient` owns one `Mirror` (`apiClient.mirror`): one `Entry` per data
 point the SDK reads from the executor, keyed by scope (`executor | agent |
 {perspective} | {neighbourhood}`) + RPC name + canonical params. Two clients
-share nothing. Views read an entry through `Live<T>` (`getSnapshot`,
-`subscribe`, `read`).
+share nothing. The getters of mirrored values (`client.agent.status()`, `me()`,
+`byDID(did)`, `hostingUserInfo()`, `client.perspective.all()`,
+`client.runtime.sfuStatus()`) return a `Live<T>` (`getSnapshot`, `subscribe`,
+`then`): awaited, it reads the value through the mirror; subscribed, it follows
+it. Nothing is requested until one of the two. It is a `PromiseLike` (no
+`.catch` or `.finally`), and an `async` function that returns one awaits it.
+Each of these values has this one getter.
 
 - States: `unknown | loading | fresh | stale | error`. A read of an unknown,
   stale or failed entry sends one request; concurrent reads share it. A value push (`entry.push`) replaces the value and notifies unless
@@ -46,14 +51,17 @@ share nothing. Views read an entry through `Live<T>` (`getSnapshot`,
   (`live`, `liveResult`, `oneShot`, `wrote`). The loss of the socket, `closeAll()` or `lagged` makes every
   entry stale, and every keyed cache except the expressions (`staleOnReconnect: false`). Entries (see the sections below and the code for each one's events):
   - `agent.status`: pushed by `agent-status-changed` and the results of
-    `agent.unlock/lock/generate`; read through `client.agent.status()` and
-    `client.agent.did()`; a status with no DID is not kept.
+    `agent.unlock/lock/generate/import`; `client.agent.status()`. `agentDid`
+    (`NeighbourhoodProxy.createSession`) does not keep a status with no DID.
   - `sfu.status`: fixed for an executor process (`client.runtime.sfuStatus()`); a
     failure is not kept.
   - `agent.get`, `hosting.info` and `perspective.all`: below.
   `NeighbourhoodProxy.createSession` reads `agent.status` and `sfu.status` together;
   `PerspectiveClient.getNeighbourhoodProxy(uuid)` returns one proxy per uuid, and
   a `perspective-removed` event or `remove()` drops that uuid's proxy.
+- `Entry.watch` keeps a value derived from an entry in step: it is called with the
+  value held, then with each value the entry takes (the stored copy it starts to
+  show, flagged as such; an answer; a push), before subscribers. It loads nothing.
 - A mounted view (a `Live` with a subscriber, a hook) reloads on an executor
   event that changes the value, on a reconnect or `lagged` marker, on a
   remount, or on a read. It does not reload on the age of a keyed value
@@ -68,14 +76,14 @@ share nothing. Views read an entry through `Live<T>` (`getSnapshot`,
   nothing for a key that had a value drops the value and its persisted copy;
   `storedUsed` follows the held values.
 - Profiles and expressions. The own agent (`agent.get`, read through
-  `client.agent.me()` / `client.agent.live.me()`) is pushed: `agent-updated`
+  `client.agent.me()`) is pushed: `agent-updated`
   for the own DID (while the own DID is not known yet, the event only makes the entry
   stale: a read in flight is used once and not kept) and the result of `updatePublicPerspective` /
   `updateDirectMessageLanguage` (read-your-writes) replace it; a write's reply is dropped when
   an event or an invalidation changed the entry since the write went out. `agent-status-changed`
   with another `identity` makes the held agent stale, and an agent pushed when the entry is not
   fresh (it carries no identity) makes it stale instead of keeping a revoked one. Other agents
-  (`agent.byDIDs`, `client.agent.byDID(did)` / `live.byDID(did)`) are
+  (`agent.byDIDs`, `client.agent.byDID(did)`) are
   keyed: fresh for `AgentClient.REMOTE_AGENT_TTL_MS` (5 min), replaced at
   once by `agent-updated`, stale after a reconnect or `lagged`; bounded to
   `MAX_MEM_ENTRIES` (200) and `MAX_MEM_BYTES` (5 MB) in memory. Expressions
@@ -83,8 +91,7 @@ share nothing. Views read an entry through `Live<T>` (`getSnapshot`,
   200 entries / 5 MB, fresh for `ExpressionClient.EXPRESSION_TTL_MS` (5 min) in
   memory and in the persistent tier, kept through a reconnect and `lagged`,
   dropped by that age or an `interact`.
-- The perspective list (`perspective.all`, `client.perspective.all()` /
-  `client.perspective.live.all()`) is pushed: `perspective-added`,
+- The perspective list (`perspective.all`, `client.perspective.all()`) is pushed: `perspective-added`,
   `-updated` and `-removed` change it, and so do the handles an own write
   returns (`add`, `update`, `remove`, `neighbourhood.joinFromUrl`), with no
   read. An event or write on a list that is not fresh makes it stale instead
@@ -92,8 +99,13 @@ share nothing. Views read an entry through `Live<T>` (`getSnapshot`,
   call; with no fresh list before it, the reply is not applied and the list is made stale
   (a perspective removed meanwhile does not come back). `neighbourhood.publishFromPerspective`
   changes a handle (shared URL, state) but returns only the URL, so it makes the list stale,
-  done or failed: a read after it asks the executor. The hosting account (`hosting.info`,
-  `client.agent.hostingUserInfo()` / `client.agent.live.hostingUserInfo()`) is
+  done or failed: a read after it asks the executor. The list gives `PerspectiveProxy`
+  objects, one per uuid per client (`PerspectiveProxies`): a changed handle updates the proxy
+  in place (`updateHandle`), a removed uuid drops out, and `byUUID`, `add` and `update` give
+  the same proxy (made from the list's handle while the list is fresh and holds the uuid). An
+  answer the entry did not keep updates no proxy. The array is the same object until the
+  entry takes another list. The hosting account (`hosting.info`,
+  `client.agent.hostingUserInfo()`) is
   pushed: `hosting-user-info-changed` for its own email replaces it, an event
   for another email (an operator hears every user's) and `setHotWalletAddress`
   make it stale. `connect` reads it, so it no longer polls. `agent.getApps` is
@@ -115,7 +127,7 @@ share nothing. Views read an entry through `Live<T>` (`getSnapshot`,
   waits on nothing, and while it is unknown nothing is stored or read (Node has none).
   `clear()` removes only the `origin|DID|` prefix of this client. A profile loaded from the
   tier is shown `stale` and read again once per session (`persistentStale`; the `get()`
-  that finds it resolves with it); an expression
+  that finds it resolves with it, and so does the `await` of `byDID(did)`); an expression
   is used as fresh while younger than `persistentMaxAgeMs`. `markAllStale()` skips caches
   with `staleOnReconnect: false`.
 - Copies across reloads (`persisted.ts`, `Persisted`). In a browser, the mirror stores in
@@ -133,11 +145,15 @@ share nothing. Views read an entry through `Live<T>` (`getSnapshot`,
     status. When the status first gives a DID, the mirror asks again (`Mirror.#named`): it
     drops the live results of the perspectives this client wrote, applies the last
     perspective list, and stores each watched value that it holds and that is usable.
-  - Entry: the first read shows the copy as `stale`, then loads once. Only `subscribe` and
-    `getSnapshot` see the copy: a `read()`, and so `agent.me()`, `agent.status()` and every
-    other getter of an entry, resolves with what the load answers. A subscriber that resets or
-    invalidates the entry on seeing the copy stops the load, unless a `read()` waits for it.
-    A loss, a push or a reset made while the copy loads wins over the copy.
+  - Entry: the first read (an `await` or a subscribe) shows the copy as `stale`, then loads
+    once. Only `subscribe`, `getSnapshot` and `watch` see the copy: `await` never resolves
+    with it, so `await client.agent.me()`, like the `await` of every other getter of an
+    entry, gives what the load answers (the keyed values are the exception: see above). A
+    subscriber that resets or invalidates the entry on seeing the copy stops the load, unless
+    an `await` waits for it. A loss, a push or a reset made while the copy loads wins over the
+    copy. Subscribers of `client.perspective.all()` see the stored list as proxies; a proxy
+    the client already holds when the copy arrives came from an answer of the executor, so
+    the stored handle does not change it.
   - Live result: while a new subscription has no result, its views have `status: 'stale'`
     with the stored data (not after an own write that settled while the copy loaded). The
     stored data is not a result: `first` and `initial` belong to the first result, and a
@@ -175,7 +191,8 @@ share nothing. Views read an entry through `Live<T>` (`getSnapshot`,
 - Live queries (`core/src/mirror/live.ts`). `mirror.live` keeps one
   `LiveSubscription` per perspective + RPC + canonical params; each caller gets its own
   `LiveQuery` view (own `first`, own projection, own listeners; `dispose()` releases only that
-  view). The subscription holds the executor's raw result; each view applies its own `project`
+  view). A `LiveQuery` is not a `Live` and cannot be awaited: its owner must dispose it, and
+  `first` is the promise of its result. The subscription holds the executor's raw result; each view applies its own `project`
   (model hydration) to it, so views with one key and different projections share one executor
   subscription. A `project` that throws fails only its view: before the view had data its
   status is `error` and its `first` rejects; after, the view keeps its old data and logs
@@ -209,7 +226,8 @@ share nothing. Views read an entry through `Live<T>` (`getSnapshot`,
   request, and a call made after a write does not join one sent before it. Nothing is kept
   after it settles.
 - The hooks (`ad4m-hooks` react and vue `useMe`, `useAgent`, `usePerspectives`) subscribe to these
-  `Live` views; they keep no state of their own. `useLiveQuery` shows a stored result with
-  `loading: true`, and `preserveReferences` never reuses an instance of it.
+  `Live` views; they keep no state of their own. `usePerspectives` listens on the shared
+  proxies and releases only its own handlers (never `dispose()`). `useLiveQuery` shows a
+  stored result with `loading: true`, and `preserveReferences` never reuses an instance of it.
 - A test that reuses one client across tests must not expect a fresh read:
   the mirror keeps the last status. Use a new client.

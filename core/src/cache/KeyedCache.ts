@@ -192,7 +192,7 @@ export class KeyedCache<V> {
         }
     }
 
-    /** A view on one key: `getSnapshot`, `subscribe`, `read`. A subscriber to a key that is not fresh makes it load. */
+    /** A view on one key: awaited, it gives {@link get}'s answer. A subscriber to a key that is not fresh makes it load. */
     live(key: string): Live<V | null> {
         return {
             getSnapshot: () => this.#snapshot(key),
@@ -210,7 +210,7 @@ export class KeyedCache<V> {
                     if (!this.#listeners.get(key)?.size) this.#trim();
                 };
             },
-            read: () => this.get(key),
+            then: (onfulfilled, onrejected) => this.get(key).then(onfulfilled, onrejected),
         };
     }
 

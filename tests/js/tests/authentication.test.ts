@@ -184,7 +184,7 @@ describe("Authentication integration tests", () => {
                     // agent.generate refuses an already-initialised agent: a
                     // reply lost to the flaky socket below lands exactly here —
                     // the first call still ran to completion server-side.
-                    const status = await ad4mClient.agent.status().catch(() => null)
+                    const status = await ad4mClient.agent.status().then(undefined, () => null)
                     if (status?.isInitialized) {
                         lastErr = null
                         break

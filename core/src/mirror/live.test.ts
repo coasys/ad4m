@@ -439,7 +439,7 @@ describe('live results around a loss, a resync and a write', () => {
         const { client, mirror, calls } = setup()
         await client.liveQuery('p1', { sparql: text }, (rows) => rows).first
         const entry = mirror.entry<string>({ method: 'agent.status', load: () => Promise.resolve('s') })
-        await entry.read()
+        await entry
         entry.subscribe((snapshot) => {
             if (snapshot.state === 'stale') client.querySparql('p1', text).catch(() => {})
         })

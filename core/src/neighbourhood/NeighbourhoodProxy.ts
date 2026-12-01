@@ -111,7 +111,7 @@ export class NeighbourhoodProxy {
     /**
      * Create a WebRTC media session.  Call `session.join(localStream)` to connect.
      *
-     * Reads the caller's DID (`client.agent.did()`) and the local executor's SFU status
+     * Reads the caller's DID (`client.agent.status()`) and the local executor's SFU status
      * (`client.runtime.sfuStatus()`) together; the client keeps both, so a later session
      * reads them locally. With `topology: "auto"`, a session uses the SFU only when it
      * is public and hosts every member of the neighbourhood.
@@ -120,7 +120,7 @@ export class NeighbourhoodProxy {
         const [agentDid, sfuStatus] = await Promise.all([
             readAgentDid(this.#apiClient),
             // Non-fatal: a session works without the SFU status.
-            sfuStatusEntry(this.#apiClient).read().catch((): undefined => undefined),
+            sfuStatusEntry(this.#apiClient).then(undefined, (): undefined => undefined),
         ])
         if (!agentDid) {
             throw new Error("Cannot create a call session: the executor reports no agent DID")

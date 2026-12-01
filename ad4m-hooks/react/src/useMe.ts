@@ -15,8 +15,8 @@ type MyInfo<T> = {
  * components using this hook with one client share the entries; two clients share nothing.
  */
 export function useMe<T>(client: Ad4mClient | undefined, formatter: (links: LinkExpression[]) => T): MyInfo<T> {
-  const status = useLive(useMemo(() => client?.agent.live.status(), [client]));
-  const me = useLive(useMemo(() => client?.agent.live.me(), [client]));
+  const status = useLive(useMemo(() => client?.agent.status(), [client]));
+  const me = useLive(useMemo(() => client?.agent.me(), [client]));
 
   const perspective = me?.value?.perspective;
   const profile = useMemo(

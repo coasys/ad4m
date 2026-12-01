@@ -8,8 +8,8 @@ import { useLive } from "./useLive";
  * share the entries; two clients share nothing.
  */
 export function useMe<T>(client: Ad4mClient, formatter: (links: LinkExpression[]) => T) {
-  const statusSnapshot = useLive(client.agent.live.status());
-  const meSnapshot = useLive(client.agent.live.me());
+  const statusSnapshot = useLive(client.agent.status());
+  const meSnapshot = useLive(client.agent.me());
 
   const status = computed(() => statusSnapshot.value.value);
   const me = computed(() => meSnapshot.value.value);

@@ -96,7 +96,7 @@ describe('KeyedCache', () => {
         expect(live.getSnapshot()).toMatchObject({ state: 'fresh', value: null });
         expect(seen).toEqual(['loading:undefined', 'fresh:null']);
         expect(loadMany).toHaveBeenCalledTimes(1);
-        expect(await live.read()).toBeNull();
+        expect(await live).toBeNull();
         expect(loadMany).toHaveBeenCalledTimes(2);
         // A set() replaces the null, a markStale() makes it load again.
         cache.set('x', 'there');
@@ -199,7 +199,7 @@ describe('KeyedCache', () => {
         const live = cache.live('k');
         const off = live.subscribe(() => {});
         await until(() => live.getSnapshot().state === 'error');
-        await live.read().catch(() => {});
+        await live.then(undefined, () => {});
         await until(() => live.getSnapshot().state === 'fresh');
         expect(live.getSnapshot()).toMatchObject({ value: null, error: undefined });
         off();

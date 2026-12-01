@@ -15,7 +15,7 @@ type Props<T> = {
  */
 export function useAgent<T>(props: Props<T>) {
   const did = typeof props.did === "function" ? props.did() : props.did;
-  const live = useMemo(() => (did ? props.client.live.byDID(did) : undefined), [props.client, did]);
+  const live = useMemo(() => (did ? props.client.byDID(did) : undefined), [props.client, did]);
   const snapshot = useLive(live);
 
   const agent = snapshot?.value ?? undefined;

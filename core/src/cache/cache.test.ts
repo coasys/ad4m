@@ -422,8 +422,8 @@ describe('AgentClient Cache', () => {
     });
 
     test('agent-updated for the own DID replaces me(); for another DID it leaves me() alone', async () => {
-        const me = ad4m.agent.live.me();
-        await me.read();
+        const me = ad4m.agent.me();
+        await me;
         const seen: unknown[] = [];
         me.subscribe(s => seen.push(s.value?.directMessageLanguage));
 
@@ -437,10 +437,10 @@ describe('AgentClient Cache', () => {
     });
 
     test('agent-updated refreshes the live view of a profile before its TTL runs out', async () => {
-        const live = ad4m.agent.live.byDID('did:test:view');
+        const live = ad4m.agent.byDID('did:test:view');
         const seen: unknown[] = [];
         live.subscribe(s => seen.push([s.state, s.value?.directMessageLanguage]));
-        await live.read();
+        await live;
 
         lastOf(MockWebSocket.instances).emit({
             type: 'agent-updated',
@@ -453,14 +453,14 @@ describe('AgentClient Cache', () => {
     });
 
     test('after a lag marker the subscribed profiles reload together, the others wait for a read', async () => {
-        const subscribed = ['did:test:sub-1', 'did:test:sub-2'].map(did => ad4m.agent.live.byDID(did));
+        const subscribed = ['did:test:sub-1', 'did:test:sub-2'].map(did => ad4m.agent.byDID(did));
         subscribed.forEach(live => live.subscribe(() => {}));
-        await Promise.all(subscribed.map(live => live.read()));
+        await Promise.all(subscribed);
         await ad4m.agent.byDID('did:test:idle');
         rpcCallLog = [];
 
         lastOf(MockWebSocket.instances).emit({ type: 'query-subscription-update', lagged: true });
-        await Promise.all(subscribed.map(live => live.read()));
+        await Promise.all(subscribed);
 
         const calls = rpcCallLog.filter(c => c.type === 'agent.byDIDs');
         expect(calls.map(c => c.params.dids)).toEqual([['did:test:sub-1', 'did:test:sub-2']]);
@@ -487,7 +487,7 @@ describe('AgentClient Cache', () => {
         };
 
         try {
-            const view = ad4m.agent.live.byDID('did:test:fail');
+            const view = ad4m.agent.byDID('did:test:fail');
             const off = view.subscribe(() => {});
             await expect(ad4m.agent.byDID('did:test:fail')).rejects.toMatchObject({ status: 500 });
             expect(view.getSnapshot().state).toBe('error');

@@ -107,8 +107,8 @@ describe('two clients share nothing', () => {
         // Alice's first read is her stored value, shown stale; one read of the executor replaces it.
         const first = await alice.agent.byDID('did:test:friend');
         expect(first.directMessageLanguage).toBe('lang://alice-stored');
-        await until(() => alice.agent.live.byDID('did:test:friend').getSnapshot().state === 'fresh');
-        expect(alice.agent.live.byDID('did:test:friend').getSnapshot().value?.directMessageLanguage).toBe('lang://net');
+        await until(() => alice.agent.byDID('did:test:friend').getSnapshot().state === 'fresh');
+        expect(alice.agent.byDID('did:test:friend').getSnapshot().value?.directMessageLanguage).toBe('lang://net');
         expect(calls('agent.byDIDs').map(c => c.token)).toEqual(['bob', 'alice']);
 
         // What each client wrote is under its own origin + DID.
@@ -369,13 +369,13 @@ describe('KeyedCache views', () => {
         });
         const live = cache.live('k');
         const off = live.subscribe(() => {});
-        await expect(live.read()).rejects.toThrow('boom');
+        await expect(live).rejects.toThrow('boom');
         expect(live.getSnapshot()).toMatchObject({ state: 'error', value: undefined });
         off();
         expect(live.getSnapshot()).toMatchObject({ state: 'unknown', error: undefined });
 
         fail = false;
-        expect(await live.read()).toBe('k');
+        expect(await live).toBe('k');
         expect(live.getSnapshot()).toMatchObject({ state: 'fresh', value: 'k', error: undefined });
     });
 

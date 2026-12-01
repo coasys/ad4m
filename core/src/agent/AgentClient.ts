@@ -10,7 +10,7 @@ import {
 } from "./Agent";
 import { HostingUserInfo, PaymentRequestResult, ComputeLogEntry } from "../runtime/RuntimeTypes";
 import { AgentStatus } from "./AgentStatus";
-import { agentDid, agentStatusEntry } from "./statusEntry";
+import { agentStatusEntry } from "./statusEntry";
 import type { Live } from "../mirror/Mirror";
 import type { Entry } from "../mirror/Entry";
 import { AGENT_KIND } from "./AgentKind";
@@ -86,10 +86,10 @@ export class AgentClient {
   /**
    * The agent itself. One value is kept per client and followed: `agent-updated` for the
    * own DID and the results of {@link updatePublicPerspective} and
-   * {@link updateDirectMessageLanguage} replace it. The returned object is shared: do not change it.
+   * {@link updateDirectMessageLanguage} replace it. The value is shared: do not change it.
    */
-  async me(): Promise<Agent> {
-    return this.#meEntry().read();
+  me(): Live<Agent> {
+    return this.#meEntry();
   }
 
   /** The one `agent.get` entry of this client's mirror, made on first use. */
@@ -145,35 +145,11 @@ export class AgentClient {
    * The agent's status. One value is kept per client and followed: `agent-status-changed`
    * and the results of {@link generate}, {@link import}, {@link lock} and {@link unlock}
    * replace it, and a reconnect makes the next read ask the executor again. Concurrent
-   * reads share one request. The returned object is shared: do not change it.
+   * reads share one request. The value is shared: do not change it.
    */
-  async status(): Promise<AgentStatus> {
-    return this.#statusEntry().read();
+  status(): Live<AgentStatus> {
+    return this.#statusEntry();
   }
-
-  /**
-   * The agent's own DID, read from {@link status}, or `null` while the executor reports none.
-   * A status with no DID is not kept: the next call asks again.
-   */
-  async did(): Promise<string | null> {
-    return agentDid(this.#apiClient);
-  }
-
-  /** Views on the client's mirror entries: subscribe for changes, or read. */
-  readonly live = {
-    /** The agent's status; {@link status} reads it. */
-    status: (): Live<AgentStatus> => this.#statusEntry(),
-    /** The agent itself; {@link me} reads it. */
-    me: (): Live<Agent> => this.#meEntry(),
-    /** The hosting account of this client's user; {@link hostingUserInfo} reads it. */
-    hostingUserInfo: (): Live<HostingUserInfo> => this.#hostingEntry(),
-    /**
-     * The agent with this DID; {@link byDID} reads it. The value is `undefined` until a read
-     * answers. A DID the executor does not know is `fresh` with the value `null` (while the
-     * view has a subscriber; the answer is not kept, so a read asks again).
-     */
-    byDID: (did: string): Live<Agent | null> => this.#agents().live(did),
-  };
 
   #statusEntry(): Entry<AgentStatus> {
     return (this.#status ??= agentStatusEntry(this.#apiClient));
@@ -205,11 +181,13 @@ export class AgentClient {
   }
 
   /**
-   * The agent with this DID, or `null` when it is unknown. Concurrent calls
-   * for any DIDs share one `agent.byDIDs` request.
+   * The agent with this DID, or `null` when it is unknown. Concurrent reads of any DIDs
+   * share one `agent.byDIDs` request. The snapshot's value is `undefined` until a read
+   * answers; an unknown DID is `fresh` with the value `null` while the view has a
+   * subscriber (the answer is not kept, so a later read asks again).
    */
-  async byDID(did: string): Promise<Agent> {
-    return this.#agents().get(did) as Promise<Agent>;
+  byDID(did: string): Live<Agent | null> {
+    return this.#agents().live(did);
   }
 
   /**
@@ -406,10 +384,10 @@ export class AgentClient {
    * The hosting account of this client's user. One value is kept per client and followed:
    * `hosting-user-info-changed` replaces it, {@link setHotWalletAddress} makes it stale, and a
    * reconnect makes the next read ask the executor again. Concurrent reads share one request.
-   * The returned object is shared: do not change it.
+   * The value is shared: do not change it.
    */
-  async hostingUserInfo(): Promise<HostingUserInfo> {
-    return this.#hostingEntry().read();
+  hostingUserInfo(): Live<HostingUserInfo> {
+    return this.#hostingEntry();
   }
 
   /** The one `hosting.info` entry of this client's mirror, made on first use; it hears `hosting-user-info-changed`. */

@@ -24,7 +24,7 @@ export function useAgent<T>(client: AgentClient, did: string | Function, formatt
   };
   watch(
     [() => client, didRef],
-    ([c, d]) => follow(d ? (c as AgentClient).live.byDID(d as string) : undefined),
+    ([c, d]) => follow(d ? (c as AgentClient).byDID(d as string) : undefined),
     { immediate: true }
   );
   onScopeDispose(() => unsubscribe?.());

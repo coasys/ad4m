@@ -2,8 +2,8 @@ import { useCallback, useSyncExternalStore } from "react";
 import type { Live, MirrorSnapshot } from "@coasys/ad4m";
 
 /**
- * The snapshot of one of the client's mirror entries (`client.agent.live.me()` and the
- * like), re-rendering whenever it changes. Subscribing makes an entry that is not fresh load.
+ * The snapshot of one of the client's mirrored values (`client.agent.me()` and the
+ * like), re-rendering whenever it changes. Subscribing makes a value that is not fresh load.
  * Pass a view that stays the same between renders (memoize `byDID(did)`). `undefined`
  * while there is no client.
  */

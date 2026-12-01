@@ -5,9 +5,11 @@
 import { Ad4mClient } from '../Ad4mClient';
 import { Agent } from '../agent/Agent';
 import { AgentStatus } from '../agent/AgentStatus';
-import { PerspectiveHandle } from '../perspectives/PerspectiveHandle';
+import { Perspective } from '../perspectives/Perspective';
+import { PerspectiveProxy } from '../perspectives/PerspectiveProxy';
 import { HostingUserInfo } from '../runtime/RuntimeTypes';
 import { LinkQuery } from '../perspectives/LinkQuery';
+import type { Snapshot } from './Entry';
 
 // An in-memory IndexedDB: one map per database and store name, shared by every client.
 // Like IndexedDB it keeps a copy of what is put and returns a copy.
@@ -70,6 +72,10 @@ let holding = new Set<string>();
 let failing = new Set<string>();
 /** What the executor has. */
 let perspectives: string[] = [];
+/** The name of each renamed perspective. */
+let names: Record<string, string> = {};
+/** The neighbourhood of each shared perspective. */
+let neighbourhoods: Record<string, unknown> = {};
 let rows: Record<string, any[]> = {};
 let dids: Record<string, string> = {};
 
@@ -80,7 +86,7 @@ function release(method: string) {
     held.delete(method);
 }
 
-const handle = (uuid: string) => ({ uuid, name: `name-${uuid}`, state: 'PRIVATE', sharedUrl: null, neighbourhood: null, owners: [] });
+const handle = (uuid: string) => ({ uuid, name: names[uuid] ?? `name-${uuid}`, state: 'PRIVATE', sharedUrl: null, neighbourhood: neighbourhoods[uuid] ?? null, owners: [] });
 
 class FakeWebSocket {
     static instances: FakeWebSocket[] = [];
@@ -125,6 +131,7 @@ class FakeWebSocket {
             case 'hosting.info': return { userInfo: { email: 'me@test.com', credits: 5, hotWalletAddress: null, freeAccess: false } };
             case 'sfu.status': return { enabled: false };
             case 'perspective.all': return perspectives.map(handle);
+            case 'perspective.get': return handle(params.uuid);
             case 'perspective.subscribe': return { subscriptionId: params.subscriptionId, revision: 0, result: rows[params.uuid] ?? [] };
             case 'perspective.querySparql': return JSON.stringify([{ s: 'one-shot' }]);
             case 'agent.byDIDs': return params.dids.map((d: string) => ({ did: d, perspective: null, directMessageLanguage: 'lang://net' }));
@@ -150,6 +157,8 @@ beforeEach(() => {
     holding = new Set();
     failing = new Set();
     perspectives = ['p1', 'p2'];
+    neighbourhoods = {};
+    names = {};
     rows = { p1: [{ s: 'first' }], p2: [{ s: 'second' }] };
     dids = {};
     FakeWebSocket.instances = [];
@@ -168,8 +177,8 @@ const statusOf = (live: { getSnapshot(): { status: string } }): string => live.g
 /** One session that watches the status, the list and a live query on each perspective. */
 async function session(token = 'alice') {
     const c = client(token);
-    const status = c.agent.live.status();
-    const list = c.perspective.live.all();
+    const status = c.agent.status();
+    const list = c.perspective.all();
     status.subscribe(() => {});
     list.subscribe(() => {});
     await until(() => status.getSnapshot().state === 'fresh' && list.getSnapshot().state === 'fresh');
@@ -189,8 +198,8 @@ function end(c: Ad4mClient) {
 /** A session that watched the status and the own agent. */
 async function sessionOfMe() {
     const c = client();
-    c.agent.live.status().subscribe(() => {});
-    c.agent.live.me().subscribe(() => {});
+    c.agent.status().subscribe(() => {});
+    c.agent.me().subscribe(() => {});
     await until(() => kept(ENTRIES, 'did:test:alice', 'agent.get').length === 1);
     end(c);
 }
@@ -202,8 +211,8 @@ describe('after a reload', () => {
 
         hold('agent.status', 'perspective.all', 'perspective.subscribe');
         const c = client();
-        const status = c.agent.live.status();
-        const list = c.perspective.live.all();
+        const status = c.agent.status();
+        const list = c.perspective.all();
         status.subscribe(() => {});
         list.subscribe(() => {});
         const live = open(c, 'p1');
@@ -255,7 +264,7 @@ describe('after a reload', () => {
         hold('agent.get');
         const c = client();
         const seen: [string, string | undefined][] = [];
-        c.agent.live.me().subscribe((s) => seen.push([s.state, s.value?.did]));
+        c.agent.me().subscribe((s) => seen.push([s.state, s.value?.did]));
         let resolved: string | undefined;
         const read = c.agent.me().then((me) => { resolved = me.did; });
 
@@ -280,9 +289,9 @@ describe('after a reload', () => {
         hold('perspective.all');
         perspectives = ['p9'];
         const c = client();
-        const list = c.perspective.live.all();
+        const list = c.perspective.all();
         const answered: string[][] = [];
-        const read = () => list.read().then((handles) => { answered.push(handles.map((h) => h.uuid)); });
+        const read = () => list.then((handles) => { answered.push(handles.map((h) => h.uuid)); });
         // The first read of the entry: it starts the load of the stored copy.
         const first = read();
         const seen: [string, string[] | undefined][] = [];
@@ -299,13 +308,65 @@ describe('after a reload', () => {
         expect(calls('perspective.all')).toHaveLength(1);
     });
 
+    test('subscribers of perspective.all() see the stored perspectives as proxies, stale; awaited, it gives the list of the executor with the same proxies', async () => {
+        end((await session()).c);
+        hold('perspective.all');
+        perspectives = ['p1', 'p3'];
+        const c = client();
+        const list = c.perspective.all();
+        const seen: Snapshot<PerspectiveProxy[]>[] = [];
+        list.subscribe((s) => seen.push(s));
+        let resolved: PerspectiveProxy[] | undefined;
+        const read = list.then((proxies) => { resolved = proxies; });
+
+        await until(() => calls('perspective.all').length === 1);
+        await turn();
+        expect(seen.map((s) => [s.state, s.value?.map((p) => p.uuid)])).toEqual([
+            ['loading', undefined],
+            ['stale', ['p1', 'p2']],
+            ['loading', ['p1', 'p2']],
+        ]);
+        const [p1, p2] = seen[1].value!;
+        expect(p1).toBeInstanceOf(PerspectiveProxy);
+        expect(p2).toBeInstanceOf(PerspectiveProxy);
+        expect(resolved).toBeUndefined();
+
+        release('perspective.all');
+        await read;
+        expect(resolved!.map((p) => p.uuid)).toEqual(['p1', 'p3']);
+        expect(resolved![0]).toBe(p1);
+        expect(list.getSnapshot()).toMatchObject({ state: 'fresh' });
+        expect(list.getSnapshot().value).toBe(resolved);
+    });
+
+    test('a stored list that loads late does not take a proxy back from what the executor answered', async () => {
+        end((await session()).c);
+        names.p1 = 'renamed';
+        hold('perspective.all');
+        let answer!: () => void;
+        slow.set(ENTRIES, new Promise<void>((r) => { answer = r; }));
+        const c = client();
+        const list = c.perspective.all();
+        list.subscribe(() => {});
+        const p1 = (await c.perspective.byUUID('p1'))!;
+        expect(list.getSnapshot().value).toBeUndefined();
+
+        answer();
+        await until(() => list.getSnapshot().value !== undefined);
+        expect(list.getSnapshot().value![0]).toBe(p1);
+        expect(p1.name).toBe('renamed');
+        release('perspective.all');
+        expect((await list)[0]).toBe(p1);
+        expect(p1.name).toBe('renamed');
+    });
+
     // A browser store answers the first status lookup late, so these values come first.
     test('values that arrive before the status are stored once the status names the DID', async () => {
         hold('agent.status');
         const c = client();
-        const status = c.agent.live.status();
-        const me = c.agent.live.me();
-        const list = c.perspective.live.all();
+        const status = c.agent.status();
+        const me = c.agent.me();
+        const list = c.perspective.all();
         for (const live of [status, me, list]) live.subscribe(() => {});
         await open(c, 'p1').first;
         await until(() => me.getSnapshot().state === 'fresh' && list.getSnapshot().state === 'fresh');
@@ -315,56 +376,54 @@ describe('after a reload', () => {
     });
 
     test('a stored value is an instance of its class again, with its methods', async () => {
+        neighbourhoods.p1 = { author: 'did:test:alice', timestamp: '2026-01-01T00:00:00Z', data: { linkLanguage: 'lang://links', meta: { links: [] } }, proof: {} };
         const before = client();
-        before.agent.live.status().subscribe(() => {});
-        before.agent.live.me().subscribe(() => {});
-        before.agent.live.hostingUserInfo().subscribe(() => {});
-        before.perspective.live.all().subscribe(() => {});
+        before.agent.status().subscribe(() => {});
+        before.agent.me().subscribe(() => {});
+        before.agent.hostingUserInfo().subscribe(() => {});
+        before.perspective.all().subscribe(() => {});
         await until(() => kept(ENTRIES, 'did:test:alice').length === 3);
         end(before);
 
         hold('agent.status', 'agent.get', 'hosting.info', 'perspective.all');
         const c = client();
-        const status = c.agent.live.status();
-        const me = c.agent.live.me();
-        const hosting = c.agent.live.hostingUserInfo();
-        const list = c.perspective.live.all();
+        const status = c.agent.status();
+        const me = c.agent.me();
+        const hosting = c.agent.hostingUserInfo();
+        const list = c.perspective.all();
         const lives = [status, me, hosting, list];
         for (const live of lives) live.subscribe(() => {});
         await until(() => lives.every((live) => live.getSnapshot().value !== undefined));
         expect(status.getSnapshot().value).toBeInstanceOf(AgentStatus);
         expect(hosting.getSnapshot().value).toBeInstanceOf(HostingUserInfo);
-        expect(list.getSnapshot().value![0]).toBeInstanceOf(PerspectiveHandle);
+        expect((list.getSnapshot().value![0].neighbourhood!.data.meta as Perspective).get(new LinkQuery({}))).toEqual([]);
         expect(me.getSnapshot().value).toBeInstanceOf(Agent);
         expect(me.getSnapshot().value!.perspective!.get(new LinkQuery({}))).toEqual([]);
     });
 
-    test('status() and did() do not answer from storage while a stored status is shown', async () => {
+    test('status() does not answer from storage while a stored status is shown', async () => {
         end((await session()).c);
         dids.alice = 'did:test:renewed';
         hold('agent.status');
         const c = client();
-        c.agent.live.status().subscribe(() => {});
-        await until(() => c.agent.live.status().getSnapshot().value !== undefined);
+        c.agent.status().subscribe(() => {});
+        await until(() => c.agent.status().getSnapshot().value !== undefined);
 
-        let status: string | undefined;
-        let did: string | null | undefined;
-        c.agent.status().then((s) => { status = s.did; });
-        c.agent.did().then((d) => { did = d; });
+        let did: string | undefined;
+        c.agent.status().then((s) => { did = s.did; });
         await turn();
-        expect([status, did]).toEqual([undefined, undefined]);
+        expect(did).toBeUndefined();
         release('agent.status');
-        await until(() => status !== undefined && did !== undefined);
-        expect([status, did]).toEqual(['did:test:renewed', 'did:test:renewed']);
+        await until(() => did !== undefined);
+        expect(did).toBe('did:test:renewed');
         expect(calls('agent.status')).toHaveLength(1);
     });
 
-    test('status() and did() as the very first reads wait for the executor, though a status is stored', async () => {
+    test('status() as the very first read waits for the executor, though a status is stored', async () => {
         end((await session()).c);
         dids.alice = 'did:test:renewed';
         const c = client();
-        const read = await Promise.all([c.agent.status().then((s) => s.did), c.agent.did()]);
-        expect(read).toEqual(['did:test:renewed', 'did:test:renewed']);
+        expect((await c.agent.status()).did).toBe('did:test:renewed');
         expect(calls('agent.status')).toHaveLength(1);
     });
 
@@ -387,8 +446,8 @@ describe('after a reload', () => {
 
     test('createSession() as the very first read waits for the SFU status of the executor, not the stored one', async () => {
         const before = client();
-        before.agent.live.status().subscribe(() => {});
-        before.runtime.live.sfuStatus().subscribe(() => {});
+        before.agent.status().subscribe(() => {});
+        before.runtime.sfuStatus().subscribe(() => {});
         await until(() => kept(ENTRIES, 'did:test:alice', 'sfu.status').length === 1);
         end(before);
 
@@ -506,8 +565,8 @@ describe('what drops a stored value', () => {
         perspectives = ['p1'];
         hold('agent.status', 'perspective.subscribe');
         const c = client('next');
-        c.agent.live.status().subscribe(() => {});
-        await c.perspective.live.all().read();
+        c.agent.status().subscribe(() => {});
+        await c.perspective.all();
         await c.perspective.addLink('p1', { source: 'a://b', target: 'c://d' });
         expect(kept(LIVE, 'did:test:alice')).toHaveLength(2);
         release('agent.status');
@@ -536,7 +595,7 @@ describe('what drops a stored value', () => {
         const before = await session();
         end(before.c);
         const c = client();
-        c.agent.live.status().subscribe(() => {});
+        c.agent.status().subscribe(() => {});
         await open(c, 'p2').first;
         FakeWebSocket.instances.at(-1)!.emit({ type: 'perspective-removed', perspectiveUuid: 'p1', uuid: 'p1' });
         await until(() => kept(LIVE, before.did, '"p1"').length === 0);
@@ -557,7 +616,7 @@ describe('what drops a stored value', () => {
         end(before.c);
         perspectives = ['p2'];
         const c = client();
-        c.perspective.live.all().subscribe(() => {});
+        c.perspective.all().subscribe(() => {});
         await until(() => kept(LIVE, before.did, '"p1"').length === 0);
         expect(kept(LIVE, before.did, '"p2"')).toHaveLength(1);
     });
@@ -566,7 +625,7 @@ describe('what drops a stored value', () => {
         const before = await session();
         end(before.c);
         const c = client();
-        await c.perspective.live.all().read();
+        await c.perspective.all();
         await c.perspective.remove('p1');
         await until(() => kept(ENTRIES, before.did, 'perspective.all').length === 0);
     });
@@ -590,8 +649,8 @@ describe('whose value is it', () => {
         end((await session()).c);
         hold('agent.status', 'perspective.all', 'perspective.subscribe');
         const bob = client('bob');
-        const status = bob.agent.live.status();
-        const list = bob.perspective.live.all();
+        const status = bob.agent.status();
+        const list = bob.perspective.all();
         status.subscribe(() => {});
         list.subscribe(() => {});
         const live = open(bob, 'p1');
@@ -606,18 +665,18 @@ describe('whose value is it', () => {
         end((await session()).c);
         hold('agent.status', 'perspective.subscribe');
         const c = client('alice', 'http://10.0.0.5:12000');
-        c.agent.live.status().subscribe(() => {});
+        c.agent.status().subscribe(() => {});
         const live = open(c, 'p1');
         await until(() => calls('perspective.subscribe').length === 1);
         await turn();
-        expect(c.agent.live.status().getSnapshot().value).toBeUndefined();
+        expect(c.agent.status().getSnapshot().value).toBeUndefined();
         expect(statusOf(live)).toBe('loading');
     });
 
     test('no stored key or value holds the token', async () => {
         dids['secret-token-value'] = 'did:test:s';
         const c = client('secret-token-value');
-        c.agent.live.status().subscribe(() => {});
+        c.agent.status().subscribe(() => {});
         await until(() => keys(ENTRIES).length === 1);
         expect(JSON.stringify([...databases.get(ENTRIES)!])).not.toContain('secret-token-value');
     });
@@ -649,7 +708,7 @@ describe('whose value is it', () => {
         // The list is read first: it drops the results of removed perspectives before the DID is known.
         hold('agent.status');
         const c = client();
-        await c.perspective.live.all().read();
+        await c.perspective.all();
         await until(() => logged.mock.calls.some(([first]) => first === 'Error in the mirror store:'));
         release('agent.status');
         end(c);
@@ -671,9 +730,9 @@ describe('whose value is it', () => {
 
         // A value stored again under this client's keys by another tab is not read.
         databases.get(ENTRIES)!.set(`${ORIGIN}|${did}|sfu.status`, { ts: Date.now(), value: '{"enabled":true}' });
-        const sfu = c.runtime.live.sfuStatus();
+        const sfu = c.runtime.sfuStatus();
         const before = reads.length;
-        await expect(sfu.read()).rejects.toThrow();
+        await expect(sfu.then()).rejects.toThrow();
         expect(sfu.getSnapshot().value).toBeUndefined();
         expect(reads.slice(before)).toEqual([]);
     });
@@ -683,7 +742,7 @@ describe('whose value is it', () => {
         end(before.c);
         hold('agent.status');
         const c = client();
-        c.agent.live.status().read().catch(() => {});
+        c.agent.status().then(undefined, () => {});
         await until(() => FakeWebSocket.instances.at(-1)!.readyState === 1 && calls('agent.status').length === 1);
         FakeWebSocket.instances.at(-1)!.refuse();
         await until(() => keys(ENTRIES).length === 0 && keys(LIVE).length === 0);
@@ -702,7 +761,7 @@ describe('bounds', () => {
 
     test('past the count bound the oldest unwatched results go first, and no watched one', async () => {
         const c = client();
-        c.agent.live.status().subscribe(() => {});
+        c.agent.status().subscribe(() => {});
         await until(() => kept(ENTRIES, 'did:test:alice', '').length === 0 && keys(ENTRIES).length === 1);
         const watched = open(c, 'oldest', { sparql: 'watched' });
         await watched.first;
@@ -726,8 +785,8 @@ describe('bounds', () => {
             { ts: i, value: JSON.stringify(['y'.repeat(209_000)]) },
         ])));
         const c = client();
-        c.agent.live.status().subscribe(() => {});
-        await until(() => c.agent.live.status().getSnapshot().state === 'fresh');
+        c.agent.status().subscribe(() => {});
+        await until(() => c.agent.status().getSnapshot().state === 'fresh');
         rows.p1 = [{ s: 'z'.repeat(200_000) }];
         await open(c, 'p1').first;
         await until(() => kept(LIVE, 'did:test:alice', '"p1"').length === 1);
@@ -741,7 +800,7 @@ describe('bounds', () => {
         const c = client();
         await c.agent.status();
         await c.perspective.all();
-        await c.runtime.live.sfuStatus().read();
+        await c.runtime.sfuStatus();
         await open(c, 'p1').first;
         await until(() => kept(LIVE, 'did:test:alice').length === 1);
         expect(kept(ENTRIES, 'did:test:alice')).toEqual([]);
