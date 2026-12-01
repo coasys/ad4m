@@ -9175,7 +9175,8 @@ mod tests {
         let bot_key = DeviceKey {
             id: chain.state().next_device_id(),
             sign: bot.key(),
-            enc: ad4m_identity_core::encode_x25519_multikey(&[seed; 32]),
+            // Its own enc: d1 holds [seed; 32], and a log admits one standing key per enc.
+            enc: ad4m_identity_core::encode_x25519_multikey(&[seed.wrapping_add(1); 32]),
             life: KeyLife::Bot(BotScope {
                 can: can.iter().map(|a| a.to_string()).collect(),
                 expires: 4_000_000_000,
