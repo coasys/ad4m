@@ -905,3 +905,27 @@ mod revision_tests;
 
 #[path = "mount_provenance_tests.rs"]
 mod provenance_tests;
+
+#[tokio::test]
+async fn mount_list_exposes_shapes_behind_until_adoption() {
+    let lang = load_mount_test_language().await;
+    let (mut p, _) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    let listed = serde_json::to_value(p.mount_list().await.unwrap()).unwrap();
+    assert_eq!(listed[0]["shapesBehind"], false);
+    interact(
+        &format!("{lang}://project"),
+        "setVersion",
+        json!({"version": "3"}),
+    )
+    .await
+    .unwrap();
+    p.sync_mount(&lang).await.unwrap();
+    let listed = serde_json::to_value(p.mount_list().await.unwrap()).unwrap();
+    assert_eq!(listed[0]["shapesBehind"], true);
+    assert_eq!(listed[0]["shapesVersion"], "2");
+    p.mount(&lang).await.unwrap();
+    let listed = serde_json::to_value(p.mount_list().await.unwrap()).unwrap();
+    assert_eq!(listed[0]["shapesBehind"], false);
+    assert_eq!(listed[0]["shapesVersion"], "3");
+}
