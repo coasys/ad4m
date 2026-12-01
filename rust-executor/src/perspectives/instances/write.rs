@@ -1094,7 +1094,7 @@ pub(super) async fn require_members_left(
                 .collect::<Result<_, _>>()
                 .map_err(|error| invalid(&class_name, vec![error]))?;
         } else if (!mirrored && members.is_empty())
-            || crate::perspectives::perspective_instance::called_before(&base_uri)
+            || crate::perspectives::perspective_instance::call_attempted()
         {
             return Err(failed(&class_name, WriteStep::ReadCollection { collection: collection.to_string() },
                 anyhow!("cannot establish authoritative membership of required call-backed collection '{collection}'")));
