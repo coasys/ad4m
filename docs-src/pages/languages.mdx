@@ -483,9 +483,9 @@ executor:
 shapes. Each executor deactivates the mount and removes its mirror. Class claims
 belong to the purpose while its entry holds them, so another build can replace it.
 `perspective.mounts` reports each purpose's language, classes, entry author and time,
-phase and `shapesBehind` in one list. An expression-only binding is Active with
-empty `classes` and no mirror ledger. The list preserves any class claims a shared
-entry carries. `syncMount` is a no-op
+phase and `shapesBehind` in one list. `classes` are the classes the entry claims;
+`mount` derives them from the language's shapes, so an expression-only binding it
+writes is Active with empty `classes` and no mirror ledger. `syncMount` is a no-op
 for it. A property with `resolveLanguage: "purpose:file-storage"` writes through
 the Language mounted in that purpose; reads use the stored expression URL.
 If that Language is not installed or its expression writer fails, model creates,

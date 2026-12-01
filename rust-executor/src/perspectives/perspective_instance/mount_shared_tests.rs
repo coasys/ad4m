@@ -949,10 +949,14 @@ async fn mount_list_includes_mirrors_and_template_bindings_without_a_kind_flag()
     }
 }
 
-/// The list preserves class claims from shared entries, even if a binding-only
-/// language did not supply them. Conflicting claims appear on refused rows too.
+/// The list reports the classes the signed entry claims; it does not check them
+/// against the language. `perspective.mount` derives an entry's classes from the
+/// language's shapes, so a binding-only mount it writes claims none, but a
+/// hand-written entry can claim classes its language does not bring (current
+/// behaviour, pinned here; whether activation should refuse that is open).
+/// Conflicting claims appear on refused rows too.
 #[tokio::test]
-async fn mount_list_preserves_shared_class_claims_on_in_force_and_refused_rows() {
+async fn mount_list_reports_entry_class_claims_on_in_force_and_refused_rows() {
     use super::mount_entry::SharedMount;
     let mirror = load_mount_test_language().await;
     let files = load_counting_language().await;
