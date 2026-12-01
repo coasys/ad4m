@@ -561,8 +561,9 @@ a resync. A `create` must return the `address` of the new record, and
 that agent needs the `expression:update` capability. On a multi-user
 executor, a managed user's call runs as that user. A mount reads
 `mountSnapshot()` as the perspective's single owner. A second local owner cannot
-join a perspective with an active or preparing mount, and a perspective with
-several owners cannot mount a Language. Interaction calls run as their caller.
+join a perspective while a mount binding is in force, local mount work remains,
+or the store still holds marked mirror data. A perspective with several owners
+cannot mount a Language. Interaction calls run as their caller.
 
 Template parameters are public language metadata. Put per-user secrets, such as
 a GitHub token or a project passphrase, in local language settings, never in a

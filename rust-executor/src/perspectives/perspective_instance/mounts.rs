@@ -765,9 +765,12 @@ impl PerspectiveInstance {
         self.mount_lifecycles.membership.clone().lock_owned().await
     }
 
-    /// Called under `mount_membership_lock`, including before any mount link exists.
-    pub(crate) async fn mount_is_preparing(&self) -> bool {
-        self.mount_lifecycles.is_preparing().await
+    /// Local mount work or mirror data, independent of which entry is in force.
+    /// Called under `mount_membership_lock`, so no activation can start between
+    /// checking the slots and ledger. Cleanup can leave marks after a slot goes inactive.
+    pub(crate) async fn has_local_mount_presence(&self) -> Result<bool, AnyError> {
+        Ok(self.mount_lifecycles.has_live_slots().await
+            || !self.sparql_store.mounted_languages()?.is_empty())
     }
 
     /// Whether `agent` is this perspective's single owner ([`Self::mount_owner`]).

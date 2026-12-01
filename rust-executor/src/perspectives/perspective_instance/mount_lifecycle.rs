@@ -180,12 +180,12 @@ impl MountLifecycles {
         slot.lock_owned().await
     }
 
-    /// A first mount reserves its slot before reading the owner's private snapshot.
-    /// The caller holds `membership`, so no first mount can start during this check.
-    pub(crate) async fn is_preparing(&self) -> bool {
+    /// Local mount work that has not retired, including a mirror awaiting cleanup.
+    /// The caller holds `membership`, so no activation can start during this check.
+    pub(crate) async fn has_live_slots(&self) -> bool {
         let slots: Vec<_> = self.slots.lock().unwrap().values().cloned().collect();
         for slot in slots {
-            if slot.lock().await.phase == MountPhase::Mounting {
+            if slot.lock().await.phase != MountPhase::Inactive {
                 return true;
             }
         }

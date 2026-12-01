@@ -79,7 +79,11 @@ describe("Mount integration", () => {
           new LanguageMetaInput("mount-links", "Local mount test links"));
         const url = await ad4m.neighbourhood.publishFromPerspective(
           perspective.uuid, linkLanguage.address, new Perspective([]));
+        await interact("setSnapshotFault", {extra: [
+          {class: "MountThing", address: "private", data: {title: "owner-only record"}},
+        ]});
         await perspective.mount(language);
+        expect(await perspective.get({source: `${language}://private`})).not.to.be.empty;
         let error: unknown;
         try { await joiner.neighbourhood.joinFromUrl(url); } catch (e) { error = e; }
         expect(String(error)).to.contain("mount requires a single owner");
@@ -87,10 +91,15 @@ describe("Mount integration", () => {
         expect(await perspective.mounts()).to.have.length(1);
         expect((await ad4m.neighbourhood.joinFromUrl(url)).uuid).to.equal(perspective.uuid);
         await perspective.unmount(language);
-        expect((await joiner.neighbourhood.joinFromUrl(url)).uuid).to.equal(perspective.uuid);
+        expect(await perspective.mounts()).to.have.length(0);
+        expect(await perspective.get({source: `${language}://private`})).to.have.length(0);
+        const joined = await joiner.neighbourhood.joinFromUrl(url);
+        expect(joined.uuid).to.equal(perspective.uuid);
+        expect(await joiner.perspective.queryLinks(joined.uuid, {source: `${language}://private`})).to.have.length(0);
       } finally {
         await ad4m.perspective.remove(perspective.uuid);
         joiner.close();
+        await interact("setSnapshotFault", {});
       }
     });
 
