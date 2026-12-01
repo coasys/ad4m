@@ -28,7 +28,7 @@ async fn mount_resync_batches_changed_record_reads_and_matches_deltas() {
     )
     .await
     .unwrap();
-    // Five changed records and one unchanged record, which must not be read.
+    // Five property changes and one provenance-only change share one read.
     for i in 1..=5 {
         create(
             &lang,
@@ -36,9 +36,7 @@ async fn mount_resync_batches_changed_record_reads_and_matches_deltas() {
         )
         .await;
     }
-    // The fixture changes provenance for every record. Keep this one's
-    // ordered collection empty: its ordering links would otherwise change
-    // with the author even though its data stays the same.
+    // The fixture changes provenance for every record, including this one.
     create(&lang, json!({"title": "unchanged"})).await;
     let (mut batched, _) = mounted(&lang).await;
     let (mut reference, _) = mounted(&lang).await;
@@ -93,6 +91,13 @@ async fn mount_resync_batches_changed_record_reads_and_matches_deltas() {
     .await
     .unwrap();
 
+    changed.push(MountEntry {
+        r#class: "MountThing".into(),
+        address: "t6".into(),
+        data: json!({"title": "unchanged", "done": false, "tags": []}),
+        author: changed[0].author.clone(),
+        timestamp: changed[0].timestamp.clone(),
+    });
     let before = batched.sparql_store.link_source_reads().len();
     let actual_report = batched.sync_mount(&lang).await.unwrap();
     let reads = batched.sparql_store.link_source_reads();
@@ -131,7 +136,7 @@ async fn mount_resync_batches_changed_record_reads_and_matches_deltas() {
     assert_eq!(things(&batched).await, things(&reference).await);
     assert_eq!(
         record_reads,
-        vec![(1..=5)
+        vec![(1..=6)
             .map(|i| format!("{lang}://t{i}"))
             .collect::<Vec<_>>()],
         "all changed records must share one store read"
@@ -259,7 +264,6 @@ async fn repeated_address_with_empty_provenance(empty_author: bool) {
     let own = batched.mount_own_classes(&lang).await.unwrap();
     let (records, skipped) = batched.stage_records(&lang, &own, &entries);
     assert!(skipped.is_empty());
-    let started = chrono::Utc::now().timestamp_millis();
     let mut slot = batched.mount_lifecycles.lock(&lang).await;
     let actual = batched
         .write_snapshot(&lang, &mut slot, records, skipped, next_mount_seq())
@@ -289,7 +293,6 @@ async fn repeated_address_with_empty_provenance(empty_author: bool) {
         actual, expected,
         "cached and freshly read links must yield the same diff"
     );
-    let finished = chrono::Utc::now().timestamp_millis();
     let mut mirrors = Vec::new();
     for p in [&batched, &reference] {
         let instances = things(p).await;
@@ -311,23 +314,8 @@ async fn repeated_address_with_empty_provenance(empty_author: bool) {
             "only visible record links remain owned"
         );
         for link in &mut links {
-            let is_flag = link.data.predicate.as_deref() == Some("rdf://type");
-            assert_eq!(
-                link.author,
-                if is_flag && empty_author {
-                    &lang
-                } else {
-                    author
-                }
-            );
-            if is_flag && !empty_author {
-                let time = chrono::DateTime::parse_from_rfc3339(&link.timestamp).unwrap();
-                assert!((started..=finished).contains(&time.timestamp_millis()));
-                // Each mirror writes at its own time. Compare all other decoration.
-                link.timestamp = timestamp.to_string();
-            } else {
-                assert_eq!(link.timestamp, timestamp);
-            }
+            assert_eq!(link.author, author);
+            assert_eq!(link.timestamp, timestamp);
         }
         mirrors.push(canonical(links));
     }
@@ -418,7 +406,7 @@ async fn mount_equal_timestamp_resync_keeps_same_provenance_as_delta() {
             .await
             .unwrap();
         assert_eq!(flags.len(), 1);
-        assert_eq!(flags[0].author, "mounttest://user/a");
+        assert_eq!(flags[0].author, "mounttest://user/z");
     }
 }
 
@@ -474,8 +462,8 @@ async fn mount_equal_timestamp_winner_is_independent_of_reader_order() {
                     address: "t1".to_string(),
                     source: source.clone(),
                     links: vec![copies[0].data.clone()],
-                    author: None,
-                    timestamp: None,
+                    author: Some(copies[0].author.clone()),
+                    timestamp: Some(copies[0].timestamp.clone()),
                 },
                 &mut current,
             )

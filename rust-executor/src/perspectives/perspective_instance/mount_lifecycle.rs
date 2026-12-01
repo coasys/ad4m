@@ -80,6 +80,8 @@ pub(crate) struct MountSlot {
     /// sweeps only addresses that left the snapshot, so an unchanged
     /// snapshot reads and writes nothing.
     pub(crate) digests: HashMap<String, u64>,
+    /// First observed time for records that omit a timestamp; stable across resyncs.
+    pub(crate) fallback_times: HashMap<String, String>,
 }
 
 /// How many deltas a `Mounting` slot keeps (review finding 5).
@@ -166,6 +168,7 @@ impl MountLifecycles {
                     queued: Vec::new(),
                     queue_overflowed: false,
                     digests: HashMap::new(),
+                    fallback_times: HashMap::new(),
                 }))
             })
             .clone();
@@ -201,6 +204,7 @@ impl MountLifecycles {
         slot.queued.clear();
         slot.queue_overflowed = false;
         slot.digests.clear();
+        slot.fallback_times.clear();
         slot.last_snapshot = 0;
         slot.seen.clear();
         slot.generation = self.generations.fetch_add(1, Ordering::SeqCst) + 1;

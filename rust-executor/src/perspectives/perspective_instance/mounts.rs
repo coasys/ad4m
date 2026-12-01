@@ -79,9 +79,10 @@ pub(crate) fn set_mount_resync_interval_for_test(interval: Duration) {
 pub(crate) static MIRROR_READS: AtomicU64 = AtomicU64::new(0);
 
 /// A digest of a record's wanted links, independent of their order.
-fn digest_of(links: &[Link]) -> u64 {
+fn digest_of(record: &StagedRecord) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut keys: Vec<(&str, &str, &str)> = links
+    let mut keys: Vec<(&str, &str, &str)> = record
+        .links
         .iter()
         .map(|l| {
             (
@@ -94,6 +95,8 @@ fn digest_of(links: &[Link]) -> u64 {
     keys.sort_unstable();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     keys.hash(&mut hasher);
+    record.author.hash(&mut hasher);
+    record.timestamp.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -106,6 +109,24 @@ struct StagedRecord {
     /// The record's provenance as the language gave it (design §6.3).
     author: Option<String>,
     timestamp: Option<String>,
+}
+
+impl StagedRecord {
+    fn resolve_provenance(&mut self, lang: &str, slot: &mut MountSlot) {
+        if self.author.as_deref().is_none_or(str::is_empty) {
+            self.author = Some(lang.to_string());
+        }
+        if self.timestamp.as_deref().is_none_or(str::is_empty) {
+            self.timestamp = Some(
+                slot.fallback_times
+                    .entry(self.address.clone())
+                    .or_insert_with(|| {
+                        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                    })
+                    .clone(),
+            );
+        }
+    }
 }
 
 /// Moves a mount left `Mounting` back to `Inactive`, and removes what it
@@ -606,12 +627,13 @@ impl PerspectiveInstance {
         // before those writes succeed. Repeated addresses must still apply
         // in order, including a later entry restoring the original digest.
         let mut staged_digests = BTreeMap::new();
-        for record in records {
+        for mut record in records {
             wanted.insert(record.address.clone());
             if slot.newer_than_snapshot(&record.address, seq) {
                 continue;
             }
-            let digest = digest_of(&record.links);
+            record.resolve_provenance(lang_address, slot);
+            let digest = digest_of(&record);
             if staged_digests
                 .get(&record.address)
                 .or_else(|| slot.digests.get(&record.address))
@@ -783,12 +805,13 @@ impl PerspectiveInstance {
         let mut written = self.mount_written(lang_address)?;
         let (records, skipped) = self.stage_records(lang_address, &own, &delta.changed);
         report.skipped = skipped;
-        for record in records {
+        for mut record in records {
             if !slot.delta_applies(&record.address, seq) {
                 continue;
             }
             let address = record.address.clone();
-            let digest = digest_of(&record.links);
+            record.resolve_provenance(lang_address, slot);
+            let digest = digest_of(&record);
             // Deltas still read per record: a later changed entry can name
             // the same source, and must see the preceding write.
             #[cfg(test)]
@@ -1258,7 +1281,11 @@ impl PerspectiveInstance {
         let mut kept = Vec::new();
         for link in current.iter() {
             let key = (link.data.predicate.clone(), link.data.target.clone());
-            if wanted_set.contains(&key) && claimed.insert(key) {
+            if wanted_set.contains(&key)
+                && author.as_deref() == Some(link.author.as_str())
+                && timestamp.as_deref() == Some(link.timestamp.as_str())
+                && claimed.insert(key)
+            {
                 kept.push(link.clone());
                 continue;
             }
