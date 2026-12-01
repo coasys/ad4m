@@ -1,6 +1,8 @@
+import { fileURLToPath } from "url";
 import { expect } from "chai";
 import {
     SHACLShape,
+    LanguageMetaInput,
     SHACLFlow,
     LinkQuery,
     Link,
@@ -75,6 +77,38 @@ export default function shaclRpcTests(testContext: TestContext) {
                     await testContext.ad4mClient.perspective.remove(p.uuid);
                 }
             }
+
+            it("call actions through mutate return minted ids and write through the language", async () => {
+                const client = testContext.ad4mClient;
+                const bundle = fileURLToPath(new URL("../../../rust-executor/src/languages/fixtures/mount_test_language.js", import.meta.url));
+                const published = await client.languages.publish(bundle, new LanguageMetaInput("mount-test", "Call action integration fixture"));
+                await client.languages.byAddress(published.address);
+                const lang = published.address;
+                const interact = async (address: string, name: string, params = {}) =>
+                    JSON.parse((await client.expression.interact(`${lang}://${address}`, { name, parametersStringified: JSON.stringify(params) }))!);
+                await interact("project", "reset");
+                await withPerspective("call-actions", async p => {
+                    const call = (source: string, predicate: string) => [{ action: "call", source, predicate, target: "{}" }];
+                    await p.registerShapes([SHACLShape.fromJSON({
+                        target_class: "mounttest://MountThing",
+                        constructor_actions: call(`${lang}://class/MountThing`, "create"),
+                        destructor_actions: call("this", "delete"),
+                        properties: [
+                            { path: "rdf://type", name: "type", has_value: "mounttest://MountThing", min_count: 1, max_count: 1 },
+                            { path: "mounttest://title", name: "title", writable: true, max_count: 1, setter: call("this", "update") },
+                        ],
+                    } as any)]);
+                    const { ids } = await p.mutate([{ op: "create", class: "mounttest://MountThing", id: "ignored://id", values: { title: "a" } }]);
+                    expect(ids).to.deep.equal([`${lang}://t1`]);
+                    // Call delta application belongs to mounting; seed its mirror's flag here.
+                    await p.add({ source: ids[0], predicate: "rdf://type", target: "mounttest://MountThing" });
+                    await p.mutate([{ op: "update", class: "mounttest://MountThing", id: ids[0], set: { title: "b" } }]);
+                    await p.mutate([{ op: "delete", class: "mounttest://MountThing", id: ids[0] }]);
+                    const calls = await interact("project", "calls");
+                    expect(calls.map(c => c.name)).to.deep.equal(["create", "update", "delete"]);
+                    expect(calls[1]).to.deep.equal({ address: "t1", name: "update", params: { title: "b" } });
+                });
+            });
 
             describe("before any class is registered", () => {
                 it("shapes() returns []", async () => {
