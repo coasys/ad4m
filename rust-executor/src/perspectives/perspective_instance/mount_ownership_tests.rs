@@ -36,6 +36,7 @@ fn main_agent_link_at_epoch(link: Link) -> LinkExpression {
         timestamp: EPOCH.to_string(),
         data,
         proof: ExpressionProof {
+            anchor: None,
             key: signing_key_id_for_context(&context).unwrap(),
             signature,
         },
@@ -75,6 +76,7 @@ async fn an_epoch_dated_link_of_a_foreign_author_survives_sync_and_unmount() {
             target: "literal:string:theirs".to_string(),
         },
         proof: ExpressionProof {
+            anchor: None,
             key: "did:key:z6MkForeignAuthorOfAnAnnotation#key".to_string(),
             signature: "00".to_string(),
         },
@@ -191,7 +193,9 @@ async fn a_link_stating_the_mount_mark_is_never_stored() {
     // `apply_diff`, which refuses the whole diff.
     expression.status = Some(LinkStatus::Local);
     assert!(
-        p.sparql_store.apply_diff(&[], &[expression]).is_err(),
+        p.sparql_store
+            .apply_diff(&[], &[expression], false)
+            .is_err(),
         "apply_diff took the mount mark"
     );
     assert!(
@@ -219,7 +223,7 @@ async fn a_caller_cannot_make_its_link_mount_written() {
         .add_link_expression(expression.clone(), LinkStatus::Local, None)
         .await;
     expression.status = Some(LinkStatus::Local);
-    let _ = p.sparql_store.apply_diff(&[], &[expression]);
+    let _ = p.sparql_store.apply_diff(&[], &[expression], false);
 
     let decorated = DecoratedLinkExpression::from((note.clone(), LinkStatus::Local));
     assert!(

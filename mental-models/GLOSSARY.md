@@ -36,11 +36,13 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Alias** (`LanguageController::language_aliases`): One of the names `did`, `lang`, `neighbourhood` and `perspective`, each of which stands for the address of a system language. Example: "`did://<did>` is an expression URL with the alias `did`." [Language addresses](languages/expressions/addresses.md)
 
+**Anchor** (`proof.anchor`, `identity::anchor_for`): The seq of the signer's key log that a link or an agent record names. The executor judges the signing key at that seq. Example: "The link's anchor is before the revocation of its key." [Link verdicts](perspectives/links/verdicts.md)
+
 **App grant** (`generate_capability_token`, `grants::mint`): The grant that an app gets when the owner of an agent approves the app's capability request. The app holds it as a JWT. Example: "The app grant lets the app read `perspective` on `*`." [App grants](agents/access/app-grants.md)
 
 **Auto-processor** (`AutoProcessorConfig`, `auto_processor_supervisor`): An instance in a perspective that makes the executor run interpretation on new messages in a scope, with no caller. Example: "The auto-processor runs interpretation on each new message in the channel." [Auto-processor](perspectives/social-dna/interpretation/auto-processor.md)
 
-**Base** (`FlowInstance.subject`, `expression_address` in `create_subject`): The URI that an instance, an interpretation overlay or a flow instance is about. Write "base", or "base URI" where a type name needs it. Example: "A flow instance binds one flow to one base." [Flows](perspectives/social-dna/flows/README.md) — not: base expression
+**Base** (`FlowInstance.subject`, `expression_address` in `create_subject_raw`): The URI that an instance, an interpretation overlay or a flow instance is about. Write "base", or "base URI" where a type name needs it. Example: "A flow instance binds one flow to one base." [Flows](perspectives/social-dna/flows/README.md) — not: base expression
 
 **Batch** (`create_batch`, `commit_batch`, `batch_store`): A set of link changes in memory that the executor stores and commits as one perspective diff. Example: "The batch commits 40 link additions as one perspective diff." [Link write path](perspectives/links/write-path.md)
 
@@ -102,7 +104,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Installing (a language)** (`language_by_ref`, `install_language`, `install_language_from_address`): Getting a bundle by its address, checking its hash, saving it and loading it into a language isolate. Example: "Installing a language checks the bundle's hash against its address." [Installing languages](languages/runtime/installing/README.md)
 
-**Instance** (`create_subject`, `update_subject`, MCP `instance_*` tools): A base whose links match the shape of a subject class. The full name is subject instance. Example: "`instance_create` makes an instance of `Message`." [Subject classes](perspectives/social-dna/subject-classes.md)
+**Instance** (`perspective.mutate`, MCP `instance_*` tools): A base whose links match the shape of a subject class. The full name is subject instance. Example: "`instance_create` makes an instance of `Message`." [Subject classes](perspectives/social-dna/subject-classes.md)
 
 **Interpretation** (`run_interpretation`, `InterpretationRun`): An executor pass that sends a transcript and the perspective's subject classes to an LLM and writes what the LLM extracts as instances. Each run stores an `InterpretationRun` with the model, prompt version, time and sources. Example: "The interpretation run extracted three tasks from the call transcript." [Interpretation](perspectives/social-dna/interpretation/README.md)
 
@@ -135,6 +137,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **Link language sync status** (`emitSyncStateChange`): The state that a link language reports about its own sync with its peers. The executor uses it to set the perspective state. Example: "p-diff-sync reports `LinkLanguageInstalledButNotSynced` when peer revisions differ." [Link languages](languages/link-languages/README.md)
 
 **Link server** (`link-server/`): A self-hosted Node.js server that stores the links of link-server rooms for the server link language. Example: "The link server stores the links of 12 link-server rooms." [Link server](languages/link-languages/link-server.md)
+
+**Link verdict** (`LinkVerdict`, `proof.valid`, `ad4m://ontology/linkVerdict`): Whether a link counts: `valid`, `invalid`, `cantCheck` or `flagged`, as the executor derives it from the signature and the signer's key log. Example: "A vote counts only when its link verdict is `valid`." [Link verdicts](perspectives/links/verdicts.md)
 
 **Link-server operator** (`link-server/src/operator.ts`): The person who runs a link server. Example: "The link-server operator lists the rooms in the dashboard." [Link server](languages/link-languages/link-server.md)
 
@@ -192,7 +196,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Oxigraph store** (`SparqlStore` in `perspectives/sparql_store.rs`, `make_reifier_iri`): The store that holds all links of one perspective, on RocksDB. For each link, a reifier holds the author, timestamp, proof, verdict and link status. Example: "The Oxigraph store keeps the link's proof on its reifier." [Oxigraph store](perspectives/links/oxigraph-store.md) — not: SPARQL store
 
-**Person identity** (`did:scid:coasys:1`, `rust-executor/src/identity/`): A person's DID, defined by a key log that the person's master keys sign. Agents whose keys the log lists as devices speak for the person. Example: "The laptop and phone agents speak for one person identity." [Person identity](agents/identity/person-identity.md)
+**Person identity** (`did:scid:coasys:1`, `rust-executor/src/identity/`): A person's DID, defined by a key log that the person's master keys sign (a device key signs only its own `unlink`). Agents whose keys the log lists as devices speak for the person. Example: "The laptop and phone agents speak for one person identity." [Person identity](agents/identity/person-identity.md)
 
 **Person profile** (`IdentityService::publish_person_profile` in `identity/person.rs`): The agent record published under a person's `did:scid`, signed by one of its device keys. A device agent's profile publish writes it too. Example: "The phone's new name shows on the person profile." [Person identity](agents/identity/person-identity.md)
 
@@ -252,7 +256,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Trusted agent** (`RuntimeService::get_trusted_agents`): A DID whose languages this executor installs with no template check. The list holds the seed's agents, the main agent and the agents in the database. Example: "The executor installs the language with no template check because its author is a trusted agent." [Language trust and templates](languages/runtime/installing/trust-and-templates.md)
 
-**Trusted seq** (`KelCache::trusted`): The seq of the last key-log head that one of `identity.storeKeys` signed and the executor accepted. The executor checks device keys at this seq, not at a newer event it has not accepted. Example: "The new device key signs only after the trusted seq reaches its event." [Person identity](agents/identity/person-identity.md)
+**Trusted seq** (`KelCache::trusted`): The seq of the last key-log head that one of `identity.storeKeys` signed and the executor accepted. The executor checks device keys against the log up to this seq, not against a newer event it has not accepted. Example: "The new device key signs only after the trusted seq reaches its event." [Person identity](agents/identity/person-identity.md)
 
 **TypeScript SDK** (`@coasys/ad4m`, `core/`, `Ad4mClient`, `ApiClient`): The TypeScript client of the RPC API, with the shared types and the model class decorators. Example: "The app uses `Ad4mClient` from the TypeScript SDK." [TypeScript SDK](agents/interfaces/typescript-sdk/README.md)
 

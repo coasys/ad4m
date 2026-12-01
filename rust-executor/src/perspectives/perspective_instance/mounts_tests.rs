@@ -262,7 +262,7 @@ async fn create_subject_is_visible_before_it_returns() {
     let (mut p, ctx) = mounted(&lang).await;
 
     let url = p
-        .create_subject(
+        .create_subject_raw(
             class("MountThing"),
             "ignored".to_string(),
             Some(json!({"title": "n"})),
@@ -717,7 +717,7 @@ async fn a_text_content_write_is_one_call_with_the_concrete_key() {
     create(&lang, json!({"title": "hello"})).await;
     let (mut p, ctx) = mounted(&lang).await;
 
-    p.update_subject(
+    p.update_subject_raw(
         class("ad4m://TextContent"),
         format!("{lang}://t1"),
         json!({"text": "bye"}),
@@ -753,7 +753,7 @@ async fn two_writes_through_text_content_in_a_row() {
     let (mut p, ctx) = mounted(&lang).await;
 
     for text in ["a", "b"] {
-        p.update_subject(
+        p.update_subject_raw(
             class("ad4m://TextContent"),
             format!("{lang}://t1"),
             json!({"text": text}),
@@ -806,7 +806,7 @@ async fn creating_through_text_content_is_still_refused() {
 
     let before = calls(&lang).await;
     let err = p
-        .create_subject(
+        .create_subject_raw(
             class("ad4m://TextContent"),
             "ignored".to_string(),
             Some(json!({"text": "new"})),

@@ -127,7 +127,7 @@ async fn a_call_result_after_an_unmount_brings_nothing_back() {
     let url = format!("{lang}://t1");
     let update = tokio::spawn(async move {
         writer
-            .update_subject(class("MountThing"), url, json!({"title": "b"}), None, &ctx)
+            .update_subject_raw(class("MountThing"), url, json!({"title": "b"}), None, &ctx)
             .await
     });
     gate.arrived().await;

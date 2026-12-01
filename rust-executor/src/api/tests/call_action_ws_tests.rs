@@ -1,6 +1,6 @@
-//! `perspective.createSubject` on a class whose constructor is a `call`
-//! answers the URL the language minted, not `true` (design §3.3). The call
-//! runs as the writer (#1775) and needs `expression:update`.
+//! `perspective.mutate` on a class whose constructor is a `call`
+//! answers the URL the language minted, in `ids` (design §3.3). The call
+//! runs as the writer and needs `expression:update`.
 
 use std::sync::Arc;
 
@@ -41,9 +41,7 @@ async fn call_as(
 fn create_params(uuid: &str) -> Value {
     json!({
         "uuid": uuid,
-        "subjectClass": "MountThing",
-        "expressionAddress": "ignored",
-        "initialValues": "{\"title\":\"a\"}",
+        "ops": [{"op": "create", "class": "MountThing", "id": "ignored://id", "values": {"title": "a"}}],
     })
 }
 
@@ -58,28 +56,28 @@ async fn call_count(lang: &str) -> usize {
 }
 
 #[tokio::test]
-async fn create_subject_rpc_returns_the_url_for_a_call_constructor() {
+async fn mutate_returns_the_url_for_a_call_constructor() {
     let lang = load_mount_test_language().await;
     let shape = mount_thing_shape(&lang).await;
     let p = mount_thing_perspective(&shape).await;
 
-    let result = call(
-        "perspective.createSubject",
-        json!({
-            "uuid": p.0,
-            "subjectClass": "MountThing",
-            "expressionAddress": "ignored",
-            "initialValues": "{\"title\":\"a\"}",
-        }),
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(result, json!(format!("{lang}://t1")));
+    let mut params = create_params(&p.0);
+    params["ops"][0]["values"] =
+        json!({"title":"a", "tags":["one","two"], "children":["test://kid"]});
+    let result = call("perspective.mutate", params).await.unwrap();
+    assert_eq!(result["ids"], json!([format!("{lang}://t1")]));
+    let calls = interact(&format!("{lang}://project"), "calls", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        calls[0]["params"],
+        json!({"title":"a", "tags":["one","two"], "children":["test://kid"]})
+    );
+    assert_eq!(calls.as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]
-async fn create_subject_rpc_needs_expression_update_for_a_call() {
+async fn mutate_needs_expression_update_for_a_call() {
     let lang = load_mount_test_language().await;
     let shape = mount_thing_shape(&lang).await;
     let p = mount_thing_perspective(&shape).await;
@@ -89,7 +87,7 @@ async fn create_subject_rpc_needs_expression_update_for_a_call() {
     // before the language is called.
     let before = call_count(&lang).await;
     let app = Arc::new(RequestContext::app_for_test(vec![update.clone()]));
-    let err = call_as(app, "perspective.createSubject", create_params(&p.0))
+    let err = call_as(app, "perspective.mutate", create_params(&p.0))
         .await
         .unwrap_err();
     assert!(err.1.contains("expression:update"), "{err:?}");
@@ -100,16 +98,16 @@ async fn create_subject_rpc_needs_expression_update_for_a_call() {
         update,
         EXPRESSION_UPDATE_CAPABILITY.clone(),
     ]));
-    let result = call_as(app, "perspective.createSubject", create_params(&p.0))
+    let result = call_as(app, "perspective.mutate", create_params(&p.0))
         .await
         .unwrap();
-    assert!(result
+    assert!(result["ids"][0]
         .as_str()
         .is_some_and(|url| url.starts_with(&format!("{lang}://"))));
 }
 
 #[tokio::test]
-async fn create_subject_rpc_runs_a_managed_users_call_as_that_user() {
+async fn mutate_runs_a_managed_users_call_as_that_user() {
     let lang = load_mount_test_language().await;
     let shape = mount_thing_shape(&lang).await;
     let p = mount_thing_perspective(&shape).await;
@@ -129,10 +127,10 @@ async fn create_subject_rpc_runs_a_managed_users_call_as_that_user() {
             EXPRESSION_UPDATE_CAPABILITY.clone(),
         ],
     ));
-    let result = call_as(user, "perspective.createSubject", create_params(&p.0))
+    let result = call_as(user, "perspective.mutate", create_params(&p.0))
         .await
         .unwrap();
-    assert!(result
+    assert!(result["ids"][0]
         .as_str()
         .is_some_and(|url| url.starts_with(&format!("{lang}://"))));
     let agents = interact(&format!("{lang}://project"), "agents", json!({}))
@@ -149,4 +147,239 @@ async fn create_subject_rpc_runs_a_managed_users_call_as_that_user() {
         last_create,
         Some(json!({ "what": "create", "agent": alice }))
     );
+}
+
+#[tokio::test]
+async fn mutate_preserves_a_malformed_constructor_results_address() {
+    let lang = load_mount_test_language().await;
+    let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
+    shape["constructor_actions"][0]["target"] = json!(r#"{"malformed":true}"#);
+    let p = mount_thing_perspective(&shape.to_string()).await;
+    let result = call("perspective.mutate", create_params(&p.0))
+        .await
+        .unwrap();
+    assert_eq!(result["ids"], json!([format!("{lang}://t1")]));
+    assert_eq!(call_count(&lang).await, 1);
+}
+
+#[tokio::test]
+async fn mutate_reports_a_malformed_constructor_result_without_an_address() {
+    let lang = load_mount_test_language().await;
+    let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
+    shape["constructor_actions"][0]["source"] = json!(format!("{lang}://project"));
+    shape["constructor_actions"][0]["predicate"] = json!("calls");
+    let p = mount_thing_perspective(&shape.to_string()).await;
+    let err = call("perspective.mutate", create_params(&p.0))
+        .await
+        .unwrap_err();
+    assert!(
+        err.1
+            .contains("the call succeeded but its result was malformed"),
+        "{err:?}"
+    );
+    assert!(err.1.contains("names no address"), "{err:?}");
+}
+
+/// The delta applier is not part of call actions yet. Seed the mirrored flag as
+/// a mount would, so validated updates/deletes and row reads find the record.
+async fn mirror_flag(p: &Registered, id: &str) {
+    crate::perspectives::get_perspective(&p.0)
+        .unwrap()
+        .add_link(
+            crate::types::Link {
+                source: id.to_string(),
+                predicate: Some("rdf://type".into()),
+                target: "mounttest://MountThing".into(),
+            },
+            crate::types::LinkStatus::Local,
+            None,
+            &crate::agent::AgentContext::main_agent(),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn mutate_rows_read_the_minted_id() {
+    let lang = load_mount_test_language().await;
+    let p = mount_thing_perspective(&mount_thing_shape(&lang).await).await;
+    let minted = format!("{lang}://t1");
+    mirror_flag(&p, &minted).await;
+    let mut params = create_params(&p.0);
+    params["returns"] = json!({"kind": "rows"});
+    let result = call("perspective.mutate", params).await.unwrap();
+    assert_eq!(result["ids"], json!([minted]));
+    assert_eq!(result["rows"][0]["id"], minted);
+}
+
+#[tokio::test]
+async fn mutate_calls_are_refused_in_a_callers_batch_before_any_call() {
+    let lang = load_mount_test_language().await;
+    let p = mount_thing_perspective(&mount_thing_shape(&lang).await).await;
+    let perspective = crate::perspectives::get_perspective(&p.0).unwrap();
+    let batch = perspective.create_batch().await;
+    let mut params = create_params(&p.0);
+    params["batch"] = json!(batch);
+    let err = call("perspective.mutate", params).await.unwrap_err();
+    assert!(err.1.contains("cannot run inside a batch"), "{err:?}");
+    assert_eq!(call_count(&lang).await, 0);
+    perspective.discard_batch(&batch).await;
+}
+
+#[tokio::test]
+async fn mutate_set_add_remove_and_delete_call_as_the_writer() {
+    let lang = load_mount_test_language().await;
+    let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
+    shape["properties"][2]["datatype"] = json!("xsd:boolean");
+    let update = shape["properties"][1]["setter"].clone();
+    shape["properties"][4]["adder"] = update.clone();
+    shape["properties"][4]["remover"] = update;
+    let p = mount_thing_perspective(&shape.to_string()).await;
+    let id = format!("{lang}://t1");
+    // Arrange the language record independently of the create path under test.
+    interact(
+        &format!("{lang}://class/MountThing"),
+        "create",
+        json!({"title":"a"}),
+    )
+    .await
+    .unwrap();
+    mirror_flag(&p, &id).await;
+    let alice = "did:key:z6MkAliceCallActionUser";
+    crate::perspectives::get_perspective(&p.0)
+        .unwrap()
+        .persisted
+        .update(|h| h.add_owner(alice))
+        .await;
+    let user = Arc::new(RequestContext::user_for_test(
+        alice,
+        vec![
+            perspective_update_capability(vec!["*".into()]),
+            EXPRESSION_UPDATE_CAPABILITY.clone(),
+        ],
+    ));
+    let denied = Arc::new(RequestContext::user_for_test(
+        alice,
+        vec![perspective_update_capability(vec!["*".into()])],
+    ));
+    let ops = [
+        json!({"op":"update","class":"MountThing","id":id,"set":{"title":"b","done":true}}),
+        json!({"op":"update","class":"MountThing","id":id,"add":{"children":["test://k1","test://k2"]}}),
+        json!({"op":"update","class":"ad4m://Container","id":id,"remove":{"children":["test://k1","test://k2"]}}),
+        json!({"op":"update","class":"ad4m://TextContent","id":id,"set":{"text":"c"}}),
+        json!({"op":"delete","class":"MountThing","id":id}),
+    ];
+    for op in ops {
+        let params = json!({"uuid":p.0,"ops":[op]});
+        let before = call_count(&lang).await;
+        let err = call_as(denied.clone(), "perspective.mutate", params.clone())
+            .await
+            .unwrap_err();
+        assert!(err.1.contains("expression:update"), "{err:?}");
+        assert_eq!(call_count(&lang).await, before);
+        let result = call_as(user.clone(), "perspective.mutate", params)
+            .await
+            .unwrap();
+        assert_eq!(result["ids"], json!([id]));
+    }
+    let calls = interact(&format!("{lang}://project"), "calls", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(calls.as_array().unwrap().len(), 6);
+    assert_eq!(calls[1]["params"], json!({"title":"b","done":true}));
+    assert_eq!(
+        calls[2]["params"],
+        json!({"children":["test://k1","test://k2"]})
+    );
+    assert_eq!(
+        calls[3]["params"],
+        json!({"children":["test://k1","test://k2"]})
+    );
+    assert_eq!(calls[4]["params"], json!({"title":"c"}));
+    assert_eq!(calls[5]["name"], "delete");
+    let agents = interact(&format!("{lang}://project"), "agents", json!({}))
+        .await
+        .unwrap();
+    let writes: Vec<_> = agents
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["what"] == "update" || v["what"] == "delete")
+        .collect();
+    assert_eq!(writes.len(), 5);
+    assert!(writes.iter().all(|v| v["agent"] == alice), "{writes:?}");
+}
+
+#[tokio::test]
+async fn mutate_link_constructor_dispatches_initial_collection_calls() {
+    let lang = load_mount_test_language().await;
+    interact(
+        &format!("{lang}://class/MountThing"),
+        "create",
+        json!({"title":"a"}),
+    )
+    .await
+    .unwrap();
+    let id = format!("{lang}://t1");
+    let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
+    shape["constructor_actions"] = json!([{
+        "action":"addLink", "source":"this", "predicate":"rdf://type", "target":"mounttest://MountThing", "local":true,
+    }]);
+    shape["properties"][4]["adder"] = shape["properties"][1]["setter"].clone();
+    let p = mount_thing_perspective(&shape.to_string()).await;
+    let result = call(
+        "perspective.mutate",
+        json!({"uuid":p.0,"ops":[{
+            "op":"create", "class":"MountThing", "id":id,
+            "values":{"title":"b","tags":["one","two"],"children":["test://kid1","test://kid2"]},
+        }]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["ids"], json!([id]));
+    let calls = interact(&format!("{lang}://project"), "calls", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        calls[1]["params"],
+        json!({"title":"b","tags":["one","two"]})
+    );
+    assert_eq!(
+        calls[2]["params"],
+        json!({"children":["test://kid1","test://kid2"]})
+    );
+    assert_eq!(calls.as_array().unwrap().len(), 3);
+    let links = crate::perspectives::get_perspective(&p.0)
+        .unwrap()
+        .get_links(&crate::types::LinkQuery {
+            source: Some(id),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        links.len(),
+        1,
+        "call-backed collections must not write membership links"
+    );
+}
+
+#[tokio::test]
+async fn the_shared_validated_create_returns_the_call_minted_id() {
+    let lang = load_mount_test_language().await;
+    let p = mount_thing_perspective(&mount_thing_shape(&lang).await).await;
+    let mut perspective = crate::perspectives::get_perspective(&p.0).unwrap();
+    let created = crate::perspectives::instances::create(
+        &mut perspective,
+        &crate::agent::AgentContext::main_agent(),
+        crate::perspectives::instances::InstanceCreate {
+            class_name: "MountThing".into(),
+            properties: Some(json!({"title":"a"}).as_object().unwrap().clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(created.base_uri, format!("{lang}://t1"));
+    assert_eq!(call_count(&lang).await, 1);
 }
