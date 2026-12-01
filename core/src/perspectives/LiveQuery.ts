@@ -86,9 +86,11 @@ export function applyUpdate(result: any, update: QueryUpdate): any {
 /** What a live query holds at one moment; see {@link LiveQuery.getSnapshot}. */
 export interface Snapshot<T> {
     /** `loading` until the first result, `ready` after it, `error` when the
-     *  first open failed (the handle is then disposed). */
-    status: 'loading' | 'ready' | 'error'
-    /** The latest result; set while `status` is `ready`. */
+     *  first open failed (the handle is then disposed). In a browser, `stale`
+     *  until the first result while a result stored by an earlier page load is
+     *  shown: for display only. */
+    status: 'loading' | 'stale' | 'ready' | 'error'
+    /** The latest result; set while `status` is `ready` or `stale`. */
     data?: T
     /** Why the first open failed; set while `status` is `error`. */
     error?: Error
@@ -230,6 +232,14 @@ export class LiveSubscription {
      *  `reopening` changes. */
     readonly getSnapshot = (): Snapshot<any> => this.#snapshot
 
+    /** Shows a stored result of this query while the first one is on its way, as
+     *  `stale`: it settles nothing, and `liveResult` has none. */
+    showStored(data: unknown): void {
+        if (this.#disposed || this.#snapshot.status !== 'loading') return
+        this.#snapshot = { status: 'stale', data, reopening: false, initial: false }
+        this.#notify()
+    }
+
     /** How many results the query has had: an update, a resync, a re-open each give one. The
      *  updates buffered behind a resync's result and replayed with it do not count: they were
      *  computed before that reply, or at its revision. */
@@ -285,7 +295,7 @@ export class LiveSubscription {
         this.#unlisten()
         this.#unreconnect()
         this.#opening?.abort()
-        if (this.#snapshot.status === 'loading') this.#rejectFirst(new Error('Live query disposed before its first result'))
+        if (this.#snapshot.status !== 'ready') this.#rejectFirst(new Error('Live query disposed before its first result'))
         if (this.#id) this.#client.disposeQuerySubscription(this.#uuid, this.#id).catch(() => {})
     }
 
@@ -390,15 +400,15 @@ export class LiveSubscription {
             data,
             revision: same ? prev.revision : this.#revision,
             reopening: this.#reopening,
-            initial: same ? prev.initial : prev.status === 'loading',
+            initial: same ? prev.initial : prev.status !== 'ready',
         }
-        if (prev.status === 'loading') this.#resolveFirst(data)
+        if (prev.status !== 'ready') this.#resolveFirst(data)
         this.#notify()
     }
 
     /** Show that a re-open failed: the snapshot keeps its data. */
     #showReopening() {
-        if (this.#snapshot.status === 'loading' || this.#snapshot.reopening) return
+        if (this.#snapshot.status !== 'ready' || this.#snapshot.reopening) return
         this.#snapshot = { ...this.#snapshot, reopening: true }
         this.#notify()
     }

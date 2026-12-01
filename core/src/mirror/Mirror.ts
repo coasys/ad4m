@@ -3,6 +3,7 @@ import type { EventMap, EventName } from '../generated/api/Events'
 import { KeyedCache, type KeyedCacheOptions } from '../cache/KeyedCache'
 import type { LiveQuery, LiveSubscription } from '../perspectives/LiveQuery'
 import { SharedLive } from './live'
+import { Persisted } from './persisted'
 import { createPersistentCache, NullCache, type PersistentCache } from '../cache/PersistentCache'
 
 export type { Live, Snapshot, State, Unsubscribe } from './Entry'
@@ -12,6 +13,8 @@ export interface EntrySpec<T> {
     /** The RPC the entry reads, e.g. `agent.status`: one entry per method, the key. */
     method: string
     load: () => Promise<T>
+    /** Rebuilds the value from its stored copy, which is plain JSON; without it the JSON is the value. */
+    revive?: (stored: any) => T
     /**
      * The events that keep the entry fresh. The mirror registers each once, when it creates
      * the entry; the handler gets the entry to push into or invalidate.
@@ -23,6 +26,7 @@ export interface EntrySpec<T> {
  * The values one `ApiClient` read from its executor, one {@link Entry} per data point
  * (keyed by RPC name), plus the live queries and one-shot reads of its perspectives (keyed by
  * perspective uuid, RPC name and canonical params). Two clients share nothing: each owns a mirror.
+ * Watched entry values and live results are stored across reloads (see {@link Persisted}).
  */
 export class Mirror {
     #entries = new Map<string, Entry<unknown>>()
@@ -38,7 +42,12 @@ export class Mirror {
     #writes = new Map<string, number>()
     #origin: () => string
     #listen: <K extends EventName>(name: K, handler: (event: EventMap[K]) => void) => unknown
-    #actingDid: () => string | null
+    #actingDid: () => string | null | undefined
+    #persisted: Persisted
+    /** The perspectives of the executor's last list. */
+    #listed?: string[]
+    /** Whether the mirror listens for removed perspectives, to drop their stored results. */
+    #hearsRemovals = false
     /** Every event handler an entry or cache registered, to register again after {@link reset}. */
     #registrations: [EventName, (event: any) => void][] = []
 
@@ -46,17 +55,20 @@ export class Mirror {
      * `origin` names the executor: persisted values are keyed by it, the acting DID and the key.
      * `listen` registers an executor event handler (`ApiClient.on`), for the `on` of an entry
      * or cache spec. `actingDid` is the DID this client acts as, as far as the client already
-     * knows it (it never sends a request for it): `null` while unknown, and then nothing is
-     * read from or written to the persistent tier.
+     * knows it (it never sends a request for it): `undefined` while the status was not read,
+     * `null` when the status has none. `credential` is the client's token, which names the
+     * stored status that gives the DID before the status is read.
      */
     constructor(
         origin: () => string,
         listen: <K extends EventName>(name: K, handler: (event: EventMap[K]) => void) => unknown,
-        actingDid: () => string | null,
+        actingDid: () => string | null | undefined,
+        credential: () => string,
     ) {
         this.#origin = origin
         this.#listen = listen
         this.#actingDid = actingDid
+        this.#persisted = new Persisted(origin, actingDid, credential, () => this.#named())
     }
 
     /**
@@ -114,7 +126,8 @@ export class Mirror {
         const key = spec.method
         let entry = this.#entries.get(key)
         if (!entry) {
-            const created = new Entry<T>(spec.load)
+            const copy = this.#persisted.entry<T>(spec.method, () => created.watched, spec.revive ?? ((stored) => stored))
+            const created: Entry<T> = new Entry<T>(spec.load, copy)
             entry = created as Entry<unknown>
             this.#entries.set(key, entry)
             for (const [name, handler] of Object.entries(spec.on ?? {}) as [EventName, (event: any, entry: Entry<T>) => void][]) {
@@ -144,7 +157,9 @@ export class Mirror {
         // A subscription a write of this client waits on is not joined: its result may be the one from before the write.
         if (!shared?.joinable) {
             if (shared?.idle) { shared.close(); open.pop() }
-            const created: SharedLive = new SharedLive(spec.open(), spec.perspective, () => {
+            const copy = this.#persisted.live(key, () => this.#lives.get(key)?.some((one) => !one.idle) ?? false)
+            if (copy) this.#hearRemovals()
+            const created: SharedLive = new SharedLive(spec.open(), spec.perspective, copy, () => {
                 const list = this.#lives.get(key)
                 if (list?.includes(created)) list.splice(list.indexOf(created), 1)
                 if (list && !list.length) this.#lives.delete(key)
@@ -154,6 +169,13 @@ export class Mirror {
             this.#lives.set(key, open)
         }
         return shared.view(spec.project, spec.keepAliveMs)
+    }
+
+    /** A removed perspective is written for the last time: its results go. */
+    #hearRemovals(): void {
+        if (this.#hearsRemovals) return
+        this.#hearsRemovals = true
+        this.#register('perspective-removed', (event: EventMap['perspective-removed']) => this.wrote(event.perspectiveUuid))
     }
 
     /**
@@ -166,16 +188,32 @@ export class Mirror {
     }
 
     /**
-     * A write of this client to the perspective settled. Its `live` entries answer no
-     * one-shot read until an update changes their result: the executor sends it after the
-     * write's reply, so what they hold may not include the write yet. The cost: a write that
-     * does not change a query's result sends every later one-shot of that query to the
-     * executor, until an update changes the result. It also starts a new generation for
+     * A write of this client to the perspective settled, or the perspective was removed. Its
+     * `live` entries answer no one-shot read until an update changes their result: the executor
+     * sends it after the write's reply, so what they hold may not include the write yet. The cost:
+     * a write that does not change a query's result sends every later one-shot of that query to
+     * the executor, until an update changes the result. It also starts a new generation for
      * {@link oneShot}: a call made after the write does not join a request that went out before it.
+     * The stored results of the perspective go.
      */
     wrote(perspective: string): void {
         this.#writes.set(perspective, (this.#writes.get(perspective) ?? 0) + 1)
         for (const shared of this.#lives.values()) for (const one of shared) if (one.perspective === perspective) one.wrote()
+        this.#persisted.dropLive(perspectivePrefix(perspective))
+    }
+
+    /** The executor's list of perspectives: the stored results of every other one go. */
+    retain(perspectives: string[]): void {
+        this.#listed = perspectives
+        this.#persisted.retainLive(perspectives.map(perspectivePrefix))
+    }
+
+    /** The status named the first DID: what was written, listed and read before reaches the stored copies now. */
+    #named(): void {
+        for (const perspective of this.#writes.keys()) this.#persisted.dropLive(perspectivePrefix(perspective))
+        if (this.#listed) this.retain(this.#listed)
+        for (const entry of this.#entries.values()) entry.keep()
+        for (const open of this.#lives.values()) for (const shared of open) shared.keep()
     }
 
     /**
@@ -192,7 +230,7 @@ export class Mirror {
         // Two phases: every value is marked before any subscriber is told, or one told first
         // could read another that is still fresh.
         const tell: ((current: () => boolean) => void)[] = []
-        for (const entry of this.#entries.values()) entry.invalidate(refetch, tell)
+        for (const entry of this.#entries.values()) entry.markStale(refetch, tell)
         for (const { staleOnReconnect, cache } of this.#caches.values()) if (staleOnReconnect) cache.markStale(refetch, tell)
         this.#drain(tell)
     }
@@ -217,19 +255,22 @@ export class Mirror {
     /**
      * The executor refused the client's token, and no reconnect comes: every value is stale
      * and sends no request, the expression cache included (a refusal ends its reuse), and no
-     * persistent tier is read, so every later read reaches the refusal. Snapshots keep the
-     * last value for display. It sets `#refused` (a cache created later is refused from the
-     * start) and counts as a reset: a subscriber told of it that resets or refuses again
-     * stops the reads the drain queued, and every subscriber still hears.
+     * persistent tier is read, so every later read reaches the refusal. The stored entry
+     * values and live results of this client go. Snapshots keep the last value for display.
+     * It sets `#refused` (a cache created later is refused from the start) and counts as a
+     * reset: a subscriber told of it that resets or refuses again stops the reads the drain
+     * queued, and every subscriber still hears.
      */
     refuse(): void {
         this.#refused = true
         this.#resets++
+        // While the entries still hold the status that names the DID.
+        this.#persisted.refuse()
         // As `markAllStale`: every value is marked before any subscriber is told. The caches
         // staying fresh through a reconnect (the expressions) are refused too.
         const tell: ((current: () => boolean) => void)[] = []
         for (const open of this.#lives.values()) for (const shared of open) shared.stale()
-        for (const entry of this.#entries.values()) entry.invalidate(false, tell)
+        for (const entry of this.#entries.values()) entry.markStale(false, tell)
         for (const { cache } of this.#caches.values()) cache.refuse(tell)
         this.#drain(tell)
     }
@@ -282,5 +323,10 @@ export class Mirror {
 
 /** Perspective uuid, RPC name and canonical params: the key of a live query or one-shot read. */
 function keyOf(spec: { perspective: string; method: string; params: unknown }): string {
-    return `${JSON.stringify(spec.perspective)}|${spec.method}|${canonical(spec.params)}`
+    return `${perspectivePrefix(spec.perspective)}${spec.method}|${canonical(spec.params)}`
+}
+
+/** What every key of one perspective starts with, and no other key. */
+function perspectivePrefix(perspective: string): string {
+    return `${JSON.stringify(perspective)}|`
 }

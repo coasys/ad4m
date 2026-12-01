@@ -7,9 +7,10 @@ share nothing. Views read an entry through `Live<T>` (`getSnapshot`,
 `subscribe`, `read`).
 
 - States: `unknown | loading | fresh | stale | error`. A read of an unknown,
-  stale or failed entry sends one request; concurrent reads share it. A value
-  push (`entry.push`) replaces the value and notifies unless it is equal; an
-  invalidation or the
+  stale or failed entry sends one request; concurrent reads share it (the first
+  read of an entry with a stored copy is the exception, see "Copies across
+  reloads"). A value push (`entry.push`) replaces the value and notifies unless
+  it is equal; an invalidation or the
   `lagged` marker (`{"type":"query-subscription-update","lagged":true}`; the socket
   is up) calls `invalidate`: the entry is stale and reloads at once only if it
   has subscribers. One rule for the absence of a socket: the loss of the socket
@@ -26,7 +27,8 @@ share nothing. Views read an entry through `Live<T>` (`getSnapshot`,
   announcement had queued, and `_onClose` then asks for no reconnect. So a watched value never dials a
   socket by itself, and a reconnect reads each watched value once, after the
   socket is back. A read the app started before `closeAll()` and that a keyed
-  cache had only queued (the tick's batch) can still dial once after it. A refused
+  cache had only queued (the tick's batch) can still dial once after it, and so
+  can a first read that waits for its stored copy. A refused
   token (`Mirror.refuse`) also makes the expression cache stale and blocks its
   persistent tier, so after it every read fails with 401: a cache the mirror creates
   after the refusal is refused from the start, and a call made while the refusal
@@ -34,8 +36,8 @@ share nothing. Views read an entry through `Live<T>` (`getSnapshot`,
   without a frame. `markAllStale` and `refuse` mark every entry, cache key and live
   result before they tell any subscriber (two phases), so a subscriber told first
   cannot read another value still shown as fresh. Until the
-  1008 close arrives, a client whose token was revoked still answers from its
-  stored values.
+  1008 close arrives, a client whose token was revoked still answers from the
+  values it holds.
 - An answer is kept only if nothing changed the entry since its request went
   out: one sent before a reconnect reaches its readers once and is dropped. A
   failure is never kept.
@@ -117,6 +119,54 @@ share nothing. Views read an entry through `Live<T>` (`getSnapshot`,
   tier is shown `stale` and read again once per session (`persistentStale`); an expression
   is used as fresh while younger than `persistentMaxAgeMs`. `markAllStale()` skips caches
   with `staleOnReconnect: false`.
+- Copies across reloads (`persisted.ts`, `Persisted`). In a browser, the mirror stores in
+  IndexedDB a copy of each watched `Entry` value (database `ad4m-mirror-entries`, store
+  `entries`) and of the raw result of each watched live query (`ad4m-mirror-live`, `live`).
+  Node has none. A copy is for display. It never makes a value fresh.
+  - Key: `origin|acting DID|` and the mirror's own key (the RPC name of an entry; the
+    perspective uuid, RPC name and canonical params of a live result). A client with another
+    DID or another executor reads none of them.
+  - `agent.status` gives the DID, so its key is `origin|#fingerprint of the token|agent.status`
+    (the key does not hold the token). It is stored with or without a subscriber, and the
+    client never evicts its own. A status with no DID removes it. Until the client has read
+    its status, the DID of the other keys is the DID of this copy. While neither gives a DID,
+    nothing is read or stored. In the first session of a token, values can arrive before the
+    status. When the status first gives a DID, the mirror asks again (`Mirror.#named`): it
+    drops the live results of the perspectives this client wrote, applies the last
+    perspective list, and stores each watched value that it holds and that is usable.
+  - Entry: the first read shows the copy as `stale` and loads once. A `read()` that starts or
+    joins that first read answers with the copy, as `get()` of a `persistentStale` key does;
+    a later one waits for the load. `Entry.current()` never answers with the copy.
+    `agent.status()`, `agent.did()`, `setKind`, `mutatePublicPerspective` and
+    `NeighbourhoodProxy.createSession` use it. `agent.me()`, `perspective.all()`,
+    `agent.hostingUserInfo()`, `runtime.sfuStatus()` and `live.*().read()` use `read()`.
+    A loss, a push or a reset made while the copy loads wins over the copy.
+  - Live result: while a new subscription has no result, its views have `status: 'stale'`
+    with the stored data (not after an own write that settled while the copy loaded). The
+    stored data is not a result: `first` and `initial` belong to the first result, and a
+    one-shot read goes to the executor. A first open that fails ends in `error`. A view whose
+    projection cannot read the copy stays `loading`.
+  - What is stored: a value the executor gave, while its entry has a subscriber or its live
+    key has a view; also a fresh entry value at its next subscribe, and a usable live result
+    at its next view. A live result is stored only while it may answer a one-shot read (not
+    after an own write until an update arrives, not after a loss until the resync).
+  - Bounds, in characters of JSON. `entries`: 64 records, 4 Mi characters in all, 1 Mi in
+    one. `live`: 200 records, 16 Mi in all, 256 Ki in one. A value over the size of one
+    record is not stored, and its older copy goes. Past the number of records or the total
+    size, the records written longest ago go first, never one this client watches. Each
+    client lists the records once, so what another tab adds later counts from the next
+    session.
+  - What drops a copy: `entry.push` and `entry.invalidate` (a new copy follows only from a
+    watched value). An own write (`mirror.wrote`), an own `perspective.remove` or a
+    `perspective-removed` event drops the live results of the perspective (a client hears the
+    event once it has opened a live query or used the list). A `perspective.all` read drops
+    the live results of every perspective that is not in it (`mirror.retain`). A refused
+    token removes the
+    `origin|DID|` records and the status copy of this client, and the client then reads and
+    stores no copy. A loss, `lagged` and `closeAll()` keep the copies: only a later fresh
+    value replaces them.
+  - A record that cannot be read counts as none. An error of the store is logged
+    (`Error in the mirror store:`) and costs only the copy.
 - The Mirror registers an entry's events itself: the spec's `on` map (event name to
   `(event, entry) => void`) is registered once, when the Mirror creates the entry. The
   mirror registers them without dialling. `ApiClient.closeAll()` clears the handlers and
@@ -138,7 +188,8 @@ share nothing. Views read an entry through `Live<T>` (`getSnapshot`,
   the last view is released the subscription stays open `keepAliveMs` (default 30000,
   `LiveOptions`), then is disposed; a view in the grace answers at once with no request.
   `LiveSubscription` resyncs itself on `lagged` and reconnect. The mirror marks the live
-  results stale when the socket is lost (`ApiClient._onClose`), on `lagged` and on reconnect
+  results stale (they answer no one-shot read; this is not the `stale` status of a stored
+  copy) when the socket is lost (`ApiClient._onClose`), on `lagged` and on reconnect
   (`markAllStale`): snapshots keep the last value for display, but one-shot reads go to the
   executor until the resync delivers a result.
   `PerspectiveClient.modelQuery` / `querySparql` answer from a ready live handle with the
@@ -161,6 +212,7 @@ share nothing. Views read an entry through `Live<T>` (`getSnapshot`,
   request, and a call made after a write does not join one sent before it. Nothing is kept
   after it settles.
 - The hooks (`ad4m-hooks` react and vue `useMe`, `useAgent`, `usePerspectives`) subscribe to these
-  `Live` views; they keep no state of their own.
+  `Live` views; they keep no state of their own. `useLiveQuery` shows a stored result with
+  `loading: true`, and `preserveReferences` never reuses an instance of it.
 - A test that reuses one client across tests must not expect a fresh read:
   the mirror keeps the last status. Use a new client.

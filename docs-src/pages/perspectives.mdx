@@ -184,7 +184,7 @@ live.dispose();
 
 Live queries provide real-time updates but require proper cleanup:
 
-1. **Opening**: the handle opens at once; `status` is `loading` until the first result, and `dispose()` is valid before it arrives (it cancels the opening)
+1. **Opening**: the handle opens at once; `status` is `loading` until the first result, and `dispose()` is valid before it arrives (it cancels the opening). In a browser, the client stores the last result of a live query. After a page reload, `status` is `stale` and `data` holds that stored result until the first result arrives. Show it; do not decide on it
 2. **Updates**: receive each change through `subscribe()`; the opening value has `initial: true` and every later one `false`
 3. **Cleanup**: call `dispose()` when done to:
    - Unsubscribe from updates
@@ -197,7 +197,7 @@ never interrupts another. When the last handle is disposed the subscription stay
 for `keepAliveMs` (option of the query, default 30000), so a view opened again in that
 time answers at once from the current result and costs no request; then it ends.
 A one-shot `Model.query` or `querySparql` with the same query as a ready live one
-is answered from it, except after a write of this client (until an update arrives that
+is answered from it (never from a stored result), except after a write of this client (until an update arrives that
 came after the write), after the connection was lost (until the resync's result), and while
 a resync's result is being applied: those go to the executor.
 The backend also ends every subscription of a connection when that connection

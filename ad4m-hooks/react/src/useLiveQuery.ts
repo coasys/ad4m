@@ -200,19 +200,22 @@ export function useLiveQuery<T extends Ad4mModel>(
   // its instances, but only from the same perspective.
   const previous = useRef<{ uuid?: string; entries: T[] }>({ entries: [] });
   const entries = useMemo(() => {
-    if (snapshot.status !== "ready") return previous.current.entries;
+    if (snapshot.status !== "ready" && snapshot.status !== "stale") return previous.current.entries;
     const next = snapshot.data!.results as T[];
     if (!preserveReferences || isInstance || previous.current.uuid !== opened?.uuid) return next;
     const known = new Map(previous.current.entries.map((e) => [e.id, e]));
     return next.map((n) => known.get(n.id) ?? n);
   }, [snapshot, preserveReferences, isInstance, opened?.uuid]);
   // Written after the commit, so a discarded render leaves nothing behind.
+  // An instance of a stored result is not kept: it would stand in for the
+  // executor's.
   useEffect(() => {
     if (snapshot.status === "ready") previous.current = { uuid: opened?.uuid, entries };
   }, [entries, snapshot.status, opened?.uuid]);
 
-  // A query that could not open is not loading.
-  const loading = !openError && snapshot.status === "loading";
+  // A query that shows a stored result is still loading. One that could not
+  // open is not.
+  const loading = !openError && (snapshot.status === "loading" || snapshot.status === "stale");
   const error = openError || (snapshot.status === "error" ? snapshot.error!.message : "");
 
   const loadMore = useCallback(() => {

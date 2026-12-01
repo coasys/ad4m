@@ -1,3 +1,5 @@
+import type { StoredCopy } from './persisted'
+
 export type State = 'unknown' | 'loading' | 'fresh' | 'stale' | 'error'
 
 export type Unsubscribe = () => void
@@ -37,8 +39,9 @@ export function canonical(value: unknown): string {
  * makes it `fresh`; a pushed value replaces it; an invalidation, a reconnect or a lag marker
  * makes it `stale`. An answer is kept only when nothing changed the entry since its request
  * went out, so one sent before a reconnect reaches its readers once and is dropped.
- * A failure is never kept. The rules of a keyed store (age, size limits, a persistent tier)
- * are not here: see `KeyedCache`.
+ * A failure is never kept. With a stored copy, the first read shows the copy as `stale` and
+ * loads once, as a `persistentStale` key of a `KeyedCache` does. The other rules of a keyed
+ * store (age, size limits) are not here: see `KeyedCache`.
  */
 export class Entry<T> implements Live<T> {
     #load: () => Promise<T>
@@ -51,9 +54,13 @@ export class Entry<T> implements Live<T> {
     #inflight: Promise<T> | null = null
     #listeners = new Set<(snapshot: Snapshot<T>) => void>()
     #snapshot: Snapshot<T>
+    #copy?: StoredCopy<T>
+    /** The value that came from the stored copy, if one did. */
+    #stored?: T
 
-    constructor(load: () => Promise<T>) {
+    constructor(load: () => Promise<T>, copy?: StoredCopy<T>) {
         this.#load = load
+        this.#copy = copy
         this.#snapshot = this.#makeSnapshot()
     }
 
@@ -66,15 +73,60 @@ export class Entry<T> implements Live<T> {
         return this.#version
     }
 
+    /** Whether the entry has a subscriber. */
+    get watched(): boolean {
+        return this.#listeners.size > 0
+    }
+
     subscribe(fn: (snapshot: Snapshot<T>) => void): Unsubscribe {
         this.#listeners.add(fn)
+        // A value read before anybody watched it is stored now.
+        this.keep()
         if (this.#state !== 'fresh' && this.#state !== 'loading') this.#refetch()
         return () => { this.#listeners.delete(fn) }
+    }
+
+    /** Offers a fresh value to the stored copy, which takes it if the entry is watched. */
+    keep(): void {
+        if (this.#state === 'fresh') this.#copy?.keep(this.#value as T)
     }
 
     read(): Promise<T> {
         if (this.#state === 'fresh') return Promise.resolve(this.#value as T)
         if (this.#inflight) return this.#inflight
+        return this.#copy && !this.#hasValue ? this.#restore(this.#copy) : this.#request()
+    }
+
+    /** The value for a decision or a write: never the stored copy that {@link read} may answer with. */
+    current(): Promise<T> {
+        return this.read().then((value) => (value === this.#stored ? this.read() : value))
+    }
+
+    /**
+     * The first read of an entry with a stored copy: the copy is shown `stale`, the load
+     * starts, and this read, with those that joined it, answers with the copy.
+     */
+    #restore(copy: StoredCopy<T>): Promise<T> {
+        const version = this.#version
+        const request: Promise<T> = copy.load().then((stored) => {
+            // A push, an invalidation or a loss came meanwhile: what the entry holds now answers.
+            if (version !== this.#version) return this.read()
+            this.#inflight = null
+            if (stored === undefined) return this.#request()
+            this.#stored = this.#value = stored
+            this.#hasValue = true
+            this.#set('stale')
+            // Not after a subscriber told of the copy reset or invalidated the entry.
+            if (version === this.#version) this.#refetch()
+            return stored
+        })
+        this.#inflight = request
+        this.#error = undefined
+        this.#set('loading')
+        return request
+    }
+
+    #request(): Promise<T> {
         const version = this.#version
         // A loader that throws before it returns a promise fails the read like a rejected one.
         let loading: Promise<T>
@@ -97,7 +149,7 @@ export class Entry<T> implements Live<T> {
         const done = () => { if (this.#inflight === request) this.#inflight = null }
         request.then(done, done)
         this.#error = undefined
-        this.#set('loading')
+        if (this.#state !== 'loading') this.#set('loading')
         return request
     }
 
@@ -105,11 +157,19 @@ export class Entry<T> implements Live<T> {
     push(value: T): void {
         this.#version++
         this.#inflight = null
+        // The copy is of the value before; the new one is stored only if somebody watches.
+        this.#copy?.drop()
         this.#accept(value)
     }
 
+    /** The executor changed the value without giving it: the stored copy goes, and the entry is stale (see {@link markStale}). */
+    invalidate(): void {
+        this.#copy?.drop()
+        this.markStale()
+    }
+
     /**
-     * The executor changed the value without giving it, or the connection lost events: stale.
+     * The value may be old, for one when the connection lost events: stale. The stored copy stays.
      * With subscribers it reads again at once, unless `refetch` is false (no socket: see
      * {@link reloadWatched}). With `deferred`, the entry is stale at once but its subscribers are
      * told, and the read starts, only when the caller runs what was pushed there: a caller that
@@ -117,7 +177,7 @@ export class Entry<T> implements Live<T> {
      * of `deferred` passes a check, asked right before the read: a reset or a refusal made
      * while the callbacks ran, this entry's own subscribers included, takes the read back.
      */
-    invalidate(refetch = true, deferred?: ((current: () => boolean) => void)[]): void {
+    markStale(refetch = true, deferred?: ((current: () => boolean) => void)[]): void {
         this.#version++
         this.#inflight = null
         if (this.#state === 'unknown' || this.#state === 'stale') return
@@ -146,6 +206,8 @@ export class Entry<T> implements Live<T> {
             this.#hasValue = true
         }
         this.#error = undefined
+        // Before the subscribers are told: one of them may invalidate, which drops it again.
+        this.#copy?.keep(this.#value as T)
         if (!same || this.#state !== 'fresh') this.#set('fresh')
     }
 

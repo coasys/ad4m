@@ -22,6 +22,12 @@ export interface PersistentCache<T = unknown> {
   clear(prefix?: string): Promise<void>;
 }
 
+/** A store that can also tell what it holds. */
+export interface ListableCache<T = unknown> extends PersistentCache<T> {
+  /** Every key with its value. */
+  entries(): Promise<[string, T][]>;
+}
+
 // ── IndexedDB Implementation ─────────────────────────────────────────
 
 /**
@@ -38,7 +44,7 @@ export function prefixEnd(prefix: string): string | undefined {
   return undefined;
 }
 
-export class IDBCache<T = unknown> implements PersistentCache<T> {
+export class IDBCache<T = unknown> implements ListableCache<T> {
   #dbName: string;
   #storeName: string;
   #dbPromise: Promise<IDBDatabase> | null = null;
@@ -112,6 +118,23 @@ export class IDBCache<T = unknown> implements PersistentCache<T> {
     }
   }
 
+  async entries(): Promise<[string, T][]> {
+    try {
+      const db = await this.#open();
+      return new Promise<[string, T][]>((resolve) => {
+        const tx = db.transaction(this.#storeName, 'readonly');
+        const store = tx.objectStore(this.#storeName);
+        // Both come in key order from one transaction, so they pair up by index.
+        const keys = store.getAllKeys();
+        const values = store.getAll();
+        tx.oncomplete = () => resolve(keys.result.map((key, i): [string, T] => [key as string, values.result[i]]));
+        tx.onerror = () => resolve([]);
+      });
+    } catch {
+      return [];
+    }
+  }
+
   async clear(prefix?: string): Promise<void> {
     try {
       const db = await this.#open();
@@ -134,11 +157,12 @@ export class IDBCache<T = unknown> implements PersistentCache<T> {
 
 // ── NullCache (no-op fallback for Node.js) ───────────────────────────
 
-export class NullCache<T = unknown> implements PersistentCache<T> {
+export class NullCache<T = unknown> implements ListableCache<T> {
   async get(_key: string): Promise<T | undefined> { return undefined; }
   async put(_key: string, _value: T): Promise<void> {}
   async delete(_key: string): Promise<void> {}
   async clear(_prefix?: string): Promise<void> {}
+  async entries(): Promise<[string, T][]> { return []; }
 }
 
 // ── Factory ──────────────────────────────────────────────────────────
@@ -152,7 +176,7 @@ export class NullCache<T = unknown> implements PersistentCache<T> {
 export function createPersistentCache<T = unknown>(
   dbName: string,
   storeName: string,
-): PersistentCache<T> {
+): ListableCache<T> {
   try {
     if (typeof indexedDB !== 'undefined') {
       return new IDBCache<T>(dbName, storeName);

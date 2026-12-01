@@ -12,6 +12,7 @@ export function agentStatusEntry(apiClient: ApiClient): Entry<AgentStatus> {
     return apiClient.mirror.entry<AgentStatus>({
         method: 'agent.status',
         load: async () => new AgentStatus(await apiClient.call('agent.status', {})),
+        revive: (stored) => new AgentStatus(stored),
         on: { 'agent-status-changed': (event, entry) => entry.push(new AgentStatus(event.agent)) },
     })
 }
@@ -22,7 +23,7 @@ export function agentStatusEntry(apiClient: ApiClient): Entry<AgentStatus> {
  */
 export async function agentDid(apiClient: ApiClient): Promise<string | null> {
     const entry = agentStatusEntry(apiClient)
-    const did = (await entry.read()).did || null
+    const did = (await entry.current()).did || null
     if (!did) entry.invalidate()
     return did
 }

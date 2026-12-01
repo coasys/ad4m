@@ -13,7 +13,8 @@ Each `ApiClient` owns one `Mirror`: the values the SDK reads from its executor (
 3. The loss of the socket, a refused token and `closeAll()` mark every value stale and send no request. Expressions are the exception: they are kept through a socket loss and `closeAll()` and expire by age (`EXPRESSION_TTL_MS`), an `interact` or a refused token. Other agents' profiles also expire by age (`REMOTE_AGENT_TTL_MS`). Each socket open then reads every watched value that is stale or failed once (`Mirror.reloadWatched`).
 4. `mirror.live` keeps one executor subscription per perspective, RPC and params. Each caller gets its own `LiveQuery` view. The subscription stays open 30 s (`DEFAULT_KEEP_ALIVE_MS`) after its last view closes.
 5. `PerspectiveClient.modelQuery` and `querySparql` answer from an open live subscription with the same key. After an own write (`Mirror.wrote`) they ask the executor until an update arrives.
-6. The hooks in `ad4m-hooks` subscribe to the mirror's `Live` views and keep no state of their own.
+6. In a browser, values survive a page reload in IndexedDB, keyed by the executor's address and the acting DID. The status gives that DID, so a fingerprint of the token keys its copy. After a reload the mirror shows a stored value as `stale` and reads it once. Expressions are the exception: a stored one is fresh until its age passes. A stored live result never answers `modelQuery` or `querySparql`. An own write or a removed perspective drops its stored live results.
+7. The hooks in `ad4m-hooks` subscribe to the mirror's `Live` views and keep no state of their own.
 
 </details>
 
@@ -23,6 +24,7 @@ Each `ApiClient` owns one `Mirror`: the values the SDK reads from its executor (
 - [core/src/mirror/Entry.ts](../../../../core/src/mirror/Entry.ts): `Entry`, one value and its state.
 - [core/src/cache/KeyedCache.ts](../../../../core/src/cache/KeyedCache.ts): `KeyedCache`, per-key values with memory limits and a persistent tier.
 - [core/src/mirror/live.ts](../../../../core/src/mirror/live.ts): `SharedLive`, one executor subscription shared by its views.
+- [core/src/mirror/persisted.ts](../../../../core/src/mirror/persisted.ts): `Persisted`, the bounded IndexedDB copies of entries and live results.
 - [core/src/apiClient.ts](../../../../core/src/apiClient.ts): `ApiClient.mirror`; the socket open, close and refusal call the mirror.
 - [core/src/mirror/AGENTS.md](../../../../core/src/mirror/AGENTS.md): the full freshness rules of each entry.
 

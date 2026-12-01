@@ -205,7 +205,10 @@ export class ApiClient {
     readonly mirror = new Mirror(() => {
         // The path is part of the executor's address, as in the socket URL: two executors on one host differ by it.
         try { const url = new URL(this.baseUrl); return url.origin + url.pathname.replace(/\/+$/, '') } catch { return this.baseUrl.replace(/\/+$/, '') }
-    }, (name, handler) => this._addHandler(name, handler), () => agentStatusEntry(this).getSnapshot().value?.did || null)
+    }, (name, handler) => this._addHandler(name, handler), () => {
+        const status = agentStatusEntry(this).getSnapshot().value
+        return status ? status.did || null : undefined
+    }, () => this.token ?? '')
 
     getBaseUrl(): string { return this.baseUrl }
     getToken(): string | undefined { return this.token }

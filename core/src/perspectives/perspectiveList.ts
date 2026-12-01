@@ -13,11 +13,16 @@ import { PerspectiveHandle } from './PerspectiveHandle'
 export function perspectiveList(apiClient: ApiClient): Entry<PerspectiveHandle[]> {
     return apiClient.mirror.entry<PerspectiveHandle[]>({
         method: 'perspective.all',
-        load: async () => (await apiClient.call('perspective.all', {})).map(PerspectiveHandle.fromWire),
+        load: async () => {
+            const list = (await apiClient.call('perspective.all', {})).map(PerspectiveHandle.fromWire)
+            apiClient.mirror.retain(list.map((h) => h.uuid))
+            return list
+        },
+        revive: (stored) => stored.map(PerspectiveHandle.fromWire),
         on: {
             'perspective-added': ({ perspective }, entry) => keep(entry, PerspectiveHandle.fromWire(perspective)),
             'perspective-updated': ({ perspective }, entry) => keep(entry, PerspectiveHandle.fromWire(perspective)),
-            'perspective-removed': ({ perspectiveUuid }, entry) => forget(entry, perspectiveUuid),
+            'perspective-removed': ({ perspectiveUuid }) => forgetPerspective(apiClient, perspectiveUuid),
         },
     })
 }
@@ -55,13 +60,10 @@ function keep(entry: Entry<PerspectiveHandle[]>, handle: PerspectiveHandle): voi
     })
 }
 
-/** Drops a perspective an own write removed. */
+/** Drops a removed perspective, and the results the mirror keeps of it. */
 export function forgetPerspective(apiClient: ApiClient, uuid: string): void {
-    forget(perspectiveList(apiClient), uuid)
-}
-
-function forget(entry: Entry<PerspectiveHandle[]>, uuid: string): void {
-    change(entry, (list) => list.filter((h) => h.uuid !== uuid))
+    apiClient.mirror.wrote(uuid)
+    change(perspectiveList(apiClient), (list) => list.filter((h) => h.uuid !== uuid))
 }
 
 /**

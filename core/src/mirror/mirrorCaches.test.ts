@@ -29,6 +29,7 @@ jest.mock('../cache/PersistentCache', () => ({
                 const store = databases.get(name)!;
                 for (const key of [...store.keys()]) if (prefix === undefined || key.startsWith(prefix)) store.delete(key);
             },
+            entries: async () => [...databases.get(name)!],
         };
     },
 }));
@@ -270,7 +271,7 @@ describe('expressions are fresh for EXPRESSION_TTL_MS', () => {
 
 describe('Mirror', () => {
     test('persistent() keeps nothing while the acting DID is unknown', async () => {
-        const mirror = new Mirror(() => ORIGIN, () => {}, () => null);
+        const mirror = new Mirror(() => ORIGIN, () => {}, () => null, () => '');
         const store = mirror.persistent<string>('db', 'store');
         await store.put('k', 'v');
         expect(await store.get('k')).toBeUndefined();
@@ -278,7 +279,7 @@ describe('Mirror', () => {
     });
 
     test('markAllStale() leaves a staleOnReconnect:false cache alone and makes the others stale', async () => {
-        const mirror = new Mirror(() => ORIGIN, () => {}, () => null);
+        const mirror = new Mirror(() => ORIGIN, () => {}, () => null, () => '');
         const loads = { kept: 0, stale: 0 };
         const kept = mirror.cache<string>({ method: 'a', staleOnReconnect: false, options: () => ({
             loadMany: async keys => keys.map(k => { loads.kept++; return k; }) }) });
@@ -296,7 +297,7 @@ describe('Mirror', () => {
 
     test('a cache spec registers its on handlers once, with the cache', async () => {
         const handlers: Record<string, (event: any) => void> = {};
-        const mirror = new Mirror(() => ORIGIN, ((name: string, handler: (event: any) => void) => { handlers[name] = handler; }) as any, () => null);
+        const mirror = new Mirror(() => ORIGIN, ((name: string, handler: (event: any) => void) => { handlers[name] = handler; }) as any, () => null, () => '');
         const spec = {
             method: 'm',
             options: () => ({ loadMany: async (keys: string[]) => keys.map(() => 'loaded') }),
@@ -312,8 +313,8 @@ describe('Mirror', () => {
 
     test('persistent().clear() removes only the keys of its origin and acting DID', async () => {
         let did: string | null = 'did:a';
-        const a = new Mirror(() => ORIGIN, () => {}, () => did);
-        const b = new Mirror(() => ORIGIN, () => {}, () => 'did:b');
+        const a = new Mirror(() => ORIGIN, () => {}, () => did, () => '');
+        const b = new Mirror(() => ORIGIN, () => {}, () => 'did:b', () => '');
         const storeA = a.persistent<string>('db', 'store');
         const storeB = b.persistent<string>('db', 'store');
         await storeA.put('k', 'a');
@@ -329,8 +330,8 @@ describe('Mirror', () => {
 
     test('a cache is one per RPC kind, and a mirror has its own', () => {
         const options = () => ({ loadMany: async (keys: string[]) => keys });
-        const one = new Mirror(() => '', () => {}, () => null);
-        const two = new Mirror(() => '', () => {}, () => null);
+        const one = new Mirror(() => '', () => {}, () => null, () => '');
+        const two = new Mirror(() => '', () => {}, () => null, () => '');
         expect(one.cache({ method: 'm', options })).toBe(one.cache({ method: 'm', options }));
         expect(one.cache({ method: 'm', options })).not.toBe(two.cache({ method: 'm', options }));
     });

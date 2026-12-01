@@ -97,6 +97,7 @@ export class AgentClient {
     this.#me ??= this.#apiClient.mirror.entry<Agent>({
       method: 'agent.get',
       load: async () => toAgent(await this.#apiClient.call('agent.get', {})) as Agent,
+      revive: (stored) => Agent.fromWire(stored),
       on: {
         // The identity the device key speaks for is in the status too: when it moved (a revocation), the held one is old.
         // With none held, a first read may be on its way: invalidating drops that answer (used once, not kept).
@@ -145,9 +146,11 @@ export class AgentClient {
    * and the results of {@link generate}, {@link import}, {@link lock} and {@link unlock}
    * replace it, and a reconnect makes the next read ask the executor again. Concurrent
    * reads share one request. The returned object is shared: do not change it.
+   * It is never the status stored by an earlier page load, which only
+   * `live.status()` shows: callers decide on it whether the client may go on.
    */
   async status(): Promise<AgentStatus> {
-    return this.#statusEntry().read();
+    return this.#statusEntry().current();
   }
 
   /**
@@ -264,7 +267,7 @@ export class AgentClient {
 
   async mutatePublicPerspective({ additions, removals }: LinkMutations): Promise<Agent> {
     const added = additions.length > 0 ? await this.#signLinks(additions) : [];
-    const { perspective } = await this.me();
+    const { perspective } = await this.#meEntry().current();
     const kept = (perspective?.links ?? []).filter(link => !removals.some(r => linkEqual(link, r as LinkExpression)));
     return this.updatePublicPerspective({ links: [...kept, ...added] } as PerspectiveInput);
   }
@@ -275,7 +278,7 @@ export class AgentClient {
    * nothing when the perspective already says exactly that, so it can be called on every start.
    */
   async setKind(kind: string | null): Promise<Agent> {
-    const me = await this.me();
+    const me = await this.#meEntry().current();
     const said = (me.perspective?.links ?? []).filter(
       (l) => l.data.source === me.did && l.data.predicate === AGENT_KIND,
     );
@@ -426,6 +429,8 @@ export class AgentClient {
           !!info.freeAccess,
         );
       },
+      revive: (stored: HostingUserInfo) =>
+        new HostingUserInfo(stored.email, stored.remainingCredits, stored.hotWalletAddress, stored.freeAccess),
       // An operator's client hears the events of every user, so only an event for the user
       // this entry holds replaces it; any other event says the entry may be old.
       on: {

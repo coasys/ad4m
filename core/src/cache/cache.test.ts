@@ -1,6 +1,6 @@
 import { Ad4mClient } from '../Ad4mClient';
 import { Perspective } from '../perspectives/Perspective';
-import { NullCache, prefixEnd } from '../cache/PersistentCache';
+import { IDBCache, NullCache, prefixEnd } from '../cache/PersistentCache';
 import { AgentClient } from '../agent/AgentClient';
 import { ExpressionClient } from '../expression/ExpressionClient';
 
@@ -187,6 +187,49 @@ describe('prefixEnd', () => {
         expect(prefixEnd('')).toBeUndefined();
         expect(prefixEnd('a￿')).toBe('b');
         expect(inRange('a￿z', 'a￿')).toBe(true);
+    });
+});
+
+describe('IDBCache.entries', () => {
+    /** The part of IndexedDB a listing uses: keys and values come in key order, after a turn. */
+    function indexedDbWith(records: [string, unknown][]): unknown {
+        const later = (run: () => void) => { setTimeout(run, 0); };
+        const request = (result: unknown) => {
+            const req: { result: unknown; onsuccess?: () => void } = { result };
+            return req;
+        };
+        const sorted = [...records].sort(([a], [b]) => (a < b ? -1 : 1));
+        const db = {
+            objectStoreNames: { contains: () => true },
+            transaction: () => {
+                const tx: { oncomplete?: () => void; objectStore: () => unknown } = {
+                    objectStore: () => ({
+                        getAllKeys: () => request(sorted.map(([k]) => k)),
+                        getAll: () => request(sorted.map(([, v]) => v)),
+                    }),
+                };
+                later(() => tx.oncomplete?.());
+                return tx;
+            },
+        };
+        return { open: () => { const req = request(db); later(() => req.onsuccess?.()); return req; } };
+    }
+
+    const global_ = global as unknown as { indexedDB?: unknown };
+    afterEach(() => { delete global_.indexedDB; });
+
+    test('pairs every key with its value', async () => {
+        global_.indexedDB = indexedDbWith([['b', { n: 2 }], ['a', { n: 1 }]]);
+        expect(await new IDBCache('db', 'store').entries()).toEqual([['a', { n: 1 }], ['b', { n: 2 }]]);
+    });
+
+    test('a database that does not open lists nothing', async () => {
+        global_.indexedDB = { open: () => { throw new Error('denied'); } };
+        expect(await new IDBCache('db', 'store').entries()).toEqual([]);
+    });
+
+    test('NullCache lists nothing', async () => {
+        expect(await new NullCache().entries()).toEqual([]);
     });
 });
 

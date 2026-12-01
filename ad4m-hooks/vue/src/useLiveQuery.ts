@@ -128,6 +128,8 @@ export function useLiveQuery<T extends Ad4mModel>(
   const totalCount = ref(0);
   // Ends the current live query.
   let stop: (() => void) | null = null;
+  // The instances of stored results.
+  const stored = new WeakSet<T>();
 
   // Normalise: accept either a raw PerspectiveProxy or a ref/computed wrapping one
   const perspectiveRef = shallowRef<PerspectiveProxy | null>(
@@ -178,7 +180,8 @@ export function useLiveQuery<T extends Ad4mModel>(
 
   function mergeEntries(oldEntries: T[], newEntries: T[]): T[] {
     if (!preserveReferences) return newEntries;
-    const existingMap = new Map(oldEntries.map((e) => [e.id, e]));
+    // An instance of a stored result is not kept: it would stand in for the executor's.
+    const existingMap = new Map(oldEntries.filter((e) => !stored.has(e)).map((e) => [e.id, e]));
     return newEntries.map((n) => existingMap.get(n.id) ?? n);
   }
 
@@ -218,11 +221,14 @@ export function useLiveQuery<T extends Ad4mModel>(
         if (snapshot.status === "error") {
           error.value = snapshot.error!.message;
           loading.value = false;
-        } else if (snapshot.status === "ready") {
-          handleNewEntries(snapshot.data!.results as T[]);
+        } else if (snapshot.status === "ready" || snapshot.status === "stale") {
+          const results = snapshot.data!.results as T[];
+          if (snapshot.status === "stale") results.forEach((r) => stored.add(r));
+          handleNewEntries(results);
           totalCount.value = snapshot.data!.totalCount ?? 0;
           error.value = "";
-          loading.value = false;
+          // A query that shows a stored result is still loading.
+          loading.value = snapshot.status === "stale";
         }
       });
       stop = () => {
