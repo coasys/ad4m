@@ -21,7 +21,7 @@
 //! queued, and a request whose caller has gone is never started — the
 //! semantics of `languages::language_runtime_handle`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -97,6 +97,11 @@ struct LanguageQueue {
     deadline: Duration,
     closed: Arc<AtomicBool>,
     closed_wake: Arc<Notify>,
+    /// Requests admitted onto `requests` so far. A call the pre-enqueue busy
+    /// check refuses never counts, so a test can tell "was queued, then the
+    /// deadline hit" from "failed the busy check on arrival" — the two read
+    /// the same otherwise.
+    enqueued: Cell<u64>,
 }
 
 impl LanguageQueue {
@@ -186,6 +191,7 @@ pub fn register_language_with_deadline(
                     deadline,
                     closed: Arc::new(AtomicBool::new(false)),
                     closed_wake: Arc::new(Notify::new()),
+                    enqueued: Cell::new(0),
                 }
             });
     });
@@ -244,6 +250,21 @@ pub fn register_language_exports(address: &str, exports: Vec<String>) -> Result<
 /// callback may re-enter it while its own request is in flight.
 pub fn is_registered(address: &str) -> bool {
     REGISTERED.with(|set| set.borrow().contains(address))
+}
+
+/// The requests `language`'s queue has admitted so far — the test seam for
+/// queue admission: a call refused at the pre-enqueue busy check is never
+/// counted, and an admitted one is, so "queued, then the running call's
+/// deadline hit" reads differently from "failed the busy check on arrival"
+/// only through here.
+pub fn enqueued_calls(language: &str) -> u64 {
+    QUEUES.with(|queues| {
+        queues
+            .borrow()
+            .get(language)
+            .map(|queue| queue.enqueued.get())
+            .unwrap_or(0)
+    })
 }
 
 /// Starts the language's owner task, when a host is registered and the task is
@@ -325,7 +346,10 @@ pub async fn call(
                     args,
                     reply,
                 })
-                .map(|()| queue.call_side())
+                .map(|()| {
+                    queue.enqueued.set(queue.enqueued.get() + 1);
+                    queue.call_side()
+                })
                 .map_err(|_| unavailable(language))
         })
     });

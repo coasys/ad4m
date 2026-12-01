@@ -356,12 +356,22 @@ async fn a_queued_call_errors_after_the_deadline_and_never_runs() {
     .await
     .expect("the running call never reached the host");
 
-    // Queued behind the held call — and confirmed queued: the parked owner
-    // cannot have served it, so the request never reaches the host.
+    // Queued behind the held call — and confirmed queued: the request is on
+    // the queue before the deadline passes, proved by the queue's admission
+    // counter, not presumed. (A late poll would fail `call()`'s pre-enqueue
+    // busy check — never counted — and still answer the same busy error, so
+    // "not in SERVED" alone does not prove admission.)
+    let admitted = host::enqueued_calls(TIMED);
     let queued = rt::spawn(async move {
         host::call(TIMED, "expressionGet", vec![json!("timed://queued")]).await
     });
-    rt::time::sleep(Duration::from_millis(50)).await;
+    rt::time::timeout(Duration::from_secs(5), async {
+        while host::enqueued_calls(TIMED) == admitted {
+            rt::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the queued call was never admitted: its busy error is the pre-enqueue check's, not the deadline's");
     assert!(
         !served().iter().any(|s| s.contains("timed://queued")),
         "the queued request was served while the call held"
