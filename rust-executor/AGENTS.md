@@ -161,9 +161,10 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   grants whose key could not be read for an hour). A definitive invalid verdict of the re-check (the
   store's, or the cache's) goes through `revoke_key` too, so a grant made while the read was
   pending ends with it; outage grace and the selected-agent check end grants one by one.
-  `checked_at` is the store's last successful read of the log (`SessionKey::checked_at`), kept
-  on a login or renewal the cache admits. A renewal on the cached log checks the grace again
-  after its read. `user.logout` ends any grant; `user.endAllSessions` every grant of the
+  `checked_at` is the time the store answered the last successful read of the log
+  (`SessionKey::checked_at`; taken before the waits on the chains lock), kept on a login or
+  renewal the cache admits. A renewal on the cached log checks the grace again at the commit,
+  after its last wait (the agent's lookup included). `user.logout` ends any grant; `user.endAllSessions` every grant of the
   caller's identity (and of a managed agent). A grant `agent.generateJwt` mints on an approval a
   key-bound session made inherits that session's binding, delegated (`KeyBinding::delegated`,
   column `delegated`): `revoke_key` and `revoke_identity` reach it, but it is no key session —
