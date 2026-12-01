@@ -1026,6 +1026,10 @@ pub(crate) async fn run_query<Q: RequiresQueryable + ?Sized>(
     class_name: &str,
     input: &Value,
 ) -> Result<Vec<EvidenceItem>> {
+    let mut input = input.clone();
+    input["verificationPolicy"] = serde_json::to_value(
+        crate::perspectives::model_query::types::VerificationPolicy::SignedOnly,
+    )?;
     let raw = perspective
         .model_query(class_name, &input.to_string())
         .await?;
