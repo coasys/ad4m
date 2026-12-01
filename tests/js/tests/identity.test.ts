@@ -706,12 +706,13 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
     it("ends B's key session on A once A learns B's key is revoked", async () => {
         expect(bOnA, "the key login test ran").to.not.be.null;
         // A reads the log the revoke made (its accepted head moves): the key's verdict changes,
-        // and every grant bound to it ends.
-        const refused = authFailed(bOnA!);
+        // and every grant bound to it ends. The executor ends the grant after the read returns
+        // and closes no idle socket for it: the session's next call is the first signal.
         await a.client.identity.log(did, 0, true);
-        await refused;
-        const after = await bOnA!.agent.currentSession().then(() => null, (e) => e);
-        expect(after?.status).to.equal(401);
+        await pollUntil(
+            () => bOnA!.agent.currentSession().then(() => false, (e) => e?.status === 401),
+            { timeoutMs: 15_000, intervalMs: 100, label: "B's key session on A refused" },
+        );
         // A new login by the revoked key is refused: the proof prepared before the revoke is
         // checked in the test that revokes it.
     });
