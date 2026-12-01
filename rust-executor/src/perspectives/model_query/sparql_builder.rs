@@ -864,9 +864,9 @@ pub(super) fn build_count_sparql(
 
     Some(format!(
         r#"SELECT (COUNT(DISTINCT ?source) AS ?cnt) WHERE {{
-{conformance}
-{where_extra}
-}}"#
+{}
+}}"#,
+        selection_of(&conformance, &where_extra)
     ))
 }
 
