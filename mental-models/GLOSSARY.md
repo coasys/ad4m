@@ -164,11 +164,15 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Method guard** (`Guard` in `api/guards.rs`): The rule that each RPC method registers for who may call it. Dispatch checks the method's capability, then this rule, before the handler runs. The word "guard" alone means this. Example: "The method guard `Owns` checks that the session's agent owns the perspective." [Access checks](agents/access/checks.md)
 
+**Mirror** (`MountWritten`, `mountedBy`): The unsigned Local links an executor writes from a mounted language's records, identified by a private store mark. Example: "A resync updates the mirror." [Mounts](perspectives/mounts.md)
+
 **Model class** (SDK `Ad4mModel`, `@Model` in `core/src/model/decorators.ts`): A TypeScript class whose decorators generate a subject class and whose methods run model queries. Example: "`Message` is a model class, so `Message.findAll()` runs a model query." [Model classes](agents/interfaces/typescript-sdk/model-classes.md)
 
 **Model query** (`execute_model_query`, `ModelQueryInput`, `ModelShape`): A query for the instances of subject classes, which the executor builds from their SHACL shapes and runs. Example: "The model query returns all `Message` instances with `author` equal to Alice." [Model queries](perspectives/querying/model-queries.md)
 
 **Monotonic predicate** (`MONOTONIC_PREDICATES`, `Ending` in `perspectives/monotonic.rs`): A predicate, such as any predicate under `ad4m://flow/` and `ad4m://acceptedBy`, under which no diff removes a `Shared` link. Such a link ends only by its author's tombstone (`is_retractable`), or never (`ad4m://retracted`, `ad4m://monotonic`, `ad4m://flow/role_grant_revoked`). Example: "A peer's diff cannot remove a `Shared` link under `ad4m://acceptedBy`." [Link write path](perspectives/links/write-path.md)
+
+**Mount entry** (`SharedMount`): A signed Shared link binding a purpose to a language, a shapes version and class claims; a null language empties the purpose. Example: "The mount entry names the language used for tasks." [Mounts](perspectives/mounts.md)
 
 **Multi-user mode** (`enable_multi_user`, `Ad4mDb::get_multi_user_enabled`): The executor setting that lets anonymous callers sign up and log in as managed agents. Example: "In multi-user mode, a caller signs up with an email and gets a managed agent." [Managed agents](agents/executor/managed-agents.md)
 
@@ -205,6 +209,10 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **Publishing (a language)** (`publish_language`, `apply_template`): Storing a bundle and its signed language meta in the language language. Example: "Publishing the language gives its address." [Installing languages](languages/runtime/installing/README.md)
 
 **Publishing (a neighbourhood)** (`neighbourhood.publish`, `neighbourhood_publish_from_perspective_with_context`): Storing a neighbourhood expression for a perspective and recording its URL on that perspective. The perspective is then a neighbourhood. Example: "`neighbourhood.publish` turns Alice's perspective into a neighbourhood." [Publishing and joining](perspectives/neighbourhoods/publishing-and-joining.md)
+
+**Purpose** (`SharedMount.purpose`): The name of a language binding in a perspective. Example: "The tasks purpose holds one language." [Mounts](perspectives/mounts.md)
+
+**Record** (`MountEntry`): One item a mounted language returns, with a class, address, data and optional author and timestamp. Example: "The record becomes links in the mirror." [Mounts](perspectives/mounts.md)
 
 **Remote peers** (`Language::others`, `peersRemote`): The other agents that a link language reports. Example: "`peersRemote` returns `[]` in the local link language." [Link languages](languages/link-languages/README.md)
 

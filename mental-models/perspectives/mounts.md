@@ -1,0 +1,38 @@
+# Mounts
+
+A **mount entry** is a signed Shared link that binds a **purpose** to a language and its subject classes. Each executor reads the language's records into a local **mirror**.
+
+**Why:** The neighbourhood shares the language choice and shapes through its link language. The mounted language carries its own records, so the mirror does not duplicate that sync path.
+
+**Parent:** [Perspectives](README.md)
+
+<details><summary>How it works</summary>
+
+```text
+owner -> Shared entry + shapes -> neighbourhood members
+                  |                       |
+             mounts_in_force         mounts_in_force
+                  |                       |
+              reconcile               reconcile
+                  |                       |
+            language records        language records
+                  |                       |
+             Local mirror            Local mirror
+```
+
+1. An owner mounts a language in a purpose. The entry and shapes are signed by that owner in one diff. `entry_counts` admits only Shared entries with a verified proof.
+2. `mounts_in_force` is the only decision point for which entry is in force. It replays entries by timestamp and hash, ignores entries too far in the future, and keeps a class with the first purpose holding it. An entry with no language empties the purpose.
+3. Reconcile deactivates obsolete mounts before activating replacements under the language trust rule. Activation rechecks the entry revision around mirror writes. `shapesBehind` reports a difference between the observed language version and the entry's version; an owner adopts new shapes by mounting again.
+4. Records carry their language-provided author and time into unsigned Local links. The private store mark identifies the mirror. [Model queries](querying/model-queries.md) show it; signed-only flow evidence excludes it. Updates compare properties and effective provenance.
+5. A language is per-user unless `mountShapes()` declares `sharedDataset: true`. Only that declaration permits several local owners to share its mirror. Reads run as the least owner DID; writes run as the caller. Template data is public metadata; per-user credentials belong in local language settings.
+
+</details>
+
+<details><summary>Where in the code</summary>
+
+- [mount_entry.rs](../../rust-executor/src/perspectives/perspective_instance/mount_entry.rs): `SharedMount`, purposes and `mounts_in_force`.
+- [mount_authority.rs](../../rust-executor/src/perspectives/perspective_instance/mount_authority.rs): owner and entry checks.
+- [mounts.rs](../../rust-executor/src/perspectives/perspective_instance/mounts.rs), [mount_lifecycle.rs](../../rust-executor/src/perspectives/perspective_instance/mount_lifecycle.rs): reconcile, snapshots, deltas and revision checks.
+- [mount_links.rs](../../rust-executor/src/perspectives/perspective_instance/mount_links.rs), [mount_types.rs](../../rust-executor/src/languages/mount_types.rs): mirror provenance, records and dataset scope.
+
+</details>
