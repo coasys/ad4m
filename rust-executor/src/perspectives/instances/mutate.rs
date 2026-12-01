@@ -463,9 +463,7 @@ async fn rewrite_aliases(
             let (_, shape) = resolve_class(perspective, class).await?;
             let infos = class_properties(&shape);
             for (name, members) in add.iter_mut().chain(remove.iter_mut()) {
-                if find_property(&infos, name)
-                    .is_some_and(|info| info.collection() || info.relation().is_some())
-                {
+                if find_property(&infos, name).is_some_and(|info| info.relation().is_some()) {
                     for member in members {
                         rewrite(member);
                     }
@@ -481,9 +479,7 @@ async fn rewrite_aliases(
     let (_, shape) = resolve_class(perspective, class).await?;
     let infos = class_properties(&shape);
     for (name, value) in values {
-        if find_property(&infos, name)
-            .is_some_and(|info| info.collection() || info.relation().is_some())
-        {
+        if find_property(&infos, name).is_some_and(|info| info.relation().is_some()) {
             match value {
                 Value::String(id) => rewrite(id),
                 Value::Array(members) => {

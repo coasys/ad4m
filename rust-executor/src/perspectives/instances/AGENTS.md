@@ -65,7 +65,7 @@ Invariants:
   their language effects cannot be rolled back. Only a batch owned by the write core permits
   them (`with_owned_call_batch`); caller-owned batches refuse them. Each op defers calls whose
   answers are not needed until its graph work validates and stages. A call constructor receives
-  all initial values and returns the minted URL; later targets, parents and relation/collection
+  all initial values and returns the minted URL; later targets, parents and reference-typed
   values use it. A failure after an interaction attempt is `PartialEffects`, with known minted
   ids and the underlying cause: it is not safe to repeat. Required call-backed removals check
   intended final membership; an absent or potentially stale mirror without a set is refused.
