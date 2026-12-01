@@ -860,9 +860,17 @@ async fn flow_requires_rejects_unsigned_mounted_records() {
     .await
     .unwrap();
     let mut f = seed_fixture_with_requires(
-        json!([{ "className": "mounttest://MountThing", "where": {"title": "evidence"}, "count": {"min": 1} }]),
+        json!([{ "className": "mounttest://MountThing", "where": {"title": "evidence", "author": crate::agent::did()}, "count": {"min": 1} }]),
         None,
     ).await;
+    // A language can claim the real signer's DID without signing anything.
+    interact(
+        &format!("{lang}://project"),
+        "setProvenance",
+        json!({"author": crate::agent::did()}),
+    )
+    .await
+    .unwrap();
     f.perspective.mount(&lang).await.unwrap();
     crate::perspectives::unregister_mount(&lang, &f.perspective.uuid);
     let ordinary: serde_json::Value = serde_json::from_str(
