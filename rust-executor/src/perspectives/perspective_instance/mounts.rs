@@ -202,6 +202,14 @@ impl PerspectiveInstance {
         purpose: Option<&str>,
         caller: &AgentContext,
     ) -> Result<String, AnyError> {
+        // The default purpose is not known until the clone exists. Use the source
+        // as a provisional name for H1, before any source install or template build.
+        self.authorise_mount_change(
+            caller,
+            &SharedMount::empty(purpose.unwrap_or(&template.source)),
+        )
+        .await?;
+        self.mount_owner().await?;
         let lang_address = build_from_template(&template).await.map_err(|state| {
             anyhow!("cannot mount from template {}: {state:?}", template.source)
         })?;
@@ -209,8 +217,6 @@ impl PerspectiveInstance {
             Some(p) => p.to_string(),
             None => default_purpose(&lang_address).await,
         };
-        self.authorise_mount_change(caller, &SharedMount::empty(purpose.clone()))
-            .await?;
         self.mount_purpose_from(&lang_address, &purpose, Some(template), caller)
             .await?;
         Ok(lang_address)
