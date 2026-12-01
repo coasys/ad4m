@@ -5,8 +5,9 @@
 //! (`install_mount_shapes`). Every node computes the mounts in force from
 //! the entries (`mount_entry::mounts_in_force`) and `reconcile_mounts`
 //! makes its local state follow: it activates each language in force
-//! (install under the trust rule, and when both mirror exports exist, read the snapshot as this perspective's
-//! owner, mirror the records as `Local` links), and deactivates every
+//! (install under the trust rule, and when both mirror exports exist, read
+//! the snapshot as this perspective's owner and mirror records as `Local`
+//! links), and deactivates every
 //! language that is no longer in force (mirror links removed, retried each
 //! tick until none is left). Reconcile runs at start, after a local mount or
 //! unmount, when a remote diff brings an entry (`touches_mount`), and on
@@ -256,9 +257,10 @@ impl PerspectiveInstance {
     }
 
     /// [`Self::mount`] in `purpose`: read the language as this
-    /// perspective's owner, refuse a language that does not answer or whose
-    /// classes are not free (`check_class_ownership`), write the shapes and
-    /// the entry in one diff, then mirror the snapshot it read. While it
+    /// perspective's owner and write the entry. When both mirror exports
+    /// exist, refuse a language that does not answer or whose classes are
+    /// not free (`check_class_ownership`), write its shapes with the entry
+    /// in one diff, then mirror the snapshot it read. While it
     /// runs the mount is `Mounting`: no sync or delta applies, and an
     /// `unmount` meanwhile wins. A dropped `mount` future is cleaned up like
     /// a failed mount (`AbandonedMount`).
