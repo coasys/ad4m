@@ -906,7 +906,7 @@ impl Connection {
             // A socket that merely closed does not fire `drop_token`:
             // `ctx_token` still stops the call's eval, and the call ends
             // with it.
-            let (response, model_fields) = crate::call_diag::model::collect(async {
+            let ((response, model_fields), phases) = crate::call_diag::timed(crate::call_diag::model::collect(async {
                 tokio::select! {
                 biased;
                 _ = drop_token.cancelled() => {
@@ -956,7 +956,7 @@ impl Connection {
                     }
                 }
                 }
-            }).await;
+            })).await;
             // Clean up the registry entry BEFORE sending the response —
             // otherwise a late `request.cancel` arriving between the send
             // and the remove would find the token, cancel it, and report
@@ -980,6 +980,13 @@ impl Connection {
                     ("outcome", outcome(&response)),
                 ];
                 fields.extend(model_fields);
+                // Where the store's share went: the SPARQL queries the call awaited (the
+                // `query_timing` debug log has their text).
+                let sparql_n = phases.iter().filter(|(n, _)| *n == "sparql").count();
+                if sparql_n > 0 {
+                    fields.push(("sparql_ms", crate::call_diag::phase_ms(&phases, "sparql").to_string()));
+                    fields.push(("sparql_n", sparql_n.to_string()));
+                }
                 crate::call_diag::emit(log::Level::Warn, module_path!(), "rpc.slow", &fields);
             }
             let _ = tx.send(response);
