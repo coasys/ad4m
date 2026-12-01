@@ -176,8 +176,19 @@ pub(crate) async fn mutate(
     ops: Vec<MutateOp>,
     batch: Option<String>,
 ) -> Result<Vec<Mutated>, MutateError> {
+    mutate_validated(perspective, agent, ops, batch, true).await
+}
+
+/// Shared boundary; the SDK accepts object-valued string fields, while prose tools do not.
+pub(super) async fn mutate_validated(
+    perspective: &mut PerspectiveInstance,
+    agent: &AgentContext,
+    ops: Vec<MutateOp>,
+    batch: Option<String>,
+    json_objects: bool,
+) -> Result<Vec<Mutated>, MutateError> {
     let (result, effects) = crate::perspectives::perspective_instance::track_call_effects(
-        mutate_tracked(perspective, agent, ops, batch),
+        mutate_tracked(perspective, agent, ops, batch, json_objects),
     )
     .await;
     result.map_err(|mut failure| {
@@ -196,6 +207,7 @@ async fn mutate_tracked(
     agent: &AgentContext,
     ops: Vec<MutateOp>,
     batch: Option<String>,
+    json_objects: bool,
 ) -> Result<Vec<Mutated>, MutateError> {
     if ops.is_empty() {
         return Ok(Vec::new());
@@ -209,7 +221,7 @@ async fn mutate_tracked(
                 return Err(call_error(InstanceError::BatchNotFound { batch_id }));
             };
             let guard = DropDiscard::new(perspective, &private);
-            match run_ops(perspective, agent, ops, &private).await {
+            match run_ops(perspective, agent, ops, &private, json_objects).await {
                 Ok(done) => {
                     // Disarmed only once the merge has returned: a call cancelled while
                     // the merge waits for the batch store still discards the fork.
@@ -237,7 +249,7 @@ async fn mutate_tracked(
             let guard = DropDiscard::new(perspective, &batch_id);
             match crate::perspectives::perspective_instance::with_owned_call_batch(
                 batch_id.clone(),
-                run_ops(perspective, agent, ops, &batch_id),
+                run_ops(perspective, agent, ops, &batch_id, json_objects),
             )
             .await
             {
@@ -328,9 +340,10 @@ async fn run_ops(
     agent: &AgentContext,
     ops: Vec<MutateOp>,
     batch_id: &str,
+    json_objects: bool,
 ) -> Result<Vec<Mutated>, MutateError> {
     let mut pending = Pending {
-        json_objects: true,
+        json_objects,
         ..Pending::default()
     };
     let mut done = Vec::with_capacity(ops.len());
