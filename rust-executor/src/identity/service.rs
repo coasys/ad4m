@@ -488,7 +488,7 @@ impl IdentityService {
                     )
                 })
                 .map_err(refused)?;
-                if recorded.scid == did && recorded.set_by == crate::db::OperatorSetBy::FirstRun {
+                if recorded.set_by == crate::db::OperatorSetBy::FirstRun {
                     log::info!(
                         "identity: this desktop executor joined {did}, its operator from now on"
                     );

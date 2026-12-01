@@ -2084,6 +2084,8 @@ pub(crate) mod tests {
         pub puts: StdMutex<Vec<(AgentRecord, Option<SignedRequest>)>>,
         /// A `put_agent` call fails as unavailable.
         pub put_down: AtomicBool,
+        /// A `claim_offer` call is recorded, then fails as unavailable.
+        pub claim_down: AtomicBool,
         /// The inbox messages it holds, with their address.
         pub inbox: StdMutex<Vec<(InboxAddress, InboxMessage)>>,
         /// The ids of the inbox messages acknowledged, in order.
@@ -2119,6 +2121,7 @@ pub(crate) mod tests {
                 key_owner_calls: AtomicUsize::new(0),
                 puts: StdMutex::new(vec![]),
                 put_down: AtomicBool::new(false),
+                claim_down: AtomicBool::new(false),
                 inbox: StdMutex::new(vec![]),
                 acks: StdMutex::new(vec![]),
                 inbox_auths: StdMutex::new(vec![]),
@@ -2316,6 +2319,9 @@ pub(crate) mod tests {
                 .lock()
                 .unwrap()
                 .push((offer_id.to_string(), claim.clone()));
+            if self.claim_down.load(Ordering::SeqCst) {
+                return Err(IdentityError::Unavailable("down".into()));
+            }
             Ok(ClaimReceipt {
                 state: "claimed".into(),
                 kind: ad4m_ldk::identity::OfferKind::Device,

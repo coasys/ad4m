@@ -193,7 +193,7 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   (`join_status` on `spent`, `bind_agent_if_listed` with `Binding::FirstRun`) and that
   identity get recorded as operator (`OperatorSetBy::FirstRun`). The binding and the record
   are one transaction (`set_agent_identity_and_first_run_operator`, which also requires
-  `accepted`): a process that stops between them leaves neither, and the next `joinStatus`
+  `accepted` and refuses an operator record of another identity, binding included): a process that stops between them leaves neither, and the next `joinStatus`
   writes both. That is why `identity.joinStatus` is a write, not a `.read()`. So a claim that
   never completes (the wrong code scanned, the holder said No, nobody accepted) leaves the
   desktop free to claim again, for the same or another identity. From then on the rule
@@ -588,9 +588,11 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
   `canKeepMaster` without `enc` is 400 `no-custody-enc`, `enc` without `canKeepMaster` 400,
   either from another caller 403. `identity.cosignIncept` co-signs an incept listing another
   X25519 key than the wallet's only for the custody credential (the custody service's key);
-  any other caller gets 400 `wrong-enc`. A claim sends `link-ticket {did, offerId, matchCode, needsAccept}` to the operator on this
-  machine, a refused one sends nothing; the message is deleted either way. A ticket whose log
-  cannot be read now waits for the next round; a store that is behind (`Behind`, `Conflict`)
+  any other caller gets 400 `wrong-enc`. A claim sends `link-ticket {device, did, offerId, matchCode, needsAccept}` (`device`: the
+  device string whose inbox held the ticket, so a `link-code` command acts only on its own) to the operator on this
+  machine, a refused one sends nothing; the message is deleted either way, except when the claim
+  failed with 429 or a 5xx (the store is down or rate-limits): that ticket waits for the next
+  round, like one whose log cannot be read now; a store that is behind (`Behind`, `Conflict`)
   is no such case: the cached log at its trusted seq checks the ticket. A master key in a pre-join inbox is dropped
   with an error in the log.
 - **`identity.endPrepared {device}`** (Operator, `.local_only()`, a custody call) ends one

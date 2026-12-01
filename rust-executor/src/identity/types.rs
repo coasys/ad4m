@@ -726,6 +726,8 @@ pub struct DeleteRequestParams {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkTicketEvent {
+    /// The device string (`identity.prepareDevice`) whose pre-join inbox held the ticket.
+    pub device: String,
     pub did: String,
     pub offer_id: String,
     pub match_code: String,

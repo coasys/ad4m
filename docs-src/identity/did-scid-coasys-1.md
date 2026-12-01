@@ -805,7 +805,8 @@ a new string ends the read of the last one.
 - A master key is the only body a joined inbox carries. An executor started without the
   custody channel (a server, a host) keeps no master key: it deletes each message of its
   joined inbox unopened and logs an error. Its claims never say `canKeepMaster`.
-- On an executor with the custody channel (the desktop app's), the device key's `enc` in the
+- On an executor with the custody channel (the desktop app's) whose claim carried the custody
+  service's `enc` (`prepareDevice {enc}`, or `claimOffer` with `enc`), the device key's `enc` in the
   log is the custody service's own X25519 key, so the executor cannot open a joined message
   and never tries. It leaves each message at the host and tells the operator on its machine of
   a new one once (`inbox-message {id}`, never a body). Its custody service then calls
@@ -837,8 +838,9 @@ a new string ends the read of the last one.
   when the custody service showed the device string with that key (`identity.prepareDevice
   {enc}`, the custody credential only); otherwise with the wallet's key and without
   `canKeepMaster`. Only a
-  claim made shows the identity and the match code (`link-ticket`). The ticket is deleted
-  either way; one whose log cannot be read now waits for the next read.
+  claim made shows the device string, the identity and the match code (`link-ticket`). The
+  ticket is deleted either way; one whose log cannot be read now, or whose claim failed with a
+  rate limit or an unavailable store, waits for the next read.
 - Anyone who sees the device string can deliver a ticket, so a first-run claim is held:
   `link-ticket` and `identity.claimOffer` answer `needsAccept: true`, and
   `identity.joinStatus` answers `awaiting-accept` (the main agent is not bound, no record is

@@ -36,7 +36,9 @@ use ad4m_hash_chain::{canonical_json, encode_proof_value, hash_bytes};
 use ad4m_identity_client::flows::create::{CreateFlow, CreateScreen};
 use ad4m_identity_client::flows::link::{Claimed, LinkFlow};
 use ad4m_identity_client::flows::revoke::revoke;
-use ad4m_identity_client::{Clock, ExecutorRpc, MemoryVault, OsRandom, SystemClock, ViaExecutor};
+use ad4m_identity_client::{
+    Clock, ExecutorRpc, MasterUse, MemoryVault, OsRandom, Secret, SystemClock, Vault, ViaExecutor,
+};
 use ad4m_identity_core::build::Signer;
 use ad4m_identity_core::inbox::{
     check_payload, open, pre_address, seal, sign_payload, Accept, InboxAddress, InboxBody,
@@ -46,7 +48,6 @@ use ad4m_identity_core::{
     signing_bytes, words, x25519_multikey_of, KelChain, X25519Secret, REQUEST_DOMAIN,
 };
 use ad4m_ldk::identity::{InboxBind, InboxWrite, RequestBody, SignedRequest};
-use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
 
 static CLOCK: SystemClock = SystemClock;
@@ -58,9 +59,10 @@ fn field<'a>(command: &'a Value, name: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("the command needs a string `{name}`"))
 }
 
-/// The master keys of the identities this holder made, by DID: master #0 from the words, as
-/// the vault holds it (the vault never gives its bytes out, and `sealMaster` sends them).
-type Masters = HashMap<String, SigningKey>;
+/// The secret of master #0 of each identity this holder made, by DID, kept only as the body of
+/// `sealMaster`: sending a master key to a device reads its bytes, which a `Vault` never gives
+/// out. Every signature (the payload and the store request) goes through `Vault::unlock`.
+type Masters = HashMap<String, Secret<[u8; 32]>>;
 
 async fn create(
     executor: &ViaExecutor<WsRpcClient>,
@@ -85,7 +87,7 @@ async fn create(
         .finish(executor, vault)
         .await
         .map_err(|e| e.to_string())?;
-    masters.insert(created.did.clone(), master);
+    masters.insert(created.did.clone(), Secret::new(master.to_bytes()));
     Ok(json!({ "did": created.did, "scid": created.scid, "seq": created.head.seq }))
 }
 
@@ -123,7 +125,7 @@ fn by_master(chain: &KelChain) -> Result<SignedBy, String> {
 
 /// A store request for `method path` with the canonical JSON of `body`, signed by `master`.
 fn master_request(
-    master: &SigningKey,
+    master: &dyn Signer,
     did: &str,
     store: &str,
     by: &SignedBy,
@@ -147,14 +149,14 @@ fn master_request(
         expires: CLOCK.now() + 60,
     };
     let bytes = signing_bytes(REQUEST_DOMAIN, &req).map_err(|e| e.to_string())?;
-    let sig = encode_proof_value(&Signer::sign(master, &bytes));
+    let sig = encode_proof_value(&master.sign(&bytes));
     Ok(SignedRequest { req, sig })
 }
 
 /// Seals `body` from `master` (at `by`) to the device `to` (its `enc` key `to_enc`) for
 /// `address`.
 fn sealed_for(
-    master: &SigningKey,
+    master: &dyn Signer,
     by: &SignedBy,
     to: &str,
     to_enc: &str,
@@ -170,14 +172,20 @@ fn sealed_for(
 /// that device's inbox.
 async fn seal_master(
     executor: &ViaExecutor<WsRpcClient>,
+    vault: &MemoryVault,
     masters: &Masters,
     did: &str,
     key_id: &str,
 ) -> Result<Value, String> {
-    let master = masters
+    let exported = masters
         .get(did)
         .ok_or("this holder did not make that identity")?;
     let (chain, store) = log_of(executor, did).await?;
+    let scid = chain.id().to_string();
+    let unlocked = vault
+        .unlock(&scid, MasterUse::Link, CLOCK.now())
+        .map_err(|e| e.to_string())?;
+    let master = unlocked.signer(CLOCK.now()).map_err(|e| e.to_string())?;
     let state = chain.state();
     let device = state.keys.get(key_id).ok_or("the log lists no such key")?;
     let index = state
@@ -185,9 +193,8 @@ async fn seal_master(
         .iter()
         .position(|m| m.sign == Signer::key(master))
         .ok_or("the log does not list this master key")?;
-    let secret = bs58::encode(master.to_bytes()).into_string();
+    let secret = bs58::encode(exported.expose()).into_string();
     let by = by_master(&chain)?;
-    let scid = chain.id().to_string();
     let address = InboxAddress::Joined {
         scid: scid.clone(),
         key_id: key_id.to_string(),
@@ -211,10 +218,10 @@ async fn seal_master(
     let stored = ExecutorRpc::call(
         executor.rpc(),
         "identity.inboxPut",
-            json!({ "address": { "scid": scid, "keyId": key_id }, "sealed": sealed, "request": request }),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+        json!({ "address": { "scid": scid, "keyId": key_id }, "sealed": sealed, "request": request }),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     Ok(json!({ "id": stored["id"], "secret": secret }))
 }
 
@@ -255,15 +262,16 @@ async fn open_sealed(
 /// Pushes `flow`'s ticket into the pre-join inbox of the device string `device`.
 async fn push_ticket(
     executor: &ViaExecutor<WsRpcClient>,
-    masters: &Masters,
+    vault: &MemoryVault,
     did: &str,
     device: &DeviceString,
     flow: &LinkFlow<'_, WsRpcClient>,
 ) -> Result<Value, String> {
-    let master = masters
-        .get(did)
-        .ok_or("this holder did not make that identity")?;
     let (chain, store) = log_of(executor, did).await?;
+    let unlocked = vault
+        .unlock(chain.id(), MasterUse::Link, CLOCK.now())
+        .map_err(|e| e.to_string())?;
+    let master = unlocked.signer(CLOCK.now()).map_err(|e| e.to_string())?;
     let by = by_master(&chain)?;
     let pre = pre_address(&device.sign, &device.r).map_err(|e| e.to_string())?;
     let ticket = InboxBody::OfferTicket(Box::new(flow.ticket()));
@@ -356,7 +364,7 @@ async fn main() {
                 async {
                     let did = field(&command, "did")?;
                     let key_id = field(&command, "keyId")?;
-                    seal_master(&executor, &masters, did, key_id).await
+                    seal_master(&executor, &vault, &masters, did, key_id).await
                 }
                 .await
             }
@@ -394,7 +402,7 @@ async fn main() {
                     )
                     .await
                     .map_err(|e| e.to_string())?;
-                    let answer = push_ticket(&executor, &masters, did, &device, &flow).await?;
+                    let answer = push_ticket(&executor, &vault, did, &device, &flow).await?;
                     link = Some(flow);
                     claimed = None;
                     Ok(answer)

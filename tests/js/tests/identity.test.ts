@@ -884,6 +884,7 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
 
         const pushed = await holder.send({ cmd: "openBound", did, store: store.url, device: prepared.device });
         await pollUntil(() => tickets.length > 0, { timeoutMs: 30_000, intervalMs: 200, label: "link-ticket event" });
+        expect(tickets[0].device).to.equal(prepared.device);
         expect(tickets[0].did).to.equal(did);
         expect(tickets[0].offerId).to.equal(pushed.offerId);
         // No operator record yet: this claim would make the identity the operator, so it
