@@ -344,16 +344,3 @@ test("mount.classes: parent_shapes use the URI the executor derives from target_
     // parent at `other://ParentRecShape` (`{namespace of target_class}{local}Shape`).
     assert.deepEqual(byName.NsChild.parent_shapes, ["other://ParentRecShape"]);
 });
-
-test("mount.classes: shared dataset scope is an explicit opt-in", async () => {
-    for (const sharedDataset of [undefined, false, true]) {
-        const lang = defineLanguage({
-            name: "dataset-scope",
-            async init() {},
-            mount: { classes: [], version: "1", sharedDataset, snapshot: emptySnapshot },
-        });
-        const shapes = await lang.mountShapes!();
-        assert.equal(shapes.sharedDataset, sharedDataset);
-        assert.equal(JSON.stringify(shapes).includes('"sharedDataset"'), sharedDataset !== undefined);
-    }
-});

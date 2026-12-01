@@ -57,7 +57,6 @@ impl PerspectiveInstance {
 
     /// [`Self::add_mount_links_by`] with the language as the author and now
     /// as the time.
-    #[cfg(test)]
     pub(super) async fn add_mount_links(
         &mut self,
         lang: &str,

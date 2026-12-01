@@ -134,13 +134,6 @@ pub struct MountShapeEntry {
 pub struct MountShapes {
     pub version: String,
     pub shapes: Vec<MountShapeEntry>,
-    /// True only when every owner reads the same dataset. Omission is per-user.
-    #[serde(
-        default,
-        rename = "sharedDataset",
-        skip_serializing_if = "std::ops::Not::not"
-    )]
-    pub shared_dataset: bool,
 }
 
 /// One record shown in the mounted perspective — `class` names the

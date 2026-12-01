@@ -329,7 +329,6 @@ impl MountShapes {
         Self {
             version: version.into(),
             shapes,
-            shared_dataset: false,
         }
     }
 }
