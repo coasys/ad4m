@@ -31,7 +31,7 @@ Each of these values has this one getter.
   socket by itself, and a reconnect reads each watched value once, after the
   socket is back. A read the app started before `closeAll()` and that a keyed
   cache had only queued (the tick's batch) can still dial once after it, and so
-  can a first read that waits for its stored copy. A refused
+  can an `await` that waits for a stored copy. A refused
   token (`Mirror.refuse`) also makes the expression cache stale and blocks its
   persistent tier, so after it every read fails with 401: a cache the mirror creates
   after the refusal is refused from the start, and a call made while the refusal
@@ -61,7 +61,8 @@ Each of these values has this one getter.
   a `perspective-removed` event or `remove()` drops that uuid's proxy.
 - `Entry.watch` keeps a value derived from an entry in step: it is called with the
   value held, then with each value the entry takes (the stored copy it starts to
-  show, flagged as such; an answer; a push), before subscribers. It loads nothing.
+  show, flagged as such; an answer; a push), before subscribers. It loads nothing. A
+  spec's `watch` follows the entry from its creation.
 - A mounted view (a `Live` with a subscriber, a hook) reloads on an executor
   event that changes the value, on a reconnect or `lagged` marker, on a
   remount, or on a read. It does not reload on the age of a keyed value
@@ -149,11 +150,13 @@ Each of these values has this one getter.
     once. Only `subscribe`, `getSnapshot` and `watch` see the copy: `await` never resolves
     with it, so `await client.agent.me()`, like the `await` of every other getter of an
     entry, gives what the load answers (the keyed values are the exception: see above). A
-    subscriber that resets or invalidates the entry on seeing the copy stops the load, unless
-    an `await` waits for it. A loss, a push or a reset made while the copy loads wins over the
-    copy. Subscribers of `client.perspective.all()` see the stored list as proxies; a proxy
-    the client already holds when the copy arrives came from an answer of the executor, so
-    the stored handle does not change it.
+    loss, a push, an invalidation or a reset made while the copy loads wins over the copy:
+    that load shows nothing. Such a load, and one whose subscriber resets or invalidates the
+    entry on seeing the copy, goes on only if an `await` waits for it: for a subscriber alone
+    it sends nothing (an invalidation that reloads starts its own read). Subscribers of
+    `client.perspective.all()` see the stored list as proxies; a proxy the client already
+    holds when the copy arrives came from an answer of the executor, so the stored handle
+    does not change it.
   - Live result: while a new subscription has no result, its views have `status: 'stale'`
     with the stored data (not after an own write that settled while the copy loaded). The
     stored data is not a result: `first` and `initial` belong to the first result, and a
@@ -172,9 +175,10 @@ Each of these values has this one getter.
   - What drops a copy: `entry.push` and `entry.invalidate` (a new copy follows only from a
     watched value). An own write (`mirror.wrote`), an own `perspective.remove` or a
     `perspective-removed` event drops the live results of the perspective (a client hears the
-    event once it has opened a live query or used the list). A `perspective.all` read drops
-    the live results of every perspective that is not in it (`mirror.retain`). A refused
-    token removes the
+    event once it has opened a live query or used the list). Each list the `perspective.all`
+    entry takes from the executor (a kept answer or a pushed change; not a dropped answer or
+    the stored copy) drops the live results of every perspective that is not in it
+    (`mirror.retain`). A refused token removes the
     `origin|DID|` records and the status copy of this client, and the client then reads and
     stores no copy. A loss, `lagged` and `closeAll()` keep the copies: only a later fresh
     value replaces them.

@@ -59,8 +59,8 @@ export class Entry<T> implements Live<T> {
     #watchers: ((value: T, stored?: boolean) => void)[] = []
     #snapshot: Snapshot<T>
     #copy?: StoredCopy<T>
-    /** Whether a read (an `await`, see {@link then}) waits for the restore on its way, and not only a subscriber. */
-    #awaited = false
+    /** The flights a read (an `await`, see {@link then}) waits for, and not only a subscriber. */
+    #awaited = new WeakSet<Promise<T>>()
 
     constructor(load: () => Promise<T>, copy?: StoredCopy<T>) {
         this.#load = load
@@ -118,7 +118,7 @@ export class Entry<T> implements Live<T> {
     #read(): Promise<T> {
         if (this.#state === 'fresh') return Promise.resolve(this.#value as T)
         const flight = this.#flight()
-        this.#awaited = true
+        this.#awaited.add(flight)
         return flight
     }
 
@@ -135,17 +135,17 @@ export class Entry<T> implements Live<T> {
     #restore(copy: StoredCopy<T>): Promise<T> {
         const version = this.#version
         const request: Promise<T> = copy.load().then((stored) => {
-            // A push, an invalidation or a loss came meanwhile: what the entry holds now answers.
-            if (version !== this.#version) return this.#read()
-            this.#inflight = null
-            if (stored === undefined) return this.#request()
-            this.#hold(stored, true)
-            this.#set('stale')
-            // A subscriber told of the copy reset or invalidated the entry: only a waiting read still loads.
-            if (version !== this.#version && !this.#awaited) throw new Error('Mirror entry reset while its stored copy was shown')
+            if (version === this.#version) {
+                this.#inflight = null
+                if (stored === undefined) return this.#request()
+                this.#hold(stored, true)
+                this.#set('stale')
+            }
+            // A push, an invalidation or a loss came while the copy loaded, or from a subscriber told of
+            // it: only a read that waits goes on, so a subscriber alone sends nothing from here.
+            if (version !== this.#version && !this.#awaited.has(request)) throw new Error('Mirror entry changed while its stored copy was restored')
             return this.#read()
         })
-        this.#awaited = false
         this.#inflight = request
         this.#error = undefined
         this.#set('loading')

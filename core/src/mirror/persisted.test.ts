@@ -462,6 +462,44 @@ describe('after a reload', () => {
         await made;
     });
 
+    /** A new client whose read of the stored own agent was asked and answers once `answer` is called. */
+    async function loadingMe() {
+        await sessionOfMe();
+        let answer!: () => void;
+        slow.set(ENTRIES, new Promise<void>((r) => { answer = r; }));
+        reads.length = 0;
+        const c = client();
+        const me = c.agent.me();
+        me.subscribe(() => {});
+        // The status copy first: it names the DID of the agent's key.
+        await until(() => reads.length === 1);
+        return { c, me, answer };
+    }
+
+    test('a client closed while only a subscriber waits for the stored copy sends no request and dials no socket', async () => {
+        const { c, answer } = await loadingMe();
+        FakeWebSocket.instances = [];
+        c.close();
+        answer();
+        slow.clear();
+        await turn();
+        expect(FakeWebSocket.instances).toHaveLength(0);
+        expect(calls('agent.get')).toHaveLength(0);
+    });
+
+    test.each<[string, (loading: Awaited<ReturnType<typeof loadingMe>>) => void]>([
+        ['closed', ({ c }) => c.close()],
+        ['closed and then watched again', ({ c, me }) => { c.close(); me.subscribe(() => {}); }],
+    ])('an await that waits for the stored copy of a client %s still resolves with the answer of the executor', async (_, act) => {
+        const loading = await loadingMe();
+        dids.alice = 'did:test:renewed';
+        const read = loading.me.then((me) => me.did);
+        act(loading);
+        loading.answer();
+        slow.clear();
+        expect(await read).toBe('did:test:renewed');
+    });
+
     test('a one-shot query goes to the executor although a stored page exists', async () => {
         end((await session()).c);
         hold('perspective.subscribe');
@@ -619,6 +657,45 @@ describe('what drops a stored value', () => {
         c.perspective.all().subscribe(() => {});
         await until(() => kept(LIVE, before.did, '"p1"').length === 0);
         expect(kept(LIVE, before.did, '"p2"')).toHaveLength(1);
+    });
+
+    test('a perspective list reply that arrives after a newer one drops no stored live result', async () => {
+        const before = await session();
+        end(before.c);
+        hold('perspective.all');
+        const c = client();
+        const older = c.perspective.all().then((proxies) => proxies.map((p) => p.uuid));
+        await until(() => calls('perspective.all').length === 1);
+        FakeWebSocket.instances.at(-1)!.emit({ type: 'query-subscription-update', lagged: true });
+        const newer = c.perspective.all().then((proxies) => proxies.map((p) => p.uuid));
+        await until(() => calls('perspective.all').length === 2);
+        const [answerOlder, answerNewer] = held.get('perspective.all')!;
+
+        answerNewer();
+        expect(await newer).toEqual(['p1', 'p2']);
+        // The older request was answered from before the perspectives existed.
+        perspectives = [];
+        answerOlder();
+        expect(await older).toEqual([]);
+        await turn();
+        expect(kept(LIVE, before.did, '"p1"')).toHaveLength(1);
+        expect(kept(LIVE, before.did, '"p2"')).toHaveLength(1);
+    });
+
+    test('the stored perspective list, which may be older than a stored result, drops none', async () => {
+        const before = await session();
+        end(before.c);
+        // As another tab leaves it: a result of a perspective the stored list does not have yet.
+        const added = `${ORIGIN}|${before.did}|"p3"|perspective.subscribe`;
+        databases.get(LIVE)!.set(added, { value: '[]', ts: Date.now() });
+        hold('perspective.all');
+        const c = client();
+        const list = c.perspective.all();
+        list.subscribe(() => {});
+        await until(() => calls('perspective.all').length === 1);
+        expect(list.getSnapshot().value!.map((p) => p.uuid)).toEqual(['p1', 'p2']);
+        await turn();
+        expect(keys(LIVE)).toContain(added);
     });
 
     test('a pushed change of an unwatched list drops its stored copy, so a reload does not show the old one', async () => {

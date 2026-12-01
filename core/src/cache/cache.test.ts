@@ -192,7 +192,7 @@ describe('prefixEnd', () => {
 
 describe('IDBCache.entries', () => {
     /** The part of IndexedDB a listing uses: keys and values come in key order, after a turn. */
-    function indexedDbWith(records: [string, unknown][]): unknown {
+    function indexedDbWith(records: [string, unknown][], ends: 'oncomplete' | 'onabort' = 'oncomplete'): unknown {
         const later = (run: () => void) => { setTimeout(run, 0); };
         const request = (result: unknown) => {
             const req: { result: unknown; onsuccess?: () => void } = { result };
@@ -202,13 +202,13 @@ describe('IDBCache.entries', () => {
         const db = {
             objectStoreNames: { contains: () => true },
             transaction: () => {
-                const tx: { oncomplete?: () => void; objectStore: () => unknown } = {
+                const tx: { oncomplete?: () => void; onabort?: () => void; objectStore: () => unknown } = {
                     objectStore: () => ({
                         getAllKeys: () => request(sorted.map(([k]) => k)),
                         getAll: () => request(sorted.map(([, v]) => v)),
                     }),
                 };
-                later(() => tx.oncomplete?.());
+                later(() => tx[ends]?.());
                 return tx;
             },
         };
@@ -221,6 +221,24 @@ describe('IDBCache.entries', () => {
     test('pairs every key with its value', async () => {
         global_.indexedDB = indexedDbWith([['b', { n: 2 }], ['a', { n: 1 }]]);
         expect(await new IDBCache('db', 'store').entries()).toEqual([['a', { n: 1 }], ['b', { n: 2 }]]);
+    });
+
+    // An aborted transaction fires `abort` only: no `complete`, and no `error`.
+    test('an aborted listing lists nothing', async () => {
+        global_.indexedDB = indexedDbWith([['a', { n: 1 }]], 'onabort');
+        expect(await new IDBCache('db', 'store').entries()).toEqual([]);
+    });
+
+    test('a listing whose transaction cannot start lists nothing', async () => {
+        const store = indexedDbWith([['a', { n: 1 }]]) as { open: () => { result: { transaction: () => unknown } } };
+        global_.indexedDB = {
+            open: () => {
+                const req = store.open();
+                req.result.transaction = () => { throw new Error('closing'); };
+                return req;
+            },
+        };
+        expect(await new IDBCache('db', 'store').entries()).toEqual([]);
     });
 
     test('a database that does not open lists nothing', async () => {

@@ -13,12 +13,11 @@ import { PerspectiveHandle } from './PerspectiveHandle'
 export function perspectiveList(apiClient: ApiClient): Entry<PerspectiveHandle[]> {
     return apiClient.mirror.entry<PerspectiveHandle[]>({
         method: 'perspective.all',
-        load: async () => {
-            const list = (await apiClient.call('perspective.all', {})).map(PerspectiveHandle.fromWire)
-            apiClient.mirror.retain(list.map((h) => h.uuid))
-            return list
-        },
+        load: async () => (await apiClient.call('perspective.all', {})).map(PerspectiveHandle.fromWire),
         fromJSON: (stored) => stored.map(PerspectiveHandle.fromWire),
+        // Only a list the entry takes: a reply it discards may be older than the one it holds, and
+        // the stored copy older than the stored results.
+        watch: (list, stored) => { if (!stored) apiClient.mirror.retain(list.map((h) => h.uuid)) },
         on: {
             'perspective-added': ({ perspective }, entry) => keep(entry, PerspectiveHandle.fromWire(perspective)),
             'perspective-updated': ({ perspective }, entry) => keep(entry, PerspectiveHandle.fromWire(perspective)),

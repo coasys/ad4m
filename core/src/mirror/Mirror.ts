@@ -20,6 +20,8 @@ export interface EntrySpec<T> {
      * the entry; the handler gets the entry to push into or invalidate.
      */
     on?: { [K in EventName]?: (event: EventMap[K], entry: Entry<T>) => void }
+    /** Follows every value the entry takes ({@link Entry.watch}), from the entry's creation on. */
+    watch?: (value: T, stored?: boolean) => void
 }
 
 /**
@@ -130,6 +132,7 @@ export class Mirror {
             const created: Entry<T> = new Entry<T>(spec.load, copy)
             entry = created as Entry<unknown>
             this.#entries.set(key, entry)
+            if (spec.watch) created.watch(spec.watch)
             for (const [name, handler] of Object.entries(spec.on ?? {}) as [EventName, (event: any, entry: Entry<T>) => void][]) {
                 this.#register(name, (event) => handler(event, created))
             }

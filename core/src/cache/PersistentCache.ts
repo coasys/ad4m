@@ -121,14 +121,15 @@ export class IDBCache<T = unknown> implements ListableCache<T> {
   async entries(): Promise<[string, T][]> {
     try {
       const db = await this.#open();
-      return new Promise<[string, T][]>((resolve) => {
+      // Awaited here, so a transaction that cannot start reaches the `catch` too.
+      return await new Promise<[string, T][]>((resolve) => {
         const tx = db.transaction(this.#storeName, 'readonly');
         const store = tx.objectStore(this.#storeName);
         // Both come in key order from one transaction, so they pair up by index.
         const keys = store.getAllKeys();
         const values = store.getAll();
         tx.oncomplete = () => resolve(keys.result.map((key, i): [string, T] => [key as string, values.result[i]]));
-        tx.onerror = () => resolve([]);
+        tx.onerror = tx.onabort = () => resolve([]);
       });
     } catch {
       return [];
