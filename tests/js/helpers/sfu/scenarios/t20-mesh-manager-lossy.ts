@@ -7,17 +7,17 @@
  * a `MeshManager` on `@roamhq/wrtc` peer connections. The channel between them
  * models telepresence as it behaves: delivery is delayed and reordered, the
  * publisher hears a result for every send, the first description each agent
- * sends to each peer is lost, and so is one renegotiating offer sent after its
- * pair has connected.
+ * sends to each peer is lost.
  *
  *   3 agents join → every pair connects despite the lost handshakes →
  *   audio flows on every pair, both ways → one pair is rebuilt by hand and its
  *   audio comes back → one agent leaves → the other two stay connected.
  *
- * Both ways matters: the answerer's media travels in a second offer, sent once
- * the pair is up. Reordered behind the answer it follows, an impolite peer
- * reads that offer as glare and ignores it, and the pair stays `connected`
- * with media in one direction only — which this scenario caught.
+ * Both ways matters: the answerer's media rides on its answer to the first
+ * offer, whose sections are all `sendrecv`. When it travelled in a second
+ * offer, reordered behind the answer it followed, an impolite peer read that
+ * offer as glare and ignored it, and the pair stayed `connected` with media in
+ * one direction only — which this scenario caught.
  *
  * No executor: the signalling is in-process, so what is under test is the
  * negotiation, the recovery ladder and the media, not the transport.
@@ -123,7 +123,6 @@ class LossyHub {
   private droppedPairs = new Set<string>();
   dropped = 0;
   delivered = 0;
-  renegotiationsDropped = 0;
   private timers = new Set<ReturnType<typeof setTimeout>>();
 
   channel(selfId: string): SignallingChannel {
@@ -133,16 +132,8 @@ class LossyHub {
         const to = (payload as { to?: unknown }).to;
         const kind = (payload as { kind?: unknown }).kind;
         const pair = `${selfId}->${String(to)}`;
-        let lose = kind === "description" && typeof to === "string" && !this.droppedPairs.has(pair);
+        const lose = kind === "description" && typeof to === "string" && !this.droppedPairs.has(pair);
         if (lose) this.droppedPairs.add(pair);
-        // And once, the first renegotiating offer on any pair: the offer that
-        // carries the answerer's media, sent after the pair reads `connected`.
-        const description = (payload as { description?: RTCSessionDescriptionInit }).description;
-        const mlines = description?.sdp?.match(/^m=/gm)?.length ?? 0;
-        if (!lose && description?.type === "offer" && mlines > 2 && !this.renegotiationsDropped) {
-          lose = true;
-          this.renegotiationsDropped += 1;
-        }
 
         const timer = setTimeout(() => {
           this.timers.delete(timer);
@@ -349,8 +340,6 @@ export async function runLossyMesh(branch: string): Promise<ScenarioResult> {
     if (repairs.length === 0) failures.push("every pair connected without a repair, despite lost descriptions");
 
     // ── Audio flows on every pair, both ways ─────────────────────────
-    // Including the pair whose renegotiating offer the channel lost
-    // after the pair had already connected.
     try {
       const audioMs = await waitFor(() => hearsEveryone(agents), CONNECT_TIMEOUT_MS, "audio on every pair");
       samples.push({ name: "audio_everywhere", durationMs: connectMs + audioMs, timestamp: Date.now() });
@@ -361,12 +350,6 @@ export async function runLossyMesh(branch: string): Promise<ScenarioResult> {
       for (const other of agents) {
         if (other !== agent) metrics[`frames_${short(agent.id)}_from_${short(other.id)}`] = agent.frames.get(other.id) ?? 0;
       }
-    }
-    metrics["renegotiations_dropped"] = hub.renegotiationsDropped;
-    // Without this the scenario could pass having never lost the
-    // renegotiation it exists to test, if the negotiation order shifted.
-    if (hub.renegotiationsDropped !== 1) {
-      failures.push(`expected one renegotiating offer to be lost, lost ${hub.renegotiationsDropped}`);
     }
 
     // ── A pair rebuilt by hand reconnects, and its audio comes back ──
