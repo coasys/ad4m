@@ -324,6 +324,14 @@ async fn run_ops(
     let mut done = Vec::with_capacity(ops.len());
     let mut aliases = BTreeMap::new();
     for (index, mut op) in ops.into_iter().enumerate() {
+        if let MutateOp::Create { class, .. } = &op {
+            super::write::prepare_create_class(perspective, agent, class)
+                .await
+                .map_err(|error| MutateError {
+                    op_index: Some(index),
+                    error,
+                })?;
+        }
         rewrite_aliases(perspective, &mut op, &aliases)
             .await
             .map_err(|error| MutateError {

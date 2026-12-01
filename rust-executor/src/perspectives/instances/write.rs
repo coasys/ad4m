@@ -305,7 +305,25 @@ pub async fn create(
     agent: &AgentContext,
     params: InstanceCreate,
 ) -> Result<InstanceCreated, InstanceError> {
+    prepare_create_class(perspective, agent, &params.class_name).await?;
     create_with(perspective, agent, params, &Pending::default()).await
+}
+
+/// Register executor-owned shapes before any create preflight resolves the class.
+pub(super) async fn prepare_create_class(
+    perspective: &mut PerspectiveInstance,
+    agent: &AgentContext,
+    class: &str,
+) -> Result<(), InstanceError> {
+    // A hard-wired class (a flow run, an auto-processor) is the executor's to register: the
+    // first instance written registers it, so resolving it below finds its shape.
+    crate::perspectives::hardwired_class::ensure_before_write(perspective, class, agent)
+        .await
+        .map_err(|error| InstanceError::Failed {
+            class_name: class.to_string(),
+            step: WriteStep::CreateSubject,
+            error,
+        })
 }
 
 /// [`create`], with what the earlier ops of the same `mutate` call did.
@@ -315,19 +333,6 @@ pub(crate) async fn create_with(
     params: InstanceCreate,
     pending: &Pending,
 ) -> Result<InstanceCreated, InstanceError> {
-    // A hard-wired class (a flow run, an auto-processor) is the executor's to register: the
-    // first instance written registers it, so resolving it below finds its shape.
-    crate::perspectives::hardwired_class::ensure_before_write(
-        perspective,
-        &params.class_name,
-        agent,
-    )
-    .await
-    .map_err(|error| InstanceError::Failed {
-        class_name: params.class_name.clone(),
-        step: WriteStep::CreateSubject,
-        error,
-    })?;
     let (class_name, shape) = resolve_class(perspective, &params.class_name).await?;
 
     let props = params.properties.unwrap_or_default();
