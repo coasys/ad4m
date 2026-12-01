@@ -834,6 +834,59 @@ describe('whose value is it', () => {
     });
 });
 
+describe('logout', () => {
+    const PROFILES = 'ad4m-agent-cache/agents';
+    const EXPRESSIONS = 'ad4m-expression-cache/expressions';
+    const EXPRESSION = 'lang://x/Qm1';
+    const stored = () => [ENTRIES, LIVE, PROFILES, EXPRESSIONS].map((db) => keys(db).length);
+
+    /** A session that has a record of this token in each of the four stores. */
+    async function sessionWithAll() {
+        const s = await session();
+        await s.c.agent.byDID('did:test:friend');
+        await s.c.expression.get(EXPRESSION);
+        await until(() => stored().every((n) => n > 0));
+        return s;
+    }
+
+    test('clears this token\'s records in all four stores and leaves those of another token', async () => {
+        end((await session('bob')).c);
+        const bobs = [keys(ENTRIES), keys(LIVE)];
+        const { c } = await sessionWithAll();
+
+        expect(await c.agent.logout()).toBe(true);
+
+        await until(() => JSON.stringify([keys(ENTRIES), keys(LIVE)]) === JSON.stringify(bobs) && keys(PROFILES).length === 0 && keys(EXPRESSIONS).length === 0);
+    });
+
+    test('clears also when user.logout fails, and the call still fails', async () => {
+        const { c } = await sessionWithAll();
+        failing.add('user.logout');
+
+        await expect(c.agent.logout()).rejects.toThrow('boom');
+
+        await until(() => stored().every((n) => n === 0));
+    });
+
+    test('a value that arrives after logout is not stored', async () => {
+        const { c } = await sessionWithAll();
+        hold('agent.byDIDs', 'expression.get');
+        const late = [c.agent.byDID('did:test:late'), c.expression.get(`${EXPRESSION}2`)];
+        void late.map((p) => p.then(undefined, () => {}));
+        await until(() => calls('agent.byDIDs').length > 0 && calls('expression.get').length > 1);
+
+        await c.agent.logout();
+        await until(() => stored().every((n) => n === 0));
+        release('agent.byDIDs');
+        release('expression.get');
+        // The sentinel: a reply that comes after the held ones.
+        await c.agent.status().then(undefined, () => {});
+        await turn();
+
+        expect(stored()).toEqual([0, 0, 0, 0]);
+    });
+});
+
 describe('bounds', () => {
     test('a live result over the size cap is not stored, and an older copy goes', async () => {
         const { c } = await session();

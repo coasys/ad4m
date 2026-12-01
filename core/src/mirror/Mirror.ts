@@ -220,7 +220,7 @@ export class Mirror {
     }
 
     /**
-     * The executor refused the client's token, and no reconnect comes: every value is stale
+     * The executor refused the client's token, or the client logged out, and no reconnect comes: every value is stale
      * and sends no request, the expression cache included (a refusal ends its reuse), and no
      * persistent tier is read, so every later read reaches the refusal. The stored entry
      * values and live results of this client go. Snapshots keep the last value for display.

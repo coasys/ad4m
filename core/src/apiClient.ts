@@ -1026,6 +1026,20 @@ export class ApiClient {
         }, Math.max(0, at - performance.now()))
     }
 
+    /**
+     * Revokes the token (`user.logout`), then treats it as refused, as a refusal by the executor
+     * would: the mirror clears this token's stored copies and no later value is stored. It does so
+     * also when the call fails (the executor is unreachable), and the call's error still reaches
+     * the caller.
+     */
+    async logout(): Promise<boolean> {
+        try {
+            return await this.call('user.logout', {})
+        } finally {
+            this._failAuth('logged out')
+        }
+    }
+
     /** Register a callback that fires once when the executor refuses this
      *  client's token: a 401 reply, or a socket closed with code 1008. Every
      *  call then fails with a 401 `RpcError` and the client does not reconnect;

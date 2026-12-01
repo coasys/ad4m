@@ -11,6 +11,7 @@ const { mockAgent, mockRuntime, mockClientInstance, hosting } = vi.hoisted(() =>
     isLocked: vi.fn().mockResolvedValue(false),
     status: vi.fn(),
     requestCapability: vi.fn().mockResolvedValue('req-123'),
+    logout: vi.fn().mockResolvedValue(true),
     generateJwt: vi.fn().mockResolvedValue('jwt-token'),
     hostingUserInfo: (): unknown => undefined,
     requestLoginVerification: vi.fn().mockResolvedValue({ success: true, message: 'Sent', requiresPassword: false, isExistingUser: true }),
@@ -725,6 +726,26 @@ describe('Ad4mConnect', () => {
       expect(conn.userInfo).toBeNull();
       expect(conn.authState).toBe('unauthenticated');
       expect(conn.connectionState).toBe('not-connected');
+    });
+
+    it('logs the client out, so it clears its stored copies, and closes it; a failing logout still disconnects', async () => {
+      const conn = new Ad4mConnect(defaultOptions);
+      await conn.connect();
+      conn.token = 'jwt-token';
+      mockAgent.logout.mockClear();
+      mockClientInstance.close.mockClear();
+
+      await conn.disconnect();
+      expect(mockAgent.logout).toHaveBeenCalledTimes(1);
+      expect(mockClientInstance.close).toHaveBeenCalled();
+
+      await conn.connect();
+      conn.token = 'jwt-token';
+      mockAgent.logout.mockRejectedValueOnce(new Error('unreachable'));
+      await conn.disconnect();
+      expect(mockAgent.logout).toHaveBeenCalledTimes(2);
+      expect(conn.ad4mClient).toBeUndefined();
+      expect(conn.token).toBe('');
     });
 
     it('fires authstatechange and connectionstatechange events', async () => {

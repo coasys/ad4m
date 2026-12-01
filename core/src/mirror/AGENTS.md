@@ -185,7 +185,9 @@ Each of these values has this one getter.
     the stored copy) drops the live results of every perspective that is not in it
     (`mirror.retain`). A refused token removes all its copies and its profile and expression
     records (also those this client never read), and the client then reads and stores
-    none. Each of these touches the records of this client's token only. A loss,
+    none. `agent.logout()` does the same (`ApiClient.logout` calls `_failAuth` after the
+    `user.logout` reply, also when the call fails), so a token an app discards at logout
+    leaves no copy in the browser, and a reply that arrives later is not stored. Each of these touches the records of this client's token only. A loss,
     `lagged` and `closeAll()` keep the copies: only a later fresh value replaces them.
   - A record that cannot be read counts as none. An error of the store is logged
     (`Error in the mirror store:`) and costs only the copy.

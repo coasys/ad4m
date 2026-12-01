@@ -175,7 +175,7 @@ export class Persisted {
         }
     }
 
-    /** The executor refused the token: its records go, and nothing is read or written. */
+    /** The executor refused the token, or the client logged out: its records go, and nothing is read or written. */
     refuse(): void {
         this.#refused = true
         for (const store of Object.values(this.#stores ?? {})) store.clear(this.scope())

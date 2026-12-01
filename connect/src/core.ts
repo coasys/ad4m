@@ -421,6 +421,8 @@ export default class Ad4mConnect extends EventTarget {
     console.log('[Ad4m Connect] Disconnecting...');
     
     // Clear client reference
+    const client = this.ad4mClient;
+    const hadToken = this.token !== '';
     this.ad4mClient = undefined;
     
     // Clear token
@@ -438,6 +440,17 @@ export default class Ad4mConnect extends EventTarget {
     // Update connection state
     this.notifyConnectionChange('not-connected');
     
+    // The token is discarded: revoke it, and the client clears the copies it stored in the browser.
+    // They go also when the executor cannot be reached.
+    if (client && hadToken) {
+      try {
+        await client.agent.logout();
+      } catch (error) {
+        console.warn('[Ad4m Connect] The token could not be revoked:', error);
+      }
+    }
+    client?.close();
+
     console.log('[Ad4m Connect] Disconnected successfully');
   }
 

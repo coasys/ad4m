@@ -365,9 +365,13 @@ export class AgentClient {
     return this.#apiClient.call('user.verifyEmail', { email, code, verificationType });
   }
 
-  /** Revokes this client's user token. The executor then closes the client's sockets. */
+  /**
+   * Revokes this client's user token. The executor then closes the client's sockets. The client
+   * is then as one whose token was refused: it stores no more copies and its stored copies in
+   * IndexedDB go, also when the call fails; every later call fails with a 401.
+   */
   async logout(): Promise<boolean> {
-    return this.#apiClient.call('user.logout', {});
+    return this.#apiClient.logout();
   }
 
   /**
