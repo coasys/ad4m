@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
-use crate::domain::{signing_bytes, verify_signed, DomainError};
+use crate::domain::{signing_bytes, verify_signed, wipe_value, DomainError};
 use crate::keys::{is_ed25519_multikey, X25519Secret};
 use crate::link::{
     decode_secret, offer_commit, verify_offer, LinkError, OfferString, SignedBy, SignedOffer,
@@ -176,8 +176,43 @@ pub enum InboxBody {
         /// The master key's number: `masters[index]` of the log.
         index: u32,
         /// The Ed25519 secret of that master key, 32 bytes, base58btc.
-        secret: String,
+        secret: MasterSecret,
     },
+}
+
+/// The base58btc text of a master key's secret: wiped when dropped, a plain string on the wire,
+/// and never printed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MasterSecret(Zeroizing<String>);
+
+impl MasterSecret {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for MasterSecret {
+    fn from(text: String) -> Self {
+        MasterSecret(Zeroizing::new(text))
+    }
+}
+
+impl fmt::Debug for MasterSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MasterSecret(..)")
+    }
+}
+
+impl Serialize for MasterSecret {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for MasterSecret {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d).map(MasterSecret::from)
+    }
 }
 
 impl fmt::Debug for InboxBody {
@@ -216,10 +251,10 @@ pub fn payload_signing_bytes(
     sent_at: u64,
     by: &SignedBy,
 ) -> Result<Vec<u8>, InboxError> {
-    Ok(signing_bytes(
-        INBOX_DOMAIN,
-        &json!({ "to": to, "body": body, "sentAt": sent_at, "by": by }),
-    )?)
+    let mut value = json!({ "to": to, "body": body, "sentAt": sent_at, "by": by });
+    let bytes = signing_bytes(INBOX_DOMAIN, &value);
+    wipe_value(&mut value);
+    Ok(bytes?)
 }
 
 /// A payload to `to`, signed by `master` at the position `by`.
@@ -231,7 +266,7 @@ pub fn sign_payload(
     by: SignedBy,
     master: &dyn crate::build::Signer,
 ) -> Result<InboxPayload, InboxError> {
-    let bytes = payload_signing_bytes(&to, &body, sent_at, &by)?;
+    let bytes = Zeroizing::new(payload_signing_bytes(&to, &body, sent_at, &by)?);
     let sig = ad4m_hash_chain::encode_proof_value(&master.sign(&bytes));
     Ok(InboxPayload {
         to,
@@ -254,8 +289,10 @@ pub fn seal<R: CryptoRng + RngCore>(
     payload: &InboxPayload,
     rng: &mut R,
 ) -> Result<String, InboxError> {
-    let value = serde_json::to_value(payload).map_err(|e| malformed(e.to_string()))?;
-    let text = Zeroizing::new(canonical_json(&value).map_err(|e| malformed(e.to_string()))?);
+    let mut value = serde_json::to_value(payload).map_err(|e| malformed(e.to_string()))?;
+    let text = canonical_json(&value);
+    wipe_value(&mut value);
+    let text = Zeroizing::new(text.map_err(|e| malformed(e.to_string()))?);
     let sealed = seal::seal(to_enc, &seal_info(address), text.as_bytes(), rng)
         .map_err(|_| malformed("the recipient is an X25519 multikey"))?;
     if sealed.len() > MAX_SEALED_BYTES {
@@ -323,8 +360,10 @@ pub fn check_payload(
         return Err(InboxError::Signer);
     }
     let sig = decode_proof_value(&p.sig).ok_or(InboxError::Signature)?;
-    let signed = json!({ "to": p.to, "body": p.body, "sentAt": p.sent_at, "by": p.by });
-    if !verify_signed(INBOX_DOMAIN, &signed, &master.sign, &sig) {
+    let mut signed = json!({ "to": p.to, "body": p.body, "sentAt": p.sent_at, "by": p.by });
+    let verified = verify_signed(INBOX_DOMAIN, &signed, &master.sign, &sig);
+    wipe_value(&mut signed);
+    if !verified {
         return Err(InboxError::Signature);
     }
     match &p.body {
@@ -340,7 +379,8 @@ pub fn check_payload(
                 .masters
                 .get(*index as usize)
                 .ok_or(InboxError::Master(*index))?;
-            let secret = Zeroizing::new(decode_secret(secret).ok_or(InboxError::Master(*index))?);
+            let secret =
+                Zeroizing::new(decode_secret(secret.as_str()).ok_or(InboxError::Master(*index))?);
             let key = ed25519_dalek::SigningKey::from_bytes(&secret);
             let multikey = ad4m_hash_chain::encode_ed25519_multikey(key.verifying_key().as_bytes());
             if multikey != listed.sign {

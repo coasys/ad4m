@@ -41,7 +41,7 @@ app                                  executor
    - the grant's agent no longer speaks for the identity.
 
    At start, before the API serves, the executor ends the grants whose key the cached log refuses.
-7. `user.endAllSessions` from a key session ends the key sessions of its identity. From a session on a managed agent with `agent/UPDATE`, it ends the grants on that agent. `user.currentSession` answers the session's role, identity and expiry.
+7. `user.endAllSessions` from a key session ends the key sessions of its identity; that needs no capability. Ending the other grants on the agent (its password logins and approved apps) needs `agent/UPDATE`, from a key session or a session on a managed agent. `user.currentSession` answers the session's role, identity and expiry.
 8. An app that a key session approves gets a grant bound to the same key ([App grants](../access/app-grants.md)).
 9. `agent.signSessionStatement` (local only) signs a statement with the main agent's device key, as the main agent's identity.
 

@@ -7,7 +7,7 @@ use ad4m_hash_chain::{decode_hash, verify_proof, ChainId, ChainPolicy, Hash, Mul
 use std::collections::BTreeMap;
 
 use crate::event::{DeviceKey, Event, KeyLife, Op, BOT_ACTIONS};
-use crate::keys::{is_ed25519_multikey, is_x25519_multikey};
+use crate::keys::{is_ed25519_multikey, is_usable_x25519_multikey, is_x25519_multikey};
 use crate::state::{KeyRecord, KeyState};
 use crate::{commitment, derive_scid, KeyId, DID_PREFIX, FORMAT, KEL_DOMAIN, PROOF_PURPOSE};
 
@@ -203,7 +203,7 @@ impl ChainPolicy for KelPolicy {
 /// Which replay runs: `Full`, every check (every event from outside), or `Stored`
 /// ([`crate::fold_stored`], a host's own stored events, each of which passed `Full` when it was
 /// stored). `Stored` leaves out the two checks that only refuse and cost the most: each proof's
-/// signature, and the scan of every key for a duplicate signing key (rule K8), which makes a
+/// signature, and the scan of every key for a duplicate signing or enc key (rule K8), which makes a
 /// replay of a long log of rotations or adds quadratic. Which proofs an event carries, and every
 /// other rule, are checked either way, and the state changes the same.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -439,8 +439,24 @@ fn insert_key(
     if !is_ed25519_multikey(&key.sign) || !is_x25519_multikey(&key.enc) {
         return Err(FoldError::UnsupportedKeyType);
     }
+    // A new key's enc is one a key exchange makes secret (not a small-order point, which every
+    // sender derives the same secret for). Logs already holding such a key replay as stored.
+    if replay == Replay::Full && !is_usable_x25519_multikey(&key.enc) {
+        return Err(FoldError::UnsupportedKeyType);
+    }
     if replay == Replay::Full && state.key_id_of(&key.sign).is_some() {
         return Err(FoldError::DuplicateKey(key.sign.clone()));
+    }
+    // An enc key is one standing key's: a record is wrapped to it, so when one of two standing
+    // keys that shared it is revoked, the other's wrap would still open the next version. A key
+    // that has ended (revoked or unlinked) may pass its enc on: reusing it needs its secret, so
+    // the new key has the same holder (a computer linked again after an unlink).
+    if replay == Replay::Full
+        && state.keys.values().any(|r| {
+            r.revoked.is_none() && r.unlinked.is_none() && r.enc.as_ref() == Some(&key.enc)
+        })
+    {
+        return Err(FoldError::DuplicateKey(key.enc.clone()));
     }
     let scopes = match &key.life {
         KeyLife::Standing => Vec::new(),

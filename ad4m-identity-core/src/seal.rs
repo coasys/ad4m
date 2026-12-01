@@ -48,6 +48,20 @@ pub(crate) fn is_base64url(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// The bytes a sealed text decodes to when it is base64url without padding that decodes, else
+/// `None`: a store that cannot open a seal checks its framing length with this.
+pub(crate) fn decoded_len(text: &str) -> Option<usize> {
+    is_base64url(text)
+        .then(|| b64().decode(text).ok().map(|b| b.len()))
+        .flatten()
+}
+
+/// Bytes of a sealed text that holds a plaintext of `plain` bytes, decoded: the encapsulated
+/// key, the plaintext and the tag.
+pub(crate) const fn sealed_len(plain: usize) -> usize {
+    ENC_LEN + plain + TAG_LEN
+}
+
 /// Seals `plaintext` to the X25519 multikey `to` under `info`.
 pub(crate) fn seal<R: CryptoRng + RngCore>(
     to: &str,
