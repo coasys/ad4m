@@ -851,6 +851,7 @@ async fn harness_propose_transition_tool_call_routes_rationale_to_graph_e2e() {
 async fn flow_requires_rejects_unsigned_mounted_records() {
     use crate::languages::mount_tests::{interact, load_mount_test_language};
     use serde_json::json;
+    let signer = crate::agent::signatures::TestSigner::generate();
     let lang = load_mount_test_language().await;
     interact(
         &format!("{lang}://class/MountThing"),
@@ -860,14 +861,14 @@ async fn flow_requires_rejects_unsigned_mounted_records() {
     .await
     .unwrap();
     let mut f = seed_fixture_with_requires(
-        json!([{ "className": "mounttest://MountThing", "where": {"title": "evidence", "author": crate::agent::did()}, "count": {"min": 1} }]),
+        json!([{ "className": "mounttest://MountThing", "where": {"title": "evidence", "author": signer.did}, "count": {"min": 1} }]),
         None,
     ).await;
     // A language can claim the real signer's DID without signing anything.
     interact(
         &format!("{lang}://project"),
         "setProvenance",
-        json!({"author": crate::agent::did()}),
+        json!({"author": signer.did}),
     )
     .await
     .unwrap();
@@ -889,13 +890,15 @@ async fn flow_requires_rejects_unsigned_mounted_records() {
         ("rdf://type", "mounttest://MountThing"),
         ("mounttest://title", "literal:string:evidence"),
     ] {
-        f.link(
-            "test://signed-evidence",
-            predicate,
-            target,
-            LinkStatus::Shared,
-        )
-        .await;
+        let signed = crate::types::LinkExpression::from(signer.sign(Link {
+            source: "test://signed-evidence".into(),
+            predicate: Some(predicate.into()),
+            target: target.into(),
+        }));
+        f.perspective
+            .add_link_expression(signed, LinkStatus::Shared, None)
+            .await
+            .unwrap();
     }
     let satisfied = f.satisfied().await;
     assert_eq!(satisfied.len(), 1);
