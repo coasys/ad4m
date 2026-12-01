@@ -28,9 +28,13 @@
 //     commit, then emits a routed, signed diff: signing inside a held commit
 //     (item 10) and an emit from inside the JS commit, observed ingested
 //     (item 11).
+//   * The same instrumented language committed through the pending-diffs
+//     background loop — under `share_links_mutex`, not the immediate
+//     `commit_order` path — forced by a creator attach whose render-less
+//     bundle queues its publish push (item 10's lock case).
 //   * `localLanguage.unload` makes the address unloadable in that Worker:
 //     a reload would reuse the first load's cached ESM module, so it is
-//     refused, and teardown.
+//     refused, and teardown (where `linkLanguage.detach` is refused).
 
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -75,6 +79,26 @@ const link = (n) => ({
 });
 const hasTarget = async (persp, target) =>
   (await persp.get({ source: 'test://s13b/source' })).some((l) => l.data.target === target);
+
+// The sign-emit case's checks: the emitted link's target carries the agent's
+// signature over the fresh challenge (agentSignStringHex ran inside the held
+// commit), and the link's own proof verifies under the emitted author — the
+// same recipe `hash_data_and_timestamp` verified on ingest.
+const verifyEmittedLink = async (emitted, signerDid) => {
+  const { didToPublicKey, hashMessageForVerify, verifyHex } =
+    await import(path.join(root, 'link-server/dist/auth.js'));
+  const challenge = emitted.data.source.split('/').pop();
+  const signature = emitted.data.target.split('/').pop();
+  if (!await verifyHex(didToPublicKey(signerDid), hashMessageForVerify(challenge), signature)) {
+    fail('the mid-commit challenge signature does not verify');
+  }
+  const proofOk = await verifyHex(
+    didToPublicKey(emitted.author),
+    hashMessageForVerify(JSON.stringify(emitted.data) + emitted.timestamp),
+    emitted.proof.signature,
+  );
+  if (!proofOk) fail('the emitted link proof does not verify');
+};
 
 let Ad4mClient, spawnLinkServer, buildServerLinkBundle, buildSignEmitBundle, startWebExecutor;
 let linkServer, bundles, a, b, ad4mA, ad4mB, perspA, perspB, perspA2, perspB2, perspSign, didA;
@@ -239,24 +263,41 @@ const cases = [
       (await perspSign.get({ predicate: 'test://emit/in-commit' }))[0] ?? null, 30000);
     // Item 10: the emitted link's target carries the agent's signature over
     // the fresh challenge — produced by agentSignStringHex while the commit
-    // held the language's queue.
-    const { didToPublicKey, hashMessageForVerify, verifyHex } =
-      await import(path.join(root, 'link-server/dist/auth.js'));
-    const challenge = emitted.data.source.split('/').pop();
-    const signature = emitted.data.target.split('/').pop();
-    if (!await verifyHex(didToPublicKey(didA), hashMessageForVerify(challenge), signature)) {
-      fail('the mid-commit challenge signature does not verify');
-    }
-    // The link's own proof is the same recipe the executor verified on
-    // ingest: SHA-256 over json(data) + the millisecond timestamp — a second
-    // signing, also inside the held commit.
-    const proofOk = await verifyHex(
-      didToPublicKey(emitted.author),
-      hashMessageForVerify(JSON.stringify(emitted.data) + emitted.timestamp),
-      emitted.proof.signature,
-    );
-    if (!proofOk) fail('the emitted link proof does not verify');
+    // held the language's queue. The link's own proof is a second signing.
+    await verifyEmittedLink(emitted, didA);
     return 'renewal signed and emitted inside the held commit, both verified';
+  }],
+  ['signing inside the pending commit, under share_links_mutex', async () => {
+    // Item 10's lock case: the same instrumented bundle, but the commit
+    // reaches it through the pending-diffs background loop — which holds
+    // `share_links_mutex` across `link_language.commit` — not the immediate
+    // `commit_order` path the case above exercises. A creator attach on a
+    // perspective that already holds a shared link forces it: the publish
+    // push finds no `render` on this bundle, so it queues the unsent shared
+    // links as one pending diff, and the pending loop's debounced
+    // `commit_pending_diffs` sends it under `share_links_mutex`. The row is
+    // written by the publish path itself from the store — no spawned
+    // commit, nothing timed but the deadline.
+    const room = { language: 'ad4m-web-sign-emit-pending', roomId: 'sign-emit-pending-room' };
+    const bundle = await buildSignEmitBundle({
+      serverUrl: linkServer.url, roomId: room.roomId, hostKey: room.language,
+    });
+    const persp = await ad4mA.perspective.add('sync-a-sign-emit-pending');
+    await persp.add(link('pending-sign'));
+    await attach(a, persp.uuid, room, true);
+    // The timeout bounds the background commit — not any RPC, all of which
+    // already answered: load → the attach loop's attach → the publish
+    // push's queue → the pending loop's debounce (1 s idle) → the sign-emit
+    // perspectiveCommit (renewal + sign + emit under share_links_mutex) →
+    // the routed emit's ingest.
+    const emitted = await withTimeout('the pending sign-emit commit', 45000, (async () => {
+      await a.call('localLanguage.load', { address: room.language, bundleUrl: bundle.bundleUrl });
+      return waitFor('the pending in-commit emit', async () =>
+        (await persp.get({ predicate: 'test://emit/in-commit' }))[0] ?? null, 30000);
+    })());
+    await verifyEmittedLink(emitted, didA);
+    await a.call('localLanguage.unload', { address: room.language });
+    return 'signed inside the pending commit under share_links_mutex, both verified';
   }],
   ['unload room 2 on B: a reload in the same Worker is refused', async () => {
     await unload(b, ROOM2);
@@ -282,9 +323,14 @@ const cases = [
       await drop(b, room);
     }
     await unload(a, { language: 'ad4m-web-sign-emit' });
-    for (const persp of [perspA, perspA2, perspSign]) await detach(a, persp.uuid);
-    for (const persp of [perspB, perspB2]) await detach(b, persp.uuid);
-    return 'unloaded and detached';
+    await drop(a, { language: 'ad4m-web-sign-emit-pending' });
+    // Detach is refused in the web executor: a link language ends only when
+    // its perspective is torn down.
+    const refused = await detach(a, perspA.uuid).then(() => null, (e) => e.message);
+    if (!/tear the perspective down/.test(refused ?? '')) {
+      fail(`detach was not refused: ${refused ?? 'it detached'}`);
+    }
+    return 'unloaded; detach refused';
   }],
 ];
 
