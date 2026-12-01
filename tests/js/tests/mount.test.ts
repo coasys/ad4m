@@ -155,6 +155,57 @@ describe("Mount integration", () => {
       }
     });
 
+    it("keeps signed-only projection paging independent of mirrored edges", async () => {
+      const perspective = await ad4m.perspective.add("mount query plans");
+      const a = `${language}://signed-a`;
+      const b = `${language}://signed-b`;
+      try {
+        await interact("setSnapshotFault", {extra: [
+          {class: "MountThing", address: "signed-a", data: {title: "mirror", children: ["test://one", "test://two"]}, author, timestamp},
+        ]});
+        await perspective.mount(language);
+        for (const id of [a, b]) {
+          await perspective.add({source: id, predicate: "rdf://type", target: "mounttest://MountThing"});
+          await perspective.add({source: id, predicate: "mounttest://title", target: "literal:string:signed"});
+        }
+        await perspective.add({source: b, predicate: "mounttest://child", target: "test://one"});
+        const query = {
+          verificationPolicy: "signedOnly", includeUnverified: true,
+          order: {"$children": "DESC"}, limit: 1, count: true,
+          projections: {"$children": {from: "children", count: true}},
+        };
+        const result = await perspective.modelQuery(["mounttest://MountThing"], JSON.stringify(query));
+        expect(result.totalCount).to.equal(2);
+        expect(result.instances.map(row => row.id)).to.deep.equal([b]);
+        expect(result.instances[0].$children).to.equal(1);
+        expect(result.instances[0].title).to.equal("signed");
+      } finally {
+        await ad4m.perspective.remove(perspective.uuid);
+        await interact("setSnapshotFault", {});
+      }
+    });
+
+    it("creates and updates mounted records through mutate before reading them", async () => {
+      const perspective = await ad4m.perspective.add("mount mutate");
+      try {
+        await perspective.mount(language);
+        const created = await perspective.mutate([
+          {op: "create", class: "mounttest://MountThing", values: {title: "created"}},
+        ], {returns: {kind: "rows"}});
+        expect(created.ids[0]).to.match(new RegExp(`^${language}://`));
+        expect(created.rows![0]!.title).to.equal("created");
+        const updated = await perspective.mutate([
+          {op: "update", class: "ad4m://TextContent", id: created.ids[0], set: {text: "updated"}},
+        ], {returns: {kind: "rows"}});
+        expect(updated.ids).to.deep.equal(created.ids);
+        expect(updated.rows![0]!.text).to.equal("updated");
+        const result = await perspective.modelQuery("mounttest://MountThing", JSON.stringify({where: {id: created.ids[0]}}));
+        expect(result.instances[0].title).to.equal("updated");
+      } finally {
+        await ad4m.perspective.remove(perspective.uuid);
+      }
+    });
+
     for (const empty of ["author", "timestamp"]) {
       it(`keeps a repeated snapshot address visible with an empty ${empty}`, async () => {
         await interact("setSnapshotFault", {});

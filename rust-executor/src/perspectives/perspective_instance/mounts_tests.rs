@@ -14,12 +14,7 @@ use crate::pubsub::get_global_pubsub;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
-pub(super) fn class(name: &str) -> SubjectClassOption {
-    SubjectClassOption {
-        class_name: Some(name.to_string()),
-        query: None,
-    }
-}
+use crate::perspectives::instances::mutate::mutate;
 
 pub(super) const UNVERIFIED: &str = r#"{"includeUnverified":false}"#;
 
@@ -257,21 +252,22 @@ async fn sync_removes_a_vanished_record() {
 }
 
 #[tokio::test]
-async fn create_subject_is_visible_before_it_returns() {
+async fn mount_mutate_create_is_visible_before_it_returns() {
     let lang = load_mount_test_language().await;
     let (mut p, ctx) = mounted(&lang).await;
 
-    let url = p
-        .create_subject_raw(
-            class("MountThing"),
-            "ignored".to_string(),
-            Some(json!({"title": "n"})),
-            None,
-            &ctx,
-        )
-        .await
-        .unwrap();
-    let url = url.expect("a call constructor names its record");
+    let created = mutate(
+        &mut p,
+        &ctx,
+        vec![serde_json::from_value(json!({
+            "op": "create", "class": "mounttest://MountThing", "values": {"title": "n"}
+        }))
+        .unwrap()],
+        None,
+    )
+    .await
+    .unwrap();
+    let url = &created[0].id;
 
     let instances = things(&p).await;
     let thing = instances
@@ -717,15 +713,9 @@ async fn a_text_content_write_is_one_call_with_the_concrete_key() {
     create(&lang, json!({"title": "hello"})).await;
     let (mut p, ctx) = mounted(&lang).await;
 
-    p.update_subject_raw(
-        class("ad4m://TextContent"),
-        format!("{lang}://t1"),
-        json!({"text": "bye"}),
-        None,
-        &ctx,
-    )
-    .await
-    .unwrap();
+    mutate(&mut p, &ctx, vec![serde_json::from_value(json!({
+        "op": "update", "class": "ad4m://TextContent", "id": format!("{lang}://t1"), "set": {"text": "bye"}
+    })).unwrap()], None).await.unwrap();
 
     let calls = calls(&lang).await;
     let updates: Vec<&Value> = calls.iter().filter(|c| c["name"] == "update").collect();
@@ -753,15 +743,9 @@ async fn two_writes_through_text_content_in_a_row() {
     let (mut p, ctx) = mounted(&lang).await;
 
     for text in ["a", "b"] {
-        p.update_subject_raw(
-            class("ad4m://TextContent"),
-            format!("{lang}://t1"),
-            json!({"text": text}),
-            None,
-            &ctx,
-        )
-        .await
-        .unwrap();
+        mutate(&mut p, &ctx, vec![serde_json::from_value(json!({
+            "op": "update", "class": "ad4m://TextContent", "id": format!("{lang}://t1"), "set": {"text": text}
+        })).unwrap()], None).await.unwrap();
     }
 
     let calls = calls(&lang).await;
@@ -805,17 +789,25 @@ async fn creating_through_text_content_is_still_refused() {
     let (mut p, ctx) = mounted(&lang).await;
 
     let before = calls(&lang).await;
-    let err = p
-        .create_subject_raw(
-            class("ad4m://TextContent"),
-            "ignored".to_string(),
-            Some(json!({"text": "new"})),
-            None,
-            &ctx,
-        )
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("abstract class"), "{err}");
+    let err = mutate(
+        &mut p,
+        &ctx,
+        vec![serde_json::from_value(json!({
+            "op": "create", "class": "ad4m://TextContent", "values": {"text": "new"}
+        }))
+        .unwrap()],
+        None,
+    )
+    .await
+    .err()
+    .expect("abstract create must fail");
+    assert!(
+        matches!(
+            err.error,
+            crate::perspectives::instances::InstanceError::AbstractClass { .. }
+        ),
+        "{err:?}"
+    );
     assert_eq!(calls(&lang).await, before, "a refused create made a call");
 }
 
