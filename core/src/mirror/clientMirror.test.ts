@@ -380,6 +380,25 @@ describe('watched values: no request without a socket, one read when it opens', 
         expect(asks('agent.byDIDs')).toBe(2)
     })
 
+    it('a watched profile not asked for yet at closeAll() dials no socket', async () => {
+        ad4m.agent.byDID('did:test:bob').subscribe(() => {})
+        ad4m.close() // the persistent tier has not answered yet
+        await settle()
+        expect(Sock.instances.length).toBe(0)
+    })
+
+    it('a watched profile the app also awaits at closeAll() is still asked for and answered', async () => {
+        const live = ad4m.agent.byDID('did:test:bob')
+        live.subscribe(() => {})
+        const read = live.then()
+        ad4m.close()
+        expect((await read)?.directMessageLanguage).toBe('lang://one')
+        await settle()
+        expect(Sock.instances.length).toBe(1)
+        // the app's read, then the watched value's reload on the socket that read opened
+        expect(asks('agent.byDIDs')).toBe(2)
+    })
+
     it('a lagged marker refetches a watched profile at once', async () => {
         const { profile } = await watch()
         lastSock().reply({ type: 'query-subscription-update', lagged: true })

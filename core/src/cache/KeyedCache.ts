@@ -62,8 +62,16 @@ const UNKNOWN: Snapshot<unknown> = { state: 'unknown', value: undefined, error: 
 /** A read in flight; `valid` goes false when something changed the key since it went out. */
 interface Flight<V> {
     valid: boolean;
+    /** A `get` or `getMany` waits for it. */
+    awaited: boolean;
     promise: Promise<V | null>;
 }
+
+/**
+ * Asked right before the source: a read no `get` waits for, whose answer would not be kept,
+ * asks nothing (so a watched key dials no socket after a reset).
+ */
+type Wanted = () => boolean;
 
 /**
  * Keyed read cache shared by profile and expression lookups; the {@link Mirror} owns one
@@ -93,7 +101,7 @@ export class KeyedCache<V> {
     #snapshots = new Map<string, Snapshot<V | null>>();
     /** Keys with a listener whose last read answered `null`: their snapshot is `fresh` with a `null` value. */
     #missing = new Set<string>();
-    #batch: { keys: string[]; done: Promise<Map<string, Loaded<V | Error>>> } | null = null;
+    #batch: { keys: string[]; wanted: Wanted[]; done: Promise<Map<string, Loaded<V | Error>>> } | null = null;
     /**
      * Keys whose stored value was already used this session (see `persistentStale`). Only
      * keys with a slot or a read in flight: a key that leaves the slots (not found, failed,
@@ -110,11 +118,11 @@ export class KeyedCache<V> {
     }
 
     get(key: string): Promise<V | null> {
-        return this.#read(key, this.#loader(key));
+        return this.#read(key, this.#loader(key), true);
     }
 
     getMany(keys: string[]): Promise<Array<V | null>> {
-        return Promise.all(keys.map(key => this.#read(key, () => this.#enqueue(key))));
+        return Promise.all(keys.map(key => this.#read(key, wanted => this.#enqueue(key, wanted), true)));
     }
 
     /** Stores a value known to be current; a read in flight for the key is not kept. */
@@ -215,9 +223,9 @@ export class KeyedCache<V> {
     }
 
     /** How a key reads itself: alone with `load`, else with the tick's batch. */
-    #loader(key: string): () => Promise<Loaded<V>> {
+    #loader(key: string): (wanted: Wanted) => Promise<Loaded<V>> {
         const load = this.#opts.load;
-        return load ? () => this.#loadAlone(key, load) : () => this.#enqueue(key);
+        return load ? wanted => this.#loadAlone(key, load, wanted) : wanted => this.#enqueue(key, wanted);
     }
 
     /** The value held, if it is fresh: not stale and not older than `maxAgeMs`. */
@@ -227,18 +235,21 @@ export class KeyedCache<V> {
         return Date.now() - slot.ts < (this.#opts.maxAgeMs?.(key) ?? Infinity) ? slot : undefined;
     }
 
-    #read(key: string, load: () => Promise<Loaded<V>>): Promise<V | null> {
+    #read(key: string, load: (wanted: Wanted) => Promise<Loaded<V>>, awaited = false): Promise<V | null> {
         const fresh = this.#fresh(key);
         if (fresh) return Promise.resolve(fresh.value);
         const held = this.#flights.get(key);
-        if (held) return held.promise;
-        const flight = { valid: true } as Flight<V>;
+        if (held) {
+            held.awaited ||= awaited;
+            return held.promise;
+        }
+        const flight = { valid: true, awaited } as Flight<V>;
         const finish = (): boolean => {
             if (!flight.valid) return false;
             if (this.#flights.get(key) === flight) this.#flights.delete(key);
             return true;
         };
-        flight.promise = load().then(
+        flight.promise = load(() => flight.valid || flight.awaited).then(
             (loaded) => {
                 if (finish()) {
                     if (loaded.value === null) {
@@ -261,7 +272,7 @@ export class KeyedCache<V> {
                     this.#prune(key);
                 }
                 // A refusal came while the stored value was on its way (it cancelled this flight): the read reaches the source.
-                if (loaded.stored && this.#refused) return this.#read(key, this.#loader(key));
+                if (loaded.stored && this.#refused) return this.#read(key, this.#loader(key), flight.awaited);
                 return loaded.value;
             },
             (error) => {
@@ -397,33 +408,36 @@ export class KeyedCache<V> {
         }
     }
 
-    #enqueue(key: string): Promise<Loaded<V>> {
+    #enqueue(key: string, wanted: Wanted): Promise<Loaded<V>> {
         if (!this.#batch) {
             const keys: string[] = [];
+            const asks: Wanted[] = [];
             const done = Promise.resolve().then(() => {
                 this.#batch = null;
-                return this.#loadBatch(keys);
+                return this.#loadBatch(keys, asks);
             });
-            this.#batch = { keys, done };
+            this.#batch = { keys, wanted: asks, done };
         }
         this.#batch.keys.push(key);
+        this.#batch.wanted.push(wanted);
         return this.#batch.done.then(loaded => {
-            const entry = loaded.get(key)!;
+            // Absent when the read was not wanted any more: nobody hears this answer.
+            const entry = loaded.get(key) ?? { value: null, stored: false };
             if (entry.value instanceof Error) throw entry.value;
             return entry as Loaded<V>;
         });
     }
 
-    async #loadAlone(key: string, load: (key: string) => Promise<V | null>): Promise<Loaded<V>> {
-        return (await this.#stored(key)) ?? { value: await load(key), stored: false };
+    async #loadAlone(key: string, load: (key: string) => Promise<V | null>, wanted: Wanted): Promise<Loaded<V>> {
+        return (await this.#stored(key)) ?? { value: wanted() ? await load(key) : null, stored: false };
     }
 
-    async #loadBatch(keys: string[]): Promise<Map<string, Loaded<V | Error>>> {
+    async #loadBatch(keys: string[], wanted: Wanted[]): Promise<Map<string, Loaded<V | Error>>> {
         const loaded = new Map<string, Loaded<V | Error>>();
         const stored = await Promise.all(keys.map(key => this.#stored(key)));
         const misses = keys.filter((key, i) => {
             if (stored[i]) loaded.set(key, stored[i]!);
-            return !stored[i];
+            return !stored[i] && wanted[i]();
         });
         const size = this.#opts.maxBatch ?? Infinity;
         const chunks: string[][] = [];
