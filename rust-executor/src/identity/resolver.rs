@@ -1391,6 +1391,8 @@ impl Resolver {
         scid: &str,
         key: &str,
     ) -> Result<SessionKey, SessionKeyError> {
+        #[cfg(test)]
+        tests::pause_cached_key(key).await;
         let scid = scid_from(scid);
         let (chain, trusted) = match self.cache.trusted(scid).await {
             Ok(Some(found)) => found,
@@ -2130,7 +2132,7 @@ fn failure(e: ResolveError, mut meta: DidResolutionMetadata) -> DidResolutionRes
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::identity::cache::tests::{
         accept_signed, add_device, in_memory, store_key, trusting, FakeStore, TestLog,
@@ -2173,6 +2175,27 @@ mod tests {
         };
         if let Some(barrier) = barrier {
             barrier.wait();
+        }
+    }
+
+    /// Test seam: the next [`Resolver::cached_session_key`] of the multikey in the slot
+    /// notifies `entered`, then waits for `release`, as a lookup that waits on the cache does.
+    /// Keyed by the multikey, as the static is process-wide; a lookup of any other key passes.
+    pub(crate) static PAUSE_CACHED_KEY: StdMutex<Option<(String, Arc<Notify>, Arc<Notify>)>> =
+        StdMutex::new(None);
+
+    pub(crate) async fn pause_cached_key(key: &str) {
+        let pause = {
+            let mut slot = PAUSE_CACHED_KEY.lock().unwrap();
+            if slot.as_ref().is_some_and(|(k, _, _)| k == key) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, entered, release)) = pause {
+            entered.notify_one();
+            release.notified().await;
         }
     }
 
