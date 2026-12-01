@@ -669,3 +669,28 @@ async fn m1b_invalid_call_source_precedes_remover_call() {
     call("perspective.mutate", json!({"uuid":p.0,"ops":[{"op":"update","class":"MountThing","id":id,"remove":{"children":["test://sole"]},"add":{"children":["test://replacement"]}}]})).await.unwrap_err();
     assert_eq!(call_count(&lang).await, 1);
 }
+
+#[tokio::test]
+async fn m1b_required_collection_allows_call_add_after_link_remove() {
+    let (lang, p, id) = m1b_collection_fixture(true).await;
+    let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
+    shape["properties"][4]["min_count"] = json!(1);
+    shape["properties"][4]["adder"] = shape["properties"][1]["setter"].clone();
+    crate::perspectives::get_perspective(&p.0)
+        .unwrap()
+        .register_shape_json(
+            &shape.to_string(),
+            &crate::agent::AgentContext::main_agent(),
+        )
+        .await
+        .unwrap();
+    call("perspective.mutate", json!({"uuid":p.0,"ops":[{"op":"update","class":"MountThing","id":id,"remove":{"children":["test://sole"]},"add":{"children":["test://replacement"]}}]})).await.unwrap();
+    let calls = interact(&format!("{lang}://project"), "calls", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(calls.as_array().unwrap().len(), 2);
+    assert_eq!(
+        calls[1]["params"]["children"],
+        json!(["test://replacement"])
+    );
+}
