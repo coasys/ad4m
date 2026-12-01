@@ -5562,16 +5562,10 @@ impl PerspectiveInstance {
             if lang != "literal" {
                 let controller = crate::languages::LanguageController::global_instance();
                 let agent_context = context.clone();
-                return match controller
+                return controller
                     .expression_create(lang, value.clone(), &agent_context)
                     .await
-                {
-                    Ok(url) => Ok(url),
-                    Err(e) => {
-                        log::warn!("Failed to create expression on {}: {}", lang, e);
-                        Ok(value.to_string())
-                    }
-                };
+                    .map_err(Into::into);
             }
         }
 

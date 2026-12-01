@@ -487,6 +487,9 @@ phase, `mirrors`, and `shapesBehind`. An expression-only binding is Active with
 `mirrors: false` and has no shapes, claims or mirror ledger. `syncMount` is a no-op
 for it. A property with `resolveLanguage: "purpose:file-storage"` writes through
 the Language mounted in that purpose; reads use the stored expression URL.
+If that Language is not installed or its expression writer fails, model creates,
+setters and collection additions reject without writing the raw input as a link
+target. A failed replacement leaves the existing property link intact.
 `shapesBehind` compares the observed Language version
 with the entry's `shapesVersion`; resync never changes the shared shapes.
 
