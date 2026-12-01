@@ -158,7 +158,12 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   so open sockets stay open. `Grants::revoke_key` ends a key's grants on the key-log cache's
   `VerdictChange` and on the 5-minute re-check, which reads the store whatever the cache's
   age, so a revocation the change missed ends its sessions within 5 minutes (it also ends
-  grants whose key could not be read for an hour). `user.logout` ends any grant; `user.endAllSessions` every grant of the
+  grants whose key could not be read for an hour). A definitive invalid verdict of the re-check (the
+  store's, or the cache's) goes through `revoke_key` too, so a grant made while the read was
+  pending ends with it; outage grace and the selected-agent check end grants one by one.
+  `checked_at` is the store's last successful read of the log (`SessionKey::checked_at`), kept
+  on a login or renewal the cache admits. A renewal on the cached log checks the grace again
+  after its read. `user.logout` ends any grant; `user.endAllSessions` every grant of the
   caller's identity (and of a managed agent). A grant `agent.generateJwt` mints on an approval a
   key-bound session made inherits that session's binding, delegated (`KeyBinding::delegated`,
   column `delegated`): `revoke_key` and `revoke_identity` reach it, but it is no key session —
@@ -167,7 +172,8 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   it carries the approving session's binding and grant id (`pending::Approval`): `revoke_key`,
   `revoke_identity` and `revoke_agent_except` first drop the approvals they would end
   (`PendingRequests::drop_*`, same selection as the grants, `keep`/`before` on the approval's
-  time), under the lock a redemption mints under; `generate_capability_token` also refuses an
+  time), and select and end the grants (in memory) under the lock an approval and a redemption
+  take, so a redemption lands before the selection (its grant is in it) or finds the approver ended; `generate_capability_token` also refuses an
   approval whose session's grant no longer holds. Operator approvals carry no binding and stay.
 - **Managed agents' wallet keys** are named by the DID (`KEY_NAME_MAIN` for the main agent):
   `AgentService::create_managed_agent_key` creates one under its DID,

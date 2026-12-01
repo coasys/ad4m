@@ -229,7 +229,7 @@ macro_rules! __ad4m_cap {
         $crate::__ad4m_async_shim!($lang, IdentityCapability, "identityInboxPut",
             __ad4m_identity_inbox_put, identity_inbox_put, (), [address: $crate::identity::InboxAddress, write: $crate::identity::InboxWrite, req: $crate::identity::SignedRequest]);
         $crate::__ad4m_async_shim!($lang, IdentityCapability, "identityInboxList",
-            __ad4m_identity_inbox_list, identity_inbox_list, (), [address: $crate::identity::InboxAddress, auth: $crate::identity::InboxAuth], default [wait_s: u8]);
+            __ad4m_identity_inbox_list, identity_inbox_list, (), [address: $crate::identity::InboxAddress, auth: $crate::identity::InboxAuth], default [wait_s: u8, after: u64]);
         $crate::__ad4m_async_shim!($lang, IdentityCapability, "identityInboxAck",
             __ad4m_identity_inbox_ack, identity_inbox_ack, (), [address: $crate::identity::InboxAddress, id: String, auth: $crate::identity::InboxAuth]);
         $crate::__ad4m_async_shim!($lang, IdentityCapability, "identityGetRecord",

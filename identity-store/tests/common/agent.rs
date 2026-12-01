@@ -435,11 +435,28 @@ impl Person {
     /// The current master key, sealed for the joined inbox of `key_id` (the `enc` the log
     /// lists for it), signed by the current master at the head.
     pub fn seal_master(&self, key_id: &str) -> String {
-        let record = &self.chain.state().keys[key_id];
+        self.try_seal_master(key_id).unwrap()
+    }
+
+    /// [`Person::seal_master`], an error text for a key the log does not list or a seal that
+    /// fails.
+    pub fn try_seal_master(&self, key_id: &str) -> Result<String, String> {
+        let record = self
+            .chain
+            .state()
+            .keys
+            .get(key_id)
+            .ok_or_else(|| format!("the log lists no key {key_id}"))?;
+        let enc = record
+            .enc
+            .as_deref()
+            .ok_or_else(|| format!("key {key_id} has no encryption key"))?;
         let body = InboxBody::Master {
             did: self.did(),
             index: self.n,
-            secret: bs58::encode(self.current_master().to_bytes()).into_string(),
+            secret: bs58::encode(self.current_master().to_bytes())
+                .into_string()
+                .into(),
         };
         let payload = sign_payload(
             record.sign.clone(),
@@ -448,14 +465,8 @@ impl Person {
             self.signed_by(),
             &self.current_master(),
         )
-        .unwrap();
-        seal(
-            record.enc.as_deref().unwrap(),
-            &self.joined(key_id),
-            &payload,
-            &mut rand::rngs::OsRng,
-        )
-        .unwrap()
+        .map_err(|e| e.to_string())?;
+        seal(enc, &self.joined(key_id), &payload, &mut rand::rngs::OsRng).map_err(|e| e.to_string())
     }
 
     /// The ticket of the bound `offer` (secret `s`), sealed for `device`'s pre-join inbox.
@@ -487,8 +498,17 @@ impl Person {
     /// A private record of `version`, wrapped to the readers of the person's log at its head
     /// (and to `recovery`, when given, attested by the current master), signed by d1.
     pub fn sealed_record(&self, version: u64, recovery: Option<String>) -> SealedRecord {
+        self.try_sealed_record(version, recovery).unwrap()
+    }
+
+    /// [`Person::sealed_record`], the error text when the record cannot be sealed (no reader).
+    pub fn try_sealed_record(
+        &self,
+        version: u64,
+        recovery: Option<String>,
+    ) -> Result<SealedRecord, String> {
         let recovery = recovery.map(|key| self.attest_recovery(key));
-        self.sealed_record_by(version, recovery, &self.device_key(1))
+        self.try_sealed_record_by(version, recovery, &self.device_key(1))
     }
 
     /// `key` attested as the recovery key by the current master.
@@ -504,6 +524,16 @@ impl Person {
         recovery: Option<Recovery>,
         signer: &SigningKey,
     ) -> SealedRecord {
+        self.try_sealed_record_by(version, recovery, signer)
+            .unwrap()
+    }
+
+    fn try_sealed_record_by(
+        &self,
+        version: u64,
+        recovery: Option<Recovery>,
+        signer: &SigningKey,
+    ) -> Result<SealedRecord, String> {
         let mut record = PrivateRecord::default();
         record.devices.insert(
             "d1".into(),
@@ -525,7 +555,7 @@ impl Person {
             signer,
             &mut rand::rngs::OsRng,
         )
-        .unwrap()
+        .map_err(|e| e.to_string())
     }
 }
 

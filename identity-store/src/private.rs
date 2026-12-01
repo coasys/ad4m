@@ -38,15 +38,19 @@ impl Store {
         incoming: &Incoming<'_>,
     ) -> Result<Option<Value>, ApiError> {
         let did = ad4m_identity_core::did_of(scid);
-        self.verify_request(incoming, Some(&did), Signer::AnyKey)?;
-        let conn = self.db.lock()?;
-        let stored: Option<(String, String)> = conn
+        let mut conn = self.db.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // The reader is checked and the record is selected in one transaction: a revoke that
+        // commits after the check cannot let the reader take a version written after it.
+        self.verify_request_in(&tx, incoming, Some(&did), Signer::AnyKey)?;
+        let stored: Option<(String, String)> = tx
             .query_row(
                 "SELECT sealed, receipt FROM records WHERE scid = ?1",
                 params![scid],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
+        tx.commit()?;
         stored
             .map(|(sealed, receipt)| {
                 let parse = |t: &str| {
@@ -67,9 +71,11 @@ impl Store {
         incoming: &Incoming<'_>,
     ) -> Result<Value, ApiError> {
         let did = ad4m_identity_core::did_of(scid);
-        let now = self.now();
         let mut conn = self.db.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // The clock is read once the write lock is held, so the bucket refills to the time of
+        // this write.
+        let now = self.now();
         // The request is checked against the log as this transaction sees it, so no revoke or
         // rotate commits between the check and the write.
         let verified = self.verify_request_in(&tx, incoming, Some(&did), Signer::AnyKey)?;

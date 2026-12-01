@@ -441,6 +441,11 @@ impl PendingWrite {
 const PENDING_REVOKE: &str = "revoke";
 const PENDING_DELETE: &str = "delete";
 
+/// Test seam: runs once in [`Grants::revoke_key`], after the approvals dropped and before
+/// the grants are selected, so a test can start a redemption at that point.
+#[cfg(test)]
+pub(crate) static BEFORE_KEY_SELECTION: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
 /// The executor's grants in memory, by token id. Ended grants stay until a restart (or their
 /// expiry), so the app list shows them as revoked.
 #[derive(Default)]
@@ -597,14 +602,21 @@ impl Grants {
     /// (`did:scid:…`): its key stopped being valid in that identity's log. Returns how many
     /// were active.
     pub fn revoke_key(&self, scid: &str, key: &str) -> Result<usize, GrantError> {
-        // Approvals still waiting for their code end first, under the lock a redemption
-        // mints under: a redemption lands before (its grant is revoked below) or finds none.
-        PendingRequests::global().drop_key(scid, key);
-        self.revoke_unexpired_where(|g| {
-            g.key
-                .as_ref()
-                .is_some_and(|k| k.scid == scid && k.key == key)
-        })
+        // Approvals still waiting for their code end, and the grants are selected and ended,
+        // under the lock a redemption mints under: a redemption lands before (its grant is
+        // in the selection) or finds no request, or finds its approving grant ended.
+        let ended = PendingRequests::global().drop_key(scid, key, || {
+            #[cfg(test)]
+            if let Some(hook) = BEFORE_KEY_SELECTION.lock().unwrap().take() {
+                hook();
+            }
+            self.end_unexpired_where(|g| {
+                g.key
+                    .as_ref()
+                    .is_some_and(|k| k.scid == scid && k.key == key)
+            })
+        });
+        self.persist_ended(ended)
     }
 
     /// Revokes every grant bound to a key of the identity `scid` (`did:scid:…`), except the
@@ -616,12 +628,14 @@ impl Grants {
         keep: Option<&TokenId>,
         before: Option<u64>,
     ) -> Result<usize, GrantError> {
-        PendingRequests::global().drop_identity(scid, keep, before);
-        self.revoke_unexpired_where(|g| {
-            g.key.as_ref().is_some_and(|k| k.scid == scid)
-                && Some(&g.id) != keep
-                && before.is_none_or(|before| g.created_at < before)
-        })
+        let ended = PendingRequests::global().drop_identity(scid, keep, before, || {
+            self.end_unexpired_where(|g| {
+                g.key.as_ref().is_some_and(|k| k.scid == scid)
+                    && Some(&g.id) != keep
+                    && before.is_none_or(|before| g.created_at < before)
+            })
+        });
+        self.persist_ended(ended)
     }
 
     /// Revokes every grant on `agent`, except the grant `keep` and grants made at or after
@@ -632,31 +646,48 @@ impl Grants {
         keep: Option<&TokenId>,
         before: Option<u64>,
     ) -> Result<usize, GrantError> {
-        PendingRequests::global().drop_agent(agent, keep, before);
-        self.revoke_unexpired_where(|g| {
-            g.agent == *agent
-                && g.role == GrantRole::Agent
-                && Some(&g.id) != keep
-                && before.is_none_or(|before| g.created_at < before)
-        })
+        let ended = PendingRequests::global().drop_agent(agent, keep, before, || {
+            self.end_unexpired_where(|g| {
+                g.agent == *agent
+                    && g.role == GrantRole::Agent
+                    && Some(&g.id) != keep
+                    && before.is_none_or(|before| g.created_at < before)
+            })
+        });
+        self.persist_ended(ended)
     }
 
-    /// Revokes the unexpired grants that `matches`, ended ones included (a failed write left
-    /// them active in the database). Returns how many were active.
-    fn revoke_unexpired_where(
+    /// Selects the unexpired grants that `matches`, ended ones included (a failed write left
+    /// them active in the database), and ends them in memory. Returns them with how many
+    /// were active. No store write: the callers run this under the pending-request lock
+    /// ([`PendingRequests::drop_key`]), so a redemption cannot publish a grant between the
+    /// selection and the end.
+    fn end_unexpired_where(
         &self,
         matches: impl Fn(&LiveGrant) -> bool,
-    ) -> Result<usize, GrantError> {
+    ) -> (Vec<Arc<LiveGrant>>, usize) {
         let now = now();
         let grants: Vec<Arc<LiveGrant>> = read(&self.live)
             .values()
             .filter(|g| !g.is_expired_at(now) && matches(g))
             .cloned()
             .collect();
+        let active = grants.iter().filter(|g| !g.is_ended()).count();
+        for grant in &grants {
+            grant.ended.cancel();
+        }
+        (grants, active)
+    }
+
+    /// Writes the end of the grants [`Grants::end_unexpired_where`] selected. Returns how
+    /// many were active.
+    fn persist_ended(
+        &self,
+        (grants, active): (Vec<Arc<LiveGrant>>, usize),
+    ) -> Result<usize, GrantError> {
         if grants.is_empty() {
             return Ok(0);
         }
-        let active = grants.iter().filter(|g| !g.is_ended()).count();
         self.revoke(&grants).map(|_| active)
     }
 
@@ -794,17 +825,16 @@ impl Grants {
                 PendingWrite::Delete => db.delete_grants(std::slice::from_ref(&id)),
             };
             let Err(e) = result else {
+                // A delete that landed takes the grant out of memory at once, as `remove`
+                // answers: a failed note clear below must not leave the app listed. The op
+                // stays queued until the note is clear.
+                if matches!(op, PendingWrite::Delete) {
+                    write(&self.live).remove(&TokenId(id.clone()));
+                }
                 // (iii) the note goes only when this op landed; a failed clear keeps
                 // the op queued so the next pass tries it all again.
                 match db.clear_pending_grant_writes(std::slice::from_ref(&id), op.name()) {
-                    Ok(()) => {
-                        self.unpend(&id, op);
-                        // A delete that lands takes the grant out of memory too, as
-                        // `remove` does: the app list stops showing it.
-                        if matches!(op, PendingWrite::Delete) {
-                            write(&self.live).remove(&TokenId(id.clone()));
-                        }
-                    }
+                    Ok(()) => self.unpend(&id, op),
                     Err(e) => log::error!("grants: clearing the pending write of {id} failed: {e}"),
                 }
                 landed.insert(id, Ok(()));
@@ -1511,8 +1541,8 @@ mod tests {
         assert!(db.grants().unwrap().iter().all(|r| r.id != ga.id.0));
     }
 
-    /// A failed clear of the durable note keeps the op queued: the grant stays listed,
-    /// ended, until the retry converges note, write and clear.
+    /// A failed clear of the durable note keeps the op queued, but the delete that landed
+    /// already took the grant out of the list; the retry converges note and clear.
     #[test]
     fn a_failed_note_clear_keeps_the_op_queued() {
         let _seam = setup();
@@ -1535,10 +1565,16 @@ mod tests {
             !grants.pending_is_empty(),
             "the op stays queued while its note is not cleared"
         );
-        assert_eq!(grants.list(&AgentContext::main_agent()).len(), 1);
+        assert!(
+            grants.list(&AgentContext::main_agent()).is_empty(),
+            "the delete landed, so the app is no longer listed"
+        );
+        assert!(
+            db.grants().unwrap().iter().all(|r| r.id != grant.id.0),
+            "the row is gone"
+        );
         grants.retry_pending();
         assert!(grants.pending_is_empty());
-        assert!(grants.list(&AgentContext::main_agent()).is_empty());
         assert!(db.pending_grant_writes().unwrap().is_empty());
     }
 

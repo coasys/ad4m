@@ -469,12 +469,16 @@ pub async fn execute_model_query_stopped(
         log::log_enabled!(target: "query_timing", log::Level::Debug).then(std::time::Instant::now);
     let result = execute_model_query_inner(stop, store, shape, query_input, resolver, 0).await;
     if let Some(started) = started {
-        log::debug!(
-            target: "query_timing",
-            "model {}ms class={} query={}",
-            started.elapsed().as_millis(),
-            shape.target_class,
-            crate::perspectives::sparql_store::one_line(&format!("{query_input:?}"))
+        // The input is not logged: its `where` values and ids stay out of the call diagnostics.
+        // `rpc.slow` has the query's shape.
+        crate::call_diag::emit(
+            log::Level::Debug,
+            "query_timing",
+            "model.query",
+            &[
+                ("ms", started.elapsed().as_millis().to_string()),
+                ("class", shape.target_class.to_string()),
+            ],
         );
     }
     result
