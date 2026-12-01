@@ -50,6 +50,14 @@ export function interactions(address) {
   }
   if (address === "project") {
     return [
+      { label: "Remove children", name: "removeChildren", parameters: [],
+        execute: async (params) => {
+          const p = plain(params);
+          calls.push({ address, name: "removeChildren", params: p });
+          const record = records.get(p.id);
+          record.children = record.children.filter(child => !p.children.includes(child));
+          return delta(p.id);
+        } },
       { label: "Calls", name: "calls", parameters: [],
         execute: async () => calls.slice() },
       { label: "Agents", name: "agents", parameters: [],

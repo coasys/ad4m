@@ -48,3 +48,66 @@ async fn m1c_scalar_collection_add_preserves_alias_text() {
 async fn m1c_scalar_collection_remove_preserves_alias_text() {
     scalar_tags(vec![json!({"remove":{"tags":["test://temporary"]}})]).await;
 }
+
+#[tokio::test]
+async fn m1c_fixed_endpoint_does_not_make_required_membership_fresh() {
+    let (lang, p, id) = m1b_collection_fixture(true).await;
+    interact(
+        &format!("{lang}://project"),
+        "outsideChange",
+        json!({"address":"t1","data":{"children":["test://sole","test://second"]}}),
+    )
+    .await
+    .unwrap();
+    let mut perspective = crate::perspectives::get_perspective(&p.0).unwrap();
+    perspective
+        .add_link(
+            crate::types::Link {
+                source: id.clone(),
+                predicate: Some("mounttest://child".into()),
+                target: "test://second".into(),
+            },
+            crate::types::LinkStatus::Local,
+            None,
+            &crate::agent::AgentContext::main_agent(),
+        )
+        .await
+        .unwrap();
+    let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
+    shape["properties"][4]["min_count"] = json!(1);
+    shape["properties"][4]["remover"] = json!([{"action":"call","source":format!("{lang}://project"),"predicate":"removeChildren","target":"{\"id\":\"t1\"}"}]);
+    perspective
+        .register_shape_json(
+            &shape.to_string(),
+            &crate::agent::AgentContext::main_agent(),
+        )
+        .await
+        .unwrap();
+    let result = call(
+        "perspective.mutate",
+        json!({"uuid":p.0,"ops":[
+            {"op":"update","class":"MountThing","id":id,"remove":{"children":["test://sole"]}},
+            {"op":"update","class":"MountThing","id":id,"remove":{"children":["test://second"]}}
+        ]}),
+    )
+    .await;
+    let calls = interact(&format!("{lang}://project"), "calls", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        calls.as_array().unwrap().len(),
+        2,
+        "only the seeded create and first removal may run: {result:?}, {calls}"
+    );
+    let error = result.unwrap_err();
+    assert!(error.1.contains("not safe to repeat"), "{error:?}");
+    assert!(error.1.contains("authoritative membership"), "{error:?}");
+    let snapshot = crate::languages::LanguageController::global_instance()
+        .mount_snapshot(&lang)
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot.entries[0].data["children"],
+        json!(["test://second"])
+    );
+}
