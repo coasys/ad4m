@@ -114,6 +114,7 @@ pub async fn install_neighbourhood_with_context(
     for p in perspectives.iter() {
         let handle = p.persisted.snapshot();
         if handle.shared_url == Some(url.clone()) {
+            let _changing = p.check_mount_owner_join(context).await?;
             // Neighbourhood exists - add this user as owner if it's a user context
             log::info!(
                 "Adding agent {:?} to existing neighbourhood {}",

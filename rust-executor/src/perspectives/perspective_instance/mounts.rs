@@ -154,8 +154,8 @@ impl Drop for AbandonedMount {
 }
 
 impl PerspectiveInstance {
-    /// `perspective.mount` for `caller`: refused unless `caller` is the perspective's single
-    /// owner (`mount_owner`), the agent the mount reads its language as.
+    /// `perspective.mount` for an owner of the perspective. Shared datasets are
+    /// read as `mount_owner`; the caller signs the entry.
     pub async fn mount_by(
         &mut self,
         lang_address: &str,
@@ -323,6 +323,7 @@ impl PerspectiveInstance {
         let owner = self.mount_owner().await?;
         // Only preparation is retried: never replay local writes or user actions.
         let (shapes, snapshot) = read_language(lang_address, &owner).await?;
+        self.check_mount_owners(lang_address, &shapes)?;
         pause(lang_address, MountPoint::InitialSnapshotFetched).await;
 
         let mut slot = self.mount_lifecycles.lock(lang_address).await;
@@ -494,6 +495,7 @@ impl PerspectiveInstance {
         let seq = next_mount_seq();
         let owner = self.mount_owner().await?;
         let (shapes, snapshot) = read_language(lang_address, &owner).await?;
+        self.check_mount_owners(lang_address, &shapes)?;
         pause(lang_address, MountPoint::SnapshotFetched).await;
         self.note_shapes_behind(lang_address, &shapes.version).await;
 
@@ -723,8 +725,7 @@ impl PerspectiveInstance {
     /// the main agent (no owner, or the main agent's DID). One
     /// per-neighbourhood language gives every local owner the same records,
     /// so one mirror serves them all; writes still run as their caller (call
-    /// actions). A language whose reads differ per user keeps a
-    /// single-owner limit until it can declare that (design §8).
+    /// actions). Only `mountShapes.sharedDataset` permits multiple owners.
     pub(crate) async fn mount_owner(&self) -> Result<AgentContext, AnyError> {
         let mut owners = self.persisted.load().get_owners();
         owners.sort();
@@ -733,6 +734,37 @@ impl PerspectiveInstance {
             .next()
             .map(|owner| owner_context_of(Some(owner)))
             .unwrap_or_else(AgentContext::main_agent))
+    }
+
+    /// Enforce the language's dataset scope before publishing or writing a mirror.
+    fn check_mount_owners(&self, lang: &str, shapes: &MountShapes) -> Result<(), AnyError> {
+        if self.persisted.load().get_owners().len() > 1 && !shapes.shared_dataset {
+            return Err(anyhow!("language {lang} has a per-user dataset; multiple owners require mountShapes.sharedDataset: true"));
+        }
+        Ok(())
+    }
+
+    /// A second local owner may join only when every mount declares an
+    /// owner-independent dataset. The returned guard holds `sdna_change_mutex` through
+    /// the owner write, serialising this check with mount publication.
+    pub(crate) async fn check_mount_owner_join(
+        &self,
+        context: &AgentContext,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, AnyError> {
+        let changing = self.sdna_change_mutex.lock().await;
+        if self.is_owned_as(context).await {
+            return Ok(changing);
+        }
+        let owner = self.mount_owner().await?;
+        for lang in self.mounts().await? {
+            let shapes = LanguageController::global_instance()
+                .mount_shapes(&lang, &owner)
+                .await?;
+            if !shapes.shared_dataset {
+                return Err(anyhow!("language {lang} has a per-user dataset; a second owner requires mountShapes.sharedDataset: true"));
+            }
+        }
+        Ok(changing)
     }
 
     /// Whether `agent` owns this perspective: one of its owners, or the
@@ -993,6 +1025,8 @@ impl PerspectiveInstance {
         let (shapes, snapshot) = read_language(lang_address, &owner)
             .await
             .map_err(|e| waiting(format!("reading the language failed: {e}")))?;
+        self.check_mount_owners(lang_address, &shapes)
+            .map_err(|e| waiting(e.to_string()))?;
         pause(lang_address, MountPoint::SnapshotFetched).await;
         if entry.entry.shapes_version.as_deref() != Some(shapes.version.as_str()) {
             log::info!(
@@ -1192,6 +1226,7 @@ impl PerspectiveInstance {
         let _installing = lifecycles.install_lock().await;
         let sdna = self.sdna_change_mutex.clone();
         let sdna_changing = sdna.lock().await;
+        self.check_mount_owners(lang_address, shapes)?;
         let in_force = self.purposes_in_force().await?;
         self.check_class_ownership(lang_address, purpose, &parsed, &in_force)
             .await?;

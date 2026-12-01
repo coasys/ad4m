@@ -9,6 +9,9 @@ use ts_rs::TS;
 /// What `mountShapes()` returns.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct MountShapes {
+    /// True only when every owner reads the same dataset. Omission is per-user.
+    #[serde(default, rename = "sharedDataset")]
+    pub shared_dataset: bool,
     pub version: String,
     pub shapes: Vec<MountShape>,
 }
