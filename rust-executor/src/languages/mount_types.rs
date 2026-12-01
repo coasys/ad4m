@@ -116,6 +116,8 @@ pub struct MountInfo {
     pub language: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shapes_version: Option<String>,
+    /// The observed language version differs from the entry's shapesVersion.
+    pub shapes_behind: bool,
     /// Target class IRIs the purpose holds.
     pub classes: Vec<String>,
     pub phase: MountState,

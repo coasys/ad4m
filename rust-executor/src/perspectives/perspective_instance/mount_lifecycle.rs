@@ -61,6 +61,7 @@ pub(crate) struct MountSlot {
     pub(crate) generation: u64,
     /// Entry authorising activation; None only during a local mount's preparation.
     pub(crate) entry_revision: Option<String>,
+    pub(crate) observed_shapes_version: Option<String>,
     /// The sequence number of the last applied snapshot.
     last_snapshot: u64,
     /// Per record address, the sequence number of the delta that last
@@ -162,6 +163,7 @@ impl MountLifecycles {
                     phase: MountPhase::Inactive,
                     generation: 0,
                     entry_revision: None,
+                    observed_shapes_version: None,
                     last_snapshot: 0,
                     seen: HashMap::new(),
                     note: None,

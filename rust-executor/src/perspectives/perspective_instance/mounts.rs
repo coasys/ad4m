@@ -18,7 +18,7 @@
 //! `apply_mount_delta` applies the same expansion to one delta (`call`
 //! writes and language-emitted changes). Only the member who mounts writes
 //! shapes: a node whose language reports another shapes version than the
-//! entry keeps the neighbourhood's shapes and logs it.
+//! entry keeps the neighbourhood's shapes and reports `shapesBehind`.
 //!
 //! Ownership: the mount owns the `Local` links it wrote under `<lang>://`
 //! (`mount_links`: marked in the store's ledger). No sync or delta touches
@@ -299,6 +299,7 @@ impl PerspectiveInstance {
             })
             .await?
         };
+        self.note_shapes_behind(lang_address, &shapes.version).await;
         let in_force = self.purposes_in_force().await?;
         let current = in_force
             .get(purpose)
@@ -332,6 +333,7 @@ impl PerspectiveInstance {
                 "{lang_address} was unmounted while it was being mounted"
             ));
         }
+        slot.observed_shapes_version = Some(shapes.version.clone());
         // From here the mount is in force: the entry is written.
         // Signed by the caller; the language is read as the owner.
         self.install_mount_shapes(lang_address, purpose, &shapes, caller)
@@ -521,6 +523,10 @@ impl PerspectiveInstance {
     /// the entry in force does not name (design §2.4: `shapesBehind`; a
     /// member adopts the new version with a new entry).
     async fn note_shapes_behind(&self, lang_address: &str, version: &str) {
+        self.mount_lifecycles
+            .lock(lang_address)
+            .await
+            .observed_shapes_version = Some(version.to_string());
         let in_force = match self.purposes_in_force().await {
             Ok(in_force) => in_force,
             Err(_) => return,
@@ -1049,6 +1055,7 @@ impl PerspectiveInstance {
             // Unmounted meanwhile: that wins.
             return Ok(());
         }
+        slot.observed_shapes_version = Some(shapes.version.clone());
         if !self
             .mount_entry_is_current(entry)
             .await
@@ -1509,6 +1516,9 @@ impl PerspectiveInstance {
                         purpose: purpose.purpose.clone(),
                         language: language.clone(),
                         shapes_version: e.entry.shapes_version.clone(),
+                        shapes_behind: self
+                            .mount_shapes_behind(language, e.entry.shapes_version.as_deref())
+                            .await,
                         classes: e.entry.classes.clone(),
                         phase,
                         author: e.author.clone(),
@@ -1524,6 +1534,9 @@ impl PerspectiveInstance {
                     purpose: purpose.purpose.clone(),
                     language: language.clone(),
                     shapes_version: refused.entry.shapes_version.clone(),
+                    shapes_behind: self
+                        .mount_shapes_behind(language, refused.entry.shapes_version.as_deref())
+                        .await,
                     classes: refused.entry.classes.clone(),
                     phase: MountState::Refused {
                         reason: why.to_string(),
@@ -1534,6 +1547,15 @@ impl PerspectiveInstance {
             }
         }
         Ok(list)
+    }
+
+    async fn mount_shapes_behind(&self, lang: &str, expected: Option<&str>) -> bool {
+        self.mount_lifecycles
+            .lock(lang)
+            .await
+            .observed_shapes_version
+            .as_deref()
+            .is_some_and(|observed| expected != Some(observed))
     }
 
     /// Where `lang`'s mount is on this node.
