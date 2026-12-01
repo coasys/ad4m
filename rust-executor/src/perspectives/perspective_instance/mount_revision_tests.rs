@@ -118,3 +118,28 @@ async fn obsolete_mount_is_deactivated_before_replacement_snapshot() {
     );
     assert!(links.is_empty());
 }
+
+#[tokio::test]
+async fn remote_unmount_during_local_first_mirror_write_wins() {
+    use super::super::mount_entry::SharedMount;
+    use crate::agent::signatures::TestSigner;
+    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "a"})).await;
+    let (p, _, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let gate = gates::arm(&lang, MountPoint::EntryRead);
+    let mut mounting = p.clone();
+    let l = lang.clone();
+    let run = tokio::spawn(async move { mounting.mount_purpose_by(&l, Some("tasks"), &ctx).await });
+    gate.arrived().await;
+    let empty = SharedMount::empty("tasks").to_link().unwrap();
+    let mut link = LinkExpression::from(TestSigner::generate().sign(empty));
+    link.status = Some(LinkStatus::Shared);
+    p.persist_remote_diff(crate::types::PerspectiveDiff::from_additions(vec![link]))
+        .unwrap();
+    gate.release();
+    let _ = run.await.unwrap();
+    assert!(p.active_mount_generation(&lang).await.is_none());
+    assert!(lang_links(&p, &lang).await.is_empty());
+    assert!(!crate::perspectives::perspectives_for_mount(&lang).contains(&p.uuid));
+}
