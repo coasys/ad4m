@@ -204,7 +204,11 @@ async fn m1e_cancel_during_constructor_keeps_the_minted_result() {
     let first: Value = serde_json::from_str(&replies.recv().await.unwrap()).unwrap();
     assert_eq!(first["id"], "cancel");
     // Release only after the cancel reply: the constructor was still in flight at cancellation.
-    gate_script(&lang, "globalThis.__mountCreateResume(); true").await;
+    gate_script(
+        &lang,
+        "(() => { globalThis.__mountCreateResume(); return true; })()",
+    )
+    .await;
     let reply: Value = serde_json::from_str(
         &tokio::time::timeout(std::time::Duration::from_secs(10), replies.recv())
             .await
