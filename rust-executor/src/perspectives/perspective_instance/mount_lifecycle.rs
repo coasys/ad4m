@@ -50,7 +50,7 @@ pub(crate) enum MountPhase {
     Inactive,
     /// `mount` is fetching and installing; nothing else applies.
     Mounting,
-    /// Mounted: syncs and deltas apply.
+    /// Binding active; syncs and deltas apply only when `mirrors` is true.
     Active,
 }
 
@@ -70,7 +70,7 @@ pub(crate) struct MountSlot {
     /// wrote it, kept only while newer than `last_snapshot`.
     seen: HashMap<String, u64>,
     /// Why an inactive mount is not active, and the hash of the entry the
-    /// note is about (a new entry clears a refusal).
+    /// note is about (a new entry re-evaluates refusal and pending approval).
     pub(crate) note: Option<(MountState, String)>,
     /// Deltas that arrived while the mount was `Mounting`, with their
     /// sequence numbers (review finding 5); applied after the first
@@ -232,7 +232,7 @@ impl MountLifecycles {
         slot.generation
     }
 
-    /// The generation of `lang`'s mount when it is active.
+    /// The generation of `lang`'s mount when its mirror is active.
     pub(crate) async fn active_generation(&self, lang: &str) -> Option<u64> {
         let slot = self.lock(lang).await;
         (slot.phase == MountPhase::Active && slot.mirrors).then_some(slot.generation)
