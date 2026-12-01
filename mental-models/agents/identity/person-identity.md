@@ -1,6 +1,6 @@
 # Person identity
 
-A person's identity is a `did:scid:coasys:1` DID: a key log signed by the person's master keys. An agent's `did:key` can be a **device key** in that log, and then it speaks for the person. The executor holds device keys only; the master keys and the 12 words stay in the person's apps.
+A person's identity is a `did:scid:coasys:1` DID: a key log signed by the person's master keys. A device key signs only one event: the `unlink` of itself. An agent's `did:key` can be a **device key** in that log, and then it speaks for the person. The executor holds device keys only; the master keys and the 12 words stay in the person's apps.
 
 **Why:** A master key that never reaches an executor cannot leak from it. The person adds and removes devices in the log, and every executor checks a key against the same log. Logs arrive through the agent language (the identity store), so a deployment can change the store without a change to the executor.
 
@@ -10,12 +10,13 @@ A person's identity is a `did:scid:coasys:1` DID: a key log signed by the person
 
 1. `KelCache` keeps each log the executor checked (`SqliteChainStore` `coasys:kel`, and the accepted head in `identity_heads`). The **trusted seq** is the seq of the store-signed head it accepted under a key of `identity.storeKeys` (`KelCache::trusted`). `IdentitySettings::from_config` takes `identity.storeUrl` and `identity.storeKeys` from the config, else the bootstrap seed's `identityStore`. A configured store URL never takes the seed's keys: it needs its own `identity.storeKeys`, else `identity.publish` and `identity.claimOffer` refuse with `no-store-keys`.
 2. `record_agent_if_listed` binds a local agent's `did:key` to the SCID in `identity_agents` when the key is valid at the trusted seq and carries no bot mark. On the first binding it publishes the **person profile** ([Agent profiles](profiles.md)). `identity_of_agent` reads the binding; `agent.get` and `agent.status` carry it as `identity`.
-3. `LanguageController::verify_expression_proof` checks an expression by a `did:scid` author with `identity::verify_expression`: the signing key must be valid in the log up to the trusted seq ([Signing and verification](signing-and-verification.md)).
+3. `LanguageController::verify_expression_proof` checks a profile by a `did:scid` author with `identity::verify_expression`: the signing key must be valid at the record's anchor ([Signing and verification](signing-and-verification.md)). Links are judged at their own anchor ([Link verdicts](../../perspectives/links/verdicts.md)).
 4. Join: `ad4m-executor init --operator <did:scid>` records the operator (`record_operator_at_init`). `identity.claimOffer` (`ClaimService::claim_for_main`) claims an offer with the main wallet key. The first link of the main agent must go to the recorded operator (`first_link_check`: `already-linked`, `no-operator`, `first-link`). Managed agents are not bound by the operator record.
 5. A different valid event at a held seq is a fork: the executor sends `identity-fork` to the local agents that speak for the identity. `identity.resetLog` drops the cached log.
 6. `identity.rekey` (local only) gives the main agent a new wallet key; nothing changes in a log ([Wallet and keys](wallet-and-keys.md)). It revokes the main agent's grants, moves owners from the retired DID, and republishes the profile.
+7. `identity.unlinkSelf` publishes an `unlink` that the agent's device key signs (`identity/unlink.rs`). The executor then takes the key out of use and deletes its secret. The main agent gets a new key, as with `identity.rekey`. A managed agent's key is retired, and its grants end. An `unlink` or `revoke` of a local agent's key, in the log that the agent speaks for, ends the key the same way.
 
-RPC calls: `identity.status`, `log`, `resolve`, `resetLog`, `cosignIncept`, `publish`, `openOffer`, `offers`, `claimOffer`, `joinStatus`, `devices`, `rekey`, `custodyStatus`.
+RPC calls: `identity.status`, `log`, `resolve`, `resetLog`, `cosignIncept`, `publish`, `unlinkSelf`, `openOffer`, `offers`, `claimOffer`, `joinStatus`, `devices`, `rekey`, `custodyStatus`.
 
 </details>
 
