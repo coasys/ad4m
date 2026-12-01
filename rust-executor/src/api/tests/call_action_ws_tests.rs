@@ -308,3 +308,77 @@ async fn mutate_set_add_remove_and_delete_call_as_the_writer() {
     assert_eq!(writes.len(), 5);
     assert!(writes.iter().all(|v| v["agent"] == alice), "{writes:?}");
 }
+
+#[tokio::test]
+async fn mutate_link_constructor_dispatches_initial_collection_calls() {
+    let lang = load_mount_test_language().await;
+    interact(
+        &format!("{lang}://class/MountThing"),
+        "create",
+        json!({"title":"a"}),
+    )
+    .await
+    .unwrap();
+    let id = format!("{lang}://t1");
+    let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
+    shape["constructor_actions"] = json!([{
+        "action":"addLink", "source":"this", "predicate":"rdf://type", "target":"mounttest://MountThing", "local":true,
+    }]);
+    shape["properties"][4]["adder"] = shape["properties"][1]["setter"].clone();
+    let p = mount_thing_perspective(&shape.to_string()).await;
+    let result = call(
+        "perspective.mutate",
+        json!({"uuid":p.0,"ops":[{
+            "op":"create", "class":"MountThing", "id":id,
+            "values":{"title":"b","tags":["one","two"],"children":["test://kid1","test://kid2"]},
+        }]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["ids"], json!([id]));
+    let calls = interact(&format!("{lang}://project"), "calls", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        calls[1]["params"],
+        json!({"title":"b","tags":["one","two"]})
+    );
+    assert_eq!(
+        calls[2]["params"],
+        json!({"children":["test://kid1","test://kid2"]})
+    );
+    assert_eq!(calls.as_array().unwrap().len(), 3);
+    let links = crate::perspectives::get_perspective(&p.0)
+        .unwrap()
+        .get_links(&crate::types::LinkQuery {
+            source: Some(id),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        links.len(),
+        1,
+        "call-backed collections must not write membership links"
+    );
+}
+
+#[tokio::test]
+async fn the_shared_validated_create_returns_the_call_minted_id() {
+    let lang = load_mount_test_language().await;
+    let p = mount_thing_perspective(&mount_thing_shape(&lang).await).await;
+    let mut perspective = crate::perspectives::get_perspective(&p.0).unwrap();
+    let created = crate::perspectives::instances::create(
+        &mut perspective,
+        &crate::agent::AgentContext::main_agent(),
+        crate::perspectives::instances::InstanceCreate {
+            class_name: "MountThing".into(),
+            properties: Some(json!({"title":"a"}).as_object().unwrap().clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(created.base_uri, format!("{lang}://t1"));
+    assert_eq!(call_count(&lang).await, 1);
+}
