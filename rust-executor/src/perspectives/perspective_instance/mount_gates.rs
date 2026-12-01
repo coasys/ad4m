@@ -6,6 +6,8 @@
 /// Where a mount run can be stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MountPoint {
+    /// Reconcile, before taking an obsolete mount's apply lock.
+    BeforeRetirement,
     /// `sync_mount`, after `mountSnapshot()` answered, before the apply.
     SnapshotFetched,
     /// Inside the snapshot read waiter, before the language answers.
@@ -57,6 +59,21 @@ pub(crate) mod gates {
     }
 
     static ARMED: Mutex<Vec<(String, MountPoint, Arc<Gate>)>> = Mutex::new(Vec::new());
+
+    static FAIL_CLEANUP: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    pub(crate) fn fail_next_cleanup(lang: &str) {
+        FAIL_CLEANUP.lock().unwrap().push(lang.to_string());
+    }
+
+    pub(crate) fn cleanup_fails(lang: &str) -> bool {
+        let mut failures = FAIL_CLEANUP.lock().unwrap();
+        let Some(i) = failures.iter().position(|l| l == lang) else {
+            return false;
+        };
+        failures.remove(i);
+        true
+    }
 
     /// Arm a gate: the next run of `lang`'s mount work to reach `point`
     /// stops there (later runs pass).

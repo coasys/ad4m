@@ -83,6 +83,23 @@ fn a_null_language_empties_the_purpose() {
 }
 
 #[test]
+fn a_null_language_claims_no_classes_even_if_its_entry_lists_them() {
+    let purposes = mounts_in_force(
+        vec![
+            entry("files", Some("QmFiles"), &["a://X"], 0, "a"),
+            entry("files", None, &["a://X"], 1, "b"),
+            entry("notes", Some("QmNotes"), &["a://X"], 2, "c"),
+        ],
+        at(100),
+    );
+    assert_eq!(lang_of(&purposes, "files"), None);
+    assert!(purposes["files"].classes().is_empty());
+    assert_eq!(lang_of(&purposes, "notes").as_deref(), Some("QmNotes"));
+    assert_eq!(purposes["notes"].classes(), &["a://X".to_string()]);
+    assert!(purposes["notes"].refused.is_empty());
+}
+
+#[test]
 fn an_unknown_entry_version_is_ignored() {
     let mut future = SharedMount::mount("files", "QmA", None, vec![]);
     future.v = 2;
@@ -94,6 +111,23 @@ fn an_unknown_entry_version_is_ignored() {
         SharedMount::from_link(&known.to_link().unwrap()),
         Some(known)
     );
+}
+
+#[test]
+fn a_mount_entry_requires_both_the_dna_source_and_mount_predicate() {
+    let mount = SharedMount::mount("files", "QmFiles", None, vec![]);
+    let link = mount.to_link().unwrap();
+    assert_eq!(SharedMount::from_link(&link), Some(mount));
+
+    let mut wrong_source = link.clone();
+    wrong_source.source = "ad4m://other".into();
+    assert_eq!(SharedMount::from_link(&wrong_source), None);
+
+    for predicate in [Some("ad4m://other".into()), None] {
+        let mut wrong_predicate = link.clone();
+        wrong_predicate.predicate = predicate;
+        assert_eq!(SharedMount::from_link(&wrong_predicate), None);
+    }
 }
 
 #[test]

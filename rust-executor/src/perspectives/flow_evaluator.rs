@@ -1026,6 +1026,10 @@ pub(crate) async fn run_query<Q: RequiresQueryable + ?Sized>(
     class_name: &str,
     input: &Value,
 ) -> Result<Vec<EvidenceItem>> {
+    let mut input = input.clone();
+    input["verificationPolicy"] = serde_json::to_value(
+        crate::perspectives::model_query::types::VerificationPolicy::SignedOnly,
+    )?;
     let raw = perspective
         .model_query(class_name, &input.to_string())
         .await?;
@@ -2800,7 +2804,10 @@ mod tests {
             .await
             .is_empty());
         let sent: Value = serde_json::from_str(&stub.calls_for("ns://T")[0]).unwrap();
-        assert_eq!(sent, json!({ "where": { "author": "did:key:a" } }));
+        assert_eq!(
+            sent,
+            json!({ "where": { "author": "did:key:a" }, "verificationPolicy": "signedOnly" })
+        );
 
         let stub = StubPerspective::default().with_instances("ns://T", &["a", "b"]);
         assert_eq!(

@@ -59,6 +59,9 @@ pub(crate) enum MountPhase {
 pub(crate) struct MountSlot {
     pub(crate) phase: MountPhase,
     pub(crate) generation: u64,
+    /// Entry authorising activation; None only during a local mount's preparation.
+    pub(crate) entry_revision: Option<String>,
+    pub(crate) observed_shapes_version: Option<String>,
     /// The sequence number of the last applied snapshot.
     last_snapshot: u64,
     /// Per record address, the sequence number of the delta that last
@@ -78,6 +81,8 @@ pub(crate) struct MountSlot {
     /// sweeps only addresses that left the snapshot, so an unchanged
     /// snapshot reads and writes nothing.
     pub(crate) digests: HashMap<String, u64>,
+    /// First observed time for records that omit a timestamp; stable across resyncs.
+    pub(crate) fallback_times: HashMap<String, String>,
 }
 
 /// How many deltas a `Mounting` slot keeps (review finding 5).
@@ -136,6 +141,9 @@ impl MountSlot {
 pub(crate) struct MountLifecycles {
     slots: Mutex<HashMap<String, Arc<AsyncMutex<MountSlot>>>>,
     generations: AtomicU64,
+    /// Serializes a join's check + owner mutation with reserving a first mount.
+    /// Taken before any slot lock; never held across a language call.
+    pub(crate) membership: Arc<AsyncMutex<()>>,
     /// Held from a mount's class ownership check through its shape
     /// install (`install_mount_shapes`). Taken under a slot's lock, never
     /// the other way round.
@@ -157,16 +165,31 @@ impl MountLifecycles {
                 Arc::new(AsyncMutex::new(MountSlot {
                     phase: MountPhase::Inactive,
                     generation: 0,
+                    entry_revision: None,
+                    observed_shapes_version: None,
                     last_snapshot: 0,
                     seen: HashMap::new(),
                     note: None,
                     queued: Vec::new(),
                     queue_overflowed: false,
                     digests: HashMap::new(),
+                    fallback_times: HashMap::new(),
                 }))
             })
             .clone();
         slot.lock_owned().await
+    }
+
+    /// Local mount work that has not retired, including a mirror awaiting cleanup.
+    /// The caller holds `membership`, so no activation can start during this check.
+    pub(crate) async fn has_live_slots(&self) -> bool {
+        let slots: Vec<_> = self.slots.lock().unwrap().values().cloned().collect();
+        for slot in slots {
+            if slot.lock().await.phase != MountPhase::Inactive {
+                return true;
+            }
+        }
+        false
     }
 
     /// Every language that has a slot, with its phase.
@@ -193,10 +216,12 @@ impl MountLifecycles {
     /// Move `slot` to `phase` under a new generation; returns it.
     pub(crate) fn enter(&self, slot: &mut MountSlot, phase: MountPhase) -> u64 {
         slot.phase = phase;
+        slot.entry_revision = None;
         slot.note = None;
         slot.queued.clear();
         slot.queue_overflowed = false;
         slot.digests.clear();
+        slot.fallback_times.clear();
         slot.last_snapshot = 0;
         slot.seen.clear();
         slot.generation = self.generations.fetch_add(1, Ordering::SeqCst) + 1;

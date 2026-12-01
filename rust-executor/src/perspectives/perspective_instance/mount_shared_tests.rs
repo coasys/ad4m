@@ -301,6 +301,44 @@ async fn a_remote_unmount_empties_the_peers_mirror_and_shapes() {
     assert!(crate::perspectives::perspectives_for_mount(&lang).is_empty());
 }
 
+/// An empty snapshot leaves no mirror ledger entries. Reconcile must
+/// still find the active mount and stop routing deltas to it on unmount.
+#[tokio::test]
+async fn a_remote_unmount_deactivates_a_peer_with_an_empty_mirror() {
+    let lang = load_mount_test_language().await;
+    let (mut p1, _ctx) = mounted(&lang).await;
+    let before = shared_links(&p1).await;
+    let mut p2 = peer_with(before.clone()).await;
+    p2.reconcile_mounts().await;
+    assert!(p2.active_mount_generation(&lang).await.is_some());
+    assert!(p2.sparql_store.mounted_languages().unwrap().is_empty());
+    assert!(crate::perspectives::perspectives_for_mount(&lang).contains(&p2.uuid));
+
+    p1.unmount(&lang).await.unwrap();
+    let after = shared_links(&p1).await;
+    p2.persist_remote_diff(crate::types::PerspectiveDiff {
+        additions: after
+            .iter()
+            .filter(|link| !before.contains(link))
+            .cloned()
+            .collect(),
+        removals: before
+            .iter()
+            .filter(|link| !after.contains(link))
+            .cloned()
+            .collect(),
+    })
+    .unwrap();
+    assert!(p2.mounts().await.unwrap().is_empty());
+
+    p2.reconcile_mounts().await;
+    let active = p2.active_mount_generation(&lang).await.is_some();
+    let registered = crate::perspectives::perspectives_for_mount(&lang).contains(&p2.uuid);
+    crate::perspectives::unregister_mount(&lang, &p2.uuid);
+    assert!(!active, "an empty mirror left the peer's mount active");
+    assert!(!registered, "an empty mirror left the peer registered");
+}
+
 /// Finding 3: the unmount entry is written first, so reconcile never
 /// activates the language again, and a mirror link left behind (a cleanup
 /// that failed) is removed on the next run.
@@ -738,88 +776,67 @@ async fn a_hand_written_unsigned_link_stays_hidden() {
     );
 }
 
-// --- Step 8: several owners on one node (design §4.1) -------------------------
-
-/// Two owners on one node: either may mount (the shapes and the entry are
-/// signed by the one who mounts), the language is read as the least owner
-/// DID, both read the one mirror, a delta emitted for either reaches it, and
-/// a write by the second owner runs as the second owner.
 #[tokio::test]
-async fn two_owners_share_one_mirror_and_write_as_themselves() {
-    let lang = load_mount_test_language().await;
-    create(&lang, json!({"title": "a"})).await;
-    let mut dids = vec![
-        crate::test_utils::create_test_user("ownerone@mount.test"),
-        crate::test_utils::create_test_user("ownertwo@mount.test"),
-    ];
-    dids.sort();
-    let (reader, other) = (dids[0].clone(), dids[1].clone());
-    let (mut p, _shapes, _ctx) =
+async fn mount_h2_requires_shared_and_verified_through_storage() {
+    use super::mount_entry::SharedMount;
+    use crate::agent::signatures::TestSigner;
+    let (mut p, _, _) =
         crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
-    for did in &dids {
-        p.persisted.update(|h| h.add_owner(did)).await;
+    for (purpose, status, signed) in [
+        ("signed-shared", LinkStatus::Shared, true),
+        ("signed-local", LinkStatus::Local, true),
+        ("unsigned-shared", LinkStatus::Shared, false),
+        ("unsigned-local", LinkStatus::Local, false),
+    ] {
+        let data = SharedMount::mount(purpose, "test-language", None, vec![])
+            .to_link()
+            .unwrap();
+        let mut link = LinkExpression::from(TestSigner::generate().sign(data));
+        if !signed {
+            link.proof.signature.clear();
+        }
+        p.add_link_expression(link, status, None).await.unwrap();
     }
-    crate::perspectives::register_perspective(p.uuid.clone(), p.clone());
-    let as_other = AgentContext::managed(other.clone());
-
-    // The second owner mounts.
-    p.mount_by(&lang, &as_other).await.unwrap();
-    let entry = entry_links(&p).await;
-    assert_eq!(entry[0].author, other, "the entry is signed by who mounts");
-    let agents = interact(&format!("{lang}://project"), "agents", json!({}))
-        .await
-        .unwrap();
-    assert!(
-        agents
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|a| a["what"] == "mountSnapshot")
-            .all(|a| a["agent"] == json!(reader)),
-        "the snapshot is read as the least owner DID: {agents}"
+    assert_eq!(
+        entry_links(&p).await.len(),
+        4,
+        "all expressions reached real storage"
     );
-    assert_eq!(things(&p).await.len(), 1);
+    let purposes = p.purposes_in_force().await.unwrap();
+    assert_eq!(
+        purposes.keys().cloned().collect::<Vec<_>>(),
+        vec!["signed-shared"]
+    );
+}
 
-    // A delta emitted while running for the second owner reaches the mirror.
-    crate::perspectives::handle_mount_delta_from_language_impl(
-        crate::languages::mount_types::MountDelta {
-            address: Some("t9".to_string()),
-            changed: vec![crate::languages::mount_types::MountEntry {
-                r#class: "MountThing".to_string(),
-                address: "t9".to_string(),
-                data: json!({"title": "from the other owner"}),
-                author: None,
-                timestamp: None,
-            }],
-            removed: vec![],
-        },
-        lang.clone(),
-        as_other.clone(),
-    )
-    .await;
-    assert_eq!(things(&p).await.len(), 2);
+#[path = "mount_revision_tests.rs"]
+mod revision_tests;
 
-    // A write by the second owner runs as the second owner.
-    p.create_subject(
-        super::mounts_tests::class("MountThing"),
-        "ignored".to_string(),
-        Some(json!({"title": "written"})),
-        None,
-        &as_other,
+#[path = "mount_provenance_tests.rs"]
+mod provenance_tests;
+
+#[tokio::test]
+async fn mount_list_exposes_shapes_behind_until_adoption() {
+    let lang = load_mount_test_language().await;
+    let (mut p, _) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    let listed = serde_json::to_value(p.mount_list().await.unwrap()).unwrap();
+    assert_eq!(listed[0]["shapesBehind"], false);
+    interact(
+        &format!("{lang}://project"),
+        "setVersion",
+        json!({"version": "3"}),
     )
     .await
     .unwrap();
-    let agents = interact(&format!("{lang}://project"), "agents", json!({}))
-        .await
-        .unwrap();
-    crate::perspectives::remove_perspective(&p.uuid).await;
-    let create = agents
-        .as_array()
-        .unwrap()
-        .iter()
-        .rfind(|a| a["what"] == "create")
-        .cloned();
-    assert_eq!(create.unwrap()["agent"], json!(other), "{agents}");
+    p.sync_mount(&lang).await.unwrap();
+    let listed = serde_json::to_value(p.mount_list().await.unwrap()).unwrap();
+    assert_eq!(listed[0]["shapesBehind"], true);
+    assert_eq!(listed[0]["shapesVersion"], "2");
+    p.mount(&lang).await.unwrap();
+    let listed = serde_json::to_value(p.mount_list().await.unwrap()).unwrap();
+    assert_eq!(listed[0]["shapesBehind"], false);
+    assert_eq!(listed[0]["shapesVersion"], "3");
 }
 
 // --- Step 7: purposes in use (design §3.3, §3.4) ------------------------------

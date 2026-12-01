@@ -12,11 +12,13 @@
 //! unmount, when a remote diff brings an entry (`touches_mount`), and on
 //! every resync tick.
 //!
-//! `sync_mount` re-reads the snapshot and diffs it against the store;
+//! `sync_mount` re-reads the snapshot and diffs it against the store,
+//! reading the changed records' existing links in one batched query
+//! (non-IRI source IDs use individual index reads);
 //! `apply_mount_delta` applies the same expansion to one delta (`call`
 //! writes and language-emitted changes). Only the member who mounts writes
 //! shapes: a node whose language reports another shapes version than the
-//! entry keeps the neighbourhood's shapes and logs it.
+//! entry keeps the neighbourhood's shapes and reports `shapesBehind`.
 //!
 //! Ownership: the mount owns the `Local` links it wrote under `<lang>://`
 //! (`mount_links`: marked in the store's ledger). No sync or delta touches
@@ -46,8 +48,13 @@ use crate::languages::mount_types::{
 };
 use crate::languages::LanguageController;
 use crate::perspectives::model_query::utils::literal_target;
+use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
 use crate::perspectives::{register_mount, unregister_mount};
 use crate::types::{DecoratedLinkExpression, Link, LinkExpression, LinkMutations, LinkQuery};
+
+#[cfg(test)]
+#[path = "mount_batch_tests.rs"]
+mod batch_tests;
 
 /// The interval between resync passes over a perspective's mounts
 /// (design §1.5: 15 s), in milliseconds. An `AtomicU64` so a test can
@@ -72,9 +79,10 @@ pub(crate) fn set_mount_resync_interval_for_test(interval: Duration) {
 pub(crate) static MIRROR_READS: AtomicU64 = AtomicU64::new(0);
 
 /// A digest of a record's wanted links, independent of their order.
-fn digest_of(links: &[Link]) -> u64 {
+fn digest_of(record: &StagedRecord) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut keys: Vec<(&str, &str, &str)> = links
+    let mut keys: Vec<(&str, &str, &str)> = record
+        .links
         .iter()
         .map(|l| {
             (
@@ -87,6 +95,8 @@ fn digest_of(links: &[Link]) -> u64 {
     keys.sort_unstable();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     keys.hash(&mut hasher);
+    record.author.hash(&mut hasher);
+    record.timestamp.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -99,6 +109,24 @@ struct StagedRecord {
     /// The record's provenance as the language gave it (design §6.3).
     author: Option<String>,
     timestamp: Option<String>,
+}
+
+impl StagedRecord {
+    fn resolve_provenance(&mut self, lang: &str, slot: &mut MountSlot) {
+        if self.author.as_deref().is_none_or(str::is_empty) {
+            self.author = Some(lang.to_string());
+        }
+        if self.timestamp.as_deref().is_none_or(str::is_empty) {
+            self.timestamp = Some(
+                slot.fallback_times
+                    .entry(self.address.clone())
+                    .or_insert_with(|| {
+                        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                    })
+                    .clone(),
+            );
+        }
+    }
 }
 
 /// Moves a mount left `Mounting` back to `Inactive`, and removes what it
@@ -138,8 +166,8 @@ impl PerspectiveInstance {
 
     /// `perspective.mount` with a purpose (`None`: the language's name).
     /// Hook H1 (`authorise_mount_change`) decides whether `caller` may
-    /// write the entry (any owner may). The shapes and the entry are signed
-    /// by `caller`.
+    /// write the entry; the caller must
+    /// also be the perspective's single owner (`mount_owner`).
     pub async fn mount_purpose_by(
         &mut self,
         lang_address: &str,
@@ -152,6 +180,13 @@ impl PerspectiveInstance {
         };
         self.authorise_mount_change(caller, &SharedMount::empty(purpose.clone()))
             .await?;
+        let owner = self.mount_owner().await?;
+        if &owner != caller {
+            return Err(anyhow!(
+                "only the owner of perspective {} may mount {lang_address} in it",
+                self.uuid
+            ));
+        }
         self.mount_purpose(lang_address, &purpose, caller).await
     }
 
@@ -159,9 +194,8 @@ impl PerspectiveInstance {
     /// §3.4): build the language on this node with
     /// `apply_template_local(source, data)` (the source installs under the
     /// trust rule), mount it, and put the template in the entry so every
-    /// member builds the same address. Secret template data (a project
-    /// passphrase, a network seed) is as private as the neighbourhood: its
-    /// members read the entry. Returns the language address.
+    /// member builds the same address. Template data is public metadata and
+    /// holds no secrets. Returns the language address.
     pub async fn mount_template_by(
         &mut self,
         template: MountTemplate,
@@ -242,6 +276,8 @@ impl PerspectiveInstance {
         caller: &AgentContext,
     ) -> Result<(), AnyError> {
         let generation = {
+            let _membership = self.mount_membership_lock().await;
+            self.mount_owner().await?;
             let mut slot = self.mount_lifecycles.lock(lang_address).await;
             match slot.phase {
                 MountPhase::Active => None,
@@ -332,6 +368,7 @@ impl PerspectiveInstance {
             })
             .await?
         };
+        self.note_shapes_behind(lang_address, &shapes.version).await;
         let in_force = self.purposes_in_force().await?;
         let current = in_force.get(purpose).and_then(|p| p.entry.as_ref());
         if current.and_then(|e| e.entry.shapes_version.as_deref()) == Some(shapes.version.as_str())
@@ -342,6 +379,7 @@ impl PerspectiveInstance {
         let template = current.and_then(|e| e.entry.template.clone());
         self.install_mount_shapes(lang_address, purpose, &shapes, caller, template.as_ref())
             .await
+            .map(|_| ())
     }
 
     /// `mount`'s work for the mount `generation` names (design §2.5).
@@ -365,15 +403,24 @@ impl PerspectiveInstance {
                 "{lang_address} was unmounted while it was being mounted"
             ));
         }
+        slot.observed_shapes_version = Some(shapes.version.clone());
         // From here the mount is in force: the entry is written.
         // Signed by the caller; the language is read as the owner.
-        self.install_mount_shapes(lang_address, purpose, &shapes, caller, template.as_ref())
+        let entry = self
+            .install_mount_shapes(lang_address, purpose, &shapes, caller, template.as_ref())
             .await?;
+        slot.entry_revision = Some(entry.hash.clone());
         match self
             .write_first_snapshot(lang_address, &mut slot, &snapshot.entries, seq)
             .await
         {
             Ok(needs_sync) => {
+                if !self.mount_entry_is_current(&entry).await? {
+                    self.mount_lifecycles.enter(&mut slot, MountPhase::Inactive);
+                    unregister_mount(lang_address, &self.uuid);
+                    self.remove_written_under(lang_address).await?;
+                    return Err(anyhow!("mount entry changed during activation"));
+                }
                 drop(slot);
                 if needs_sync {
                     self.sync_mount(lang_address).await?;
@@ -452,6 +499,10 @@ impl PerspectiveInstance {
             .into_iter()
             .map(LinkExpression::from)
             .collect();
+        #[cfg(test)]
+        if super::mount_gates::gates::cleanup_fails(lang_address) {
+            return Err(anyhow!("injected mirror cleanup failure"));
+        }
         if !doomed.is_empty() {
             self.remove_links(doomed, None).await?;
         }
@@ -505,7 +556,7 @@ impl PerspectiveInstance {
         self.register_shapes_with(Vec::new(), extra, &classes, caller)
             .await?;
         if let Some(lang) = language {
-            self.deactivate(&lang).await?;
+            self.deactivate_if_obsolete(&lang).await?;
         }
         Ok(())
     }
@@ -553,6 +604,10 @@ impl PerspectiveInstance {
     /// the entry in force does not name (design §2.4: `shapesBehind`; a
     /// member adopts the new version with a new entry).
     async fn note_shapes_behind(&self, lang_address: &str, version: &str) {
+        self.mount_lifecycles
+            .lock(lang_address)
+            .await
+            .observed_shapes_version = Some(version.to_string());
         let in_force = match self.purposes_in_force().await {
             Ok(in_force) => in_force,
             Err(_) => return,
@@ -627,8 +682,10 @@ impl PerspectiveInstance {
 
     /// Write a snapshot taken at `seq` (its `records` staged), under the
     /// mount's apply lock (`slot`). A record whose links have the digest it
-    /// last wrote is left alone with no store read; the others are diffed
-    /// (`write_record`). An address that left the snapshot is swept: on the
+    /// last wrote is left alone with no store read; the others share one
+    /// batched link read (non-IRI source IDs use individual index reads)
+    /// and are diffed in snapshot order (`write_record`).
+    /// An address that left the snapshot is swept: on the
     /// first snapshot of a slot every marked link not in the snapshot (read
     /// through the ledger mark), afterwards only the addresses the slot knows
     /// (review finding 1). A snapshot older than the last one applied writes
@@ -654,21 +711,46 @@ impl PerspectiveInstance {
         // The ledger is read at most once per snapshot, and only when a
         // record changed; `write_record` adds what it writes.
         let mut written: Option<MountWritten> = None;
-        for record in records {
+        let mut changed = Vec::new();
+        // Track the digests this pass will write without advancing the slot
+        // before those writes succeed. Repeated addresses must still apply
+        // in order, including a later entry restoring the original digest.
+        let mut staged_digests = BTreeMap::new();
+        for mut record in records {
             wanted.insert(record.address.clone());
             if slot.newer_than_snapshot(&record.address, seq) {
                 continue;
             }
-            let digest = digest_of(&record.links);
-            if slot.digests.get(&record.address) == Some(&digest) {
+            record.resolve_provenance(lang_address, slot);
+            let digest = digest_of(&record);
+            if staged_digests
+                .get(&record.address)
+                .or_else(|| slot.digests.get(&record.address))
+                == Some(&digest)
+            {
                 continue;
             }
+            staged_digests.insert(record.address.clone(), digest);
+            changed.push((record, digest));
+        }
+        let sources: Vec<_> = changed.iter().map(|(r, _)| r.source.clone()).collect();
+        #[cfg(test)]
+        if !sources.is_empty() {
+            MIRROR_READS.fetch_add(1, Ordering::SeqCst);
+        }
+        let mut current_by_source = self
+            .sparql_store
+            .query_links_by_sources(&EvalStop::none(), &sources)?;
+        for (record, digest) in changed {
             let address = record.address.clone();
             let ledger = match written.as_mut() {
                 Some(w) => w,
                 None => written.insert(self.mount_written(lang_address)?),
             };
-            let r = self.write_record(lang_address, ledger, record).await?;
+            let current = current_by_source.entry(record.source.clone()).or_default();
+            let r = self
+                .write_record(lang_address, ledger, record, current)
+                .await?;
             slot.digests.insert(address, digest);
             report.added += r.added;
             report.removed += r.removed;
@@ -725,33 +807,48 @@ impl PerspectiveInstance {
         Ok(report)
     }
 
-    /// The agent a mount of this perspective reads its language as (#1775,
-    /// design §4.1 step 8): the least owner DID (sorted), a managed user or
-    /// the main agent (no owner, or the main agent's DID). One
-    /// per-neighbourhood language gives every local owner the same records,
-    /// so one mirror serves them all; writes still run as their caller (call
-    /// actions). A language whose reads differ per user keeps a
-    /// single-owner limit until it can declare that (design §8).
+    /// The agent a mount of this perspective reads its language as, and the only one
+    /// it mirrors for: its single owner, a managed user or the main agent (no owner, or the
+    /// main agent's DID). Mount storage belongs to the perspective, so a perspective with several
+    /// owners refuses mounts, syncs and deltas: another owner would read the mirror of this
+    /// one's snapshot.
     pub(crate) async fn mount_owner(&self) -> Result<AgentContext, AnyError> {
-        let mut owners = self.persisted.load().get_owners();
-        owners.sort();
-        Ok(owners
-            .into_iter()
-            .next()
-            .map(|owner| owner_context_of(Some(owner)))
-            .unwrap_or_else(AgentContext::main_agent))
+        let owners = self.persisted.load().get_owners();
+        let mut agents: Vec<AgentContext> = Vec::new();
+        for owner in owners {
+            let agent = owner_context_of(Some(owner));
+            if !agents.contains(&agent) {
+                agents.push(agent);
+            }
+        }
+        match agents.len() {
+            0 => Ok(AgentContext::main_agent()),
+            1 => Ok(agents.remove(0)),
+            n => Err(anyhow!(
+                "perspective {} has {n} owners; a mount needs a single owner because mount \
+                 storage belongs to the perspective",
+                self.uuid
+            )),
+        }
     }
 
-    /// Whether `agent` owns this perspective: one of its owners, or the
-    /// main agent of a perspective with no owner.
+    /// Serialize joining with reserving a first mount, without holding `persisted`
+    /// across awaits or a mount's apply lock across a language call.
+    pub(crate) async fn mount_membership_lock(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.mount_lifecycles.membership.clone().lock_owned().await
+    }
+
+    /// Local mount work or mirror data, independent of which entry is in force.
+    /// Called under `mount_membership_lock`, so no activation can start between
+    /// checking the slots and ledger. Cleanup can leave marks after a slot goes inactive.
+    pub(crate) async fn has_local_mount_presence(&self) -> Result<bool, AnyError> {
+        Ok(self.mount_lifecycles.has_live_slots().await
+            || !self.sparql_store.mounted_languages()?.is_empty())
+    }
+
+    /// Whether `agent` is this perspective's single owner ([`Self::mount_owner`]).
     pub(crate) async fn is_owned_as(&self, agent: &AgentContext) -> bool {
-        let owners = self.persisted.load().get_owners();
-        if owners.is_empty() {
-            return agent.is_main_agent();
-        }
-        owners
-            .into_iter()
-            .any(|owner| &owner_context_of(Some(owner)) == agent)
+        self.mount_owner().await.ok().as_ref() == Some(agent)
     }
 
     /// The generation of `lang`'s mount while it is active: a delta or call
@@ -812,14 +909,25 @@ impl PerspectiveInstance {
         let mut written = self.mount_written(lang_address)?;
         let (records, skipped) = self.stage_records(lang_address, &own, &delta.changed);
         report.skipped = skipped;
-        for record in records {
+        for mut record in records {
             if !slot.delta_applies(&record.address, seq) {
                 continue;
             }
             let address = record.address.clone();
-            let digest = digest_of(&record.links);
+            record.resolve_provenance(lang_address, slot);
+            let digest = digest_of(&record);
+            // Deltas still read per record: a later changed entry can name
+            // the same source, and must see the preceding write.
+            #[cfg(test)]
+            MIRROR_READS.fetch_add(1, Ordering::SeqCst);
+            let mut current = self
+                .get_links(&LinkQuery {
+                    source: Some(record.source.clone()),
+                    ..Default::default()
+                })
+                .await?;
             let r = self
-                .write_record(lang_address, &mut written, record)
+                .write_record(lang_address, &mut written, record, &mut current)
                 .await?;
             slot.delta_applied(&address, seq);
             slot.digests.insert(address, digest);
@@ -874,19 +982,11 @@ impl PerspectiveInstance {
                 desired.insert(lang.to_string(), entry.clone());
             }
         }
-        for (lang, entry) in &desired {
-            if self.is_teardown.load(Ordering::Acquire) {
-                return;
-            }
-            self.activate(lang, entry).await;
-        }
-
         let mut owning: BTreeSet<String> = self
             .mount_lifecycles
             .phases()
             .await
             .into_iter()
-            .filter(|(_, phase)| *phase == MountPhase::Active)
             .map(|(lang, _)| lang)
             .collect();
         match self.sparql_store.mounted_languages() {
@@ -897,15 +997,20 @@ impl PerspectiveInstance {
             ),
         }
         for lang in owning {
-            if desired.contains_key(&lang) {
-                continue;
-            }
-            if let Err(e) = self.deactivate_unless_mounting(&lang).await {
+            pause(&lang, MountPoint::BeforeRetirement).await;
+            if let Err(e) = self.deactivate_if_obsolete(&lang).await {
                 log::warn!(
                     "perspective {}: removing the mirror of {lang} failed (retried next tick): {e}",
                     self.uuid
                 );
             }
+        }
+        // Retire obsolete mirrors before a replacement's language read can wait.
+        for (lang, entry) in &desired {
+            if self.is_teardown.load(Ordering::Acquire) {
+                return;
+            }
+            self.activate(lang, entry).await;
         }
     }
 
@@ -913,8 +1018,11 @@ impl PerspectiveInstance {
     /// it back. A failure moves the slot back to inactive with a note.
     async fn activate(&mut self, lang_address: &str, entry: &EntryLink) {
         let generation = {
+            let _membership = self.mount_membership_lock().await;
             let mut slot = self.mount_lifecycles.lock(lang_address).await;
-            if slot.phase != MountPhase::Inactive {
+            if slot.phase != MountPhase::Inactive
+                || !self.mount_entry_is_current(entry).await.unwrap_or(false)
+            {
                 return;
             }
             match &slot.note {
@@ -926,7 +1034,9 @@ impl PerspectiveInstance {
                 Some((MountState::Refused { .. }, hash)) if *hash == entry.hash => return,
                 _ => {}
             }
-            self.mount_lifecycles.enter(&mut slot, MountPhase::Mounting)
+            let generation = self.mount_lifecycles.enter(&mut slot, MountPhase::Mounting);
+            slot.entry_revision = Some(entry.hash.clone());
+            generation
         };
         register_mount(lang_address, &self.uuid);
         if let Err(state) = self.activate_as(lang_address, entry, generation).await {
@@ -1023,10 +1133,31 @@ impl PerspectiveInstance {
             // Unmounted meanwhile: that wins.
             return Ok(());
         }
+        slot.observed_shapes_version = Some(shapes.version.clone());
+        if !self
+            .mount_entry_is_current(entry)
+            .await
+            .map_err(|e| waiting(e.to_string()))?
+        {
+            return Err(waiting("mount entry changed during activation".into()));
+        }
         let needs_sync = self
             .write_first_snapshot(lang_address, &mut slot, &snapshot.entries, seq)
             .await
             .map_err(|e| waiting(format!("writing the mirror failed: {e}")))?;
+        // Mirror writes await event delivery; intent may change during those awaits too.
+        if !self
+            .mount_entry_is_current(entry)
+            .await
+            .map_err(|e| waiting(e.to_string()))?
+        {
+            self.mount_lifecycles.enter(&mut slot, MountPhase::Inactive);
+            unregister_mount(lang_address, &self.uuid);
+            self.remove_written_under(lang_address)
+                .await
+                .map_err(|e| waiting(e.to_string()))?;
+            return Ok(());
+        }
         drop(slot);
         if needs_sync {
             if let Err(e) = self.sync_mount(lang_address).await {
@@ -1049,16 +1180,28 @@ impl PerspectiveInstance {
         self.remove_written_under(lang_address).await
     }
 
-    /// [`Self::deactivate`] for reconcile: a mount in progress has not
-    /// written its entry yet, so it is left alone.
-    async fn deactivate_unless_mounting(&mut self, lang_address: &str) -> Result<(), AnyError> {
+    /// Re-check intent under the apply lock before cleanup. Only unpublished local
+    /// preparation has no entry revision and is left for its own lifecycle to finish.
+    async fn deactivate_if_obsolete(&mut self, lang_address: &str) -> Result<(), AnyError> {
+        let mut slot = self.mount_lifecycles.lock(lang_address).await;
+        if (slot.phase == MountPhase::Mounting && slot.entry_revision.is_none())
+            || self.purpose_of(lang_address).await?.is_some()
         {
-            let slot = self.mount_lifecycles.lock(lang_address).await;
-            if slot.phase == MountPhase::Mounting {
-                return Ok(());
-            }
+            return Ok(());
         }
-        self.deactivate(lang_address).await
+        self.mount_lifecycles.enter(&mut slot, MountPhase::Inactive);
+        unregister_mount(lang_address, &self.uuid);
+        self.remove_written_under(lang_address).await
+    }
+
+    /// Revision check against the single decision point, never a second log rule.
+    async fn mount_entry_is_current(&self, entry: &EntryLink) -> Result<bool, AnyError> {
+        Ok(self
+            .purposes_in_force()
+            .await?
+            .get(&entry.entry.purpose)
+            .and_then(|p| p.entry.as_ref())
+            .is_some_and(|current| current.hash == entry.hash))
     }
 
     /// Ask the resync loop for a reconcile now (a remote diff brought a
@@ -1156,7 +1299,7 @@ impl PerspectiveInstance {
         shapes: &MountShapes,
         context: &AgentContext,
         template: Option<&MountTemplate>,
-    ) -> Result<(), AnyError> {
+    ) -> Result<EntryLink, AnyError> {
         let parsed = parse_mount_shapes(lang_address, shapes)?;
         let classes: Vec<String> = parsed.iter().map(|s| s.target_class.clone()).collect();
         let mut entry = SharedMount::mount(
@@ -1191,7 +1334,12 @@ impl PerspectiveInstance {
         self.register_shapes_holding_sdna_lock(parsed, extra, &dropped, context)
             .await?;
         drop(sdna_changing);
-        Ok(())
+        self.purposes_in_force()
+            .await?
+            .get(purpose)
+            .and_then(|p| p.entry.clone())
+            .filter(|current| current.entry == entry)
+            .ok_or_else(|| anyhow!("mount entry is no longer in force"))
     }
 
     /// Every record link the mount wrote under `<lang>://`, read through the
@@ -1214,20 +1362,22 @@ impl PerspectiveInstance {
             .collect())
     }
 
-    /// Diff one record against the store: current = the links the mount
+    /// Diff one record against its read: current = the links the mount
     /// wrote with exactly this source, wanted = the expansion. `current −
     /// wanted` is removed, `wanted − current` added; equal links stay
     /// untouched (no subscription noise). Anyone else's link under the
     /// source is neither adopted nor removed. `written` is the mount's
     /// ledger, read once by the caller; the links this writes join it.
+    /// Update `current` so another snapshot entry for this source sees the
+    /// result of this write without another store read.
     async fn write_record(
         &mut self,
         lang_address: &str,
         written: &mut MountWritten,
         record: StagedRecord,
+        current: &mut Vec<DecoratedLinkExpression>,
     ) -> Result<MountSyncReport, AnyError> {
         let StagedRecord {
-            source,
             links: wanted,
             author,
             timestamp,
@@ -1238,26 +1388,31 @@ impl PerspectiveInstance {
             .map(|l| (l.predicate.clone(), l.target.clone()))
             .collect();
 
-        #[cfg(test)]
-        MIRROR_READS.fetch_add(1, Ordering::SeqCst);
-        let current = self
-            .get_links(&LinkQuery {
-                source: Some(source.clone()),
-                ..Default::default()
-            })
-            .await?
-            .into_iter()
-            .filter(|l| written.contains(l))
-            .collect::<Vec<_>>();
+        current.retain(|l| written.contains(l));
+        // Keep the oldest copy, breaking ties independently of the reader's
+        // row order so snapshots and deltas retain the same provenance.
+        current.sort_by_cached_key(|l| {
+            (
+                chrono::DateTime::parse_from_rfc3339(&l.timestamp).unwrap_or_default(),
+                l.author.clone(),
+                SparqlStore::reifier_of(&LinkExpression::from(l.clone())),
+            )
+        });
         pause(lang_address, MountPoint::EntryRead).await;
 
         // A wanted link already in the store stays; `claimed` also dedupes
         // surplus identical links so a doubled link loses its copy.
         let mut claimed = HashSet::new();
         let mut doomed = Vec::new();
-        for link in &current {
+        let mut kept = Vec::new();
+        for link in current.iter() {
             let key = (link.data.predicate.clone(), link.data.target.clone());
-            if wanted_set.contains(&key) && claimed.insert(key) {
+            if wanted_set.contains(&key)
+                && author.as_deref() == Some(link.author.as_str())
+                && timestamp.as_deref() == Some(link.timestamp.as_str())
+                && claimed.insert(key)
+            {
+                kept.push(link.clone());
                 continue;
             }
             doomed.push(LinkExpression::from(link.clone()));
@@ -1276,6 +1431,7 @@ impl PerspectiveInstance {
         if !doomed.is_empty() {
             report.removed += self.remove_links(doomed, None).await?.len();
         }
+        *current = kept;
         if !additions.is_empty() {
             let added = self
                 .add_mount_links_by(
@@ -1287,6 +1443,11 @@ impl PerspectiveInstance {
                 .await?;
             report.added += added.len();
             written.extend(&added);
+            current.extend(
+                added
+                    .into_iter()
+                    .map(|l| DecoratedLinkExpression::from((l, crate::types::LinkStatus::Local))),
+            );
         }
         Ok(report)
     }
@@ -1439,6 +1600,9 @@ impl PerspectiveInstance {
                         purpose: purpose.purpose.clone(),
                         language: language.clone(),
                         shapes_version: e.entry.shapes_version.clone(),
+                        shapes_behind: self
+                            .mount_shapes_behind(language, e.entry.shapes_version.as_deref())
+                            .await,
                         classes: e.entry.classes.clone(),
                         phase,
                         author: e.author.clone(),
@@ -1454,6 +1618,9 @@ impl PerspectiveInstance {
                     purpose: purpose.purpose.clone(),
                     language: language.clone(),
                     shapes_version: refused.entry.shapes_version.clone(),
+                    shapes_behind: self
+                        .mount_shapes_behind(language, refused.entry.shapes_version.as_deref())
+                        .await,
                     classes: refused.entry.classes.clone(),
                     phase: MountState::Refused {
                         reason: why.to_string(),
@@ -1464,6 +1631,15 @@ impl PerspectiveInstance {
             }
         }
         Ok(list)
+    }
+
+    async fn mount_shapes_behind(&self, lang: &str, expected: Option<&str>) -> bool {
+        self.mount_lifecycles
+            .lock(lang)
+            .await
+            .observed_shapes_version
+            .as_deref()
+            .is_some_and(|observed| expected != Some(observed))
     }
 
     /// Where `lang`'s mount is on this node.

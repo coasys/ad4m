@@ -1312,6 +1312,10 @@ pub struct SparqlStore {
     /// go through the query log.
     #[cfg(test)]
     link_scans: Arc<std::sync::atomic::AtomicUsize>,
+    /// Test-only: source sets passed to full-record link reads (no predicate
+    /// or target filter), shared across clones. Excludes removal lookups.
+    #[cfg(test)]
+    link_source_reads: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
 /// The SELECT behind [`SparqlStore::get_all_links`] and other link reads that
@@ -2072,6 +2076,8 @@ impl SparqlStore {
             query_rows: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
             link_scans: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            link_source_reads: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -2461,6 +2467,13 @@ impl SparqlStore {
         use std::ops::ControlFlow;
         #[cfg(test)]
         self.count_link_scan();
+        #[cfg(test)]
+        if let Some(source) = source.filter(|_| predicate.is_none() && target.is_none()) {
+            self.link_source_reads
+                .lock()
+                .unwrap()
+                .push(vec![source.to_string()]);
+        }
         // Bail out early on the zero-page case: the closure below pushes first,
         // then checks `links.len() >= lim`, so without this guard `Some(0)`
         // would return one element instead of zero.
@@ -2484,6 +2497,65 @@ impl SparqlStore {
             },
         )?;
         Ok(links)
+    }
+
+    /// Read links for a set of sources, grouped by source. Parseable IRIs
+    /// share one SELECT; other IDs use the index reader, which accepts the
+    /// same unchecked source terms as writes. Empty input reads nothing;
+    /// repeated sources do not duplicate links.
+    ///
+    /// Matches `query_links`' metadata exclusions and decoration. Ordering
+    /// is left to the caller (`get_links` and mount diffs sort by timestamp).
+    pub(crate) fn query_links_by_sources(
+        &self,
+        stop: &EvalStop,
+        sources: &[String],
+    ) -> Result<HashMap<String, Vec<DecoratedLinkExpression>>, Error> {
+        let mut seen = HashSet::new();
+        let (sources, unchecked): (Vec<_>, Vec<_>) = sources
+            .iter()
+            .filter(|s| seen.insert(s.as_str()))
+            .partition(|s| super::model_query::utils::emittable_iri(s));
+        let mut by_source: HashMap<String, Vec<DecoratedLinkExpression>> = HashMap::new();
+        if !sources.is_empty() {
+            let values = sources
+                .iter()
+                .map(|s| format!("<{s}>"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            #[cfg(test)]
+            self.link_source_reads
+                .lock()
+                .unwrap()
+                .push(sources.iter().map(|s| s.to_string()).collect());
+            let links = self.query_decorated_links(
+                stop,
+                &decorated_links_query(&format!("VALUES ?source {{ {values} }}"), "true"),
+            )?;
+            for link in links {
+                // The index reader skips empty required metadata as well as
+                // store metadata predicates. Keep exactly that read view.
+                if !link.author.is_empty()
+                    && !link.timestamp.is_empty()
+                    && !is_link_metadata(link.data.predicate.as_deref().unwrap_or(""))
+                {
+                    by_source
+                        .entry(link.data.source.clone())
+                        .or_default()
+                        .push(link);
+                }
+            }
+        }
+        // Do not embed unchecked IDs in SPARQL text: even an otherwise
+        // harmless non-numeric port makes an IRIREF fail to parse. Keeping
+        // these reads separate preserves indexed seeks for the valid IDs.
+        for source in unchecked {
+            let links = self.get_links_by_source(stop, source)?;
+            if !links.is_empty() {
+                by_source.insert(source.clone(), links);
+            }
+        }
+        Ok(by_source)
     }
 
     /// Returns at most `limit` links matching the filters, sorted by RFC3339
@@ -3532,6 +3604,12 @@ impl SparqlStore {
     #[cfg(test)]
     pub(crate) fn link_scans_run(&self) -> usize {
         self.link_scans.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test-only: source sets read by full-record link queries, in call order.
+    #[cfg(test)]
+    pub(crate) fn link_source_reads(&self) -> Vec<Vec<String>> {
+        self.link_source_reads.lock().unwrap().clone()
     }
 
     #[cfg(test)]

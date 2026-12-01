@@ -48,7 +48,8 @@ pub(crate) fn future_slack() -> Duration {
 }
 
 /// How a member makes the language on their own node without the language
-/// language (design §3.4): a template source and its data.
+/// language: a template source and public metadata. Per-user secrets belong
+/// in local language settings, never in an entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct MountTemplate {
@@ -243,7 +244,8 @@ impl PurposeInForce {
     }
 }
 
-/// The mounts in force, by purpose (design §2.3). `entries` are the
+/// The single decision point for which mount entry is in force. Governance will
+/// replace this body with a chain-head read. `entries` are the
 /// entries that count (H2); `now` is the local clock.
 ///
 /// The log is replayed oldest first (timestamp, then link hash), so the

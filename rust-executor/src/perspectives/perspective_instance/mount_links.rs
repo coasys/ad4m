@@ -1,6 +1,5 @@
 //! The links a mount writes, told apart from everyone else's by a ledger
-//! in the store: every `Local` link a mount writes (records, its version
-//! link, its class claims) is stored together with an
+//! in the store: every `Local` record link a mount writes is stored together with an
 //! `ad4m://ontology/mountedBy <lang>` mark on its reifier
 //! (`SparqlStore::add_mount_links`), in one transaction. The mark is in the
 //! store's own metadata vocabulary, which every link write and import
@@ -58,7 +57,6 @@ impl PerspectiveInstance {
 
     /// [`Self::add_mount_links_by`] with the language as the author and now
     /// as the time.
-    #[cfg(test)]
     pub(super) async fn add_mount_links(
         &mut self,
         lang: &str,
@@ -68,8 +66,8 @@ impl PerspectiveInstance {
     }
 
     /// Write `links` as the mount of `lang`'s own `Local` links with the
-    /// record's provenance (mount design §6.2): `author` (absent: the
-    /// language address) and `timestamp` (absent: now), and no signature.
+    /// record's provenance (mount design §6.2): `author` (absent or empty:
+    /// the language address) and `timestamp` (absent or empty: now), and no signature.
     /// The executor never signs a mirror link as an agent: it only repeats
     /// what the language said, so the stored verdict is false, which is
     /// true. Stored and marked in one transaction (under `persist_lock`, as
@@ -83,11 +81,15 @@ impl PerspectiveInstance {
         timestamp: Option<&str>,
     ) -> Result<Vec<LinkExpression>, AnyError> {
         let author = author
+            .filter(|value| !value.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| lang.to_string());
-        let timestamp = timestamp.map(str::to_string).unwrap_or_else(|| {
-            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-        });
+        let timestamp = timestamp
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            });
         let mut expressions = Vec::with_capacity(links.len());
         for link in links {
             link.validate()?;

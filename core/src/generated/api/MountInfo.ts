@@ -14,6 +14,10 @@ purpose: string,
  */
 language: string, shapesVersion?: string | null, 
 /**
+ * The observed language version differs from the entry's shapesVersion.
+ */
+shapesBehind: boolean, 
+/**
  * Target class IRIs the purpose holds.
  */
 classes: Array<string>, phase: MountState, 

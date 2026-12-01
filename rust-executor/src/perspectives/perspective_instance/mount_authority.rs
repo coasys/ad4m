@@ -8,8 +8,7 @@
 //!   this link under `ad4m://dna`.
 //! - H2 [`PerspectiveInstance::entry_counts`]: called by the log rule
 //!   (`mount_entry::mounts_in_force`) on every node for every entry. Today:
-//!   every entry counts (a remote link with a bad proof never reaches the
-//!   store, `perspectives/ingest.rs`). With governance draft 4 step 1: the
+//!   only Shared entries with a verified proof count. With governance draft 4 step 1: the
 //!   same "DNA link counts" predicate as the shape readers.
 
 use deno_core::anyhow::anyhow;
@@ -19,7 +18,7 @@ use super::mount_entry::SharedMount;
 use super::mounts::owner_context_of;
 use super::PerspectiveInstance;
 use crate::agent::AgentContext;
-use crate::types::DecoratedLinkExpression;
+use crate::types::{DecoratedLinkExpression, LinkStatus};
 
 impl PerspectiveInstance {
     /// H1: may `ctx` write `change`? Refused unless `ctx` owns this
@@ -51,7 +50,7 @@ impl PerspectiveInstance {
 
     /// H2: does this entry link count for the log rule? Every entry with a
     /// valid signature counts until governance lands.
-    pub(crate) fn entry_counts(&self, _link: &DecoratedLinkExpression) -> bool {
-        true
+    pub(crate) fn entry_counts(&self, link: &DecoratedLinkExpression) -> bool {
+        link.status == Some(LinkStatus::Shared) && link.proof.valid == Some(true)
     }
 }

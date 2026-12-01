@@ -376,7 +376,7 @@ mod tests {
     /// content count as the named output's.
     ///
     /// Red if `load_outputs` keeps the first instance returned instead of
-    /// the one with the named id, or asks anything but `where: { id }`
+    /// the one with the named id, or fails to request signed evidence by id
     /// through the output's class.
     #[tokio::test]
     async fn load_outputs_keeps_only_the_named_instance() {
@@ -399,7 +399,7 @@ mod tests {
             other.asked.lock().unwrap().as_slice(),
             &[(
                 "ns://Task".to_string(),
-                serde_json::json!({ "where": { "id": "ad4m://task/1" } })
+                serde_json::json!({ "where": { "id": "ad4m://task/1" }, "verificationPolicy": "signedOnly" })
             )]
         );
 
