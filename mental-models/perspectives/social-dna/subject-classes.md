@@ -2,7 +2,7 @@
 
 A **subject class** is a named SHACL node shape stored in a perspective. It lists properties and relations (each with a predicate, a datatype or target class, and a cardinality) and **actions**: JSON command lists for the constructor, the destructor and each property's setter, adder and remover. An **instance** is a base whose links satisfy the shape. The executor writes instances by running the actions and reads them with model queries.
 
-**Why:** One stored definition serves every writer: the SDK, MCP tools, interpretation and apps on other executors produce the same links for the same class. The links present decide conformance, not a stored type tag, so any data with the right links is an instance. Actions are data, not code, so the executor runs them without loading app code.
+**Why:** One stored definition serves every writer: the SDK, MCP tools, interpretation and apps on other executors run the same actions for the same class. The links present decide conformance, not a stored type tag, so any data with the right links is an instance. Actions declare link writes or calls into language code.
 
 **Parent:** [Social DNA](README.md)
 
@@ -20,13 +20,15 @@ Writes:
 
 | RPC | Runs |
 |---|---|
-| `perspective.createSubject` | constructor actions, then the setter of each initial value (`create_subject`) |
+| `perspective.createSubject` | constructor actions; initial values go to a constructor call or to property setters (`create_subject`) |
 | `perspective.updateSubject` | setters, `collectionSetter` for arrays (`update_subject`) |
 | `perspective.removeSubject` | destructor actions |
-| `perspective.executeCommands` | any command list (`execute_commands`) |
+| `perspective.executeCommands` | link-writing command lists (`execute_commands`) |
 | `perspective.instance*` | the same writes checked against the shape first (`perspectives/instances/`), shared with the MCP `instance_*` tools |
 
-`execute_commands` turns each `Command` (`addLink`, `removeLink`, `setSingleTarget`, `collectionSetter`) into link writes; a command marked `local` writes a local link. A `collectionSetter` on a relation with a declared ordering strategy also writes ordering entries on the parent (`apply_collection_ordering` in [perspective_instance.rs](../../../rust-executor/src/perspectives/perspective_instance.rs), entries under [ordering/](../../../rust-executor/src/perspectives/ordering)).
+`execute_commands` turns link-writing commands (`addLink`, `removeLink`, `setSingleTarget`, `collectionSetter`) into link writes; a command marked `local` writes a local link. A `collectionSetter` on a relation with a declared ordering strategy also writes ordering entries on the parent (`apply_collection_ordering` in [perspective_instance.rs](../../../rust-executor/src/perspectives/perspective_instance.rs), entries under [ordering/](../../../rust-executor/src/perspectives/ordering)).
+
+A `call` command (`Action::Call`) in a constructor, setter, adder, remover or destructor calls a language interaction. It runs as the writing agent, whether main or managed: `run_call_actions` passes that agent's context to `expression_interact`. The request needs the `expression:update` capability, checked by `check_call_caller` in [call_actions.rs](../../../rust-executor/src/perspectives/perspective_instance/call_actions.rs).
 
 Reads go through [Model queries](../querying/model-queries.md). `perspective.subjectClassesOf` lists the classes a URI conforms to. An **abstract class** (for example the built-ins `ad4m://TextContent` and `ad4m://Mentioning`) reads several concrete classes. A write through it goes to the instance's own classes; creating one is refused.
 
