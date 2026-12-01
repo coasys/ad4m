@@ -160,6 +160,7 @@ describe("Mounts across two executors [holochain]", function () {
     const mount = (await bobPerspective.mounts()).find(
       (entry) => entry.purpose === "test",
     )!;
+    expect(mount.mirrors).to.equal(true);
     expect(mount.classes).to.deep.equal([thingClass]);
     expect(mount.author).to.equal((await alice.client.agent.me()).did);
     const result = await bobPerspective.modelQuery(thingClass, "{}");
@@ -235,6 +236,11 @@ describe("Mounts across two executors [holochain]", function () {
       await perspective.mount(fileLanguage, "file-storage"),
       "step 3: mount file-storage",
     ).to.equal(true);
+    const binding = (await perspective.mounts()).find(
+      (mount) => mount.purpose === "file-storage",
+    )!;
+    expect(binding.mirrors).to.equal(false);
+    expect(binding.classes).to.deep.equal([]);
     await MountedFileDocument.register(perspective);
     const file = {
       name: "mount-round-trip.txt",
@@ -264,6 +270,11 @@ describe("Mounts across two executors [holochain]", function () {
       [bob.client, replica.uuid],
     );
     await waitForMount(replica, "file-storage", fileLanguage);
+    const replicatedBinding = (await replica.mounts()).find(
+      (mount) => mount.purpose === "file-storage",
+    )!;
+    expect(replicatedBinding.mirrors).to.equal(false);
+    expect(replicatedBinding.classes).to.deep.equal([]);
     // Exchange again after activation has created the file-storage cell.
     await context.makeAllNodesKnown();
     await pollUntil(
