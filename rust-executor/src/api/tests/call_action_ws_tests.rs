@@ -392,7 +392,7 @@ async fn m1b_conflict_after_a_call_is_not_safe_to_repeat() {
         "action":"setSingleTarget", "source":"this", "predicate":"mounttest://done", "target":"value"
     }]);
     let p = mount_thing_perspective(&shape.to_string()).await;
-    let mut perspective = crate::perspectives::get_perspective(&p.0).unwrap();
+    let perspective = crate::perspectives::get_perspective(&p.0).unwrap();
     let mut other = perspective.clone();
     let minted = format!("{lang}://t1");
     let conflicting = minted.clone();
@@ -576,4 +576,68 @@ async fn m1b_required_call_collection_allows_replacement() {
         calls[2]["params"]["children"],
         json!(["test://replacement"])
     );
+}
+
+#[tokio::test]
+async fn m1b_invalid_parent_precedes_constructor_call() {
+    let lang = load_mount_test_language().await;
+    let p = mount_thing_perspective(&mount_thing_shape(&lang).await).await;
+    let err = call("perspective.mutate", json!({"uuid":p.0,"ops":[{"op":"create","class":"MountThing","values":{"title":"child"},"parent":{"id":"test://missing","relation":"unknown","model":"MountThing"}}]})).await.unwrap_err();
+    assert!(err.1.contains("unknown"), "{err:?}");
+    assert_eq!(call_count(&lang).await, 0);
+}
+
+#[tokio::test]
+async fn m1b_malformed_adder_precedes_remover_call() {
+    let (lang, p, id) = m1b_collection_fixture(false).await;
+    let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
+    shape["properties"][4]["remover"] = shape["properties"][1]["setter"].clone();
+    shape["properties"][4]["adder"] = json!([
+        {"action":"call","source":"this","predicate":"update","target":"{}"},
+        {"action":"addLink","source":"this","predicate":"mounttest://child","target":"value"}
+    ]);
+    crate::perspectives::get_perspective(&p.0)
+        .unwrap()
+        .register_shape_json(
+            &shape.to_string(),
+            &crate::agent::AgentContext::main_agent(),
+        )
+        .await
+        .unwrap();
+    let err = call("perspective.mutate", json!({"uuid":p.0,"ops":[{"op":"update","class":"MountThing","id":id,"remove":{"children":["test://sole"]},"add":{"children":["test://replacement"]}}]})).await.unwrap_err();
+    assert!(err.1.contains("mixes call and link"), "{err:?}");
+    assert_eq!(call_count(&lang).await, 1);
+}
+
+#[tokio::test]
+async fn m1b_required_call_collection_refuses_an_unmirrored_record() {
+    let lang = load_mount_test_language().await;
+    let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
+    shape["properties"][4]["min_count"] = json!(1);
+    shape["properties"][4]["adder"] = shape["properties"][1]["setter"].clone();
+    shape["properties"][4]["remover"] = shape["properties"][1]["setter"].clone();
+    let p = mount_thing_perspective(&shape.to_string()).await;
+    let err = call("perspective.mutate", json!({"uuid":p.0,"ops":[
+        {"op":"create","class":"MountThing","id":"test://temporary","values":{"title":"new","children":["test://sole"]}},
+        {"op":"update","class":"MountThing","id":"test://temporary","remove":{"children":["test://sole"]},"add":{"children":["test://replacement"]}}
+    ]})).await.unwrap_err();
+    assert!(err.1.contains("authoritative membership"), "{err:?}");
+    assert!(err.1.contains("not safe to repeat"), "{err:?}");
+    assert_eq!(call_count(&lang).await, 1);
+}
+
+#[tokio::test]
+async fn m1b_alias_rewrites_incremental_collection_members() {
+    let (lang, _result, _calls, p) = m1b_alias_result(json!({"op":"update","class":"MountThing","id":"test://temporary","add":{"children":["test://temporary"]}})).await;
+    let links = crate::perspectives::get_perspective(&p.0)
+        .unwrap()
+        .get_links(&crate::types::LinkQuery {
+            source: Some(format!("{lang}://t1")),
+            predicate: Some("mounttest://child".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].data.target, format!("{lang}://t1"));
 }
