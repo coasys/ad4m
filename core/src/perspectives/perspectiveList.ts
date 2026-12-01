@@ -18,7 +18,7 @@ export function perspectiveList(apiClient: ApiClient): Entry<PerspectiveHandle[]
             apiClient.mirror.retain(list.map((h) => h.uuid))
             return list
         },
-        revive: (stored) => stored.map(PerspectiveHandle.fromWire),
+        fromJSON: (stored) => stored.map(PerspectiveHandle.fromWire),
         on: {
             'perspective-added': ({ perspective }, entry) => keep(entry, PerspectiveHandle.fromWire(perspective)),
             'perspective-updated': ({ perspective }, entry) => keep(entry, PerspectiveHandle.fromWire(perspective)),

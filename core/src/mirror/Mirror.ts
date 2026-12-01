@@ -14,7 +14,7 @@ export interface EntrySpec<T> {
     method: string
     load: () => Promise<T>
     /** Rebuilds the value from its stored copy, which is plain JSON; without it the JSON is the value. */
-    revive?: (stored: any) => T
+    fromJSON?: (stored: any) => T
     /**
      * The events that keep the entry fresh. The mirror registers each once, when it creates
      * the entry; the handler gets the entry to push into or invalidate.
@@ -126,7 +126,7 @@ export class Mirror {
         const key = spec.method
         let entry = this.#entries.get(key)
         if (!entry) {
-            const copy = this.#persisted.entry<T>(spec.method, () => created.watched, spec.revive ?? ((stored) => stored))
+            const copy = this.#persisted.entry<T>(spec.method, () => created.watched, spec.fromJSON ?? ((stored) => stored))
             const created: Entry<T> = new Entry<T>(spec.load, copy)
             entry = created as Entry<unknown>
             this.#entries.set(key, entry)

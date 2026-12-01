@@ -135,14 +135,14 @@ export class Persisted {
         }
     }
 
-    /** The copy of the entry of one RPC method; `revive` rebuilds the value from plain JSON. */
-    entry<T>(method: string, watched: () => boolean, revive: (stored: any) => T): StoredCopy<T> | undefined {
+    /** The copy of the entry of one RPC method; `fromJSON` makes the value from its parsed JSON. */
+    entry<T>(method: string, watched: () => boolean, fromJSON: (stored: any) => T): StoredCopy<T> | undefined {
         const stores = this.#stores
         if (!stores) return undefined
-        if (method !== IDENTITY) return this.#copy(stores.entries, () => this.#under(method), watched, revive)
+        if (method !== IDENTITY) return this.#copy(stores.entries, () => this.#under(method), watched, fromJSON)
         // The status is kept whether or not it is watched, and never evicted: it names the DID
         // of every other key. One with no DID names nobody.
-        const copy = this.#copy(stores.entries, async () => this.#identityKey(), () => true, revive)
+        const copy = this.#copy(stores.entries, async () => this.#identityKey(), () => true, fromJSON)
         const keep = (value: T) => {
             if (!(value as { did?: string }).did) return copy.drop()
             // Asked before the entry shows this status.
@@ -185,13 +185,13 @@ export class Persisted {
         void this.#send(Promise.resolve(this.#identityKey()), (key) => stores.entries.delete(key))
     }
 
-    #copy<T>(store: Store, key: () => Promise<string | null>, watched: () => boolean, revive: (stored: any) => T): StoredCopy<T> {
+    #copy<T>(store: Store, key: () => Promise<string | null>, watched: () => boolean, fromJSON: (stored: any) => T): StoredCopy<T> {
         return {
             load: async () => {
                 if (this.#refused) return undefined
                 try {
                     const record = await this.#send(key(), (k) => store.get(k, watched))
-                    return record && !this.#refused ? revive(JSON.parse(record.value)) : undefined
+                    return record && !this.#refused ? fromJSON(JSON.parse(record.value)) : undefined
                 } catch {
                     // A record this version cannot read is none.
                     return undefined

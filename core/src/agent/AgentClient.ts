@@ -97,7 +97,7 @@ export class AgentClient {
     this.#me ??= this.#apiClient.mirror.entry<Agent>({
       method: 'agent.get',
       load: async () => toAgent(await this.#apiClient.call('agent.get', {})) as Agent,
-      revive: (stored) => Agent.fromWire(stored),
+      fromJSON: (stored) => Agent.fromWire(stored),
       on: {
         // The identity the device key speaks for is in the status too: when it moved (a revocation), the held one is old.
         // With none held, a first read may be on its way: invalidating drops that answer (used once, not kept).
@@ -405,7 +405,7 @@ export class AgentClient {
           !!info.freeAccess,
         );
       },
-      revive: (stored: HostingUserInfo) =>
+      fromJSON: (stored: HostingUserInfo) =>
         new HostingUserInfo(stored.email, stored.remainingCredits, stored.hotWalletAddress, stored.freeAccess),
       // An operator's client hears the events of every user, so only an event for the user
       // this entry holds replaces it; any other event says the entry may be old.
