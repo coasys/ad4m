@@ -543,9 +543,12 @@ async fn m1b_collection_fixture(required: bool) -> (String, Registered, String) 
 /// Exercise preflight against the unsigned links the mount engine actually writes.
 async fn m2b_mounted_collection() -> (String, Registered, String) {
     let lang = load_mount_test_language().await;
-    let p = mount_thing_perspective(&mount_thing_shape(&lang).await).await;
-    let mut perspective = crate::perspectives::get_perspective(&p.0).unwrap();
+    let (mut perspective, _, _) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
     perspective.mount(&lang).await.unwrap();
+    let uuid = perspective.persisted.load().uuid.clone();
+    crate::perspectives::register_perspective(uuid.clone(), perspective.clone());
+    let p = Registered(uuid);
     let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
     shape["properties"][4]["min_count"] = json!(1);
     shape["properties"][4]["setter"] = shape["properties"][1]["setter"].clone();
