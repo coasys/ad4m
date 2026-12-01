@@ -115,8 +115,6 @@ pub struct MountInfo {
     pub shapes_version: Option<String>,
     /// The observed language version differs from the entry's shapesVersion.
     pub shapes_behind: bool,
-    /// This executor activated record mirroring for the language.
-    pub mirrors: bool,
     /// Target class IRIs the purpose holds.
     pub classes: Vec<String>,
     pub phase: MountState,

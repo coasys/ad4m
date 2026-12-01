@@ -670,7 +670,7 @@ export class PerspectiveProxy {
      * When both `mountShapes()` and `mountSnapshot()` exist, the executor keeps the
      * records in step as local links — model queries, SPARQL and
      * subscriptions then see them like any other instances.
-     * Expression-only bindings have no mirror (`mirrors: false`).
+     * Expression-only bindings are listed by `mounts()` with empty `classes`.
      * Missing or empty record authors fall back to the language address;
      * missing or empty timestamps fall back to the mirror write time.
      *

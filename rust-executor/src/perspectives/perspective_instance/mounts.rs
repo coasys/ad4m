@@ -1671,7 +1671,6 @@ impl PerspectiveInstance {
                         shapes_behind: self
                             .mount_shapes_behind(language, e.entry.shapes_version.as_deref())
                             .await,
-                        mirrors: self.mount_lifecycles.lock(language).await.mirrors,
                         classes: e.entry.classes.clone(),
                         phase,
                         author: e.author.clone(),
@@ -1690,7 +1689,6 @@ impl PerspectiveInstance {
                     shapes_behind: self
                         .mount_shapes_behind(language, refused.entry.shapes_version.as_deref())
                         .await,
-                    mirrors: false,
                     classes: refused.entry.classes.clone(),
                     phase: MountState::Refused {
                         reason: why.to_string(),
