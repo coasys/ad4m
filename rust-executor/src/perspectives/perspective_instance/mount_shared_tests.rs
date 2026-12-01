@@ -892,3 +892,6 @@ async fn mount_h2_requires_shared_and_verified_through_storage() {
         vec!["signed-shared"]
     );
 }
+
+#[path = "mount_revision_tests.rs"]
+mod revision_tests;
