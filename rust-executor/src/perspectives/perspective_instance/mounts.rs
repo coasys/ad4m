@@ -438,8 +438,8 @@ impl PerspectiveInstance {
     }
 
     /// Unmount `lang` as this perspective's owner: see
-    /// [`Self::unmount_purpose_by`]. Refused for a language no purpose in
-    /// force mounts.
+    /// [`Self::unmount_purpose_by`]. With no entry in force, retries local
+    /// mirror cleanup under the same owner check.
     pub async fn unmount(&mut self, lang_address: &str) -> Result<(), AnyError> {
         let owner = self.mount_owner().await?;
         self.unmount_by(lang_address, &owner).await
