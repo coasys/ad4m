@@ -137,6 +137,18 @@ async fn a_mount_needs_the_caller_to_be_an_owner() {
         perspective.persisted.update(|h| h.add_owner(owner)).await;
     }
     let params = json!({ "uuid": shared.0, "languageAddress": lang, "purpose": "things" });
+    let error = call_as(as_alice(), "perspective.mount", params.clone())
+        .await
+        .unwrap_err();
+    assert!(error.1.contains("per-user"), "{error:?}");
+    assert!(perspective.mounts().await.unwrap().is_empty());
+    crate::languages::mount_tests::interact(
+        &format!("{lang}://project"),
+        "setSharedDataset",
+        json!({"shared": true}),
+    )
+    .await
+    .unwrap();
     call_as(as_alice(), "perspective.mount", params)
         .await
         .unwrap();
