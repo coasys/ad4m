@@ -247,7 +247,10 @@ pub async fn attach_link_language(
     .await;
     if result.is_err() {
         ATTACHED_LINK_LANGUAGES.with(|attached| {
-            let still_mine = attached.borrow().get(uuid).is_some_and(|a| a == link_language);
+            let still_mine = attached
+                .borrow()
+                .get(uuid)
+                .is_some_and(|a| a == link_language);
             if still_mine {
                 attached.borrow_mut().remove(uuid);
             }

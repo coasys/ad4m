@@ -18,7 +18,9 @@ use rust_executor::languages::capability::Capability;
 use rust_executor::perspectives;
 use rust_executor::perspectives::perspective_instance::PerspectiveInstance;
 use rust_executor::rt;
-use rust_executor::types::{Link, LinkStatus, PerspectiveDiff, PerspectiveHandle, PerspectiveState};
+use rust_executor::types::{
+    Link, LinkStatus, PerspectiveDiff, PerspectiveHandle, PerspectiveState,
+};
 use rust_executor::web::boot;
 use serde_json::{json, Value as JsonValue};
 use wasm_bindgen::prelude::*;
