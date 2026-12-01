@@ -540,6 +540,69 @@ async fn m1b_collection_fixture(required: bool) -> (String, Registered, String) 
     (lang, p, id)
 }
 
+/// Exercise preflight against the unsigned links the mount engine actually writes.
+async fn m2b_mounted_collection() -> (String, Registered, String) {
+    let lang = load_mount_test_language().await;
+    let p = mount_thing_perspective(&mount_thing_shape(&lang).await).await;
+    let mut perspective = crate::perspectives::get_perspective(&p.0).unwrap();
+    perspective.mount(&lang).await.unwrap();
+    let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
+    shape["properties"][4]["min_count"] = json!(1);
+    shape["properties"][4]["adder"] = shape["properties"][1]["setter"].clone();
+    shape["properties"][4]["remover"] = shape["properties"][1]["setter"].clone();
+    perspective
+        .register_shape_json(
+            &shape.to_string(),
+            &crate::agent::AgentContext::main_agent(),
+        )
+        .await
+        .unwrap();
+    interact(
+        &format!("{lang}://project"),
+        "outsideChange",
+        json!({"address":"required", "data":{"title":"mounted", "children":["test://sole"]}}),
+    )
+    .await
+    .unwrap();
+    perspective.sync_mount(&lang).await.unwrap();
+    let id = format!("{lang}://required");
+    let links = perspective
+        .get_links(&crate::types::LinkQuery {
+            source: Some(id.clone()),
+            predicate: Some("mounttest://child".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(links.len(), 1);
+    assert_ne!(links[0].proof.valid, Some(true));
+    (lang, p, id)
+}
+
+#[tokio::test]
+async fn m2b_mount_required_collection_allows_replacement() {
+    let (lang, p, id) = m2b_mounted_collection().await;
+    let result = call("perspective.mutate", json!({"uuid":p.0,"ops":[{"op":"update","class":"MountThing","id":id,"remove":{"children":["test://sole"]},"add":{"children":["test://replacement"]}}],"returns":{"kind":"rows"}})).await.unwrap();
+    let calls = interact(&format!("{lang}://project"), "calls", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(calls.as_array().unwrap().len(), 2);
+    assert_eq!(
+        calls[1]["params"]["children"],
+        json!(["test://replacement"])
+    );
+    assert_eq!(result["rows"][0]["children"], json!(["test://replacement"]));
+}
+
+#[tokio::test]
+async fn m2b_mount_required_collection_refuses_emptying_before_call() {
+    let (lang, p, id) = m2b_mounted_collection().await;
+    let err = call("perspective.mutate", json!({"uuid":p.0,"ops":[{"op":"update","class":"MountThing","id":id,"remove":{"children":["test://sole"]}}]})).await.unwrap_err();
+    assert_eq!(err.0, 422, "{err:?}");
+    assert!(err.1.contains("missingRequired"), "{err:?}");
+    assert_eq!(call_count(&lang).await, 0);
+}
+
 #[tokio::test]
 async fn m1b_invalid_add_precedes_any_setter_call() {
     let (lang, p, id) = m1b_collection_fixture(false).await;

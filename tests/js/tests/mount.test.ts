@@ -208,6 +208,42 @@ describe("Mount integration", () => {
       }
     });
 
+    it("preflights required call collections using unsigned mounted members", async () => {
+      const perspective = await ad4m.perspective.add("mounted required collection");
+      const id = `${language}://required`;
+      try {
+        await interact("outsideChange", {address: "required", data: {title: "required", children: ["test://sole"]}});
+        await perspective.mount(language);
+        const [{shape}] = await perspective.shapes(["mounttest://MountThing"]);
+        const children = shape.properties.find(p => p.name === "children")!;
+        const setter = shape.properties.find(p => p.name === "title")!.setter;
+        children.minCount = 1;
+        children.adder = setter;
+        children.remover = setter;
+        await perspective.registerShapes([shape]);
+        const links = await perspective.get({source: id, predicate: "mounttest://child", includeUnverified: true});
+        expect(links).to.have.length(1);
+        expect(links[0].proof.valid).not.to.equal(true);
+        const before = JSON.parse((await interact("calls", {}))!);
+        let error: unknown;
+        try {
+          await perspective.mutate([{op: "update", class: "mounttest://MountThing", id, remove: {children: ["test://sole"]}}]);
+        } catch (e) { error = e; }
+        expect(String(error)).to.contain("missingRequired");
+        expect(JSON.parse((await interact("calls", {}))!)).to.deep.equal(before);
+        const result = await perspective.mutate([{
+          op: "update", class: "mounttest://MountThing", id,
+          remove: {children: ["test://sole"]}, add: {children: ["test://replacement"]},
+        }], {returns: {kind: "rows"}});
+        expect(result.rows![0]!.children).to.deep.equal(["test://replacement"]);
+        const signed = await perspective.modelQuery("mounttest://MountThing", JSON.stringify({where: {id}, verificationPolicy: "signedOnly", includeUnverified: true}));
+        expect(signed.instances).to.have.length(0);
+      } finally {
+        await ad4m.perspective.remove(perspective.uuid);
+        await interact("outsideRemove", {address: "required"});
+      }
+    });
+
     for (const empty of ["author", "timestamp"]) {
       it(`keeps a repeated snapshot address visible with an empty ${empty}`, async () => {
         await interact("setSnapshotFault", {});
