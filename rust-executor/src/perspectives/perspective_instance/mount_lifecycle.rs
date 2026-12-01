@@ -59,6 +59,8 @@ pub(crate) enum MountPhase {
 pub(crate) struct MountSlot {
     pub(crate) phase: MountPhase,
     pub(crate) generation: u64,
+    /// Entry authorising activation; None only during a local mount's preparation.
+    pub(crate) entry_revision: Option<String>,
     /// The sequence number of the last applied snapshot.
     last_snapshot: u64,
     /// Per record address, the sequence number of the delta that last
@@ -157,6 +159,7 @@ impl MountLifecycles {
                 Arc::new(AsyncMutex::new(MountSlot {
                     phase: MountPhase::Inactive,
                     generation: 0,
+                    entry_revision: None,
                     last_snapshot: 0,
                     seen: HashMap::new(),
                     note: None,
@@ -193,6 +196,7 @@ impl MountLifecycles {
     /// Move `slot` to `phase` under a new generation; returns it.
     pub(crate) fn enter(&self, slot: &mut MountSlot, phase: MountPhase) -> u64 {
         slot.phase = phase;
+        slot.entry_revision = None;
         slot.note = None;
         slot.queued.clear();
         slot.queue_overflowed = false;

@@ -241,7 +241,8 @@ impl PurposeInForce {
     }
 }
 
-/// The mounts in force, by purpose (design §2.3). `entries` are the
+/// The single decision point for which mount entry is in force. Governance will
+/// replace this body with a chain-head read. `entries` are the
 /// entries that count (H2); `now` is the local clock.
 ///
 /// The log is replayed oldest first (timestamp, then link hash), so the

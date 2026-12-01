@@ -855,19 +855,11 @@ impl PerspectiveInstance {
                 desired.insert(lang.to_string(), entry.clone());
             }
         }
-        for (lang, entry) in &desired {
-            if self.is_teardown.load(Ordering::Acquire) {
-                return;
-            }
-            self.activate(lang, entry).await;
-        }
-
         let mut owning: BTreeSet<String> = self
             .mount_lifecycles
             .phases()
             .await
             .into_iter()
-            .filter(|(_, phase)| *phase == MountPhase::Active)
             .map(|(lang, _)| lang)
             .collect();
         match self.sparql_store.mounted_languages() {
@@ -878,15 +870,19 @@ impl PerspectiveInstance {
             ),
         }
         for lang in owning {
-            if desired.contains_key(&lang) {
-                continue;
-            }
-            if let Err(e) = self.deactivate_unless_mounting(&lang).await {
+            if let Err(e) = self.deactivate_if_obsolete(&lang).await {
                 log::warn!(
                     "perspective {}: removing the mirror of {lang} failed (retried next tick): {e}",
                     self.uuid
                 );
             }
+        }
+        // Retire obsolete mirrors before a replacement's language read can wait.
+        for (lang, entry) in &desired {
+            if self.is_teardown.load(Ordering::Acquire) {
+                return;
+            }
+            self.activate(lang, entry).await;
         }
     }
 
@@ -895,7 +891,9 @@ impl PerspectiveInstance {
     async fn activate(&mut self, lang_address: &str, entry: &EntryLink) {
         let generation = {
             let mut slot = self.mount_lifecycles.lock(lang_address).await;
-            if slot.phase != MountPhase::Inactive {
+            if slot.phase != MountPhase::Inactive
+                || !self.mount_entry_is_current(entry).await.unwrap_or(false)
+            {
                 return;
             }
             match &slot.note {
@@ -907,7 +905,9 @@ impl PerspectiveInstance {
                 Some((MountState::Refused { .. }, hash)) if *hash == entry.hash => return,
                 _ => {}
             }
-            self.mount_lifecycles.enter(&mut slot, MountPhase::Mounting)
+            let generation = self.mount_lifecycles.enter(&mut slot, MountPhase::Mounting);
+            slot.entry_revision = Some(entry.hash.clone());
+            generation
         };
         register_mount(lang_address, &self.uuid);
         if let Err(state) = self.activate_as(lang_address, entry, generation).await {
@@ -992,10 +992,30 @@ impl PerspectiveInstance {
             // Unmounted meanwhile: that wins.
             return Ok(());
         }
+        if !self
+            .mount_entry_is_current(entry)
+            .await
+            .map_err(|e| waiting(e.to_string()))?
+        {
+            return Err(waiting("mount entry changed during activation".into()));
+        }
         let needs_sync = self
             .write_first_snapshot(lang_address, &mut slot, &snapshot.entries, seq)
             .await
             .map_err(|e| waiting(format!("writing the mirror failed: {e}")))?;
+        // Mirror writes await event delivery; intent may change during those awaits too.
+        if !self
+            .mount_entry_is_current(entry)
+            .await
+            .map_err(|e| waiting(e.to_string()))?
+        {
+            self.mount_lifecycles.enter(&mut slot, MountPhase::Inactive);
+            unregister_mount(lang_address, &self.uuid);
+            self.remove_written_under(lang_address)
+                .await
+                .map_err(|e| waiting(e.to_string()))?;
+            return Ok(());
+        }
         drop(slot);
         if needs_sync {
             if let Err(e) = self.sync_mount(lang_address).await {
@@ -1018,16 +1038,28 @@ impl PerspectiveInstance {
         self.remove_written_under(lang_address).await
     }
 
-    /// [`Self::deactivate`] for reconcile: a mount in progress has not
-    /// written its entry yet, so it is left alone.
-    async fn deactivate_unless_mounting(&mut self, lang_address: &str) -> Result<(), AnyError> {
+    /// Re-check intent under the apply lock before cleanup. Only unpublished local
+    /// preparation has no entry revision and is left for its own lifecycle to finish.
+    async fn deactivate_if_obsolete(&mut self, lang_address: &str) -> Result<(), AnyError> {
+        let mut slot = self.mount_lifecycles.lock(lang_address).await;
+        if (slot.phase == MountPhase::Mounting && slot.entry_revision.is_none())
+            || self.purpose_of(lang_address).await?.is_some()
         {
-            let slot = self.mount_lifecycles.lock(lang_address).await;
-            if slot.phase == MountPhase::Mounting {
-                return Ok(());
-            }
+            return Ok(());
         }
-        self.deactivate(lang_address).await
+        self.mount_lifecycles.enter(&mut slot, MountPhase::Inactive);
+        unregister_mount(lang_address, &self.uuid);
+        self.remove_written_under(lang_address).await
+    }
+
+    /// Revision check against the single decision point, never a second log rule.
+    async fn mount_entry_is_current(&self, entry: &EntryLink) -> Result<bool, AnyError> {
+        Ok(self
+            .purposes_in_force()
+            .await?
+            .get(&entry.entry.purpose)
+            .and_then(|p| p.entry.as_ref())
+            .is_some_and(|current| current.hash == entry.hash))
     }
 
     /// Ask the resync loop for a reconcile now (a remote diff brought a
