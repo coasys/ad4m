@@ -666,10 +666,11 @@ export class PerspectiveProxy {
     }
 
     /**
-     * Mount a language into this perspective: the executor installs the
-     * language's `mountShapes()`, reads `mountSnapshot()`, and keeps the
+     * Bind a purpose to a language, installing it under the language trust rule.
+     * When both `mountShapes()` and `mountSnapshot()` exist, the executor keeps the
      * records in step as local links — model queries, SPARQL and
      * subscriptions then see them like any other instances.
+     * Expression-only bindings have no mirror (`mirrors: false`).
      * Missing or empty record authors fall back to the language address;
      * missing or empty timestamps fall back to the mirror write time.
      *
@@ -696,6 +697,7 @@ export class PerspectiveProxy {
 
     /**
      * Re-read the mounted language's snapshot and apply the diff.
+     * Expression-only bindings return an empty report.
      * Returns how many links the sync added and removed. Duplicate owned
      * triples keep the oldest copy, then the least author and reifier on ties.
      */

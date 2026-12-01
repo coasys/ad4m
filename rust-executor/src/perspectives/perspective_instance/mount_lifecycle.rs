@@ -62,6 +62,8 @@ pub(crate) struct MountSlot {
     /// Entry authorising activation; None only during a local mount's preparation.
     pub(crate) entry_revision: Option<String>,
     pub(crate) observed_shapes_version: Option<String>,
+    /// Whether this activation mirrors records, rather than only binding a language.
+    pub(crate) mirrors: bool,
     /// The sequence number of the last applied snapshot.
     last_snapshot: u64,
     /// Per record address, the sequence number of the delta that last
@@ -91,7 +93,7 @@ pub(crate) const MAX_QUEUED_DELTAS: usize = 256;
 impl MountSlot {
     /// Whether a run that started at `generation` may still apply.
     pub(crate) fn is_current(&self, generation: u64) -> bool {
-        self.phase == MountPhase::Active && self.generation == generation
+        self.phase == MountPhase::Active && self.mirrors && self.generation == generation
     }
 
     /// Whether a delta taken at `seq` is newer than what `address` holds.
@@ -167,6 +169,7 @@ impl MountLifecycles {
                     generation: 0,
                     entry_revision: None,
                     observed_shapes_version: None,
+                    mirrors: false,
                     last_snapshot: 0,
                     seen: HashMap::new(),
                     note: None,
@@ -216,6 +219,7 @@ impl MountLifecycles {
     /// Move `slot` to `phase` under a new generation; returns it.
     pub(crate) fn enter(&self, slot: &mut MountSlot, phase: MountPhase) -> u64 {
         slot.phase = phase;
+        slot.mirrors = false;
         slot.entry_revision = None;
         slot.note = None;
         slot.queued.clear();
@@ -231,7 +235,7 @@ impl MountLifecycles {
     /// The generation of `lang`'s mount when it is active.
     pub(crate) async fn active_generation(&self, lang: &str) -> Option<u64> {
         let slot = self.lock(lang).await;
-        (slot.phase == MountPhase::Active).then_some(slot.generation)
+        (slot.phase == MountPhase::Active && slot.mirrors).then_some(slot.generation)
     }
 
     /// `lang`'s apply lock if its mount is still the one a run started

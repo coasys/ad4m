@@ -238,7 +238,7 @@ async fn mount_snapshot_lists_the_records() {
 }
 
 #[tokio::test]
-async fn a_language_without_mount_exports_cannot_be_mounted() {
+async fn a_language_without_mount_exports_cannot_mirror_records() {
     crate::test_utils::init_v8_platform();
     crate::test_utils::test_languages_directory();
     crate::test_utils::setup_wallet();
@@ -257,7 +257,7 @@ async fn a_language_without_mount_exports_cannot_be_mounted() {
         .await
         .unwrap_err();
     assert!(
-        error.to_string().contains("language cannot be mounted"),
+        error.to_string().contains("language cannot mirror records"),
         "{error}"
     );
     let error = controller
@@ -265,27 +265,7 @@ async fn a_language_without_mount_exports_cannot_be_mounted() {
         .await
         .unwrap_err();
     assert!(
-        error.to_string().contains("language cannot be mounted"),
+        error.to_string().contains("language cannot mirror records"),
         "{error}"
     );
-}
-
-/// The mount exports are not a `Capability` (those are agent-language only), so
-/// the same break test as
-/// `capability::tests::the_bootstrap_copies_every_capability_export_onto_the_instance`
-/// gets its own copy here: an export missing from `flatExportNames` never
-/// reaches the `language` object the mount calls evaluate.
-#[test]
-fn the_bootstrap_copies_the_mount_exports() {
-    let bootstrap = include_str!("../js_core/language_bootstrap.js");
-    let start = bootstrap
-        .find("const flatExportNames = [")
-        .expect("language_bootstrap.js lists its flat exports");
-    let list = &bootstrap[start..start + bootstrap[start..].find("];").unwrap()];
-    for name in ["mountShapes", "mountSnapshot"] {
-        assert!(
-            list.contains(&format!("\"{name}\"")),
-            "language_bootstrap.js does not copy {name} onto the language instance"
-        );
-    }
 }

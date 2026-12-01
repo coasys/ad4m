@@ -18,6 +18,10 @@ language: string, shapesVersion?: string | null,
  */
 shapesBehind: boolean, 
 /**
+ * This executor activated record mirroring for the language.
+ */
+mirrors: boolean, 
+/**
  * Target class IRIs the purpose holds.
  */
 classes: Array<string>, phase: MountState, 

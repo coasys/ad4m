@@ -88,7 +88,7 @@ pub struct MountDelta {
 pub enum MountState {
     /// The mount is reading its first snapshot.
     Mounting,
-    /// The mirror is live.
+    /// The binding is active; records are mirrored only when supported.
     Active,
     /// Not active yet; retried every tick (language not loaded yet, shapes
     /// not arrived yet, a read timed out).
@@ -115,6 +115,8 @@ pub struct MountInfo {
     pub shapes_version: Option<String>,
     /// The observed language version differs from the entry's shapesVersion.
     pub shapes_behind: bool,
+    /// This executor activated record mirroring for the language.
+    pub mirrors: bool,
     /// Target class IRIs the purpose holds.
     pub classes: Vec<String>,
     pub phase: MountState,

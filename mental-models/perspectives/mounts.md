@@ -1,6 +1,6 @@
 # Mounts
 
-A **mount entry** is a signed Shared link that binds a **purpose** to a language and its subject classes. Each executor reads the language's records into a local **mirror**.
+A **mount entry** is a signed Shared link that binds a **purpose** to any language, including expression-only languages such as file storage. A language exporting both `mountShapes` and `mountSnapshot` also brings subject classes and a local **mirror**.
 
 **Why:** The neighbourhood shares the language choice and shapes through its link language. The mounted language carries its own records, so the mirror does not duplicate that sync path.
 
@@ -9,20 +9,22 @@ A **mount entry** is a signed Shared link that binds a **purpose** to a language
 <details><summary>How it works</summary>
 
 ```text
-owner -> Shared entry + shapes -> neighbourhood members
-                  |                       |
-             mounts_in_force         mounts_in_force
-                  |                       |
-              reconcile               reconcile
-                  |                       |
-            language records        language records
-                  |                       |
-             Local mirror            Local mirror
+owner -> Shared entry (+ shapes) -> neighbourhood members
+                                        |
+                                  mounts_in_force
+                                        |
+                                    reconcile
+                                        |
+                                installed language
+                                  /           \
+                           purpose use     both exports
+                                                |
+                                           Local mirror
 ```
 
-1. An owner mounts a language in a purpose. The entry and shapes are signed by that owner in one diff. `entry_counts` admits only Shared entries with a verified proof.
+1. An owner mounts a language in a purpose. The entry and any shapes are signed by that owner in one diff. `purpose:<name>` in `resolveLanguage` chooses its language for property writes; stored expression URLs select the language for reads. `entry_counts` admits only Shared entries with a verified proof.
 2. `mounts_in_force` is the only decision point for which entry is in force. It replays entries by timestamp and hash, ignores entries too far in the future, and keeps a class with the first purpose holding it. An entry with no language empties the purpose.
-3. Reconcile deactivates obsolete mounts before activating replacements under the language trust rule. Activation rechecks the entry revision around mirror writes. `shapesBehind` reports a difference between the observed language version and the entry's version; an owner adopts new shapes by mounting again.
+3. Reconcile deactivates obsolete mounts before activating replacements under the language trust rule. Activation rechecks the entry revision around mirror writes. Without both exports, the binding is Active with `mirrors: false`, no shapes, class claims or ledger; resync, deltas and unmount do no mirror work. `shapesBehind` reports a difference between the observed language version and the entry's version; an owner adopts new shapes by mounting again.
 4. Records carry their language-provided author and time into unsigned Local links. The private store mark identifies the mirror. [Model queries](querying/model-queries.md) show it; signed-only flow evidence excludes it. Updates compare properties and effective provenance.
 5. A mount has a single owner. A second local owner's join is refused while the perspective has a mount binding in force, local mount work, or marked mirror data; a perspective with several owners cannot mount a language. Reads run as the owner; writes run as the caller. Template data is public metadata; per-user credentials belong in local language settings.
 
