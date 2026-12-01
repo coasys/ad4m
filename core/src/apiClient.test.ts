@@ -915,6 +915,29 @@ describe('ApiClient urgent pending-request probe', () => {
         await expect(read).resolves.toEqual(['p'])
     })
 
+    it('probes the successor for an urgent read handed to it when the superseded socket closes after the successor opened', async () => {
+        client.setToken('a')
+        open()
+        socket(0).open()
+        const read = call<string[]>('perspective.all', {}, { timeoutMs: 120_000, urgent: true })
+        await jest.advanceTimersByTimeAsync(0)
+        client.setToken('b')
+        client.setToken('a')
+        await jest.advanceTimersByTimeAsync(0)
+        const successor = TestSocket.instances.length - 1
+        expect(successor).toBeGreaterThan(0)
+        socket(successor).open()
+        // The read still belongs to the first socket: the successor's opening scan skipped it.
+        await jest.advanceTimersByTimeAsync(0)
+        socket(0).drop()
+        await jest.advanceTimersByTimeAsync(0)
+        expect(socket(successor).sent.map(m => m.type)).toContain('perspective.all')
+        // The successor stays silent: the retry is probed after the urgent 1 s, not left to
+        // the periodic ping or the request timeout.
+        await jest.advanceTimersByTimeAsync(1_000)
+        expect(pings(successor)).toBe(1)
+    })
+
     it('never probes an urgent request on a socket that keeps delivering: each frame proves it', async () => {
         open()
         socket(0).open()

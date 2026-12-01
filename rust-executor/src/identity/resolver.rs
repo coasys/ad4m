@@ -848,6 +848,9 @@ pub struct SessionKey {
     pub bot: bool,
     /// The trusted seq the verdict was read at.
     pub head_seq: u64,
+    /// When (Unix seconds) the store last answered this log: the last successful check, which
+    /// a verdict read from the cache keeps. 0 when this run never read the store.
+    pub checked_at: u64,
 }
 
 impl SessionKey {
@@ -878,6 +881,7 @@ pub fn session_key_in(
     trusted: u64,
     key: &str,
     now: u64,
+    checked_at: u64,
 ) -> Result<SessionKey, SessionKeyError> {
     let id = device_key_id(state, key).ok_or(SessionKeyError::NotListed)?;
     if state.keys.get(&id).is_none_or(|r| r.added > trusted) {
@@ -889,6 +893,7 @@ pub fn session_key_in(
         bot: state.bot_scope_at(&id, trusted).is_some(),
         key_id: id,
         head_seq: trusted,
+        checked_at,
     })
 }
 
@@ -1398,7 +1403,14 @@ impl Resolver {
                 return Err(SessionKeyError::StoreUnavailable);
             }
         };
-        session_key_in(scid, chain.state(), trusted, key, super::service::now())
+        session_key_in(
+            scid,
+            chain.state(),
+            trusted,
+            key,
+            super::service::now(),
+            self.cache.read_ok_at(scid).unwrap_or(0),
+        )
     }
 
     /// Which of the `unknown` signers this pass asks the key index about, at most

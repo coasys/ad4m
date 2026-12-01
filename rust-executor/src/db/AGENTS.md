@@ -16,8 +16,10 @@ with its own `impl Ad4mDb` block. Child modules can use the private `conn` field
 | `tasks.rs` | Owner-scoped reads of the `tasks` table: `get_task_owner`, `get_tasks_owned_by` |
 | `identity.rs` | `operator_record`, `identity_agents`, `identity_joins` (created in `Ad4mDb::new`; its `accept` column, added to an older table on open, holds a claim for `identity.acceptJoin` and marks it cancelled; `add_join` writes a claim's row once and never replaces it, so a repeated claim keeps the decision), read by `identity/`. The operator record functions also take a bare connection for `ad4m-executor init --operator`, which runs before any executor. The key logs and `identity_heads`/`identity_fork_signers` are `identity::cache::KelCache`'s own connection to the same file |
 
-Task CRUD (`add_task`, `get_task`, `get_tasks`, `update_task`, `remove_task`) and every
-migration still live in `db.rs`.
+Task CRUD (`add_task`, `get_task`, `get_tasks`, `update_task`, `remove_task`) still lives in
+`db.rs`, and so do the migrations of the tables it creates. A table module may own the
+migration of its table (`add_key_login_columns` in `db/grants.rs`): look there first for that
+table, and add a new migration in the module that owns the table.
 
 ## Executor code reaches the database through `DbBackend`
 

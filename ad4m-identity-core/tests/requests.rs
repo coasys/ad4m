@@ -79,9 +79,26 @@ fn confirm_revoke_names_distinct_device_keys_valid_at_the_head() {
             "{refused:?}"
         );
     }
-    let many: Vec<String> = (0..=MAX_REVOKE_KEYS).map(|i| format!("d{i}")).collect();
-    let many: Vec<&str> = many.iter().map(String::as_str).collect();
-    assert!(matches!(check(&many), Err(RequestError::Malformed(_))));
+}
+
+#[test]
+fn confirm_revoke_names_at_most_the_cap_of_keys_all_of_them_valid() {
+    let mut log = Log::new();
+    for _ in 1..=MAX_REVOKE_KEYS {
+        log.add(KeyLife::Standing);
+    }
+    // d1 to d33 stand: every id is a valid device key, so only the count can refuse.
+    let (state, head) = (log.chain.state(), log.seq());
+    let ids: Vec<String> = (1..=MAX_REVOKE_KEYS + 1).map(|i| format!("d{i}")).collect();
+    let check = |n: usize| {
+        let ids: Vec<&str> = ids[..n].iter().map(String::as_str).collect();
+        check_post(&post(revoke(&ids), LINK_NOW + 60), state, head, LINK_NOW)
+    };
+    assert_eq!(check(MAX_REVOKE_KEYS), Ok(()));
+    assert!(matches!(
+        check(MAX_REVOKE_KEYS + 1),
+        Err(RequestError::Malformed(_))
+    ));
 }
 
 #[test]

@@ -2541,6 +2541,7 @@ mod event_spec_tests {
             (
                 Topic::LinkTicket,
                 serde_json::to_value(crate::identity::types::LinkTicketEvent {
+                    device: "coasys:device:1:abc".into(),
                     did: "did:scid:coasys:1:Qm".into(),
                     offer_id: "o".into(),
                     match_code: "ABC DEF".into(),

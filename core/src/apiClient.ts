@@ -655,7 +655,12 @@ export class ApiClient {
         // A read the closing socket carried goes out on its successor now, while it
         // is open: `_onOpen` is the only other place unsent calls are flushed, and
         // this socket's successor opened already.
-        if (this._ws?.readyState === 1 /* OPEN */) this._flushCalls(this._ws)
+        if (this._ws?.readyState === 1 /* OPEN */) {
+            this._flushCalls(this._ws)
+            // The successor's opening scan skipped this read: it belonged to the
+            // closing socket then. Probe the successor for it now.
+            this._armPendingProbe()
+        }
     }
 
     /** Every call not yet sent goes out on `ws` (the open socket). */

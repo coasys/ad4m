@@ -140,11 +140,13 @@ implemented: its handler answers "Agent import not yet implemented". The guard t
 the local-only methods "local only". `runtime.setConfig` is not local only as a whole: it refuses each `machine` key to a caller
 off this machine (`config_rpc`). `identity.custodyStatus`, `identity.inboxSealed` (the
 joined inbox still sealed to the custody service's key), the custody key in
-`identity.claimOffer`, `identity.prepareDevice` and `identity.cosignIncept`, and, with the
+`identity.claimOffer` and `identity.prepareDevice` (when they carry a custody key), and, with the
 channel on, `identity.inboxAck` add the
 custody channel's own check (`identity::custody::admit`: the custody credential on a loopback
 listener of an executor started with `--custody-channel`); every other caller, the admin
-credential included, gets 403 `no-custody-channel`. The custody credential is its own
+credential included, gets 403 `no-custody-channel`. `identity.cosignIncept` does not refuse: it
+asks `admit` whether the caller is the custody service. For anyone else the listed `enc` must
+be the wallet's X25519 key, and another one answers 400 `wrong-enc`. The custody credential is its own
 principal (`Principal::Custody`), not an operator: `Session::open` refuses it off a loopback
 listener, it holds no capability, and dispatch (`admit_entry`) lets it reach only the methods
 in `identity::custody::CUSTODY_METHODS` (403 `not-a-custody-call` otherwise), acting as the

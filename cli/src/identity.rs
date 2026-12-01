@@ -256,11 +256,26 @@ struct PreparedDevice {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LinkTicket {
+    /// The device string whose pre-join inbox held the ticket.
+    device: String,
     did: String,
     offer_id: String,
     match_code: String,
     #[serde(default)]
     needs_accept: bool,
+}
+
+/// The `link-ticket` event of the device string `device`; `None` for any other event, among
+/// them the ticket of another preparation (a second `link-code` at the same time).
+fn ticket_of(event: serde_json::Value, device: &str) -> Option<Result<LinkTicket>> {
+    if event["type"] != "link-ticket" {
+        return None;
+    }
+    match serde_json::from_value::<LinkTicket>(event) {
+        Ok(ticket) if ticket.device != device => None,
+        Ok(ticket) => Some(Ok(ticket)),
+        Err(e) => Some(Err(e.into())),
+    }
 }
 
 /// Whether the person's answer to the accept question is yes.
@@ -317,10 +332,12 @@ pub async fn link_code(executor_url: &str, token: &str) -> Result<()> {
     let ticket = tokio::time::timeout(wait, async {
         loop {
             match events.recv().await {
-                Ok(event) if event["type"] == "link-ticket" => {
-                    return serde_json::from_value::<LinkTicket>(event).map_err(Into::into);
+                Ok(event) => {
+                    if let Some(ticket) = ticket_of(event, &prepared.device) {
+                        return ticket;
+                    }
                 }
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                 Err(e) => return Err(anyhow!("the executor closed the connection: {e}")),
             }
         }
@@ -430,6 +447,26 @@ mod tests {
         assert!(lines
             .iter()
             .all(|l| l.chars().count() == lines[0].chars().count()));
+    }
+
+    /// A command acts only on the ticket of its own device string: another preparation's ticket
+    /// and other events are skipped.
+    #[test]
+    fn a_ticket_of_another_device_string_is_skipped() {
+        let ticket = |device: &str| {
+            json!({
+                "type": "link-ticket", "device": device, "did": "did:scid:coasys:1:x",
+                "offerId": "o", "matchCode": "123456", "needsAccept": false
+            })
+        };
+        assert!(ticket_of(ticket("second"), "first").is_none());
+        assert!(ticket_of(json!({ "type": "agent-status" }), "first").is_none());
+        let own = ticket_of(ticket("first"), "first").unwrap().unwrap();
+        assert_eq!((own.device.as_str(), own.offer_id.as_str()), ("first", "o"));
+        // A ticket with no device (an older executor) is an error, not a silent wait.
+        let mut old = ticket("first");
+        old.as_object_mut().unwrap().remove("device");
+        assert!(ticket_of(old, "first").unwrap().is_err());
     }
 
     #[test]
