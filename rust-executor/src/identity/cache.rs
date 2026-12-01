@@ -1551,8 +1551,8 @@ impl KelCache {
         let one_fetch = self.fetch_gate(&scid);
         let gate = one_fetch.gate.as_ref().unwrap();
         let asked = gate.begun.load(Ordering::SeqCst);
-        // The chain and the time of the store read that produced it: a reuse takes the
-        // fetch's own time, never one taken after a wait on the chains lock.
+        // The chain and the time the store answered the read that produced it: a fetch and a
+        // reuse of it both take that time, never one taken after a wait on the chains lock.
         let result = {
             let _one_fetch = gate.one_fetch.lock().await;
             let reused = if gate.succeeded.load(Ordering::SeqCst) > asked {
@@ -1569,8 +1569,7 @@ impl KelCache {
                 Some(found) => Ok(found),
                 None => {
                     let number = gate.begun.fetch_add(1, Ordering::SeqCst) + 1;
-                    self.fetch(backend, &scid).await.map(|chain| {
-                        let at = now();
+                    self.fetch(backend, &scid).await.map(|(chain, at)| {
                         gate.succeeded_at.store(at, Ordering::SeqCst);
                         gate.succeeded.store(number, Ordering::SeqCst);
                         (chain, at)
@@ -1723,17 +1722,21 @@ impl KelCache {
         Ok(events)
     }
 
-    /// The pages of [`KelCache::refresh`], under the identity's gate.
+    /// The pages of [`KelCache::refresh`], under the identity's gate. Answers the chain and
+    /// the time the store answered the page whose head it accepted: taken before the waits on
+    /// the chains lock that follow, so a wait there cannot make the read look newer.
     async fn fetch(
         &self,
         backend: &dyn IdentityBackend,
         scid: &str,
-    ) -> Result<KelChain, CacheError> {
+    ) -> Result<(KelChain, u64), CacheError> {
         let did = ad4m_identity_core::did_of(scid);
         for _ in 0..MAX_PAGES {
             let cached = self.chain(scid).await?;
             let from = cached.as_ref().map_or(0, |c| c.head().seq);
-            let Some(page) = backend.log(&did, from).await? else {
+            let page = backend.log(&did, from).await?;
+            let mut answered = now();
+            let Some(page) = page else {
                 return match cached {
                     // The store answers no log of one it signed a head of: it is behind (a
                     // store restored from a backup older than the log). No event names a rival,
@@ -1762,13 +1765,15 @@ impl KelCache {
                 // recorded as a fork wherever it sits.
                 Err(CacheError::Conflict(_)) if page.head.seq < from => {
                     let events = Self::store_events_to(backend, &did, page.head.seq).await?;
+                    answered = now();
                     self.accept(scid, &page.head, &events).await?
                 }
                 other => other?,
             };
             match reached {
                 Some(head) if head.seq >= page.head.seq => {
-                    return self.chain(scid).await?.ok_or(CacheError::NotFound);
+                    let chain = self.chain(scid).await?.ok_or(CacheError::NotFound)?;
+                    return Ok((chain, answered));
                 }
                 // A page holds at most PAGE events: read on from where it ended.
                 Some(head) if head.seq > from || cached.is_none() => continue,
