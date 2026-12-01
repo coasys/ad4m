@@ -124,13 +124,15 @@ Each of these values has this one getter.
   never kept), `maxAgeMs`, the memory limits and the persistent tier. The limits never
   evict a key a view is subscribed to (its view would go blank): while views hold them,
   watched keys may take a cache past its limits.
-  `mirror.persistent(db, store)` is the IndexedDB tier (Node has none), keyed
+  `mirror.persistent('profiles' | 'expressions')` is the IndexedDB tier (databases
+  `ad4m-agent-cache`, `ad4m-expression-cache`; Node has none), keyed
   `origin|#fingerprint of the token|key` (`Persisted.scope`, as for the copies below: only
   the same token on the same executor reads a record), and `clear()` removes only this
   client's. A profile loaded from the tier is shown `stale` and read again once per session
   (`persistentStale`; the `get()` that finds it resolves with it, and so does the `await`
   of `byDID(did)`); an expression is used as fresh while younger than
-  `persistentMaxAgeMs`. The tier has no bounds, and the records of an old token stay.
+  `persistentMaxAgeMs`. The tier is bounded and a refused token clears it, as for the copies
+  below.
   `markAllStale()` skips caches with `staleOnReconnect: false`.
 - Copies across reloads (`persisted.ts`, `Persisted`). In a browser, the mirror stores in
   IndexedDB a copy of each watched `Entry` value (database `ad4m-mirror-entries`, store
@@ -163,20 +165,27 @@ Each of these values has this one getter.
     key has a view; also a fresh entry value at its next subscribe, and a usable live result
     at its next view. A live result is stored only while it may answer a one-shot read (not
     after an own write until an update arrives, not after a loss until the resync).
-  - Bounds, in characters of JSON. `entries`: 64 records, 4 Mi characters in all, 1 Mi in
-    one. `live`: 200 records, 16 Mi in all, 256 Ki in one. A value over the size of one
-    record is not stored, and its older copy goes. Past the number of records or the total
-    size, the records written longest ago go first, never one this client watches. Each
-    client lists the records once, so what another tab adds later counts from the next
-    session.
+  - Bounds, in characters of JSON, for the copies and the keyed caches' records alike
+    (one `Store` per database, shared by all tokens and origins). `entries`: 64 records,
+    4 Mi characters in all, 1 Mi in one. `live`: 200 records, 16 Mi in all, 256 Ki in one.
+    Profiles: 500 records (more than memory holds), 8 Mi in all, 1 Mi in one (as the own
+    agent in `entries`). Expressions: 200 records (as memory holds), 16 Mi in all, 256 Ki
+    in one. A value over the size of one record is not stored, and its older copy goes.
+    Past the number of records or the total size, the records written longest ago go first,
+    never a copy this client watches. A keyed record is spared by no subscriber: a watched
+    key's value stays in memory, so its record serves only a later session. Records of old
+    tokens and of earlier releases leave by these bounds too (one with no `ts` goes
+    first). Each client lists the records once, at its first change of a store, so what
+    another tab adds later counts from the next session.
   - What drops a copy: `entry.push` and `entry.invalidate` (a new copy follows only from a
     watched value). An own write (`mirror.wrote`), an own `perspective.remove` or a
     `perspective-removed` event drops the live results of the perspective (a client hears the
     event once it has opened a live query or used the list). Each list the `perspective.all`
     entry takes from the executor (a kept answer or a pushed change; not a dropped answer or
     the stored copy) drops the live results of every perspective that is not in it
-    (`mirror.retain`). A refused token removes all its copies, and the client then reads and
-    stores no copy. Each of these touches the records of this client's token only. A loss,
+    (`mirror.retain`). A refused token removes all its copies and its profile and expression
+    records (also those this client never read), and the client then reads and stores
+    none. Each of these touches the records of this client's token only. A loss,
     `lagged` and `closeAll()` keep the copies: only a later fresh value replaces them.
   - A record that cannot be read counts as none. An error of the store is logged
     (`Error in the mirror store:`) and costs only the copy.

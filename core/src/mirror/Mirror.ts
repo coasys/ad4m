@@ -1,10 +1,10 @@
 import { canonical, Entry } from './Entry'
 import type { EventMap, EventName } from '../generated/api/Events'
-import { KeyedCache, type KeyedCacheOptions } from '../cache/KeyedCache'
+import { KeyedCache, type KeyedCacheOptions, type StoredEntry } from '../cache/KeyedCache'
 import type { LiveQuery, LiveSubscription } from '../perspectives/LiveQuery'
 import { SharedLive } from './live'
-import { Persisted } from './persisted'
-import { createPersistentCache, type PersistentCache } from '../cache/PersistentCache'
+import { Persisted, type KeyedStore } from './persisted'
+import type { PersistentCache } from '../cache/PersistentCache'
 
 export type { Live, Snapshot, State, Unsubscribe } from './Entry'
 
@@ -28,7 +28,7 @@ export interface EntrySpec<T> {
  * The values one `ApiClient` read from its executor, one {@link Entry} per data point
  * (keyed by RPC name), plus the live queries and one-shot reads of its perspectives (keyed by
  * perspective uuid, RPC name and canonical params). Two clients share nothing: each owns a mirror.
- * Watched entry values and live results are stored across reloads (see {@link Persisted}).
+ * Watched entry values, live results and keyed values are stored across reloads (see {@link Persisted}).
  */
 export class Mirror {
     #entries = new Map<string, Entry<unknown>>()
@@ -91,20 +91,9 @@ export class Mirror {
         return held.cache as KeyedCache<V>
     }
 
-    /**
-     * A persistent store (IndexedDB in browsers) whose keys start with this client's
-     * {@link Persisted.scope}: another token reads none of its values, and `clear()` removes
-     * only its own. Without an IndexedDB it keeps nothing and reads nothing.
-     */
-    persistent<T>(dbName: string, storeName: string): PersistentCache<T> {
-        const inner = createPersistentCache<T>(dbName, storeName)
-        const scoped = (key: string) => this.#persisted.scope() + key
-        return {
-            get: (key) => inner.get(scoped(key)),
-            put: (key, value) => inner.put(scoped(key), value),
-            delete: (key) => inner.delete(scoped(key)),
-            clear: () => inner.clear(this.#persisted.scope()),
-        }
+    /** The persistent tier (IndexedDB in browsers) of one keyed cache: see {@link Persisted.keyed}. */
+    persistent<V>(name: KeyedStore): PersistentCache<StoredEntry<V>> {
+        return this.#persisted.keyed<V>(name)
     }
 
     /** The entry for this RPC; the first call's `load` stays. */

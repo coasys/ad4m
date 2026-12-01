@@ -314,6 +314,97 @@ describe('expressions are fresh for EXPRESSION_TTL_MS', () => {
     });
 });
 
+describe('the stores of the keyed caches', () => {
+    const url = 'lang://x/Qm1';
+    const PROFILES = 'ad4m-agent-cache/agents';
+    const EXPRESSIONS = 'ad4m-expression-cache/expressions';
+    /** `count` records of an earlier token, record `n` written at time `n`; listed newest first. */
+    const earlier = (count: number, value: unknown = {}) => new Map<string, unknown>(
+        Array.from({ length: count }, (_, i) => [`${scope('old')}${count - i}`, { ts: count - i, value }]));
+
+    test.each<[string, string, number, string, (client: Ad4mClient) => PromiseLike<unknown>]>([
+        ['profiles', PROFILES, 500, 'did:test:friend', (client) => client.agent.byDID('did:test:friend')],
+        ['expressions', EXPRESSIONS, 200, url, (client) => client.expression.get(url)],
+    ])('past the record bound the stored %s written longest ago go first', async (_, name, bound, key, read) => {
+        const store = earlier(bound);
+        // Records as an earlier release wrote them: under the DID, the bare value or `null`, with no `ts`.
+        const old = `${ORIGIN}|did:test:alice|did:test:friend`;
+        const unknown = `${ORIGIN}|did:test:alice|did:test:unknown`;
+        store.set(old, { did: 'did:test:friend' });
+        store.set(unknown, null);
+        databases.set(name, store);
+        const client = new Ad4mClient(ORIGIN, 'alice');
+
+        await read(client);
+
+        await until(() => store.size === bound);
+        expect(store.has(old)).toBe(false);
+        expect(store.has(unknown)).toBe(false);
+        expect(store.has(`${scope('old')}1`)).toBe(false);
+        expect(store.has(`${scope('old')}2`)).toBe(true);
+        expect(store.has(`${scope()}${key}`)).toBe(true);
+        client.close();
+    });
+
+    test('past the size bound the stored expressions written longest ago go first', async () => {
+        // 70 records of 250 000 characters are over the 16 Mi of the store by less than three.
+        const store = earlier(70, 'x'.repeat(250_000));
+        databases.set(EXPRESSIONS, store);
+        const client = new Ad4mClient(ORIGIN, 'alice');
+
+        await client.expression.get(url);
+
+        await until(() => store.size === 68);
+        expect(store.has(`${scope('old')}3`)).toBe(false);
+        expect(store.has(`${scope('old')}4`)).toBe(true);
+        expect(store.has(`${scope()}${url}`)).toBe(true);
+        client.close();
+    });
+
+    test('an expression over the size of one record is not stored, and its older copy goes', async () => {
+        // The executor answers the URL as the data.
+        const huge = `lang://x/${'Q'.repeat(300_000)}`;
+        const store = new Map<string, unknown>([[`${scope()}${huge}`, { ts: 0, value: { data: 'old' } }]]);
+        databases.set(EXPRESSIONS, store);
+        const client = new Ad4mClient(ORIGIN, 'alice');
+
+        expect((await client.expression.get(huge)).data).toBe(huge);
+
+        await until(() => store.size === 0);
+        client.close();
+    });
+
+    test('a refused token\'s records go, also those of a cache this client never made', async () => {
+        for (const token of ['alice', 'bob']) {
+            const earlierSession = new Ad4mClient(ORIGIN, token);
+            await earlierSession.agent.byDID('did:test:friend');
+            await earlierSession.expression.get(url);
+            earlierSession.close();
+        }
+        const stored = () => [PROFILES, EXPRESSIONS].map((name) => [...databases.get(name)!.keys()].sort());
+        expect(stored().map((keys) => keys.length)).toEqual([2, 2]);
+
+        // This session reads a profile and no expression.
+        const client = new Ad4mClient(ORIGIN, 'alice');
+        await client.agent.byDID('did:test:new');
+        FakeWebSocket.instances.at(-1)!.onclose?.({ code: 1008, reason: 'revoked' });
+
+        const bobs = [[`${scope('bob')}did:test:friend`], [`${scope('bob')}${url}`]];
+        await until(() => JSON.stringify(stored()) === JSON.stringify(bobs));
+    });
+
+    test('a refused client stores no keyed value', () => {
+        const mirror = new Mirror(() => ORIGIN, () => {}, () => 'alice');
+        const cache = mirror.cache<string>({ method: 'm', options: () => ({
+            loadMany: async (keys) => keys, persistent: mirror.persistent('profiles') }) });
+        mirror.refuse();
+
+        cache.set('k', 'v');
+
+        expect([...databases.values()].flatMap((db) => [...db.keys()])).toEqual([]);
+    });
+});
+
 describe('Mirror', () => {
     test('markAllStale() leaves a staleOnReconnect:false cache alone and makes the others stale', async () => {
         const mirror = new Mirror(() => ORIGIN, () => {}, () => '');
@@ -351,14 +442,14 @@ describe('Mirror', () => {
     test('persistent().clear() removes only the keys of its origin and token', async () => {
         const a = new Mirror(() => ORIGIN, () => {}, () => 'a');
         const b = new Mirror(() => ORIGIN, () => {}, () => 'b');
-        const storeA = a.persistent<string>('db', 'store');
-        const storeB = b.persistent<string>('db', 'store');
-        await storeA.put('k', 'a');
-        await storeB.put('k', 'b');
+        const storeA = a.persistent<string>('profiles');
+        const storeB = b.persistent<string>('profiles');
+        await storeA.put('k', { value: 'a', ts: 1 });
+        await storeB.put('k', { value: 'b', ts: 1 });
 
         await storeA.clear();
 
-        expect([...databases.get('db/store')!.keys()]).toEqual([`${scope('b')}k`]);
+        expect([...agentStore().keys()]).toEqual([`${scope('b')}k`]);
     });
 
     test('a cache is one per RPC kind, and a mirror has its own', () => {
@@ -430,11 +521,10 @@ describe('KeyedCache views', () => {
 describe('the persistent scope of a client', () => {
     async function keysWritten(baseUrl: string): Promise<string[]> {
         const api = new ApiClient(baseUrl);
-        const store = api.mirror.persistent<string>('scope-db', 'scope-store');
-        const db = databases.get('scope-db/scope-store');
-        db?.clear();
-        await store.put('k', 'v');
-        return [...databases.get('scope-db/scope-store')!.keys()];
+        const store = api.mirror.persistent<string>('profiles');
+        agentStore().clear();
+        await store.put('k', { value: 'v', ts: 1 });
+        return [...agentStore().keys()];
     }
 
     test('names the executor by origin and path, so two executors on one host share nothing, and a trailing slash does not matter', async () => {

@@ -133,7 +133,7 @@ export class AgentClient {
       options: () => ({
         loadMany: (dids) => this.#loadAgents(dids),
         maxBatch: MAX_DIDS_PER_CALL,
-        persistent: asAgentStore(this.#apiClient.mirror.persistent<StoredEntry<Agent>>('ad4m-agent-cache', 'agents')),
+        persistent: asAgentStore(this.#apiClient.mirror.persistent<Agent>('profiles')),
         persistentStale: true,
         maxAgeMs: () => AgentClient.REMOTE_AGENT_TTL_MS,
         limits: () => ({ entries: AgentClient.MAX_MEM_ENTRIES, bytes: AgentClient.MAX_MEM_BYTES }),

@@ -1,11 +1,11 @@
 /**
- * What the mirror keeps across a reload: a copy of each watched value in IndexedDB, to show
- * while the value is read again. The key is the executor's origin, a fingerprint of the
- * client's token and the mirror's own key: the executor decides per token what a read may
- * see, so a copy is shown only to the token that was given the value. A copy never makes a
- * value fresh.
+ * What the mirror keeps across a reload in IndexedDB: a copy of each watched value, to show
+ * while the value is read again, and the records of its keyed caches. The key is the
+ * executor's origin, a fingerprint of the client's token and the mirror's own key: the
+ * executor decides per token what a read may see, so a record is read only by the token that
+ * was given the value. A copy never makes a value fresh.
  */
-import { createPersistentCache, NullCache, type ListableCache } from '../cache/PersistentCache'
+import { createPersistentCache, NullCache, type ListableCache, type PersistentCache } from '../cache/PersistentCache'
 import type { StoredEntry } from '../cache/KeyedCache'
 
 /** The stored copy of one mirror value. */
@@ -26,6 +26,16 @@ interface Bounds {
 
 const ENTRY_BOUNDS: Bounds = { records: 64, chars: 4 * 1024 * 1024, record: 1024 * 1024 }
 const LIVE_BOUNDS: Bounds = { records: 200, chars: 16 * 1024 * 1024, record: 256 * 1024 }
+/** More profiles than memory holds, each as large as the own agent in the entries may be. */
+const PROFILE_BOUNDS: Bounds = { records: 500, chars: 8 * 1024 * 1024, record: 1024 * 1024 }
+
+/** The keyed caches that store records. */
+export type KeyedStore = 'profiles' | 'expressions'
+
+/** The characters of JSON a stored value counts for; a copy is held as that text. */
+function size(value: unknown): number {
+    return typeof value === 'string' ? value.length : JSON.stringify(value).length
+}
 
 /**
  * One database of JSON records, bounded: past a bound the oldest records go first, except
@@ -33,29 +43,29 @@ const LIVE_BOUNDS: Bounds = { records: 200, chars: 16 * 1024 * 1024, record: 256
  * from there: what another tab adds later counts from the next session.
  */
 class Store {
-    #cache: ListableCache<StoredEntry<string>>
+    #cache: ListableCache<StoredEntry<unknown>>
     #bounds: Bounds
     #index?: Promise<Map<string, { ts: number; chars: number }>>
     #watched = new Map<string, () => boolean>()
 
-    constructor(cache: ListableCache<StoredEntry<string>>, bounds: Bounds) {
+    constructor(cache: ListableCache<StoredEntry<unknown>>, bounds: Bounds) {
         this.#cache = cache
         this.#bounds = bounds
     }
 
-    get(key: string, watched: () => boolean): Promise<StoredEntry<string> | undefined> {
-        this.#watched.set(key, watched)
+    get(key: string, watched?: () => boolean): Promise<StoredEntry<unknown> | undefined> {
+        if (watched) this.#watched.set(key, watched)
         return this.#cache.get(key)
     }
 
     /** A value over the record bound is not stored, and its older copy goes. */
-    put(key: string, json: string, watched: () => boolean): void {
-        if (json.length > this.#bounds.record) return this.delete(key)
-        this.#watched.set(key, watched)
-        const ts = Date.now()
-        void this.#cache.put(key, { value: json, ts })
+    put(key: string, record: StoredEntry<unknown>, watched?: () => boolean): void {
+        const chars = size(record.value)
+        if (chars > this.#bounds.record) return this.delete(key)
+        if (watched) this.#watched.set(key, watched)
+        void this.#cache.put(key, record)
         this.#follow((index) => {
-            index.set(key, { ts, chars: json.length })
+            index.set(key, { ts: record.ts, chars })
             this.#evict(index)
         })
     }
@@ -83,7 +93,8 @@ class Store {
 
     #follow(change: (index: Map<string, { ts: number; chars: number }>) => void): void {
         this.#index ??= this.#cache.entries().then((records) =>
-            new Map(records.map(([key, { ts, value }]) => [key, { ts, chars: value.length }])))
+            // An earlier release stored the bare value, or `null`: such a record counts whole and goes first.
+            new Map(records.map(([key, record]) => [key, { ts: record?.ts ?? 0, chars: size(record?.value ?? record) }])))
         this.#index.then(change).catch((e) => console.error('Error in the mirror store:', e))
     }
 
@@ -101,9 +112,9 @@ class Store {
     }
 }
 
-/** The stored copies of one mirror. Without an IndexedDB (Node) there are none. */
+/** What one mirror stores. Without an IndexedDB (Node) it stores nothing. */
 export class Persisted {
-    #stores?: { entries: Store; live: Store }
+    #stores?: Record<'entries' | 'live' | KeyedStore, Store>
     #origin: () => string
     #credential: () => string
     #refused = false
@@ -112,12 +123,17 @@ export class Persisted {
     constructor(origin: () => string, credential: () => string) {
         this.#origin = origin
         this.#credential = credential
-        const entries = createPersistentCache<StoredEntry<string>>('ad4m-mirror-entries', 'entries')
+        const entries = createPersistentCache<StoredEntry<unknown>>('ad4m-mirror-entries', 'entries')
         if (entries instanceof NullCache) return
-        const live = createPersistentCache<StoredEntry<string>>('ad4m-mirror-live', 'live')
+        const store = (database: string, name: string, bounds: Bounds) =>
+            new Store(createPersistentCache<StoredEntry<unknown>>(database, name), bounds)
+        // All of them from the start: a refusal clears also what this client never read.
         this.#stores = {
             entries: new Store(entries, ENTRY_BOUNDS),
-            live: new Store(live, LIVE_BOUNDS),
+            live: store('ad4m-mirror-live', 'live', LIVE_BOUNDS),
+            profiles: store('ad4m-agent-cache', 'agents', PROFILE_BOUNDS),
+            // As many as memory holds (a stored one is used for minutes only), sized like live results.
+            expressions: store('ad4m-expression-cache', 'expressions', LIVE_BOUNDS),
         }
     }
 
@@ -143,11 +159,26 @@ export class Persisted {
         this.#stores?.live.retain(this.scope(), prefixes)
     }
 
+    /**
+     * The persistent tier of one keyed cache: its records under this client's {@link scope},
+     * and `clear()` removes only those. No record is spared as watched: a watched key's value
+     * stays in memory, so its record serves only a later session. Without an IndexedDB it
+     * keeps nothing and reads nothing.
+     */
+    keyed<V>(name: KeyedStore): PersistentCache<StoredEntry<V>> {
+        const store = this.#stores?.[name]
+        return {
+            get: async (key) => (await store?.get(this.scope() + key)) as StoredEntry<V> | undefined,
+            put: async (key, record) => { if (!this.#refused) store?.put(this.scope() + key, record) },
+            delete: async (key) => store?.delete(this.scope() + key),
+            clear: async () => store?.clear(this.scope()),
+        }
+    }
+
     /** The executor refused the token: its records go, and nothing is read or written. */
     refuse(): void {
         this.#refused = true
-        this.#stores?.entries.clear(this.scope())
-        this.#stores?.live.clear(this.scope())
+        for (const store of Object.values(this.#stores ?? {})) store.clear(this.scope())
     }
 
     #copy<T>(store: Store, key: string, watched: () => boolean, fromJSON: (stored: any) => T): StoredCopy<T> {
@@ -157,23 +188,22 @@ export class Persisted {
                 if (this.#refused) return undefined
                 try {
                     const record = await store.get(scoped, watched)
-                    return record && !this.#refused ? fromJSON(JSON.parse(record.value)) : undefined
+                    return record && !this.#refused ? fromJSON(JSON.parse(record.value as string)) : undefined
                 } catch {
                     // A record this version cannot read is none.
                     return undefined
                 }
             },
             keep: (value) => {
-                if (!this.#refused && watched()) store.put(scoped, JSON.stringify(value), watched)
+                if (!this.#refused && watched()) store.put(scoped, { value: JSON.stringify(value), ts: Date.now() }, watched)
             },
             drop: () => store.delete(scoped),
         }
     }
 
     /**
-     * `origin|#fingerprint|`, what every key this client stores starts with: the copies here
-     * and the records of its keyed caches (`Mirror.persistent`). The executor decides per
-     * token what a read may see, so only that token reads a record back.
+     * `origin|#fingerprint|`, what every key this client stores starts with. The executor
+     * decides per token what a read may see, so only that token reads a record back.
      */
     scope(): string {
         return `${this.#origin()}|#${fingerprint(this.#credential())}|`
