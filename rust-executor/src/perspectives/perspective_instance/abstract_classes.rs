@@ -820,6 +820,29 @@ impl PerspectiveInstance {
             .await
     }
 
+    /// Check the parent's action lists before a child constructor can call a language.
+    pub(crate) async fn validate_container_actions(
+        &self,
+        parent: &str,
+        staged: &Staged,
+    ) -> Result<(), AnyError> {
+        let resolution = self.resolve_abstract(CONTAINER_URI)?;
+        let own = self.effective_classes(parent, staged)?;
+        let index = self.abstract_index()?;
+        for class in resolution
+            .classes
+            .iter()
+            .filter(|class| own.contains(class))
+        {
+            let shape = self.get_shape(class)?;
+            if let Some(name) = index.own_name(class, &shape, "children", "Container") {
+                self.validate_property_actions(class, name, "ad4m://adder", parent)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Put `child` under `parent` through `Container` (#1446): what MCP's
     /// `add_child` and `instance_create(parent)` do, and what the SDK's
     /// `create({ parent: { id } })` asks a `perspective.mutate` create op for. See

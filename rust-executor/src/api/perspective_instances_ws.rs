@@ -32,7 +32,8 @@
 //! caller's `perspective:READ` on the perspective too (`Guard::perspective` with
 //! `perspective_query_capability`, checked before anything is written).
 
-//! Shape call actions execute immediately as the writer, outside link staging. Their
+//! Shape calls execute as the writer after each op stages, except constructors whose ids
+//! are needed to stage. They execute outside link staging. Their
 //! language effects cannot be rolled back on a later failure. Caller-owned batches refuse
 //! them; the write core's own batch only makes the graph writes atomic.
 
@@ -75,7 +76,8 @@ pub struct PerspectiveMutateParams {
 ///   `emptyProperties`, `storedAsExpressions`
 /// - 404: `notFound` (no instance of the class at the URI), `batchNotFound`
 /// - 409: `alreadyExists`
-/// - 500: `failed`, `partiallyRemoved` (the store failed)
+/// - 500: `failed`, `partiallyRemoved` (the store failed), `partialEffects` (language
+///   interactions ran; repeating the mutate is unsafe)
 pub(crate) fn instance_error(error: InstanceError) -> WsRpcError {
     let (code, message) = match &error {
         InstanceError::Validation { class_name, errors } => {
@@ -164,6 +166,15 @@ pub(crate) fn instance_error(error: InstanceError) -> WsRpcError {
             "Another write changed the links this call replaced while it ran; nothing was \
              written. Send the call again"
                 .to_string(),
+        ),
+        InstanceError::PartialEffects { minted_ids, cause } => (
+            500,
+            format!(
+                "Language effects happened or may have happened; this call is not safe to repeat. \
+                 Minted ids: {}. Failure: {}",
+                minted_ids.join(", "),
+                serde_json::to_string(cause).unwrap_or_default()
+            ),
         ),
         InstanceError::AlreadyExists {
             class_name,

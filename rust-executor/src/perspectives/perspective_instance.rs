@@ -80,7 +80,9 @@ mod shapes;
 #[cfg(test)]
 pub(crate) use abstract_classes::faults::fail_next_index;
 pub use call_actions::with_interact_grant;
-pub(crate) use call_actions::with_owned_call_batch;
+pub(crate) use call_actions::{
+    called_before, defer_call_actions, track_call_effects, with_owned_call_batch,
+};
 pub use shapes::{RegisterResult, ShapeSummary};
 mod runner;
 #[cfg(test)]
