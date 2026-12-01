@@ -462,7 +462,7 @@ beforeEach(async () => {
     ad4m.close();
     ad4m = new Ad4mClient('http://127.0.0.1:12000', 'test-token');
     await ad4m.agent.status();
-    await ad4m.perspective.live.all().read();
+    await ad4m.perspective.all();
     await ad4m.agent.hostingUserInfo();
     lastRpcCall = null;
     MockWebSocket.instances = [];

@@ -2,8 +2,8 @@ import { onScopeDispose, shallowRef, type ShallowRef } from "vue";
 import type { Live, MirrorSnapshot } from "@coasys/ad4m";
 
 /**
- * The snapshot of one of the client's mirror entries (`client.agent.live.me()` and the
- * like) as a ref that changes whenever the entry does. Subscribing makes an entry that is
+ * The snapshot of one of the client's mirrored values (`client.agent.me()` and the
+ * like) as a ref that changes whenever the value does. Subscribing makes a value that is
  * not fresh load; the subscription ends with the calling effect scope.
  */
 export function useLive<T>(live: Live<T>): ShallowRef<MirrorSnapshot<T>> {

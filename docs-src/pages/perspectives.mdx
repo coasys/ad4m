@@ -108,6 +108,37 @@ const links = await perspective.get({
 });
 ```
 
+### The Perspective List and Other Live Values
+
+`ad4m.perspective.all()` returns a live value. Await it for the current list, or
+subscribe to it to follow every change:
+
+```typescript
+const perspectives = await ad4m.perspective.all();
+
+const list = ad4m.perspective.all();
+// Called on each change of the list or of its state
+const stop = list.subscribe(({ value }) => {
+  if (value) console.log(value.map((p) => p.name));
+});
+// What the client holds now; `value` is undefined until the first list arrives
+const { state, value, error } = list.getSnapshot();
+// later
+stop();
+```
+
+The client keeps one `PerspectiveProxy` per perspective: `all()`, `byUUID()`,
+`add()` and `update()` give the same object, and a change the list takes
+(subscribe to keep it current) updates it in place. Do not change the returned
+array. A proxy's `dispose()` removes the `on()` listeners of every part of your app that
+holds it, so remove your own with the function `on()` returned.
+
+`ad4m.agent.status()`, `ad4m.agent.me()`, `ad4m.agent.byDID(did)`,
+`ad4m.agent.hostingUserInfo()` and `ad4m.runtime.sfuStatus()` work the same
+way. A live value has `getSnapshot()`, `subscribe(fn)` and `then()`, and sends
+nothing until you await it or subscribe. It is not a `Promise`: for `.catch()`
+or `.finally()`, call them on the result of `.then()`.
+
 ### SPARQL Query Engine
 
 Every Perspective includes a high-performance **SPARQL query engine** powered by Oxigraph, executing entirely server-side in Rust. SPARQL is the recommended query method for most use cases:

@@ -11,7 +11,7 @@ import { NeighbourhoodProxy } from "../neighbourhood/NeighbourhoodProxy";
 import { LinkQuery } from "./LinkQuery";
 import { Perspective } from "./Perspective";
 import { PerspectiveHandle } from "./PerspectiveHandle";
-import { forgetPerspective, heldPerspective, keepPerspective, keepUpdatedPerspective, perspectiveList } from "./perspectiveList";
+import { forgetPerspective, heldPerspective, keepPerspective, keepUpdatedPerspective, perspectiveList, PerspectiveProxies } from "./perspectiveList";
 import type { Live } from "../mirror/Mirror";
 import { LinkStatus, PerspectiveProxy } from './PerspectiveProxy';
 import { AIClient } from "../ai/AIClient";
@@ -69,6 +69,7 @@ export class PerspectiveClient {
     /** A perspective removed by any client of this executor takes its neighbourhood proxy with it. */
     #dropProxy = ({ perspectiveUuid }: { perspectiveUuid: string }) => { this.#neighbourhoodProxies.delete(perspectiveUuid) }
     #aiClient?: AIClient
+    #all?: PerspectiveProxies<PerspectiveProxy>
 
     constructor(baseUrl: string, token?: string, sharedApiClient?: ApiClient) {
         this.#apiClient = sharedApiClient || new ApiClient(baseUrl, token)
@@ -94,24 +95,30 @@ export class PerspectiveClient {
      * Every perspective of the agent. One list is kept per client and followed: the
      * executor's `perspective-added`, `-updated` and `-removed` events and the handles that
      * {@link add}, {@link update}, {@link remove} and `neighbourhood.joinFromUrl` return
-     * change it, so a read of a fresh list is local. Each call returns new proxies.
+     * change it, so a read of a fresh list is local. The client keeps one proxy per
+     * perspective, which {@link byUUID}, {@link add} and {@link update} give too, and updates it
+     * in place: its `dispose()` releases the `on()` handlers of every holder, so a holder that is
+     * done calls the release `on()` returned. The array is shared: do not change it.
      */
-    async all(): Promise<PerspectiveProxy[]> {
-        const handles = await perspectiveList(this.#apiClient).read()
-        return handles.map(handle => new PerspectiveProxy(handle, this))
+    all(): Live<PerspectiveProxy[]> {
+        return this.#proxies()
     }
 
-    /** Views on the client's mirror entries: subscribe for changes, or read. */
-    readonly live = {
-        /** The agent's perspectives as handles; {@link all} reads it. */
-        all: (): Live<PerspectiveHandle[]> => perspectiveList(this.#apiClient),
+    /** The client's proxies, made on first use: making them registers the list's events. */
+    #proxies(): PerspectiveProxies<PerspectiveProxy> {
+        return this.#all ??= new PerspectiveProxies(perspectiveList(this.#apiClient), (handle) => new PerspectiveProxy(handle, this))
+    }
+
+    /** The proxy for the handle a call returned. While the list is fresh and holds the perspective, the list's handle is the newer one. */
+    #proxy(handle: PerspectiveHandle): PerspectiveProxy {
+        return this.#proxies().proxy(heldPerspective(this.#apiClient, handle.uuid) ?? handle)
     }
 
     async byUUID(uuid: string): Promise<PerspectiveProxy|null> {
         try {
             const perspective = await this.#apiClient.call('perspective.get', { uuid })
             if(!perspective) return null
-            return new PerspectiveProxy(PerspectiveHandle.fromWire(perspective), this)
+            return this.#proxy(PerspectiveHandle.fromWire(perspective))
         } catch(e) {
             if (e instanceof RpcError && e.status === 404) return null
             throw e
@@ -292,14 +299,14 @@ export class PerspectiveClient {
     async add(name: string): Promise<PerspectiveProxy> {
         const handle = PerspectiveHandle.fromWire(await this.#apiClient.call('perspective.create', { name }))
         keepPerspective(this.#apiClient, handle)
-        return new PerspectiveProxy(handle, this)
+        return this.#proxy(handle)
     }
 
     async update(uuid: string, name: string): Promise<PerspectiveProxy> {
         const was = heldPerspective(this.#apiClient, uuid)
         const handle = PerspectiveHandle.fromWire(await this.#apiClient.call('perspective.update', { uuid, name }))
         keepUpdatedPerspective(this.#apiClient, handle, was)
-        return new PerspectiveProxy(handle, this)
+        return this.#proxy(handle)
     }
 
     async remove(uuid: string): Promise<{perspectiveRemove: boolean}> {

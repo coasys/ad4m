@@ -63,17 +63,16 @@ beforeEach(() => {
 afterEach(() => { jest.useRealTimers() })
 
 describe('perspective.all, a pushed entry', () => {
-    it('reads once; later reads and live.all() are local', async () => {
+    it('reads once; later reads are local', async () => {
         expect(await names(ad4m)).toEqual(['a:a', 'b:b'])
         expect(await names(ad4m)).toEqual(['a:a', 'b:b'])
-        expect((await ad4m.perspective.live.all().read()).map((h) => h.uuid)).toEqual(['a', 'b'])
         expect(asks('perspective.all')).toBe(1)
     })
 
     it('perspective-added, -updated and -removed change the list with no request', async () => {
         await names(ad4m)
         const seen: string[][] = []
-        ad4m.perspective.live.all().subscribe((s) => seen.push((s.value ?? []).map((h) => `${h.uuid}:${h.name}`)))
+        ad4m.perspective.all().subscribe((s) => seen.push((s.value ?? []).map((h) => `${h.uuid}:${h.name}`)))
 
         emit({ type: 'perspective-added', perspectiveUuid: 'c', perspective: handle('c') })
         emit({ type: 'perspective-updated', perspectiveUuid: 'a', perspective: handle('a', 'renamed') })
@@ -168,11 +167,159 @@ describe('perspective.all, a pushed entry', () => {
     })
 })
 
+describe('perspective.all, one proxy per uuid', () => {
+    const proxies = async () => (await ad4m.perspective.all()).slice()
+
+    it('awaiting asks once and gives the list a subscriber sees', async () => {
+        const live = ad4m.perspective.all()
+        await settle()
+        expect(asks('perspective.all')).toBe(0)
+        const list = await live
+        expect(list.map((p) => p.uuid)).toEqual(['a', 'b'])
+        expect(live.getSnapshot()).toMatchObject({ state: 'fresh' })
+        expect(live.getSnapshot().value).toBe(list)
+        expect(await ad4m.perspective.all()).toBe(list)
+        expect(asks('perspective.all')).toBe(1)
+    })
+
+    it('the snapshot and its array stay the same object while nothing changes', async () => {
+        const live = ad4m.perspective.all()
+        live.subscribe(() => {})
+        await settle()
+        const snapshot = live.getSnapshot()
+        expect(live.getSnapshot()).toBe(snapshot)
+        expect(ad4m.perspective.all().getSnapshot()).toBe(snapshot)
+        // An event that says what the list already holds.
+        emit({ type: 'perspective-updated', perspectiveUuid: 'a', perspective: handle('a') })
+        expect(live.getSnapshot()).toBe(snapshot)
+        // A reconnect reads an equal list again: the state moves, the array does not.
+        Sock.instances[0].drop()
+        expect(live.getSnapshot()).toMatchObject({ state: 'stale' })
+        expect(live.getSnapshot().value).toBe(snapshot.value)
+        await jest.advanceTimersByTimeAsync(500)
+        expect(asks('perspective.all')).toBe(2)
+        expect(live.getSnapshot()).toMatchObject({ state: 'fresh' })
+        expect(live.getSnapshot().value).toBe(snapshot.value)
+    })
+
+    it('perspective-updated updates the proxy in place; the subscriber gets a new array with the same proxies', async () => {
+        const live = ad4m.perspective.all()
+        const seen: (readonly unknown[] | undefined)[] = []
+        live.subscribe((s) => seen.push(s.value))
+        await settle()
+        const before = live.getSnapshot().value!
+        const [a, b] = before
+
+        emit({ type: 'perspective-updated', perspectiveUuid: 'a', perspective: { ...handle('a', 'renamed'), sharedUrl: 'neighbourhood://a', state: 'SYNCED', owners: ['did:test:other'] } })
+
+        const after = live.getSnapshot().value!
+        expect(after).not.toBe(before)
+        expect(seen.at(-1)).toBe(after)
+        expect(after[0]).toBe(a)
+        expect(after[1]).toBe(b)
+        expect(a).toMatchObject({ name: 'renamed', sharedUrl: 'neighbourhood://a', state: 'SYNCED', owners: ['did:test:other'] })
+        expect((await ad4m.perspective.all())[0]).toBe(a)
+        expect(asks('perspective.all')).toBe(1)
+    })
+
+    it('a proxy somebody holds follows the list with no subscriber and no further read', async () => {
+        const [a] = await proxies()
+        emit({ type: 'perspective-updated', perspectiveUuid: 'a', perspective: handle('a', 'renamed') })
+        expect(a.name).toBe('renamed')
+    })
+
+    it('a new uuid gets a new proxy and a removed one drops out', async () => {
+        const live = ad4m.perspective.all()
+        live.subscribe(() => {})
+        await settle()
+        const [a, b] = live.getSnapshot().value!
+
+        emit({ type: 'perspective-added', perspectiveUuid: 'c', perspective: handle('c') })
+        emit({ type: 'perspective-removed', perspectiveUuid: 'a', uuid: 'a' })
+        const after = live.getSnapshot().value!
+        expect(after.map((p) => p.uuid)).toEqual(['b', 'c'])
+        expect(after[0]).toBe(b)
+
+        // The same uuid added again is another perspective to the client: not the dropped proxy.
+        emit({ type: 'perspective-added', perspectiveUuid: 'a', perspective: handle('a') })
+        expect(live.getSnapshot().value![2]).not.toBe(a)
+    })
+
+    it('byUUID, add and update give the proxy the list holds', async () => {
+        const before = Sock.handle
+        // What perspective.get answers can be older than the list.
+        Sock.handle = (msg, sock) => msg.type === 'perspective.get' ? handle(msg.params.uuid, 'older') : before(msg, sock)
+        const [a] = await proxies()
+        expect(await ad4m.perspective.byUUID('a')).toBe(a)
+        expect(a.name).toBe('a')
+        expect(await ad4m.perspective.update('a', 'renamed')).toBe(a)
+        expect(a.name).toBe('renamed')
+        const added = await ad4m.perspective.add('mine')
+        expect((await proxies())[2]).toBe(added)
+    })
+
+    it('a proxy handed out before the list was read is the one the list holds', async () => {
+        const before = Sock.handle
+        Sock.handle = (msg, sock) => msg.type === 'perspective.get' ? handle(msg.params.uuid, 'got') : before(msg, sock)
+        const a = (await ad4m.perspective.byUUID('a'))!
+        expect(await ad4m.perspective.byUUID('a')).toBe(a)
+        const c = await ad4m.perspective.add('mine')
+        stored = [handle('a'), handle('b'), handle('c', 'mine')]
+        const list = await proxies()
+        expect(list[0]).toBe(a)
+        expect(list[2]).toBe(c)
+        expect(a.name).toBe('a')
+    })
+
+    it('a list read again with the same handles brings back a proxy that byUUID had changed meanwhile', async () => {
+        const live = ad4m.perspective.all()
+        live.subscribe(() => {})
+        await settle()
+        const list = live.getSnapshot().value!
+        const before = Sock.handle
+        let release!: () => void
+        Sock.handle = (msg, sock) => {
+            if (msg.type === 'perspective.get') return handle('a', 'between')
+            if (msg.type === 'perspective.all') return new Promise((resolve) => { release = () => resolve(stored) })
+            return before(msg, sock)
+        }
+        emit({ type: 'query-subscription-update', lagged: true })
+        await settle()
+        await ad4m.perspective.byUUID('a')
+        expect(list[0].name).toBe('between')
+        release()
+        await settle()
+        expect(live.getSnapshot().value).toBe(list)
+        expect(list[0].name).toBe('a')
+    })
+
+    it('an answer overtaken by an event reaches its reader and leaves the proxies as the list has them', async () => {
+        const [a] = await proxies()
+        Sock.instances[0].drop()
+        await jest.advanceTimersByTimeAsync(500)
+        const before = Sock.handle
+        const answers: (() => void)[] = []
+        Sock.handle = (msg, sock) => msg.type === 'perspective.all'
+            ? new Promise((resolve) => { answers.push(() => resolve([handle('a', 'old')])) })
+            : before(msg, sock)
+        const overtaken = proxies()
+        await settle()
+        // The list is not fresh, so this event drops the answer on its way; byUUID then gives the newer handle.
+        Sock.instances[1].reply({ type: 'perspective-updated', perspectiveUuid: 'a', perspective: handle('a', 'new') })
+        Sock.handle = (msg, sock) => msg.type === 'perspective.get' ? handle('a', 'new') : before(msg, sock)
+        await ad4m.perspective.byUUID('a')
+        answers[0]()
+        expect((await overtaken)[0]).toBe(a)
+        expect(a.name).toBe('new')
+        expect(ad4m.perspective.all().getSnapshot().state).not.toBe('fresh')
+    })
+})
+
 describe('hosting.info, a pushed entry', () => {
     it('reads once and follows hosting-user-info-changed with no request', async () => {
         expect((await ad4m.agent.hostingUserInfo()).remainingCredits).toBe('5')
         const seen: string[] = []
-        ad4m.agent.live.hostingUserInfo().subscribe((s) => seen.push(s.value?.remainingCredits ?? ''))
+        ad4m.agent.hostingUserInfo().subscribe((s) => seen.push(s.value?.remainingCredits ?? ''))
         emit({ type: 'hosting-user-info-changed', email: 'me@test.com', remainingCredits: '3', hotWalletAddress: '0x1', freeAccess: false })
         const info = await ad4m.agent.hostingUserInfo()
         expect(info).toMatchObject({ email: 'me@test.com', remainingCredits: '3', hotWalletAddress: '0x1' })
@@ -195,7 +342,7 @@ describe('hosting.info, a pushed entry', () => {
     })
 
     it('sends no request after the first in 10 idle minutes with a subscriber', async () => {
-        ad4m.agent.live.hostingUserInfo().subscribe(() => {})
+        ad4m.agent.hostingUserInfo().subscribe(() => {})
         await settle()
         await jest.advanceTimersByTimeAsync(10 * 60_000)
         expect(asks('hosting.info')).toBe(1)

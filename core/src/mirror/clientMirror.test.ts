@@ -40,6 +40,8 @@ const settle = () => jest.advanceTimersByTimeAsync(0)
 const status = (did: string | null, isUnlocked = true) => ({ did, didDocument: null, error: null, isInitialized: true, isUnlocked, identity: null })
 const SFU = { reachability: 'public', isPublic: true, bindAddress: '127.0.0.1:1', detail: 'ok' }
 
+const ownDid = async (client = ad4m) => (await client.agent.status()).did
+
 function newClient(token = 'token') {
     return new Ad4mClient('http://localhost:1234', token, { webSocketImpl: Sock as unknown as new (url: string) => WebSocket })
 }
@@ -134,7 +136,7 @@ describe('the caller DID and the SFU status, per client', () => {
             if (msg.type === 'sfu.status') return new Promise((resolve) => { held = resolve })
             return status('did:test:me')
         }
-        const first = ad4m.runtime.sfuStatus()
+        const first = ad4m.runtime.sfuStatus().then()
         await settle()
         await reconnect() // the read is sent again on the new socket
         await settle()
@@ -155,16 +157,16 @@ describe('the caller DID and the SFU status, per client', () => {
         expect(asks('agent.status')).toBe(2)
     })
 
-    it('agent-status-changed after unlock updates did()', async () => {
+    it('agent-status-changed after unlock updates the status', async () => {
         Sock.handle = (msg) => {
             if (msg.type === 'agent.status') return status(null, false)
             if (msg.type === 'agent.unlock') return status(null, false)
             return {}
         }
-        expect(await ad4m.agent.did()).toBeNull()
+        expect(await ownDid()).toBeNull()
         await ad4m.agent.unlock('pw')
         Sock.instances[0].reply({ type: 'agent-status-changed', agent: status('did:test:unlocked') })
-        expect(await ad4m.agent.did()).toBe('did:test:unlocked')
+        expect(await ownDid()).toBe('did:test:unlocked')
         expect((await ad4m.agent.status()).isUnlocked).toBe(true)
         expect(asks('agent.status')).toBe(1)
     })
@@ -177,21 +179,21 @@ describe('the caller DID and the SFU status, per client', () => {
         }
         Sock.handle = (msg) => answers[msg.type] ?? status('did:test:me')
         await ad4m.agent.unlock('pw')
-        expect(await ad4m.agent.did()).toBe('did:test:a')
+        expect(await ownDid()).toBe('did:test:a')
         await ad4m.agent.lock('pw')
         expect((await ad4m.agent.status()).isUnlocked).toBe(false)
         await ad4m.agent.generate('pw')
-        expect(await ad4m.agent.did()).toBe('did:test:b')
+        expect(await ownDid()).toBe('did:test:b')
         expect(asks('agent.status')).toBe(0)
     })
 
     it('two clients with two tokens keep separate values', async () => {
         Sock.handle = (msg, sock) => (msg.type === 'agent.status' ? status(`did:test:${Sock.instances.indexOf(sock)}`) : SFU)
         const other = newClient('other-token')
-        const [mine, theirs] = [await ad4m.agent.did(), await other.agent.did()]
+        const [mine, theirs] = [await ownDid(), await ownDid(other)]
         expect(mine).not.toBe(theirs)
-        expect(await ad4m.agent.did()).toBe(mine)
-        expect(await other.agent.did()).toBe(theirs)
+        expect(await ownDid()).toBe(mine)
+        expect(await ownDid(other)).toBe(theirs)
         expect(asks('agent.status')).toBe(2)
     })
 
@@ -204,7 +206,7 @@ describe('the caller DID and the SFU status, per client', () => {
     })
 
     it('a lagged marker refetches an entry that has a subscriber', async () => {
-        const live = ad4m.agent.live.status()
+        const live = ad4m.agent.status()
         live.subscribe(() => {})
         await settle()
         expect(asks('agent.status')).toBe(1)
@@ -224,7 +226,7 @@ describe('values and events across a lost socket, a close and a cold start', () 
             if (msg.type === 'agent.get') return new Promise((resolve) => { answers.push(resolve) })
             return {}
         }
-        const first = ad4m.agent.me()
+        const first = ad4m.agent.me().then()
         await settle()
         expect(answers.length).toBe(1)
         // the own DID is not known yet: the event cannot be matched to the own agent
@@ -241,14 +243,14 @@ describe('values and events across a lost socket, a close and a cold start', () 
             if (msg.type === 'agent.get') return new Promise((resolve) => { answers.push(resolve) })
             return {}
         }
-        const first = ad4m.agent.me()
+        const first = ad4m.agent.me().then()
         await settle()
         expect(answers.length).toBe(1)
         // the identity was revoked while the first read was on its way
         lastSock().reply({ type: 'agent-status-changed', agent: status('did:test:me') })
         answers[0]({ ...profile('did:test:me', null), identity: 'did:scid:coasys:1:old' })
         expect((await first).identity).toBe('did:scid:coasys:1:old') // used once
-        const second = ad4m.agent.me()
+        const second = ad4m.agent.me().then()
         await settle()
         expect(answers.length).toBe(2) // not kept: asks again
         answers[1](profile('did:test:me', null))
@@ -256,10 +258,10 @@ describe('values and events across a lost socket, a close and a cold start', () 
     })
 
     it('a scalar read after the socket dropped goes to the executor, not to the stored value', async () => {
-        await ad4m.agent.did()
+        await ownDid()
         expect(asks('agent.status')).toBe(1)
         lastSock().drop()
-        const read = ad4m.agent.did()
+        const read = ownDid()
         await jest.advanceTimersByTimeAsync(500) // the client redials
         expect(await read).toBe('did:test:me')
         expect(asks('agent.status')).toBe(2)
@@ -290,7 +292,7 @@ describe('values and events across a lost socket, a close and a cold start', () 
             if (msg.type === 'perspective.subscribe') return { subscriptionId: msg.params.subscriptionId, revision: 0, result: [] }
             return status('did:test:me')
         }
-        expect(await ad4m.agent.did()).toBe('did:test:me')
+        expect(await ownDid()).toBe('did:test:me')
         const live = ad4m.perspective.liveQuery('p1', { sparql: 'q' }, (rows) => rows)
         await live.first
         ad4m.close()
@@ -300,11 +302,11 @@ describe('values and events across a lost socket, a close and a cold start', () 
             if (msg.type === 'perspective.subscribe') return { subscriptionId: msg.params.subscriptionId, revision: 0, result: [] }
             return status('did:test:again')
         }
-        expect(await ad4m.agent.did()).toBe('did:test:again')
+        expect(await ownDid()).toBe('did:test:again')
         expect(asks('agent.status')).toBe(2)
         // the entry hears events again
         lastSock().reply({ type: 'agent-status-changed', agent: status('did:test:pushed') })
-        expect(await ad4m.agent.did()).toBe('did:test:pushed')
+        expect(await ownDid()).toBe('did:test:pushed')
         expect(asks('agent.status')).toBe(2)
         // a pooled live query of the closed socket is not served
         await ad4m.perspective.liveQuery('p1', { sparql: 'q' }, (rows) => rows).first
@@ -325,8 +327,8 @@ describe('watched values: no request without a socket, one read when it opens', 
 
     /** A profile and the status entry watched, both loaded. */
     async function watch() {
-        const profile = ad4m.agent.live.byDID('did:test:bob')
-        const own = ad4m.agent.live.status()
+        const profile = ad4m.agent.byDID('did:test:bob')
+        const own = ad4m.agent.status()
         const offs = [profile.subscribe(() => {}), own.subscribe(() => {})]
         await settle()
         expect(profile.getSnapshot().state).toBe('fresh')
@@ -351,7 +353,7 @@ describe('watched values: no request without a socket, one read when it opens', 
             if (msg.type === 'agent.byDIDs') return msg.params.dids.map((did: string) => agentWire(did, 'lang://two'))
             return status('did:test:again')
         }
-        await ad4m.agent.did()
+        await ownDid()
         await settle()
         expect(Sock.instances.length).toBe(sockets + 1)
         expect(asks('agent.status')).toBe(2)
@@ -391,10 +393,90 @@ describe('watched values: no request without a socket, one read when it opens', 
 describe('a socket loss and a closeAll', () => {
     it('a subscriber that closes the client while the loss is announced leaves no reconnect behind', async () => {
         await ad4m.agent.status()
-        ad4m.agent.live.status().subscribe((snapshot) => { if (snapshot.state === 'stale') ad4m.close() })
+        ad4m.agent.status().subscribe((snapshot) => { if (snapshot.state === 'stale') ad4m.close() })
         Sock.instances[0].drop()
         const dialled = Sock.instances.length
         await jest.advanceTimersByTimeAsync(60_000)
         expect(Sock.instances.length).toBe(dialled)
+    })
+})
+
+describe('a getter gives an awaitable Live', () => {
+    const hosting = { email: 'me@test.com', credits: 5, hotWalletAddress: null, freeAccess: false }
+    /** Each getter, what its request answers, and what makes the executor's value change afterwards. */
+    const getters: {
+        name: string
+        method: string
+        get: (client: Ad4mClient) => any
+        read: (value: any) => unknown
+        answer: () => unknown
+        change: () => Promise<void>
+        before: string
+        after: string
+        requestsAfter: number
+    }[] = [
+        {
+            name: 'agent.status()', method: 'agent.status',
+            get: (c) => c.agent.status(), read: (v) => v.did,
+            answer: () => status('did:test:me'),
+            change: async () => { lastSock().reply({ type: 'agent-status-changed', agent: status('did:test:pushed') }) },
+            before: 'did:test:me', after: 'did:test:pushed', requestsAfter: 1,
+        },
+        {
+            name: 'agent.me()', method: 'agent.get',
+            get: (c) => c.agent.me(), read: (v) => v.directMessageLanguage,
+            answer: () => profile('did:test:me', 'lang://one'),
+            change: async () => { lastSock().reply({ type: 'agent-updated', agent: profile('did:test:me', 'lang://two') }) },
+            before: 'lang://one', after: 'lang://two', requestsAfter: 1,
+        },
+        {
+            name: 'agent.byDID(did)', method: 'agent.byDIDs',
+            get: (c) => c.agent.byDID('did:test:bob'), read: (v) => v.directMessageLanguage,
+            answer: () => [profile('did:test:bob', 'lang://one')],
+            change: async () => { lastSock().reply({ type: 'agent-updated', agent: profile('did:test:bob', 'lang://two') }) },
+            before: 'lang://one', after: 'lang://two', requestsAfter: 1,
+        },
+        {
+            name: 'agent.hostingUserInfo()', method: 'hosting.info',
+            get: (c) => c.agent.hostingUserInfo(), read: (v) => v.remainingCredits,
+            answer: () => ({ userInfo: hosting }),
+            change: async () => { lastSock().reply({ type: 'hosting-user-info-changed', email: hosting.email, remainingCredits: '3', hotWalletAddress: null, freeAccess: false }) },
+            before: '5', after: '3', requestsAfter: 1,
+        },
+        {
+            // No event pushes it: a reconnect reads it again.
+            name: 'runtime.sfuStatus()', method: 'sfu.status',
+            get: (c) => c.runtime.sfuStatus(), read: (v) => v.detail,
+            answer: () => SFU,
+            change: async () => {
+                Sock.handle = () => ({ ...SFU, detail: 'newer' })
+                lastSock().drop()
+                // A watched value dials no socket: the client's next call does, and the value reads again on it.
+                const call = ad4m.runtime.info()
+                await jest.advanceTimersByTimeAsync(500)
+                await call
+            },
+            before: 'ok', after: 'newer', requestsAfter: 2,
+        },
+    ]
+
+    it.each(getters)('$name asks nothing until used, awaits the mirror value, and the same object follows it', async (getter) => {
+        Sock.handle = getter.answer
+        const live = getter.get(ad4m)
+        await settle()
+        expect(asks(getter.method)).toBe(0)
+        expect(getter.read(await live)).toBe(getter.before)
+        expect(getter.read(await live)).toBe(getter.before)
+        expect(getter.read(await getter.get(ad4m))).toBe(getter.before)
+        expect(asks(getter.method)).toBe(1)
+        expect(live.getSnapshot().state).toBe('fresh')
+
+        const seen: unknown[] = []
+        live.subscribe((s: any) => seen.push(getter.read(s.value)))
+        await getter.change()
+        await settle()
+        expect(seen.at(-1)).toBe(getter.after)
+        expect(getter.read(await live)).toBe(getter.after)
+        expect(asks(getter.method)).toBe(getter.requestsAfter)
     })
 })

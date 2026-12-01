@@ -67,4 +67,39 @@ describe("usePerspectives", () => {
     scope.stop();
     client.close();
   });
+
+  it("shares the client's proxy, and releases only its own link listeners: on removal and on scope stop", async () => {
+    perspectives.set("alice", [handleOf("a"), handleOf("b")]);
+    const client = new Ad4mClient("http://127.0.0.1:12000", "alice");
+    const first = effectScope();
+    const second = effectScope();
+    const one = first.run(() => usePerspectives(client))!;
+    const two = second.run(() => usePerspectives(client))!;
+    await until(() => names(one).length === 2 && names(two).length === 2);
+    const proxy = one.perspectives.value.a;
+    expect(two.perspectives.value.a).toBe(proxy);
+    expect((await client.perspective.all())[0]).toBe(proxy);
+    const calls: string[] = [];
+    one.onLinkRemoved((p: { uuid: string }, link: any) => calls.push(`one ${p.uuid} ${link.data.source}`));
+    two.onLinkRemoved((p: { uuid: string }, link: any) => calls.push(`two ${p.uuid} ${link.data.source}`));
+    const removeLink = (uuid: string, source: string) =>
+      emit("alice", { type: "link-removed", perspectiveUuid: uuid, link: wireLink(source) });
+
+    emit("alice", { type: "perspective-updated", perspectiveUuid: "a", perspective: handleOf("a", "renamed") });
+    await until(() => names(one).includes("renamed"));
+    expect(one.perspectives.value.a).toBe(proxy);
+    removeLink("a", "s1");
+    expect(calls.splice(0).sort()).toEqual(["one a s1", "two a s1"]);
+
+    emit("alice", { type: "perspective-removed", perspectiveUuid: "b", uuid: "b" });
+    await until(() => names(one).length === 1 && names(two).length === 1);
+    removeLink("b", "s2");
+    expect(calls).toEqual([]);
+
+    first.stop();
+    removeLink("a", "s3");
+    expect(calls).toEqual(["two a s3"]);
+    second.stop();
+    client.close();
+  });
 });

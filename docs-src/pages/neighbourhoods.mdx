@@ -302,7 +302,7 @@ every tab of one browser profile shares, or one per process outside a
 browser. An app that is neither (Electron, a test harness) passes its own as
 `createSession(room, { deviceId })`.
 
-`createSession` reads the caller's DID (`client.agent.did()`) and the SFU
+`createSession` reads the caller's DID (`client.agent.status()`) and the SFU
 status (`client.runtime.sfuStatus()`) together. The client keeps both: a later
 session reads them locally, `agent-status-changed` updates the DID, and a
 lost socket makes the next session ask the executor again.

@@ -14,13 +14,16 @@ export interface Snapshot<T> {
     error: unknown
 }
 
-/** A typed view on one entry. */
-export interface Live<T> {
+/**
+ * A typed view on one value of the mirror: awaited, it gives the value; subscribed, every
+ * change of it. Nothing is requested until one of the two. A `PromiseLike`, not a `Promise`:
+ * `.catch` and `.finally` are on what `then` returns. Do not return one from an `async`
+ * function to hand on the view: that awaits it.
+ */
+export interface Live<T> extends PromiseLike<T> {
     getSnapshot(): Snapshot<T>
-    /** Calls `fn` on every change. A subscriber to an entry that is not fresh makes it load. */
+    /** Calls `fn` on every change. A subscriber to a value that is not fresh makes it load. */
     subscribe(fn: (snapshot: Snapshot<T>) => void): Unsubscribe
-    /** The value; a fresh entry answers locally, anything else sends one request that concurrent reads share. */
-    read(): Promise<T>
 }
 
 /** JSON with object keys in sorted order: equal values give equal text. */
@@ -50,6 +53,7 @@ export class Entry<T> implements Live<T> {
     #version = 0
     #inflight: Promise<T> | null = null
     #listeners = new Set<(snapshot: Snapshot<T>) => void>()
+    #watchers: ((value: T) => void)[] = []
     #snapshot: Snapshot<T>
 
     constructor(load: () => Promise<T>) {
@@ -66,13 +70,31 @@ export class Entry<T> implements Live<T> {
         return this.#version
     }
 
+    /**
+     * Calls `fn` with the value held, if any, then with the value held after each answer or
+     * push the entry takes, before subscribers hear of it: how a value derived from this one
+     * stays in step. Not a subscriber: it makes nothing load.
+     */
+    watch(fn: (value: T) => void): void {
+        this.#watchers.push(fn)
+        if (this.#hasValue) fn(this.#value as T)
+    }
+
     subscribe(fn: (snapshot: Snapshot<T>) => void): Unsubscribe {
         this.#listeners.add(fn)
         if (this.#state !== 'fresh' && this.#state !== 'loading') this.#refetch()
         return () => { this.#listeners.delete(fn) }
     }
 
-    read(): Promise<T> {
+    /** The value; a fresh entry answers locally, anything else sends one request that concurrent reads share. */
+    then<R1 = T, R2 = never>(
+        onfulfilled?: ((value: T) => R1 | PromiseLike<R1>) | null,
+        onrejected?: ((reason: any) => R2 | PromiseLike<R2>) | null,
+    ): Promise<R1 | R2> {
+        return this.#read().then(onfulfilled, onrejected)
+    }
+
+    #read(): Promise<T> {
         if (this.#state === 'fresh') return Promise.resolve(this.#value as T)
         if (this.#inflight) return this.#inflight
         const version = this.#version
@@ -81,8 +103,10 @@ export class Entry<T> implements Live<T> {
         try { loading = this.#load() } catch (e) { loading = Promise.reject(e) }
         const request = loading.then(
             (value) => {
-                if (version === this.#version) this.#accept(value)
-                return value
+                if (version !== this.#version) return value
+                this.#accept(value)
+                // The one held, which may be an equal object the entry had before.
+                return this.#value as T
             },
             (error) => {
                 if (version === this.#version) {
@@ -145,12 +169,13 @@ export class Entry<T> implements Live<T> {
             this.#value = value
             this.#hasValue = true
         }
+        for (const fn of this.#watchers) fn(this.#value as T)
         this.#error = undefined
         if (!same || this.#state !== 'fresh') this.#set('fresh')
     }
 
     #refetch(): void {
-        this.read().catch(() => {})
+        this.#read().catch(() => {})
     }
 
     #makeSnapshot(): Snapshot<T> {

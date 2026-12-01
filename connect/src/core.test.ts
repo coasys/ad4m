@@ -12,12 +12,7 @@ const { mockAgent, mockRuntime, mockClientInstance, hosting } = vi.hoisted(() =>
     status: vi.fn(),
     requestCapability: vi.fn().mockResolvedValue('req-123'),
     generateJwt: vi.fn().mockResolvedValue('jwt-token'),
-    hostingUserInfo: vi.fn().mockResolvedValue({
-      email: 'test@test.com',
-      remainingCredits: '100',
-      hotWalletAddress: '0x123',
-      freeAccess: false,
-    }),
+    hostingUserInfo: (): unknown => undefined,
     requestLoginVerification: vi.fn().mockResolvedValue({ success: true, message: 'Sent', requiresPassword: false, isExistingUser: true }),
     verifyEmailCode: vi.fn().mockResolvedValue('jwt-from-email'),
     loginUser: vi.fn().mockResolvedValue('jwt-from-login'),
@@ -25,14 +20,19 @@ const { mockAgent, mockRuntime, mockClientInstance, hosting } = vi.hoisted(() =>
     signMessage: vi.fn().mockResolvedValue({ signature: 'sig', publicKey: 'pk' }),
     computeLog: vi.fn().mockResolvedValue([]),
     requestPayment: vi.fn().mockResolvedValue({ success: true, amountHOT: '100' }),
-    live: {} as { hostingUserInfo: () => unknown },
   };
 
   /**
    * The client's `hosting.info` entry as the mirror keeps it: a subscriber to an entry that is not
-   * fresh makes it read once through `mockAgent.hostingUserInfo` (the request), and `push` is an event.
+   * fresh makes it read once through `hosting.request`, and `push` is an event.
    */
   const hosting = {
+    request: vi.fn().mockResolvedValue({
+      email: 'test@test.com',
+      remainingCredits: '100',
+      hotWalletAddress: '0x123',
+      freeAccess: false,
+    }),
     snapshot: { state: 'unknown', value: undefined as unknown, error: undefined, initial: true },
     listeners: new Set<(s: unknown) => void>(),
     reset() {
@@ -48,22 +48,24 @@ const { mockAgent, mockRuntime, mockClientInstance, hosting } = vi.hoisted(() =>
       this.snapshot = { state: 'error', value: undefined, error, initial: false };
       this.listeners.forEach((fn) => fn(this.snapshot));
     },
-    /** A read of an entry that is not fresh sends one request. */
-    read() {
+    /** Awaiting an entry that is not fresh sends one request. */
+    then(onfulfilled?: (value: unknown) => unknown, onrejected?: (error: unknown) => unknown) {
       this.snapshot = { ...this.snapshot, state: 'loading' };
-      return mockAgent.hostingUserInfo().then((value: unknown) => { this.push(value); return value; });
+      return this.request()
+        .then((value: unknown) => { this.push(value); return value; })
+        .then(onfulfilled, onrejected);
     },
     getSnapshot() { return this.snapshot; },
     subscribe(fn: (s: unknown) => void) {
       this.listeners.add(fn);
       if (this.snapshot.state === 'unknown') {
         this.snapshot = { ...this.snapshot, state: 'loading' };
-        mockAgent.hostingUserInfo().then((value: unknown) => this.push(value));
+        this.request().then((value: unknown) => this.push(value));
       }
       return () => { this.listeners.delete(fn); };
     },
   };
-  mockAgent.live = { hostingUserInfo: () => hosting };
+  mockAgent.hostingUserInfo = () => hosting;
 
   const mockRuntime = {
     info: vi.fn().mockResolvedValue({}),
@@ -118,7 +120,7 @@ describe('Ad4mConnect', () => {
     mockAgent.status.mockClear();
     mockAgent.requestCapability.mockClear();
     mockAgent.generateJwt.mockClear();
-    mockAgent.hostingUserInfo.mockClear();
+    hosting.request.mockClear();
     hosting.reset();
     mockAgent.requestLoginVerification.mockClear();
     mockAgent.verifyEmailCode.mockClear();
@@ -848,7 +850,7 @@ describe('Ad4mConnect', () => {
 
       expect(events[0]).toMatchObject({ email: 'test@test.com', remainingCredits: 100 });
       expect(conn.userInfo).toMatchObject({ email: 'test@test.com', remainingCredits: 100, hotWalletAddress: '0x123' });
-      expect(mockAgent.hostingUserInfo).toHaveBeenCalledTimes(1);
+      expect(hosting.request).toHaveBeenCalledTimes(1);
     });
 
     it('a pushed value dispatches userinfochange and creditlow, with no request', async () => {
@@ -864,7 +866,7 @@ describe('Ad4mConnect', () => {
       hosting.push({ email: 'test@test.com', remainingCredits: '0', hotWalletAddress: null, freeAccess: false });
       expect(seen.slice(1)).toEqual(['userinfochange', 'creditdepleted', 'creditlow']);
       expect(conn.userInfo).toMatchObject({ remainingCredits: 0, hotWalletAddress: null });
-      expect(mockAgent.hostingUserInfo).toHaveBeenCalledTimes(1);
+      expect(hosting.request).toHaveBeenCalledTimes(1);
     });
 
     it('startCreditSubscription() keeps one listener however often it runs, and disconnect() releases it', async () => {
@@ -891,8 +893,8 @@ describe('Ad4mConnect', () => {
         listeners: { value: new Set() },
         snapshot: { value: { state: 'fresh', value: undefined, error: undefined, initial: false }, writable: true },
       });
-      const original = mockAgent.live;
-      mockAgent.live = { hostingUserInfo: () => second };
+      const original = mockAgent.hostingUserInfo;
+      mockAgent.hostingUserInfo = () => second;
       try {
         (conn as any).buildClient();
         expect(hosting.listeners.size).toBe(0);
@@ -903,7 +905,7 @@ describe('Ad4mConnect', () => {
         expect(events).toHaveLength(1);
         expect(events[0]).toMatchObject({ email: 'new@test.com', remainingCredits: 7 });
       } finally {
-        mockAgent.live = original;
+        mockAgent.hostingUserInfo = original;
       }
     });
 
@@ -921,20 +923,20 @@ describe('Ad4mConnect', () => {
       try {
         conn.startCreditSubscription();
         await vi.advanceTimersByTimeAsync(0);
-        expect(mockAgent.hostingUserInfo).toHaveBeenCalledTimes(1);
+        expect(hosting.request).toHaveBeenCalledTimes(1);
 
         hosting.fail(new Error('down'));
         await vi.advanceTimersByTimeAsync(29_000);
-        expect(mockAgent.hostingUserInfo).toHaveBeenCalledTimes(1);
+        expect(hosting.request).toHaveBeenCalledTimes(1);
         await vi.advanceTimersByTimeAsync(1_000);
-        expect(mockAgent.hostingUserInfo).toHaveBeenCalledTimes(2);
+        expect(hosting.request).toHaveBeenCalledTimes(2);
         expect(hosting.getSnapshot().state).toBe('fresh');
 
         // A second failure, then a disconnect: no further read.
         hosting.fail(new Error('down'));
         await conn.disconnect();
         await vi.advanceTimersByTimeAsync(60_000);
-        expect(mockAgent.hostingUserInfo).toHaveBeenCalledTimes(2);
+        expect(hosting.request).toHaveBeenCalledTimes(2);
       } finally {
         vi.useRealTimers();
       }
@@ -947,7 +949,7 @@ describe('Ad4mConnect', () => {
       try {
         conn.startCreditSubscription();
         await vi.advanceTimersByTimeAsync(10 * 60_000);
-        expect(mockAgent.hostingUserInfo).toHaveBeenCalledTimes(1);
+        expect(hosting.request).toHaveBeenCalledTimes(1);
       } finally {
         vi.useRealTimers();
       }

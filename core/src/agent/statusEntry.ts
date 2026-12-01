@@ -22,7 +22,7 @@ export function agentStatusEntry(apiClient: ApiClient): Entry<AgentStatus> {
  */
 export async function agentDid(apiClient: ApiClient): Promise<string | null> {
     const entry = agentStatusEntry(apiClient)
-    const did = (await entry.read()).did || null
+    const did = (await entry).did || null
     if (!did) entry.invalidate()
     return did
 }

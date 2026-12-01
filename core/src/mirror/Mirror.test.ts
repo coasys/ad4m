@@ -18,18 +18,18 @@ describe('Mirror entry transitions', () => {
     it('unknown -> loading -> fresh: a read sends one request and keeps the answer', async () => {
         const { entry, load, asks } = setup<string>()
         expect(entry.getSnapshot().state).toBe('unknown')
-        const read = entry.read()
+        const read = entry.then()
         expect(entry.getSnapshot().state).toBe('loading')
         asks[0].resolve('a')
         expect(await read).toBe('a')
         expect(entry.getSnapshot()).toMatchObject({ state: 'fresh', value: 'a' })
-        expect(await entry.read()).toBe('a')
+        expect(await entry).toBe('a')
         expect(load).toHaveBeenCalledTimes(1)
     })
 
     it('concurrent reads share one request', async () => {
         const { entry, load, asks } = setup<string>()
-        const reads = [entry.read(), entry.read(), entry.read()]
+        const reads = [entry.then(), entry.then(), entry.then()]
         expect(load).toHaveBeenCalledTimes(1)
         asks[0].resolve('a')
         expect(await Promise.all(reads)).toEqual(['a', 'a', 'a'])
@@ -37,13 +37,13 @@ describe('Mirror entry transitions', () => {
 
     it('loading -> stale: an answer sent before the invalidation is returned once and not kept', async () => {
         const { entry, load, asks } = setup<string>()
-        const read = entry.read()
+        const read = entry.then()
         entry.invalidate()
         expect(entry.getSnapshot().state).toBe('stale')
         asks[0].resolve('old')
         expect(await read).toBe('old')
         expect(entry.getSnapshot()).toMatchObject({ state: 'stale', value: undefined })
-        const next = entry.read()
+        const next = entry.then()
         expect(load).toHaveBeenCalledTimes(2)
         asks[1].resolve('new')
         expect(await next).toBe('new')
@@ -51,19 +51,19 @@ describe('Mirror entry transitions', () => {
 
     it('fresh -> fresh: a value push replaces the value and notifies', async () => {
         const { entry, asks } = setup<{ n: number }>()
-        const read = entry.read()
+        const read = entry.then()
         asks[0].resolve({ n: 1 })
         await read
         const seen: unknown[] = []
         entry.subscribe((s) => seen.push(s.value))
         entry.push({ n: 2 })
         expect(seen).toEqual([{ n: 2 }])
-        expect(await entry.read()).toEqual({ n: 2 })
+        expect(await entry).toEqual({ n: 2 })
     })
 
     it('fresh -> fresh: a push of an equal value does not notify', async () => {
         const { entry, asks } = setup<{ a: number; b: number }>()
-        const read = entry.read()
+        const read = entry.then()
         asks[0].resolve({ a: 1, b: 2 })
         await read
         const listener = jest.fn()
@@ -76,7 +76,7 @@ describe('Mirror entry transitions', () => {
 
     it('a push while loading makes it fresh, and the earlier answer is not kept over it', async () => {
         const { entry, asks } = setup<string>()
-        const read = entry.read()
+        const read = entry.then()
         entry.push('pushed')
         asks[0].resolve('answer')
         expect(await read).toBe('answer')
@@ -85,13 +85,13 @@ describe('Mirror entry transitions', () => {
 
     it('fresh -> stale: an invalidation push marks it stale; the next read sends one request', async () => {
         const { entry, load, asks } = setup<string>()
-        const first = entry.read()
+        const first = entry.then()
         asks[0].resolve('a')
         await first
         entry.invalidate()
         expect(entry.getSnapshot()).toMatchObject({ state: 'stale', value: 'a' })
         expect(load).toHaveBeenCalledTimes(1)
-        const next = entry.read()
+        const next = entry.then()
         expect(load).toHaveBeenCalledTimes(2)
         asks[1].resolve('b')
         expect(await next).toBe('b')
@@ -106,7 +106,7 @@ describe('Mirror entry transitions', () => {
         const quiet = make('a')
         const watched = make('b')
         for (const e of [quiet, watched]) {
-            const read = e.entry.read()
+            const read = e.entry.then()
             e.asks[0].resolve('v')
             await read
         }
@@ -124,17 +124,17 @@ describe('Mirror entry transitions', () => {
         entry.subscribe((s) => seen.push(s.state))
         expect(load).toHaveBeenCalledTimes(1)
         asks[0].resolve('a')
-        await entry.read()
+        await entry
         expect(seen).toEqual(['loading', 'fresh'])
     })
 
     it('loading -> error: a failure is not cached and the next read retries', async () => {
         const { entry, load, asks } = setup<string>()
-        const failed = entry.read()
+        const failed = entry.then()
         asks[0].reject(new Error('down'))
         await expect(failed).rejects.toThrow('down')
         expect(entry.getSnapshot()).toMatchObject({ state: 'error', value: undefined })
-        const retry = entry.read()
+        const retry = entry.then()
         expect(load).toHaveBeenCalledTimes(2)
         asks[1].resolve('up')
         expect(await retry).toBe('up')
@@ -216,7 +216,7 @@ describe('Mirror entry review round', () => {
         const { entry, load, asks } = setup<string>()
         let joined: Promise<string> | undefined
         let reading = false
-        entry.subscribe((snapshot) => { if (snapshot.state === 'loading' && !reading) { reading = true; joined = entry.read() } })
+        entry.subscribe((snapshot) => { if (snapshot.state === 'loading' && !reading) { reading = true; joined = entry.then() } })
         expect(load).toHaveBeenCalledTimes(1)
         asks[0].resolve('a')
         expect(await joined).toBe('a')
@@ -234,21 +234,21 @@ describe('Mirror entry review round', () => {
         expect(typeof unsubscribe).toBe('function')
         await new Promise((r) => setTimeout(r, 0))
         expect(entry.getSnapshot()).toMatchObject({ state: 'error' })
-        await expect(entry.read()).resolves.toBe('ok')
+        await expect(entry.then()).resolves.toBe('ok')
         expect(entry.getSnapshot().state).toBe('fresh')
     })
 
     it('a retry shows no error while it loads, and keeps the last value', async () => {
         const { entry, asks } = setup<string>()
-        const first = entry.read()
+        const first = entry.then()
         asks[0].resolve('a')
         await first
         entry.invalidate()
-        const failing = entry.read()
+        const failing = entry.then()
         asks[1].reject(new Error('down'))
         await expect(failing).rejects.toThrow('down')
         expect(entry.getSnapshot()).toMatchObject({ state: 'error', value: 'a' })
-        const retry = entry.read()
+        const retry = entry.then()
         expect(entry.getSnapshot()).toMatchObject({ state: 'loading', value: 'a', error: undefined })
         asks[2].resolve('b')
         await retry
@@ -300,7 +300,7 @@ describe('Mirror entry review round', () => {
 
     it('an unwatched entry that failed is not read when a socket opens', async () => {
         const { mirror, entry, load, asks } = setup<string>()
-        const read = entry.read()
+        const read = entry.then()
         asks[0].reject(new Error('no socket'))
         await expect(read).rejects.toThrow('no socket')
         mirror.reloadWatched()
@@ -344,13 +344,13 @@ describe('Mirror.refuse', () => {
         const b = mirror.entry<string>({ method: 'b', load: bLoad })
         const cLoad = jest.fn(async () => { if (cLoad.mock.calls.length > 1) throw refused(); return 'c' })
         const cache = mirror.cache<string>({ method: 'c', options: () => ({ loadMany: async () => [], load: cLoad }) })
-        await a.read()
-        await b.read()
+        await a
+        await b
         await cache.get('k')
         b.subscribe(() => {})
         const reads: Promise<unknown>[] = []
         a.subscribe((s) => {
-            if (s.state === 'stale') reads.push(b.read(), cache.get('k'))
+            if (s.state === 'stale') reads.push(b.then(), cache.get('k'))
         })
         mirror.refuse()
         expect(reads).toHaveLength(2)
@@ -362,7 +362,7 @@ describe('Mirror.refuse', () => {
         const mirror = new Mirror(() => '', () => {}, () => null)
         const a = mirror.entry<string>({ method: 'a', load: async () => 'a' })
         const cache = mirror.cache<string>({ method: 'c', options: () => ({ loadMany: async () => [], load: async () => 'c' }) })
-        await a.read()
+        await a
         await cache.get('k')
         const view = cache.live('k')
         const heard: string[] = []
@@ -378,8 +378,8 @@ describe('Mirror.refuse', () => {
         const load = jest.fn(async () => 'x')
         const a = mirror.entry<string>({ method: 'a', load })
         const b = mirror.entry<string>({ method: 'b', load })
-        await a.read()
-        await b.read()
+        await a
+        await b
         const seen: string[] = []
         a.subscribe(() => seen.push(b.getSnapshot().state))
         mirror.markAllStale(false)
@@ -397,8 +397,8 @@ describe('Mirror: a reset or refusal during a drain', () => {
         const b = mirror.entry<string>({ method: 'b', load: bLoad })
         const cLoad = jest.fn(async (key: string) => key)
         const cache = mirror.cache<string>({ method: 'c', options: () => ({ loadMany: async (keys) => keys, load: cLoad }) })
-        await a.read()
-        await b.read()
+        await a
+        await b
         await cache.get('k')
         const heard: string[] = []
         b.subscribe((s) => heard.push(s.state))

@@ -238,11 +238,11 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         const expression = await b.client.expression.get(`${agentLanguage}://${did}`);
         expect(expression.author).to.equal(did);
         expect(expression.proof.valid).to.be.true;
-        const person = await b.client.agent.byDID(did);
+        const person = (await b.client.agent.byDID(did))!;
         expect(person.did).to.equal(did);
         expect(person.perspective!.links.map((l) => l.data.target)).to.deep.equal(["literal://string:Ada"]);
         // The device's own profile stays under its did:key.
-        expect((await b.client.agent.byDID(await keyOf(a))).did).to.equal(await keyOf(a));
+        expect((await b.client.agent.byDID(await keyOf(a)))?.did).to.equal(await keyOf(a));
     });
 
     it("refuses a claim on an executor started without --operator, and a stranger's first link", async () => {

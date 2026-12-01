@@ -24,14 +24,8 @@ export class RuntimeClient {
      * and read again after a reconnect; an answer sent before a reconnect is used once and
      * not kept. A failure (the SFU is not running yet) is not kept: the next read asks again.
      */
-    async sfuStatus(): Promise<SfuStatus> {
-        return this.live.sfuStatus().read()
-    }
-
-    /** Views on the client's mirror entries: subscribe for changes, or read. */
-    readonly live = {
-        /** The SFU status; {@link sfuStatus} reads it. */
-        sfuStatus: (): Live<SfuStatus> => sfuStatusEntry(this.#apiClient),
+    sfuStatus(): Live<SfuStatus> {
+        return sfuStatusEntry(this.#apiClient)
     }
 
     async tlsDomain(): Promise<string | null> {

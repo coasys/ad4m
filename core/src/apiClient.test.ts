@@ -1624,14 +1624,14 @@ describe('ApiClient when the executor refuses the token', () => {
         open()
         socket(0).open()
         const status = client.mirror.entry({ method: 'agent.status', load: () => call('agent.status') })
-        const first = status.read()
+        const first = status.then()
         await Promise.resolve()
         const req = socket(0).sent.find((m) => m.type === 'agent.status')!
         socket(0).reply({ id: req.id, result: { isUnlocked: true } })
         await first
         expect(status.getSnapshot().state).toBe('fresh')
         socket(0).drop(1008, REASON)
-        await expect(status.read()).rejects.toMatchObject({ status: 401, body: REASON })
+        await expect(status).rejects.toMatchObject({ status: 401, body: REASON })
     })
 
     it('does not serve a warm expression after the refusal: the read fails with 401', async () => {
@@ -1701,7 +1701,7 @@ describe('ApiClient when the executor refuses the token', () => {
         open()
         socket(0).open()
         const status = client.mirror.entry({ method: 'agent.status', load: () => call('agent.status') })
-        const first = status.read()
+        const first = status.then()
         await Promise.resolve()
         socket(0).reply({ id: socket(0).sent.find((m) => m.type === 'agent.status')!.id, result: { isUnlocked: true } })
         await first

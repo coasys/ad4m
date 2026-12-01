@@ -86,7 +86,7 @@ export default class Ad4mConnect extends EventTarget {
   connectedHost: RemoteHost | null = null;
   /** The executor's account for this user, read from the client's mirror; null before it is first read. */
   get userInfo(): UserInfo | null {
-    const info = this.ad4mClient?.agent.live.hostingUserInfo().getSnapshot().value;
+    const info = this.ad4mClient?.agent.hostingUserInfo().getSnapshot().value;
     return info ? toUserInfo(info) : null;
   }
   hostIndexUrl: string;
@@ -444,7 +444,7 @@ export default class Ad4mConnect extends EventTarget {
   // Hosting: credits
 
   /**
-   * Follow the user's credits. The client's mirror keeps them (`agent.live.hostingUserInfo()`):
+   * Follow the user's credits. The client's mirror keeps them (`agent.hostingUserInfo()`):
    * one `hosting.info` read, then the executor's `hosting-user-info-changed` events, and a read
    * again after a reconnect. Each value that arrives dispatches `userinfochange`, and
    * `creditdepleted` or `creditlow` when it is at or under the limit. Runs once however often it is called.
@@ -453,14 +453,14 @@ export default class Ad4mConnect extends EventTarget {
     if (!this.ad4mClient) return;
 
     this.stopCreditSubscription();
-    const live = this.ad4mClient.agent.live.hostingUserInfo();
+    const live = this.ad4mClient.agent.hostingUserInfo();
     const announce = (snapshot: ReturnType<typeof live.getSnapshot>) => {
       if (snapshot.state === 'error') {
         // The entry keeps no failure for a later read, so nothing else would ask again until a reconnect.
         if (!this.creditRetry) {
           this.creditRetry = setTimeout(() => {
             this.creditRetry = undefined;
-            live.read().catch(() => {});
+            live.then(undefined, () => {});
           }, CREDIT_RETRY_MS);
         }
         return;
