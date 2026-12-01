@@ -165,11 +165,9 @@ pub(super) fn resolve_link_keys(
 /// reintroduced through this side door. The query's `linkStatus` (#1116)
 /// applies here too, so a Shared-only read lists only Shared links.
 ///
-/// Links whose signature did not verify are withheld by default, the same
-/// [`proof_valid_filter`] the instance query applies (#1113), so a forged
-/// annotation or member link is not reintroduced here either. With
-/// `verification` they are returned, and the consumer gates on the
-/// verdict below or verifies `proof` itself.
+/// These rows use the same [`proof_valid_filter`] as the instance query:
+/// signed or mounted by default, signed-only for flow evidence, and any
+/// provenance when `includeUnverified` opts in.
 ///
 /// Each row's `proof` carries the store's signature verdict as `valid` /
 /// `invalid` (#1115), recorded at insert time from the signature itself, so a
@@ -177,8 +175,7 @@ pub(super) fn resolve_link_keys(
 /// — the shape `perspective.get` returns — and a consumer can gate on the
 /// verdict without redoing the crypto. Only a stored `"true"` reads as valid;
 /// a missing annotation reads `valid: false`, never "unsigned but valid". So
-/// under the default filter every row reads `valid: true`; only
-/// `verification` surfaces `valid: false` rows. A link stored without a
+/// mounted records retain `valid: false` even when the policy admits them. A link stored without a
 /// proof comes back as `{"key": "", "signature": "", "valid": false,
 /// "invalid": true}`: `LinkExpression::compute_proof_valid` returns `false`
 /// for it.

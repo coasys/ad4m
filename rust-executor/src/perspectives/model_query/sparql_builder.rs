@@ -433,8 +433,8 @@ fn order_key_link(guard: LinkGuard, subject: &str, predicate: &str, object: &str
 ///
 /// It sits next to [`proof_valid_filter`] on the same `?_reifier`, so the two
 /// combine per link: a row is kept when its link has the status **and**
-/// verified (or the query set `verification`). A Local link that did not
-/// verify is withheld under `Some(Local)` unless `verification` is set.
+/// meets the verification policy. Ordinary queries admit signed or mounted
+/// links; flow evidence admits only signed links.
 ///
 /// Scope: this filters the rows that hydrate an instance, in both query plans,
 /// including the include and `$` projection sub-queries that hydrate related
@@ -632,7 +632,7 @@ impl<'a> LinkGuard<'a> {
 /// separately: the reverse relations in `relations.rs`, and a typed relation's
 /// generated getter and a relation's `where` (`getters.rs`).
 ///
-/// Empty when no status is requested and `verification` is `Some(true)`.
+/// Empty when no status is requested and `verification` is `VerificationPolicy::Any`.
 pub(super) fn verified_link_exists(
     subject: &str,
     predicate: &str,

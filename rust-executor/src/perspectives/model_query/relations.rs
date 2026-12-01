@@ -43,7 +43,7 @@ use crate::types::LinkStatus;
 ///
 /// With a `link_status` (#1116), only links of that status are read, and a
 /// link whose signature did not verify is not read unless the query opted in
-/// with `verification` (#1113). Both are checked on one reifier
+/// with `includeUnverified` (#1113), or the policy admits a mounted record. Both are checked on one reifier
 /// ([`verified_link_exists`]).
 pub fn resolve_reverse_relations(
     stop: &EvalStop,
@@ -133,7 +133,8 @@ pub fn resolve_reverse_relations(
 /// that does not set its own inherits each of them, so a Shared-only read stays
 /// Shared-only on the included instances, and a caller that asked to see
 /// unverified rows sees them there too. A sub-query's own setting wins,
-/// including an explicit `includeUnverified: false`.
+/// including an explicit `includeUnverified: false`, except that signed-only
+/// evidence stays signed-only throughout its includes.
 pub(super) async fn resolve_includes_recursive(
     stop: &EvalStop,
     store: &SparqlStore,

@@ -1,6 +1,5 @@
 //! The links a mount writes, told apart from everyone else's by a ledger
-//! in the store: every `Local` link a mount writes (records, its version
-//! link, its class claims) is stored together with an
+//! in the store: every `Local` record link a mount writes is stored together with an
 //! `ad4m://ontology/mountedBy <lang>` mark on its reifier
 //! (`SparqlStore::add_mount_links`), in one transaction. The mark is in the
 //! store's own metadata vocabulary, which every link write and import
