@@ -111,3 +111,34 @@ async fn m1c_fixed_endpoint_does_not_make_required_membership_fresh() {
         json!(["test://second"])
     );
 }
+
+#[tokio::test]
+async fn m1c_alias_preflight_registers_the_first_hardwired_class() {
+    let p = mount_thing_perspective(r#"{
+        "target_class":"test://Ordinary",
+        "constructor_actions":[{"action":"addLink","source":"this","predicate":"rdf://type","target":"test://Ordinary"}],
+        "properties":[{"name":"type","path":"rdf://type","has_value":"test://Ordinary","min_count":1,"max_count":1}]
+    }"#).await;
+    let perspective = crate::perspectives::get_perspective(&p.0).unwrap();
+    assert!(perspective.get_shape("ad4m://FlowInstance").is_err());
+    let result = call("perspective.mutate", json!({"uuid":p.0,"ops":[
+        {"op":"create","class":"test://Ordinary","id":"test://ordinary"},
+        {"op":"create","class":"ad4m://FlowInstance","id":"test://flow","values":{"flowUri":"test://definition","subject":"test://ordinary"}}
+    ]})).await.unwrap();
+    assert_eq!(result["ids"], json!(["test://ordinary", "test://flow"]));
+    assert!(perspective.get_shape("ad4m://FlowInstance").is_ok());
+    let links = perspective
+        .get_links(&crate::types::LinkQuery {
+            source: Some("test://flow".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        links.iter().any(
+            |link| link.data.predicate.as_deref() == Some("ad4m://flow/base")
+                && link.data.target == "test://ordinary"
+        ),
+        "{links:?}"
+    );
+}
