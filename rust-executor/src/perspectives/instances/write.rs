@@ -4,18 +4,9 @@
 //! `acts_as()`), and typed params, checks the write against the class's shape before writing
 //! anything, and returns a typed result or an [`InstanceError`].
 //!
-//! Batches: a write without `batch_id` lands in a batch of its own that it commits (a create or
-//! update) or writes its links one by one (a collection write, a remove's cascade). With
-//! `batch_id` it writes into the caller's open batch and leaves it open: nothing is visible
-//! until the caller commits. A failure part way through a write into the caller's batch leaves
-//! what it staged there; the caller discards the batch (`perspective.discardBatch`) rather than
-//! commit it to keep the calls that succeeded — earlier calls' staged work is the caller's,
-//! not this write's, to throw away. Reads the write does of the links it manages see the
-//! batch's staged work (`get_links_effective`); instance existence reads committed state
-//! only, except in a `mutate` call, which overlays the instances its own earlier ops created or
-//! removed ([`super::Pending`]), so create-then-update of a new instance in one call works.
-//! In separate calls into one batch, the later call fails `notFound`: the earlier one only
-//! staged the instance, and the store does not show it before the commit.
+//! The public adapters in `single` run one op through `mutate`. The `_with` functions
+//! here stage into mutate's private batch and read its `Pending` view. Mutate owns
+//! preflight, deferred calls, publication, failure cleanup and effect tracking.
 
 use super::validate::{resolve_collection, value_text};
 use super::{
@@ -27,7 +18,7 @@ use super::{
 use crate::agent::AgentContext;
 use crate::mcp::shacl;
 use crate::perspectives::model_query::existence_predicates;
-use crate::perspectives::perspective_instance::{with_owned_call_batch, PerspectiveInstance};
+use crate::perspectives::perspective_instance::PerspectiveInstance;
 use crate::types::{Link, LinkExpression, LinkQuery, LinkStatus};
 use deno_core::anyhow::anyhow;
 use serde::{Deserialize, Serialize};
@@ -54,9 +45,8 @@ pub struct InstanceCreate {
     /// when it has one, else `ad4m://has_child`.
     pub parent: Option<String>,
     /// An open batch (`perspective.createBatch`) to stage the write into; it lands on the
-    /// batch's commit. Absent: the create commits on its own. On a non-validation error the
-    /// batch may hold a partial write — discard it (`perspective.discardBatch`), don't commit
-    /// it.
+    /// batch's commit. Absent: the create commits on its own. On failure this
+    /// write is discarded; the caller's batch keeps its earlier work.
     pub batch_id: Option<String>,
 }
 
@@ -180,66 +170,6 @@ pub struct CollectionItemRemoved {
     pub links_removed: usize,
 }
 
-/// The batch a create or update writes into.
-enum Batch {
-    /// The caller's: left open.
-    Caller(String),
-    /// The write's own: committed at the end, discarded on failure.
-    Own(String),
-}
-
-impl Batch {
-    async fn open(
-        perspective: &PerspectiveInstance,
-        batch_id: Option<String>,
-    ) -> Result<Self, InstanceError> {
-        match batch_id {
-            Some(id) => {
-                check_batch(perspective, Some(&id)).await?;
-                Ok(Batch::Caller(id))
-            }
-            None => Ok(Batch::Own(perspective.create_batch().await)),
-        }
-    }
-
-    async fn run<F: std::future::Future>(&self, write: F) -> F::Output {
-        match self {
-            Self::Own(id) => with_owned_call_batch(id.clone(), write).await,
-            Self::Caller(_) => write.await,
-        }
-    }
-
-    fn id(&self) -> String {
-        match self {
-            Batch::Caller(id) | Batch::Own(id) => id.clone(),
-        }
-    }
-
-    /// A step failed: drop the write's own batch so it does not sit in the store until the
-    /// timeout sweep. The caller's batch is the caller's to discard.
-    async fn abandon(&self, perspective: &PerspectiveInstance) {
-        if let Batch::Own(id) = self {
-            perspective.discard_batch(id).await;
-        }
-    }
-
-    async fn finish(
-        self,
-        perspective: &mut PerspectiveInstance,
-        agent: &AgentContext,
-        class_name: &str,
-    ) -> Result<(), InstanceError> {
-        match self {
-            Batch::Caller(_) => Ok(()),
-            Batch::Own(id) => perspective
-                .commit_batch(id, agent)
-                .await
-                .map(|_| ())
-                .map_err(|error| failed(class_name, WriteStep::Commit, error)),
-        }
-    }
-}
-
 /// `BatchNotFound` unless `batch_id` is absent or names an open batch.
 pub(super) async fn check_batch(
     perspective: &PerspectiveInstance,
@@ -298,17 +228,6 @@ fn target_matches(target: &str, spellings: &[(String, String)]) -> bool {
         .any(|(wanted, encoded)| target == wanted || target == encoded || decoded == *wanted)
 }
 
-/// Create an instance of a subject class, its collection items and its parent link, in one
-/// batch.
-pub async fn create(
-    perspective: &mut PerspectiveInstance,
-    agent: &AgentContext,
-    params: InstanceCreate,
-) -> Result<InstanceCreated, InstanceError> {
-    prepare_create_class(perspective, agent, &params.class_name).await?;
-    create_with(perspective, agent, params, &Pending::default()).await
-}
-
 /// Register executor-owned shapes before any create preflight resolves the class.
 pub(super) async fn prepare_create_class(
     perspective: &mut PerspectiveInstance,
@@ -326,7 +245,7 @@ pub(super) async fn prepare_create_class(
         })
 }
 
-/// [`create`], with what the earlier ops of the same `mutate` call did.
+/// Create, with what the earlier ops of the same `mutate` call did.
 pub(crate) async fn create_with(
     perspective: &mut PerspectiveInstance,
     agent: &AgentContext,
@@ -483,36 +402,35 @@ pub(crate) async fn create_with(
                 .map_err(|e| failed(&class_name, WriteStep::CreateSubject, e))?;
         }
     }
-    let batch = Batch::open(perspective, params.batch_id).await?;
-    match batch
-        .run(perspective.create_subject_raw(
+    let batch = params.batch_id;
+    check_batch(perspective, batch.as_deref()).await?;
+    match perspective
+        .create_subject_raw(
             subject_class(&class_name),
             base_uri.clone(),
             Some(Value::Object(initial_values)),
-            Some(batch.id()),
+            batch.clone(),
             agent,
-        ))
+        )
         .await
     {
         Ok(Some(minted)) => base_uri = minted,
         Ok(None) => {}
         Err(e) => {
-            batch.abandon(perspective).await;
             return Err(failed(&class_name, WriteStep::CreateSubject, e));
         }
     }
 
-    if let Err(e) = batch
-        .run(perspective.run_collection_calls(
+    if let Err(e) = perspective
+        .run_collection_calls(
             call_adders,
             "ad4m://adder",
             &base_uri,
-            Some(&batch.id()),
+            batch.as_deref(),
             agent,
-        ))
+        )
         .await
     {
-        batch.abandon(perspective).await;
         return Err(failed(&class_name, WriteStep::CreateSubject, e));
     }
 
@@ -545,10 +463,9 @@ pub(crate) async fn create_with(
             };
             targets.push(target);
             if let Err(e) = perspective
-                .add_link(link, status.clone(), Some(batch.id()), agent)
+                .add_link(link, status.clone(), batch.clone(), agent)
                 .await
             {
-                batch.abandon(perspective).await;
                 return Err(failed(
                     &class_name,
                     WriteStep::AddCollectionItem {
@@ -568,12 +485,11 @@ pub(crate) async fn create_with(
                 &[],
                 &targets,
                 status.clone(),
-                Some(batch.id()),
+                batch.clone(),
                 agent,
             )
             .await
         {
-            batch.abandon(perspective).await;
             return Err(failed(
                 &class_name,
                 WriteStep::ResolveCollection {
@@ -591,17 +507,16 @@ pub(crate) async fn create_with(
     let parent = params.parent.filter(|s| !s.trim().is_empty());
     if let Some(parent) = &parent {
         let parent_id = link_target(parent.trim());
-        if let Err(e) = batch
-            .run(perspective.add_to_container(
+        if let Err(e) = perspective
+            .add_to_container(
                 &parent_id,
                 &base_uri,
                 &pending.staged(&parent_id),
-                Some(batch.id()),
+                batch.clone(),
                 agent,
-            ))
+            )
             .await
         {
-            batch.abandon(perspective).await;
             return Err(failed(
                 &class_name,
                 WriteStep::AddToParent {
@@ -612,8 +527,6 @@ pub(crate) async fn create_with(
         }
     }
 
-    batch.finish(perspective, agent, &class_name).await?;
-
     Ok(InstanceCreated {
         properties_set: validated.scalars.keys().cloned().collect(),
         class_name,
@@ -623,17 +536,7 @@ pub(crate) async fn create_with(
     })
 }
 
-/// Set properties of an existing instance, in one batch. "Existing" means
-/// committed: an instance created in the same batch is not found yet (`notFound`).
-pub async fn update(
-    perspective: &mut PerspectiveInstance,
-    agent: &AgentContext,
-    params: InstanceUpdate,
-) -> Result<InstanceUpdated, InstanceError> {
-    update_with(perspective, agent, params, &Pending::default()).await
-}
-
-/// [`update`], with what the earlier ops of the same `mutate` call did.
+/// Update, with what the earlier ops of the same `mutate` call did.
 pub(crate) async fn update_with(
     perspective: &mut PerspectiveInstance,
     agent: &AgentContext,
@@ -696,40 +599,27 @@ pub(crate) async fn update_with(
     // One batch for the whole update so remove-old + add-new per property lands atomically
     // (same reasoning as the per-class setters: without it a peer can observe the property as
     // unset in between).
-    let batch = Batch::open(perspective, params.batch_id).await?;
-    if let Err(e) = batch
-        .run(perspective.update_subject_staged(
+    let batch = params.batch_id;
+    check_batch(perspective, batch.as_deref()).await?;
+    if let Err(e) = perspective
+        .update_subject_staged(
             subject_class(&class_name),
             stored,
             Value::Object(values.clone()),
             &staged,
-            Some(batch.id()),
+            batch.clone(),
             agent,
-        ))
+        )
         .await
     {
-        batch.abandon(perspective).await;
         return Err(failed(&class_name, WriteStep::UpdateSubject, e));
     }
-    batch.finish(perspective, agent, &class_name).await?;
 
     Ok(InstanceUpdated {
         updated_properties: values.keys().cloned().collect(),
         class_name,
         base_uri,
     })
-}
-
-/// Remove an instance and every link touching it — the committed ones and, in a caller's
-/// batch, the ones the batch itself staged. Refuses when no committed instance of the class
-/// lives at the URI (one created in the same batch is not found yet), so a wrong class or URI
-/// cannot delete something else.
-pub async fn remove(
-    perspective: &mut PerspectiveInstance,
-    agent: &AgentContext,
-    params: InstanceRemove,
-) -> Result<InstanceRemoved, InstanceError> {
-    remove_with(perspective, agent, params, &Pending::default()).await
 }
 
 /// How many links `uri` holds, on the batch's effective graph.
@@ -750,7 +640,7 @@ async fn links_held(
     Ok(links.len())
 }
 
-/// [`remove`], with what the earlier ops of the same `mutate` call did.
+/// Remove, with what the earlier ops of the same `mutate` call did.
 pub(crate) async fn remove_with(
     perspective: &mut PerspectiveInstance,
     agent: &AgentContext,
@@ -792,8 +682,7 @@ pub(crate) async fn remove_with(
         .map_err(|e| failed(&class_name, WriteStep::ReadInstance, e))?;
     let held_removed = held_before.saturating_sub(held_after);
 
-    // Outside a batch the cascade is not atomic, so on failure the links already removed stay
-    // removed: the error says so, with the count.
+    // The count describes staged removals; mutate discards them if the cascade fails.
     match remove_incoming_links_of(perspective, &stored, batch).await {
         Ok(removed) => Ok(InstanceRemoved {
             class_name,
@@ -813,15 +702,8 @@ pub(crate) async fn remove_with(
 /// Add an item to a collection property of an instance. Adding an item that is already in the
 /// collection writes nothing (`linksAdded: 0`); membership is read on the batch's effective
 /// graph, so a member the same batch dropped reads as out and one it added reads as in.
-pub async fn add_to_collection(
-    perspective: &mut PerspectiveInstance,
-    agent: &AgentContext,
-    params: InstanceAddToCollection,
-) -> Result<CollectionItemAdded, InstanceError> {
-    add_to_collection_with(perspective, agent, params, &Pending::default()).await
-}
 
-/// [`add_to_collection`], with what the earlier ops of the same `mutate` call did.
+/// Add to a collection, with what the earlier ops of the same `mutate` call did.
 pub(crate) async fn add_to_collection_with(
     perspective: &mut PerspectiveInstance,
     agent: &AgentContext,
@@ -968,16 +850,16 @@ pub(crate) async fn add_to_collection_with(
     };
     // The member and its ordering entry go in one batch: with no caller's, they commit
     // together or not at all.
-    let batch = Batch::open(perspective, params.batch_id.clone()).await?;
+    let batch = params.batch_id.clone();
+    check_batch(perspective, batch.as_deref()).await?;
     let step = || WriteStep::AddCollectionItem {
         collection: collection.clone(),
         item: params.item_uri.clone(),
     };
     if let Err(e) = perspective
-        .add_link(link, status.clone(), Some(batch.id()), agent)
+        .add_link(link, status.clone(), batch.clone(), agent)
         .await
     {
-        batch.abandon(perspective).await;
         return Err(failed(&class_name, step(), e));
     }
     // An ordered relation also needs the entry that places the new member.
@@ -988,15 +870,13 @@ pub(crate) async fn add_to_collection_with(
             &members,
             &[target],
             status,
-            Some(batch.id()),
+            batch.clone(),
             agent,
         )
         .await
     {
-        batch.abandon(perspective).await;
         return Err(failed(&class_name, step(), e));
     }
-    batch.finish(perspective, agent, &class_name).await?;
     Ok(CollectionItemAdded {
         class_name,
         base_uri,
@@ -1129,50 +1009,8 @@ pub(super) async fn require_members_left(
 /// itself is untouched. Removing an item that is not in the collection writes nothing
 /// (`linksRemoved: 0`); membership is read on the batch's effective graph, and a member that
 /// exists only inside the batch leaves by cancelling its staged addition.
-pub async fn remove_from_collection(
-    perspective: &mut PerspectiveInstance,
-    agent: &AgentContext,
-    params: InstanceRemoveFromCollection,
-) -> Result<CollectionItemRemoved, InstanceError> {
-    let (class_name, shape) = resolve_writable_class(perspective, &params.class_name).await?;
-    let infos = class_properties(&shape);
-    let collection = resolve_collection(
-        &class_name,
-        &infos,
-        &params.collection,
-        &params.item_uri,
-        true,
-    )
-    .map_err(|error| invalid(&class_name, vec![error]))?
-    .name()
-    .to_string();
-    let mut result = super::mutate(
-        perspective,
-        agent,
-        vec![super::MutateOp::Update {
-            class: class_name,
-            id: params.base_uri,
-            set: Map::new(),
-            add: Default::default(),
-            remove: [(collection.clone(), vec![params.item_uri.clone()])]
-                .into_iter()
-                .collect(),
-        }],
-        params.batch_id,
-    )
-    .await
-    .map_err(|error| error.error)?;
-    let result = result.remove(0);
-    Ok(CollectionItemRemoved {
-        class_name: result.class_name,
-        base_uri: result.id,
-        collection,
-        item_uri: params.item_uri,
-        links_removed: result.links_removed,
-    })
-}
 
-/// [`remove_from_collection`], with what the earlier ops of the same `mutate` call did.
+/// Remove from a collection, with what the earlier ops of the same `mutate` call did.
 pub(crate) async fn remove_from_collection_with(
     perspective: &mut PerspectiveInstance,
     agent: &AgentContext,

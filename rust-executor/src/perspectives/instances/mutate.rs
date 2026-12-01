@@ -148,7 +148,18 @@ pub(crate) struct Mutated {
     pub class_name: String,
     pub id: String,
     pub deleted: bool,
+    pub details: WriteDetails,
+}
+
+/// Validated write results retained for the single-op tool adapters.
+#[derive(Default)]
+pub(crate) struct WriteDetails {
+    pub properties: Vec<String>,
+    pub collections: Vec<super::CollectionItems>,
+    pub parent: Option<String>,
+    pub links_added: usize,
     pub links_removed: usize,
+    pub already_member: bool,
 }
 
 fn call_error(error: InstanceError) -> MutateError {
@@ -766,7 +777,12 @@ async fn run_op(
                 class_name: created.class_name,
                 id: created.base_uri,
                 deleted: false,
-                links_removed: 0,
+                details: WriteDetails {
+                    properties: created.properties_set,
+                    collections: created.collections_set,
+                    parent: created.parent,
+                    ..Default::default()
+                },
             })
         }
         MutateOp::Update {
@@ -806,6 +822,7 @@ async fn run_op(
                 pending,
             )
             .await?;
+            let mut details = WriteDetails::default();
             if !set.is_empty() {
                 let updated = update_with(
                     perspective,
@@ -821,8 +838,8 @@ async fn run_op(
                 .await?;
                 class_name = updated.class_name;
                 base_uri = updated.base_uri;
+                details.properties = updated.updated_properties;
             }
-            let mut links_removed = 0;
             let mut emptied = Vec::new();
             let called = remove_calls
                 .run(perspective, agent, batch.as_deref())
@@ -857,7 +874,7 @@ async fn run_op(
                     if target_class == class {
                         class_name = removed.class_name;
                     }
-                    links_removed += removed.links_removed;
+                    details.links_removed += removed.links_removed;
                     base_uri = removed.base_uri;
                 }
             }
@@ -883,6 +900,8 @@ async fn run_op(
                     if target_class == class {
                         class_name = added.class_name;
                     }
+                    details.links_added += added.links_added;
+                    details.already_member = added.already_member;
                     base_uri = added.base_uri;
                 }
             }
@@ -922,7 +941,7 @@ async fn run_op(
                 class_name,
                 id: base_uri,
                 deleted: false,
-                links_removed,
+                details,
             })
         }
         MutateOp::Delete { class, id } => {
@@ -941,7 +960,10 @@ async fn run_op(
                 class_name: removed.class_name,
                 id: removed.base_uri,
                 deleted: true,
-                links_removed: removed.links_removed,
+                details: WriteDetails {
+                    links_removed: removed.links_removed,
+                    ..Default::default()
+                },
             })
         }
     }

@@ -32,6 +32,7 @@
 mod calls;
 pub mod error;
 pub mod mutate;
+mod single;
 pub mod validate;
 pub mod write;
 
@@ -41,16 +42,16 @@ mod tests;
 pub use error::{CascadeStep, InstanceError, WriteStep};
 pub(crate) use mutate::mutate;
 pub use mutate::{MutateError, MutateOp, ParentRef, PerspectiveMutateResult, Returns};
+pub use single::{add_to_collection, create, remove, remove_from_collection, update};
 pub(crate) use validate::coerce_scalar;
 pub use validate::{
     validate_properties, Cardinality, ReadOnlyReason, ValidatedWrite, ValidationError,
     ValidationProblem, WriteMode,
 };
 pub use write::{
-    add_to_collection, create, remove, remove_from_collection, update, CollectionItemAdded,
-    CollectionItemRemoved, CollectionItems, InstanceAddToCollection, InstanceCreate,
-    InstanceCreated, InstanceRemove, InstanceRemoveFromCollection, InstanceRemoved, InstanceUpdate,
-    InstanceUpdated,
+    CollectionItemAdded, CollectionItemRemoved, CollectionItems, InstanceAddToCollection,
+    InstanceCreate, InstanceCreated, InstanceRemove, InstanceRemoveFromCollection, InstanceRemoved,
+    InstanceUpdate, InstanceUpdated,
 };
 
 use crate::agent::AgentContext;
