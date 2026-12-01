@@ -42,6 +42,10 @@ export function interactions(address) {
         const record = { title: p.title ?? null, done: p.done ?? false, tags: p.tags ?? [] };
         if (p.children !== undefined) record.children = p.children;
         records.set(id, record);
+        if (p.waitForRelease) {
+          await new Promise(resolve => { globalThis.__mountCreateResume = resolve; });
+          delete globalThis.__mountCreateResume;
+        }
         if (p.emptyAddress) return { address: "" };
         if (p.failAfterWrite) throw new Error("create failed after writing");
         // A result that is not a MountDelta: its changed entry has no class.

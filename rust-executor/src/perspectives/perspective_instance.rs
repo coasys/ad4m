@@ -787,7 +787,7 @@ pub struct PerspectiveInstance {
     #[cfg(test)]
     pub(crate) mutate_gap_hook: Arc<std::sync::Mutex<Option<MutateGapHook>>>,
     /// Test-only hook run once by a validated write after it read the committed links its
-    /// decision rests on (a create's existence links, a removal's remaining members) and before
+    /// decision rests on (existence links, remaining members or collection actions) and before
     /// it decides, so a test can land a competing write between the two.
     /// A write that decided from a second read would see it; one that decides from the read it
     /// recorded does not.

@@ -228,6 +228,48 @@ export default function shaclRpcTests(testContext: TestContext) {
                     expect((await interact("project", "calls")).length).to.equal(beforeAdmission);
                     await p.discardBatch(abstractBatch);
                 });
+                await withPerspective("m1e-call-review", async p => {
+                    const shape: any = {
+                        target_class: "test://Card",
+                        constructor_actions: [{ action: "addLink", source: "this", predicate: "rdf://type", target: "test://Card" }],
+                        properties: [
+                            { path: "rdf://type", name: "type", has_value: "test://Card", min_count: 1, max_count: 1 },
+                            { path: "test://featured", name: "featured", node_kind: "IRI", relation_kind: "hasOne", max_count: 1, writable: true,
+                                setter: [{ action: "setSingleTarget", source: "this", predicate: "test://featured", target: "value" }] },
+                        ],
+                    };
+                    await p.registerShapes([SHACLShape.fromJSON(shape)]);
+                    await p.mutate([{ op: "create", class: "Card", id: "test://parent", values: { featured: "test://old" } }]);
+                    await p.mutate([
+                        { op: "create", class: "Card", id: "" },
+                        { op: "update", class: "Card", id: "test://parent", set: { featured: "" } },
+                    ]);
+                    expect(await p.get(new LinkQuery({ source: "test://parent", predicate: "test://featured" }))).to.have.length(0);
+                    const child = await p.mutate([{ op: "create", class: "card", id: "test://child", parent: { id: "test://parent", predicate: "test://child" } }]);
+                    expect(child.ids).to.deep.equal(["test://child"]);
+                    expect((await p.get(new LinkQuery({ source: "test://parent", predicate: "test://child" }))).map(l => l.data.target)).to.deep.equal(["test://child"]);
+
+                    const action = { action: "call", source: `${lang}://class/MountThing`, predicate: "create", target: "{}" };
+                    shape.constructor_actions = [action, action];
+                    await p.registerShapes([SHACLShape.fromJSON(shape)]);
+                    const before = (await interact("project", "calls")).length;
+                    let multiple: Error | undefined;
+                    try { await p.mutate([{ op: "create", class: "Card" }]); }
+                    catch (e) { multiple = e as Error; }
+                    expect(multiple?.message).to.contain("exactly one");
+                    expect((await interact("project", "calls")).length).to.equal(before);
+
+                    shape.constructor_actions = [action];
+                    shape.properties.push({ path: "test://children", name: "children", collection: true, node_kind: "IRI", relation_kind: "hasMany", min_count: 1,
+                        setter: [{ action: "call", source: "this", predicate: "update", target: "{}" }] });
+                    await p.registerShapes([SHACLShape.fromJSON(shape)]);
+                    const created = await p.mutate([{ op: "create", class: "Card", values: { children: ["test://A"] } }]);
+                    await p.add({ source: created.ids[0], predicate: "rdf://type", target: "test://Card" });
+                    await p.add({ source: created.ids[0], predicate: "test://children", target: "test://A" });
+                    await p.mutate([{ op: "update", class: "Card", id: created.ids[0], set: { children: ["test://B"] }, remove: { children: ["test://A"] } }]);
+                    const writes = await interact("project", "calls");
+                    expect(writes[writes.length - 1].params.children).to.deep.equal(["test://B"]);
+                });
                 await withPerspective("lazy-flow-registration", async p => {
                     await p.registerShapes([SHACLShape.fromJSON({
                         target_class: "test://Ordinary",
