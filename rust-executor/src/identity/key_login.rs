@@ -876,7 +876,7 @@ pub async fn renew(
             Err(_) => Err(SessionKeyError::StoreUnavailable),
         }
     };
-    let (read, checked_at) = match read {
+    let (read, from_cache) = match read {
         Err(SessionKeyError::StoreUnavailable)
             if now.saturating_sub(binding.checked_at()) < STORE_OUTAGE_GRACE =>
         {
@@ -884,16 +884,14 @@ pub async fn renew(
                 .resolver
                 .cached_session_key(&binding.scid, &binding.key)
                 .await;
-            // The grace is checked again at the commit: the read above may have run its
-            // whole timeout, past the end of a grace that had begun to run out.
-            let committed = now.saturating_add(started.elapsed().as_secs());
-            if committed.saturating_sub(binding.checked_at()) >= STORE_OUTAGE_GRACE {
-                (Err(SessionKeyError::StoreUnavailable), binding.checked_at())
-            } else {
-                (cached, binding.checked_at())
-            }
+            (cached, true)
         }
-        other => (other, now),
+        other => (other, false),
+    };
+    let checked_at = if from_cache {
+        binding.checked_at()
+    } else {
+        now
     };
     let key = match read {
         Ok(key) if key.admits() => key,
@@ -908,6 +906,17 @@ pub async fn renew(
     if !agent_speaks(service, &grant, &binding.scid).await {
         end(&grant);
         return Err(KeyLoginError::NotKnown);
+    }
+    // A renewal on the cached log checks the grace at the commit, after its last wait: the
+    // store read may have run its whole timeout, and the agent's lookup waits on the cache,
+    // past the end of a grace that had begun to run out.
+    if from_cache
+        && now
+            .saturating_add(started.elapsed().as_secs())
+            .saturating_sub(binding.checked_at())
+            >= STORE_OUTAGE_GRACE
+    {
+        return Err(KeyLoginError::StoreUnavailable);
     }
     let until = now + KEY_SESSION_TTL;
     let grant = Grants::global()
@@ -5837,6 +5846,70 @@ mod tests {
         assert_eq!(binding.checked_at(), checked);
         release.notify_one();
         no_operator();
+    }
+
+    // An agent-role renewal looks the agent's key up in the cache after the bound key's
+    // verdict. If that lookup waits until the grace has ended, the cached renewal is refused
+    // at the commit and the grant keeps its expiry.
+    #[tokio::test(start_paused = true)]
+    async fn a_cached_renewal_is_refused_when_the_agent_lookup_ran_past_the_grace() {
+        use tokio::sync::Notify;
+        let mut world = world(234).await;
+        no_operator();
+        let main = did_for_context(&AgentContext::main_agent()).unwrap();
+        let agent_key = device_multikey(&main).unwrap();
+        add_key(
+            &mut world.log,
+            agent_key.clone(),
+            enc_key_of(&agent_key).unwrap(),
+            KeyLife::Standing,
+        );
+        let world = world.with_store();
+        accept_signed(&world.service.cache, &world.log.events).await;
+        let _bound = MainBound::to(&world.log.scid());
+        let result = world.login_as(&world.phone).await.unwrap();
+        assert_eq!(result.role, SessionRole::App);
+        let session = open(&result.token).unwrap();
+        let binding = session.key_binding().unwrap();
+        let checked = binding.checked_at();
+        let expires = session.grant().unwrap().expires_at();
+
+        // The store is down: the renewal falls back to the cache at once, five seconds
+        // before the grace ends, and the agent's lookup then waits ten seconds.
+        world.store.store_down.store(true, Ordering::SeqCst);
+        world.service.cache.note_refreshed(&world.log.scid(), 0);
+        let at = checked + STORE_OUTAGE_GRACE - 5;
+        let mut statement = world.statement(&world.phone);
+        statement.purpose = KeyPurpose::Renew;
+        statement.grant = Some(result.grant_id.clone());
+        statement.challenge = world
+            .service
+            .challenges
+            .issue(&ChallengeSource::Grant(result.grant_id.clone()), at)
+            .unwrap()
+            .0;
+        statement.issued_at = at;
+        let proof = signed(statement, &world.phone);
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *crate::identity::resolver::tests::PAUSE_CACHED_KEY
+            .lock()
+            .unwrap() = Some((agent_key.to_string(), entered.clone(), release.clone()));
+        let service = Arc::new(world.service);
+        let renewing = tokio::spawn({
+            let session = session.clone();
+            async move { renew(&service, &session, proof, at).await }
+        });
+        entered.notified().await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        release.notify_one();
+        assert_eq!(
+            renewing.await.unwrap().unwrap_err(),
+            KeyLoginError::StoreUnavailable,
+            "the grace ended while the agent's lookup waited"
+        );
+        assert_eq!(session.grant().unwrap().expires_at(), expires);
+        assert_eq!(binding.checked_at(), checked);
+        world.store.store_down.store(false, Ordering::SeqCst);
     }
 
     // A login that the cache admits after its post-mint read failed keeps the store's last
