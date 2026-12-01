@@ -476,7 +476,8 @@ executor:
    activate the same Language through the existing language trust checks.
 
 `unmount` writes a new entry with `language: null` and removes the purpose's
-shapes. Each executor deactivates the mount and removes its mirror. Class claims
+shapes. The caller must own the perspective, including when retrying cleanup after
+the entry is gone. Each executor deactivates the mount and removes its mirror. Class claims
 belong to the purpose while its entry holds them, so another build can replace it.
 `perspective.mounts` reports each purpose's language, classes, entry author and time,
 phase, and `shapesBehind`. The last field compares the observed Language version

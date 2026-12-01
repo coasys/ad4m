@@ -451,7 +451,9 @@ impl PerspectiveInstance {
         caller: &AgentContext,
     ) -> Result<(), AnyError> {
         let Some(purpose) = self.purpose_of(lang_address).await? else {
-            // Nothing in force: only local state may be left to clean.
+            // Cleanup can still remove private mirror data after intent is gone.
+            self.authorise_mount_change(caller, &SharedMount::empty(lang_address))
+                .await?;
             self.deactivate(lang_address).await?;
             return Ok(());
         };
