@@ -30,8 +30,10 @@ Each of these values has this one getter.
   reload, or the stored value of a `persistentStale` key, is being shown) stops the reads the
   announcement had queued, and `_onClose` then asks for no reconnect. So a watched value never dials a
   socket by itself, and a reconnect reads each watched value once, after the
-  socket is back. A read the app started before `closeAll()` and that a keyed
-  cache had only queued (the tick's batch) can still dial once after it. A refused
+  socket is back. A keyed read that has not reached the executor yet (it waits on
+  the persistent tier or for the tick's batch) when something cancels it (a socket loss,
+  `closeAll()`, a refusal, a `set` or `delete` of its key) goes there only if the app
+  awaits it (`get`, `getMany`): such a read can still dial once after `closeAll()`. A refused
   token (`Mirror.refuse`) also makes the expression cache stale and blocks its
   persistent tier, so after it every read fails with 401: a cache the mirror creates
   after the refusal is refused from the start, and a call made while the refusal

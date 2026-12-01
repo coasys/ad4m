@@ -70,6 +70,53 @@ describe('KeyedCache', () => {
         expect(load).toHaveBeenCalledTimes(2);
     });
 
+    test.each<[string, (cache: KeyedCache<string>, key: string) => void]>([
+        ['markStale()', cache => cache.markStale(false)],
+        ['refuse()', cache => cache.refuse()],
+        ['delete()', (cache, key) => cache.delete(key)],
+    ])('after %s, a read still in the persistent tier goes to the source only if a get() waits for it', async (_, supersede) => {
+        for (const alone of [true, false]) {
+            const tier = deferred<undefined>();
+            const asked: string[] = [];
+            const cache = new KeyedCache<string>({
+                load: alone ? async key => { asked.push(key); return key; } : undefined,
+                loadMany: async keys => { asked.push(...keys); return keys; },
+                persistent: Object.assign(new MapStore<string>(), { get: () => tier.promise }),
+            });
+            cache.live('watched').subscribe(() => {});
+            cache.live('joined').subscribe(() => {});
+            const reads = Promise.all([cache.get('joined'), cache.get('own'), cache.getMany(['many'])]);
+            for (const key of ['watched', 'joined', 'own', 'many']) supersede(cache, key);
+            tier.resolve(undefined);
+            expect(await reads).toEqual(['joined', 'own', ['many']]);
+            expect(asked.sort()).toEqual(['joined', 'many', 'own']);
+        }
+    });
+
+    test('a get() whose stored value a refusal took back reaches the source, whatever resets the cache then', async () => {
+        const persistent = new MapStore<string>();
+        persistent.entries.set('k', { value: 'stored', ts: Date.now() });
+        const other = deferred<void>();
+        const asked: string[][] = [];
+        const cache = new KeyedCache<string>({
+            persistent,
+            loadMany: async keys => {
+                asked.push(keys);
+                if (keys.includes('other')) await other.promise;
+                return keys.map(() => 'source');
+            },
+        });
+        let refused = false;
+        cache.live('k').subscribe(snapshot => { if (refused && snapshot.state === 'loading') cache.markStale(false); });
+        const reads = Promise.all([cache.get('k'), cache.get('other')]);
+        await until(() => asked.length === 1); // the stored value of `k` waits for the batch
+        cache.refuse();
+        refused = true;
+        other.resolve();
+        expect(await reads).toEqual(['source', 'source']);
+        expect(asked).toEqual([['other'], ['k']]);
+    });
+
     test('maxBatch splits one tick of misses into calls of at most that size', async () => {
         const loadMany = jest.fn(async (keys: string[]) => keys);
         const cache = new KeyedCache<string>({ loadMany, maxBatch: 2 });

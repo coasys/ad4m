@@ -180,6 +180,27 @@ describe('the persistent tier never waits on a request', () => {
     });
 });
 
+describe('closeAll() while a stored profile is read again', () => {
+    test('the refresh of a profile that is only watched asks the executor nothing', async () => {
+        const client = new Ad4mClient(ORIGIN, 'alice');
+        databases.set('ad4m-agent-cache/agents', new Map([
+            [`${ORIGIN}|did:test:alice|did:test:friend`, { ts: Date.now(), value: { did: 'did:test:friend', directMessageLanguage: 'lang://stored' } }],
+        ]));
+        await client.agent.status();
+        let closed = false;
+        client.agent.byDID('did:test:friend').subscribe(snapshot => {
+            // The stored value is shown and its refresh has started, but not gone out.
+            if (!closed && snapshot.state === 'loading' && snapshot.value) { closed = true; client.close(); }
+        });
+        await until(() => closed);
+        // A later read of the app: its answer comes after anything the refresh would have sent.
+        // The socket that read opens then reloads the watched profile.
+        await client.agent.byDID('did:test:other');
+        expect(calls('agent.byDIDs').map(c => c.params.dids)).toEqual([['did:test:other'], ['did:test:friend']]);
+        client.close();
+    });
+});
+
 describe('profile memory limits', () => {
     test('byDID() keeps at most MAX_MEM_ENTRIES profiles; the oldest are read again', async () => {
         const original = AgentClient.MAX_MEM_ENTRIES;
