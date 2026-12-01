@@ -1,7 +1,7 @@
 import { expect } from "chai";
 import { ChildProcess } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { Ad4mClient, Ad4mModel, Flag, LanguageMetaInput, LinkQuery, Literal, Model, Perspective, Property, RpcError } from "@coasys/ad4m";
+import { Ad4mClient, Ad4mModel, Flag, InteractionCall, LanguageMetaInput, LinkQuery, Literal, Model, Perspective, Property, RpcError } from "@coasys/ad4m";
 import { startExecutor, baseUrl, gracefulShutdown } from "../utils/utils";
 import { getFreePorts, registerPorts, deregisterPorts } from "../helpers/ports.js";
 import path from "node:path";
@@ -115,8 +115,8 @@ describe("Mount integration", () => {
     let language: string;
     const timestamp = "2026-11-20T10:00:00.000Z";
     const author = "mounttest://user/original";
-    const interact = (name: string, params: unknown) => ad4m.expression.interact(
-      `${language}://project`, { name, parameters: [], parametersStringified: JSON.stringify(params) },
+    const interact = (name: string, params: object) => ad4m.expression.interact(
+      `${language}://project`, new InteractionCall(name, params),
     );
 
     before(async () => {

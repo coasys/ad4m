@@ -222,6 +222,7 @@ export function mountSnapshot() {
 }
 
 export async function expressionGet(address) {
-  if (!records.has(address)) return null;
-  return { author: "did:key:mount-test", timestamp: new Date(0).toISOString(), data: records.get(address), proof: { signature: "", key: "" } };
+  if (!records.has(address) && !expressions.has(address)) return null;
+  const data = expressions.has(address) ? expressions.get(address) : records.get(address);
+  return { author: "did:key:mount-test", timestamp: new Date(0).toISOString(), data, proof: { signature: "", key: "" } };
 }

@@ -130,7 +130,30 @@ async fn setup_with(
     classes: &[(&str, &str)],
     dynamic_class_tools: bool,
 ) -> (Ad4mMcpHandler, String, PerspectiveGuard) {
-    let (perspective, _shapes, _ctx) = setup_perspective_no_llm(classes).await;
+    // File-backed fixtures need a real expression writer and reader, including
+    // tests whose assertions concern validation or template versioning.
+    let file_language = if classes
+        .iter()
+        .any(|(_, sdna)| sdna.contains("QmzSYwdTestFileLanguage"))
+    {
+        crate::languages::mount_tests::load_mount_test_language().await
+    } else {
+        String::new()
+    };
+    let classes: Vec<_> = classes
+        .iter()
+        .map(|(name, sdna)| {
+            (
+                *name,
+                sdna.replace("QmzSYwdTestFileLanguage", &file_language),
+            )
+        })
+        .collect();
+    let classes: Vec<_> = classes
+        .iter()
+        .map(|(name, sdna)| (*name, sdna.as_str()))
+        .collect();
+    let (perspective, _shapes, _ctx) = setup_perspective_no_llm(&classes).await;
     let uuid = perspective.persisted.load().uuid.clone();
     register_perspective(uuid.clone(), perspective);
     let handler = Ad4mMcpHandler::new(admin_context(dynamic_class_tools));
@@ -3901,8 +3924,7 @@ async fn template_read_answers_with_the_stored_template_and_its_version() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn template_update_saves_the_schema_and_its_version_in_one_write() {
-    // No file language runs here, so the schema is stored as the text of what was written, and
-    // read back as that text: an object is what both sides can read.
+    // The expression language stores the schema and returns it on the next read.
     let (handler, uuid, _guard, base_uri) = template_setup(TEMPLATE_SDNA, small_template()).await;
     let patch = |version: u32| {
         json!({
@@ -3938,7 +3960,7 @@ async fn template_update_saves_the_schema_and_its_version_in_one_write() {
     );
     assert_eq!(after["version"], 2, "{after}");
     assert!(
-        after["schema"].to_string().contains("data_base64"),
+        schema_file_text(&after).contains("Goodbye"),
         "the schema is written as the file WE stores it as: {after}"
     );
 }
@@ -4054,10 +4076,14 @@ async fn two_updates_from_the_same_version_save_once() {
         .iter()
         .filter(|answer| answer.starts_with("Saved as version 2."))
         .count();
-    // The other reads the record the first saved. No file language runs here, so it cannot decode
-    // that schema and errors before it reaches the version check: what matters is that it saves
-    // nothing.
+    // The other reads the saved file and refuses its stale version.
     assert_eq!(saved, 1, "{first}\n{second}");
+    assert!(
+        [&first, &second]
+            .iter()
+            .any(|answer| answer.contains("has changed since it was read")),
+        "{first}\n{second}"
+    );
     let after = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
@@ -4260,12 +4286,12 @@ fn template_arguments(uuid: &str, base_uri: &str, own: Value) -> Value {
 /// The text of a stored schema file, as the template tools write it.
 fn schema_file_text(record: &Value) -> String {
     use base64::Engine;
-    let file: Value = match &record["schema"] {
-        Value::String(text) => serde_json::from_str(text).unwrap_or(Value::Null),
-        other => other.clone(),
-    };
+    let encoded = record["schema"]
+        .as_str()
+        .and_then(|url| url.strip_prefix("data:application/json;base64,"))
+        .unwrap_or_else(|| panic!("the schema is not a file data URL: {record}"));
     let bytes = base64::engine::general_purpose::STANDARD
-        .decode(file["data_base64"].as_str().unwrap_or_default())
+        .decode(encoded)
         .unwrap_or_else(|e| panic!("the schema is not a file ({e}): {record}"));
     String::from_utf8(bytes).expect("the schema file is text")
 }
@@ -4623,12 +4649,28 @@ async fn a_property_stored_through_a_language_takes_the_value_the_language_does(
             .instance_update(Parameters(InstanceUpdateParams {
                 perspective_id: uuid.clone(),
                 class_name: "Attachment".into(),
-                base_uri,
-                properties: props(&[("file", file)]),
+                base_uri: base_uri.clone(),
+                properties: props(&[("file", file.clone())]),
             }))
             .await,
     );
     assert_eq!(on_a_file["success"], true, "{on_a_file}");
+    let targets = targets_of(&uuid, &base_uri, "ns://attachment_file").await;
+    assert_eq!(targets.len(), 1);
+    assert!(targets[0].ends_with("://e1"), "{targets:?}");
+    let stored = parse(
+        &handler
+            .instance_get(Parameters(InstanceGetParams {
+                perspective_id: uuid,
+                class_name: "Attachment".into(),
+                base_uri,
+            }))
+            .await,
+    );
+    assert_eq!(
+        stored["file"], "data:application/json;base64,e30=",
+        "{stored}"
+    );
 }
 
 // ---- sh:in (allowed values) --------------------------------------------------
