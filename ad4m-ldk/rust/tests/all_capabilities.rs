@@ -93,6 +93,7 @@ impl MountCapability for Full {
         Ok(MountShapes {
             version: "1".into(),
             shapes: Vec::new(),
+            shared_dataset: false,
         })
     }
     async fn mount_snapshot(&mut self) -> LanguageResult<MountSnapshot> {

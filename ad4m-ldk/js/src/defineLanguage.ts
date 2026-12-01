@@ -83,7 +83,12 @@ export interface LanguageSourceCapability {
 }
 
 export interface MountShapeEntry { name: string; shape: object }
-export interface MountShapes { version: string; shapes: MountShapeEntry[] }
+export interface MountShapes {
+    version: string;
+    shapes: MountShapeEntry[];
+    /** True only when every owner reads the same dataset. Omission is per-user. */
+    sharedDataset?: boolean;
+}
 export interface MountEntry { class: string; address: Address; data: Record<string, unknown> }
 export interface MountSnapshot { entries: MountEntry[] }
 export interface MountCapability {
@@ -112,6 +117,8 @@ export interface MountClass {
  * same wire form `mount.shapes` writes by hand.
  */
 export interface MountClassesSpec {
+    /** True only when every owner reads the same dataset. Omission is per-user. */
+    sharedDataset?: boolean;
     /** The classes this language mounts. */
     classes: MountClass[];
     /**
@@ -553,7 +560,7 @@ export function defineLanguage(spec: LanguageSpec): FlatLanguageExports {
                             : uri
                     );
                 }
-                return { version, shapes };
+                return { version, shapes, ...(m.sharedDataset === undefined ? {} : { sharedDataset: m.sharedDataset }) };
             };
             out.mountSnapshot = m.snapshot.bind(m);
         } else {

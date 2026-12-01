@@ -238,6 +238,7 @@ every 15 seconds, so a missed signal is corrected then.
 - `mountSnapshot()` runs as the least owner DID of the mounting perspective.
   The executor permits several owners only when the Language's `mountShapes()`
   response declares `sharedDataset: true`; omission keeps the dataset per-user.
+  With `mount.classes`, set `mount.sharedDataset: true` to emit that declaration.
 
 ## Optional extensions
 

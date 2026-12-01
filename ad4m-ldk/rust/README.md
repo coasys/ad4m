@@ -256,6 +256,8 @@ again every 15 seconds, so a missed signal is corrected then.
 - `mount_snapshot()` runs as the least owner DID of the mounting perspective.
   The executor permits several owners only when the Language's `mountShapes()`
   response declares `sharedDataset: true`; omission keeps the dataset per-user.
+  Set `MountShapes.shared_dataset = true` on the returned envelope to opt in;
+  `MountShapes::from_classes` defaults it to false.
 
 ## Optional extensions
 
