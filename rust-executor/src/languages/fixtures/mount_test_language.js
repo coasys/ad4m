@@ -61,7 +61,7 @@ export function interactions(address) {
           const p = plain(params);
           calls.push({ address, name: "removeChildren", params: p });
           const record = records.get(p.id);
-          record.children = record.children.filter(child => !p.children.includes(child));
+          record.children = (record.children ?? []).filter(child => !p.children.includes(child));
           return delta(p.id);
         } },
       { label: "Calls", name: "calls", parameters: [],

@@ -81,7 +81,8 @@ mod shapes;
 pub(crate) use abstract_classes::faults::fail_next_index;
 pub use call_actions::with_interact_grant;
 pub(crate) use call_actions::{
-    call_attempted, defer_call_actions, track_call_effects, with_owned_call_batch,
+    call_attempted, complete_started_call_actions, defer_call_actions, track_call_effects,
+    with_owned_call_batch,
 };
 pub use shapes::{RegisterResult, ShapeSummary};
 mod runner;

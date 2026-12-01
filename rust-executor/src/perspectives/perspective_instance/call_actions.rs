@@ -13,7 +13,7 @@
 //! (§3.4). An action list that mixes calls and link actions is an
 //! authoring error.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 use deno_core::anyhow::anyhow;
@@ -66,6 +66,37 @@ pub(crate) async fn track_call_effects<F: std::future::Future>(
             let result = write.await;
             let effects = CALL_EFFECTS.with(|effects| effects.take());
             (result, effects)
+        })
+        .await
+}
+
+tokio::task_local! {
+    // The socket may drop a mutation only until its first interaction attempt.
+    static COMPLETE_CALL_ACTIONS: Cell<bool>;
+}
+
+/// Cancellation before language effects drops the handler. Once an interaction
+/// is attempted, keep polling it so its minted ids or partial-effects error reach
+/// the caller. The cancellation branch and the write run on the same task.
+pub(crate) async fn complete_started_call_actions<F, C>(write: F, cancelled: C) -> Option<F::Output>
+where
+    F: std::future::Future,
+    C: std::future::Future,
+{
+    COMPLETE_CALL_ACTIONS
+        .scope(Cell::new(false), async {
+            tokio::pin!(write);
+            tokio::select! {
+                biased;
+                _ = cancelled => {
+                    if COMPLETE_CALL_ACTIONS.with(Cell::get) {
+                        Some(write.await)
+                    } else {
+                        None
+                    }
+                }
+                result = &mut write => Some(result),
+            }
         })
         .await
 }
@@ -291,6 +322,11 @@ impl PerspectiveInstance {
             if members.is_empty() {
                 continue;
             }
+            if calls.is_empty() {
+                return Err(anyhow!(
+                    "action list of {where_} no longer contains call actions"
+                ));
+            }
             for command in calls {
                 let mut values = Map::new();
                 values.insert(property.clone(), Value::Array(members.clone()));
@@ -499,6 +535,7 @@ impl PerspectiveInstance {
         let _ = CALL_EFFECTS.try_with(|effects| {
             let mut effects = effects.borrow_mut();
             effects.attempted = true;
+            let _ = COMPLETE_CALL_ACTIONS.try_with(|complete| complete.set(true));
         });
         let result = LanguageController::global_instance()
             .expression_interact(
@@ -561,6 +598,11 @@ impl PerspectiveInstance {
     ) -> Result<Option<String>, AnyError> {
         let where_ = format!("{class_name}.constructor");
         let (call_commands, _) = Self::partition_actions(commands, &where_)?;
+        if call_commands.len() != 1 {
+            return Err(anyhow!(
+                "{where_}: a call constructor requires exactly one action"
+            ));
+        }
         let values = match initial_values {
             Some(Value::Object(map)) => map,
             _ => Map::new(),
