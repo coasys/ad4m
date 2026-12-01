@@ -2166,9 +2166,13 @@ pub(crate) mod tests {
                     key_id: "m0".into(),
                 },
             };
-            self.inbox.lock().unwrap().push((
+            let mut inbox = self.inbox.lock().unwrap();
+            // Above every message it holds, as the store's seq.
+            let seq = inbox.iter().map(|(_, m)| m.seq).max().unwrap_or(0) + 1;
+            inbox.push((
                 address,
                 InboxMessage {
+                    seq,
                     id: id.into(),
                     sealed,
                     writer,
