@@ -548,6 +548,7 @@ async fn m2b_mounted_collection() -> (String, Registered, String) {
     perspective.mount(&lang).await.unwrap();
     let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
     shape["properties"][4]["min_count"] = json!(1);
+    shape["properties"][4]["setter"] = shape["properties"][1]["setter"].clone();
     shape["properties"][4]["adder"] = shape["properties"][1]["setter"].clone();
     shape["properties"][4]["remover"] = shape["properties"][1]["setter"].clone();
     perspective
@@ -597,10 +598,38 @@ async fn m2b_mount_required_collection_allows_replacement() {
 #[tokio::test]
 async fn m2b_mount_required_collection_refuses_emptying_before_call() {
     let (lang, p, id) = m2b_mounted_collection().await;
+    // The same language author and URL without the private mount mark must not count.
+    crate::perspectives::get_perspective(&p.0)
+        .unwrap()
+        .add_link_expression(
+            crate::types::LinkExpression {
+                author: lang.clone(),
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                data: crate::types::Link {
+                    source: id.clone(),
+                    predicate: Some("mounttest://child".into()),
+                    target: "test://forged".into(),
+                },
+                proof: crate::types::ExpressionProof::default(),
+                status: Some(crate::types::LinkStatus::Local),
+            },
+            crate::types::LinkStatus::Local,
+            None,
+        )
+        .await
+        .unwrap();
     let err = call("perspective.mutate", json!({"uuid":p.0,"ops":[{"op":"update","class":"MountThing","id":id,"remove":{"children":["test://sole"]}}]})).await.unwrap_err();
     assert_eq!(err.0, 422, "{err:?}");
     assert!(err.1.contains("missingRequired"), "{err:?}");
     assert_eq!(call_count(&lang).await, 0);
+}
+
+#[tokio::test]
+async fn m2b_mount_required_collection_set_does_not_conflict_with_its_delta() {
+    let (lang, p, id) = m2b_mounted_collection().await;
+    let result = call("perspective.mutate", json!({"uuid":p.0,"ops":[{"op":"update","class":"MountThing","id":id,"set":{"children":["test://sole","test://replacement"]},"remove":{"children":["test://sole"]},"add":{"children":["test://replacement"]}}],"returns":{"kind":"rows"}})).await.unwrap();
+    assert_eq!(call_count(&lang).await, 3);
+    assert_eq!(result["rows"][0]["children"], json!(["test://replacement"]));
 }
 
 #[tokio::test]
