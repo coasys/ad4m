@@ -173,6 +173,61 @@ export default function shaclRpcTests(testContext: TestContext) {
                     expect((await interact("project", "calls")).length).to.equal(beforeRemovals + 1);
 
                 });
+                await withPerspective("review-call-actions", async p => {
+                    const action = (predicate: string, params = {}) => ({ action: "call", source: "this", predicate, target: JSON.stringify(params) });
+                    const shape: any = {
+                        target_class: "mounttest://MountThing",
+                        constructor_actions: [{ ...action("create"), source: `${lang}://class/MountThing` }],
+                        destructor_actions: [action("update", { component: "a" }), action("update", { component: "b" }), action("update", { component: "a" })],
+                        properties: [
+                            { path: "rdf://type", name: "type", has_value: "mounttest://MountThing", min_count: 1, max_count: 1 },
+                            { path: "mounttest://title", name: "title", writable: true, max_count: 1, alias: { TextContent: "text" }, setter: [action("update")] },
+                            { path: "test://resolved", name: "resolved", writable: true, max_count: 1, resolve_language: lang,
+                                setter: [{ action: "setSingleTarget", source: "this", predicate: "test://resolved", target: "value" }] },
+                        ],
+                    };
+                    await p.registerShapes([SHACLShape.fromJSON(shape)]);
+                    const result = await p.mutate([{ op: "create", class: "MountThing", values: { title: "review" } }]);
+                    await p.add({ source: result.ids[0], predicate: "rdf://type", target: "mounttest://MountThing" });
+                    const before = (await interact("project", "calls")).length;
+                    await p.mutate([{ op: "delete", class: "MountThing", id: result.ids[0] }]);
+                    expect((await interact("project", "calls")).slice(before).map(c => c.params)).to.deep.equal([{ component: "a" }, { component: "b" }]);
+
+                    shape.constructor_actions[0].target = JSON.stringify({ emptyAddress: true });
+                    await p.registerShapes([SHACLShape.fromJSON(shape)]);
+                    let empty: Error | undefined;
+                    try { await p.mutate([{ op: "create", class: "MountThing", values: { title: "empty" } }]); }
+                    catch (e) { empty = e as Error; }
+                    expect(empty?.message).to.contain("empty address");
+                    expect(empty?.message).to.contain("not safe to repeat");
+
+                    shape.constructor_actions = [{ action: "addLink", source: "this", predicate: "rdf://type", target: "mounttest://MountThing" }];
+                    await p.registerShapes([SHACLShape.fromJSON(shape)]);
+                    const batch = await p.createBatch();
+                    const beforeAdmission = (await interact("project", "calls")).length;
+                    let denied: Error | undefined;
+                    try { await p.mutate([{ op: "create", class: "MountThing", id: "test://denied", values: { title: "denied", resolved: "value" } }], { batch }); }
+                    catch (e) { denied = e as Error; }
+                    expect(denied?.message).to.contain("cannot run inside a batch");
+                    expect((await interact("project", "calls")).length).to.equal(beforeAdmission);
+                    await p.discardBatch(batch);
+
+                    // The same abstract property reaches a call setter and a custom link resolver.
+                    const other = JSON.parse(JSON.stringify(shape));
+                    other.target_class = "test://Other";
+                    other.properties[0].has_value = "test://Other";
+                    other.properties[1].setter = other.properties[2].setter;
+                    other.properties[1].resolve_language = lang;
+                    await p.registerShapes([SHACLShape.fromJSON(other)]);
+                    for (const target of ["mounttest://MountThing", "test://Other"]) await p.add({ source: result.ids[0], predicate: "rdf://type", target });
+                    const abstractBatch = await p.createBatch();
+                    let abstractDenied: Error | undefined;
+                    try { await p.mutate([{ op: "update", class: "ad4m://TextContent", id: result.ids[0], set: { text: "denied" } }], { batch: abstractBatch }); }
+                    catch (e) { abstractDenied = e as Error; }
+                    expect(abstractDenied?.message).to.contain("cannot run inside a batch");
+                    expect((await interact("project", "calls")).length).to.equal(beforeAdmission);
+                    await p.discardBatch(abstractBatch);
+                });
                 await withPerspective("lazy-flow-registration", async p => {
                     await p.registerShapes([SHACLShape.fromJSON({
                         target_class: "test://Ordinary",
