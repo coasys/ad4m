@@ -46,7 +46,8 @@ pub(crate) fn future_slack() -> Duration {
 }
 
 /// How a member makes the language on their own node without the language
-/// language (design §3.4): a template source and its data.
+/// language: a template source and public metadata. Per-user secrets belong
+/// in local language settings, never in an entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct MountTemplate {
