@@ -56,6 +56,58 @@ describe("Mount integration", () => {
       await ad4m.languages.byAddress(language);
     });
 
+    it("reports shape mismatch until an owner adopts the new version", async () => {
+      await interact("setVersion", {version: "2"});
+      const perspective = await ad4m.perspective.add("mount versions");
+      try {
+        await perspective.mount(language);
+        expect((await perspective.mounts())[0].shapesBehind).to.equal(false);
+        await interact("setVersion", {version: "3"});
+        await perspective.syncMount(language);
+        const behind = (await perspective.mounts())[0];
+        expect(behind.shapesBehind).to.equal(true);
+        expect(behind.shapesVersion).to.equal("2");
+        await perspective.mount(language);
+        expect((await perspective.mounts())[0].shapesBehind).to.equal(false);
+        expect((await perspective.mounts())[0].shapesVersion).to.equal("3");
+      } finally {
+        await ad4m.perspective.remove(perspective.uuid);
+        await interact("setVersion", {version: "2"});
+      }
+    });
+
+    it("resyncs provenance-only changes and excludes mirrors from signed evidence queries", async () => {
+      const perspective = await ad4m.perspective.add("mount evidence");
+      try {
+        await interact("setSnapshotFault", {extra: [
+          {class: "MountThing", address: "evidence", data: {title: "evidence"}, author, timestamp},
+        ]});
+        await perspective.mount(language);
+        const ordinary = await perspective.modelQuery("MountThing", "{}");
+        expect(ordinary.instances).to.have.length(1);
+        const signed = await perspective.modelQuery("MountThing", JSON.stringify({verificationPolicy: "signedOnly"}));
+        expect(signed.instances).to.have.length(0);
+        const updatedAuthor = "mounttest://user/updated";
+        const updatedTime = "2026-11-21T10:00:00.000Z";
+        await interact("setSnapshotFault", {extra: [
+          {class: "MountThing", address: "evidence", data: {title: "evidence"}, author: updatedAuthor, timestamp: updatedTime},
+        ]});
+        const report = await perspective.syncMount(language);
+        expect(report.added).to.equal(2);
+        expect(report.removed).to.equal(2);
+        for (const link of await perspective.get({source: `${language}://evidence`})) {
+          expect(link.author).to.equal(updatedAuthor);
+          expect(link.timestamp).to.equal(updatedTime);
+          expect(link.proof.valid).not.to.equal(true);
+        }
+        const unchanged = await perspective.syncMount(language);
+        expect([unchanged.added, unchanged.removed]).to.deep.equal([0, 0]);
+      } finally {
+        await ad4m.perspective.remove(perspective.uuid);
+        await interact("setSnapshotFault", {});
+      }
+    });
+
     for (const empty of ["author", "timestamp"]) {
       it(`keeps a repeated snapshot address visible with an empty ${empty}`, async () => {
         await interact("setSnapshotFault", {});
@@ -68,7 +120,6 @@ describe("Mount integration", () => {
               { class: "MountThing", address: "t1", data: { title: "second" }, author, timestamp },
             ],
           });
-          const started = Date.now();
           const report = await perspective.syncMount(language);
           expect(report.skipped).to.deep.equal([]);
           const result = await perspective.modelQuery("MountThing", JSON.stringify({ includeUnverified: false }));
@@ -77,12 +128,8 @@ describe("Mount integration", () => {
           const links = await perspective.get({ source: `${language}://t1` });
           expect(links).to.have.length(2);
           const flag = links.find(link => link.data.predicate === "rdf://type")!;
-          expect(flag.author).to.equal(empty === "author" ? language : author);
-          if (empty === "timestamp") {
-            expect(Date.parse(flag.timestamp)).to.be.within(started, Date.now());
-          } else {
-            expect(flag.timestamp).to.equal(timestamp);
-          }
+          expect(flag.author).to.equal(author);
+          expect(flag.timestamp).to.equal(timestamp);
         } finally {
           await ad4m.perspective.remove(perspective.uuid);
           await interact("setSnapshotFault", {});
