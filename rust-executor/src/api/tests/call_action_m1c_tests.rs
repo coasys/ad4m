@@ -143,7 +143,7 @@ async fn m1c_alias_preflight_registers_the_first_hardwired_class() {
     );
 }
 
-fn tool_handler() -> crate::mcp::tools::Ad4mMcpHandler {
+pub(super) fn tool_handler() -> crate::mcp::tools::Ad4mMcpHandler {
     crate::mcp::tools::Ad4mMcpHandler::new(
         crate::mcp::server::McpContext::new(
             Some("test-admin".into()),

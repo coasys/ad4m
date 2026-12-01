@@ -185,3 +185,29 @@ async fn m1d_later_constructor_failure_preserves_the_first_minted_id() {
     assert_eq!(data["mintedIds"], json!([format!("{lang}://t1")]));
     assert_eq!(call_count(&lang).await, 2);
 }
+
+#[tokio::test]
+async fn m1d_dynamic_create_uses_minted_id_for_response_and_parent() {
+    let lang = load_mount_test_language().await;
+    let p = mount_thing_perspective(&mount_thing_shape(&lang).await).await;
+    let result = super::m1c::tool_handler().handle_dynamic_tool("mountthing_create",
+        Some(json!({"perspective_id":p.0,"expression_address":"test://proposed","parent":"test://parent","title":"created"}).as_object().unwrap().clone())
+    ).await.unwrap();
+    let result = serde_json::to_value(result).unwrap();
+    let text = result["content"][0]["text"].as_str().unwrap();
+    let answer: Value = serde_json::from_str(text).expect(text);
+    let minted = format!("{lang}://t1");
+    assert_eq!(answer["expression_address"], minted);
+    assert_eq!(answer["added_to_parent"], true);
+    let links = crate::perspectives::get_perspective(&p.0)
+        .unwrap()
+        .get_links(&crate::types::LinkQuery {
+            source: Some("test://parent".into()),
+            predicate: Some("ad4m://has_child".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].data.target, minted);
+}
