@@ -426,6 +426,10 @@ impl PerspectiveInstance {
             .into_iter()
             .map(LinkExpression::from)
             .collect();
+        #[cfg(test)]
+        if super::mount_gates::gates::cleanup_fails(lang_address) {
+            return Err(anyhow!("injected mirror cleanup failure"));
+        }
         if !doomed.is_empty() {
             self.remove_links(doomed, None).await?;
         }
@@ -917,6 +921,7 @@ impl PerspectiveInstance {
             ),
         }
         for lang in owning {
+            pause(&lang, MountPoint::BeforeRetirement).await;
             if let Err(e) = self.deactivate_if_obsolete(&lang).await {
                 log::warn!(
                     "perspective {}: removing the mirror of {lang} failed (retried next tick): {e}",

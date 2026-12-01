@@ -1005,3 +1005,6 @@ async fn joining_during_the_first_mount_snapshot_is_refused() {
     assert_eq!(owners, vec![alice.to_string()]);
     mounted.unwrap();
 }
+
+#[path = "mount_membership_tests.rs"]
+mod membership_tests;
