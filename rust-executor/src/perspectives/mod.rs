@@ -663,15 +663,17 @@ async fn apply_pushed_mount_delta(
             if !p.is_owned_as(&agent).await {
                 continue;
             }
-            let Some(generation) = p.active_mount_generation(&language_address).await else {
-                // A mount still reading its first snapshot keeps it.
-                p.queue_mount_delta(&language_address, &delta, seq).await;
-                continue;
+            let result = match p.active_mount_generation(&language_address).await {
+                Some(generation) => {
+                    p.apply_mount_delta(&language_address, &delta, generation, seq)
+                        .await
+                }
+                None => {
+                    p.queue_or_apply_mount_delta(&language_address, &delta, seq)
+                        .await
+                }
             };
-            if let Err(e) = p
-                .apply_mount_delta(&language_address, &delta, generation, seq)
-                .await
-            {
+            if let Err(e) = result {
                 log::warn!("mount delta for {} in {}: {}", language_address, uuid, e);
             }
         }

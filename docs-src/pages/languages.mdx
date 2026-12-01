@@ -520,8 +520,10 @@ mark.
   executor reads `mountSnapshot()` again and applies the difference. A
   record that the snapshot no longer lists is removed. A new
   `mountShapes()` version sets `shapesBehind` until a member adopts it.
-  Changes received while activation is in progress are queued and applied after
-  its snapshot. Activation rechecks the entry revision before and after writing.
+  Changes received while activation is in progress are queued and applied in sequence
+  order after its snapshot. A change whose queue lock is reached after activation
+  applies immediately. The queue holds 256 changes; overflow triggers a fresh snapshot.
+  Activation rechecks the entry revision before and after writing.
 - **On demand:** `syncMount` runs the same resync at once.
 - **Order:** each change and each snapshot gets a sequence number when
   the executor receives it. An older change never overwrites a newer one,
