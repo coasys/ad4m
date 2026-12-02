@@ -7004,7 +7004,7 @@ mod tests {
         let at_approval = key.checked_at();
         key.checked(key.head_seq(), at_approval + 50);
 
-        let app = open(&redeem(&request).await.unwrap()).unwrap();
+        let app = open(&redeem_approval(&request).await.unwrap()).unwrap();
         let binding = app.grant().unwrap().key.clone().unwrap();
         assert!(binding.delegated());
         assert_eq!(binding.checked_at(), at_approval + 50);
