@@ -324,6 +324,7 @@ impl IdentityService {
         let write = InboxWrite {
             sealed: params.sealed.clone(),
             bind: params.bind.as_ref().map(convert).transpose().map_err(bad)?,
+            ttl: params.ttl,
         };
         let stored = self
             .backend

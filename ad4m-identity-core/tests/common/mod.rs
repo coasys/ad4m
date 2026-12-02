@@ -8,7 +8,7 @@ use ad4m_identity_core::domain::{LABELS, SIGNING_DOMAINS};
 use ad4m_identity_core::inbox::{
     check_payload, open, payload_signing_bytes, pre_address, pre_auth_signing_bytes, seal,
     seal_info, sign_payload, sign_pre_auth, verify_pre_auth, Accept, InboxAddress, InboxBody,
-    InboxPayload, PreInboxAuth, INBOX_DOMAIN,
+    InboxPayload, PreInboxAuth,
 };
 use ad4m_identity_core::link::{
     check_add, check_secret, claim_body, claim_view, decode_secret, make_claim, match_code,
@@ -41,8 +41,12 @@ pub fn mk(key: &SigningKey) -> Multikey {
     encode_ed25519_multikey(key.verifying_key().as_bytes())
 }
 
+/// An X25519 multikey from a label: `sha256("enc <label>")` with the top bit cleared, which makes
+/// it a canonical u-coordinate of the same key.
 pub fn enc(label: &str) -> Multikey {
-    encode_x25519_multikey(&sha256(format!("enc {label}").as_bytes()))
+    let mut key = sha256(format!("enc {label}").as_bytes());
+    key[31] &= 0x7f;
+    encode_x25519_multikey(&key)
 }
 
 pub fn master(n: u32) -> SigningKey {
@@ -1663,6 +1667,7 @@ fn build_devices() -> Value {
         &state.scid,
         &sealed_record,
         log.chain.head().seq,
+        LINK_NOW + 1,
         &sk("vector store"),
     )
     .unwrap();
@@ -1676,13 +1681,13 @@ fn build_devices() -> Value {
         expires: LINK_NOW + REQUEST_TTL_S,
     };
     json!({
-        "description": "The device inbox, the private record and the request box. HPKE base mode (RFC 9180): DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD; sealed = base64url(enc || ciphertext). An inbox seal's info is \"coasys:inbox\" || 0x00 || address (\"pre:<a>\" or \"<scid>/<keyId>\"); a record key's is \"coasys:record\" || 0x00 || scid. The record's aad is JCS({scid, version, recoveryKey}); its recoveryKey carries recoveryAttestation {keyId, sig}, the current master m0 over signing_bytes(\"coasys:recovery-key\", {scid, recoveryKey, keyId}); its envelope is signed by d1 over signing_bytes(\"coasys:private-record\", {scid, version, wrapped, recoveryKey, recoveryAttestation, nonce, ciphertext, signer}); the store's receipt for it is its head key over signing_bytes(\"coasys:record-receipt\", {scid, version, envelope, seq, store}), envelope the sha2-256 multihash of JCS(the signed envelope with scid and sig), seq the head when it accepted the write. The RNG is one byte stream: the blocks sha256(seed || u64be(i)), i from 0, joined end to end, with the named seed; a draw takes the next bytes where the last one stopped, not at a block start. Each HPKE seal draws 32 bytes that are the ikm of DeriveKeyPair (RFC 9180), and the ephemeral key is the pair that derives, not the draw itself. The inbox seal draws once. The record seal draws the 32-byte record key, then the 24-byte nonce, then 32 bytes for the wrap of each reader in the order of the wrapped keys sorted as strings: d1, d2, recovery. The X25519 secrets are sha256(\"enc secret d<n>\") and sha256(\"recovery secret\").",
+        "description": "The device inbox, the private record and the request box. HPKE base mode (RFC 9180): DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD; sealed = base64url(enc || ciphertext). An inbox seal's info is \"coasys:inbox\" || 0x00 || address (\"pre:<a>\" or \"<scid>/<keyId>\"); a record key's is \"coasys:record\" || 0x00 || scid. The record's aad is JCS({scid, version, recoveryKey, keyHash}), keyHash the sha2-256 multihash of the record key; its recoveryKey carries recoveryAttestation {keyId, sig}, the current master m0 over signing_bytes(\"coasys:recovery-key\", {scid, recoveryKey, keyId}); its envelope is signed by d1 over signing_bytes(\"coasys:private-record\", {scid, version, wrapped, keyHash, recoveryKey, recoveryAttestation, nonce, ciphertext, signer}); the store's receipt for it is its head key over signing_bytes(\"coasys:record-receipt\", {scid, version, envelope, seq, time, store}), envelope the sha2-256 multihash of JCS(the signed envelope with scid and sig), seq the head and time the store's clock (seconds) when it accepted the write. A pre-join address is base58btc(sha256(hashInput)); a pre-join read is signed over signing_bytes(\"coasys:inbox-read\", the read without sig). The RNG is one byte stream: the blocks sha256(seed || u64be(i)), i from 0, joined end to end, with the named seed; a draw takes the next bytes where the last one stopped, not at a block start. Each HPKE seal draws 32 bytes that are the ikm of DeriveKeyPair (RFC 9180), and the ephemeral key is the pair that derives, not the draw itself. The inbox seal draws once. The record seal draws the 32-byte record key, then the 24-byte nonce, then 32 bytes for the wrap of each reader in the order of the wrapped keys sorted as strings: d1, d2, recovery. The X25519 secrets are sha256(\"enc secret d<n>\") and sha256(\"recovery secret\").",
         "log": log.json(),
         "now": LINK_NOW,
         "preAddress": {
             "sign": mk(&dev(4)),
             "r": r,
-            "hashInput": String::from_utf8(signing_bytes(INBOX_DOMAIN, &json!({"sign": mk(&dev(4)), "r": r})).unwrap()).unwrap(),
+            "hashInput": address_hash_input(&mk(&dev(4)), &r),
             "address": pre,
         },
         "payload": {
@@ -1704,7 +1709,7 @@ fn build_devices() -> Value {
         "record": {
             "value": record,
             "plaintext": ad4m_hash_chain::canonical_json(&serde_json::to_value(&record).unwrap()).unwrap(),
-            "aad": String::from_utf8(record_aad(&state.scid, 1, Some(&recovery)).unwrap()).unwrap(),
+            "aad": String::from_utf8(record_aad(&state.scid, 1, Some(&recovery), &sealed_record.key_hash).unwrap()).unwrap(),
             "signingBytes": String::from_utf8(envelope_signing_bytes(&state.scid, &sealed_record).unwrap()).unwrap(),
             "attestationSigningBytes": String::from_utf8(attestation_signing_bytes(&state.scid, &recovery, "m0").unwrap()).unwrap(),
             "wrapInfo": hex(&wrap_info(&state.scid)),
@@ -1725,6 +1730,14 @@ fn build_devices() -> Value {
     })
 }
 
+/// The bytes a pre-join address hashes, written here apart from `pre_address`.
+fn address_hash_input(sign: &str, r: &str) -> String {
+    ad4m_hash_chain::canonical_json(
+        &json!({"domain": "coasys:inbox-address", "sign": sign, "r": r}),
+    )
+    .unwrap()
+}
+
 fn check_devices(file: &Value) {
     let events: Vec<Value> = serde_json::from_value(file["log"].clone()).unwrap();
     let chain = fold_json(&events).unwrap();
@@ -1732,9 +1745,13 @@ fn check_devices(file: &Value) {
 
     let pre = &file["preAddress"];
     let (sign, r) = (pre["sign"].as_str().unwrap(), pre["r"].as_str().unwrap());
+    assert_eq!(address_hash_input(sign, r), pre["hashInput"]);
     assert_eq!(
-        signing_bytes(INBOX_DOMAIN, &json!({"sign": sign, "r": r})).unwrap(),
-        pre["hashInput"].as_str().unwrap().as_bytes()
+        bs58::encode(ad4m_hash_chain::sha256(
+            address_hash_input(sign, r).as_bytes()
+        ))
+        .into_string(),
+        pre["address"]
     );
     assert_eq!(pre_address(sign, r).unwrap(), pre["address"]);
 
@@ -1789,17 +1806,18 @@ fn check_devices(file: &Value) {
         ad4m_hash_chain::canonical_json(&serde_json::to_value(&record).unwrap()).unwrap(),
         rec["plaintext"].as_str().unwrap()
     );
+    assert_eq!(hex(&wrap_info(scid)), rec["wrapInfo"]);
+    let sealed: SealedRecord = serde_json::from_value(rec["sealed"].clone()).unwrap();
     assert_eq!(
         record_aad(
             scid,
             1,
-            Some(&x25519_multikey_of(&recovery_secret_fixture()))
+            Some(&x25519_multikey_of(&recovery_secret_fixture())),
+            &sealed.key_hash
         )
         .unwrap(),
         rec["aad"].as_str().unwrap().as_bytes()
     );
-    assert_eq!(hex(&wrap_info(scid)), rec["wrapInfo"]);
-    let sealed: SealedRecord = serde_json::from_value(rec["sealed"].clone()).unwrap();
     assert_eq!(
         envelope_signing_bytes(scid, &sealed).unwrap(),
         rec["signingBytes"].as_str().unwrap().as_bytes()
@@ -1837,11 +1855,11 @@ fn check_devices(file: &Value) {
         Writer::Device("d1".into())
     );
     assert_eq!(
-        open_record(&sealed, &receipt, &chain, &stores, "d1", &enc_secret(1)).unwrap(),
+        open_record(&sealed, &receipt, &chain, &stores, 1, "d1", &enc_secret(1)).unwrap(),
         record
     );
     assert_eq!(
-        open_record(&sealed, &receipt, &chain, &stores, "recovery", &recovery).unwrap(),
+        open_record(&sealed, &receipt, &chain, &stores, 1, "recovery", &recovery).unwrap(),
         record
     );
     let mut rng = TestRng::new(rec["rngSeed"].as_str().unwrap());

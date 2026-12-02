@@ -366,6 +366,8 @@ export interface InboxWrite {
     /** base64url HPKE ciphertext, at most 8 KiB. */
     sealed: string;
     bind?: InboxBind;
+    /** Seconds the message lives, at least 1; the store cuts a longer one to the message's normal life (pre-join: the offer's `expires`; joined: 30 days). */
+    ttl?: number;
 }
 
 export interface InboxStored {
@@ -390,7 +392,7 @@ export interface InboxMessage {
 
 /**
  * A pre-join read or acknowledgement (header `X-Coasys-Inbox`), signed by the device
- * string's key under `coasys:inbox` over every field but `sig`.
+ * string's key under `coasys:inbox-read` over every field but `sig`.
  */
 export interface PreInboxAuth {
     address: string;
@@ -410,6 +412,8 @@ export interface SealedRecord {
     version: number;
     /** Key id or "recovery" → the record key sealed to that reader. */
     wrapped: Record<string, string>;
+    /** sha2-256 multihash of the record key, base58btc: a reader refuses a wrap that holds another key. */
+    keyHash: string;
     recoveryKey?: string;
     /** The current master's attestation of `recoveryKey`; present exactly when it is. */
     recoveryAttestation?: RecoveryAttestation;
@@ -430,9 +434,10 @@ export interface RecoveryAttestation {
 
 /**
  * The store's word that it accepted a record write: its head key (`store`, a did:key) over
- * `{scid, version, envelope, seq, store}` (`coasys:record-receipt`). `envelope` is the hash of
- * the signed envelope, `seq` the log's head the write was checked against; a reader checks the
- * record's writer at `seq`, so a record outlives its writer's revocation.
+ * `{scid, version, envelope, seq, time, store}` (`coasys:record-receipt`). `envelope` is the hash
+ * of the signed envelope, `seq` the log's head the write was checked against, `time` the store's
+ * clock then; a reader checks the record's writer at `seq`, so a record outlives its writer's
+ * revocation unless the revoke's `since` is at or before `time`.
  */
 export interface RecordReceipt {
     scid: string;
@@ -440,6 +445,8 @@ export interface RecordReceipt {
     /** sha2-256 multihash of the signed envelope, base58btc. */
     envelope: string;
     seq: number;
+    /** When the store accepted the write, in seconds since the Unix epoch. */
+    time: number;
     /** did:key of the store. */
     store: string;
     sig: string;

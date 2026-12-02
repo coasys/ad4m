@@ -21,7 +21,7 @@ use ad4m_identity_client::{
     ClientError, EncKey, EncOpenError, ExecutorRpc, MemoryVault, OsRandom, Secret, SoftEncKey,
     SystemClock, Vault, ViaExecutor,
 };
-use ad4m_identity_core::inbox::{InboxAddress, InboxError, InboxPayload};
+use ad4m_identity_core::inbox::{InboxAddress, InboxError, InboxPayload, MASTER_TTL_S};
 use ad4m_identity_core::link::{DeviceString, OfferKind};
 use ad4m_identity_core::record::{
     DeviceEntry, DeviceKind, HoldsMaster, RecordError, RECORD_KEY_LEN,
@@ -468,6 +468,15 @@ async fn a_phone_posts_send_master_and_the_holder_answers() {
     .await
     .unwrap();
     assert!(matches!(answered, Answered::MasterSent { .. }));
+
+    // The holder's `ttl` went through `ViaStore` to the store: the master key waits 24 hours,
+    // not the 30 days of a write without one.
+    let waiting = inbox(&phone_rpc).await;
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(
+        waiting[0]["expires"].as_u64().unwrap() - waiting[0]["storedAt"].as_u64().unwrap(),
+        MASTER_TTL_S
+    );
 
     let phone_vault = MemoryVault::new();
     let taken = take_master(&phone_rpc, &phone_vault, &OsRandom)

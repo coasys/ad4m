@@ -16,13 +16,13 @@
 use ad4m_identity_core::inbox::{
     check_payload, Accept, InboxAddress, InboxBody, InboxError, InboxPayload,
 };
+use ad4m_identity_core::link::decode_secret;
 use ad4m_identity_core::record::{RecordError, RECORD_KEY_LEN};
 use ad4m_identity_core::X25519Secret;
 use ad4m_identity_core::{x25519_multikey_of, x25519_secret_of_ed25519, KelChain, Multikey};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use zeroize::Zeroize;
 
 use crate::executor::{ExecutorRpc, IdentityLog, IdentityStatus, RpcError, TakenMaster};
 use crate::secret::Secret;
@@ -170,7 +170,7 @@ pub(crate) fn take_from(
                             message_id: message.id.clone(),
                             did: did.clone(),
                             index,
-                            secret,
+                            secret: Secret::new(*secret),
                         })
                     }
                     InboxBody::OfferTicket(_) => None,
@@ -192,14 +192,6 @@ pub(crate) fn take_from(
         }
     }
     Ok(Taken { master: None, drop })
-}
-
-/// The 32 bytes of a base58btc secret, the decoded copy wiped.
-fn decode_secret(text: &str) -> Option<Secret<[u8; 32]>> {
-    let mut bytes = bs58::decode(text).into_vec().ok()?;
-    let secret = <[u8; 32]>::try_from(bytes.as_slice()).ok().map(Secret::new);
-    bytes.zeroize();
-    secret
 }
 
 /// An executor RPC whose calls that need this device's enc key run here, with `enc`.

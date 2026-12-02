@@ -83,8 +83,8 @@ use ad4m_identity_core::{
     REQUEST_DOMAIN,
 };
 use ad4m_ldk::identity::{
-    InboxAddress as RouteAddress, InboxBind, InboxWrite, LogPage, PostedRequest, RequestBody,
-    SignedHead, SignedRequest, LOG_PAGE_EVENTS,
+    InboxAddress as RouteAddress, InboxWrite, LogPage, PostedRequest, RequestBody, SignedHead,
+    SignedRequest, LOG_PAGE_EVENTS,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -1209,7 +1209,7 @@ impl ViaStore {
         let claim = make_claim(
             &offer.scid,
             &offer.offer_id,
-            secret,
+            *secret,
             self.device.as_ref(),
             self.enc.enc(),
             can_keep_master,
@@ -1412,7 +1412,7 @@ impl ViaStore {
         Ok(Value::Array(entries))
     }
 
-    /// A pre-join read's `X-Coasys-Inbox`, signed by `device` under `coasys:inbox`.
+    /// A pre-join read's `X-Coasys-Inbox`, signed by `device` under `coasys:inbox-read`.
     fn pre_auth(&self, pre: &Prepared, method: &str, path: &str) -> Result<PreInboxAuth, RpcError> {
         let mut nonce = [0u8; 16];
         self.random.fill(&mut nonce);
@@ -1586,19 +1586,10 @@ impl ViaStore {
             RouteAddress::Pre { pre } => format!("/v1/inbox/pre/{pre}"),
             RouteAddress::Joined { scid, key_id } => format!("/v1/inbox/{scid}/{key_id}"),
         };
-        let bind = params
-            .get("bind")
-            .filter(|b| !b.is_null())
-            .map(|b| serde_json::from_value::<InboxBind>(b.clone()))
-            .transpose()
-            .map_err(|e| bad_request(format!("bind: {e}")))?;
-        let write = InboxWrite {
-            sealed: params["sealed"]
-                .as_str()
-                .ok_or_else(|| bad_request("sealed"))?
-                .to_string(),
-            bind,
-        };
+        // The caller's request signs the whole write, so every field of it goes on (`ttl`
+        // included): the store compares the body's hash and cuts the message's life to it.
+        let write: InboxWrite = serde_json::from_value(params.clone())
+            .map_err(|e| bad_request(format!("the write: {e}")))?;
         let request = signed_request_of(&params["request"])?;
         self.fetch(
             "PUT",

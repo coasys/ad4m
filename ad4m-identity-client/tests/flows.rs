@@ -37,7 +37,8 @@ use ad4m_identity_core::inbox::{
 };
 use ad4m_identity_core::link::{self, DeviceString, OfferKind, OfferString};
 use ad4m_identity_core::record::{
-    self as record_core, DeviceEntry, DeviceKind, HoldsMaster, PendingRevocation, RevocationReason,
+    self as record_core, DeviceEntry, DeviceKind, HoldsMaster, PendingRevocation, RecordError,
+    RevocationReason,
 };
 use ad4m_identity_core::words;
 use ad4m_identity_core::{
@@ -651,7 +652,7 @@ impl TestExecutor {
                 let claim = link::make_claim(
                     &offer.scid,
                     &offer.offer_id,
-                    s,
+                    *s,
                     &self.device,
                     enc,
                     can_keep_master,
@@ -757,8 +758,10 @@ impl TestExecutor {
                     ),
                 };
                 let mut write = json!({ "sealed": p["sealed"] });
-                if !p["bind"].is_null() {
-                    write["bind"] = p["bind"].clone();
+                for field in ["bind", "ttl"] {
+                    if !p[field].is_null() {
+                        write[field] = p[field].clone();
+                    }
                 }
                 let request: SignedRequest = serde_json::from_value(p["request"].clone()).unwrap();
                 let (code, body) = self
@@ -2454,6 +2457,20 @@ async fn a_holder_scans_a_device_string_and_gives_the_master_key_to_the_desktop(
     assert_eq!(
         opened.record.devices["d2"].holds_master,
         HoldsMaster::Offered
+    );
+
+    // The push carries its TTL: the store drops the key after 24 hours, not after the 30
+    // days of a message without one.
+    let waiting = desk
+        .rpc()
+        .call("identity.inboxSealed", json!({}))
+        .await
+        .unwrap();
+    let waiting = waiting.as_array().unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(
+        waiting[0]["expires"].as_u64().unwrap() - waiting[0]["storedAt"].as_u64().unwrap(),
+        ad4m_identity_core::inbox::MASTER_TTL_S
     );
 
     // The desktop's custody service, after its own unlock.
@@ -4343,6 +4360,69 @@ async fn a_revocation_with_a_rotation_needs_the_words() {
     );
 }
 
+/// A `since` (ms) after every record write made so far. A reader refuses a revoked writer's
+/// record that the store accepted in the second `since` falls in, or later (K17), so this waits
+/// for the clock's next second.
+fn since_after_writes() -> u64 {
+    let written = SystemClock.now();
+    loop {
+        let now = SystemClock.now();
+        if now > written {
+            return now * 1000;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// The lock-out's `since` covers a record the locked-out device wrote: the lock-out and the
+/// enrolment stand, and the record write is refused because that version no longer opens (K17).
+#[tokio::test]
+async fn a_restore_does_not_open_a_record_its_since_covers() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let new = custody(&store, 4);
+    let vault = MemoryVault::new();
+    let new_vault = MemoryVault::new();
+    let did = create(&a, &vault, 65).await;
+    let words = words::from_entropy(&[65; 16]);
+    let since = SystemClock.now() * 1000;
+    record::write(
+        &a,
+        &vault,
+        &did,
+        &[Change::Rename {
+            key_id: "d1".into(),
+            name: "Written after since".into(),
+        }],
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+
+    let mut flow = RestoreFlow::start(&new, &new_vault, words.phrase(), &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(flow.record_error().is_none(), "{:?}", flow.record_error());
+    let restored = flow
+        .finish(
+            &["d1".to_string()],
+            Some(since),
+            entry("New laptop", DeviceKind::DesktopApp),
+        )
+        .await
+        .unwrap();
+    assert_eq!(restored.revoked, ["d1"]);
+    let enrolled = restored.enrolled.as_ref().unwrap();
+    assert!(
+        matches!(
+            &enrolled.record,
+            Err(ClientError::Record(RecordError::Signer(id))) if id == "d1"
+        ),
+        "{:?}",
+        enrolled.record
+    );
+}
+
 /// The words alone restore the identity on a new device: a wrong word is named, words of no
 /// identity are refused; the right ones find the identity by its master #0, list its devices
 /// by name (apps ticked), rotate to master #1 revoking the ticked ones, link this device, and
@@ -4431,7 +4511,7 @@ async fn the_words_restore_the_identity_on_a_new_device() {
         .filter(|d| d.lock_out)
         .map(|d| d.key_id.clone())
         .collect();
-    let since = SystemClock.now() * 1000;
+    let since = since_after_writes();
     let restored = flow
         .finish(
             &lock_out,
@@ -7688,6 +7768,51 @@ async fn a_store_serving_back_an_older_record_is_refused() {
     vault.record_seen_reset(&scid).unwrap();
     let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
     assert_eq!(opened.version, 2);
+}
+
+/// The read by the recovery words holds the same high-water mark as the device's read: an
+/// older version, and a record that went missing, are refused and not shown.
+#[tokio::test]
+async fn a_restore_refuses_a_rolled_back_record() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let new = custody(&store, 4);
+    let vault = MemoryVault::new();
+    let new_vault = MemoryVault::new();
+    let did = create(&a, &vault, 28).await;
+    let words = words::from_entropy(&[28; 16]);
+    let served_v1 = a.rpc().call("identity.record", json!({})).await.unwrap();
+    record::write(
+        &a,
+        &vault,
+        &did,
+        &[Change::Rename {
+            key_id: "d1".into(),
+            name: "Studio".into(),
+        }],
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    let flow = RestoreFlow::start(&new, &new_vault, words.phrase(), &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(flow.record_error().is_none(), "{:?}", flow.record_error());
+
+    for (served, version) in [(served_v1, 1), (Value::Null, 0)] {
+        *new.fake().serve_record.borrow_mut() = Some(served);
+        let flow = RestoreFlow::start(&new, &new_vault, words.phrase(), &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                flow.record_error(),
+                Some(ClientError::ServedRecordVersion { served, seen: 2 }) if *served == version
+            ),
+            "{:?}",
+            flow.record_error()
+        );
+    }
 }
 
 /// A version a device wrote before its revocation still opens for the revoke flow's own

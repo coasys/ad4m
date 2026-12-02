@@ -6,7 +6,8 @@
 //! only-copy check counts distinct vault ids, and a `true` without a vault id proves no copy.
 //!
 //! A [`PrivateRecord`] is encrypted with XChaCha20-Poly1305 under a fresh 32-byte record key
-//! for every version; the record key is sealed with HPKE to the `enc` key of every valid device
+//! for every version, whose hash the envelope names (`keyHash`), so every reader of one envelope
+//! opens it with the same key; the record key is sealed with HPKE to the `enc` key of every valid device
 //! key of the log without the bot mark, and to the recovery key the words derive, when the
 //! record has one ([`seal_record`]). A writer reads the `enc` keys from the log, so it wraps to
 //! every device even with no copy of the old record. A later version is not sealed to a device
@@ -21,14 +22,16 @@
 //! exactly the log's readers.
 //!
 //! When it accepts a write the store signs a [`RecordReceipt`] with its head key (domain
-//! `coasys:record-receipt`): `{scid, version, envelope, seq, store}`, where `envelope` is the
-//! hash of the signed envelope ([`envelope_hash`]) and `seq` the log's head when it accepted it.
+//! `coasys:record-receipt`): `{scid, version, envelope, seq, time, store}`, where `envelope` is
+//! the hash of the signed envelope ([`envelope_hash`]), `seq` the log's head and `time` the
+//! store's clock when it accepted it.
 //! It keeps the receipt beside the record and returns it with every read. A reader
 //! ([`open_record`]) checks the receipt against the store keys it trusts for heads, then the
 //! envelope's signature against the log at the receipt's `seq`, not at its head: a record a
 //! device wrote before its revocation, or the old master before a rotation, still opens for its
-//! readers. A new write still needs a writer valid at the head, so a revoked key cannot
-//! backdate one: the store names the seq and refuses its write.
+//! readers. A revoke with a `since` at or before the receipt's `time` takes that back: the record
+//! does not open (spec rule K17). A new write still needs a writer valid at the head, so a revoked
+//! key cannot backdate one: the store names the seq and refuses its write.
 //!
 //! A recovery key counts only with an attestation by the log's current master
 //! ([`RecoveryAttestation`], domain `coasys:recovery-key`): only the master key's holder installs
@@ -36,8 +39,8 @@
 //! store refuses a write whose recovery key the current master has not attested.
 //!
 //! Every version is a whole envelope, so a store can serve back an older one: a reader keeps the
-//! highest version it has read per identity and refuses a lower one. That high-water mark is the
-//! client's job; this module keeps no state.
+//! highest version it has read per identity and passes it to [`open_record`], which refuses a
+//! lower one. This module keeps no state.
 //!
 //! After a rotation the master's holder attests the recovery key again with the new master and
 //! rewrites the record promptly: until then the stored record still opens, but its recovery
@@ -56,6 +59,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
+#[cfg(feature = "build")]
+use crate::domain::WipedJson;
 use crate::domain::{signing_bytes, verify_signed};
 use crate::keys::{is_usable_x25519_multikey, is_x25519_multikey, X25519Secret};
 use crate::seal::{self, b64};
@@ -87,6 +92,9 @@ pub struct SealedRecord {
     pub version: u64,
     /// Key id (`"d3"`) or `"recovery"` → the record key sealed to that key.
     pub wrapped: BTreeMap<String, String>,
+    /// The sha2-256 multihash of the record key, base58btc (`Qm…`): a reader refuses a wrap that
+    /// holds another key, so a writer cannot give readers different plaintext under one envelope.
+    pub key_hash: ad4m_hash_chain::Hash,
     /// The X25519 public key the words derive (`words::recovery_secret`); `None` for a record
     /// without one. It counts only with `recovery_attestation` by the current master
     /// ([`recovery_of`]).
@@ -122,9 +130,9 @@ pub struct RecoveryAttestation {
 }
 
 /// The store's word that it accepted the envelope whose hash is `envelope` as `version` of the
-/// record of `scid` when the log's head was `seq`: `sig` is the store's head key (`store`, its
-/// `did:key`) over `signing_bytes("coasys:record-receipt", {scid, version, envelope, seq,
-/// store})`. A reader trusts the store key as it trusts it for signed heads, and checks the
+/// record of `scid` when the log's head was `seq` and its clock read `time`: `sig` is the store's
+/// head key (`store`, its `did:key`) over `signing_bytes("coasys:record-receipt", {scid, version,
+/// envelope, seq, time, store})`. A reader trusts the store key as it trusts it for signed heads, and checks the
 /// writer against the log at `seq` ([`verify_receipt`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -135,6 +143,8 @@ pub struct RecordReceipt {
     pub envelope: ad4m_hash_chain::Hash,
     /// The log's head seq when the store accepted the write.
     pub seq: u64,
+    /// The store's clock when it accepted the write, unix seconds.
+    pub time: u64,
     /// The store key's `did:key`.
     pub store: String,
     /// base58btc (`z…`).
@@ -142,12 +152,14 @@ pub struct RecordReceipt {
 }
 
 impl RecordReceipt {
-    /// The receipt for `sealed` of identity `scid` at head `seq` by the store `store` (a
-    /// `did:key`), not yet signed: `sig` is empty. The store signs [`RecordReceipt::signing_bytes`].
+    /// The receipt for `sealed` of identity `scid` at head `seq` and the store time `time` by the
+    /// store `store` (a `did:key`), not yet signed: `sig` is empty. The store signs
+    /// [`RecordReceipt::signing_bytes`].
     pub fn unsigned(
         scid: &str,
         sealed: &SealedRecord,
         seq: u64,
+        time: u64,
         store: &str,
     ) -> Result<Self, RecordError> {
         Ok(RecordReceipt {
@@ -155,6 +167,7 @@ impl RecordReceipt {
             version: sealed.version,
             envelope: envelope_hash(scid, sealed)?,
             seq,
+            time,
             store: store.to_string(),
             sig: String::new(),
         })
@@ -166,12 +179,13 @@ impl RecordReceipt {
             "version": self.version,
             "envelope": self.envelope,
             "seq": self.seq,
+            "time": self.time,
             "store": self.store,
         })
     }
 
     /// The bytes the store key signs: `signing_bytes("coasys:record-receipt", {scid, version,
-    /// envelope, seq, store})`.
+    /// envelope, seq, time, store})`.
     pub fn signing_bytes(&self) -> Result<Vec<u8>, RecordError> {
         signing_bytes(RECEIPT_DOMAIN, &self.statement()).map_err(|e| malformed(e.to_string()))
     }
@@ -236,7 +250,8 @@ pub struct DeviceEntry {
     /// proves no copy, as a `true` without `masterIndex`. Absent with `false` and `"offered"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<VaultId>,
-    /// For an executor: who operates it, as a bare did:scid, when known.
+    /// For an executor: who operates it, as a bare did:scid, when known. A record with anything
+    /// else here is not sealed and does not open.
     #[serde(default)]
     pub operator: Option<String>,
 }
@@ -374,11 +389,13 @@ pub enum RecordError {
     #[error("the record is not wrapped to exactly the log's device keys: {0}")]
     Wrapped(String),
     #[error(
-        "{0} is neither a device key without the bot mark nor the master key, valid at the seq that counts (the head for a write, the receipt's seq for a read)"
+        "{0} is neither a device key without the bot mark nor the master key, valid at the seq that counts (the head for a write, the receipt's seq for a read), or a revoke's since covers the receipt's time"
     )]
     Signer(String),
     #[error("the store's receipt does not hold: {0}")]
     Receipt(String),
+    #[error("version {version} is older than version {min}, which was already read")]
+    Rollback { version: u64, min: u64 },
     #[error("the record's signature does not verify")]
     Signature,
     #[error("the recovery key is not attested by the current master: {0}")]
@@ -402,6 +419,7 @@ impl RecordError {
             RecordError::Signature => "signature",
             RecordError::Attestation(_) => "attestation",
             RecordError::Receipt(_) => "receipt",
+            RecordError::Rollback { .. } => "rollback",
             RecordError::TooLarge { .. } => "too-large",
         }
     }
@@ -411,17 +429,39 @@ fn malformed(what: impl Into<String>) -> RecordError {
     RecordError::Malformed(what.into())
 }
 
+/// Every [`DeviceEntry::operator`] is a bare did:scid: the record is long-lived and signed, so it
+/// names an identity, never a DID URL that also says where to fetch it.
+fn check_operators(record: &PrivateRecord) -> Result<(), RecordError> {
+    match record.devices.iter().find(|(_, d)| {
+        d.operator
+            .as_deref()
+            .is_some_and(|did| crate::scid_of(did).is_none())
+    }) {
+        Some((id, _)) => Err(malformed(format!(
+            "the operator of {id} is not a bare did:scid"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// The record ciphertext's AAD: `JCS({"scid": scid, "version": version, "recoveryKey":
-/// recoveryKey or null})`, so a ciphertext of one identity or version, or under another recovery
-/// key, does not pass as another. A version above 2^53 − 1 is malformed.
+/// recoveryKey or null, "keyHash": keyHash})`, so a ciphertext of one identity or version, or
+/// under another recovery key or record key, does not pass as another. A version above 2^53 − 1
+/// is malformed.
 pub fn record_aad(
     scid: &str,
     version: u64,
     recovery_key: Option<&str>,
+    key_hash: &str,
 ) -> Result<Vec<u8>, RecordError> {
-    canonical_json(&json!({ "scid": scid, "version": version, "recoveryKey": recovery_key }))
-        .map(String::into_bytes)
-        .map_err(|_| malformed("version is not a safe integer"))
+    canonical_json(&json!({
+        "scid": scid,
+        "version": version,
+        "recoveryKey": recovery_key,
+        "keyHash": key_hash,
+    }))
+    .map(String::into_bytes)
+    .map_err(|_| malformed("version is not a safe integer"))
 }
 
 /// The value the writer signs for `sealed` of identity `scid`: every field of the envelope but
@@ -431,6 +471,7 @@ fn envelope_value(scid: &str, sealed: &SealedRecord) -> Value {
         "scid": scid,
         "version": sealed.version,
         "wrapped": sealed.wrapped,
+        "keyHash": sealed.key_hash,
         "recoveryKey": sealed.recovery_key,
         "recoveryAttestation": sealed.recovery_attestation.as_ref().map(|a| json!({
             "keyId": a.key_id,
@@ -443,7 +484,7 @@ fn envelope_value(scid: &str, sealed: &SealedRecord) -> Value {
 }
 
 /// The bytes the writer signs: `signing_bytes("coasys:private-record", {scid, version, wrapped,
-/// recoveryKey, recoveryAttestation, nonce, ciphertext, signer})`, an absent `recoveryKey` or
+/// keyHash, recoveryKey, recoveryAttestation, nonce, ciphertext, signer})`, an absent `recoveryKey` or
 /// `recoveryAttestation` as `null`.
 pub fn envelope_signing_bytes(scid: &str, sealed: &SealedRecord) -> Result<Vec<u8>, RecordError> {
     signing_bytes(RECORD_DOMAIN, &envelope_value(scid, sealed))
@@ -492,7 +533,7 @@ fn check_envelope_shape(sealed: &SealedRecord) -> Result<(), RecordError> {
 }
 
 /// The hash a [`RecordReceipt`] names: the sha2-256 multihash of `JCS({scid, version, wrapped,
-/// recoveryKey, recoveryAttestation, nonce, ciphertext, signer, sig})`, the signed envelope
+/// keyHash, recoveryKey, recoveryAttestation, nonce, ciphertext, signer, sig})`, the signed envelope
 /// with its signature.
 pub fn envelope_hash(
     scid: &str,
@@ -509,7 +550,8 @@ pub fn envelope_hash(
 /// `stores` (the multikeys the reader trusts for signed heads), and names a seq the reader's
 /// log has reached; and the envelope's `signer` was a device key without the bot mark or the
 /// master key valid at that seq, and signed it. A key revoked or replaced after the seq still
-/// counts for this record; one revoked at or before it does not.
+/// counts for this record; one revoked at or before it does not, nor one whose revoke names a
+/// `since` at or before the receipt's `time` (spec rule K17).
 pub fn verify_receipt(
     sealed: &SealedRecord,
     receipt: &RecordReceipt,
@@ -552,7 +594,16 @@ pub fn verify_receipt(
             receipt.seq
         )));
     }
-    verify_envelope_at(sealed, chain, receipt.seq)
+    let writer = verify_envelope_at(sealed, chain, receipt.seq)?;
+    // `since` is in ms and the receipt's time in whole seconds: a `since` within that second
+    // counts. A master key has none (it ends by `rotate`).
+    if let Writer::Device(id) = &writer {
+        let since = chain.state().keys.get(id).and_then(|r| r.revoked_since);
+        if since.is_some_and(|since| since / 1000 <= receipt.time) {
+            return Err(RecordError::Signer(id.clone()));
+        }
+    }
+    Ok(writer)
 }
 
 /// The writer `signer` names and its signing key, when the log at `seq` lets it write: the
@@ -707,18 +758,19 @@ pub fn attest_recovery_key(
     Ok(Recovery { key, attestation })
 }
 
-/// The store's receipt for `sealed` of identity `scid`, accepted at head `seq`, signed by the
-/// store's head key `store`. The store calls it only for a write that passed [`check_sealed`]
-/// at that head.
+/// The store's receipt for `sealed` of identity `scid`, accepted at head `seq` when the store's
+/// clock read `time` (unix seconds), signed by the store's head key `store`. The store calls it
+/// only for a write that passed [`check_sealed`] at that head.
 #[cfg(feature = "build")]
 pub fn sign_receipt(
     scid: &str,
     sealed: &SealedRecord,
     seq: u64,
+    time: u64,
     store: &dyn crate::build::Signer,
 ) -> Result<RecordReceipt, RecordError> {
     let did = format!("did:key:{}", store.key());
-    let mut receipt = RecordReceipt::unsigned(scid, sealed, seq, &did)?;
+    let mut receipt = RecordReceipt::unsigned(scid, sealed, seq, time, &did)?;
     let bytes = receipt.signing_bytes()?;
     receipt.sig = ad4m_hash_chain::encode_proof_value(&store.sign(&bytes));
     Ok(receipt)
@@ -749,12 +801,13 @@ pub fn readers(
     out
 }
 
-/// [`readers`] of a log a record may be written for: at least one reader, and no reader's key
-/// shared with another key of the log. A wrap goes to a key, not to a key id, so a revoked or
-/// bot key that holds the secret of a standing device's `enc` would still open the next
-/// version. The master revokes every key that shares an `enc` and links replacements with fresh
-/// ones before the next write; the log refuses a reused `enc` from the time it is admitted
-/// (`DuplicateKey`).
+/// [`readers`] of a log a record may be written for: at least one reader, and no reader's key,
+/// the recovery key among them, that is also the `enc` of another key the log ever held. A wrap
+/// goes to a key, not to a key id, so a revoked, unlinked or bot key that holds the secret would
+/// still open the next version. The log admits no `enc` twice (`DuplicateKey`), so two device
+/// keys share one only in a log stored before that rule; the recovery key is no key of the log,
+/// so this is its only check. Comparing the texts compares the keys: `decode_x25519_multikey`
+/// takes one text per key.
 fn writable_readers(
     state: &KeyState,
     head_seq: u64,
@@ -766,15 +819,20 @@ fn writable_readers(
             "the log has no reader: no standing device key and no recovery key".into(),
         ));
     }
-    for (entry, enc) in out.iter().filter(|(e, _)| *e != RECOVERY_ENTRY) {
-        if let Some(other) = state
-            .keys
-            .values()
-            .find(|r| r.id != *entry && r.enc.as_ref() == Some(enc))
-        {
+    // Every enc the log holds, in one pass: the store runs this under its database lock.
+    let mut holders: BTreeMap<&Multikey, Vec<&KeyId>> = BTreeMap::new();
+    for key in state.keys.values() {
+        if let Some(enc) = &key.enc {
+            holders.entry(enc).or_default().push(&key.id);
+        }
+    }
+    for (entry, enc) in &out {
+        let other = holders
+            .get(enc)
+            .and_then(|ids| ids.iter().find(|id| **id != entry));
+        if let Some(other) = other {
             return Err(RecordError::Wrapped(format!(
-                "{entry} and {} share one enc key: revoke both and link new devices",
-                other.id
+                "{entry} and {other} share one enc key"
             )));
         }
     }
@@ -832,14 +890,20 @@ pub fn seal_unsigned<R: CryptoRng + RngCore>(
         Some(r) => (Some(r.key), Some(r.attestation)),
         None => (None, None),
     };
-    let aad = record_aad(scid, version, recovery_key.as_deref())?;
+    check_operators(record)?;
     let state = chain.state();
-    let value = serde_json::to_value(record).map_err(|e| malformed(e.to_string()))?;
-    let text = canonical_json(&value).map_err(|e| malformed(e.to_string()))?;
+    // The record names the person's devices: the JSON copy and the text are wiped, and the text
+    // is written once at its length, so no shorter copy of it is left in freed memory.
+    let value = WipedJson::of(record).map_err(|e| malformed(e.to_string()))?;
+    let text = Zeroizing::new(
+        ad4m_hash_chain::canonical_json_exact(&value.0).map_err(|e| malformed(e.to_string()))?,
+    );
     let mut key = Zeroizing::new([0u8; RECORD_KEY_LEN]);
     rng.fill_bytes(key.as_mut());
     let mut nonce = [0u8; NONCE_LEN];
     rng.fill_bytes(&mut nonce);
+    let key_hash = ad4m_hash_chain::hash_bytes(key.as_ref());
+    let aad = record_aad(scid, version, recovery_key.as_deref(), &key_hash)?;
     let cipher = XChaCha20Poly1305::new(key.as_ref().into());
     let ciphertext = cipher
         .encrypt(
@@ -860,6 +924,7 @@ pub fn seal_unsigned<R: CryptoRng + RngCore>(
     Ok(SealedRecord {
         version,
         wrapped,
+        key_hash,
         recovery_key,
         recovery_attestation,
         nonce: bs58::encode(nonce).into_string(),
@@ -899,15 +964,22 @@ pub fn sign_envelope(
 
 /// The checks every read of a stored `sealed` makes before its record key is trusted: the
 /// store's `receipt` ([`verify_receipt`]: this identity, version and envelope, a store key of
-/// `stores`, the writer valid at the receipt's seq), then the recovery attestation against
-/// the log.
+/// `stores`, the writer valid at the receipt's seq), then that the version is not below
+/// `min_version`, then the recovery attestation against the master in force at the receipt's seq.
 fn verify_stored(
     sealed: &SealedRecord,
     receipt: &RecordReceipt,
     chain: &KelChain,
     stores: &[Multikey],
+    min_version: u64,
 ) -> Result<(), RecordError> {
     verify_receipt(sealed, receipt, chain, stores)?;
+    if sealed.version < min_version {
+        return Err(RecordError::Rollback {
+            version: sealed.version,
+            min: min_version,
+        });
+    }
     check_attested_by_master_at(sealed, chain, receipt.seq)
 }
 
@@ -917,21 +989,25 @@ fn verify_stored(
 /// trusts for signed heads and the log at the receipt's seq): a record no key of the identity
 /// signed, or no trusted store accepted, is refused before any of its fields is used, and so is
 /// a recovery key no master of the log attested. A record written before a rotation or before
-/// its writer's revocation still opens for the readers it was wrapped to; whether its recovery
-/// key still counts is [`recovery_of`].
+/// its writer's revocation still opens for the readers it was wrapped to (unless the revoke's
+/// `since` covers it); whether its recovery key still counts is [`recovery_of`].
 ///
-/// It does not know which versions the caller read before: a store can serve back an older
-/// envelope whole, with its receipt, so a reader keeps the highest version it has read per
-/// identity and refuses a lower one.
+/// A store can serve back an older envelope whole, with its receipt: `min_version` is the highest
+/// version the caller has read of this identity (0 for none), and a lower one is
+/// [`RecordError::Rollback`]. The caller keeps that mark.
+///
+/// The record key `wrapped[entry]` holds must be the one `keyHash` names, so every reader of one
+/// envelope reads one plaintext.
 pub fn open_record(
     sealed: &SealedRecord,
     receipt: &RecordReceipt,
     chain: &KelChain,
     stores: &[Multikey],
+    min_version: u64,
     entry: &str,
     secret: &X25519Secret,
 ) -> Result<PrivateRecord, RecordError> {
-    verify_stored(sealed, receipt, chain, stores)?;
+    verify_stored(sealed, receipt, chain, stores, min_version)?;
     let wrapped = sealed
         .wrapped
         .get(entry)
@@ -959,16 +1035,18 @@ pub fn unwrap_key(
 /// Decrypts `sealed` of the identity whose log is `chain` with its record `key` (from
 /// [`unwrap_key`], or a key the executor unwrapped for the caller). Like [`open_record`] it
 /// checks the store's `receipt` (the writer at the receipt's seq, so a record whose writer was
-/// revoked or replaced after the write still opens) and the recovery attestation against the
-/// log first.
+/// revoked or replaced after the write still opens), refuses a version below `min_version`
+/// ([`RecordError::Rollback`]), checks the recovery attestation against the log, and refuses a
+/// key other than the one `keyHash` names.
 pub fn decrypt_record(
     sealed: &SealedRecord,
     receipt: &RecordReceipt,
     chain: &KelChain,
     stores: &[Multikey],
+    min_version: u64,
     key: &[u8; RECORD_KEY_LEN],
 ) -> Result<PrivateRecord, RecordError> {
-    verify_stored(sealed, receipt, chain, stores)?;
+    verify_stored(sealed, receipt, chain, stores, min_version)?;
     decrypt_verified(sealed, chain.id(), key)
 }
 
@@ -979,11 +1057,20 @@ fn decrypt_verified(
     key: &[u8; RECORD_KEY_LEN],
 ) -> Result<PrivateRecord, RecordError> {
     use base64::Engine;
-    let aad = record_aad(scid, sealed.version, sealed.recovery_key.as_deref())?;
+    if ad4m_hash_chain::hash_bytes(key) != sealed.key_hash {
+        return Err(RecordError::Open);
+    }
+    let aad = record_aad(
+        scid,
+        sealed.version,
+        sealed.recovery_key.as_deref(),
+        &sealed.key_hash,
+    )?;
     let nonce = decode_nonce(&sealed.nonce)?;
     let ciphertext = b64()
         .decode(&sealed.ciphertext)
         .map_err(|_| malformed("ciphertext is base64url"))?;
+    // The record names the person's devices: wiped when dropped, like the record key.
     let plain = Zeroizing::new(
         XChaCha20Poly1305::new(key.into())
             .decrypt(
@@ -995,7 +1082,9 @@ fn decrypt_verified(
             )
             .map_err(|_| RecordError::Open)?,
     );
-    serde_json::from_slice(&plain).map_err(|e| malformed(e.to_string()))
+    let record = serde_json::from_slice(&plain).map_err(|e| malformed(e.to_string()))?;
+    check_operators(&record)?;
+    Ok(record)
 }
 
 fn decode_nonce(text: &str) -> Result<[u8; NONCE_LEN], RecordError> {
@@ -1030,6 +1119,8 @@ pub fn check_sealed(sealed: &SealedRecord, chain: &KelChain) -> Result<Writer, R
         return Err(malformed("recoveryKey is an X25519 multikey"));
     }
     decode_nonce(&sealed.nonce)?;
+    ad4m_hash_chain::decode_hash(&sealed.key_hash)
+        .map_err(|_| malformed("keyHash is a sha2-256 multihash"))?;
     // The reader decodes both with the same decoder, so the store does too and checks the
     // lengths a seal has: a ciphertext holds at least the AEAD tag and one byte, a wrap exactly
     // an encapsulated key, the record key and a tag.

@@ -187,13 +187,13 @@ impl ChainPolicy for KelPolicy {
         apply(state, event, Replay::Full)
     }
 
-    /// [`genesis`](Self::genesis) without the signature and duplicate-key checks (`Replay`):
+    /// [`genesis`](Self::genesis) without the checks `Replay::Stored` leaves out:
     /// for [`crate::fold_stored`] only, on a host's own stored events. The state is the same.
     fn genesis_stored(&self, event: &Event) -> Result<(ChainId, KeyState), FoldError> {
         genesis(event, Replay::Stored)
     }
 
-    /// [`apply`](Self::apply) without the signature and duplicate-key checks (`Replay`): for
+    /// [`apply`](Self::apply) without the checks `Replay::Stored` leaves out: for
     /// [`crate::fold_stored`] only, on a host's own stored events. The state changes the same.
     fn apply_stored(&self, state: &mut KeyState, event: &Event) -> Result<(), FoldError> {
         apply(state, event, Replay::Stored)
@@ -202,10 +202,10 @@ impl ChainPolicy for KelPolicy {
 
 /// Which replay runs: `Full`, every check (every event from outside), or `Stored`
 /// ([`crate::fold_stored`], a host's own stored events, each of which passed `Full` when it was
-/// stored). `Stored` leaves out the two checks that only refuse and cost the most: each proof's
-/// signature, and the scan of every key for a duplicate signing or enc key (rule K8), which makes a
-/// replay of a long log of rotations or adds quadratic. Which proofs an event carries, and every
-/// other rule, are checked either way, and the state changes the same.
+/// stored). `Stored` leaves out checks that only refuse: each proof's signature, a duplicate
+/// signing key (a master on `rotate` included; K8), a duplicate or a small-order `enc` (K9);
+/// [`crate::fold_stored`] says why. Which proofs an event carries, and every other rule, are
+/// checked either way, and the state changes the same.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Replay {
     Full,
@@ -254,6 +254,7 @@ fn genesis(event: &Event, replay: Replay) -> Result<(ChainId, KeyState), FoldErr
         }],
         next: Some(next.clone()),
         keys: BTreeMap::new(),
+        encs: Default::default(),
         ended: false,
     };
     for key in add {
@@ -463,12 +464,7 @@ fn insert_key(
     // An enc key belongs to one key of the log, for good: a record is wrapped to it, and whoever
     // held an ended key (revoked, or unlinked) may still hold its secret, so a new key with that
     // enc would open every later version for them. A device linked again gets a new enc.
-    if replay == Replay::Full
-        && state
-            .keys
-            .values()
-            .any(|r| r.enc.as_ref() == Some(&key.enc))
-    {
+    if replay == Replay::Full && state.encs.contains(&key.enc) {
         return Err(FoldError::DuplicateKey(key.enc.clone()));
     }
     let scopes = match &key.life {
@@ -478,6 +474,7 @@ fn insert_key(
             vec![(seq, scope.clone())]
         }
     };
+    state.encs.insert(key.enc.clone());
     state.keys.insert(
         key.id.clone(),
         KeyRecord {

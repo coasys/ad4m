@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS nonces (
     nonce   TEXT PRIMARY KEY,
     seen_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS nonces_seen ON nonces(seen_at);
 CREATE TABLE IF NOT EXISTS feed (
     cursor INTEGER PRIMARY KEY AUTOINCREMENT,
     scid   TEXT NOT NULL,
@@ -167,6 +168,12 @@ impl Db {
         self.conn
             .lock()
             .map_err(|_| ApiError::internal("database lock poisoned"))
+    }
+
+    /// Whether a caller holds the lock now.
+    #[cfg(test)]
+    pub(crate) fn is_locked(&self) -> bool {
+        self.conn.try_lock().is_err()
     }
 }
 

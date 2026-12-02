@@ -560,7 +560,8 @@ fn a_device_string_up_to_the_envelope_limit_parses_and_a_longer_one_is_refused()
     // The largest device string with an empty store: the room left for the store's URL.
     let worst = DeviceString {
         sign: ad4m_hash_chain::encode_ed25519_multikey(&[0xff; 32]),
-        enc: ad4m_identity_core::encode_x25519_multikey(&[0xff; 32]),
+        // The high bytes of the largest canonical key.
+        enc: ad4m_identity_core::encode_x25519_multikey(&[0x7e; 32]),
         r: bs58::encode([0xff; 16]).into_string(),
         exp: ad4m_hash_chain::MAX_SAFE_INTEGER,
         hint: Some("\u{1}".repeat(HINT_MAX_CHARS)),
