@@ -817,35 +817,42 @@ impl Grants {
             Ok(pending) => pending.iter().map(|(id, op)| (id.clone(), *op)).collect(),
             Err(_) => return HashMap::new(),
         };
+        todo.into_iter()
+            .map(|(id, op)| {
+                let landed = self.drive_one(&id, op);
+                (id, landed)
+            })
+            .collect()
+    }
+
+    /// One pending op: the note, the write, the note's clear. A failed clear queues the op
+    /// again, since an overlapping pass may have unqueued it already.
+    fn drive_one(&self, id: &str, op: PendingWrite) -> Result<(), String> {
         let db = crate::db_backend::db_backend();
-        let mut landed = HashMap::new();
-        for (id, op) in todo {
-            if let Err(e) = db.note_pending_grant_writes(std::slice::from_ref(&id), op.name()) {
-                log::error!("grants: noting the pending write of {id} failed: {e}");
-            }
-            let result = match op {
-                PendingWrite::Revoke => db.revoke_grants(std::slice::from_ref(&id)),
-                PendingWrite::Delete => db.delete_grants(std::slice::from_ref(&id)),
-            };
-            let Err(e) = result else {
-                // A delete that landed takes the grant out of memory at once, as `remove`
-                // answers: a failed note clear below must not leave the app listed. The op
-                // stays queued until the note is clear.
-                if matches!(op, PendingWrite::Delete) {
-                    write(&self.live).remove(&TokenId(id.clone()));
-                }
-                // (iii) the note goes only when this op landed; a failed clear keeps
-                // the op queued so the next pass tries it all again.
-                match db.clear_pending_grant_writes(std::slice::from_ref(&id), op.name()) {
-                    Ok(()) => self.unpend(&id, op),
-                    Err(e) => log::error!("grants: clearing the pending write of {id} failed: {e}"),
-                }
-                landed.insert(id, Ok(()));
-                continue;
-            };
-            landed.insert(id, Err(e.to_string()));
+        if let Err(e) = db.note_pending_grant_writes(&[id.to_string()], op.name()) {
+            log::error!("grants: noting the pending write of {id} failed: {e}");
         }
-        landed
+        let result = match op {
+            PendingWrite::Revoke => db.revoke_grants(&[id.to_string()]),
+            PendingWrite::Delete => db.delete_grants(&[id.to_string()]),
+        };
+        result.map_err(|e| e.to_string())?;
+        // A delete that landed takes the grant out of memory at once, as `remove`
+        // answers: a failed note clear below must not leave the app listed. The op
+        // stays queued until the note is clear.
+        if matches!(op, PendingWrite::Delete) {
+            write(&self.live).remove(&TokenId(id.to_string()));
+        }
+        // (iii) the note goes only when this op landed; a failed clear keeps
+        // the op queued so the next pass tries it all again.
+        match db.clear_pending_grant_writes(&[id.to_string()], op.name()) {
+            Ok(()) => self.unpend(id, op),
+            Err(e) => {
+                log::error!("grants: clearing the pending write of {id} failed: {e}");
+                self.mark_pending(std::iter::once((id.to_string(), op)));
+            }
+        }
+        Ok(())
     }
 
     /// Writes every pending op once: the retry task calls it on [`REVOKE_RETRY_EVERY`];
@@ -1632,6 +1639,40 @@ mod tests {
         assert!(
             db.grants().unwrap().iter().all(|r| r.id != grant.id.0),
             "the row is gone"
+        );
+        grants.retry_pending();
+        assert!(grants.pending_is_empty());
+        assert!(db.pending_grant_writes().unwrap().is_empty());
+    }
+
+    /// An overlapping pass may have unqueued the op already: a pass whose own clear fails
+    /// queues it again, so the note does not wait for a restart.
+    #[test]
+    fn a_failed_note_clear_queues_an_op_another_pass_unqueued() {
+        let _seam = setup();
+        let db = crate::db_backend::db_backend();
+        let grants = Grants::default();
+        let grant = grants
+            .insert(LiveGrant::new(
+                TokenId(uuid::Uuid::new_v4().to_string()),
+                "req".into(),
+                AgentContext::main_agent(),
+                String::new(),
+                auth("gone", vec![]),
+                now() + 3600,
+                now(),
+            ))
+            .unwrap();
+        assert!(grants.pending_is_empty(), "the other pass unqueued the op");
+        crate::db::grants::FAIL_NEXT_GRANT_CLEAR.store(true, std::sync::atomic::Ordering::SeqCst);
+        grants.drive_one(&grant.id.0, PendingWrite::Revoke).unwrap();
+        assert!(
+            !grants.pending_is_empty(),
+            "the failed clear queued the op again"
+        );
+        assert_eq!(
+            db.pending_grant_writes().unwrap(),
+            vec![(grant.id.0.clone(), PENDING_REVOKE.to_string())]
         );
         grants.retry_pending();
         assert!(grants.pending_is_empty());

@@ -343,7 +343,7 @@ impl Challenges {
     }
 }
 
-/// The executor's DID: the audience of every statement it accepts.
+/// The executor's DID: the `executor` of every statement it accepts.
 pub fn executor_did() -> Result<String, KeyLoginError> {
     crate::agent::capabilities::token::issuer_did()
         .map_err(|e| KeyLoginError::Internal(e.to_string()))
@@ -1326,8 +1326,8 @@ pub async fn recheck_key_grants(
     now: u64,
     attempts: &RecheckAttempts,
 ) -> usize {
-    // The grace is decided when the fallback runs. A stalled read makes that
-    // later than `now`, which is the pass's start. Tests pass `now` and do not
+    // The grace is decided when the fallback judges a key's grants. A stalled read or
+    // lookup makes that later than `now`, which is the pass's start. Tests pass `now` and do not
     // advance time, so the two agree there.
     let started = tokio::time::Instant::now();
     let mut by_key: BTreeMap<(String, String), Vec<Arc<LiveGrant>>> = BTreeMap::new();
@@ -1434,7 +1434,6 @@ pub async fn recheck_key_grants(
         }
     })
     .await;
-    let decided = now.saturating_add(started.elapsed().as_secs());
     for ((scid, key), grants) in by_key {
         // A read that did not answer in [`KEY_READ_TIMEOUT`], or that the pass did not
         // reach within it, counts as the outage it is: the grant's own last check
@@ -1461,16 +1460,26 @@ pub async fn recheck_key_grants(
                 // unreadable, or holding no log of the identity at all — is no
                 // verdict either: the same grace holds it.
                 Ok(_) | Err(SessionKeyError::StoreUnavailable) => {
-                    let mut to_end = Vec::new();
+                    let mut judged = Vec::with_capacity(grants.len());
                     for g in grants {
-                        let past_grace = g.key.as_ref().is_some_and(|b| {
-                            decided.saturating_sub(b.checked_at()) >= STORE_OUTAGE_GRACE
-                        });
-                        if past_grace || !agent_speaks(service, &g, &scid).await {
-                            to_end.push(g);
-                        }
+                        let speaks = agent_speaks(service, &g, &scid).await;
+                        judged.push((g, speaks));
                     }
-                    to_end
+                    // The grace is judged after the last wait, on each grant's check as it
+                    // stands then and with no wait before the end: a renewal that checked
+                    // the key during the waits keeps its grant, and a grace that ran out
+                    // during them ends it.
+                    let decided = now.saturating_add(started.elapsed().as_secs());
+                    judged
+                        .into_iter()
+                        .filter(|(g, speaks)| {
+                            !speaks
+                                || g.key.as_ref().is_some_and(|b| {
+                                    decided.saturating_sub(b.checked_at()) >= STORE_OUTAGE_GRACE
+                                })
+                        })
+                        .map(|(g, _)| g)
+                        .collect()
                 }
             };
         if !to_end.is_empty() {
@@ -4469,9 +4478,7 @@ mod tests {
             service.cache.subscribe(),
             crate::agent::agent_ready(),
         ));
-        while !service.cache.read_ok_within(&scid, now(), 60) {
-            tokio::task::yield_now().await;
-        }
+        watcher_read_the_log(&service, &scid).await;
         // The key is revoked on the store just after that read: no verdict change
         // reaches this executor.
         let revoked_at = tokio::time::Instant::now();
@@ -4523,9 +4530,7 @@ mod tests {
         // The first pass runs at once and ends: its read of the key lands, then its
         // handle finishes while the watcher is parked — ended, not dispatched past.
         let before = calls();
-        while !service.cache.read_ok_within(&scid, now(), 60) {
-            tokio::task::yield_now().await;
-        }
+        watcher_read_the_log(&service, &scid).await;
         for _ in 0..5 {
             tokio::task::yield_now().await;
         }
@@ -4879,6 +4884,110 @@ mod tests {
             "the grace expired while the read was stalled"
         );
         world.store.stall_for.lock().unwrap().clear();
+        end_leftover_key_grants();
+        no_operator();
+    }
+
+    /// A grant of the phone key on the main agent, last checked at `checked_at`, whose
+    /// agent-speaks lookup the outage fallback waits on: the lookup stays paused until
+    /// `release`. The store is down, so the fallback decides the grant.
+    async fn grant_the_fallback_waits_on(
+        world: &mut World,
+        checked_at: u64,
+    ) -> (
+        MainBound,
+        Arc<LiveGrant>,
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+    ) {
+        let bound = MainBound::to(&world.log.scid());
+        let main = did_for_context(&AgentContext::main_agent()).unwrap();
+        let agent_key = device_multikey(&main).unwrap();
+        add_key(
+            &mut world.log,
+            agent_key.to_string(),
+            enc_key_of(&agent_key).unwrap(),
+            KeyLife::Standing,
+        );
+        accept_signed(&world.service.cache, &world.log.events).await;
+        world.store.store_down.store(true, Ordering::SeqCst);
+        let grant = Grants::global()
+            .insert(
+                LiveGrant::for_test("a-waiting", AgentContext::main_agent(), now() + 7200)
+                    .bound_to(KeyBinding::new(
+                        world.did.clone(),
+                        world.phone.key(),
+                        "d2".into(),
+                        1,
+                        checked_at,
+                    )),
+            )
+            .unwrap();
+        let (entered, release) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        *crate::identity::resolver::tests::PAUSE_CACHED_KEY
+            .lock()
+            .unwrap() = Some((agent_key.to_string(), entered.clone(), release.clone()));
+        (bound, grant, entered, release)
+    }
+
+    /// Waits for the watcher's first pass to mark the log of `scid` read fresh, and fails
+    /// the test when the watcher never dispatches it.
+    async fn watcher_read_the_log(service: &IdentityService, scid: &str) {
+        for _ in 0..1000 {
+            if service.cache.read_ok_within(scid, now(), 60) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the watcher's first pass did not read the log");
+    }
+
+    // The grace is measured when the fallback judges the grant, after the waits on the
+    // cache: a grace that runs out during one still ends the grant.
+    #[tokio::test(start_paused = true)]
+    async fn an_outage_grace_that_ends_during_an_agent_lookup_ends_the_grant() {
+        let mut world = world(240).await;
+        world.operate();
+        let (_bound, grant, entered, release) =
+            grant_the_fallback_waits_on(&mut world, now() - STORE_OUTAGE_GRACE + 30).await;
+        let service = Arc::new(world.service);
+        let recheck = tokio::spawn(async move {
+            recheck_key_grants(&service, now(), &RecheckAttempts::default()).await
+        });
+        entered_store(&entered).await;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        release.notify_one();
+        recheck.await.unwrap();
+        assert!(
+            grant.is_ended(),
+            "the grace expired while the lookup waited"
+        );
+        end_leftover_key_grants();
+        no_operator();
+    }
+
+    // A renewal that checks the key while the fallback waits keeps the grant: the grace is
+    // judged on the check the grant holds when the batch ends, not on the one it held when
+    // the fallback queued it.
+    #[tokio::test(start_paused = true)]
+    async fn a_renewal_during_the_outage_pass_keeps_the_grant() {
+        let mut world = world(241).await;
+        world.operate();
+        let (_bound, grant, entered, release) =
+            grant_the_fallback_waits_on(&mut world, now() - STORE_OUTAGE_GRACE - 10).await;
+        let service = Arc::new(world.service);
+        let recheck = tokio::spawn(async move {
+            recheck_key_grants(&service, now(), &RecheckAttempts::default()).await
+        });
+        entered_store(&entered).await;
+        let binding = grant.key.as_ref().unwrap();
+        binding.checked(binding.head_seq(), now());
+        release.notify_one();
+        recheck.await.unwrap();
+        assert!(!grant.is_ended(), "a live renewal had checked the key");
         end_leftover_key_grants();
         no_operator();
     }
@@ -5683,6 +5792,28 @@ mod tests {
             .unwrap();
         assert_eq!(open(&app_token).unwrap_err(), AuthError::Revoked);
         assert_eq!(open(&login.token).unwrap_err(), AuthError::Revoked);
+        no_operator();
+    }
+
+    // The app's grant carries the key check the approving session holds at the redemption,
+    // not the one it held at the approval: a check between the two reaches the app's grant, so
+    // the outage fallback does not end it an hour after the older check.
+    #[tokio::test]
+    async fn a_redeemed_app_carries_the_approvers_latest_key_check() {
+        let world = world(213).await;
+        world.operate();
+        let login = world.login_as(&world.phone).await.unwrap();
+        let session = open(&login.token).unwrap();
+        let approver = session.grant().unwrap().clone();
+        let key = approver.key.as_ref().unwrap();
+        let request = approved_pending_by(&session).await;
+        let at_approval = key.checked_at();
+        key.checked(key.head_seq(), at_approval + 50);
+
+        let app = open(&redeem(&request).await.unwrap()).unwrap();
+        let binding = app.grant().unwrap().key.clone().unwrap();
+        assert!(binding.delegated());
+        assert_eq!(binding.checked_at(), at_approval + 50);
         no_operator();
     }
 

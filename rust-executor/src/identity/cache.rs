@@ -3105,17 +3105,19 @@ pub(crate) mod tests {
         while now() == start {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        let answered = now();
+        let released = now();
         release.notify_one();
-        while now() < answered + 2 {
+        while now() < released + 2 {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         drop(held);
         refreshing.await.unwrap().unwrap();
-        assert_eq!(
-            cache.read_ok_at(&scid),
-            Some(answered),
-            "the read is stamped when the store answered, before the lock wait"
+        // The fetch resumes at once, at `released` or, when the task is slow to run, one
+        // second later; the lock wait ends two seconds after, which the stamp must not show.
+        let stamped = cache.read_ok_at(&scid).expect("the read is stamped");
+        assert!(
+            (released..=released + 1).contains(&stamped),
+            "the read is stamped when the store answered ({released}), not after the lock wait: {stamped}"
         );
     }
 

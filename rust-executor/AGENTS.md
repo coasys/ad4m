@@ -161,8 +161,8 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   verdict's `SessionKey::checked_at` (taken before the waits on the chains lock). A live
   renewal and a periodic re-check record the caller's `now`. A renewal the cache admits keeps
   the grant's existing `checked_at`. A renewal on the cached log checks the grace again at the commit,
-  after its last wait (the agent's lookup included). `user.logout` ends any grant. `user.endAllSessions` from a key session ends that identity's key sessions and needs no capability; ending a managed agent's password logins and approved apps needs `agent/UPDATE`. A grant `agent.generateJwt` mints on an approval a
-  key-bound session made inherits that session's binding, delegated (`KeyBinding::delegated`,
+  after its last wait (the agent's lookup included). The outage fallback of the re-check judges the grace the same way: after the agents' lookups, with no wait before it ends the batch. `user.logout` ends any grant. `user.endAllSessions` from a key session ends that identity's key sessions and needs no capability; ending a managed agent's password logins and approved apps needs `agent/UPDATE`. A grant `agent.generateJwt` mints on an approval a
+  key-bound session made inherits that session's binding as it is at the redemption, delegated (`KeyBinding::delegated`,
   column `delegated`): `revoke_key` and `revoke_identity` reach it, but it is no key session —
   `Session::key_binding()`, `user.renewSession`, `end_all_sessions` and the renewal-challenge
   slot treat it as any other grant. An approval still waiting for its code is no grant yet, so

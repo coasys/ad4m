@@ -2,7 +2,7 @@
 
 `@coasys/ad4m` (directory `core/`) is the TypeScript client of the [RPC API](../rpc-api.md). `Ad4mClient` groups the calls by namespace (`agent`, `perspective`, `neighbourhood`, `languages`, `expression`, `runtime`, `ai`, `identity`). All namespaces share one `ApiClient`, which owns the WebSocket, matches replies to calls, sends `events.watch` and reconnects. The package also holds the shared types and the model class decorators.
 
-**Why:** Apps call typed methods, not raw messages. The types come from the executor's own contracts (`core/src/generated/api/`), so a change on one side breaks the build on the other. A refused token is final until the app sets another one (`onAuthFailed`, `setToken`), so an app cannot loop on a dead credential.
+**Why:** Apps call typed methods, not raw messages. The types come from the executor's own contracts (`core/src/generated/api/`), so a change on one side breaks the build on the other. A refused token stops every automatic dial until the app calls `setToken` (`onAuthFailed`), so an app cannot loop on a dead credential.
 
 **Parent:** [Executor interfaces](../README.md)
 
