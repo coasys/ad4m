@@ -1,0 +1,84 @@
+/**
+ * Unit tests of the throttling TCP proxy (helpers/throttle-proxy.ts): it carries bytes intact
+ * both ways, passes a clean close on after the data, resets the other side on a reset, and
+ * reads profile lists. No timing assertions: the rate and the delay are checked by
+ * throttle-proxy.timing.test.ts, which runs in the nightly link-scale job.
+ * `pnpm run test-perf-unit`.
+ */
+
+import { expect } from "chai";
+import { randomBytes } from "node:crypto";
+import net from "node:net";
+
+import { NET_PROFILES, parseProfiles, startThrottleProxy, type NetProfile, type ThrottleProxy } from "../helpers/throttle-proxy.js";
+
+/** Fast enough that a few hundred kB pass in milliseconds. */
+const FAST: NetProfile = { name: "fast", rttMs: 2, upBytesPerS: 200_000_000, downBytesPerS: 200_000_000 };
+
+async function listen(onConnection: (socket: net.Socket) => void): Promise<net.Server> {
+  const server = net.createServer({ allowHalfOpen: true }, onConnection);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  return server;
+}
+
+const portOf = (server: net.Server) => (server.address() as net.AddressInfo).port;
+
+/** Everything the socket receives until it ends. */
+function readAll(socket: net.Socket): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    socket.on("data", (c: Buffer) => chunks.push(c));
+    socket.on("end", () => resolve(Buffer.concat(chunks)));
+    socket.on("error", reject);
+  });
+}
+
+describe("throttle proxy", () => {
+  let server: net.Server | null = null;
+  let proxy: ThrottleProxy | null = null;
+
+  afterEach(async () => {
+    await proxy?.close();
+    proxy = null;
+    await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
+    server = null;
+  });
+
+  it("carries a large payload intact up and back down", async () => {
+    // An echo server that ends its side once the client has ended.
+    server = await listen((socket) => {
+      socket.on("data", (c: Buffer) => socket.write(c));
+      socket.on("end", () => socket.end());
+    });
+    proxy = await startThrottleProxy({ host: "127.0.0.1", port: portOf(server) }, FAST);
+    const payload = randomBytes(1024 * 1024);
+    const client = net.connect({ port: proxy.port, host: "127.0.0.1", allowHalfOpen: true });
+    const received = readAll(client);
+    client.end(payload);
+    expect((await received).equals(payload)).to.equal(true);
+    expect(proxy.stats).to.deep.equal({ connections: 1, upBytes: payload.length, downBytes: payload.length });
+  });
+
+  it("delivers a reply the server sends just before it closes", async () => {
+    server = await listen((socket) => socket.end("goodbye"));
+    proxy = await startThrottleProxy({ host: "127.0.0.1", port: portOf(server) }, { ...FAST, rttMs: 200 });
+    const client = net.connect({ port: proxy.port, host: "127.0.0.1" });
+    expect((await readAll(client)).toString()).to.equal("goodbye");
+  });
+
+  it("resets the client when the server resets", async () => {
+    server = await listen((socket) => socket.resetAndDestroy());
+    proxy = await startThrottleProxy({ host: "127.0.0.1", port: portOf(server) }, FAST);
+    const client = net.connect({ port: proxy.port, host: "127.0.0.1" });
+    client.on("error", () => {});
+    const hadError = await new Promise<boolean>((resolve) => client.on("close", resolve));
+    expect(hadError).to.equal(true);
+  });
+
+  it("reads a profile list", () => {
+    expect(parseProfiles(undefined, "loopback,wan", "X")).to.deep.equal(["loopback", "wan"]);
+    expect(parseProfiles(" mobile , wan,mobile", "loopback", "X")).to.deep.equal(["mobile", "wan"]);
+    expect(() => parseProfiles("lan", "loopback", "LINK_SCALE_PROFILES")).to.throw('LINK_SCALE_PROFILES: "lan" is not a profile');
+    expect(NET_PROFILES.wan).to.include({ rttMs: 285, upBytesPerS: 320_000, downBytesPerS: 640_000 });
+  });
+});

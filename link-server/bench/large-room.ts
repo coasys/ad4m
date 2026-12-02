@@ -3,8 +3,12 @@
  * the whole room and for its largest and slowest page, with and without
  * compression.
  *
- *   npm run bench                 # 30 000 links, one link per diff
- *   LINKS=10000 npm run bench
+ *   pnpm run bench                 # 30 000 links, one link per diff
+ *   LINKS=10000 pnpm run bench
+ *
+ * With PERF_RESULTS_DIR set it also writes <dir>/link-server-bench.json for the nightly
+ * history (scripts/perf/perf.mjs): each number below as `link_scale.bench.*`, params
+ * {links, encoding}. The nightly link-scale job runs it.
  *
  * Each link is a real AES-256-GCM encryption of a ~575-byte link JSON (the
  * mean size of a team-room link), in base64 as the language writes it.
@@ -12,7 +16,9 @@
  * transfer, not a WAN round trip.
  */
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
+import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { authenticateAgent, createTestAgent, startTestServer, type TestServerHandle } from "../tests/helpers.js";
@@ -149,6 +155,7 @@ async function main(): Promise<void> {
       `render page ${RENDER_PAGE} links, sync page ${SYNC_PAGE} diffs\n`,
     );
     const rows: string[][] = [];
+    const metrics: { metric: string; value: number; unit: string; better: "lower"; params: Record<string, number | string> }[] = [];
     const { roomId, token } = await seedRoom(server);
     for (const accept of [undefined, "gzip", "br"]) {
       const pr = await pagedRender(server, roomId, token, accept);
@@ -158,6 +165,15 @@ async function main(): Promise<void> {
         `${pr.pages}`, mb(pr.totalBytes), ms(pr.totalMs), kb(pr.maxBytes), ms(pr.maxMs),
         `${ps.pages}`, mb(ps.totalBytes), ms(ps.totalMs), kb(ps.maxBytes), ms(ps.maxMs),
       ]);
+      const params = { links: LINKS, encoding: accept ?? "none" };
+      for (const [kind, p] of [["render", pr], ["sync", ps]] as const) {
+        metrics.push(
+          { metric: `link_scale.bench.${kind}.total_ms`, value: p.totalMs, unit: "ms", better: "lower", params },
+          { metric: `link_scale.bench.${kind}.total_bytes`, value: p.totalBytes, unit: "bytes", better: "lower", params },
+          { metric: `link_scale.bench.${kind}.max_page_ms`, value: p.maxMs, unit: "ms", better: "lower", params },
+          { metric: `link_scale.bench.${kind}.max_page_bytes`, value: p.maxBytes, unit: "bytes", better: "lower", params },
+        );
+      }
     }
     const header = [
       "accept-encoding",
@@ -167,6 +183,13 @@ async function main(): Promise<void> {
     console.log(`| ${header.join(" | ")} |`);
     console.log(`|${header.map(() => "---").join("|")}|`);
     for (const r of rows) console.log(`| ${r.join(" | ")} |`);
+    const dir = process.env.PERF_RESULTS_DIR;
+    if (dir) {
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, "link-server-bench.json");
+      writeFileSync(file, JSON.stringify({ metrics }, null, 2) + "\n");
+      console.log(`\nWrote ${file}`);
+    }
   } finally {
     await server.close();
   }

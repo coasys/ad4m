@@ -94,7 +94,8 @@ share `nightly-llm`. The jobs: `llm-e2e`,
 `integration-tests-sfu-capacity` (executor CPU for 3, 8 and 16 participants,
 recorded in the perf history),
 `coasys-spaces`, `integration-tests-agent-harness`, `feed-scale`, `agent-scale`
-(see "Agent-scale wind tunnel" in `tests/js/AGENTS.md`), and the two timing jobs
+(see "Agent-scale wind tunnel" in `tests/js/AGENTS.md`), `link-scale` (see "Link-scale
+wind tunnel" there; it builds its own binaries), and the two timing jobs
 (see "PR pipeline" above): `rust-tests-timing` and
 `integration-tests-sfu-e2e-timing` (`integration-tests-sfu-e2e` with `set: timing`).
 Both build their own binaries. A red run of either opens or comments the GitHub issue

@@ -302,7 +302,7 @@ What a client does:
 - Leave WebSocket pushes that arrive before the last page to the render: one before the first page is inside the snapshot, one after it is in the tail.
 - Then tail `/sync?since=upto` page by page, moving its cursor to each entry's `sequence` as it applies it. Nothing needs removing: the store held nothing before the snapshot but the client's own commits, which are in the snapshot or the tail.
 
-`npm run bench` measures a 30 000-link room (`LINKS=` to change it): bytes and time for every page of `/render` and `/sync`, and for the largest and slowest one, with and without compression.
+`pnpm run bench` measures a 30 000-link room (`LINKS=` to change it): bytes and time for every page of `/render` and `/sync`, and for the largest and slowest one, with and without compression. With `PERF_RESULTS_DIR` set it writes the totals and the largest and slowest page as `link-server-bench.json`, which the nightly `link-scale` job records.
 
 ### WebSocket messages
 
