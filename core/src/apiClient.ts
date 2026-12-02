@@ -4,6 +4,7 @@ import { agentStatusEntry } from './agent/statusEntry'
 import { LONG_METHODS, OPENS_METHODS, READ_METHODS } from './generated/api/RpcMethods'
 import type { RpcMethod, RpcMethods } from './generated/api/RpcMethods'
 import type { EventMap, EventName } from './generated/api/Events'
+import type { SubscriptionEndedEvent } from './generated/api/SubscriptionEndedEvent'
 
 /** Shape of event data pushed via WebSocket. Callers can narrow via generics. */
 export interface WsEvent {
@@ -443,6 +444,8 @@ export class ApiClient {
             if (parsed.type === 'pong' || this._ws !== ws) return
             // The executor sends this on a socket that dropped events: pushes may be lost.
             if (parsed.type === 'query-subscription-update' && parsed.lagged === true) this.mirror.markAllStale()
+            // Live queries hear of their end here, not through a handler of their own.
+            if (parsed.type === 'subscription-ended') this.mirror.subscriptionEnded(parsed as unknown as SubscriptionEndedEvent)
             const perspective = parsed.perspectiveUuid
             const regs = this._handlers.get(parsed.type as string)
             // Like DOM events: a handler added during dispatch waits for the
