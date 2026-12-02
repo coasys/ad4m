@@ -1048,7 +1048,7 @@ mod tests {
         // The main agent co-signs an incept only while no operator record names another identity.
         Ad4mDb::with_global_instance(|db| db.set_operator_record_for_test(None)).unwrap();
         let cosigned = service
-            .cosign_incept(&main, &incept_listing(&main, 71))
+            .cosign_incept(&main, &incept_listing(&main, 71), false)
             .await
             .unwrap();
         let incept = Event::from_json(&cosigned).unwrap();
