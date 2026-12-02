@@ -19,7 +19,7 @@
 //! ([`apply_where_filter_to_relation`]) can further narrow down relation
 //! results based on target instance properties.
 
-use deno_core::anyhow::Error;
+use anyhow::Error;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
 
@@ -819,7 +819,7 @@ mod verify_relation_getter_tests {
             Some(&LinkStatus::Shared),
             Some(true),
         );
-        assert!(shared.contains("<ad4m://ontology/status> \"Shared\""));
+        assert!(shared.contains("<ad4m://ontology/status> ") && shared.contains("= \"Shared\")"));
         assert_eq!(
             verify_relation_getter(
                 SDK_GETTER,

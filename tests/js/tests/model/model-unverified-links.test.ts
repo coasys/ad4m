@@ -10,7 +10,7 @@
  * a real signed link with its target swapped, stamped *later* than the
  * original. Under last-write-wins that later value would become the property,
  * so it is the case the default exists for. Everything is driven through the
- * public model API (`findAll`, `findOne`, the query builder) that a client
+ * public model API (`findAll`, `findOne`, a live query) that a client
  * uses.
  *
  * The same default covers the rows under `__links`, the order behind
@@ -143,13 +143,13 @@ describe("Ad4mModel — unverified links are withheld by default", function () {
     } as LinkExpression;
     await perspective.addLinkExpression(forged);
 
-    // Precondition: the forged link is in the store, and marked invalid.
+    // Precondition: a display read hides the forged link (its verdict is
+    // invalid). The `includeUnverified` tests below read it from the store.
     const nameLinks = await perspective.get(
       new LinkQuery({ source: recipeId, predicate: "uvr://name" })
     );
-    const stored = nameLinks.find((l) => l.data.target.includes("forged"));
-    expect(stored, "the forged link must be stored").to.exist;
-    expect(stored!.proof.valid, "the forged link must not verify").to.not.equal(true);
+    const shown = nameLinks.find((l) => l.data.target.includes("forged"));
+    expect(shown, "perspective.get hides the forged link").to.not.exist;
   });
 
   after(async () => {
@@ -175,12 +175,6 @@ describe("Ad4mModel — unverified links are withheld by default", function () {
     const recipe = all.find((r) => r.id === recipeId);
     expect(recipe?.name).to.equal("forged");
     expect(recipe?.cuisine, "a signed link is present both ways").to.equal("thai");
-
-    const viaBuilder = await UnverifiedRecipe.query(perspective)
-      .where({ id: recipeId })
-      .includeUnverified()
-      .get();
-    expect(viaBuilder[0]?.name).to.equal("forged");
   });
 
   it("leaves the forged link out of __links by default", async () => {

@@ -62,7 +62,6 @@
  */
 
 import { PerspectiveProxy } from "./PerspectiveProxy";
-import { Ad4mModel } from "../model/Ad4mModel";
 import { FlowInstanceRecord, FlowTransitionProposal } from "./FlowModels";
 import { SHACLFlow, FlowState, FlowTransition } from "../shacl/SHACLFlow";
 import type { JsonValue } from "../generated/api/serde_json/JsonValue";
@@ -292,9 +291,10 @@ export class FlowInstance {
    * A flow runs on a subject once: a run that has reached its last state is
    * returned too, not replaced by a new one.
    *
-   * Idempotently registers the hardwired `FlowInstanceRecord` +
-   * `FlowTransitionProposal` @Model classes on first call — the on-graph
-   * shape matches the Rust-side hardwired SDNA (parity-locked in
+   * Registers no class: `FlowInstance` and `FlowTransitionProposal` are
+   * hard-wired in the executor, which registers each before the first
+   * instance of it is written and reads one not registered yet as empty.
+   * The `@Model` classes here read the executor's shape (parity-locked in
    * `flow-instance.test.ts` / `flow-transition-proposal.test.ts`).
    *
    * The returned wrapper carries the parsed `SHACLFlow` alongside the
@@ -324,10 +324,6 @@ export class FlowInstance {
     if (flow.states.length === 0) {
       throw `Flow "${flowName}" has no states — FlowInstance.start is for stateful flows only; zero-state flows fire via the forthcoming atomic-action path (§6.3)`;
     }
-    // Register the hardwired runtime classes if this is the first flow
-    // instance on the perspective. registerAll is a single batched RPC and
-    // no-ops when both classes are already present.
-    await Ad4mModel.registerAll(perspective, [FlowInstanceRecord, FlowTransitionProposal]);
     // Property keys must be the FlowInstanceRecord @Model field names —
     // `subject` (not `baseExpression`, which collides with Ad4mModel's
     // synthetic hydration field and would be silently shadowed on read).
@@ -372,7 +368,7 @@ export class FlowInstance {
     const record = await FlowInstanceRecord.create(perspective, {
       flowUri: flow.flowUri,
       subject: baseExpression,
-    });
+    }, { returns: 'row' }); // the row's createdAt is `startedAtMillis`
     return FlowInstance.wrap(perspective, flow, record, flow.states[0].name);
   }
 
@@ -632,23 +628,34 @@ export class FlowInstance {
    * and a receipt for the run speaks for exactly these instances as they
    * stood at completion.
    *
-   * Throws when `toState` is not reachable from the derived state, when the
-   * target state carries a `requires` guard that is not currently satisfied
-   * on this replica, when the instance is already contested, when `outputs`
-   * is given for a non-terminal state or names something that is not an
-   * instance of its class, or
-   * when an open proposal on the same edge names different outputs.
+   * Rejects with a refusal when `toState` is not reachable from the derived
+   * state, when the target state carries a `requires` guard that is not
+   * currently satisfied on this replica, when the instance is already
+   * contested, when `outputs` is given for a non-terminal state or names
+   * something that is not an instance of its class, or when an open proposal
+   * on the same edge names different outputs. A refusal is an `RpcError` with
+   * status 409. Its `data` is a {@link FlowRefusal}: branch on `data.kind`.
+   * Any other failure is status 500 with no `data`.
    */
   async proposeTransition(toState: string, rationale?: string, outputs?: FlowOutputRef[]): Promise<FlowProposeResult> {
     return this.perspective.proposeFlowTransition(this.uri, toState, rationale, outputs);
   }
 
+  /**
+   * Co-sign a proposal. Rejects with an `RpcError` (status 409, `data` a
+   * {@link FlowRefusal}) when this replica refuses to sign it, for example a
+   * stale proposal or outputs it cannot reproduce.
+   */
   async acceptProposal(proposal: FlowTransitionProposal | string): Promise<FlowFireOutcome[]> {
     const uri = typeof proposal === "string" ? proposal : proposal.id;
     return this.perspective.acceptFlowProposal(uri);
   }
 
-  /** Withdraw our own links from a proposal; resolves to how many went. */
+  /**
+   * Withdraw our own links from a proposal; resolves to how many went.
+   * Rejects with an `RpcError` (status 409, `data` a {@link FlowRefusal}) when
+   * the proposal does not exist or is not ours.
+   */
   async rejectProposal(proposal: FlowTransitionProposal | string): Promise<number> {
     const uri = typeof proposal === "string" ? proposal : proposal.id;
     return this.perspective.rejectFlowProposal(uri);
