@@ -8,7 +8,7 @@ mod common;
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
 use ad4m_identity_core::record::*;
-use ad4m_identity_core::{x25519_multikey_of, KelChain, KeyLife, X25519Secret};
+use ad4m_identity_core::{x25519_multikey_of, KelChain, KeyLife, Multikey, X25519Secret};
 use common::*;
 use ed25519_dalek::SigningKey;
 use serde_json::json;
@@ -425,11 +425,10 @@ fn a_record_with_no_reader_is_refused_and_a_recovery_only_one_is_not() {
 }
 
 #[test]
-fn a_log_admits_one_standing_key_per_enc() {
-    let mut log = devices_log();
-    for (n, life) in [(4, KeyLife::Standing), (4, bot(&["read"], 1_900_000_000))] {
+fn a_log_admits_each_enc_once_for_good() {
+    let refused = |log: &Log, n: u32, life: KeyLife, enc: &Multikey| {
         let mut key = sealable_device(n, life);
-        key.enc = x25519_multikey_of(&enc_secret(1));
+        key.enc = enc.clone();
         let mut event =
             ad4m_identity_core::build::add_unsigned(&log.chain, key, "offer-1", "z3coSig").unwrap();
         let id = log.chain.state().current_master().unwrap().id.clone();
@@ -437,17 +436,58 @@ fn a_log_admits_one_standing_key_per_enc() {
         assert_eq!(
             log.try_push(&event).unwrap_err(),
             ad4m_hash_chain::ChainError::Policy(ad4m_identity_core::FoldError::DuplicateKey(
-                x25519_multikey_of(&enc_secret(1))
+                enc.clone()
             ))
         );
-    }
+    };
+    let mut log = devices_log();
+    let d1_enc = x25519_multikey_of(&enc_secret(1));
+    // A standing key's enc: refused for a device key and for a bot key.
+    refused(&log, 4, KeyLife::Standing, &d1_enc);
+    refused(&log, 4, bot(&["read"], 1_900_000_000), &d1_enc);
     // A fresh enc key is admitted.
-    log.add_key(sealable_device(4, KeyLife::Standing));
-    // Once `d1` has ended, a new key may hold its enc: the same holder, linked again.
+    let fresh = sealable_device(4, KeyLife::Standing);
+    let fresh_enc = fresh.enc.clone();
+    log.add_key(fresh);
+    let fresh_id = log
+        .chain
+        .state()
+        .key_id_of(&sealable_device(4, KeyLife::Standing).sign)
+        .unwrap()
+        .to_string();
+    // An ended key's enc stays refused: its holder may still have the X25519 secret, whether
+    // the key was unlinked or revoked. A device linked again makes a new enc.
     log.unlink("d1");
-    let mut again = sealable_device(5, KeyLife::Standing);
-    again.enc = x25519_multikey_of(&enc_secret(1));
-    log.add_key(again);
+    refused(&log, 5, KeyLife::Standing, &d1_enc);
+    log.revoke(&[&fresh_id]);
+    refused(&log, 5, KeyLife::Standing, &fresh_enc);
+}
+
+#[test]
+fn a_device_linked_again_with_a_fresh_enc_reads_and_writes_the_next_version() {
+    let mut log = devices_log();
+    sealed(&log, 1, true);
+    // d2 is unlinked, and the same computer links again as d4 with a new enc.
+    log.unlink("d2");
+    log.add_key(sealable_device(4, KeyLife::Standing));
+    for (version, signer, writer) in [(2, dev(1), "d1"), (3, dev(4), "d4")] {
+        let s = sealed_by(&log, version, true, &signer);
+        let entries: Vec<&str> = s.wrapped.keys().map(String::as_str).collect();
+        assert_eq!(entries, ["d1", "d4", "recovery"]);
+        assert_eq!(
+            check_sealed(&s, &log.chain),
+            Ok(Writer::Device(writer.into()))
+        );
+        assert_eq!(
+            open(&s, &log.chain, "d4", &enc_secret(4)),
+            Ok(record_fixture())
+        );
+        // The unlinked key's secret opens no entry of it.
+        assert_eq!(
+            open(&s, &log.chain, "d2", &enc_secret(2)),
+            Err(RecordError::NoEntry("d2".into()))
+        );
+    }
 }
 
 #[test]
