@@ -130,6 +130,7 @@ There is no `executor/` package any more: ignore references to it in older docs.
 - CI, nightly `nightly-llm-e2e`, runner failures, K2 bootstrap-srv install: `.circleci/AGENTS.md`
 - Nightly performance history: `scripts/perf/AGENTS.md`
 - Lib-test prerequisites, `CARGO_TARGET_DIR`: `rust-executor/AGENTS.md`
+- Runner disk check, the nightly trigger, `text file busy`: `.circleci/AGENTS.md`
 - Holochain DHT, `GetStrategy`, K2 spaces: `rust-executor/src/holochain_service/AGENTS.md`
 - `@coasys/ad4m-ldk` path in `esbuild.ts`: `bootstrap-languages/AGENTS.md`
 - Link languages (`link-server/`, `bootstrap-languages/server-link-language/`): their own `AGENTS.md`
