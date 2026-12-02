@@ -28,13 +28,6 @@ import type { SessionInfo } from "../generated/api/SessionInfo";
 import type { SignedKeyStatement } from "../generated/api/SignedKeyStatement";
 import type { UnsignedKeyStatement } from "../generated/api/UnsignedKeyStatement";
 
-export interface InitializeArgs {
-  did: string;
-  didDocument: string;
-  keystore: string;
-  passphrase: string;
-}
-
 function toAgent(data: AgentData | AgentWithIdentity | null): Agent | null {
   return data ? Agent.fromWire(data) : null;
 }
@@ -80,11 +73,6 @@ export class AgentClient {
    *  `generate` never replaces the existing keys and DID. */
   async generate(passphrase: string, options?: CallOptions): Promise<AgentStatus> {
     const result = await this.#apiClient.call('agent.generate', { passphrase }, options);
-    return new AgentStatus(result);
-  }
-
-  async import(args: InitializeArgs): Promise<AgentStatus> {
-    const result = await this.#apiClient.call('agent.import', { ...args });
     return new AgentStatus(result);
   }
 

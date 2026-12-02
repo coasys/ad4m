@@ -432,11 +432,15 @@ fn pre_header(headers: &HeaderMap) -> Option<&str> {
     headers.get(PRE_INBOX_HEADER).and_then(|v| v.to_str().ok())
 }
 
-/// The live messages at `address`; with `wait`, held until one is there or the time is up.
-async fn messages(store: &Store, address: &str, wait: u64) -> Answer {
+/// One page of the live messages at `address` after the cursor `after`; with `wait`, held
+/// until one is there or the time is up. No wait reads the page at once.
+async fn messages(store: &Store, address: &str, after: u64, wait: u64) -> Answer {
+    if wait == 0 {
+        return ok(store.inbox_list(address, after)?);
+    }
     let found = store
         .wait_for(Topic::inbox(address), wait, || {
-            let list = store.inbox_list(address)?;
+            let list = store.inbox_list(address, after)?;
             Ok((!list.is_empty()).then_some(list))
         })
         .await?;
@@ -452,8 +456,9 @@ async fn inbox_list_pre(
     headers: HeaderMap,
 ) -> Answer {
     let wait = wait_of(&q)?;
+    let after = number(&q, "after")?.unwrap_or(0);
     store.check_pre_reader(&address, pre_header(&headers), method.as_str(), uri.path())?;
-    messages(&store, &pre_text(&address), wait).await
+    messages(&store, &pre_text(&address), after, wait).await
 }
 
 async fn inbox_list_joined(
@@ -465,8 +470,9 @@ async fn inbox_list_joined(
     headers: HeaderMap,
 ) -> Answer {
     let wait = wait_of(&q)?;
+    let after = number(&q, "after")?.unwrap_or(0);
     store.check_joined_reader(&scid, &key_id, &incoming(&headers, &method, &uri, &[]))?;
-    messages(&store, &joined_address(&scid, &key_id), wait).await
+    messages(&store, &joined_address(&scid, &key_id), after, wait).await
 }
 
 async fn inbox_ack_pre(
@@ -476,8 +482,13 @@ async fn inbox_ack_pre(
     uri: Uri,
     headers: HeaderMap,
 ) -> Answer {
-    store.check_pre_reader(&address, pre_header(&headers), method.as_str(), uri.path())?;
-    store.inbox_ack(&pre_text(&address), &id)?;
+    store.inbox_ack_pre(
+        &address,
+        pre_header(&headers),
+        method.as_str(),
+        uri.path(),
+        &id,
+    )?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -488,8 +499,7 @@ async fn inbox_ack_joined(
     uri: Uri,
     headers: HeaderMap,
 ) -> Answer {
-    store.check_joined_reader(&scid, &key_id, &incoming(&headers, &method, &uri, &[]))?;
-    store.inbox_ack(&joined_address(&scid, &key_id), &id)?;
+    store.inbox_ack_joined(&scid, &key_id, &incoming(&headers, &method, &uri, &[]), &id)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

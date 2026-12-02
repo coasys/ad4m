@@ -223,7 +223,7 @@ pub async fn export_owned(
 ) -> Result<ExportFile, ExportError> {
     let mut mine = Vec::new();
     for instance in crate::perspectives::all_perspectives() {
-        let handle = instance.persisted.lock().await.clone();
+        let handle = instance.persisted.snapshot();
         let owned = match owner {
             Some(owner) => handle.is_owned_by(owner),
             None => handle.is_unowned(),

@@ -69,10 +69,10 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `POST /offers/{scid}/{offerId}/claim` `Claim` | `201`/`200` repeat `{state, kind, expires}` · `403 secret`/`bound`/`cosig` · `404` · `409 key-taken` · `410 {state}` |
 | `GET /offers/{scid}/{offerId}/state?key=&wait=` | `200 {state, seq?}` for the claiming key only · `404` |
 | `PUT /inbox/pre/{a}` `{sealed, bind:{scid, offerId, sign, r}}` + master-signed request | `201 {id, expires}` (expires = the offer's) · `400` · `403 writer` · `413` · `429 identity` (2 messages per writing identity at the address, 2 per offer over every address, or the bucket) |
-| `GET /inbox/pre/{a}?wait=` `X-Coasys-Inbox` | `200 [InboxMessage]` oldest first · `403 signer`/`store` |
+| `GET /inbox/pre/{a}?after=&wait=` `X-Coasys-Inbox` | `200 [InboxMessage]` by `seq`, one page · `403 signer`/`store` |
 | `DELETE /inbox/pre/{a}/{id}` `X-Coasys-Inbox` | `204` · `403 signer`/`store` · `404` |
 | `PUT /inbox/{scid}/{keyId}` `{sealed}` + master-signed request | `201 {id, expires}` (30 days) · `400` · `403 writer` · `404` no such key valid at the head without the bot mark · `413` · `429 identity` (16 messages, or the bucket) |
-| `GET /inbox/{scid}/{keyId}?wait=` signed by `keyId` | `200 [InboxMessage]` · `403 signer` |
+| `GET /inbox/{scid}/{keyId}?after=&wait=` signed by `keyId` | `200 [InboxMessage]` by `seq`, one page · `403 signer` |
 | `DELETE /inbox/{scid}/{keyId}/{id}` signed by `keyId` | `204` · `403 signer` · `404` |
 | `GET /private/{scid}` signed (device key or master) | `200 {record: SealedRecord, receipt: RecordReceipt}` · `403` · `404` none yet |
 | `PUT /private/{scid}` `SealedRecord` + signed request | `200 {version, receipt: RecordReceipt}` · `400 malformed`/`signer`/`signature`/`attestation`/`wrapped`/`recovery-key` · `403` · `409 {version}` · `413` · `429 identity` |
@@ -416,9 +416,13 @@ tests name them by these names.
   is taken, retires the rival's signer and so ends the freeze. The log and head stay readable
   as held throughout.
 - Never store or answer an offer's secret `s`: `tests/offers.rs` scans every table and response.
-- **The device inbox, the record and the request box keep ciphertext and signed envelopes
-  only.** The store reads the outer fields (who wrote, for whom, until when) and never a
-  payload; `tests/devices.rs` scans every table for a master secret and a record's device name.
+- **The device inbox and the record keep ciphertext and signed envelopes only; the request
+  box keeps signed, unencrypted bodies.** The store reads the outer fields (who wrote, for
+  whom, until when) and never an inbox payload or a record's plaintext;
+  `tests/devices.rs` scans every table for a master secret and a record's device name. A
+  request body (`send-master`, `confirm-revoke`) is readable by the store. The request box
+  read runs its signed request and its row selection in one transaction
+  (`Store::verify_request_in`), so a revoke that lands first drops the posts it would show.
 - **Inbox rules.** A pre-join write needs an `open` offer bound to `bind.sign`,
   `pre_address(sign, r)` equal to the route's address, and a request by the current master that
   signed the offer (`403 writer` otherwise); its message expires with the offer. A joined write
@@ -429,7 +433,11 @@ tests name them by these names.
   change that lands first is seen. A joined inbox is
   read and acknowledged only by its own key; a pre-join one only with an `X-Coasys-Inbox` by the
   device string's key for this store (`403 store` otherwise, the signed requests' check), that
-  method and path, with a fresh nonce. Listing never deletes.
+  method and path, with a fresh nonce. Listing never deletes. A read returns messages by a rising `seq` cursor (`?after=`) within a
+  4 MiB serialized page (`MAX_INBOX_PAGE_BYTES`, at least one message per page), and the
+  reader continues from the last `seq` until a page is empty; no write cap hides a ticket.
+  An acknowledgement checks the reader, spends the nonce and deletes in one transaction, and a
+  `404` spends no nonce.
   Pre-join messages go whenever their offer leaves `open` (`offers::end`, the claim,
   `supersede`, `refresh`).
 - **Record rules.** Readers and writers are the identity's device keys without the bot mark and

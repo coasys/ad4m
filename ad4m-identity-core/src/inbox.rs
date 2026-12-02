@@ -179,16 +179,42 @@ pub enum InboxBody {
         /// The master key's number: `masters[index]` of the log.
         index: u32,
         /// The Ed25519 secret of that master key, 32 bytes, base58btc.
-        secret: String,
+        secret: MasterSecret,
     },
 }
 
-impl InboxBody {
-    /// Zeroes a `master` body's secret in place (whole capacity); no change to another body.
-    pub fn wipe(&mut self) {
-        if let InboxBody::Master { secret, .. } = self {
-            zeroize::Zeroize::zeroize(secret);
-        }
+/// The base58btc text of a master key's secret: wiped when dropped, a plain string on the wire,
+/// and never printed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MasterSecret(Zeroizing<String>);
+
+impl MasterSecret {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for MasterSecret {
+    fn from(text: String) -> Self {
+        MasterSecret(Zeroizing::new(text))
+    }
+}
+
+impl fmt::Debug for MasterSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MasterSecret(..)")
+    }
+}
+
+impl Serialize for MasterSecret {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for MasterSecret {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d).map(MasterSecret::from)
     }
 }
 
@@ -246,14 +272,7 @@ pub fn sign_payload(
     master: &dyn crate::build::Signer,
 ) -> Result<InboxPayload, InboxError> {
     // The bytes hold the body, a master key's secret too: wiped once signed.
-    let bytes = match payload_signing_bytes(&to, &body, sent_at, &by) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            let mut body = body;
-            body.wipe();
-            return Err(e);
-        }
-    };
+    let bytes = payload_signing_bytes(&to, &body, sent_at, &by)?;
     let sig = ad4m_hash_chain::encode_proof_value(&master.sign(&bytes));
     Ok(InboxPayload {
         to,
@@ -366,7 +385,8 @@ pub fn check_payload(
                 .masters
                 .get(*index as usize)
                 .ok_or(InboxError::Master(*index))?;
-            let secret = Zeroizing::new(decode_secret(secret).ok_or(InboxError::Master(*index))?);
+            let secret =
+                Zeroizing::new(decode_secret(secret.as_str()).ok_or(InboxError::Master(*index))?);
             let key = ed25519_dalek::SigningKey::from_bytes(&secret);
             let multikey = ad4m_hash_chain::encode_ed25519_multikey(key.verifying_key().as_bytes());
             if multikey != listed.sign {

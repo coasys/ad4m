@@ -6,7 +6,7 @@
 #   scripts/coasys-spaces.sh preflight   exit 10 when this ad4m commit and this WE commit already
 #                                        passed (the job then halts green); clears the artifacts
 #   scripts/coasys-spaces.sh executor    the executor for the commit: the published one, or a build
-#   scripts/coasys-spaces.sh sdk         build core and connect, and pack them
+#   scripts/coasys-spaces.sh sdk         build core and connect-lib, and pack them
 #   scripts/coasys-spaces.sh we          clone WE at WE_REF, override its ad4m pin with the packed
 #                                        SDK, install with WE's pnpm, install Chromium
 #   scripts/coasys-spaces.sh llm-check   the model server answers and has the model (tier `real`)
@@ -27,7 +27,7 @@
 #   COASYS_SPACES_FORCE=1       preflight never skips
 #   COASYS_SPACES_NO_BUILD=1    fail instead of building an executor that is not published
 #   EXECUTOR_PUBLISH_DIR        the published executors (/mnt/hdd/executor-artifacts), the layout
-#                               the build job's "Publish the executor on this host" step writes
+#                               the publish-executor job's "Publish the executor on this host" step writes
 #   COASYS_SPACES_TIER          real (host model, Whisper) or stub; default real
 #   COASYS_SPACES_LLM_BASE_URL  OpenAI-compatible base URL. The nightly job sets staging's
 #                               llama-server (http://127.0.0.1:12460/v1). The default below is

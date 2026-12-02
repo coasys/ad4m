@@ -48,8 +48,8 @@ pub use domain::{
 };
 pub use event::{BotScope, DeviceKey, Event, KeyLife, Kind, Op, BOT_ACTIONS};
 pub use keys::{
-    decode_x25519_multikey, encode_x25519_multikey, is_ed25519_multikey, is_x25519_multikey,
-    x25519_multikey_of, x25519_secret_of_ed25519, X25519Secret,
+    decode_x25519_multikey, encode_x25519_multikey, is_ed25519_multikey, is_usable_x25519_multikey,
+    is_x25519_multikey, x25519_multikey_of, x25519_secret_of_ed25519, X25519Secret,
 };
 pub use policy::{FoldError, FormatError, KelPolicy};
 pub use state::{KeyRecord, KeyState};
@@ -90,8 +90,8 @@ pub fn fold(events: &[Event]) -> Result<KelChain, ChainError<FoldError>> {
 /// own storage, each of which passed [`fold`], `KelChain::append` or [`import`] before it stored
 /// it (`ad4m_hash_chain::fold_stored`). It leaves out the two checks that only refuse and cost
 /// the most, both of which every stored event passed: the proofs' signatures (which proofs an
-/// event carries is still checked) and the scan for a duplicate signing key (rule K8, quadratic
-/// over a long log). Every other rule runs and the state changes the same, so it gives the same
+/// event carries is still checked) and the scan for a duplicate signing or enc key (rule K8,
+/// quadratic over a long log). Every other rule runs and the state changes the same, so it gives the same
 /// chain as [`fold`] for every log `fold` accepts. Never call it on events from outside, a peer
 /// or a client: a forged proof or a reused key would pass.
 ///

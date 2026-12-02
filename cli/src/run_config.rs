@@ -257,9 +257,12 @@ pub struct RunArgs {
     )]
     pub watch_stdin: Option<bool>,
     /// Serve the custody channel: the desktop app's custody service, which keeps the master key,
-    /// reads the main agent's device keys and takes a master key sent to this computer (opened
-    /// from the executor's inbox and passed on, never stored), with the admin credential on a
-    /// loopback listener. Refused together with multi-user mode (exit 78).
+    /// reads the main agent's device keys and the joined inbox's messages, still sealed to the
+    /// custody service's own key (it opens them itself; the executor never holds a master key).
+    /// The service presents a custody credential of its own, which the executor reads from the
+    /// first line of stdin at start, on a loopback listener; the admin credential does not open
+    /// the channel. Refused together with multi-user mode, without the credential, and with
+    /// `--localhost false` and no TLS (exit 78).
     #[arg(
         long,
         num_args = 0..=1,
@@ -665,9 +668,10 @@ impl ResolvedRun {
     }
 }
 
-/// `std::env::var`, as the lookup [`RunArgs::resolve`] takes.
+/// `std::env::var`, as the lookup [`RunArgs::resolve`] takes; a custody credential variable of
+/// a non-Unicode value still reads as set ([`rust_executor::config_file::process_env`]).
 pub fn process_env(name: &str) -> Option<String> {
-    std::env::var(name).ok()
+    rust_executor::config_file::process_env(name)
 }
 
 #[cfg(test)]

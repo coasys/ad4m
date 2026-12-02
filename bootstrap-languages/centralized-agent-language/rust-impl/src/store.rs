@@ -608,15 +608,20 @@ impl<H: Http> Store<H> {
         self.call("PUT", &inbox_path(address), options).await
     }
 
-    /// `GET` of an inbox, oldest first; `wait_s` holds it until a message is there.
+    /// `GET` of an inbox: one page of the messages above `after`, oldest first; `wait_s` holds
+    /// it until one is there.
     pub async fn inbox_list(
         &self,
         address: &InboxAddress,
         auth: &InboxAuth,
         wait_s: u8,
+        after: u64,
     ) -> LanguageResult<Vec<InboxMessage>> {
         let mut options = Send::authed(auth);
         options.query = wait(wait_s);
+        if after > 0 {
+            options.query.push(("after", after.to_string()));
+        }
         self.call("GET", &inbox_path(address), options).await
     }
 

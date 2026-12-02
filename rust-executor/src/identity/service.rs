@@ -528,7 +528,7 @@ impl IdentityService {
                     )
                 })
                 .map_err(refused)?;
-                if recorded.scid == did && recorded.set_by == crate::db::OperatorSetBy::FirstRun {
+                if recorded.set_by == crate::db::OperatorSetBy::FirstRun {
                     log::info!(
                         "identity: this desktop executor joined {did}, its operator from now on"
                     );
@@ -1812,8 +1812,9 @@ mod tests {
             address: &ad4m_ldk::identity::InboxAddress,
             auth: &ad4m_ldk::identity::InboxAuth,
             wait_s: u8,
+            after: u64,
         ) -> Result<Vec<ad4m_ldk::identity::InboxMessage>, IdentityError> {
-            self.inner.inbox_list(address, auth, wait_s).await
+            self.inner.inbox_list(address, auth, wait_s, after).await
         }
         async fn inbox_ack(
             &self,
