@@ -574,6 +574,9 @@ pub struct SealedRecord {
     pub version: u64,
     /// Key id or `"recovery"` → the record key sealed to that reader.
     pub wrapped: std::collections::BTreeMap<String, String>,
+    /// sha2-256 multihash of the record key, base58btc: a reader refuses a wrap that holds
+    /// another key.
+    pub key_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub recovery_key: Option<String>,
@@ -634,6 +637,10 @@ pub struct RecordReceipt {
     pub envelope: String,
     #[ts(type = "number")]
     pub seq: u64,
+    /// The store's clock when it accepted the write, in seconds: a reader refuses a writer
+    /// revoked with a `since` at or before it.
+    #[ts(type = "number")]
+    pub time: u64,
     /// did:key of the store.
     pub store: String,
     /// The store's signature, base58btc (`z…`).

@@ -314,6 +314,7 @@ pub(crate) mod tests {
         let wire_record = serde_json::json!({
             "version": 1,
             "wrapped": {"d2": "AAAA", "recovery": "RRRR"},
+            "keyHash": hash_bytes(b"record key").to_string(),
             "recoveryKey": "z6LSRec",
             "recoveryAttestation": {"keyId": "m0", "sig": "zAtt"},
             "nonce": "zN",
@@ -375,6 +376,7 @@ pub(crate) mod tests {
         let sealed = crate::identity::types::SealedRecord {
             version: 1,
             wrapped: [("d1".to_string(), "AAAA".to_string())].into(),
+            key_hash: hash_bytes(b"record key").to_string(),
             recovery_key: None,
             recovery_attestation: None,
             nonce: "zN".into(),

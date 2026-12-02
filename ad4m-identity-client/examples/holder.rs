@@ -208,17 +208,19 @@ async fn seal_master(
         .enc
         .as_deref()
         .ok_or("the log lists no enc key for it")?;
+    let ttl = body.ttl_s();
     let sealed = sealed_for(master, &by, &device.sign, enc, &address, body)?;
     let write = InboxWrite {
         sealed: sealed.clone(),
         bind: None,
+        ttl: Some(ttl),
     };
     let path = format!("/v1/inbox/{scid}/{key_id}");
     let request = master_request(master, did, &store, &by, "PUT", &path, &write)?;
     let stored = ExecutorRpc::call(
         executor.rpc(),
         "identity.inboxPut",
-        json!({ "address": { "scid": scid, "keyId": key_id }, "sealed": sealed, "request": request }),
+        json!({ "address": { "scid": scid, "keyId": key_id }, "sealed": sealed, "ttl": ttl, "request": request }),
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -292,6 +294,8 @@ async fn push_ticket(
     let write = InboxWrite {
         sealed: sealed.clone(),
         bind: Some(bind.clone()),
+        // An offer ticket lives as long as its offer.
+        ttl: None,
     };
     let path = format!("/v1/inbox/pre/{pre}");
     let request = master_request(master, did, &store, &by, "PUT", &path, &write)?;
