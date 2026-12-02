@@ -464,6 +464,33 @@ fn a_log_admits_each_enc_once_for_good() {
 }
 
 #[test]
+fn a_device_linked_again_with_a_fresh_enc_reads_and_writes_the_next_version() {
+    let mut log = devices_log();
+    sealed(&log, 1, true);
+    // d2 is unlinked, and the same computer links again as d4 with a new enc.
+    log.unlink("d2");
+    log.add_key(sealable_device(4, KeyLife::Standing));
+    for (version, signer, writer) in [(2, dev(1), "d1"), (3, dev(4), "d4")] {
+        let s = sealed_by(&log, version, true, &signer);
+        let entries: Vec<&str> = s.wrapped.keys().map(String::as_str).collect();
+        assert_eq!(entries, ["d1", "d4", "recovery"]);
+        assert_eq!(
+            check_sealed(&s, &log.chain),
+            Ok(Writer::Device(writer.into()))
+        );
+        assert_eq!(
+            open(&s, &log.chain, "d4", &enc_secret(4)),
+            Ok(record_fixture())
+        );
+        // The unlinked key's secret opens no entry of it.
+        assert_eq!(
+            open(&s, &log.chain, "d2", &enc_secret(2)),
+            Err(RecordError::NoEntry("d2".into()))
+        );
+    }
+}
+
+#[test]
 fn a_small_order_enc_or_recovery_key_is_refused_wherever_a_record_would_be_wrapped_to_it() {
     use ad4m_identity_core::{encode_x25519_multikey, is_usable_x25519_multikey};
     // The all-zero point and the order-8 point give every sender one shared secret.
