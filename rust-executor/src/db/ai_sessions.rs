@@ -399,22 +399,6 @@ impl Ad4mDb {
         assistants.sort_by_key(|row| row.seq);
         Ok((caught, assistants))
     }
-
-    /// Assistant rows still `running` — of the session `session_id` when one is named,
-    /// of the whole table otherwise — in `seq` order.
-    pub fn list_running_assistant_messages(
-        &self,
-        session_id: Option<&str>,
-    ) -> Result<Vec<AiSessionMessage>, rusqlite::Error> {
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT {MESSAGE_COLUMNS} FROM ai_messages
-             WHERE status = 'running' AND role = 'assistant'
-               AND (?1 IS NULL OR session_id = ?1)
-             ORDER BY seq"
-        ))?;
-        let rows = stmt.query_map(params![session_id], message_from)?;
-        rows.collect()
-    }
 }
 
 #[cfg(test)]
@@ -566,12 +550,6 @@ mod tests {
             .unwrap();
         db.append_ai_message(alice, "t1", "s1", "tool", "{}", Some("running"))
             .unwrap();
-        let running = db.list_running_assistant_messages(Some("s1")).unwrap();
-        assert_eq!(
-            running.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-            ["a1"],
-            "a running tool step is not an assistant turn"
-        );
 
         assert!(db
             .finish_ai_message(alice, "a1", "done", None, Some(&json!({ "text": "hi" })),)

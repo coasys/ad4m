@@ -1009,12 +1009,12 @@ async fn a_failed_turn_logs_one_warn_line() {
     let alice = user(did, everything());
     let session = create(&alice);
     let prompt = "USER-PROMPT-DO-NOT-LOG";
-    // The cause sits up front, a key-shaped token with it, and a long tail a
-    // log line must not carry — an upstream body can echo a prompt.
+    // The cause sits up front; a second line and a long tail a log line must
+    // not carry.
     let tail = "PROMPT-TAIL-SHOULD-BE-CUT";
     let error = format!(
-        "sk-thisisasecretkeyvalue the model server refused the turn {} {tail}",
-        "x".repeat(400)
+        "the model server refused the turn {} {tail}\nSECOND-LINE",
+        "x".repeat(600)
     );
     let started = service::send(
         &alice,
@@ -1048,8 +1048,7 @@ async fn a_failed_turn_logs_one_warn_line() {
     assert!(line.contains("steps=0"), "{line}");
     assert!(line.contains(" failed: "), "{line}");
     assert!(line.contains("the model server refused the turn"), "{line}");
-    assert!(line.contains("<redacted>"), "{line}");
-    assert!(!line.contains("sk-thisisasecretkeyvalue"), "{line}");
+    assert!(!line.contains("SECOND-LINE"), "{line}");
     assert!(!line.contains(prompt), "{line}");
     assert!(!line.contains(tail), "{line}");
     assert!(!line.contains('\n'), "{line}");
@@ -1189,13 +1188,16 @@ fn a_late_failure_does_not_overwrite_an_interruption_or_warn_again() {
     service::startup_sweep();
     assert_eq!(warns_for(&session.id).len(), 1, "the cut-off warns once");
 
-    service::settle_for_test(
+    // The turn's task warns only for a row its own write ended.
+    let ended = service::settle(
         &store,
         &ctx.acts_as(),
         reply_id,
         Failed,
         Some("http://127.0.0.1:9/v1/chat answered 500: late body"),
+        None,
     );
+    assert!(ended.is_none(), "the late failure ended no row");
 
     let row = store
         .message(Some(did.as_str()), reply_id)

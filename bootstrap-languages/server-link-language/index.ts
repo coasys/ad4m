@@ -26,9 +26,7 @@ import {
     adminRotationStep,
     afterFailedKeyRead,
     grantMissingRoomKeys,
-    keyRingRefreshChanged,
     rotateRoomKey,
-    rotationLog,
     type KeyRingStatus,
     type RoomRole,
 } from "./src/room-keys.js";
@@ -104,22 +102,17 @@ function openKeyVersions(): number[] {
 
 /**
  * A successful refresh. Info when the status or the open versions changed
- * since the call started; debug when this cycle saw the same ring. Errors
+ * since `before` (a `keyRingState()`); debug when this cycle saw the same
+ * ring, as catch-up refreshes on every cycle while a link is held. Errors
  * stay on `console.error`.
  */
-function logKeyRingRefresh(
-    before: { status: KeyRingStatus; versions: number[] },
-    message: string,
-): void {
-    const changed = keyRingRefreshChanged(before, {
-        status: keyRingStatus,
-        versions: openKeyVersions(),
-    });
-    (changed ? console.info : console.debug)(message);
+function logKeyRingRefresh(before: string, message: string): void {
+    (keyRingState() === before ? console.debug : console.info)(message);
 }
 
-function logRotation(event: "attempt" | "skipped" | "complete", message: string): void {
-    (rotationLog(event) === "info" ? console.info : console.debug)(message);
+/** The key ring as one comparable value: its status and its open versions. */
+function keyRingState(): string {
+    return `${keyRingStatus}:${openKeyVersions().join(",")}`;
 }
 
 function setupKeyRingCoalesced(): Promise<void> {
@@ -138,7 +131,7 @@ function setupKeyRingCoalesced(): Promise<void> {
 
 async function setupKeyRing(): Promise<void> {
     const gen = lifecycleGen;
-    const before = { status: keyRingStatus, versions: openKeyVersions() };
+    const before = keyRingState();
     const config = getConfig();
     try {
         const token = await auth.getValidToken();
@@ -228,8 +221,8 @@ async function rotateIfAdminWithoutKey(): Promise<void> {
         roomRole = await readRoomRole();
     }
     if (adminRotationStep(keyRingStatus, rotatedThisRun, roomRole) !== "rotate") return;
-    logRotation(
-        "attempt",
+    // Debug: a commit retry reaches this again while the key stays pending.
+    console.debug(
         `[server-link-language] admin holds no room key (${keyRingStatus}) — generating a new one`,
     );
     await performRotation();
@@ -269,15 +262,12 @@ async function performRotation(): Promise<void> {
         const token = await auth.getValidToken();
         const result = await rotateRoomKey(getConfig(), token);
         if (!result) {
-            logRotation(
-                "skipped",
-                "[server-link-language] no ACL member to seal a room key to — skipping rotation",
-            );
+            // Debug: a skip leaves `rotatedThisRun` unset, so it repeats.
+            console.debug("[server-link-language] no ACL member to seal a room key to — skipping rotation");
             return;
         }
         rotatedThisRun = true;
-        logRotation(
-            "complete",
+        console.info(
             `[server-link-language] client-side key rotation complete: version ${result.version}, ` +
             `${result.recipients.length} recipient(s)`,
         );

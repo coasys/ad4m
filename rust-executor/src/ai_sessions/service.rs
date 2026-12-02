@@ -31,6 +31,7 @@ use super::types::{
 };
 use crate::agent::capabilities::{caps_within, Capability};
 use crate::agent::AgentContext;
+use crate::ai_service::providers::http::{excerpt, UpstreamStatus};
 use crate::events::{Audience, Event, Topic};
 use crate::pubsub::get_global_pubsub_sync;
 use crate::types::RequestContext;
@@ -477,31 +478,34 @@ pub async fn send(
             // A cancel or delete took the slot and settled the row already.
             return;
         }
-        match outcome {
-            Ok(Ok(text)) => settle(
-                &task_store,
-                &task_agent,
-                &task_reply_id,
-                AiTurnStatus::Done,
-                None,
-                Some(&serde_json::json!({ "text": text })),
-            ),
-            Ok(Err(e)) => settle(
-                &task_store,
-                &task_agent,
-                &task_reply_id,
-                AiTurnStatus::Failed,
-                Some(&format!("{e:#}")),
-                None,
-            ),
-            Err(_elapsed) => settle(
-                &task_store,
-                &task_agent,
-                &task_reply_id,
-                AiTurnStatus::Failed,
-                Some("the turn ran out of time"),
-                None,
-            ),
+        let (error, cause) = match outcome {
+            Ok(Ok(text)) => {
+                settle(
+                    &task_store,
+                    &task_agent,
+                    &task_reply_id,
+                    AiTurnStatus::Done,
+                    None,
+                    Some(&serde_json::json!({ "text": text })),
+                );
+                return;
+            }
+            Ok(Err(e)) => (format!("{e:#}"), turn_cause(&e)),
+            Err(_elapsed) => {
+                let error = "the turn ran out of time".to_string();
+                (error.clone(), error)
+            }
+        };
+        let ended = settle(
+            &task_store,
+            &task_agent,
+            &task_reply_id,
+            AiTurnStatus::Failed,
+            Some(&error),
+            None,
+        );
+        if let Some(row) = ended {
+            warn_ended_turn(&task_store, &row, "failed", &cause);
         }
     });
 
@@ -596,52 +600,40 @@ fn release(session_id: &str, reply: &str) -> bool {
 }
 
 /// The turn's end written on its row and told to the owner: `status`, `error`, and
-/// `content_patch` merged into the row's content. A `failed` assistant turn also logs
-/// one warn. A provider HTTP failure is already logged where the call fails
-/// (`ai_service::providers::http::log_upstream_error`); this line is the turn, not a
-/// second dump of the upstream body.
-fn settle(
+/// `content_patch` merged into the row's content. Returns the row when this write ended
+/// it; `None` when the row had already left `running` (a cancel or a cut-off landed in
+/// the gap after the task released its slot), so the caller does not warn or publish
+/// over the status that stuck.
+pub(super) fn settle(
     store: &Arc<dyn AiSessionStore>,
     agent: &AgentContext,
     reply_id: &str,
     status: AiTurnStatus,
     error: Option<&str>,
     content_patch: Option<&serde_json::Value>,
-) {
+) -> Option<AiSessionMessage> {
     let owner = agent.managed_did();
     let changed = match store.finish_message(owner, reply_id, status, error, content_patch) {
         Ok(changed) => changed,
         Err(e) => {
             log::error!("ai sessions: could not settle turn {reply_id}: {e}");
-            return;
+            return None;
         }
     };
-    // A cancel or a cut-off can have ended the row in the gap after this task
-    // released its slot. The write then matches nothing, and this path must
-    // not warn or publish over the status that already stuck. A missing row
-    // is the one case still worth a line: the turn ended with nowhere to land.
-    if !changed {
-        match store.message(owner, reply_id) {
-            Ok(None) => log::warn!("ai sessions: turn {reply_id} settled but its row is gone"),
-            Ok(Some(_)) => {}
-            Err(e) => log::error!("ai sessions: could not read the settled turn {reply_id}: {e}"),
-        }
-        return;
-    }
     match store.message(owner, reply_id) {
-        Ok(Some(row)) => {
-            if status == AiTurnStatus::Failed && row.role == AiSessionMessageRole::Assistant {
-                warn_ended_turn(
-                    store,
-                    &row,
-                    "failed",
-                    row.error.as_deref().unwrap_or("the turn failed"),
-                );
-            }
-            publish_step(agent, &row.session_id.clone(), row);
+        Ok(Some(row)) if changed => {
+            publish_step(agent, &row.session_id.clone(), row.clone());
+            Some(row)
         }
-        Ok(None) => log::warn!("ai sessions: turn {reply_id} settled but its row is gone"),
-        Err(e) => log::error!("ai sessions: could not read the settled turn {reply_id}: {e}"),
+        Ok(Some(_)) => None,
+        Ok(None) => {
+            log::warn!("ai sessions: turn {reply_id} settled but its row is gone");
+            None
+        }
+        Err(e) => {
+            log::error!("ai sessions: could not read the settled turn {reply_id}: {e}");
+            None
+        }
     }
 }
 
@@ -652,28 +644,20 @@ fn cut_off_running(session_id: Option<&str>) -> Result<u64, anyhow::Error> {
     let store = ai_session_store();
     let (caught, assistants) = store.interrupt_running(session_id)?;
     for row in assistants {
-        let cause = match row.error.as_deref() {
-            Some(error) if !error.is_empty() => error,
-            _ => CUT_OFF_ERROR,
-        };
+        let cause = row.error.as_deref().unwrap_or(CUT_OFF_ERROR);
         warn_ended_turn(&store, &row, "interrupted", cause);
     }
     Ok(caught)
 }
 
-/// How many characters of a turn's cause a log line keeps. The row stores the
-/// full error; a line must stay one line and must not carry a prompt an
-/// upstream body echoed back.
-const TURN_ERROR_EXCERPT_CHARS: usize = 180;
-
 /// One warn for an assistant turn that ended `failed` or `interrupted`: session, turn,
-/// model, how many tool steps it took, and a short cause. `kind` is `failed` or
+/// model, how many tool steps it took, and the cause. `kind` is `failed` or
 /// `interrupted`. The same string is what a test reads back.
 fn warn_ended_turn(
     store: &Arc<dyn AiSessionStore>,
     row: &AiSessionMessage,
     kind: &str,
-    error: &str,
+    cause: &str,
 ) {
     let session = store.session_any(&row.session_id).ok().flatten();
     let model = session
@@ -687,9 +671,7 @@ fn warn_ended_turn(
         .unwrap_or(0);
     let line = format!(
         "ai session {} turn {} model={model} steps={steps} {kind}: {}",
-        row.session_id,
-        row.id,
-        warn_cause(error),
+        row.session_id, row.id, cause,
     );
     #[cfg(test)]
     ENDED_TURN_WARNS.lock().unwrap().push(line.clone());
@@ -723,109 +705,18 @@ fn turn_steps(
         .count()
 }
 
-/// The cause a warn may carry. [`crate::ai_service::providers::http::UpstreamStatus`]'s
-/// Display is `{url} answered {status}: {body}`. The body can be a prompt the server
-/// echoed, and the provider already logs an excerpt of it. This warn names the status
-/// (`HTTP 400 Bad Request`) and drops the body. The stored row keeps the full error.
-/// Any other cause stays the excerpt the line already used.
-fn warn_cause(error: &str) -> String {
-    if let Some(status) = upstream_answered_status(error) {
-        return format!("HTTP {status}");
-    }
-    excerpt_turn_error(error)
-}
-
-/// The `{status}` of an upstream Display, when `error` carries one: the code and its
-/// reason, before the response body. `None` when the text is some other failure.
-fn upstream_answered_status(error: &str) -> Option<&str> {
-    let rest = error.split(" answered ").nth(1)?;
-    let status = rest.split(": ").next()?.trim();
-    let code = status.split_whitespace().next()?;
-    if code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()) && status.len() <= 40 {
-        Some(status)
-    } else {
-        None
-    }
-}
-
-fn excerpt_turn_error(error: &str) -> String {
-    let collapsed = error.split_whitespace().collect::<Vec<_>>().join(" ");
-    let scrubbed = scrub_turn_secrets(&collapsed);
-    let mut chars = scrubbed.chars();
-    let head: String = chars.by_ref().take(TURN_ERROR_EXCERPT_CHARS).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
-    } else {
-        head
-    }
-}
-
-/// `sk-…` and `Bearer …` tokens of at least 8 token characters become
-/// [`crate::config_file::REDACTED`]. A shorter tail keeps the prefix, so an
-/// ordinary word that happens to start `sk-` is left as written.
-fn scrub_turn_secrets(input: &str) -> String {
-    const PREFIXES: [&str; 2] = ["sk-", "Bearer "];
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while !rest.is_empty() {
-        let mut consumed = false;
-        for prefix in PREFIXES {
-            if let Some(after) = rest.strip_prefix(prefix) {
-                let token_bytes = secret_token_bytes(after);
-                if after[..token_bytes].chars().count() >= 8 {
-                    out.push_str(crate::config_file::REDACTED);
-                    rest = &after[token_bytes..];
-                    consumed = true;
-                    break;
-                }
-            }
-        }
-        if consumed {
-            continue;
-        }
-        let ch = rest.chars().next().expect("rest is not empty");
-        out.push(ch);
-        rest = &rest[ch.len_utf8()..];
-    }
-    out
-}
-
-fn secret_token_bytes(text: &str) -> usize {
-    text.chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .map(|c| c.len_utf8())
-        .sum()
-}
-
-#[cfg(test)]
-mod turn_log_tests {
-    use super::excerpt_turn_error;
-
-    #[test]
-    fn an_excerpt_drops_a_secret_collapses_whitespace_and_cuts_the_tail() {
-        let error = format!(
-            "sk-thisisasecretkeyvalue the model\nserver refused the turn {} TAIL",
-            "x".repeat(400)
-        );
-        let line = excerpt_turn_error(&error);
-        assert!(line.contains("<redacted>"), "{line}");
-        assert!(line.contains("the model server refused the turn"), "{line}");
-        assert!(!line.contains("sk-thisisasecretkeyvalue"), "{line}");
-        assert!(!line.contains("TAIL"), "{line}");
-        assert!(!line.contains('\n'), "{line}");
-        assert!(line.ends_with('…'), "{line}");
-    }
-
-    #[test]
-    fn a_short_token_keeps_its_prefix_and_a_bearer_token_does_not() {
-        assert_eq!(
-            excerpt_turn_error("sk-short is not a key"),
-            "sk-short is not a key"
-        );
-        assert_eq!(
-            excerpt_turn_error("denied Bearer abcdefghijklmnop"),
-            "denied <redacted>"
-        );
+/// The cause a failed turn's warn carries, one line. An upstream that answered with an
+/// error status is named by that status: the provider already logged an excerpt of its
+/// body (`log_upstream_error`), and the body can echo the prompt. Any other cause is the
+/// error's first line, cut like a provider log excerpt. Provider errors carry no key:
+/// `UpstreamStatus::read` and `UpstreamUnreachable::new` scrub it where they are made.
+fn turn_cause(error: &anyhow::Error) -> String {
+    match error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<UpstreamStatus>())
+    {
+        Some(answered) => format!("HTTP {}", answered.status),
+        None => excerpt(format!("{error:#}").lines().next().unwrap_or_default()),
     }
 }
 
@@ -901,19 +792,6 @@ fn wait_at_delete_pause() {
 #[cfg(test)]
 pub(crate) fn running_for_test(session_id: &str) -> bool {
     RUNNING.lock().unwrap().contains_key(session_id)
-}
-
-/// A terminal write, as the turn's task and a cancel call it. A test lands a
-/// second write after a cut-off without racing a live task.
-#[cfg(test)]
-pub(crate) fn settle_for_test(
-    store: &Arc<dyn AiSessionStore>,
-    agent: &AgentContext,
-    reply_id: &str,
-    status: AiTurnStatus,
-    error: Option<&str>,
-) {
-    settle(store, agent, reply_id, status, error, None);
 }
 
 /// For tests: whether the lifecycle table holds a lock for `owner`'s session.

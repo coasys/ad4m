@@ -89,12 +89,6 @@ pub trait AiSessionStore: Send + Sync {
         &self,
         session_id: Option<&str>,
     ) -> Result<(u64, Vec<AiSessionMessage>), AnyError>;
-    /// Assistant rows still `running` — of the session `session_id`, or of the whole table
-    /// when none is named — in `seq` order.
-    fn running_assistants(
-        &self,
-        session_id: Option<&str>,
-    ) -> Result<Vec<AiSessionMessage>, AnyError>;
 }
 
 /// [`AiSessionStore`] on the executor's `DbBackend`: the executor's SQLite tables on
@@ -200,15 +194,6 @@ impl AiSessionStore for DbAiSessionStore {
     ) -> Result<(u64, Vec<AiSessionMessage>), AnyError> {
         db_backend()
             .interrupt_running_ai_messages(session_id)
-            .map_err(Into::into)
-    }
-
-    fn running_assistants(
-        &self,
-        session_id: Option<&str>,
-    ) -> Result<Vec<AiSessionMessage>, AnyError> {
-        db_backend()
-            .list_running_assistant_messages(session_id)
             .map_err(Into::into)
     }
 }
