@@ -1913,6 +1913,28 @@ describe('ApiClient.setToken', () => {
         expect(socket(0).readyState).toBe(3) // drained: let go
         expect(failed).toHaveBeenCalledTimes(1)
     })
+
+    it('dials again for a read on a superseded socket when setToken lifts the refusal and that socket closes', async () => {
+        client = new ApiClient(url, 'old', TestSocket as unknown as new (url: string) => WebSocket)
+        client.onAuthFailed(jest.fn())
+        const read = call<string[]>('perspective.all')
+        await flush()
+        client.setToken('new')
+        await flush()
+        // The new token is refused: no event handlers, so the refusal stops every dial.
+        socket(1).drop(1008, 'token expired')
+        // The app goes back to the token the read went out on: no handler, a read pending.
+        const before = TestSocket.instances.length
+        client.setToken('old')
+        await flush()
+        expect(TestSocket.instances.length).toBeGreaterThan(before)
+        const next = socket(TestSocket.instances.length - 1)
+        socket(0).drop()
+        expect(tokenOf(next)).toBe('old')
+        const resent = next.sent.find(m => m.type === 'perspective.all')!
+        next.reply({ id: resent.id, result: ['p'] })
+        await expect(read).resolves.toEqual(['p'])
+    })
 })
 
 describe('ApiClient when the executor refuses the token', () => {
