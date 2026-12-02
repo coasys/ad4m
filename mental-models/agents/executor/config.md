@@ -24,6 +24,7 @@ Settings that decide who the operator is and who can connect:
 | `admin_credential` (`--admin-credential`, else `AD4M_ADMIN_CREDENTIAL[_FILE]`) | none: `run` refuses to start | the operator's token |
 | `insecure_no_admin_credential` | `false` | tests only: no token on a loopback listener is the operator |
 | `localhost` | `true` | RPC listener on `127.0.0.1`; `false` binds `0.0.0.0` |
+| `public_origins` (`--public-origin`, `AD4M_PUBLIC_ORIGINS`) | none | the origins that a key login may name; without them, the executor's own loopback origins, and none on a network listener ([Key login](../identity/key-login.md)) |
 | `tls` (file: `multi_user_config.tls_config`) | none | HTTPS/WSS on `0.0.0.0:tls_port`; the cleartext listener moves to loopback |
 | `enable_multi_user` (file: `multi_user_config.enabled`) | `false` | managed agents: sign-up and login; see below |
 | `custody_channel` (only the flag `--custody-channel`) | `false` | serve the custody channel to the desktop app's custody service; refused with multi-user mode |

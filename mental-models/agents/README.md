@@ -32,7 +32,7 @@ An **agent** is a DID with an Ed25519 key pair; the executor signs and stores da
 
 | Role | Code | Has a DID | Who holds it |
 |---|---|---|---|
-| Operator | `Principal::Operator` | no (acts as the main agent) | the admin credential |
+| Operator | `Principal::Operator` | no (acts as the main agent) | the admin credential, or a key login of the operator record's identity |
 | Main agent | `AgentContext::Main` | yes | the operator |
 | Managed agent | `AgentContext::Managed { did }` | yes | a user account (email + password) |
 | App | `Principal::Agent(..)` from a JWT | no; acts as the agent of its grant | a grant on one agent |
