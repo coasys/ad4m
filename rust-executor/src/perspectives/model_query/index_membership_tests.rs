@@ -11,7 +11,7 @@ use super::test_helpers::{flag, prop, shape, signed_link, StaticShapeResolver};
 use super::types::{ModelQueryInput, ModelShape};
 use crate::perspectives::sparql_store::type_index::{ClassRule, TypeRules};
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
-use crate::perspectives::subject_classes_of::{class_rules, required_triples};
+use crate::perspectives::subject_classes_of::{class_rules, required_triples, single_valued};
 use crate::types::{LinkExpression, LinkStatus};
 use std::collections::BTreeSet;
 
@@ -21,7 +21,7 @@ const TEXT: &str = "ns://text";
 const IMAGE: &str = "ns://image";
 
 /// A fixed-seed generator, so a failure repeats.
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 impl Rng {
     fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
@@ -29,7 +29,7 @@ impl Rng {
         self.0 ^= self.0 << 17;
         self.0
     }
-    fn below(&mut self, n: u64) -> u64 {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 }
@@ -86,6 +86,7 @@ fn rules_of(shapes: &[ModelShape]) -> TypeRules {
             class: shape.target_class.clone(),
             flags: vec![],
             required: vec![],
+            single: single_valued(shape),
         };
         for (predicate, value) in required_triples(shape).unwrap() {
             match value {

@@ -14,6 +14,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Admin credential** (`Ad4mConfig.admin_credential`, `is_admin_credential_token_on`, `insecure_no_admin_credential`): The static secret token that makes a caller the operator. `run` does not start the executor without one, unless the config sets `insecure_no_admin_credential`. Example: "The launcher holds the admin credential." [Operator and main agent](agents/access/operator-and-main-agent.md)
 
+**Admitted link** (`View::Admitted`): A link whose link verdict is `valid`. A client's SPARQL query reads admitted links only. Example: "A forged link can be in the store, but it is not an admitted link." [SPARQL](perspectives/querying/sparql.md)
+
 **Agent** (`AgentContext`, `did_for_context`): An Ed25519 key pair in the executor's wallet, named by its `did:key` DID. The executor signs and stores data on behalf of the agent. Example: "The executor signs the link as the agent." [Agents](agents/README.md)
 
 **Agent context** (`AgentContext::{Main, Managed { did }}`): The value that names the agent a call acts as. Each language call carries its own; the call's script holds it as a call token. Example: "A language call runs in the agent context of the main agent." [Identity](agents/identity/README.md)
@@ -63,6 +65,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **Capability request** (`agent.requestCapability`, `agent.permitCapability`, `agent.generateJwt`): An app's request for a set of capabilities on one agent. The operator, or a session of that agent with `agent/PERMIT`, approves it, and the app redeems it with a six-digit code. Example: "The app sends a capability request and shows the six-digit code." [App grants](agents/access/app-grants.md)
 
 **Consensus rule** (`ConsensusRule` in `shacl_parser.rs`, `ConsensusRule.from_role`): The number of different DIDs that must sign a transition proposal before the transition settles. An optional role is a model query that each voter must match at the time of the vote. Example: "The consensus rule needs two DIDs with the role `reviewer`." [Flows](perspectives/social-dna/flows/README.md)
+
+**Current value** (`current.rs`, `supersedes`, `ad4m://derived/current`, `ad4m://derived/current-shared`): The one value of a single-valued property that the executor selects from the links: the latest timestamp, then the greater target. Example: "The query reads the current value of the title." [Current values](perspectives/querying/current-values.md)
 
 **Device key** (an agent's `did:key` in a `did:scid` key log, `record_agent_if_listed`): An agent key that the person's key log lists as one of its devices; the agent then speaks for the person. The executor holds device keys only, never the master keys. Example: "The phone's agent is a device key of the person's identity." [Person identity](agents/identity/person-identity.md)
 

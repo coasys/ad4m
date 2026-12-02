@@ -42,7 +42,7 @@ fn typed_number_literal(n: f64) -> Option<String> {
     };
     Some(format!("\"{s}\"^^<{dt}>"))
 }
-use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
+use crate::perspectives::sparql_store::{timestamp_literal, EvalStop, SparqlStore};
 use crate::types::LinkStatus;
 
 /// Resolve all projections for a set of parent instances.
@@ -85,6 +85,7 @@ pub(super) async fn resolve_projections(
         status: link_status,
         include_unverified,
     };
+    let store = &store.viewing(guard.view());
 
     for (key, proj) in projections {
         let predicate = match shape.properties.iter().find(|p| p.name == proj.from) {
@@ -814,9 +815,10 @@ pub(super) fn build_projection_reifier_patterns(proj: &ProjectionInput, safe_pre
     if let Some(cond) = timestamp_cond {
         patterns.push("    ?_prj_reif <ad4m://ontology/timestamp> ?_prj_timestamp .\n".to_string());
         if let WhereCondition::String(ts) = cond {
-            let escaped = escape_sparql_string(ts);
+            // By instant: the stored time is an `xsd:dateTime`.
             patterns.push(format!(
-                "    FILTER(STR(?_prj_timestamp) = \"{escaped}\")\n"
+                "    FILTER(?_prj_timestamp = {})\n",
+                timestamp_literal(ts)
             ));
         }
     }

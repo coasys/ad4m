@@ -40,10 +40,11 @@ use deno_core::anyhow::Error;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
-use super::model_query::sparql_builder::LinkGuard;
-use super::model_query::types::{ModelShape, ShapeResolver};
+use super::model_query::types::{ModelShape, ShapeProperty, ShapeResolver};
 use super::model_query::utils::looks_like_absolute_iri;
 use super::shacl_parser::{class_name_of, ABSTRACT_PREDICATE};
+use super::sparql_store::current::SingleProperty;
+use super::sparql_store::datasets::View;
 use super::sparql_store::type_index::{concrete_types_of, ClassRule, ALL_GRAPH};
 use super::sparql_store::{EvalStop, SparqlStore};
 
@@ -53,23 +54,13 @@ use super::sparql_store::{EvalStop, SparqlStore};
 /// `<namespace://ClassName> http://www.w3.org/1999/02/22-rdf-syntax-ns#type <ad4m://SubjectClass>`, so the class
 /// names are the local parts of those subjects.
 ///
-/// The registration triple joins a *counting* reifier, as every schema read
-/// does: a link whose stored verdict does not count registers no class.
+/// It reads the admitted dataset, as every schema read does: a link whose
+/// stored verdict does not count registers no class.
 pub fn all_subject_class_names(stop: &EvalStop, store: &SparqlStore) -> Result<Vec<String>, Error> {
-    let query = format!(
-        r#"
-        SELECT ?targetClass WHERE {{
-            ?targetClass <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <ad4m://SubjectClass> .{type_guard}
-        }}
-    "#,
-        type_guard = LinkGuard::default().join(
-            "?_ga_type",
-            "?targetClass",
-            "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>",
-            "<ad4m://SubjectClass>"
-        ),
-    );
-    let rows: Vec<Value> = serde_json::from_str(&store.query(stop, &query)?)?;
+    let query = "SELECT ?targetClass WHERE { \
+        ?targetClass <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <ad4m://SubjectClass> . }";
+    let rows: Vec<Value> =
+        serde_json::from_str(&store.viewing(View::Admitted).query(stop, query)?)?;
 
     let mut names: Vec<String> = rows
         .iter()
@@ -88,46 +79,27 @@ pub fn all_subject_class_names(stop: &EvalStop, store: &SparqlStore) -> Result<V
 /// sorted. Two classes may share a name (`a://Task`, `b://Task`); each is its
 /// own class here.
 ///
-/// Every triple joins a counting reifier, inside the `MINUS` too (the
-/// abstract index's rule): a marker that does not count makes no class
-/// abstract, and a shape link that does not count marries the class to no
-/// marked shape — neither one hides it from this list.
-///
-/// `MINUS`, not `FILTER NOT EXISTS`: the two agree here (the group shares
-/// `?targetClass` with the outer pattern), but Oxigraph evaluates a reifier
-/// join inside `NOT EXISTS` per class by scanning every reifier in the store
-/// — a second per call in a perspective of a few thousand links, against
-/// tens of milliseconds for `MINUS`.
+/// It reads the admitted dataset, inside the `MINUS` too (the abstract
+/// index's rule): a marker that does not count makes no class abstract, and a
+/// shape link that does not count marries the class to no marked shape -
+/// neither one hides it from this list.
 pub fn concrete_subject_classes(
     stop: &EvalStop,
     store: &SparqlStore,
 ) -> Result<Vec<String>, Error> {
-    let guard = LinkGuard::default();
     let query = format!(
         r#"
         SELECT ?targetClass WHERE {{
-            ?targetClass <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <ad4m://SubjectClass> .{type_guard}
+            ?targetClass <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <ad4m://SubjectClass> .
             MINUS {{
-                ?targetClass <ad4m://shape> ?shape .{shape_guard}
-                ?shape <{ABSTRACT_PREDICATE}> ?marker .{marker_guard}
+                ?targetClass <ad4m://shape> ?shape .
+                ?shape <{ABSTRACT_PREDICATE}> ?marker .
             }}
         }}
-    "#,
-        type_guard = guard.join(
-            "?_gc_type",
-            "?targetClass",
-            "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>",
-            "<ad4m://SubjectClass>"
-        ),
-        shape_guard = guard.join("?_gc_shape", "?targetClass", "<ad4m://shape>", "?shape"),
-        marker_guard = guard.join(
-            "?_gc_marker",
-            "?shape",
-            &format!("<{ABSTRACT_PREDICATE}>"),
-            "?marker"
-        ),
+    "#
     );
-    let rows: Vec<Value> = serde_json::from_str(&store.query(stop, &query)?)?;
+    let rows: Vec<Value> =
+        serde_json::from_str(&store.viewing(View::Admitted).query(stop, &query)?)?;
     let mut classes: Vec<String> = rows
         .iter()
         .filter_map(|r| r["targetClass"].as_str())
@@ -154,6 +126,7 @@ pub(crate) fn class_rules(
             class,
             flags: Vec::new(),
             required: Vec::new(),
+            single: single_valued(&shape),
         };
         for (predicate, value) in membership_triples(&shape) {
             match value {
@@ -164,6 +137,32 @@ pub(crate) fn class_rules(
         rules.push(rule);
     }
     rules
+}
+
+/// The properties of `shape` that hold one value: not a flag, not a collection, written on
+/// the instance itself and not computed by a getter. A predicate that a collection of the
+/// class also reads has many values, so it is not one of them.
+pub(crate) fn single_valued(shape: &ModelShape) -> Vec<SingleProperty> {
+    // A to-one relation is a collection that holds one value, with a conformance getter.
+    let many = |p: &ShapeProperty| p.is_collection && !p.is_scalar_relation;
+    shape
+        .properties
+        .iter()
+        .filter(|p| !many(p) && !p.is_flag)
+        .filter(|p| p.getter.is_none() || p.is_scalar_relation)
+        .filter(|p| p.direction.as_deref() != Some("reverse"))
+        .filter(|p| looks_like_absolute_iri(&p.predicate))
+        .filter(|p| {
+            !shape
+                .properties
+                .iter()
+                .any(|other| many(other) && other.predicate == p.predicate)
+        })
+        .map(|p| SingleProperty {
+            predicate: p.predicate.clone(),
+            local: p.local,
+        })
+        .collect()
 }
 
 pub(crate) fn local_name(uri: &str) -> String {
@@ -483,10 +482,10 @@ pub(crate) fn subject_class_iris_of_with_pending(
 /// presence test does not — a required property's value can be an arbitrarily
 /// long literal, and none of it is read.
 ///
-/// Each triple joins a *counting* reifier: an instance triple whose stored
-/// verdict does not count makes the record conform to nothing — the cut that
-/// keeps a peer's non-counting flag or required-property link from routing a
-/// write to a class's setter or destructor.
+/// It reads the admitted dataset: an instance triple whose stored verdict does
+/// not count makes the record conform to nothing - the cut that keeps a peer's
+/// non-counting flag or required-property link from routing a write to a
+/// class's setter or destructor.
 fn fetch(
     stop: &EvalStop,
     store: &SparqlStore,
@@ -500,20 +499,15 @@ fn fetch(
         .collect::<Vec<_>>()
         .join(" ");
 
-    let guard = LinkGuard::default();
-    let query = if with_object {
-        format!(
-            "SELECT DISTINCT ?s ?p ?o WHERE {{ VALUES ?s {{ {values_clause} }} VALUES ?p {{ {pred_values} }} ?s ?p ?o .{guard} }}",
-            guard = guard.join("?_r", "?s", "?p", "?o")
-        )
-    } else {
-        format!(
-            "SELECT DISTINCT ?s ?p WHERE {{ VALUES ?s {{ {values_clause} }} VALUES ?p {{ {pred_values} }} ?s ?p ?_o .{guard} }}",
-            guard = guard.join("?_r", "?s", "?p", "?_o")
-        )
-    };
+    let variables = if with_object { "?s ?p ?o" } else { "?s ?p" };
+    let query = format!(
+        "SELECT DISTINCT {variables} WHERE {{ VALUES ?s {{ {values_clause} }} \
+         VALUES ?p {{ {pred_values} }} ?s ?p ?o . }}"
+    );
 
-    Ok(serde_json::from_str(&store.query(stop, &query)?)?)
+    Ok(serde_json::from_str(
+        &store.viewing(View::Admitted).query(stop, &query)?,
+    )?)
 }
 
 #[cfg(test)]

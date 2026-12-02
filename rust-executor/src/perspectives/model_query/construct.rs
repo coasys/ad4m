@@ -6,6 +6,7 @@
 //! text this module builds.
 
 use super::utils::{emittable_iri, validate_iri};
+use crate::perspectives::sparql_store::datasets::View;
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
 
 /// The CONSTRUCT that returns every triple of `roots`, or only the triples
@@ -33,14 +34,17 @@ pub fn construct_roots(roots: &[String], predicates: &[String]) -> String {
     format!("CONSTRUCT {{ ?s ?p ?o }} WHERE {{ VALUES ?s {{ {roots} }}{filter} ?s ?p ?o }}")
 }
 
-/// Read `roots` from `store` as triples: a JSON list of `{subject, predicate, object}`.
+/// Read `roots` from `store` as triples of admitted links: a JSON list of
+/// `{subject, predicate, object}`.
 pub fn read_roots(
     store: &SparqlStore,
     stop: &EvalStop,
     roots: &[String],
     predicates: &[String],
 ) -> anyhow::Result<String> {
-    store.query_arbitrary(stop, &construct_roots(roots, predicates))
+    store
+        .viewing(View::Admitted)
+        .query_arbitrary(stop, &construct_roots(roots, predicates))
 }
 
 #[cfg(test)]

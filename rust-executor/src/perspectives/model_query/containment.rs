@@ -27,9 +27,7 @@
 
 use super::builtin_classes::CONTAINER_URI;
 use super::links::{decorated_link, sort_link_rows, LINKS_KEY};
-use super::sparql_builder::{
-    class_member, has_marker, link_status_filter, proof_valid_filter, LinkGuard,
-};
+use super::sparql_builder::{class_member, has_marker, LinkGuard};
 use super::types::{IncludeValue, ModelQueryInput, ModelShape, Scope, WhereCondition};
 use super::utils::{validate_iri, values_or_str_filter};
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
@@ -445,6 +443,7 @@ pub async fn resolve_children_where(
         status: query.link_status.as_ref(),
         include_unverified: query.include_unverified,
     };
+    let store = &store.viewing(guard.view());
     let mut replacements: Vec<Clause> = Vec::new();
     for holds in &asked {
         let (children, negated) = match holds {
@@ -511,28 +510,34 @@ pub async fn fill_container_rows(
             )
         })
         .collect();
-    let link_status = link_status_filter(link_status);
-    let proof_valid = proof_valid_filter(include_unverified);
+    let checks = guard.on_reifier("?_reifier");
     // Required patterns before the first OPTIONAL (see `links::attach_links`): after it,
     // oxigraph leaves the joins before the OPTIONALs unkeyed, a cartesian product.
     let sparql = format!(
-        r#"SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proofSig ?proofAnchor ?proofValid ?person WHERE {{
+        r#"SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?wireTimestamp ?proofKey ?proofSig ?proofAnchor ?proofValid ?person WHERE {{
     {{ {} }}
     {}
     ?_reifier <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?predicate ?target )>> .
     ?_reifier <ad4m://ontology/author> ?author .
     ?_reifier <ad4m://ontology/timestamp> ?timestamp .
-{link_status}{proof_valid}    OPTIONAL {{ ?_reifier <ad4m://ontology/proofKey> ?proofKey . }}
+  {checks}
+    OPTIONAL {{ ?_reifier <ad4m://ontology/proofKey> ?proofKey . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/proofSignature> ?proofSig . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/proofAnchor> ?proofAnchor . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/proofValid> ?proofValid . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/wireTarget> ?wireTarget . }}
+    OPTIONAL {{ ?_reifier <ad4m://ontology/wireTimestamp> ?wireTimestamp . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/person> ?person . }}
 }}"#,
         branches.join(" } UNION { "),
         values_or_str_filter("source", &ids),
     );
-    let found: Vec<Value> = serde_json::from_str(&store.query_async(stop, &sparql).await?)?;
+    let found: Vec<Value> = serde_json::from_str(
+        &store
+            .viewing(guard.view())
+            .query_async(stop, &sparql)
+            .await?,
+    )?;
     // source -> (children by first timestamp, link rows)
     let mut by_source: BTreeMap<String, (BTreeMap<String, String>, Vec<Value>)> = BTreeMap::new();
     for row in &found {

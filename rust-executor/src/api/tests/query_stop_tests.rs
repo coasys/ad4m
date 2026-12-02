@@ -269,7 +269,7 @@ async fn dropped_gate_stops_the_evaluation() {
     let perspective = crate::perspectives::get_perspective(&registered.0).unwrap();
     let eval = tokio::spawn(async move {
         perspective
-            .sparql_query_cancellable(stop, SLOW.to_string())
+            .sparql_query_cancellable(stop, SLOW.to_string(), None)
             .await
     });
     running_to_be(1).await;

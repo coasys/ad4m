@@ -93,6 +93,8 @@ pub(crate) mod builtin_classes;
 mod collection_provenance_tests;
 pub(crate) mod construct;
 pub(crate) mod containment;
+#[cfg(test)]
+mod current_value_tests;
 mod cursor;
 mod eval_transform;
 mod filtering;
@@ -119,6 +121,8 @@ mod links;
 #[cfg(test)]
 mod page_before_resolve_tests;
 #[cfg(test)]
+mod per_anchor_tests;
+#[cfg(test)]
 mod polymorphic_default_tests;
 mod projection;
 #[cfg(test)]
@@ -133,6 +137,8 @@ mod round_trip_tests;
 mod selection_guard_tests;
 pub(crate) mod shape;
 pub(crate) mod sparql_builder;
+#[cfg(test)]
+mod sparql_mapper_golden_tests;
 #[cfg(test)]
 mod test_helpers;
 #[cfg(test)]

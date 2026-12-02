@@ -896,7 +896,18 @@ impl Ad4mMcpHandler {
                 if let Some(getter_query) = getter {
                     let sparql =
                         getter_query.replace("<Base>", &format!("<{}>", expression_address));
-                    match perspective.sparql_query(sparql) {
+                    // The caller's dataset, as `perspective.querySparql` reads it.
+                    let viewer = perspective.local_viewer(
+                        self.session()
+                            .await
+                            .ok()
+                            .and_then(|session| session.acts_as_did()),
+                    );
+                    match perspective.sparql_query_stopped(
+                        &crate::perspectives::sparql_store::EvalStop::none(),
+                        &sparql,
+                        viewer.as_deref(),
+                    ) {
                         Ok(result_json) => {
                             if let Ok(rows) = serde_json::from_str::<
                                 Vec<serde_json::Map<String, serde_json::Value>>,

@@ -1,0 +1,374 @@
+{
+  "shapes": {
+    "Person": {
+      "node_shape_uri": "ns://PersonShape",
+      "target_class": "ns://Person",
+      "properties": [
+        {
+          "path": "ns://kind",
+          "name": "kind",
+          "datatype": "http://www.w3.org/2001/XMLSchema#string",
+          "min_count": 1,
+          "max_count": 1,
+          "has_value": "ns://person",
+          "writable": false
+        },
+        {
+          "path": "ns://name",
+          "name": "name",
+          "datatype": "http://www.w3.org/2001/XMLSchema#string",
+          "max_count": 1,
+          "writable": true,
+          "setter": [
+            {
+              "action": "setSingleTarget",
+              "source": "this",
+              "predicate": "ns://name",
+              "target": "value"
+            }
+          ]
+        }
+      ],
+      "constructor_actions": [
+        {
+          "action": "addLink",
+          "source": "this",
+          "predicate": "ns://kind",
+          "target": "ns://person"
+        }
+      ],
+      "destructor_actions": [
+        {
+          "action": "removeLink",
+          "source": "this",
+          "predicate": "ns://kind",
+          "target": "*"
+        }
+      ]
+    },
+    "Comment": {
+      "node_shape_uri": "ns://CommentShape",
+      "target_class": "ns://Comment",
+      "properties": [
+        {
+          "path": "ns://kind",
+          "name": "kind",
+          "datatype": "http://www.w3.org/2001/XMLSchema#string",
+          "min_count": 1,
+          "max_count": 1,
+          "has_value": "ns://comment_kind",
+          "writable": false
+        },
+        {
+          "path": "ns://body",
+          "name": "body",
+          "datatype": "http://www.w3.org/2001/XMLSchema#string",
+          "max_count": 1,
+          "writable": true,
+          "setter": [
+            {
+              "action": "setSingleTarget",
+              "source": "this",
+              "predicate": "ns://body",
+              "target": "value"
+            }
+          ]
+        },
+        {
+          "path": "ns://comment",
+          "name": "task",
+          "node_kind": "IRI",
+          "max_count": 1,
+          "adder": [
+            {
+              "action": "addLink",
+              "source": "this",
+              "predicate": "ns://comment",
+              "target": "value"
+            }
+          ],
+          "remover": [
+            {
+              "action": "removeLink",
+              "source": "this",
+              "predicate": "ns://comment",
+              "target": "value"
+            }
+          ],
+          "class": "ns://TaskShape",
+          "relation_kind": "belongsToOne",
+          "target_class_name": "Task"
+        }
+      ],
+      "constructor_actions": [
+        {
+          "action": "addLink",
+          "source": "this",
+          "predicate": "ns://kind",
+          "target": "ns://comment_kind"
+        }
+      ],
+      "destructor_actions": [
+        {
+          "action": "removeLink",
+          "source": "this",
+          "predicate": "ns://kind",
+          "target": "*"
+        }
+      ]
+    },
+    "Task": {
+      "node_shape_uri": "ns://TaskShape",
+      "target_class": "ns://Task",
+      "properties": [
+        {
+          "path": "ns://kind",
+          "name": "kind",
+          "datatype": "http://www.w3.org/2001/XMLSchema#string",
+          "min_count": 1,
+          "max_count": 1,
+          "has_value": "ns://task",
+          "writable": false
+        },
+        {
+          "path": "ns://title",
+          "name": "title",
+          "datatype": "http://www.w3.org/2001/XMLSchema#string",
+          "min_count": 1,
+          "max_count": 1,
+          "writable": true,
+          "setter": [
+            {
+              "action": "setSingleTarget",
+              "source": "this",
+              "predicate": "ns://title",
+              "target": "value"
+            }
+          ]
+        },
+        {
+          "path": "ns://rank",
+          "name": "rank",
+          "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
+          "max_count": 1,
+          "writable": true,
+          "setter": [
+            {
+              "action": "setSingleTarget",
+              "source": "this",
+              "predicate": "ns://rank",
+              "target": "value"
+            }
+          ]
+        },
+        {
+          "path": "ns://done",
+          "name": "done",
+          "datatype": "http://www.w3.org/2001/XMLSchema#boolean",
+          "max_count": 1,
+          "writable": true,
+          "setter": [
+            {
+              "action": "setSingleTarget",
+              "source": "this",
+              "predicate": "ns://done",
+              "target": "value"
+            }
+          ]
+        },
+        {
+          "path": "ns://tag",
+          "name": "tags",
+          "node_kind": "IRI",
+          "adder": [
+            {
+              "action": "addLink",
+              "source": "this",
+              "predicate": "ns://tag",
+              "target": "value"
+            }
+          ],
+          "remover": [
+            {
+              "action": "removeLink",
+              "source": "this",
+              "predicate": "ns://tag",
+              "target": "value"
+            }
+          ],
+          "relation_kind": "hasMany",
+          "collection": true
+        },
+        {
+          "path": "ns://owner",
+          "name": "owner",
+          "node_kind": "IRI",
+          "max_count": 1,
+          "adder": [
+            {
+              "action": "addLink",
+              "source": "this",
+              "predicate": "ns://owner",
+              "target": "value"
+            }
+          ],
+          "remover": [
+            {
+              "action": "removeLink",
+              "source": "this",
+              "predicate": "ns://owner",
+              "target": "value"
+            }
+          ],
+          "getter": "SELECT ?target WHERE { <Base> <ns://owner> ?target . ?target <ns://kind> <ns://person> . }",
+          "conformance_conditions": [
+            {
+              "type": "flag",
+              "predicate": "ns://kind",
+              "value": "ns://person"
+            }
+          ],
+          "class": "ns://PersonShape",
+          "relation_kind": "hasOne",
+          "target_class_name": "Person"
+        },
+        {
+          "path": "ns://comment",
+          "name": "comments",
+          "node_kind": "IRI",
+          "adder": [
+            {
+              "action": "addLink",
+              "source": "this",
+              "predicate": "ns://comment",
+              "target": "value"
+            }
+          ],
+          "remover": [
+            {
+              "action": "removeLink",
+              "source": "this",
+              "predicate": "ns://comment",
+              "target": "value"
+            }
+          ],
+          "getter": "SELECT ?target WHERE { <Base> <ns://comment> ?target . ?target <ns://kind> <ns://comment_kind> . }",
+          "conformance_conditions": [
+            {
+              "type": "flag",
+              "predicate": "ns://kind",
+              "value": "ns://comment_kind"
+            }
+          ],
+          "class": "ns://CommentShape",
+          "relation_kind": "hasMany",
+          "collection": true,
+          "target_class_name": "Comment"
+        }
+      ],
+      "constructor_actions": [
+        {
+          "action": "addLink",
+          "source": "this",
+          "predicate": "ns://kind",
+          "target": "ns://task"
+        },
+        {
+          "action": "addLink",
+          "source": "this",
+          "predicate": "ns://title",
+          "target": "literal:string:uninitialized"
+        }
+      ],
+      "destructor_actions": [
+        {
+          "action": "removeLink",
+          "source": "this",
+          "predicate": "ns://kind",
+          "target": "*"
+        },
+        {
+          "action": "removeLink",
+          "source": "this",
+          "predicate": "ns://title",
+          "target": "*"
+        }
+      ]
+    }
+  },
+  "cases": [
+    {
+      "name": "all",
+      "className": "ns://Task",
+      "queryJson": "{\"deepQuery\":true}"
+    },
+    {
+      "name": "title",
+      "className": "ns://Task",
+      "queryJson": "{\"where\":{\"title\":\"second\"},\"deepQuery\":true}"
+    },
+    {
+      "name": "oneOf",
+      "className": "ns://Task",
+      "queryJson": "{\"where\":{\"rank\":[1,3]},\"deepQuery\":true}"
+    },
+    {
+      "name": "boolean",
+      "className": "ns://Task",
+      "queryJson": "{\"where\":{\"done\":true},\"deepQuery\":true}"
+    },
+    {
+      "name": "id",
+      "className": "ns://Task",
+      "queryJson": "{\"where\":{\"id\":[\"ns://t/1\",\"ns://t/3\"]},\"deepQuery\":true}"
+    },
+    {
+      "name": "rankPage",
+      "className": "ns://Task",
+      "queryJson": "{\"order\":[[\"rank\",\"DESC\"]],\"offset\":1,\"limit\":2,\"deepQuery\":true}"
+    },
+    {
+      "name": "newest",
+      "className": "ns://Task",
+      "queryJson": "{\"order\":[[\"createdAt\",\"DESC\"]],\"limit\":2,\"deepQuery\":true}"
+    },
+    {
+      "name": "parent",
+      "className": "ns://Task",
+      "queryJson": "{\"parent\":{\"id\":\"ns://project\",\"predicate\":\"ns://has_task\"},\"deepQuery\":true}"
+    },
+    {
+      "name": "include",
+      "className": "ns://Task",
+      "queryJson": "{\"include\":{\"owner\":true,\"comments\":true},\"deepQuery\":true}"
+    },
+    {
+      "name": "reverse",
+      "className": "ns://Comment",
+      "queryJson": "{\"include\":{\"task\":true},\"deepQuery\":true}"
+    }
+  ],
+  "queries": [
+    "SELECT ?source (MIN(?at) AS ?created) WHERE {\n  ?source <ns://kind> <ns://task> . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source <ns://kind> <ns://task> )>> ; <ad4m://ontology/timestamp> ?at .\n  GRAPH <ad4m://derived/all> { ?source a <ns://Task> }\n} GROUP BY ?source ORDER BY ASC(?created) ASC(?source)",
+    "SELECT ?source ?k ?p ?v (DATATYPE(?v) AS ?dt) ?at ?by ?tc WHERE {\n  { VALUES ?source { <ns://t/1> <ns://t/2> <ns://t/3> <ns://t/4> } VALUES ?p { <ns://kind> <ns://title> <ns://rank> <ns://done> <ns://tag> <ns://owner> <ns://comment> } ?source ?p ?v . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?p ?v )>> ; <ad4m://ontology/timestamp> ?at ; <ad4m://ontology/author> ?by . BIND(\"l\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/1> <ns://t/2> <ns://t/3> <ns://t/4> } VALUES ?p { <ns://title> <ns://rank> <ns://done> <ns://owner> } GRAPH <ad4m://derived/current> { ?source ?p ?v } BIND(\"c\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/1> <ns://t/2> <ns://t/3> <ns://t/4> } VALUES (?p ?tc) { (<ns://owner> <ns://Person>) (<ns://comment> <ns://Comment>) } ?source ?p ?v . GRAPH <ad4m://derived/all> { ?v a ?tc } BIND(\"m\" AS ?k) }\n}",
+    "SELECT ?source (MIN(?at) AS ?created) WHERE {\n  ?source <ns://kind> <ns://task> . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source <ns://kind> <ns://task> )>> ; <ad4m://ontology/timestamp> ?at .\n  GRAPH <ad4m://derived/all> { ?source a <ns://Task> }\n  GRAPH <ad4m://derived/current> { ?source <ns://title> ?where0 }\n  FILTER(STR(?where0) = \"second\")\n} GROUP BY ?source ORDER BY ASC(?created) ASC(?source)",
+    "SELECT ?source ?k ?p ?v (DATATYPE(?v) AS ?dt) ?at ?by ?tc WHERE {\n  { VALUES ?source { <ns://t/2> } VALUES ?p { <ns://kind> <ns://title> <ns://rank> <ns://done> <ns://tag> <ns://owner> <ns://comment> } ?source ?p ?v . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?p ?v )>> ; <ad4m://ontology/timestamp> ?at ; <ad4m://ontology/author> ?by . BIND(\"l\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/2> } VALUES ?p { <ns://title> <ns://rank> <ns://done> <ns://owner> } GRAPH <ad4m://derived/current> { ?source ?p ?v } BIND(\"c\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/2> } VALUES (?p ?tc) { (<ns://owner> <ns://Person>) (<ns://comment> <ns://Comment>) } ?source ?p ?v . GRAPH <ad4m://derived/all> { ?v a ?tc } BIND(\"m\" AS ?k) }\n}",
+    "SELECT ?source (MIN(?at) AS ?created) WHERE {\n  ?source <ns://kind> <ns://task> . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source <ns://kind> <ns://task> )>> ; <ad4m://ontology/timestamp> ?at .\n  GRAPH <ad4m://derived/all> { ?source a <ns://Task> }\n  GRAPH <ad4m://derived/current> { ?source <ns://rank> ?where0 }\n  FILTER(?where0 = 1 || ?where0 = 3)\n} GROUP BY ?source ORDER BY ASC(?created) ASC(?source)",
+    "SELECT ?source ?k ?p ?v (DATATYPE(?v) AS ?dt) ?at ?by ?tc WHERE {\n  { VALUES ?source { <ns://t/1> <ns://t/2> } VALUES ?p { <ns://kind> <ns://title> <ns://rank> <ns://done> <ns://tag> <ns://owner> <ns://comment> } ?source ?p ?v . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?p ?v )>> ; <ad4m://ontology/timestamp> ?at ; <ad4m://ontology/author> ?by . BIND(\"l\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/1> <ns://t/2> } VALUES ?p { <ns://title> <ns://rank> <ns://done> <ns://owner> } GRAPH <ad4m://derived/current> { ?source ?p ?v } BIND(\"c\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/1> <ns://t/2> } VALUES (?p ?tc) { (<ns://owner> <ns://Person>) (<ns://comment> <ns://Comment>) } ?source ?p ?v . GRAPH <ad4m://derived/all> { ?v a ?tc } BIND(\"m\" AS ?k) }\n}",
+    "SELECT ?source (MIN(?at) AS ?created) WHERE {\n  ?source <ns://kind> <ns://task> . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source <ns://kind> <ns://task> )>> ; <ad4m://ontology/timestamp> ?at .\n  GRAPH <ad4m://derived/all> { ?source a <ns://Task> }\n  GRAPH <ad4m://derived/current> { ?source <ns://done> ?where0 }\n  FILTER(?where0 = true)\n} GROUP BY ?source ORDER BY ASC(?created) ASC(?source)",
+    "SELECT ?source (MIN(?at) AS ?created) WHERE {\n  ?source <ns://kind> <ns://task> . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source <ns://kind> <ns://task> )>> ; <ad4m://ontology/timestamp> ?at .\n  GRAPH <ad4m://derived/all> { ?source a <ns://Task> }\n  VALUES ?source { <ns://t/1> <ns://t/3> }\n} GROUP BY ?source ORDER BY ASC(?created) ASC(?source)",
+    "SELECT ?source ?k ?p ?v (DATATYPE(?v) AS ?dt) ?at ?by ?tc WHERE {\n  { VALUES ?source { <ns://t/1> <ns://t/3> } VALUES ?p { <ns://kind> <ns://title> <ns://rank> <ns://done> <ns://tag> <ns://owner> <ns://comment> } ?source ?p ?v . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?p ?v )>> ; <ad4m://ontology/timestamp> ?at ; <ad4m://ontology/author> ?by . BIND(\"l\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/1> <ns://t/3> } VALUES ?p { <ns://title> <ns://rank> <ns://done> <ns://owner> } GRAPH <ad4m://derived/current> { ?source ?p ?v } BIND(\"c\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/1> <ns://t/3> } VALUES (?p ?tc) { (<ns://owner> <ns://Person>) (<ns://comment> <ns://Comment>) } ?source ?p ?v . GRAPH <ad4m://derived/all> { ?v a ?tc } BIND(\"m\" AS ?k) }\n}",
+    "SELECT ?source (SAMPLE(?key) AS ?sortKey) WHERE {\n  GRAPH <ad4m://derived/all> { ?source a <ns://Task> }\n  OPTIONAL { GRAPH <ad4m://derived/current> { ?source <ns://rank> ?key } }\n} GROUP BY ?source ORDER BY ASC(IF(BOUND(?sortKey), 0, 1)) DESC(?sortKey) ASC(?source) OFFSET 1 LIMIT 2",
+    "SELECT ?source ?k ?p ?v (DATATYPE(?v) AS ?dt) ?at ?by ?tc WHERE {\n  { VALUES ?source { <ns://t/4> <ns://t/1> } VALUES ?p { <ns://kind> <ns://title> <ns://rank> <ns://done> <ns://tag> <ns://owner> <ns://comment> } ?source ?p ?v . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?p ?v )>> ; <ad4m://ontology/timestamp> ?at ; <ad4m://ontology/author> ?by . BIND(\"l\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/4> <ns://t/1> } VALUES ?p { <ns://title> <ns://rank> <ns://done> <ns://owner> } GRAPH <ad4m://derived/current> { ?source ?p ?v } BIND(\"c\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/4> <ns://t/1> } VALUES (?p ?tc) { (<ns://owner> <ns://Person>) (<ns://comment> <ns://Comment>) } ?source ?p ?v . GRAPH <ad4m://derived/all> { ?v a ?tc } BIND(\"m\" AS ?k) }\n}",
+    "SELECT ?source (MIN(?at) AS ?created) WHERE {\n  ?source <ns://kind> <ns://task> . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source <ns://kind> <ns://task> )>> ; <ad4m://ontology/timestamp> ?at .\n  GRAPH <ad4m://derived/all> { ?source a <ns://Task> }\n} GROUP BY ?source ORDER BY DESC(?created) ASC(?source) LIMIT 2",
+    "SELECT ?source ?k ?p ?v (DATATYPE(?v) AS ?dt) ?at ?by ?tc WHERE {\n  { VALUES ?source { <ns://t/4> <ns://t/3> } VALUES ?p { <ns://kind> <ns://title> <ns://rank> <ns://done> <ns://tag> <ns://owner> <ns://comment> } ?source ?p ?v . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?p ?v )>> ; <ad4m://ontology/timestamp> ?at ; <ad4m://ontology/author> ?by . BIND(\"l\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/4> <ns://t/3> } VALUES ?p { <ns://title> <ns://rank> <ns://done> <ns://owner> } GRAPH <ad4m://derived/current> { ?source ?p ?v } BIND(\"c\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/4> <ns://t/3> } VALUES (?p ?tc) { (<ns://owner> <ns://Person>) (<ns://comment> <ns://Comment>) } ?source ?p ?v . GRAPH <ad4m://derived/all> { ?v a ?tc } BIND(\"m\" AS ?k) }\n}",
+    "SELECT ?source (MIN(?at) AS ?created) WHERE {\n  ?source <ns://kind> <ns://task> . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source <ns://kind> <ns://task> )>> ; <ad4m://ontology/timestamp> ?at .\n  GRAPH <ad4m://derived/all> { ?source a <ns://Task> }\n  <ns://project> <ns://has_task> ?source .\n} GROUP BY ?source ORDER BY ASC(?created) ASC(?source)",
+    "SELECT ?source (MIN(?at) AS ?created) WHERE {\n  ?source <ns://kind> <ns://person> . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source <ns://kind> <ns://person> )>> ; <ad4m://ontology/timestamp> ?at .\n  GRAPH <ad4m://derived/all> { ?source a <ns://Person> }\n  VALUES ?source { <ns://p/1> }\n} GROUP BY ?source ORDER BY ASC(?created) ASC(?source)",
+    "SELECT ?source ?k ?p ?v (DATATYPE(?v) AS ?dt) ?at ?by ?tc WHERE {\n  { VALUES ?source { <ns://p/1> } VALUES ?p { <ns://kind> <ns://name> } ?source ?p ?v . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?p ?v )>> ; <ad4m://ontology/timestamp> ?at ; <ad4m://ontology/author> ?by . BIND(\"l\" AS ?k) }\n  UNION { VALUES ?source { <ns://p/1> } VALUES ?p { <ns://name> } GRAPH <ad4m://derived/current> { ?source ?p ?v } BIND(\"c\" AS ?k) }\n}",
+    "SELECT ?source (MIN(?at) AS ?created) WHERE {\n  ?source <ns://kind> <ns://comment_kind> . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source <ns://kind> <ns://comment_kind> )>> ; <ad4m://ontology/timestamp> ?at .\n  GRAPH <ad4m://derived/all> { ?source a <ns://Comment> }\n  VALUES ?source { <ns://c/2> <ns://c/1> }\n} GROUP BY ?source ORDER BY ASC(?created) ASC(?source)",
+    "SELECT ?source ?k ?p ?v (DATATYPE(?v) AS ?dt) ?at ?by ?tc WHERE {\n  { VALUES ?source { <ns://c/1> <ns://c/2> } VALUES ?p { <ns://kind> <ns://body> } ?source ?p ?v . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?p ?v )>> ; <ad4m://ontology/timestamp> ?at ; <ad4m://ontology/author> ?by . BIND(\"l\" AS ?k) }\n  UNION { VALUES ?source { <ns://c/1> <ns://c/2> } VALUES ?p { <ns://body> } GRAPH <ad4m://derived/current> { ?source ?p ?v } BIND(\"c\" AS ?k) }\n  UNION { VALUES ?source { <ns://c/1> <ns://c/2> } VALUES ?p { <ns://comment> } ?v ?p ?source . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?v ?p ?source )>> ; <ad4m://ontology/timestamp> ?at . BIND(\"h\" AS ?k) }\n}",
+    "SELECT ?source (MIN(?at) AS ?created) WHERE {\n  ?source <ns://kind> <ns://comment_kind> . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source <ns://kind> <ns://comment_kind> )>> ; <ad4m://ontology/timestamp> ?at .\n  GRAPH <ad4m://derived/all> { ?source a <ns://Comment> }\n} GROUP BY ?source ORDER BY ASC(?created) ASC(?source)",
+    "SELECT ?source (MIN(?at) AS ?created) WHERE {\n  ?source <ns://kind> <ns://task> . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source <ns://kind> <ns://task> )>> ; <ad4m://ontology/timestamp> ?at .\n  GRAPH <ad4m://derived/all> { ?source a <ns://Task> }\n  VALUES ?source { <ns://t/1> }\n} GROUP BY ?source ORDER BY ASC(?created) ASC(?source)",
+    "SELECT ?source ?k ?p ?v (DATATYPE(?v) AS ?dt) ?at ?by ?tc WHERE {\n  { VALUES ?source { <ns://t/1> } VALUES ?p { <ns://kind> <ns://title> <ns://rank> <ns://done> <ns://tag> <ns://owner> <ns://comment> } ?source ?p ?v . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?p ?v )>> ; <ad4m://ontology/timestamp> ?at ; <ad4m://ontology/author> ?by . BIND(\"l\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/1> } VALUES ?p { <ns://title> <ns://rank> <ns://done> <ns://owner> } GRAPH <ad4m://derived/current> { ?source ?p ?v } BIND(\"c\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/1> } VALUES (?p ?tc) { (<ns://owner> <ns://Person>) (<ns://comment> <ns://Comment>) } ?source ?p ?v . GRAPH <ad4m://derived/all> { ?v a ?tc } BIND(\"m\" AS ?k) }\n}"
+  ]
+}

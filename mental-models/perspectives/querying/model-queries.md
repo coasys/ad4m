@@ -12,7 +12,7 @@ Every model query goes through `run_model_query` ([perspective_instance/runner.r
 
 1. **Shape**: `get_shape(class)` returns a cached `Arc<ModelShape>` parsed from SHACL links. In a neighbourhood, `get_shape_or_wait` waits up to 20 s (`MODEL_QUERY_SHAPE_WAIT`) for SHACL that has not synced yet. A store write that touches a shape's own links drops the cache inside the write (`clear_shape_cache`, [Link write path](../links/write-path.md)).
 2. **SPARQL build** (`sparql_builder`): class membership ([Type index](type-index.md)), pushed-down `where` filters, the link guard (status and verdict), paging.
-3. **Store**: run on the `SparqlStore`.
+3. **Store**: run on the `SparqlStore`, on the [dataset](sparql.md) of the read: admitted links by default, admitted Shared links under `linkStatus: shared`, all links with `includeUnverified`.
 4. **Hydration**: group rows by instance, decode `literal:` values, collect relation arrays, apply collection ordering, add author and timestamp. A property whose value needs a fetch from a language (`resolveLanguage`) or a transform is resolved for every row only when the `where` or `order` reads it (`read_before_window`); the others are resolved after paging, for the returned page only. A query that names its `properties` resolves on the page only what it returns (`returned`: those properties, its `include` keys, `id` and `baseExpression`); a property it leaves out is fetched only when the `where` or `order` reads it, and is then stripped. The same holds for getters and reverse relations: one the query does not return, filter or sort by is not run.
 5. **Filtering and sorting** for conditions SPARQL could not express.
 6. **Getters and relations**: SPARQL `ASK` / `SELECT` getters, reverse relations, recursive `include`.

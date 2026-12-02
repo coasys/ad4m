@@ -14,12 +14,13 @@
 //! the integration test suite, which builds shapes from JSON fixtures
 //! without going through the SHACL writer.
 
-use super::sparql_builder::{shown_link_join, LinkGuard};
+use super::sparql_builder::shown_link_join;
 use super::types::{ModelShape, ShapeProperty, ShapeRelation, WhereCondition};
 use super::utils::escape_sparql_string;
 use crate::perspectives::shacl_parser::{
     class_name_of, current_shape_uri, SHAPE_PREDICATE, SUBJECT_CLASS,
 };
+use crate::perspectives::sparql_store::datasets::View;
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
 use anyhow::Error;
 use serde_json::Value;
@@ -78,28 +79,15 @@ pub(crate) fn find_class(
 /// Every registered class with each shape it points to, as
 /// (target class, shape URI) pairs.
 fn class_index(store: &SparqlStore) -> Result<Vec<(String, String)>, Error> {
-    // The triples themselves, as the rest of `load_shape` reads them, each
-    // joined to a *counting* reifier — the same `proofValid` cut a model query
-    // makes on instance links (`LinkGuard`'s default). A definition link a peer
+    // The admitted dataset, as every definition read: a definition link a peer
     // sent whose stored verdict does not count must not register a class or a
     // shape of it.
-    let guard = LinkGuard::default();
-    let rows: Vec<Value> = serde_json::from_str(&store.query(
+    let rows: Vec<Value> = serde_json::from_str(&store.viewing(View::Admitted).query(
         &EvalStop::none(),
         &format!(
-            "SELECT ?class ?shape WHERE {{ {type_once} {shape_once} }}",
-            type_once = guard.join_once(
-                "?_gr_type",
-                "?class",
-                "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>",
-                &format!("<{SUBJECT_CLASS}>")
-            ),
-            shape_once = guard.join_once(
-                "?_gr_shape",
-                "?class",
-                &format!("<{SHAPE_PREDICATE}>"),
-                "?shape"
-            ),
+            "SELECT ?class ?shape WHERE {{ \
+             ?class <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <{SUBJECT_CLASS}> . \
+             ?class <{SHAPE_PREDICATE}> ?shape . }}"
         ),
     )?)?;
     Ok(rows
@@ -152,11 +140,11 @@ fn class_of_shape(index: &[(String, String)], uri: &str) -> Option<String> {
 /// - `<namespace://ClassName.propName> ad4m://targetClassName literal:string:Ingredient`
 /// - etc.
 pub(crate) fn load_shape(store: &SparqlStore, class_name: &str) -> Result<ModelShape, Error> {
-    // Every schema triple is joined to a *counting* reifier — the same
-    // `proofValid` cut a model query makes on instance links (`LinkGuard`'s
-    // default). A definition link a peer sent whose stored verdict does not
-    // count must not register a class, a shape, a property or a field of it.
-    let guard = LinkGuard::default();
+    // Every schema read uses the admitted dataset, the one a model query reads
+    // instance links from by default. A definition link a peer sent whose stored
+    // verdict does not count must not register a class, a shape, a property or a
+    // field of it.
+    let store = &store.viewing(View::Admitted);
     let index = class_index(store)?;
     let Some(ClassShape {
         target_class,
@@ -174,7 +162,7 @@ pub(crate) fn load_shape(store: &SparqlStore, class_name: &str) -> Result<ModelS
     // `http://www.w3.org/ns/shacl#in` arrives the same way as every other field — a counting
     // triple, pivoted into `inValues` by `property_rows` — so the
     // allowed-values list is read without a second query.
-    let prop_results = property_rows(store, &shape_uri, &guard)?;
+    let prop_results = property_rows(store, &shape_uri)?;
 
     // Property shapes can fan into multiple rows because their `http://www.w3.org/1999/02/22-rdf-syntax-ns#type`
     // may appear more than once (e.g. both sh:PropertyShape and a marker
@@ -416,18 +404,7 @@ pub(crate) fn load_shape(store: &SparqlStore, class_name: &str) -> Result<ModelS
 
     // Class-level interpretation hint lives on the shape node itself.
     let class_hint_query = format!(
-        r#"
-        SELECT ?hint WHERE {{
-            <{shape_uri}> <ad4m://interpretation_hint> ?hint .{}
-        }}
-        LIMIT 1
-        "#,
-        guard.join(
-            "?_gr_hint",
-            &format!("<{shape_uri}>"),
-            "<ad4m://interpretation_hint>",
-            "?hint"
-        )
+        "SELECT ?hint WHERE {{ <{shape_uri}> <ad4m://interpretation_hint> ?hint . }} LIMIT 1"
     );
     let class_hint = store
         .query(&EvalStop::none(), &class_hint_query)
@@ -480,57 +457,38 @@ const PROPERTY_FIELDS: &[(&str, &str)] = &[
     ("http://www.w3.org/ns/shacl#in", "inValues"),
 ];
 
-/// Every triple about each of `shape_uri`'s property shapes that a
-/// *counting* link asserts, one row per `?propUri ?p ?o`.
+/// Every triple about each of `shape_uri`'s property shapes, one row per
+/// `?propUri ?p ?o`. It runs on the admitted dataset.
 ///
 /// One basic graph pattern with no `OPTIONAL`: a field a peer sent with a
 /// verdict that does not count is simply absent, exactly as if it had never
 /// been written, and [`property_rows`] pivots the triples into one row per
-/// property. Not one `OPTIONAL` per field: Oxigraph evaluates a reifier
-/// join inside an `OPTIONAL` per property by scanning every reifier in the
-/// store, which made one shape cost about a second in a perspective of a few
-/// thousand links — and the first `include` of a model query loads the shape
-/// of every concrete class (`definition_reads_do_not_scale_with_the_perspectives_links`).
-fn props_sparql(shape_uri: &str, guard: &LinkGuard) -> String {
-    let shape = format!("<{shape_uri}>");
+/// property.
+fn props_sparql(shape_uri: &str) -> String {
     format!(
         r#"
         SELECT DISTINCT ?propUri ?p ?o WHERE {{
-            {shape} <http://www.w3.org/ns/shacl#property> ?propUri .{prop_guard}
-            ?propUri ?p ?o .{field_guard}
+            <{shape_uri}> <http://www.w3.org/ns/shacl#property> ?propUri .
+            ?propUri ?p ?o .
         }}
-        "#,
-        prop_guard = guard.join(
-            "?_gr_prop",
-            &shape,
-            "<http://www.w3.org/ns/shacl#property>",
-            "?propUri"
-        ),
-        field_guard = guard.join("?_gr_field", "?propUri", "?p", "?o"),
+        "#
     )
 }
 
-/// The `ad4m://local` values of `shape_uri`'s (counting) property shapes,
-/// under the shown-link rule rather than the counting one. Locality fails
-/// toward Local: a `true` from any link that is not `invalid` — `cantCheck`
-/// included — declares the property private. `proofValid` is not asked;
-/// `invalid` stays out, or a forged `true` could stop the victim's writes
-/// being shared.
-fn local_sparql(shape_uri: &str, guard: &LinkGuard) -> String {
-    let shape = format!("<{shape_uri}>");
+/// The `ad4m://local` values of `shape_uri`'s property shapes, under the
+/// shown-link rule rather than the admitted one. Locality fails toward Local: a
+/// `true` from any link that is not `invalid` - `cantCheck` included - declares
+/// the property private. `proofValid` is not asked; `invalid` stays out, or a
+/// forged `true` could stop the victim's writes being shared. It runs on all
+/// links, because the admitted dataset does not hold a `cantCheck` link.
+fn local_sparql(shape_uri: &str) -> String {
     format!(
         r#"
         SELECT DISTINCT ?propUri ?local WHERE {{
-            {shape} <http://www.w3.org/ns/shacl#property> ?propUri .{prop_guard}
+            <{shape_uri}> <http://www.w3.org/ns/shacl#property> ?propUri .
             ?propUri <ad4m://local> ?local .{local_join}
         }}
         "#,
-        prop_guard = guard.join(
-            "?_gr_prop",
-            &shape,
-            "<http://www.w3.org/ns/shacl#property>",
-            "?propUri"
-        ),
         local_join = shown_link_join("?_gr_local", "?propUri", "<ad4m://local>", "?local"),
     )
 }
@@ -541,15 +499,19 @@ fn local_sparql(shape_uri: &str, guard: &LinkGuard) -> String {
 /// other field carried as its smallest value (two signers can disagree on
 /// one; the pick must not depend on store order) and absent when unset. A property
 /// without a counting `http://www.w3.org/ns/shacl#path` and `http://www.w3.org/1999/02/22-rdf-syntax-ns#type` yields no row.
-pub(super) fn property_rows(
-    store: &SparqlStore,
-    shape_uri: &str,
-    guard: &LinkGuard,
-) -> Result<Vec<Value>, Error> {
-    let triples: Vec<Value> =
-        serde_json::from_str(&store.query(&EvalStop::none(), &props_sparql(shape_uri, guard))?)?;
-    let locals: Vec<Value> =
-        serde_json::from_str(&store.query(&EvalStop::none(), &local_sparql(shape_uri, guard))?)?;
+pub(super) fn property_rows(store: &SparqlStore, shape_uri: &str) -> Result<Vec<Value>, Error> {
+    let triples: Vec<Value> = serde_json::from_str(
+        &store
+            .viewing(View::Admitted)
+            .query(&EvalStop::none(), &props_sparql(shape_uri))?,
+    )?;
+    // A row needs a path and a type from the admitted read above, so a local
+    // value cannot add a property.
+    let locals: Vec<Value> = serde_json::from_str(
+        &store
+            .viewing(View::Links)
+            .query(&EvalStop::none(), &local_sparql(shape_uri))?,
+    )?;
 
     let mut order: Vec<String> = Vec::new();
     let mut fields: HashMap<String, BTreeMap<&'static str, Vec<String>>> = HashMap::new();
@@ -634,22 +596,9 @@ fn initial_value_from_constructor(
 ) -> Option<String> {
     // The constructor link is anchored to the shape the class reads
     // (`find_class`), not the target class.
-    let guard = LinkGuard::default();
     let safe_shape = escape_sparql_string(shape_uri);
-    let ctor_query = format!(
-        r#"
-        SELECT ?ctor WHERE {{
-            <{safe_shape}> <ad4m://constructor> ?ctor .{}
-        }}
-        LIMIT 1
-        "#,
-        guard.join(
-            "?_gr_ctor",
-            &format!("<{safe_shape}>"),
-            "<ad4m://constructor>",
-            "?ctor"
-        )
-    );
+    let ctor_query =
+        format!("SELECT ?ctor WHERE {{ <{safe_shape}> <ad4m://constructor> ?ctor . }} LIMIT 1");
     let ctor_result_json = store.query(&EvalStop::none(), &ctor_query).ok()?;
     let ctor_rows: Vec<Value> = serde_json::from_str(&ctor_result_json).ok()?;
     let ctor_literal = ctor_rows.first()?["ctor"].as_str()?.to_string();

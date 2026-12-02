@@ -20,20 +20,26 @@
 //! of one of those concrete classes also gets `rdf:type <Abstract>`. `rdfs:subClassOf`
 //! statements are written for standard tools, and are not the source of membership.
 //!
+//! **Current values.** The same refresh writes the current value of each single-valued
+//! property of a member ([`current`](super::current)).
+//!
 //! **When it changes.**
 //! - A link is added or removed, or judged again: [`refresh`] recomputes the subjects of the
 //!   links, in the same transaction. A link whose predicate no rule names costs nothing.
 //! - A shape is added or changed: the perspective gives the store new [`TypeRules`], and
 //!   [`rebuild`] computes every subject again.
 
+use super::current::{self, SingleProperty};
+use super::datasets::tx_link_quads;
 use super::{
-    annotation_values, status_str, target_to_storage_term, ONT_PROOF_VALID, ONT_STATUS, RDF_REIFIES,
+    annotation_values, status_str, target_to_storage_term, ONT_PROOF_VALID, ONT_STATUS,
+    ONT_TIMESTAMP, RDF_REIFIES,
 };
 use crate::types::LinkStatus;
 use anyhow::Error;
 use oxigraph::model::*;
 use oxigraph::store::Transaction;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Membership evidence from `Shared` links only.
 pub const SHARED_GRAPH: &str = "ad4m://derived/shared";
@@ -50,6 +56,8 @@ pub struct ClassRule {
     pub flags: Vec<(String, String)>,
     /// Predicates that must be present, with any target.
     pub required: Vec<String>,
+    /// The single-valued properties: a member gets a current value for each.
+    pub single: Vec<SingleProperty>,
 }
 
 /// The rules of one perspective: its concrete classes, and which concrete classes make a
@@ -76,12 +84,30 @@ impl TypeRules {
         out
     }
 
-    /// Whether a link with `predicate` can change a subject's classes.
+    /// Whether a link with `predicate` can change a subject's classes or current values.
     pub fn reads(&self, predicate: &str) -> bool {
         self.classes.iter().any(|rule| {
             rule.required.iter().any(|p| p == predicate)
                 || rule.flags.iter().any(|(p, _)| p == predicate)
+                || rule.single.iter().any(|s| s.predicate == predicate)
         })
+    }
+
+    /// The single-valued properties of the classes in `types`. A predicate that one of the
+    /// classes declares `local` is local.
+    fn singles(&self, types: &BTreeSet<String>) -> Vec<SingleProperty> {
+        let mut out: BTreeMap<&str, bool> = BTreeMap::new();
+        for rule in self.classes.iter().filter(|r| types.contains(&r.class)) {
+            for property in &rule.single {
+                *out.entry(property.predicate.as_str()).or_default() |= property.local;
+            }
+        }
+        out.into_iter()
+            .map(|(predicate, local)| SingleProperty {
+                predicate: predicate.to_string(),
+                local,
+            })
+            .collect()
     }
 
     /// The classes a subject with `facts` is an instance of, abstract ones included.
@@ -112,6 +138,59 @@ impl TypeRules {
     }
 }
 
+/// One counting reifier of a subject and a predicate.
+pub(super) struct Evidence {
+    pub(super) target: Term,
+    pub(super) timestamp: String,
+    pub(super) shared: bool,
+    pub(super) local: bool,
+}
+
+/// The counting reifiers of `subject` and `predicate`.
+fn evidence(
+    tx: &Transaction<'_>,
+    #[allow(unused_variables)] rules: &TypeRules,
+    subject: &NamedNode,
+    predicate: &str,
+) -> Result<Vec<Evidence>, Error> {
+    let p = NamedNode::new_unchecked(predicate);
+    let mut out = Vec::new();
+    for quad in tx_link_quads(tx, Some(subject.as_ref().into()), Some(p.as_ref()), None)? {
+        let target = quad.object;
+        let triple = Triple::new(subject.clone(), p.clone(), target.clone());
+        for reifier in tx_link_quads(
+            tx,
+            None,
+            Some(NamedNodeRef::new_unchecked(RDF_REIFIES)),
+            Some(Term::Triple(Box::new(triple)).as_ref()),
+        )? {
+            let NamedOrBlankNode::NamedNode(reifier) = reifier.subject else {
+                continue;
+            };
+            let verified = annotation_values(tx, &reifier, ONT_PROOF_VALID)?
+                .iter()
+                .any(|v| v == "true");
+            #[cfg(test)]
+            let verified = verified || rules.fixture == Some(true);
+            if !verified {
+                continue;
+            }
+            let status = annotation_values(tx, &reifier, ONT_STATUS)?;
+            let has = |wanted: LinkStatus| status.iter().any(|v| v == status_str(&wanted));
+            out.push(Evidence {
+                target: target.clone(),
+                timestamp: annotation_values(tx, &reifier, ONT_TIMESTAMP)?
+                    .into_iter()
+                    .max()
+                    .unwrap_or_default(),
+                shared: has(LinkStatus::Shared),
+                local: has(LinkStatus::Local),
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// The counting facts of `subject` on the predicates the rules read: for each predicate its
 /// targets, from all counting links and from the counting `Shared` ones.
 fn facts(
@@ -122,49 +201,16 @@ fn facts(
     let mut all: HashMap<String, Vec<Term>> = HashMap::new();
     let mut shared: HashMap<String, Vec<Term>> = HashMap::new();
     for predicate in rules.predicates() {
-        let p = NamedNode::new_unchecked(predicate);
-        for quad in tx.quads_for_pattern(
-            Some(subject.as_ref().into()),
-            Some(p.as_ref()),
-            None,
-            Some(GraphNameRef::DefaultGraph),
-        ) {
-            let object = quad?.object;
-            let triple = Triple::new(subject.clone(), p.clone(), object.clone());
-            let (mut counts, mut is_shared) = (false, false);
-            for reifier in tx.quads_for_pattern(
-                None,
-                Some(NamedNodeRef::new_unchecked(RDF_REIFIES)),
-                Some(Term::Triple(Box::new(triple)).as_ref()),
-                Some(GraphNameRef::DefaultGraph),
-            ) {
-                let NamedOrBlankNode::NamedNode(reifier) = reifier?.subject else {
-                    continue;
-                };
-                let verified = annotation_values(tx, &reifier, ONT_PROOF_VALID)?
-                    .iter()
-                    .any(|v| v == "true");
-                #[cfg(test)]
-                let verified = verified || rules.fixture == Some(true);
-                if !verified {
-                    continue;
-                }
-                counts = true;
-                is_shared |= annotation_values(tx, &reifier, ONT_STATUS)?
-                    .iter()
-                    .any(|v| v == status_str(&LinkStatus::Shared));
-            }
-            if counts {
-                all.entry(predicate.to_string())
-                    .or_default()
-                    .push(object.clone());
-            }
-            if is_shared {
+        for link in evidence(tx, rules, subject, predicate)? {
+            if link.shared {
                 shared
                     .entry(predicate.to_string())
                     .or_default()
-                    .push(object);
+                    .push(link.target.clone());
             }
+            all.entry(predicate.to_string())
+                .or_default()
+                .push(link.target);
         }
     }
     Ok((all, shared))
@@ -174,18 +220,24 @@ fn graph(name: &str) -> GraphNameRef<'_> {
     GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(name))
 }
 
-/// Compute the classes of `subject` again and write them in both graphs.
+/// Compute the classes and the current values of `subject` again and write them in the
+/// derived graphs.
 fn refresh_one(
     tx: &mut Transaction<'_>,
     rules: &TypeRules,
     subject: &NamedNode,
 ) -> Result<(), Error> {
     let rdf_type = NamedNodeRef::new_unchecked(RDF_TYPE);
-    for name in [SHARED_GRAPH, ALL_GRAPH] {
+    for (name, predicate) in [
+        (SHARED_GRAPH, Some(rdf_type)),
+        (ALL_GRAPH, Some(rdf_type)),
+        (current::SHARED_GRAPH, None),
+        (current::ALL_GRAPH, None),
+    ] {
         let stale: Vec<Quad> = tx
             .quads_for_pattern(
                 Some(subject.as_ref().into()),
-                Some(rdf_type),
+                predicate,
                 None,
                 Some(graph(name)),
             )
@@ -195,14 +247,22 @@ fn refresh_one(
         }
     }
     let (all, shared) = facts(tx, rules, subject)?;
-    for (name, facts) in [(ALL_GRAPH, all), (SHARED_GRAPH, shared)] {
-        for class in rules.classify(&facts) {
+    for (types_graph, values_graph, facts) in [
+        (ALL_GRAPH, current::ALL_GRAPH, all),
+        (SHARED_GRAPH, current::SHARED_GRAPH, shared),
+    ] {
+        let types = rules.classify(&facts);
+        for class in &types {
             tx.insert(QuadRef::new(
                 subject.as_ref(),
                 rdf_type,
-                NamedNodeRef::new_unchecked(&class),
-                graph(name),
+                NamedNodeRef::new_unchecked(class),
+                graph(types_graph),
             ));
+        }
+        for property in rules.singles(&types) {
+            let evidence = evidence(tx, rules, subject, &property.predicate)?;
+            current::write(tx, values_graph, subject, &property, &evidence);
         }
     }
     Ok(())
@@ -232,7 +292,12 @@ pub fn refresh<'a>(
 /// `rdfs:subClassOf` statements of the abstract classes are written in both graphs. Returns how
 /// many `rdf:type` triples the shared-or-local graph holds.
 pub fn rebuild(tx: &mut Transaction<'_>, rules: &TypeRules) -> Result<usize, Error> {
-    for name in [SHARED_GRAPH, ALL_GRAPH] {
+    for name in [
+        SHARED_GRAPH,
+        ALL_GRAPH,
+        current::SHARED_GRAPH,
+        current::ALL_GRAPH,
+    ] {
         let old: Vec<Quad> = tx
             .quads_for_pattern(None, None, None, Some(graph(name)))
             .collect::<Result<_, _>>()?;
@@ -252,13 +317,8 @@ pub fn rebuild(tx: &mut Transaction<'_>, rules: &TypeRules) -> Result<usize, Err
         let Some(p) = first.map(NamedNode::new_unchecked) else {
             continue;
         };
-        for quad in tx.quads_for_pattern(
-            None,
-            Some(p.as_ref()),
-            None,
-            Some(GraphNameRef::DefaultGraph),
-        ) {
-            if let NamedOrBlankNode::NamedNode(s) = quad?.subject {
+        for quad in tx_link_quads(tx, None, Some(p.as_ref()), None)? {
+            if let NamedOrBlankNode::NamedNode(s) = quad.subject {
                 subjects.insert(s);
             }
         }
@@ -371,21 +431,25 @@ mod tests {
                     class: TEXT_BLOCK.into(),
                     flags: vec![(FLAG.into(), "t://text_block".into())],
                     required: vec![HAS_TEXT.into()],
+                    single: vec![],
                 },
                 ClassRule {
                     class: POST.into(),
                     flags: vec![],
                     required: vec![HAS_TEXT.into()],
+                    single: vec![],
                 },
                 ClassRule {
                     class: IMAGE_POST.into(),
                     flags: vec![],
                     required: vec![HAS_TEXT.into(), HAS_IMAGE.into()],
+                    single: vec![],
                 },
                 ClassRule {
                     class: MESSAGE.into(),
                     flags: vec![],
                     required: vec!["t://body".into()],
+                    single: vec![],
                 },
             ],
             abstracts: vec![(

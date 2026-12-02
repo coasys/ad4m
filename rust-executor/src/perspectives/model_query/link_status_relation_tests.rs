@@ -75,8 +75,9 @@ fn ids(v: &Value) -> Vec<String> {
 /// Local, so a Shared-only read must not list the remark, nor hydrate it
 /// through `include`. Both instance-query plans.
 ///
-/// A hand-written getter is the model author's SPARQL and runs as written, the
-/// same as for `includeUnverified`. That direction is pinned too.
+/// A hand-written getter is the model author's SPARQL. The executor does not
+/// rewrite it, and it runs on the dataset of the read, so a Shared-only read
+/// gives it Shared links only.
 #[tokio::test]
 async fn link_status_applies_to_getter_backed_relations() {
     let store = SparqlStore::new(None).unwrap();
@@ -169,9 +170,14 @@ async fn link_status_applies_to_getter_backed_relations() {
         "SELECT ?target WHERE { ?target <ad4m://type> <ls://Remark> . <Base> <ls://comment> ?target . }",
     );
     assert_eq!(
-        comments(hand_written, Some(LinkStatus::Shared), false).await,
-        vec!["ls://r/1"],
-        "the executor does not rewrite a hand-written getter"
+        comments(hand_written.clone(), None, false).await,
+        vec!["ls://r/1"]
+    );
+    assert!(
+        comments(hand_written, Some(LinkStatus::Shared), false)
+            .await
+            .is_empty(),
+        "a hand-written getter reads the dataset of the read"
     );
 }
 

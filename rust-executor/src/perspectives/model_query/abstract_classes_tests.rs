@@ -11,6 +11,7 @@ use crate::perspectives::model_query::{execute_union_query_with_views, ModelQuer
 use crate::perspectives::shacl_parser::{
     parse_shacl_to_links, ABSTRACT_PREDICATE, ALIAS_PREDICATE,
 };
+use crate::perspectives::sparql_store::datasets::View;
 use crate::perspectives::subject_classes_of::{
     all_subject_class_names, concrete_subject_classes, subject_classes_of_with_pending,
 };
@@ -588,14 +589,13 @@ fn an_alias_that_clashes_is_refused_at_registration() {
     .expect("no clash");
 }
 
-/// Two signers asserting one definition triple must not multiply its rows:
-/// every guarded triple `AbstractIndex::load` and `load_shape` join yields
-/// one row per binding, however many counting reifiers assert it. Installing
-/// the classes twice writes a second reifier (a second signer) over every
-/// definition triple; before `join_once`, each row of the definition reads
-/// duplicated by its reifier count.
+/// Two signers asserting one definition triple must not multiply its rows. The
+/// definition reads of `AbstractIndex::load` and `load_shape` run on the
+/// admitted dataset, which holds each triple once, however many counting
+/// reifiers assert it. Installing the classes twice writes a second reifier (a
+/// second signer) over every definition triple.
 #[test]
-fn guarded_definition_queries_return_one_row_per_triple() {
+fn definition_queries_return_one_row_per_triple() {
     use serde_json::Value;
 
     let store = SparqlStore::new(None).unwrap();
@@ -604,18 +604,18 @@ fn guarded_definition_queries_return_one_row_per_triple() {
     install_class(&store, "TextContent", TEXT_CONTENT);
     install_class(&store, "Message", MESSAGE);
 
-    let guard = crate::perspectives::model_query::sparql_builder::LinkGuard::default();
+    let admitted = store.viewing(View::Admitted);
     let marked: Vec<Value> = serde_json::from_str(
-        &store
-            .query(&EvalStop::none(), &AbstractIndex::marked_query(&guard))
+        &admitted
+            .query(&EvalStop::none(), &AbstractIndex::marked_query())
             .unwrap(),
     )
     .unwrap();
     assert_eq!(marked.len(), 1, "{marked:?}");
 
     let aliased: Vec<Value> = serde_json::from_str(
-        &store
-            .query(&EvalStop::none(), &AbstractIndex::aliased_query(&guard))
+        &admitted
+            .query(&EvalStop::none(), &AbstractIndex::aliased_query())
             .unwrap(),
     )
     .unwrap();
@@ -623,8 +623,7 @@ fn guarded_definition_queries_return_one_row_per_triple() {
 
     // `load_shape`'s property read is bound by the shape URI on record.
     let shape_uri = load_shape_from_store(&store, "Message").unwrap().shape_uri;
-    let props =
-        crate::perspectives::model_query::shape::property_rows(&store, &shape_uri, &guard).unwrap();
+    let props = crate::perspectives::model_query::shape::property_rows(&store, &shape_uri).unwrap();
     assert_eq!(
         props.len(),
         3,
@@ -641,14 +640,12 @@ fn guarded_definition_queries_return_one_row_per_triple() {
 #[test]
 fn a_field_two_signers_disagree_on_reads_the_same_whatever_the_insert_order() {
     use crate::perspectives::model_query::shape::property_rows;
-    use crate::perspectives::model_query::sparql_builder::LinkGuard;
     use serde_json::Value;
 
     const OWN: &str = "literal:1^^xsd:integer";
-    let guard = LinkGuard::default();
     let body_row = |store: &SparqlStore| -> Value {
         let shape_uri = load_shape_from_store(store, "Message").unwrap().shape_uri;
-        let rows = property_rows(store, &shape_uri, &guard).unwrap();
+        let rows = property_rows(store, &shape_uri).unwrap();
         let body: Vec<Value> = rows
             .into_iter()
             .filter(|row| row["path"] == "flux://body")

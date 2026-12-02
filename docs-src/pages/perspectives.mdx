@@ -213,6 +213,12 @@ live.dispose();
 
 `liveSparql()` returns a `LiveQuery`, the one handle for every live query (`Model.query()` returns the same type for a model query). It has `first` (a promise of the opening result), `getSnapshot()` (the current `{ status, data, initial, ... }`, the same object until something changes), `subscribe(fn)` (calls `fn` at once when a value exists, then once per change, and returns an unsubscribe function), `onStatus(fn)` and `dispose()`. A result equal to the last one emits nothing: a resync or a re-open that finds the same rows is silent.
 
+The query reads what `querySparql()` reads. The executor runs it again after a write of a predicate that the query reads, and sends the rows that were added and removed. Writes that arrive close together give one update.
+
+Some queries can read more than the predicates that they name. The executor runs them again after every write: a variable predicate (`?s ?p ?o`), a derived graph, or link facts (author, timestamp) of a reifier that no `rdf:reifies` pattern ties to a predicate. Name the predicates to keep the cost low.
+
+In Rust, `PerspectiveProxy::subscribe_sparql(query)` returns the same results as a stream.
+
 Live queries provide real-time updates but require proper cleanup:
 
 1. **Opening**: the handle opens at once; `status` is `loading` until the first result, and `dispose()` is valid before it arrives (it cancels the opening)

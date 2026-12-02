@@ -3563,12 +3563,18 @@ fn reifier_of(
     predicate: &str,
     target: &str,
 ) -> String {
+    // The store itself, not `sparql_query`: a client query does not see the
+    // reifier of an unverified link.
     let found = parse(
         &perspective
-            .sparql_query(format!(
-                "SELECT ?r WHERE {{ ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> \
-                 <<( <{source}> <{predicate}> <{target}> )>> }}"
-            ))
+            .sparql_store
+            .query(
+                &crate::perspectives::sparql_store::EvalStop::none(),
+                &format!(
+                    "SELECT ?r WHERE {{ ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> \
+                     <<( <{source}> <{predicate}> <{target}> )>> }}"
+                ),
+            )
             .unwrap(),
     );
     found[0]["r"]

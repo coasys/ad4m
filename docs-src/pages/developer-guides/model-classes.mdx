@@ -1224,15 +1224,11 @@ Every link carries its author's signature, and the executor checks it when the l
 
 A link that arrives from a Neighbourhood is checked before it is stored. If its signature does not verify against its `author`, the executor drops it, so no query returns it, not even with `includeUnverified`. A copy of a link this agent holds as Local is dropped too, and so is a removal of one. Once a link is stored with a signature that verifies, a later copy of it (same author, source, predicate, target and timestamp) does not replace its signature, key or signed target bytes, whichever way it arrives ([#1146](https://github.com/coasys/ad4m/issues/1146)).
 
-This includes a typed relation such as `@HasMany(() => Comment, { through: "recipe://comment" })`, whose generated conformance getter the executor filters too. A relation `where`, as in `@HasMany(() => Comment, { through: "recipe://comment", where: { status: "approved" } })`, reads each target's values through the same filter, so an unverified `status` link neither admits a comment nor drops one. A `getter` you write yourself is different: the executor runs it as written, so `includeUnverified` does not apply to it and it reads unverified links too. To skip them, join the link's verdict in the getter:
+This includes a typed relation such as `@HasMany(() => Comment, { through: "recipe://comment" })`, whose generated conformance getter the executor filters too. A relation `where`, as in `@HasMany(() => Comment, { through: "recipe://comment", where: { status: "approved" } })`, reads each target's values through the same filter, so an unverified `status` link neither admits a comment nor drops one. A `getter` you write yourself obeys the same rule without any pattern of its own: it runs on the [dataset](/developer-guides/sparql-queries#what-a-query-sees) of the read. By default it reads admitted links only. Under `linkStatus: "shared"` it reads admitted Shared links only. With `includeUnverified: true` it reads unverified links too.
 
 ```typescript
 @HasMany({
-  getter: `SELECT ?target WHERE {
-    <Base> <recipe://comment> ?target .
-    ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <Base> <recipe://comment> ?target )>> ;
-       <ad4m://ontology/proofValid> "true" .
-  }`,
+  getter: `SELECT ?target WHERE { <Base> <recipe://comment> ?target . }`,
 })
 comments: string[] = [];
 ```
@@ -1252,7 +1248,7 @@ Included relations inherit the setting unless their own sub-query sets `includeU
 - exclude an instance through `NOT`,
 - change a count, reorder a page or push a genuine instance off it.
 
-With `includeUnverified: true`, selection reads unverified links as well, the same as hydration. There are two exceptions. A hand-written `getter` runs as written (see above). Class membership does not change: an instance is a member of a class only through links with a valid signature.
+With `includeUnverified: true`, selection reads unverified links as well, the same as hydration. There is one exception. Class membership does not change: an instance is a member of a class only through links with a valid signature.
 
 > **Links stored before [#1141](https://github.com/coasys/ad4m/pull/1141):** a link whose literal target was not encoded the way the SDK encodes it (a raw space as in `literal:string:Write the guide`, raw `literal:json:{"a":1}`, or `-_.~` escaped by `expression.create(_, "literal")`) and that was stored before #1141 reads back in the canonical encoding. The node that signed it still returns it, but the copy it publishes to a Neighbourhood does not verify, so joiners drop it when it arrives and do not return it even with `includeUnverified`. Literals written by the SDK (`Literal.from(v).toUrl()`) and links written after #1141 are not affected.
 
@@ -1300,6 +1296,38 @@ const recipes = await Recipe.findAll(perspective, { where: { rating: { gt: 4 } }
 ```
 
 For advanced graph traversal and direct SPARQL access, see the [SPARQL Queries Guide](/developer-guides/sparql-queries).
+
+### Reads with Plain SPARQL
+
+`findBySparql` is an optional second read path. The SDK writes the SPARQL from the decorators of the class, sends it with `querySparql`, and maps the rows to the same instances that `findAll` gives. `save()` and `delete()` work on them.
+
+```typescript
+import { findBySparql } from "@coasys/ad4m";
+
+const recipes = await findBySparql(Recipe, perspective, {
+  where: { difficulty: "easy" },
+  order: { createdAt: "DESC" },
+  limit: 20,
+  include: { chef: true },
+});
+```
+
+It reads a part of what `findAll` reads:
+
+| Key | Accepted form |
+| --- | --- |
+| `parent` | one id and one predicate, or one parent model and id |
+| `where` | `id`, or a single-valued property, equal to a value or to one of a list |
+| `order` | one key: `createdAt` (the default, ascending) or a single-valued property |
+| `limit`, `offset` | numbers |
+| `include` | relations with one target class: `true`, or a nested `include` |
+| `linkStatus` | `"shared"`, or none |
+
+It refuses all other reads with an error. It also refuses a class with a getter, a `resolveLanguage` property, a `transform`, a relation `where` or `ordering`, an abstract class, and a class with no flag and no required property. On a perspective with more than one owner it needs `linkStatus: "shared"`.
+
+One difference from `findAll`: the order of the members of a relation with a target class is the order of their links.
+
+`findAll` is faster and sends less data. Use `findBySparql` when you want to see or change the query. It has no live form.
 
 ### PerspectiveProxy Introspection APIs
 

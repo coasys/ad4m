@@ -256,7 +256,9 @@ deno_error = "0.7"
 thiserror = "2.0.12"
 oxigraph = { version = "0.5.13", features = ["rocksdb", "rdf-12"] }
 # The SPARQL algebra oxigraph parses with (same version), for rewriting a query.
-spargebra = { version = "0.4.8", features = ["sparql-12"] }
+spargebra = { version = "0.4.8", features = ["sparql-12", "sep-0006"] }
+# The evaluator oxigraph uses (same version), for a dataset that filters by author.
+spareval = { version = "0.2.9", features = ["sparql-12"] }
 ts-rs = { version = "12.0.1", features = ["serde-compat", "no-serde-warnings", "serde-json-impl", "chrono-impl", "url-impl"] }
 tower-service = "0.3"
 

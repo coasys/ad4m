@@ -68,24 +68,30 @@ fn the_required_probe_binds_the_plain_triple_before_the_reifier() {
     }
 }
 
-/// The guard's checks stay on the probe's reifier, so a link the guard
-/// withholds still cannot give an instance its timestamp.
+/// A check the dataset of the read does not enforce stays on the probe's reifier, so a link
+/// the guard withholds still cannot give an instance its timestamp. A `Shared` read with
+/// `includeUnverified` reads all links, so the probe checks the status. Without it, the
+/// dataset holds admitted `Shared` links only and the probe adds no check.
 #[test]
 fn the_guard_checks_stay_on_the_probe_reifier() {
     let s = shape("Task", vec![flag("type", "pt://type", "pt://Task")]);
     let shared = LinkStatus::Shared;
-    let guard = LinkGuard {
-        status: Some(&shared),
-        include_unverified: None,
+    let probe_for = |include_unverified: Option<bool>| {
+        let guard = LinkGuard {
+            status: Some(&shared),
+            include_unverified,
+        };
+        build_timestamp_probe(&s, guard)
     };
-    let probe = build_timestamp_probe(&s, guard);
+    let unverified = probe_for(Some(true));
     assert!(
-        probe.contains(&annotation_is("?_r", "status", "Shared")),
-        "status check on the probe reifier: {probe}"
+        unverified.contains(&annotation_is("?_r", "status", "Shared")),
+        "status check on the probe reifier: {unverified}"
     );
+    let admitted = probe_for(None);
     assert!(
-        probe.contains(&annotation_is("?_r", "proofValid", "true")),
-        "verdict check on the probe reifier: {probe}"
+        !admitted.contains("ontology/status") && !admitted.contains("ontology/proofValid"),
+        "the Shared dataset enforces both: {admitted}"
     );
 }
 
@@ -97,6 +103,7 @@ fn id_phase(s: &super::types::ModelShape, q: &ModelQueryInput) -> String {
         offset: None,
         limit: Some(1),
         keyset: None,
+        per_anchor: None,
     };
     match build_instance_sparql(s, q, Some(&pg), None) {
         InstanceQueryPlan::TwoPhase {

@@ -43,7 +43,7 @@ fn make_link_with_status(
 /// `query` with the #1113 opt-in set, unless it sets the flag itself.
 ///
 /// `make_link` proofs are `key`/`sig` and its timestamps are `"1"`, `"2"`…, so
-/// no fixture link verifies and the default `proof_valid_filter` withholds every
+/// no fixture link verifies, and the admitted view of the default read holds no
 /// row. The tests that use these fixtures are about hydration, filtering and
 /// paging, not signatures, so they read through [`fixture_query`] /
 /// [`fixture_query_from_json`] with `include_unverified` (which `include` and
@@ -1209,6 +1209,52 @@ async fn test_resolve_projections_where_filter_by_author() {
 
     let count = instances[0]["$mySignalCount"].as_u64().unwrap_or(999);
     assert_eq!(count, 2, "should count only alice's 2 signals, got {count}");
+}
+
+/// The stored time is an `xsd:dateTime`, and its own lexical form drops the `.000` of the
+/// text a caller holds, so the filter compares instants.
+#[tokio::test]
+async fn a_projection_filters_by_the_time_a_link_carries() {
+    let store = SparqlStore::new(None).unwrap();
+    let parent = "test://parent/a";
+    let at = ["2026-01-01T10:00:00.000Z", "2026-01-01T10:00:00.500Z"];
+    for (n, time) in at.iter().enumerate() {
+        let signal = format!("test://signal/{n}");
+        store
+            .add_link(&make_link(parent, "test://has_signal", &signal, time))
+            .unwrap();
+    }
+    let projections = HashMap::from([(
+        "$atCount".to_string(),
+        ProjectionInput {
+            transitive: false,
+            from: "signals".to_string(),
+            count: true,
+            target_class_name: None,
+            where_clause: Some(BTreeMap::from([(
+                "timestamp".to_string(),
+                WhereCondition::String(at[0].to_string()),
+            )])),
+            limit: None,
+            order: None,
+        },
+    )]);
+    let mut instances = vec![json!({ "id": parent })];
+    resolve_projections(
+        &crate::perspectives::sparql_store::EvalStop::none(),
+        &store,
+        &mut instances,
+        &projections,
+        &make_shape_with_relation("Parent", "signals", "test://has_signal"),
+        &super::test_helpers::StaticShapeResolver::new(),
+        0,
+        None,
+        Some(true),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(instances[0]["$atCount"].as_u64(), Some(1));
 }
 
 #[tokio::test]

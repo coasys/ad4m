@@ -1796,8 +1796,8 @@ pub(crate) async fn write_mint_scope_links(
     // edge that is Shared and whose stored verdict is `Some(true)`.
     // `get_links` also returns Local edges and edges whose verdict is not
     // true; those are not the scope edge. A verified Shared edge signed
-    // by another agent still counts. LinkGuard builds the scoped-read
-    // SPARQL and does not filter this `Vec`, so the check is on the
+    // by another agent still counts. The scoped read gets this rule from its
+    // dataset, which does not filter this `Vec`, so the check is on the
     // decorated link itself.
     for base in bases {
         let already = perspective

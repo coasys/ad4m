@@ -370,6 +370,7 @@ pub(crate) fn ensure_type_rules(
             class: root.target_class.clone(),
             flags: Vec::new(),
             required: Vec::new(),
+            single: crate::perspectives::subject_classes_of::single_valued(root),
         };
         for (predicate, value) in triples {
             match value {

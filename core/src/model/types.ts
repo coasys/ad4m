@@ -223,10 +223,8 @@ export interface TraverseOptions {
    * Keep at most this many results per anchor — "the top 5 replies under each
    * of these 20 comments" in one query.
    *
-   * Applied by the executor between selecting ids and hydrating them, because
-   * SPARQL has no per-group limit (no window functions, and sub-SELECTs are
-   * uncorrelated). The practical consequence is that the over-fetch is paid in
-   * ids, not records: a branch with 3,000 replies costs 3,000 strings and
+   * The store applies it while it selects ids (a SPARQL 1.2 `LATERAL`
+   * subquery for each anchor), before hydration: a branch with 3,000 replies
    * hydrates 5.
    *
    * Pair it with `order` — without one the "top" N is whatever the store
@@ -433,9 +431,10 @@ export type Query = {
    *
    * Relations include typed `@HasMany` / `@HasOne` relations, which are filled
    * by the conformance getter the SDK generates: the executor adds the status
-   * check to that getter's relation link. A hand-written `getter` is run as
-   * written, so it reads links of any status unless it checks
-   * `<ad4m://ontology/status>` itself.
+   * check to that getter's relation link. A hand-written `getter` runs on the
+   * dataset of the read: under `'shared'` it reads admitted Shared links
+   * only. Under `'local'` it reads admitted links of both statuses, unless
+   * it names `GRAPH <ad4m://graph/local>` itself.
    *
    * Included relations and the instances a `$` projection hydrates inherit
    * the setting, unless an include's sub-query sets its own. The `__links`
@@ -462,9 +461,7 @@ export type Query = {
    * By default the executor withholds every link whose stored signature
    * verdict is not valid, so a forged or tampered link never becomes a
    * property value, a relation target, `author` or `updatedAt`. That
-   * includes a typed relation's generated conformance getter. A `getter` you
-   * write yourself runs as written, so it reads unverified links unless it
-   * joins the link's `ad4m://ontology/proofValid` itself. Set this to
+   * includes every `getter`, generated or hand-written. Set this to
    * `true` only to *display* an unverified claim, e.g. a UI that marks a value
    * as unverified. Anything that acts on the data, such as a vote counter or a
    * role check, must leave it off.

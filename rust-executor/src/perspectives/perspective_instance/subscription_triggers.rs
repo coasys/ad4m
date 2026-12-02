@@ -343,7 +343,7 @@ impl super::PerspectiveInstance {
                 query_json,
                 resolver,
                 side,
-                &super::extract_predicates_from_sparql,
+                &super::query_reads::read_predicates,
                 containment.unwrap_or_default(),
             );
             match &mut rules {

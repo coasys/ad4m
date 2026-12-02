@@ -312,15 +312,18 @@ impl Drop for UnregisterOnDrop {
 }
 
 /// What one re-check of a subscription evaluates. Subscriptions with the same
-/// key get the same result, whoever subscribed: a re-check pass runs each key
-/// once and hands its result to all of them (`check_subscribed_queries`).
+/// key get the same result: a re-check pass runs each key once and hands its result to
+/// all of them (`check_subscribed_queries`). `viewer` is the agent a SPARQL query reads
+/// as, on a perspective where that changes the result
+/// ([`super::PerspectiveInstance::local_viewer`]).
 pub(super) fn evaluation_key(
     query: &str,
     model: Option<&super::ModelSubscriptionParams>,
+    viewer: Option<&str>,
 ) -> String {
     match model {
         Some(params) => format!("model\0{:?}\0{}", params.classes, params.query_json),
-        None => format!("sparql\0{query}"),
+        None => format!("sparql\0{}\0{query}", viewer.unwrap_or_default()),
     }
 }
 
@@ -444,7 +447,7 @@ pub(super) static RECHECK_SLOTS: LazyLock<Arc<Semaphore>> =
 /// the order they finish.
 ///
 /// A re-check reads the SPARQL store synchronously: a raw SPARQL
-/// subscription through `query_arbitrary`, a model subscription in parts
+/// subscription through `query_client`, a model subscription in parts
 /// of `execute_model_query`. Each re-check runs on a blocking-pool thread
 /// that drives its future with `Handle::block_on`, so the store work never
 /// holds an async worker, nor the task that runs the perspective's
@@ -499,6 +502,7 @@ mod tests {
     use crate::pubsub::get_global_pubsub;
     use crate::types::{Link, LinkStatus};
     use serde_json::{json, Value};
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     // ── Delta updates ───────────────────────────────────────────────────
@@ -605,6 +609,96 @@ mod tests {
             out.push(v);
         }
         out
+    }
+
+    /// Take the writes pending for the next check, once the task that records a write ran.
+    async fn drop_pending_writes(p: &super::PerspectiveInstance) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !p.trigger_subscription_check.swap(false, Ordering::AcqRel) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the write must be recorded");
+        *p.changed_predicates.lock().await = ChangedPredicates::NoneRecorded;
+    }
+
+    /// A SPARQL subscription of the main agent to `query`.
+    async fn subscribe_sparql(p: &super::PerspectiveInstance, query: &str) -> String {
+        let (id, _, _) = p
+            .subscribe_and_query(
+                &crate::perspectives::sparql_store::EvalStop::none(),
+                query.into(),
+                uuid::Uuid::new_v4().to_string(),
+                "c".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        id
+    }
+
+    /// The first update for `id` from the subscription loop of `p`, which checks the writes
+    /// pending when it starts, as it does in a running executor.
+    async fn first_update_from_loop(p: &super::PerspectiveInstance, id: &str) -> Value {
+        let mut rx = get_global_pubsub().await.subscribe_events();
+        let runner = p.clone();
+        let task = tokio::spawn(async move { runner.subscribed_queries_loop().await });
+        let update = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let event = rx.recv().await.unwrap();
+                if event.topic == Topic::PerspectiveQuerySubscription
+                    && event.payload["subscriptionId"] == id
+                {
+                    return event.payload.clone();
+                }
+            }
+        })
+        .await
+        .expect("the write must re-run the subscription");
+        task.abort();
+        update
+    }
+
+    #[tokio::test]
+    async fn a_write_re_runs_a_query_that_reads_only_link_metadata() {
+        let (mut p, _, _) = setup_perspective_no_llm(&[]).await;
+        let id = subscribe_sparql(
+            &p,
+            "SELECT ?a WHERE { ?r <ad4m://ontology/author> ?a . FILTER(?a != <test://nobody>) }",
+        )
+        .await;
+        add(&mut p, "test://a", "test://p", "test://b").await;
+        let update = first_update_from_loop(&p, &id).await;
+        assert_eq!(update["revision"], json!(1));
+        assert_eq!(update["added"].as_array().unwrap().len(), 1, "{update}");
+    }
+
+    #[tokio::test]
+    async fn a_write_of_the_second_predicate_of_a_list_re_runs_the_query() {
+        let (mut p, _, _) = setup_perspective_no_llm(&[]).await;
+        add(&mut p, "test://a", "test://flag", "test://x").await;
+        drop_pending_writes(&p).await;
+        let id = subscribe_sparql(
+            &p,
+            "SELECT ?t WHERE { ?s <test://flag> <test://x> ; <test://title> ?t }",
+        )
+        .await;
+        add(&mut p, "test://a", "test://title", "test://one").await;
+        let update = first_update_from_loop(&p, &id).await;
+        assert_eq!(update["added"], json!([{ "t": "test://one" }]));
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_writes_gives_one_update_with_every_row() {
+        let (mut p, _, _) = setup_perspective_no_llm(&[]).await;
+        let id = subscribe_sparql(&p, "SELECT ?s WHERE { ?s <test://p> ?o }").await;
+        for i in 0..50 {
+            add(&mut p, &format!("test://s{i}"), "test://p", "test://o").await;
+        }
+        let update = first_update_from_loop(&p, &id).await;
+        assert_eq!(update["revision"], json!(1));
+        assert_eq!(update["added"].as_array().unwrap().len(), 50);
     }
 
     #[tokio::test]

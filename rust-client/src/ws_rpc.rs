@@ -490,10 +490,13 @@ fn to_ws_url(executor_url: &str, token: &str) -> String {
     }
 }
 
+/// The executor sends each reply as one frame, so the frame limit is the message limit: a
+/// lower one would refuse a large query result or snapshot that the message limit allows.
 fn ws_config() -> WebSocketConfig {
+    const MAX_REPLY: usize = 256 * 1024 * 1024;
     WebSocketConfig {
-        max_message_size: Some(256 * 1024 * 1024),
-        max_frame_size: Some(64 * 1024 * 1024),
+        max_message_size: Some(MAX_REPLY),
+        max_frame_size: Some(MAX_REPLY),
         ..Default::default()
     }
 }
@@ -1781,6 +1784,22 @@ mod tests {
         client.close().await;
         let result: Result<Value> = client.call("test.method", serde_json::json!({})).await;
         assert!(result.is_err());
+    }
+
+    /// A snapshot of a large perspective is one frame of more than 64 MiB.
+    #[tokio::test]
+    async fn a_reply_in_one_large_frame_arrives() {
+        use crate::testkit::FakeExecutor;
+        let fake = FakeExecutor::start().await;
+        let client = WsRpcClient::connect(fake.url(), "").await.unwrap();
+        let caller = client.handle();
+        let call =
+            tokio::spawn(async move { caller.call_value("x.y", serde_json::json!({})).await });
+        let req = fake.next_request().await;
+        let reply = "x".repeat(65 * 1024 * 1024);
+        fake.reply(&req, Value::String(reply.clone())).await;
+        assert_eq!(call.await.unwrap().unwrap(), Value::String(reply));
+        client.close().await;
     }
 
     /// F7: an idle close must flip `is_connected`. `watch::Sender::send`

@@ -212,6 +212,156 @@ struct Inner {
     handles: AtomicUsize,
 }
 
+/// The `open` of a live query: `perspective.subscribe` with `{ <kind>: <query> }`, where
+/// `kind` is `model` or `sparql`.
+pub(crate) fn open_query(
+    ws: Arc<WsRpcClient>,
+    uuid: String,
+    kind: &'static str,
+    query: Value,
+) -> OpenFn {
+    Arc::new(move || {
+        let ws = ws.clone();
+        let uuid = uuid.clone();
+        let query = query.clone();
+        Box::pin(async move {
+            let subscription_id = mint_subscription_id();
+            let mut params = Map::new();
+            params.insert("uuid".into(), Value::from(uuid.clone()));
+            params.insert(kind.into(), query);
+            params.insert(
+                "subscriptionId".into(),
+                Value::from(subscription_id.clone()),
+            );
+            // The call runs detached: `perspective.subscribe` opens a
+            // server-side resource, so a caller that cancels
+            // `subscribe`/`start` while the call is on the wire must
+            // not strand it — the detached half owns the minted id
+            // and releases the subscription when its reply has no
+            // taker (R4).
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                match ws
+                    .call::<Value>("perspective.subscribe", Value::Object(params))
+                    .await
+                {
+                    Ok(v) => {
+                        let subscribed = Subscribed {
+                            subscription_id: v
+                                .get("subscriptionId")
+                                .and_then(Value::as_str)
+                                .unwrap_or(&subscription_id)
+                                .to_string(),
+                            result: v.get("result").cloned().unwrap_or(Value::Null),
+                            revision: v.get("revision").and_then(Value::as_u64).unwrap_or(0),
+                        };
+                        let sent = done_tx.send(Ok(subscribed));
+                        #[cfg(test)]
+                        ws.test_park("open:reply-queued").await;
+                        if sent.is_err() {
+                            // Open cancelled mid-call — nobody will
+                            // hold the subscription we just made.
+                            let _ = dispose_query(&ws, &uuid, &subscription_id).await;
+                        }
+                    }
+                    Err(e) => {
+                        // A failed subscribe leaves no live query
+                        // nobody holds — dispose the minted id (TS
+                        // `#released`).
+                        let _ = dispose_query(&ws, &uuid, &subscription_id).await;
+                        let _ = done_tx.send(Err(e));
+                    }
+                }
+            });
+            done_rx
+                .await
+                .map_err(|_| anyhow!("perspective.subscribe lost its caller"))?
+        })
+    })
+}
+
+/// The results of one started live query: the first one, then each result that differs from
+/// the one before. A SPARQL live query yields its whole result (the rows, or the boolean of
+/// an `ASK`) after each change.
+pub struct LiveResults {
+    live: LiveQuery,
+    rx: broadcast::Receiver<Value>,
+    initial: Option<Value>,
+    last_fingerprint: String,
+    /// What of a result makes it differ from the one before.
+    fingerprint: fn(&Value) -> String,
+}
+
+impl LiveResults {
+    /// Open the live query. A failed open leaves nothing behind.
+    pub(crate) async fn start(
+        ws: Arc<WsRpcClient>,
+        uuid: &str,
+        open: OpenFn,
+        fingerprint: fn(&Value) -> String,
+    ) -> Result<Self> {
+        let live = LiveQuery::new(ws, uuid, open);
+        // Attach the receiver before `start`: updates drained out of the
+        // open's buffer emit on `results()` as start resolves, and a
+        // broadcast send reaches only receivers that already exist (F4).
+        let rx = live.results();
+        let initial = match live.start().await {
+            Ok(v) => v,
+            Err(e) => {
+                // A failed open must not leave the installed watch, the
+                // listener and the reconnect registration running (F5).
+                live.dispose().await;
+                return Err(e);
+            }
+        };
+        Ok(Self {
+            live,
+            rx,
+            last_fingerprint: fingerprint(&initial),
+            initial: Some(initial),
+            fingerprint,
+        })
+    }
+
+    /// The next distinct result: the initial one first, then every update.
+    /// `None` when the subscription ended (disposed or the socket closed for
+    /// good).
+    pub async fn next(&mut self) -> Option<Value> {
+        if let Some(initial) = self.initial.take() {
+            return Some(initial);
+        }
+        loop {
+            match self.rx.recv().await {
+                Ok(result) => {
+                    let fingerprint = (self.fingerprint)(&result);
+                    if fingerprint == self.last_fingerprint {
+                        continue;
+                    }
+                    self.last_fingerprint = fingerprint;
+                    return Some(result);
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    }
+
+    /// The current subscription id on the executor, if opened.
+    pub async fn id(&self) -> Option<String> {
+        self.live.id().await
+    }
+
+    /// Whether a re-open failed and the query is waiting to retry it.
+    pub async fn reopening(&self) -> bool {
+        self.live.reopening().await
+    }
+
+    /// End the subscription on the executor and stop the stream.
+    pub async fn dispose(&self) {
+        self.live.dispose().await;
+    }
+}
+
 /// One live query on the executor. Cheap to clone — clones share the query.
 pub struct LiveQuery {
     inner: Arc<Inner>,

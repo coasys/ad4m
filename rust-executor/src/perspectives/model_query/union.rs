@@ -59,12 +59,12 @@ use super::filtering::{compare_values, extract_sort_value};
 use super::projection::resolve_projections;
 use super::query::{execute_model_query_inner, select_ids, walk_order, with_walk};
 use super::relations::{choose, SUBJECT_CLASSES_KEY, SUBJECT_CLASS_KEY};
+use super::sparql_builder::LinkGuard;
 use super::types::{
     ModelQueryInput, ModelQueryResult, ModelShape, OrderDirection, ProjectionInput, Scope,
     ShapeResolver, WhereCondition,
 };
 use crate::perspectives::shacl_parser::class_name_of;
-use crate::perspectives::sparql_store::type_index::ALL_GRAPH;
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
 use crate::perspectives::subject_classes_of::indexed_class_iris_of;
 use anyhow::{anyhow, Error};
@@ -421,6 +421,9 @@ pub async fn execute_union_query_with_views(
     views: &HashMap<String, Arc<ModelShape>>,
 ) -> Result<ModelQueryResult, Error> {
     refuse_unanswerable(classes, query)?;
+    // The walk and the classification read the dataset of this query's guard.
+    let store = &store.viewing(LinkGuard::of(query).view());
+    let type_graph = LinkGuard::of(query).type_graph();
     // A walk is made once for the union, not once per class: every class
     // reads the same reached nodes, and their order is the walk's.
     let walked_query = with_walk(stop, store, query)?;
@@ -557,7 +560,7 @@ pub async fn execute_union_query_with_views(
     let mut classified: HashMap<String, Vec<String>> = if shared.is_empty() {
         HashMap::new()
     } else {
-        indexed_class_iris_of(store, ALL_GRAPH, resolver, &shared)
+        indexed_class_iris_of(store, type_graph, resolver, &shared)
     };
     let preferred = query.prefer_classes.as_deref().unwrap_or(&[]);
     let mut union: Vec<Member> = Vec::with_capacity(all_ids.len());
@@ -629,7 +632,7 @@ pub async fn execute_union_query_with_views(
     if !unclassified.is_empty() {
         classified.extend(indexed_class_iris_of(
             store,
-            ALL_GRAPH,
+            type_graph,
             resolver,
             &unclassified,
         ));

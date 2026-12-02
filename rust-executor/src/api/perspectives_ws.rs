@@ -671,8 +671,9 @@ async fn query_sparql(params: Value, ctx: Arc<RequestContext>) -> Result<Value, 
             // itself watches. Dropping the gate stops the eval too, so a
             // call given up on does not keep its evaluation running.
             let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
+            let viewer = perspective.local_viewer(ctx.session.acts_as_did());
             match perspective
-                .sparql_query_cancellable(gate.stop(), query)
+                .sparql_query_cancellable(gate.stop(), query, viewer)
                 .await
             {
                 Ok(json) => Ok(serde_json::to_value(json)?),
