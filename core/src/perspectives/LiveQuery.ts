@@ -1,5 +1,6 @@
 import { canonical, type Unsubscribe } from "../mirror/Entry";
 import type { PerspectiveClient } from "./PerspectiveClient";
+import type { SubscriptionEndedEvent } from "../generated/api/SubscriptionEndedEvent";
 
 /** Reply to `perspective.subscribe`. */
 export interface Subscribed {
@@ -148,10 +149,13 @@ export interface LiveQuery<T> {
     /** Call `listener` on each failed re-open and when a re-open succeeds
      *  after one failed. Returns a remover. */
     onStatus(listener: (status: LiveQueryStatus) => void): Unsubscribe
-    /** Subscribe again after the executor ended this subscription
+    /** Subscribe again after the executor ended the subscription
      *  (`subscription-ended`, status `ended`): a fresh subscription and a
-     *  fresh baseline. Handles that share the subscription share that restart.
-     *  A disposed handle does nothing. */
+     *  fresh baseline, for every handle that shares it. No automatic polling:
+     *  the owner decides when (e.g. once a paused grant resumes). Resolves when
+     *  the fresh first result is shown, rejects when the subscribe fails (the
+     *  query then stays ended). A disposed handle, or a query that is not
+     *  ended, does nothing. */
     resubscribe(): Promise<void>
     /** Release this handle: drop its listeners and reject its `first` if no
      *  result came. Calling it again does nothing. */
@@ -205,6 +209,8 @@ export class LiveSubscription {
     // The executor ended the subscription (`subscription-ended`): terminal until the owner
     // calls `resubscribe()`. No reconnect, retry or failed resync reopens it.
     #terminated = false
+    // The `resubscribe()` in flight: handles that share the subscription send one subscribe.
+    #resubscribing?: Promise<void>
     #listeners = new Set<(snapshot: Snapshot<any>) => void>()
     #statusListeners = new Set<(status: LiveQueryStatus) => void>()
     #resolveFirst!: (data: any) => void
@@ -251,13 +257,18 @@ export class LiveSubscription {
         return this.#changes
     }
 
+    /** The executor ended the subscription and no `resubscribe()` has succeeded since. */
+    get ended(): boolean {
+        return this.#terminated
+    }
+
     /** The raw result as the executor wrote it, while the query is `ready` and
-     *  live (not re-opening, not resyncing): what a one-shot read of the same query would
+     *  live (not ended, not re-opening, not resyncing): what a one-shot read of the same query would
      *  answer. `changes` counts the results the query has had. Shared, not copied:
      *  the caller must not change `result`. */
     liveResult(): { result: any; changes: number } | undefined {
         const { status, reopening } = this.#snapshot
-        return status === 'ready' && !reopening && !this.#disposed && !this.#buffer && !this.#replaying
+        return status === 'ready' && !reopening && !this.#disposed && !this.#terminated && !this.#buffer && !this.#replaying
             ? { result: this.#result, changes: this.#changes }
             : undefined
     }
@@ -286,24 +297,17 @@ export class LiveSubscription {
         return () => { this.#statusListeners.delete(listener) }
     }
 
-    /** Subscribe again after the executor ended this query's subscription
-     *  (`subscription-ended`, status `ended`): a fresh subscription and a
-     *  fresh baseline, no automatic polling — the owner decides when (e.g.
-     *  once a paused grant resumes). Resolves when the fresh first result is
-     *  shown (it reaches `getSnapshot`/`subscribe` listeners), rejects when the
-     *  subscribe fails; a disposed query does nothing. */
+    /** See {@link LiveQuery.resubscribe}. */
     resubscribe(): Promise<void> {
-        if (this.#disposed) return Promise.resolve()
-        // The owner asks for a subscription again: an ended query lives again, here only.
-        this.#terminated = false
-        return this.#start()
+        if (this.#disposed || !this.#terminated) return Promise.resolve()
+        return this.#resubscribing ??= this.#start().finally(() => { this.#resubscribing = undefined })
     }
 
     /** A `subscription-ended` event: it names this query's subscription, so the
      *  subscription is gone on the executor — the query holds no live id any
      *  more, tells its owner why, and waits for {@link resubscribe} (never
      *  re-opens on its own: a `not-authorized` retry would be refused). */
-    #ended(ended: { subscriptionIds: string[], perspectiveUuid: string, reason: string }) {
+    #ended(ended: SubscriptionEndedEvent) {
         if (ended.perspectiveUuid !== this.#uuid || !this.#id) return
         if (!ended.subscriptionIds.includes(this.#id)) return
         this.#id = undefined
@@ -357,6 +361,7 @@ export class LiveSubscription {
             return
         }
         this.#id = subscribed.subscriptionId
+        this.#terminated = false
         const recovered = this.#reopening
         this.#reopening = false
         this.#replace(subscribed.revision, subscribed.result)

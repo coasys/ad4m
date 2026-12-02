@@ -1395,13 +1395,14 @@ describe('BotClient', () => {
     });
 
     test('a reason goes with every call as meta.reason until it is cleared', async () => {
-        await ad4m.agent.status();
+        // `bot.list` is not mirrored: each of these calls goes on the socket.
+        await ad4m.bot.list();
         expect(lastRpcCall!.meta).toBeUndefined();
         ad4m.setReason('sort the inbox');
-        await ad4m.agent.status();
+        await ad4m.bot.list();
         expect(lastRpcCall!.meta).toEqual({ reason: 'sort the inbox' });
         ad4m.setReason(undefined);
-        await ad4m.agent.status();
+        await ad4m.bot.list();
         expect(lastRpcCall!.meta).toBeUndefined();
     });
 
