@@ -613,16 +613,26 @@ pub async fn generate_capability_token(request_id: String, code: String) -> Resu
             // The approving key session must still hold: a revocation that ended it ends
             // what it approved, and a request approved just before (or by a session ended
             // between the drop and the approval) mints nothing.
-            if let Some(approval) = approval {
-                if crate::agent::grants::Grants::global()
-                    .get(&approval.grant)
-                    .is_none()
-                {
-                    return Err("The session that approved this request has ended; the \
-                                request must be approved again"
-                        .to_string());
+            // The grant takes the binding of that live session: it holds the key check the
+            // session has now, which the copy the approval took does not.
+            let key = match approval {
+                Some(approval) => {
+                    let Some(approver) =
+                        crate::agent::grants::Grants::global().get(&approval.grant)
+                    else {
+                        return Err("The session that approved this request has ended; the \
+                                    request must be approved again"
+                            .to_string());
+                    };
+                    Some(
+                        approver
+                            .key
+                            .as_ref()
+                            .map_or_else(|| approval.key.clone(), |key| key.delegate()),
+                    )
                 }
-            }
+                None => None,
+            };
             let capabilities = match &auth.capabilities {
                 Some(approved) => {
                     let caps = grant_caps_for(target, approved);
@@ -645,7 +655,7 @@ pub async fn generate_capability_token(request_id: String, code: String) -> Resu
                 auth,
                 Some(request_id.clone()),
                 DEFAULT_TOKEN_VALID_PERIOD,
-                approval.map(|a| a.key.clone()),
+                key,
             )
         })
         .map_err(|e| e.to_string())?;
