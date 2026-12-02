@@ -2112,12 +2112,18 @@ pub(crate) mod tests {
         pub put_down: AtomicBool,
         /// A `claim_offer` call is recorded, then fails as unavailable.
         pub claim_down: AtomicBool,
+        /// A `claim_offer` call for one of these offer ids is recorded, then fails as unavailable.
+        pub claim_down_for: StdMutex<HashSet<String>>,
         /// The inbox messages it holds, with their address.
         pub inbox: StdMutex<Vec<(InboxAddress, InboxMessage)>>,
         /// The ids of the inbox messages acknowledged, in order.
         pub acks: StdMutex<Vec<String>>,
         /// Each inbox read's and acknowledgement's authentication.
         pub inbox_auths: StdMutex<Vec<InboxAuth>>,
+        /// The most messages an inbox read answers, when set (the store's page size).
+        pub inbox_page_limit: StdMutex<Option<usize>>,
+        /// The `after` of each inbox read, in order.
+        pub inbox_afters: StdMutex<Vec<u64>>,
         /// The claims made, with their offer id.
         pub claims: StdMutex<Vec<(String, Claim)>>,
         /// The private record it holds, with the receipt it signed for it.
@@ -2148,9 +2154,12 @@ pub(crate) mod tests {
                 puts: StdMutex::new(vec![]),
                 put_down: AtomicBool::new(false),
                 claim_down: AtomicBool::new(false),
+                claim_down_for: StdMutex::new(HashSet::new()),
                 inbox: StdMutex::new(vec![]),
                 acks: StdMutex::new(vec![]),
                 inbox_auths: StdMutex::new(vec![]),
+                inbox_page_limit: StdMutex::new(None),
+                inbox_afters: StdMutex::new(vec![]),
                 claims: StdMutex::new(vec![]),
                 record: StdMutex::new(None),
                 requests: StdMutex::new(vec![]),
@@ -2349,7 +2358,9 @@ pub(crate) mod tests {
                 .lock()
                 .unwrap()
                 .push((offer_id.to_string(), claim.clone()));
-            if self.claim_down.load(Ordering::SeqCst) {
+            if self.claim_down.load(Ordering::SeqCst)
+                || self.claim_down_for.lock().unwrap().contains(offer_id)
+            {
                 return Err(IdentityError::Unavailable("down".into()));
             }
             Ok(ClaimReceipt {
@@ -2385,17 +2396,21 @@ pub(crate) mod tests {
             address: &InboxAddress,
             auth: &InboxAuth,
             _: u8,
+            after: u64,
         ) -> Result<Vec<InboxMessage>, IdentityError> {
             // Answers after a yield, as a store over the network does: reads at once interleave.
             tokio::task::yield_now().await;
             self.inbox_auths.lock().unwrap().push(auth.clone());
+            self.inbox_afters.lock().unwrap().push(after);
+            let page = self.inbox_page_limit.lock().unwrap().unwrap_or(usize::MAX);
             Ok(self
                 .inbox
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|(at, _)| at == address)
+                .filter(|(at, m)| at == address && m.seq > after)
                 .map(|(_, m)| m.clone())
+                .take(page)
                 .collect())
         }
         async fn inbox_ack(

@@ -460,14 +460,14 @@ fn insert_key(
     if replay == Replay::Full && state.key_id_of(&key.sign).is_some() {
         return Err(FoldError::DuplicateKey(key.sign.clone()));
     }
-    // An enc key is one standing key's: a record is wrapped to it, so when one of two standing
-    // keys that shared it is revoked, the other's wrap would still open the next version. A key
-    // that has ended (revoked or unlinked) may pass its enc on: reusing it needs its secret, so
-    // the new key has the same holder (a computer linked again after an unlink).
+    // An enc key belongs to one key of the log, for good: a record is wrapped to it, and whoever
+    // held an ended key (revoked, or unlinked) may still hold its secret, so a new key with that
+    // enc would open every later version for them. A device linked again gets a new enc.
     if replay == Replay::Full
-        && state.keys.values().any(|r| {
-            r.revoked.is_none() && r.unlinked.is_none() && r.enc.as_ref() == Some(&key.enc)
-        })
+        && state
+            .keys
+            .values()
+            .any(|r| r.enc.as_ref() == Some(&key.enc))
     {
         return Err(FoldError::DuplicateKey(key.enc.clone()));
     }

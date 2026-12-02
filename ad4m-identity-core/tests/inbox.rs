@@ -192,7 +192,7 @@ fn debug_output_never_shows_a_master_secret() {
         panic!("a master payload");
     };
     assert!(!format!("{p:?}").contains(secret.as_str()));
-    assert!(!format!("{:?}", p.body).contains(secret.as_str()));
+    assert!(!format!("{secret:?}").contains(secret.as_str()));
     // On the wire it is the plain base58btc text, as before.
     let wire = serde_json::to_value(&p.body).unwrap();
     assert_eq!(wire["secret"], secret.as_str());
