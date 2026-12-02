@@ -355,11 +355,12 @@ export class PerspectiveClient {
      * retries on parse failure), so it can legitimately take minutes on slower
      * or CPU-only models, so it defaults to {@link LONG_TIMEOUT_MS}.
      *
-     * `existingScope` and `mintScope` match the AutoProcessor semantics:
+     * `existingScope` and `mintScopes` match the AutoProcessor semantics:
      * `existingScope` constrains the dedup lookup to instances under a
-     * subtree; `mintScope` links every FRESHLY-created base as a child of
-     * `mintScope.id` via its predicate (upserts of pre-existing instances
-     * are NOT re-parented — same rule as the watcher).
+     * subtree; `mintScopes` links every FRESHLY-created base from each
+     * scope's `id` via its predicate, in the same commit as the record
+     * (upserts of pre-existing instances are NOT re-parented — same rule
+     * as the watcher).
      */
     async runInterpretation(
         uuid: string,
@@ -367,14 +368,14 @@ export class PerspectiveClient {
         basePrefix: string,
         classes?: string[],
         existingScope?: RawScope,
-        mintScope?: RawScope,
+        mintScopes?: RawScope[],
         observe?: RunInterpretationObserveOptions,
         options?: CallOptions,
     ): Promise<string[]> {
         return this.#wrote(uuid, this.#apiClient.call(
             'perspective.runInterpretation',
             {
-                uuid, transcript, basePrefix, classes, existingScope, mintScope,
+                uuid, transcript, basePrefix, classes, existingScope, mintScopes,
                 observationId: observe?.observationId,
                 emitDebugEvents: observe?.emitDebugEvents,
             },

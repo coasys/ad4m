@@ -313,7 +313,7 @@ pub(crate) async fn accept_interpretation(
 /// Reject the overlay's suggestion(s) on `base`. `property = Some(p)` drops just
 /// that suggestion. `property = None` rejects the whole base: a `create` overlay
 /// deletes the suggested instance outright — including any inbound links (e.g.
-/// an AutoProcessor `mint_scope` parent link) that would otherwise dangle after
+/// an AutoProcessor `mint_scopes` parent link) that would otherwise dangle after
 /// the base is gone; an `update` overlay is removed while the real
 /// (pre-inference) value is left untouched.
 pub(crate) async fn reject_interpretation(
@@ -342,7 +342,7 @@ pub(crate) async fn reject_interpretation(
     // Whole-base reject.
     if kind == "create" {
         // The LLM authored the whole instance — discard it, its overlay, AND
-        // every inbound link that points at it (e.g. the `mint_scope` parent
+        // every inbound link that points at it (e.g. the `mint_scopes` parent
         // link an AutoProcessor writes). Without the inbound sweep, a
         // parent-scope UI querying "children of X" would keep seeing a link
         // to a base whose scalars have all been deleted (CodeRabbit #881
@@ -565,7 +565,7 @@ mod tests {
     /// before comparing to `"create"`, or it silently takes the update
     /// branch and leaves the LLM-authored instance orphaned — CodeRabbit
     /// #881 review. Also verifies inbound-link sweep so an AutoProcessor
-    /// `mint_scope` parent link doesn't dangle after the base is gone.
+    /// `mint_scopes` parent link doesn't dangle after the base is gone.
     #[tokio::test]
     async fn reject_create_normalises_literal_kind_and_sweeps_inbound_links() {
         let (mut p, _s, ctx) = setup_perspective_no_llm(&[]).await;
@@ -597,7 +597,7 @@ mod tests {
             &ctx,
         )
         .await;
-        // Simulate an inbound `mint_scope` parent link the auto-processor
+        // Simulate an inbound `mint_scopes` parent link the auto-processor
         // would have written.
         let parent = "soa://project/lit";
         let contains_pred = "soa://contains";
