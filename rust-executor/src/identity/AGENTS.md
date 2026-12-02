@@ -549,8 +549,8 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
 
 - A message is sealed to the device's `enc` key in the log. On a server that is the X25519
   form of its wallet key: only `WalletBackend::open_sealed` opens it (the secret and its X25519
-  form stay in that call), and every opened payload (`Opened`) wipes its secret (an offer's
-  `s`) on drop. On a desktop (the custody channel) it is the custody service's own X25519
+  form stay in that call), and every opened payload (`Opened`) wipes its secret on drop (a
+  `MasterSecret` wipes itself; `Opened` zeroes an offer's `s`). On a desktop (the custody channel) it is the custody service's own X25519
   key, which the executor never holds: it opens no joined message there. A pre-join message
   is always sealed to the wallet's key (the device string's `enc`); a master key found there
   is opened, wiped and dropped. A locked wallet opens nothing and deletes nothing. The custody

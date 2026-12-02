@@ -209,12 +209,10 @@ impl MasterSigner for KeySigner {
         let body = InboxBody::Master {
             did: did.to_string(),
             index: self.index,
-            secret: bs58::encode(secret.as_ref()).into_string(),
+            secret: bs58::encode(secret.as_ref()).into_string().into(),
         };
-        let mut payload = sign_payload(to.to_string(), body, sent_at, by, self)?;
-        let sealed = seal(to_enc, address, &payload, &mut RandomRng(random));
-        payload.body.wipe();
-        sealed
+        let payload = sign_payload(to.to_string(), body, sent_at, by, self)?;
+        seal(to_enc, address, &payload, &mut RandomRng(random))
     }
 }
 
