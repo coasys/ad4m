@@ -14,7 +14,8 @@ export type RecordReceipt = { scid: string, version: number,
  */
 envelope: string, seq: number, 
 /**
- * The store's clock when it accepted the write, unix seconds.
+ * The store's clock when it accepted the write, in seconds: a reader refuses a writer
+ * revoked with a `since` at or before it.
  */
 time: number, 
 /**
