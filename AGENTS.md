@@ -8,26 +8,30 @@ before you work there.
 
 ## Package map
 
-| Path | Start at |
-|---|---|
-| `rust-executor/` | `rust-executor/AGENTS.md` (the runtime; the biggest package) |
-| `cli/`, `rust-client/` | `ad4m` CLI binary; Rust client for the executor's WS RPC |
-| `ad4m-hash-chain/`, `ad4m-identity-core/`, `ad4m-identity-client/` | their own `AGENTS.md` (`did:scid:coasys:1`: chain, key log, master-key side) |
-| `ad4m-keyring/` | `ad4m-keyring/AGENTS.md` (symmetric keys for data at rest and room keys) |
-| `identity-store/` | `identity-store/AGENTS.md` (shared store of key logs) |
-| `core/` | TS SDK `@coasys/ad4m` (`Ad4mClient`, generated RPC contracts); its client data mirror: `core/src/mirror/AGENTS.md` |
-| `connect/` | `@coasys/ad4m-connect`, browser/Node connection helper |
-| `bootstrap-languages/` | `bootstrap-languages/AGENTS.md` (system Languages) |
-| `link-server/` | `link-server/AGENTS.md` (self-hosted link server) |
-| `ad4m-ldk/` | Language Development Kit (Rust + JS crates) |
-| `ad4m-hooks/`, `hooks/` | React/Vue hooks for the SDK |
-| `ui/` | Launcher UI (Tauri) |
-| `dapp/` | Web dapp bundled into the executor; builds against the **published** `@coasys/ad4m`, so SDK changes reach it only after a release |
-| `tests/js/` | `tests/js/AGENTS.md` (integration suites) |
-| `test-runner/` | Language test harness |
-| `docs-src/` | Docs site and language interface specs (`language-interface-spec.md`, `host-contract.md`) |
-| `mental-models/` | `mental-models/README.md` (the mental models of this code base: a tree of short pages, one concept each, from ADAM down to links into the code) |
-| `planning/` | Dated design specs |
+| Path | What | Language |
+|---|---|---|
+| `rust-executor/` | The AD4M runtime: WS RPC server, perspectives/graph store, languages runtime (Deno), Holochain conductor, AI service, MCP server. **Start at `rust-executor/AGENTS.md`.** | Rust |
+| `cli/` | `ad4m` CLI binary; wraps `rust-executor` (`ad4m-executor` subcommand) and `rust-client` | Rust |
+| `rust-client/` | Rust client for the executor's WS RPC | Rust |
+| `ad4m-hash-chain/` | Generic linear hash chain of signed JSON entries (entry hash, `eddsa-jcs-2022` proofs, fold/import, fork detection, `ChainStore` with memory/SQLite adapters; native + WASM). Under the key log. See `ad4m-hash-chain/AGENTS.md` | Rust |
+| `ad4m-identity-core/` | The `did:scid:coasys:1` identity core: the key log as a chain type on `ad4m-hash-chain` (`Event`, `KelPolicy`, `fold`, `KeyState`), the DID document (`did_document`), signing domains, proof of work, event builders (`build`), device linking (`link`), the device inbox (`inbox`, HPKE seals), the private details record (`record`), the request box (`requests`), the 12 words (`words`), the new device's link steps (`device`), WASM exports (`wasm`). Spec `docs-src/identity/did-scid-coasys-1.md`. See `ad4m-identity-core/AGENTS.md` | Rust |
+| `ad4m-identity-client/` | The master-key side of `did:scid:coasys:1` for apps: `Vault` (`MemoryVault` behind `test-vault`), `MasterSigner`, `ViaExecutor` (the executor's `identity.*` calls over any `ExecutorRpc`; feature `ws` for `ad4m-client`), flows `create`, `link`, `revoke`, `rotate`, `restore` (from the 12 words), master-key custody and the request box. Builds for wasm32. See `ad4m-identity-client/AGENTS.md` | Rust |
+| `ad4m-keyring/` | Symmetric keys for data at rest and room keys: `SecretKey` (zeroed before it is freed), `VersionedKey` (versions only grow, old ones readable until retired), `wrap`/`unwrap` under another key with a `WrapContext` as associated data (XChaCha20-Poly1305, random nonce), `hkdf_subkey`, and the room-key X25519 seal, byte for byte the server link language's `sealToDid` (shared vectors in `vectors/room-key-seal.json`). No executor dependency; builds for wasm32. See `ad4m-keyring/AGENTS.md` | Rust |
+| `identity-store/` | The shared store of key logs: `identity-store` binary (axum, SQLite on `ad4m-hash-chain`'s `SqliteChainStore`), signed heads, the key index, signed requests, agent records, offers and claims (an `add` spends a claim: the claim check), the device inbox, the private details record and the request box (ciphertext only). Its log and head reads are the public did:scid host profile (any origin, cached). Reached by executors only through the agent language. See `identity-store/AGENTS.md` | Rust |
+| `core/` | TypeScript SDK (`@coasys/ad4m`): `Ad4mClient`, types, model/SHACL decorators, generated RPC contracts (`src/generated/api/RpcMethods.ts`). Its client data mirror: `core/src/mirror/AGENTS.md` | TS |
+| `connect-lib/` | `@coasys/connect`: the app's side of Coasys Connect on the web. `getAd4mConnect` opens the Connect frame on the auth domain, checks its answer (origin, `state`), redeems the one-time code with a PKCE verifier (`user.redeemCode`), keeps the token in memory, renews through the frame. Replaces `@coasys/ad4m-connect`. See `connect-lib/AGENTS.md` | TS |
+| `identity-wasm/` | `@coasys/identity-wasm`: `ad4m-identity-core`'s `wasm` exports built for `web` (ES module, `init()`, types) for the Connect frame: key log replay, the new device's link steps, the private record, the bytes to sign. It never holds an Ed25519 key. Build: `pnpm --filter @coasys/identity-wasm build` (needs the locked wasm-bindgen CLI). See `identity-wasm/AGENTS.md` | Rust/TS |
+| `bootstrap-languages/` | The system Languages (agent, perspective-diff-sync, etc.) bundled into the executor. See `bootstrap-languages/AGENTS.md` | TS/Rust |
+| `link-server/` | Self-hosted link-persistence server behind the server link language. See `link-server/AGENTS.md` | TS |
+| `ad4m-ldk/` | ALDK = AD4M Language Development Kit (Rust + JS crates for writing Languages) | Rust/TS |
+| `ad4m-hooks/`, `hooks/` | React/Vue hooks for the SDK | TS |
+| `ui/` | Launcher UI (Tauri) | TS/Rust |
+| `dapp/` | Web dapp bundled into the executor (`dapp_server.rs`). Builds against the **published** `@coasys/ad4m` from npm, not `core/`: SDK changes reach it only after a release | TS |
+| `tests/js/` | Integration test suites run against a built `ad4m-executor` binary. See `tests/js/AGENTS.md` | TS |
+| `test-runner/` | Language test harness | TS |
+| `docs-src/` | Docs site sources + language interface specs (`language-interface-spec.md`, `host-contract.md`) | MD |
+| `mental-models/` | The mental models of this code base: a tree of short pages, one concept each, from ADAM down to links into the code. See `mental-models/README.md` | MD |
+| `planning/` | Dated design + refactoring specs. Current: `rust-executor-refactoring-spec-2026-09-04.md` | MD |
 
 There is no `executor/` package any more: ignore references to it in older docs.
 
@@ -74,9 +78,12 @@ There is no `executor/` package any more: ignore references to it in older docs.
   (in a conflict too): rerun the generator.
 - **Events are typed and opt-in.** Every pushed event has a name in
   `events_ws::events` and a payload type in `event_specs()` (generates
-  `Events.ts`). A socket gets no event until it sends `events.watch` naming it,
-  so a raw-WebSocket test client must send the watch and wait for its reply
-  before it triggers the event (see `tests/js/helpers/sfu/events.ts`).
+  `Events.ts`); SDK code listens with `ApiClient.on(name, handler)`. A socket
+  gets no event until it sends `events.watch` naming it, so a raw-WebSocket test
+  client must send the watch and wait for its reply before it triggers the
+  event (see `tests/js/helpers/sfu/events.ts`).
+- `connect-lib/` tests (vitest + happy-dom) fail under Node 26 (`localStorage.clear`
+  undefined); run them under Node 24.
 - **Tests wait for a signal, never for time.** No fixed sleep before an
   assertion or before the action a test triggers. Wait for an event, a callback
   or the reply of the call that set the state up (a subscribe reply works: the
@@ -110,7 +117,6 @@ There is no `executor/` package any more: ignore references to it in older docs.
   holds, in a PR of its own when the split is large.
 - **Commit only the change.** No review-reply notes, scratch files, logs or
   local planning files. Design docs go to `planning/` (rule above).
-- `connect/` tests (vitest + happy-dom) fail under Node 26; use Node 24.
 - Run `cargo fmt --all` (and push) from the worktree's own top level. In the
   main checkout it exits 0 and changes nothing in a linked worktree, so CI
   fails `fmt --check`.
@@ -136,3 +142,4 @@ There is no `executor/` package any more: ignore references to it in older docs.
 - Holochain DHT, `GetStrategy`, K2 spaces: `rust-executor/src/holochain_service/AGENTS.md`
 - `@coasys/ad4m-ldk` path in `esbuild.ts`: `bootstrap-languages/AGENTS.md`
 - Link languages (`link-server/`, `bootstrap-languages/server-link-language/`): their own `AGENTS.md`
+- Coasys Connect on the web (`connect-lib/`, `identity-wasm/`): their own `AGENTS.md`

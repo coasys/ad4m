@@ -231,6 +231,8 @@ pub struct IdentityService {
     /// executor's own loopback origins — and none on a network listener without
     /// `public_origins` (`Audiences::None`).
     pub audiences: super::key_login::Audiences,
+    /// Web login: the open codes and the app registry.
+    pub connect: super::connect::Connect,
     /// The identity the last `agent-status-changed` of the main agent carried (`None`: none
     /// published yet; `Some(None)`: published with no identity). Held while a status is
     /// computed and published, so the events go out in the order of the states they show.
@@ -1093,6 +1095,7 @@ mod tests {
             challenges: Default::default(),
             inbox: Default::default(),
             audiences: Default::default(),
+            connect: Default::default(),
             store_keys_source: crate::identity::StoreSource::Config,
             main_identity: Default::default(),
         }
@@ -1152,6 +1155,7 @@ mod tests {
             audiences: Default::default(),
             store_keys_source: crate::identity::StoreSource::Config,
             inbox: Default::default(),
+            connect: Default::default(),
             main_identity: Default::default(),
         });
         assert!(slot.set(service.clone()).is_ok());
@@ -1212,6 +1216,7 @@ mod tests {
             challenges: Default::default(),
             inbox: Default::default(),
             audiences: Default::default(),
+            connect: Default::default(),
             store_keys_source: crate::identity::StoreSource::Config,
             main_identity: Default::default(),
         };
@@ -1262,6 +1267,7 @@ mod tests {
                 challenges: Default::default(),
                 inbox: Default::default(),
                 audiences: Default::default(),
+                connect: Default::default(),
                 store_keys_source: crate::identity::StoreSource::Config,
                 main_identity: Default::default(),
             }
@@ -1320,6 +1326,7 @@ mod tests {
                 challenges: Default::default(),
                 inbox: Default::default(),
                 audiences: Default::default(),
+                connect: Default::default(),
                 store_keys_source,
                 main_identity: Default::default(),
             }
@@ -1669,6 +1676,7 @@ mod tests {
             challenges: Default::default(),
             inbox: Default::default(),
             audiences: Default::default(),
+            connect: Default::default(),
             store_keys_source: crate::identity::StoreSource::Config,
             main_identity: Default::default(),
         };
@@ -1780,6 +1788,7 @@ mod tests {
             challenges: Default::default(),
             inbox: Default::default(),
             audiences: Default::default(),
+            connect: Default::default(),
             store_keys_source: crate::identity::StoreSource::Config,
             main_identity: Default::default(),
         }
@@ -2022,6 +2031,7 @@ mod tests {
             challenges: Default::default(),
             inbox: Default::default(),
             audiences: Default::default(),
+            connect: Default::default(),
             store_keys_source: crate::identity::StoreSource::Config,
             main_identity: Default::default(),
         };
