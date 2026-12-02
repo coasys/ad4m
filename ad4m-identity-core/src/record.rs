@@ -9,8 +9,8 @@
 //! for every version; the record key is sealed with HPKE to the `enc` key of every valid device
 //! key of the log without the bot mark, and to the recovery key the words derive, when the
 //! record has one ([`seal_record`]). A writer reads the `enc` keys from the log, so it wraps to
-//! every device even with no copy of the old record, and a revoked or removed device cannot
-//! read a later version.
+//! every device even with no copy of the old record. A later version is not sealed to a device
+//! key the log has revoked. It is still sealed to the recovery key when one counts.
 //!
 //! The writer signs the whole envelope ([`envelope_signing_bytes`], domain
 //! `coasys:private-record`) with its device key, or with the current master key for a
