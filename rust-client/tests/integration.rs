@@ -88,7 +88,7 @@ async fn wait_until(secs: u64, what: &str, mut cond: impl FnMut() -> bool) {
 
 /// The test class: one required single-valued `title`, one optional
 /// `xsd://boolean` `done`, one `hasMany` collection `tags` — the smallest
-/// shape `perspective.addSdna` accepts that can prove a collection edit
+/// shape `perspective.registerShapes` accepts that can prove a collection edit
 /// rides the collection RPCs, modelled on the hardwired
 /// `flow_instance.json`.
 const NOTE_SDNA: &str = r#"{
@@ -167,13 +167,10 @@ async fn model_batch_subscription_reconnect_and_flow() {
     client
         .ws()
         .call::<Value>(
-            "perspective.addSdna",
+            "perspective.registerShapes",
             json!({
                 "uuid": uuid,
-                "name": "IntegrationNote",
-                "sdnaCode": "",
-                "sdnaType": "subject_class",
-                "shaclJson": NOTE_SDNA,
+                "shapes": [serde_json::from_str::<Value>(NOTE_SDNA).unwrap()],
             }),
         )
         .await
@@ -188,7 +185,7 @@ async fn model_batch_subscription_reconnect_and_flow() {
         )
         .await
         .unwrap();
-    let got = model.get(&created.base_uri, None).await.unwrap().unwrap();
+    let got = model.get(&created, None).await.unwrap().unwrap();
     assert_eq!(got["title"], json!("first"));
     // Declared `xsd://boolean`: a stored `false` hydrates as a bool, not "false".
     assert_eq!(got["done"], json!(false));
@@ -215,30 +212,29 @@ async fn model_batch_subscription_reconnect_and_flow() {
 
     // ── update + dirty save ──────────────────────────────────────────────
     model
-        .update(&created.base_uri, props(&[("done", json!(true))]), None)
+        .update(&created, props(&[("done", json!(true))]), None)
         .await
         .unwrap();
     let updated = next_result(&mut sub, "update").await;
     let row = updated
         .instances
         .iter()
-        .find(|i| i["id"] == json!(created.base_uri))
+        .find(|i| i["id"] == json!(created))
         .unwrap();
     // The `true` round trip comes back as a bool too — both polarities of
     // the declared boolean property stay typed end to end.
     assert_eq!(row["done"], json!(true));
     assert!(row["done"].is_boolean());
 
-    // ── dirty save on a collection (R6): `instanceUpdate` refuses
+    // ── dirty save on a collection (R6): an update's `set` refuses
     // collections (`CollectionNotSettable`), so `Instance::save` diffs the
-    // array against the snapshot and goes through the item-level
-    // collection RPCs — proven by the writes landing at all. ────────────
-    let row = model.get(&created.base_uri, None).await.unwrap().unwrap();
-    let mut inst = model.instance(created.base_uri.clone(), row.as_object().unwrap().clone());
+    // array against the snapshot and sends item edits (`add`/`remove`) — proven by the writes landing at all. ────────────
+    let row = model.get(&created, None).await.unwrap().unwrap();
+    let mut inst = model.instance(created.clone(), row.as_object().unwrap().clone());
     inst.set("title", json!("first-edited"));
     inst.set("tags", json!(["tag://a", "tag://b"]));
     inst.save(None).await.unwrap();
-    let row = model.get(&created.base_uri, None).await.unwrap().unwrap();
+    let row = model.get(&created, None).await.unwrap().unwrap();
     assert_eq!(row["title"], json!("first-edited"));
     let mut tags: Vec<String> = row["tags"]
         .as_array()
@@ -250,17 +246,17 @@ async fn model_batch_subscription_reconnect_and_flow() {
     assert_eq!(tags, ["tag://a", "tag://b"]);
 
     // A pure reorder is not even dirty — a collection is a set, so this
-    // save is a no-op, not a rejected `instanceUpdate`.
-    let mut inst = model.instance(created.base_uri.clone(), row.as_object().unwrap().clone());
+    // save is a no-op, not a rejected update.
+    let mut inst = model.instance(created.clone(), row.as_object().unwrap().clone());
     inst.set("tags", json!(["tag://b", "tag://a"]));
     assert!(!inst.is_dirty());
     inst.save(None).await.unwrap();
 
     // Removal diffs item by item too: `tag://a` leaves the collection.
-    let mut inst = model.instance(created.base_uri.clone(), row.as_object().unwrap().clone());
+    let mut inst = model.instance(created.clone(), row.as_object().unwrap().clone());
     inst.set("tags", json!(["tag://b"]));
     inst.save(None).await.unwrap();
-    let row = model.get(&created.base_uri, None).await.unwrap().unwrap();
+    let row = model.get(&created, None).await.unwrap().unwrap();
     assert_eq!(row["tags"], json!(["tag://b"]));
 
     // ── batch: two collection saves into one batch commit the LAST saved
@@ -275,21 +271,21 @@ async fn model_batch_subscription_reconnect_and_flow() {
         tags.sort();
         tags
     };
-    let mut inst = model.instance(created.base_uri.clone(), row.as_object().unwrap().clone());
+    let mut inst = model.instance(created.clone(), row.as_object().unwrap().clone());
     inst.set("tags", json!([]));
     inst.save(None).await.unwrap();
-    let row = model.get(&created.base_uri, None).await.unwrap().unwrap();
+    let row = model.get(&created, None).await.unwrap().unwrap();
     assert!(tags_of(&row).is_empty(), "start: no tags, got {row}");
 
     // [] -> save [a] into B -> save [] into B -> commit B -> []
     let batch = model.batch().await.unwrap();
-    let mut inst = model.instance(created.base_uri.clone(), row.as_object().unwrap().clone());
+    let mut inst = model.instance(created.clone(), row.as_object().unwrap().clone());
     inst.set("tags", json!(["tag://a"]));
     inst.save(Some(batch.id().to_string())).await.unwrap();
     inst.set("tags", json!([]));
     inst.save(Some(batch.id().to_string())).await.unwrap();
     batch.commit().await.unwrap();
-    let row = model.get(&created.base_uri, None).await.unwrap().unwrap();
+    let row = model.get(&created, None).await.unwrap().unwrap();
     assert!(
         tags_of(&row).is_empty(),
         "add then remove in one batch must commit [], got {:?}",
@@ -297,19 +293,19 @@ async fn model_batch_subscription_reconnect_and_flow() {
     );
 
     // [a] committed -> save [] into B -> save [a] into B -> commit B -> [a]
-    let mut inst = model.instance(created.base_uri.clone(), row.as_object().unwrap().clone());
+    let mut inst = model.instance(created.clone(), row.as_object().unwrap().clone());
     inst.set("tags", json!(["tag://a"]));
     inst.save(None).await.unwrap();
-    let row = model.get(&created.base_uri, None).await.unwrap().unwrap();
+    let row = model.get(&created, None).await.unwrap().unwrap();
     assert_eq!(tags_of(&row), ["tag://a"]);
     let batch = model.batch().await.unwrap();
-    let mut inst = model.instance(created.base_uri.clone(), row.as_object().unwrap().clone());
+    let mut inst = model.instance(created.clone(), row.as_object().unwrap().clone());
     inst.set("tags", json!([]));
     inst.save(Some(batch.id().to_string())).await.unwrap();
     inst.set("tags", json!(["tag://a"]));
     inst.save(Some(batch.id().to_string())).await.unwrap();
     batch.commit().await.unwrap();
-    let row = model.get(&created.base_uri, None).await.unwrap().unwrap();
+    let row = model.get(&created, None).await.unwrap().unwrap();
     assert_eq!(
         tags_of(&row),
         ["tag://a"],
@@ -336,10 +332,11 @@ async fn model_batch_subscription_reconnect_and_flow() {
     assert_eq!(after.len(), 3);
     let _ = next_result(&mut sub, "commit").await;
 
-    // ── batch: a failed write is not rolled back per call. The caller
-    // discards the whole batch: the good write staged before it never
-    // lands, and a second discard of the same batch is refused (`false`
-    // from the executor, an error here). ──────────────────────────────────
+    // ── batch: a failed `perspective.mutate` stages nothing in the caller's
+    // batch (it works in a private fork), so the batch still holds the good
+    // write an earlier call staged. Discarding the batch drops that write: it
+    // never lands, and a second discard of the same batch is refused (`false`
+    // from the executor, an error here). ───────────────────────────────────
     let batch = model.batch().await.unwrap();
     let in_batch = || CreateOptions {
         batch_id: Some(batch.id().to_string()),
@@ -349,9 +346,9 @@ async fn model_batch_subscription_reconnect_and_flow() {
         .create(props(&[("title", json!("staged"))]), in_batch())
         .await
         .unwrap();
-    // `title` is required: this write fails inside the batch.
+    // `nope` is not a property of the class: the shape refuses this write.
     assert!(model
-        .create(props(&[("done", json!(true))]), in_batch())
+        .create(props(&[("nope", json!(1))]), in_batch())
         .await
         .is_err());
     batch.discard().await.unwrap();
