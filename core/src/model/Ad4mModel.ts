@@ -1,5 +1,6 @@
 import { PerspectiveProxy } from "../perspectives/PerspectiveProxy";
 import { CallOptions } from "../apiClient";
+import { Literal } from "../Literal";
 import { makeRandomId } from "./util";
 import { getPropertiesMetadata, getRelationsMetadata, setPropertyRegistryEntry, setRelationRegistryEntry, Model } from "./decorators";
 import type { PropertyOptions, PropertyMetadataEntry, RelationMetadataEntry } from "./decorators";
@@ -1899,6 +1900,15 @@ export class Ad4mModel {
     return (Array.isArray(members) ? members : [members]).map((v) => this.resolveRelationId(v));
   }
 
+  /**
+   * A property array as the executor stores it. A raw array on a string scalar
+   * is refused (`ArrayForScalar`); a `literal:json:` IRI is a safe IRI, so it
+   * is stored unchanged and the read path parses it back into the array.
+   */
+  private jsonPropertyValue(value: unknown): string {
+    return Literal.from(value).toUrl();
+  }
+
   /** The create op of this instance: every property with a value and every relation with members. */
   private createOp(parent?: ParentRef): MutateOp {
     const ctor = this.constructor as typeof Ad4mModel;
@@ -1927,19 +1937,16 @@ export class Ad4mModel {
       // property or a flag (the executor writes the flags itself).
       const propMeta = metadata.properties[key];
       if (!propMeta || propMeta.readOnly || propMeta.flag) continue;
-      if (Array.isArray(value)) {
-        console.warn(`Property "${key}" holds an array and is not a relation, skipping`);
-        continue;
-      }
-      values[key] = value;
+      values[key] = Array.isArray(value) ? this.jsonPropertyValue(value) : value;
     }
     return { op: "create", class: this.mutateClass(), id: this._baseExpression, values, ...(parent && { parent }) };
   }
 
   /**
    * The update op of the fields changed since the snapshot, or `undefined`
-   * when none is. A property set to `null` or `""` is cleared; an array sets
-   * a relation's members; a `{ action, value }` envelope adds, removes or sets.
+   * when none is. A property set to `null` or `""` is cleared; a property
+   * array is one `literal:json:` value; an array sets a relation's members;
+   * a `{ action, value }` envelope adds, removes or sets.
    */
   private updateOp(): MutateOp | undefined {
     const metadata = (this.constructor as typeof Ad4mModel).getModelMetadata();
@@ -1968,11 +1975,7 @@ export class Ad4mModel {
       const propMeta = metadata.properties[key];
       // Flags are immutable after creation.
       if (!propMeta || propMeta.flag) continue;
-      if (Array.isArray(value)) {
-        console.warn(`Property "${key}" holds an array and is not a relation, skipping`);
-        continue;
-      }
-      set[key] = value === "" ? null : value;
+      set[key] = Array.isArray(value) ? this.jsonPropertyValue(value) : value === "" ? null : value;
     }
     const changes = Object.fromEntries(
       Object.entries({ set, add, remove }).filter(([, change]) => Object.keys(change).length > 0),

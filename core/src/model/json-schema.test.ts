@@ -167,17 +167,17 @@ describe("fromJSONSchema: array of objects", () => {
     expect(meta.properties.tags).toBeUndefined();
   });
 
-  it("writes the whole array as one JSON literal and reads it back", async () => {
+  it("writes the whole array as one JSON literal and reads it back", () => {
     const Cls = build("ExpenseC");
     const split = [
       { did: "did:key:a", share: 2 },
       { did: "did:key:b", share: 1 },
     ];
-    const writes = await (
-      new Cls(undefined, "expense://e1") as any
-    ).planProperty("split", split);
-    expect(writes).toHaveLength(1);
-    const value = writes[0].parameters[0].value;
+    // dev's mutate path has no planProperty. createOp hands the executor a
+    // literal:json IRI; a raw array is ArrayForScalar on a string scalar.
+    const expense = new Cls(undefined, "expense://e1");
+    expense.split = split;
+    const value = (expense as any).createOp().values.split;
     expect(value).toMatch(/^literal:json:/);
     expect(value).not.toContain("object%20Object");
     expect(Literal.fromUrl(value).get()).toEqual(split);
