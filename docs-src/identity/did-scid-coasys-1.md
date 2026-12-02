@@ -163,10 +163,10 @@ rule. Each rule names the error that the reference implementation returns
   device key, revoked or not (`DuplicateKey`).
 - **K9** Key types: every `sign` and `master` is an Ed25519 signing multikey, every `enc` an
   X25519 multikey that is not a small-order point (`UnsupportedKeyType`). A full check also
-  refuses an `enc` that a standing key of the log already holds (`DuplicateKey`), so revoking
-  one device never leaves its `enc` wrapped through another. A key that has ended (revoked or
-  unlinked) may pass its `enc` to a new key: reusing it needs its secret, so the holder is the
-  same, as when a computer is linked again after an unlink. A log that already shares an
+  refuses an `enc` that any key of the log has held, standing or ended (`DuplicateKey`). Whoever
+  held an ended key may still hold its X25519 secret, so a new reader with that `enc` would let
+  them open every later record. A device that is linked again (a custody service included)
+  makes a new X25519 key for the new link. A log that already shares an
   `enc` between keys replays as stored; its owner revokes every sharing key and links new
   devices before the next record, because a record write is refused while a standing reader's
   `enc` is shared.
@@ -678,8 +678,8 @@ and unencrypted; every receiver checks the inner signature against its own copy 
 DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD. A sealed text is
 `base64url(enc ‖ ciphertext)` without padding (32-byte encapsulated key, then the ciphertext
 with its 16-byte tag). The recipient is an X25519 key: a device key's `enc` in the log (for a
-desktop computer whose custody service may keep the master key, the custody service's own X25519
-key; for any other executor's key, the Montgomery form of its Ed25519 key), or the recovery key
+desktop computer whose custody service may keep the master key, an X25519 key the custody service
+makes for that link, never one an earlier key of the log held (K9); for any other executor's key, the Montgomery form of its Ed25519 key), or the recovery key
 (section 15).
 
 **Inbox addresses.** Before a device joins, its device string gives the pre-join address

@@ -16,7 +16,7 @@ reader ◄── record and receipt ── identity store: check, keep, sign a r
 ```
 
 1. The plaintext (`PrivateRecord`) holds, per device key, its name, kind, place and address, whether it runs an executor, its operator, and whether it holds the master key. It also holds the time of the last check of the 12 words and the pending revocations.
-2. The record key is sealed to every device key that is valid at the head, has an encryption key and carries no bot mark. It is also sealed to the **recovery key** when the record names one (`readers`).
+2. The record key is sealed to every device key that is valid at the head, has an encryption key and carries no bot mark. It is also sealed to the **recovery key** when the record names one (`readers`). The log admits each encryption key once, for good: it refuses one that any of its keys has held, revoked and unlinked keys included, because their holder may still keep the secret. A device that is linked again, a custody service included, makes a new encryption key.
 3. The writer signs the whole envelope: a device key without the bot mark that is valid at the head, or the current master key.
 4. The store keeps a write only when the signature verifies at the head, the record key is sealed to exactly the readers (at least one), every wrap and the ciphertext decode, and the version is the stored one plus one.
 5. The recovery key derives from the 12 words. It counts only with an attestation by the current master key. A device write must keep the recovery key that counts, and carries none when none counts. Only a master write installs, replaces or drops it. After a `rotate`, it counts again when the new master key attests it.
