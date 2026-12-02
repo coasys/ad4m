@@ -91,6 +91,7 @@ pub(crate) mod abstract_classes;
 pub(crate) mod builtin_classes;
 #[cfg(test)]
 mod collection_provenance_tests;
+pub(crate) mod construct;
 pub(crate) mod containment;
 mod cursor;
 mod eval_transform;
@@ -142,6 +143,7 @@ pub(crate) use cursor::{refuse_unsupported_cursor, KeysetCursor};
 /// applied to a grant row here or to a revocation tombstone there.
 pub(crate) use filtering::matches_condition;
 pub(crate) use getters::conformance_predicates;
+pub use construct::{construct_roots, read_roots};
 pub use getters::evaluate_getters_batch;
 pub(crate) use links::{links_rows, links_trigger_predicates};
 pub use query::{execute_model_query, execute_model_query_stopped};

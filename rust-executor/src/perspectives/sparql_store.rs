@@ -479,14 +479,14 @@ fn refuse_link_metadata(link: &LinkExpression) -> Result<(), Error> {
     Ok(())
 }
 
-/// Datatype IRI for AD4M JSON literals — used when a property holds a JSON
-/// payload (objects/arrays) that should round-trip through the store without
-/// being coerced into `xsd:string`.
-const ONT_JSON: &str = "ad4m://json";
+/// Datatype of a JSON payload (an object or array, or a signed expression): the standard
+/// `rdf:JSON` datatype of RDF 1.1. The lexical form is canonical JSON text.
+const RDF_JSON: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON";
 
 const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 const XSD_DECIMAL: &str = "http://www.w3.org/2001/XMLSchema#decimal";
 const XSD_BOOLEAN: &str = "http://www.w3.org/2001/XMLSchema#boolean";
+const XSD_DOUBLE: &str = "http://www.w3.org/2001/XMLSchema#double";
 
 /// Convert a wire-format link target string to the oxigraph [`Term`] that
 /// represents it in storage.
@@ -515,9 +515,15 @@ fn target_to_storage_term(target: &str) -> Term {
                 return Literal::new_typed_literal(rest, NamedNode::new_unchecked(XSD_INTEGER))
                     .into();
             }
-            if rest.parse::<f64>().is_ok() {
-                return Literal::new_typed_literal(rest, NamedNode::new_unchecked(XSD_DECIMAL))
-                    .into();
+            // A plain decimal keeps xsd:decimal. An exponent form (`1e3`) is no valid
+            // xsd:decimal, so it is xsd:double.
+            if rest.parse::<f64>().is_ok_and(f64::is_finite) {
+                let datatype = if rest.contains(['e', 'E']) {
+                    XSD_DOUBLE
+                } else {
+                    XSD_DECIMAL
+                };
+                return Literal::new_typed_literal(rest, NamedNode::new_unchecked(datatype)).into();
             }
             // Unparseable — fall back to a plain string literal rather than
             // polluting the integer/decimal index with junk.
@@ -540,7 +546,7 @@ fn target_to_storage_term(target: &str) -> Term {
             // value at least round-trips even though it's not JSON.
             if let Ok(json_val) = serde_json::from_str::<Value>(&decoded) {
                 let canonical = serde_json::to_string(&json_val).unwrap_or(decoded);
-                return Literal::new_typed_literal(canonical, NamedNode::new_unchecked(ONT_JSON))
+                return Literal::new_typed_literal(canonical, NamedNode::new_unchecked(RDF_JSON))
                     .into();
             }
             return Literal::new_simple_literal(decoded).into();
@@ -581,9 +587,9 @@ fn storage_term_to_target_string(term: &Term) -> String {
             let dt = l.datatype().as_str();
             let val = l.value();
             match dt {
-                XSD_INTEGER | XSD_DECIMAL => format!("literal:number:{val}"),
+                XSD_INTEGER | XSD_DECIMAL | XSD_DOUBLE => format!("literal:number:{val}"),
                 XSD_BOOLEAN => format!("literal:boolean:{val}"),
-                ONT_JSON => {
+                RDF_JSON => {
                     let encoded = utf8_percent_encode(val, &RFC3986_COMPONENT_ENCODE).to_string();
                     format!("literal:json:{encoded}")
                 }
@@ -729,113 +735,36 @@ fn decode_proof(
     (proof, verdict, person)
 }
 
-/// Back-compat SPARQL function for legacy notification triggers and SDNA
-/// queries that still call `<ad4m://fn/parse_literal>(?target)`.
+/// The ADAM extension function `ad4m://fn/expression_data(?term)`: the `data` of a signed
+/// expression, else the lexical form of the term as a simple literal.
 ///
-/// The typed-literal storage layer means callers can usually just use
-/// `STR(?target)` for `xsd:string` / `xsd:integer` / `xsd:decimal` /
-/// `xsd:boolean` values directly, but signed-expression envelopes still
-/// land in the store as `"{author,timestamp,data,proof}"^^ad4m:json` and
-/// `STR` returns the full JSON rather than the inner `data` field. The
-/// shim preserves that envelope-unwrapping behaviour for queries that
-/// depend on it (e.g. Flux mention detection), and also keeps the old
-/// `literal:string:` / `literal:json:` NamedNode forms working in case
-/// any pre-migration link store still feeds them through.
-fn parse_literal_fn(args: &[Term]) -> Option<Term> {
+/// It has no standard form. A property read through the `literal` language is stored as a
+/// signed expression (`{author, timestamp, data, proof}`, an `rdf:JSON` literal), and `STR`
+/// would return the whole envelope, so a comparison or a sort would run on the author and the
+/// time. For every other typed literal (`xsd:string`, `xsd:integer`, `xsd:boolean`, ...) the
+/// result equals `STR(?term)`, which a query may use instead. Mention detection depends on the
+/// unwrap too.
+fn expression_data_fn(args: &[Term]) -> Option<Term> {
     if args.len() != 1 {
         return None;
     }
     match &args[0] {
         Term::Literal(l) => {
-            let raw = l.value();
-            let datatype = l.datatype().as_str();
-            if let Some(parsed) = decode_literal_payload(raw, Some(datatype)) {
-                return Some(Literal::new_simple_literal(parsed).into());
-            }
-            // Typed-literal fallback: convert to a plain xsd:string with the
-            // same lexical form. Model-query WHERE clauses compare the result
-            // of `<ad4m://fn/parse_literal>(?var)` against a string constant
-            // (`"true"`, `"42"`, …) with SPARQL `=`, which is strict about
-            // datatypes — `"true"^^xsd:boolean = "true"` returns false. The
-            // pre-refactor code always did this simple-literal wrap for the
-            // xsd:* datatypes; without it, boolean/integer/decimal WHEREs
-            // silently return zero rows. Regression covered by
-            // model_query::integration_tests::
-            //   test_full_model_query_signed_expression_boolean_where
-            Some(Literal::new_simple_literal(raw).into())
+            let data = expression_data(l.value(), l.datatype().as_str());
+            Some(Literal::new_simple_literal(data).into())
         }
-        Term::NamedNode(n) => {
-            let raw = n.as_str();
-            if let Some(parsed) = decode_literal_payload(raw, None) {
-                return Some(Literal::new_simple_literal(parsed).into());
-            }
-            // Not a `literal:` URI — hand back the NamedNode unchanged so
-            // callers can still work with e.g. `ad4m://` addresses.
-            Some(args[0].clone())
-        }
-        _ => Some(args[0].clone()),
+        other => Some(other.clone()),
     }
 }
 
-/// Extract the "parsed value" from a raw literal payload, mirroring the
-/// production language's own `parseLiteral`. Returns `None` when the payload
-/// isn't in one of the recognised envelope shapes — callers then hand back
-/// the original term unchanged.
-///
-/// Recognised shapes, tried in order:
-///   1. `literal:string:<url-encoded>` — URL-decode the tail
-///   2. `literal:number:<n>` / `literal:boolean:<b>` — return the tail
-///   3. `literal:json:<url-encoded JSON>` — URL-decode + parse; if it's a
-///      signed-expression envelope (`{author,timestamp,data,proof}`), return
-///      only `.data`; otherwise return the decoded JSON
-///   4. `datatype == ad4m:json` — parse the value as JSON; if it's an
-///      envelope with `.data`, return `.data`; otherwise return the value
-///   5. Raw JSON that happens to be an envelope with `.data` — return `.data`
-///      (regression guard: envelope-unwrapping used to fire regardless of
-///      datatype, and the mention-detection path in Flux still depends on
-///      that. See PR #880 CI failure on `fix/agent-harness-findings`.)
-fn decode_literal_payload(raw: &str, datatype: Option<&str>) -> Option<String> {
-    use percent_encoding::percent_decode_str;
-
-    if let Some(body) = raw.strip_prefix("literal:") {
-        if let Some(rest) = body.strip_prefix("string:") {
-            return Some(
-                percent_decode_str(rest)
-                    .decode_utf8()
-                    .map(|c| c.into_owned())
-                    .unwrap_or_else(|_| rest.to_string()),
-            );
-        }
-        if let Some(rest) = body.strip_prefix("number:") {
-            return Some(rest.to_string());
-        }
-        if let Some(rest) = body.strip_prefix("boolean:") {
-            return Some(rest.to_string());
-        }
-        if let Some(rest) = body.strip_prefix("json:") {
-            let decoded = percent_decode_str(rest)
-                .decode_utf8()
-                .map(|c| c.into_owned())
-                .unwrap_or_else(|_| rest.to_string());
-            return Some(unwrap_envelope_or_original(&decoded));
-        }
-        // "literal:" prefix but unknown scheme — return the whole raw string
-        // (matches the pre-refactor "return args[0].clone()" fallback).
-        return None;
+/// The `data` of a signed expression held in a literal: an `rdf:JSON` literal, or any text that
+/// is a JSON envelope with a `data` field. Anything else is its own lexical form. A `data` that
+/// is not a string is written back as JSON.
+fn expression_data(raw: &str, datatype: &str) -> String {
+    if datatype == RDF_JSON {
+        return unwrap_envelope_or_original(raw);
     }
-
-    // No `literal:` prefix — this is the typed-literal storage path. Try
-    // JSON-envelope unwrapping when either the RDF datatype says so or the
-    // raw value happens to be a valid envelope; otherwise the caller keeps
-    // the original term.
-    let is_json_datatype = datatype.map(|d| d == ONT_JSON).unwrap_or(false);
-    if is_json_datatype {
-        return Some(unwrap_envelope_or_original(raw));
-    }
-    if let Some(unwrapped) = try_unwrap_envelope(raw) {
-        return Some(unwrapped);
-    }
-    None
+    try_unwrap_envelope(raw).unwrap_or_else(|| raw.to_string())
 }
 
 /// Parse `raw` as JSON; if it's an object with a `data` field, return the
@@ -3460,8 +3389,8 @@ impl SparqlStore {
                 strip_html_fn,
             )
             .with_custom_function(
-                NamedNode::new_unchecked("ad4m://fn/parse_literal"),
-                parse_literal_fn,
+                NamedNode::new_unchecked("ad4m://fn/expression_data"),
+                expression_data_fn,
             )
     }
 
@@ -7762,7 +7691,7 @@ mod tests {
         let rows: Vec<serde_json::Value> = serde_json::from_str(&result).unwrap();
         assert!(
             !rows.is_empty(),
-            "literal:boolean:true should pass parse_literal filter. Raw: {}",
+            "literal:boolean:true should pass expression_data filter. Raw: {}",
             result
         );
     }
@@ -9288,34 +9217,67 @@ mod tests {
 mod fd_tests;
 
 #[cfg(test)]
-mod parse_literal_tests {
-    use super::parse_literal_fn;
-    use oxigraph::model::{Literal, Term};
+mod expression_data_tests {
+    use super::{expression_data_fn, RDF_JSON};
+    use oxigraph::model::{Literal, NamedNode, Term};
 
-    fn parsed(value: &str) -> String {
-        let term: Term = Literal::new_simple_literal(value).into();
-        match parse_literal_fn(&[term]) {
+    fn data_of(term: Term) -> String {
+        match expression_data_fn(&[term]) {
             Some(Term::Literal(l)) => l.value().to_string(),
             other => panic!("expected a literal, got {other:?}"),
         }
     }
 
     #[test]
-    fn json_literal_returns_only_the_data_field_not_author() {
-        // A signed message expression: parse_literal must return only `.data`, so
-        // a mention query matching on the parsed target never wakes on the author
-        // DID sitting beside the content. Regression guard for the self-wake path.
-        let v = "literal:json:{\"author\":\"did:key:zAgentDID\",\"timestamp\":\"t\",\"data\":\"weekly harvest report\"}";
-        let out = parsed(v);
+    fn a_signed_expression_gives_only_its_data_not_the_author() {
+        // A mention query that matches on the data never wakes on the author DID
+        // that sits beside the content (the self-wake path).
+        let envelope = r#"{"author":"did:key:zAgentDID","timestamp":"t","data":"weekly harvest report"}"#;
+        let term = Literal::new_typed_literal(envelope, NamedNode::new_unchecked(RDF_JSON));
+        let out = data_of(term.into());
         assert_eq!(out, "weekly harvest report");
-        assert!(
-            !out.contains("zAgentDID"),
-            "author DID must not appear in the matched text: {out}"
-        );
+        assert!(!out.contains("zAgentDID"), "{out}");
     }
 
     #[test]
-    fn string_literal_is_url_decoded() {
-        assert_eq!(parsed("literal:string:hello%20world"), "hello world");
+    fn other_json_and_typed_literals_give_their_lexical_form() {
+        let json = Literal::new_typed_literal(r#"{"a":1}"#, NamedNode::new_unchecked(RDF_JSON));
+        assert_eq!(data_of(json.into()), r#"{"a":1}"#);
+        let n = Literal::new_typed_literal(
+            "42",
+            NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#integer"),
+        );
+        assert_eq!(data_of(n.into()), "42");
+        assert_eq!(data_of(Literal::new_simple_literal("hello world").into()), "hello world");
+    }
+
+    /// Each wire form is stored as the matching standard datatype and reads back as it was.
+    #[test]
+    fn a_target_is_stored_with_its_standard_datatype() {
+        use super::{storage_term_to_target_string, target_to_storage_term};
+        let datatype = |target: &str| match target_to_storage_term(target) {
+            Term::Literal(l) => l.datatype().as_str().to_string(),
+            other => panic!("not a literal: {other:?}"),
+        };
+        let xsd = "http://www.w3.org/2001/XMLSchema#";
+        assert_eq!(datatype("literal:string:hi"), format!("{xsd}string"));
+        assert_eq!(datatype("literal:number:42"), format!("{xsd}integer"));
+        assert_eq!(datatype("literal:number:3.5"), format!("{xsd}decimal"));
+        assert_eq!(datatype("literal:number:1e3"), format!("{xsd}double"));
+        assert_eq!(datatype("literal:boolean:true"), format!("{xsd}boolean"));
+        assert_eq!(datatype("literal:json:%7B%22a%22%3A1%7D"), RDF_JSON);
+        for target in [
+            "literal:number:1e3",
+            "literal:number:3.5",
+            "literal:json:%7B%22a%22%3A1%7D",
+        ] {
+            assert_eq!(storage_term_to_target_string(&target_to_storage_term(target)), target);
+        }
+    }
+
+    #[test]
+    fn a_node_passes_through() {
+        let node: Term = NamedNode::new_unchecked("ad4m://x").into();
+        assert_eq!(expression_data_fn(&[node.clone()]), Some(node));
     }
 }

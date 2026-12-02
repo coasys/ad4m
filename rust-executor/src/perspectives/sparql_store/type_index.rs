@@ -278,6 +278,26 @@ pub fn rebuild(tx: &mut Transaction<'_>, rules: &TypeRules) -> Result<usize, Err
         .count())
 }
 
+/// The classes `subject` has in the named derived graph, sorted. For tests that pin the index.
+#[cfg(test)]
+pub(crate) fn types_of(store: &super::SparqlStore, graph_name: &str, subject: &str) -> Vec<String> {
+    let mut out: Vec<String> = store
+        .store
+        .quads_for_pattern(
+            Some(NamedNodeRef::new_unchecked(subject).into()),
+            Some(NamedNodeRef::new_unchecked(RDF_TYPE)),
+            None,
+            Some(graph(graph_name)),
+        )
+        .map(|q| match q.unwrap().object {
+            Term::NamedNode(n) => n.into_string(),
+            other => other.to_string(),
+        })
+        .collect();
+    out.sort();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,21 +373,7 @@ mod tests {
     }
 
     fn types(store: &SparqlStore, graph_name: &str, subject: &str) -> Vec<String> {
-        let mut out: Vec<String> = store
-            .store
-            .quads_for_pattern(
-                Some(NamedNodeRef::new_unchecked(subject).into()),
-                Some(NamedNodeRef::new_unchecked(RDF_TYPE)),
-                None,
-                Some(graph(graph_name)),
-            )
-            .map(|q| match q.unwrap().object {
-                Term::NamedNode(n) => n.into_string(),
-                other => other.to_string(),
-            })
-            .collect();
-        out.sort();
-        out
+        types_of(store, graph_name, subject)
     }
 
     fn all(store: &SparqlStore, s: &str) -> Vec<String> {

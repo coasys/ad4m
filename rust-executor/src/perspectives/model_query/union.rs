@@ -179,7 +179,7 @@ enum KeySource {
     /// Creation time: `?_first_ts` of `sparql_builder::created_at_query`, the earliest
     /// link hydration reads, so the `timestamp` the class's rows carry.
     CreatedAt,
-    /// A scalar property, as `?_sort_str`: the lexical value `parse_literal`
+    /// A scalar property, as `?_sort_str`: the lexical value `expression_data`
     /// reads, which [`compare_values`] orders as it orders the hydrated one.
     Property(String),
     /// The record's id.

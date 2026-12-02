@@ -456,7 +456,7 @@ pub(super) fn build_projection_where_patterns(
     // records whether each property carries `resolveLanguage: "literal"` —
     // only that resolver stores deterministic `literal:*:` targets that we
     // can probe directly. Other resolvers wrap values in author-signed
-    // expression IRIs, so we fall back to `fn/parse_literal` for those.
+    // expression IRIs, so we fall back to `fn/expression_data` for those.
     let (pred_lookup, resolution_failed) = if let Some(ref target_name) = proj.target_class_name {
         match resolver.get_shape(target_name) {
             Ok(target_shape) => {
@@ -574,7 +574,7 @@ pub(super) fn build_projection_where_patterns(
                     let escaped = escape_sparql_string(val);
                     patterns.push(triple(&var, &pred, &format!("?{var}")));
                     patterns.push(format!(
-                        "    FILTER(<ad4m://fn/parse_literal>(?{var}) = \"{escaped}\")\n",
+                        "    FILTER(<ad4m://fn/expression_data>(?{var}) = \"{escaped}\")\n",
                     ));
                 }
             }
@@ -585,7 +585,7 @@ pub(super) fn build_projection_where_patterns(
                     let bval = if *b { "true" } else { "false" };
                     patterns.push(triple(&var, &pred, &format!("?{var}")));
                     patterns.push(format!(
-                        "    FILTER(<ad4m://fn/parse_literal>(?{var}) = \"{bval}\")\n",
+                        "    FILTER(<ad4m://fn/expression_data>(?{var}) = \"{bval}\")\n",
                     ));
                 }
             }
@@ -599,7 +599,7 @@ pub(super) fn build_projection_where_patterns(
                 } else {
                     patterns.push(triple(&var, &pred, &format!("?{var}")));
                     patterns.push(format!(
-                        "    FILTER(<ad4m://fn/parse_literal>(?{var}) = \"{n}\")\n",
+                        "    FILTER(<ad4m://fn/expression_data>(?{var}) = \"{n}\")\n",
                     ));
                 }
             }
@@ -623,7 +623,7 @@ pub(super) fn build_projection_where_patterns(
                         .join(", ");
                     patterns.push(triple(&var, &pred, &format!("?{var}")));
                     patterns.push(format!(
-                        "    FILTER(<ad4m://fn/parse_literal>(?{var}) IN ({list}))\n",
+                        "    FILTER(<ad4m://fn/expression_data>(?{var}) IN ({list}))\n",
                     ));
                 }
             }
@@ -647,7 +647,7 @@ pub(super) fn build_projection_where_patterns(
                         .join(", ");
                     patterns.push(triple(&var, &pred, &format!("?{var}")));
                     patterns.push(format!(
-                        "    FILTER(<ad4m://fn/parse_literal>(?{var}) IN ({list}))\n",
+                        "    FILTER(<ad4m://fn/expression_data>(?{var}) IN ({list}))\n",
                     ));
                 }
             }

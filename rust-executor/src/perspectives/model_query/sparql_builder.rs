@@ -278,7 +278,7 @@ pub(super) fn build_instance_sparql(
                     OrderDirection::ASC => "ASC",
                 };
                 suffix.push_str(&format!(
-                    "\n    ORDER BY ASC(IF(BOUND(?_sort_str), 0, 1)) {dir}(?_sort_num) {dir}(?_sort_str)"
+                    "\n    ORDER BY ASC(IF(BOUND(?_sort_str), 0, 1)) {dir}(?_sort_num) {dir}(?_sort_dt) {dir}(?_sort_str)"
                 ));
             }
             SortKey::Projection(_) => {
@@ -297,7 +297,7 @@ pub(super) fn build_instance_sparql(
                 };
                 // Same nulls-to-end + numeric-first logic as Property.
                 suffix.push_str(&format!(
-                    "\n    ORDER BY ASC(IF(BOUND(?_rp_str), 0, 1)) {dir}(?_rp_num) {dir}(?_rp_str)"
+                    "\n    ORDER BY ASC(IF(BOUND(?_rp_str), 0, 1)) {dir}(?_rp_num) {dir}(?_rp_dt) {dir}(?_rp_str)"
                 ));
             }
         }
@@ -348,7 +348,7 @@ pub(super) fn build_instance_sparql(
                 )
             }
             SortKey::Property(predicate) => {
-                // `parse_literal` yields the lexical form for a typed literal
+                // `expression_data` yields the lexical form for a typed literal
                 // and the inner `data` for a signed envelope — sorting a
                 // `resolveLanguage:"literal"` property must compare on the
                 // value, not on the envelope JSON (which would sort by author
@@ -357,12 +357,14 @@ pub(super) fn build_instance_sparql(
                 // ORDER BY sits inside a GROUP BY subquery over an already
                 // filtered set, so there is no index to lose here.
                 // The xsd:double cast yields the numeric sort key when the
-                // value parses as a number.
+                // value parses as a number, and the xsd:dateTime cast the
+                // instant when it parses as a date-time, so numbers sort as
+                // numbers and dates by instant (offsets compared), not as text.
                 let link = order_key_link(guard, "?source", predicate, "?_sort_raw");
                 format!(
-                    r#"SELECT DISTINCT ?source{anchor_select} (SAMPLE(?_nv) AS ?_sort_num) (SAMPLE(?_sv) AS ?_sort_str) WHERE {{
+                    r#"SELECT DISTINCT ?source{anchor_select} (SAMPLE(?_nv) AS ?_sort_num) (SAMPLE(?_dv) AS ?_sort_dt) (SAMPLE(?_sv) AS ?_sort_str) WHERE {{
 {selection}
-            OPTIONAL {{ {link} BIND(STR(<ad4m://fn/parse_literal>(?_sort_raw)) AS ?_sv) BIND(<http://www.w3.org/2001/XMLSchema#double>(STR(<ad4m://fn/parse_literal>(?_sort_raw))) AS ?_nv) }}
+            OPTIONAL {{ {link} BIND(STR(<ad4m://fn/expression_data>(?_sort_raw)) AS ?_sv) BIND(<http://www.w3.org/2001/XMLSchema#double>(?_sv) AS ?_nv) BIND(<http://www.w3.org/2001/XMLSchema#dateTime>(?_sv) AS ?_dv) }}
         }} GROUP BY ?source{anchor_group}{pagination_suffix}"#
                 )
             }
@@ -382,9 +384,9 @@ pub(super) fn build_instance_sparql(
                 let rel_link = order_key_link(guard, "?source", rel_pred, "?_rp_rel");
                 let prop_link = order_key_link(guard, "?_rp_rel", prop_pred, "?_rp_raw");
                 format!(
-                    r#"SELECT DISTINCT ?source{anchor_select} (SAMPLE(?_rp_num_v) AS ?_rp_num) (SAMPLE(?_rp_str_v) AS ?_rp_str) WHERE {{
+                    r#"SELECT DISTINCT ?source{anchor_select} (SAMPLE(?_rp_num_v) AS ?_rp_num) (SAMPLE(?_rp_dt_v) AS ?_rp_dt) (SAMPLE(?_rp_str_v) AS ?_rp_str) WHERE {{
 {selection}
-            OPTIONAL {{ {rel_link} OPTIONAL {{ {prop_link} BIND(STR(<ad4m://fn/parse_literal>(?_rp_raw)) AS ?_rp_str_v) BIND(<http://www.w3.org/2001/XMLSchema#double>(STR(<ad4m://fn/parse_literal>(?_rp_raw))) AS ?_rp_num_v) }} }}
+            OPTIONAL {{ {rel_link} OPTIONAL {{ {prop_link} BIND(STR(<ad4m://fn/expression_data>(?_rp_raw)) AS ?_rp_str_v) BIND(<http://www.w3.org/2001/XMLSchema#double>(?_rp_str_v) AS ?_rp_num_v) BIND(<http://www.w3.org/2001/XMLSchema#dateTime>(?_rp_str_v) AS ?_rp_dt_v) }} }}
         }} GROUP BY ?source{anchor_group}{pagination_suffix}"#
                 )
             }
@@ -1911,7 +1913,7 @@ fn compile_leaf_condition(
                     // Expression-resolved storage (signed literal envelope
                     // or custom resolveLanguage): the stored term is the
                     // envelope/expression, never a NamedNode equal to
-                    // `val`. Unwrap with `fn/parse_literal` and compare on
+                    // `val`. Unwrap with `fn/expression_data` and compare on
                     // the decoded value. (Emitting `<val>` here would also
                     // be an invalid relative IRI for non-absolute values.)
                     let var = format!("?_pw_{safe_name}");
@@ -1922,7 +1924,7 @@ fn compile_leaf_condition(
                         author_join("?source", &prop.predicate, &var, "")?
                     ));
                     out.push(format!(
-                        "    FILTER(<ad4m://fn/parse_literal>({var}) = \"{escaped}\")"
+                        "    FILTER(<ad4m://fn/expression_data>({var}) = \"{escaped}\")"
                     ));
                 }
             }
@@ -1942,7 +1944,7 @@ fn compile_leaf_condition(
                         author_join("?source", &prop.predicate, &var, "")?
                     ));
                     out.push(format!(
-                        "    FILTER(<ad4m://fn/parse_literal>({var}) = \"{n}\")"
+                        "    FILTER(<ad4m://fn/expression_data>({var}) = \"{n}\")"
                     ));
                 }
             }
@@ -1959,7 +1961,7 @@ fn compile_leaf_condition(
                         author_join("?source", &prop.predicate, &var, "")?
                     ));
                     out.push(format!(
-                        "    FILTER(<ad4m://fn/parse_literal>({var}) = \"{b}\")"
+                        "    FILTER(<ad4m://fn/expression_data>({var}) = \"{b}\")"
                     ));
                 }
             }
@@ -1993,7 +1995,7 @@ fn compile_leaf_condition(
                         author_join("?source", &prop.predicate, &var, "")?
                     ));
                     out.push(format!(
-                        "    FILTER(<ad4m://fn/parse_literal>({var}) IN ({values_list}))"
+                        "    FILTER(<ad4m://fn/expression_data>({var}) IN ({values_list}))"
                     ));
                 }
             }
@@ -2027,7 +2029,7 @@ fn compile_leaf_condition(
                         author_join("?source", &prop.predicate, &var, "")?
                     ));
                     out.push(format!(
-                        "    FILTER(<ad4m://fn/parse_literal>({var}) IN ({values_list}))"
+                        "    FILTER(<ad4m://fn/expression_data>({var}) IN ({values_list}))"
                     ));
                 }
             }
@@ -2046,11 +2048,11 @@ fn compile_leaf_condition(
                 //
                 // Deterministic literals expose their value via `STR()`
                 // directly; envelope / custom-language values need
-                // `parse_literal` first to reach the inner `data`.
+                // `expression_data` first to reach the inner `data`.
                 let val_src = if is_literal_prop {
                     var.clone()
                 } else {
-                    format!("<ad4m://fn/parse_literal>({var})")
+                    format!("<ad4m://fn/expression_data>({var})")
                 };
                 out.push(format!("    BIND(STR({val_src}) AS {val_var})"));
 

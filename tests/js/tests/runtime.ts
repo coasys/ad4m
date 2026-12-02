@@ -357,12 +357,12 @@ export default function runtimeTests(testContext: TestContext, options?: { hasHo
                 appUrl: "https://flux.app",
                 appIconPath: "/flux-icon.png",
                 // Realistic Flux mention-detection query:
-                // - fn::parse_literal decodes the literal:json:{...} target and extracts the `data` field
+                // - fn::expression_data decodes the literal:json:{...} target and extracts the `data` field
                 // - fn::strip_html strips HTML tags for a plain-text copy
                 // - All intermediate values are bound as named variables so the
                 //   notification trigger payload exposes message_id, message_content,
                 //   plain_text, mentioned_agent, and perspective_id.
-                trigger: `SELECT ?message_id ?message_content ?plain_text ?mentioned_agent ?perspective_id WHERE { ?message_id <flux://has_message> ?target . BIND(<ad4m://fn/parse_literal>(?target) AS ?message_content) BIND(<ad4m://fn/strip_html>(?message_content) AS ?plain_text) FILTER(CONTAINS(LCASE(STR(?message_content)), "${agentDid!.toLowerCase()}")) BIND("${agentDid}" AS ?mentioned_agent) BIND("${notificationPerspective.uuid}" AS ?perspective_id) }`,
+                trigger: `SELECT ?message_id ?message_content ?plain_text ?mentioned_agent ?perspective_id WHERE { ?message_id <flux://has_message> ?target . BIND(<ad4m://fn/expression_data>(?target) AS ?message_content) BIND(<ad4m://fn/strip_html>(?message_content) AS ?plain_text) FILTER(CONTAINS(LCASE(STR(?message_content)), "${agentDid!.toLowerCase()}")) BIND("${agentDid}" AS ?mentioned_agent) BIND("${notificationPerspective.uuid}" AS ?perspective_id) }`,
                 perspectiveIds: [notificationPerspective.uuid],
                 webhookUrl: "https://test.webhook",
                 webhookAuth: "test-auth"

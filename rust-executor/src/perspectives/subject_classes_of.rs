@@ -8,7 +8,8 @@
 //!
 //! # Why this is a classification, not a lookup
 //!
-//! AD4M writes no `rdf:type` triple for instances. Class membership is
+//! Apps write no `rdf:type` triple for instances. The executor keeps one as an index
+//! (`sparql_store::type_index`), computed from the rule below. Class membership is
 //! *structural*: a URI is an instance of a class when it carries that class's
 //! required triples — its flags, and its required properties. That has two
 //! consequences this module has to handle.
@@ -47,6 +48,7 @@ use super::model_query::sparql_builder::LinkGuard;
 use super::model_query::types::{ModelShape, ShapeResolver};
 use super::model_query::utils::looks_like_absolute_iri;
 use super::shacl_parser::{class_name_of, ABSTRACT_PREDICATE};
+use super::sparql_store::type_index::ClassRule;
 use super::sparql_store::{EvalStop, SparqlStore};
 
 /// Every subject class registered in this perspective.
@@ -139,6 +141,37 @@ pub fn concrete_subject_classes(
     classes.sort();
     classes.dedup();
     Ok(classes)
+}
+
+/// The type-index rule of each class in `classes`: its flags and required predicates, read
+/// with [`required_triples`]. A class the resolver does not know, or one that cannot be tested,
+/// gets no rule (the same classes `subject_classes_of` drops).
+pub(crate) fn class_rules(
+    resolver: &dyn ShapeResolver,
+    classes: impl IntoIterator<Item = String>,
+) -> Vec<ClassRule> {
+    let mut rules = Vec::new();
+    for class in classes {
+        let Ok(shape) = resolver.get_shape(&class) else {
+            continue;
+        };
+        let Some(triples) = required_triples(&shape) else {
+            continue;
+        };
+        let mut rule = ClassRule {
+            class,
+            flags: Vec::new(),
+            required: Vec::new(),
+        };
+        for (predicate, value) in triples {
+            match value {
+                Some(value) => rule.flags.push((predicate, value)),
+                None => rule.required.push(predicate),
+            }
+        }
+        rules.push(rule);
+    }
+    rules
 }
 
 pub(crate) fn local_name(uri: &str) -> String {

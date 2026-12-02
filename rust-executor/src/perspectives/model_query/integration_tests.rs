@@ -4438,6 +4438,64 @@ async fn test_full_model_query_order_by_property_string_signed_envelope() {
     assert_eq!(result.instances[1]["name"].as_str().unwrap(), "Bob");
 }
 
+/// Dates sort by instant, not as text. The three values below sort `a, b, c` as text and
+/// `b, c, a` by instant (the offsets move `a` to the end). The store orders with an
+/// `xsd:dateTime` cast, and a read with no page orders the hydrated rows the same way.
+#[tokio::test]
+async fn test_order_by_date_property_sorts_by_instant_not_text() {
+    let store = SparqlStore::new(None).unwrap();
+    let ts = "1700000000000";
+    let dates = [
+        ("a", "2024-01-01T23:00:00-05:00"), // 2024-01-02T04:00Z
+        ("b", "2024-01-02T01:00:00+00:00"), // 2024-01-02T01:00Z
+        ("c", "2024-01-02T02:30:00+01:00"), // 2024-01-02T01:30Z
+    ];
+    let mut as_text: Vec<&str> = dates.iter().map(|(_, d)| *d).collect();
+    as_text.sort();
+    assert_eq!(as_text, [dates[0].1, dates[1].1, dates[2].1], "text order is a, b, c");
+    for (id, date) in dates {
+        let item = format!("test://dated-{id}");
+        store
+            .add_link(&make_link(&item, "ns://type", "ns://dated", ts))
+            .unwrap();
+        store
+            .add_link(&make_link(&item, "ns://when", &signed_literal(date), ts))
+            .unwrap();
+    }
+    let shape_json = r#"{
+        "className": "Dated",
+        "properties": {
+            "type": { "predicate": "ns://type", "required": true, "flag": true, "initial": "ns://dated" },
+            "when": { "predicate": "ns://when", "required": false, "resolveLanguage": "literal" }
+        },
+        "relations": {}
+    }"#;
+    for limit in [Some(3), None] {
+        let result = fixture_query_from_json(
+            &store,
+            "Dated",
+            &ModelQueryInput {
+                limit,
+                order: Some(vec![("when".to_string(), OrderDirection::ASC)]),
+                ..Default::default()
+            },
+            shape_json,
+        )
+        .await
+        .unwrap();
+        let ids: Vec<&str> = result
+            .instances
+            .iter()
+            .map(|i| i["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            ["test://dated-b", "test://dated-c", "test://dated-a"],
+            "limit {limit:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_full_model_query_order_by_property_number() {
     // ORDER BY a numeric property
@@ -5111,7 +5169,7 @@ async fn test_sort_by_relation_property_desc() {
 /// Regression test: real-world literal storage wraps values in a signed
 /// expression envelope (`literal:json:{"author":...,"data":<value>,"proof":...}`),
 /// not a bare `literal:string:<value>`. The pagination subquery's sort-value
-/// extraction must unwrap that envelope via `fn/parse_literal` — a naive
+/// extraction must unwrap that envelope via `fn/expression_data` — a naive
 /// fixed-offset SUBSTR over the raw IRI string previously extracted the whole
 /// envelope blob instead, which happens to sort by the embedded `timestamp`
 /// field (since it precedes `data` in the JSON) rather than the actual value.
@@ -6183,6 +6241,99 @@ async fn test_subject_classes_of_returns_every_class_most_specific_first() {
         Some("ImagePost"),
         "callers that can only act on one class take the head and get the derived one",
     );
+}
+
+/// The type index gives the same answer as `subject_classes_of` for the two cases pinned above:
+/// a flag without its required text is no instance, and an ImagePost is also a Post.
+#[tokio::test]
+async fn test_type_index_agrees_with_subject_classes_of() {
+    use crate::perspectives::sparql_store::type_index::{types_of, TypeRules, ALL_GRAPH};
+    use crate::perspectives::subject_classes_of::{class_rules, subject_class_iris_of};
+
+    let store = SparqlStore::new(None).unwrap();
+    let resolver = StaticShapeResolver::new();
+    resolver.register(
+        "TextBlock",
+        parse_shape_from_json(
+            r#"{"className":"TextBlock","properties":{
+                 "flag":{"predicate":"ns://flag","required":true,"flag":true,"initial":"ns://text_block"},
+                 "text":{"predicate":"ns://text","required":true}
+               },"relations":{}}"#,
+            "TextBlock",
+        )
+        .unwrap(),
+    );
+    resolver.register(
+        "Post",
+        parse_shape_from_json(
+            r#"{"className":"Post","properties":{
+                 "kind":{"predicate":"ns://kind","required":true,"flag":true,"initial":"ns://node"}
+               },"relations":{}}"#,
+            "Post",
+        )
+        .unwrap(),
+    );
+    resolver.register(
+        "ImagePost",
+        parse_shape_from_json(
+            r#"{"className":"ImagePost","properties":{
+                 "kind":{"predicate":"ns://kind","required":true,"flag":true,"initial":"ns://node"},
+                 "flag":{"predicate":"ns://flag","required":true,"flag":true,"initial":"ns://text_block"},
+                 "text":{"predicate":"ns://text","required":true}
+               },"relations":{}}"#,
+            "ImagePost",
+        )
+        .unwrap(),
+    );
+    let classes: Vec<String> = ["TextBlock", "Post", "ImagePost"]
+        .iter()
+        .map(|c| format!("ns://models/{c}"))
+        .collect();
+    for class in &classes {
+        store
+            .add_link(&make_link(
+                class,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+                "1",
+            ))
+            .unwrap();
+    }
+    store
+        .set_type_rules(TypeRules {
+            classes: class_rules(&resolver, classes),
+            abstracts: vec![],
+        })
+        .unwrap();
+
+    // The flag alone: no class, in the index as in the structural read.
+    store
+        .add_link(&make_link("ns://a", "ns://flag", "ns://text_block", "2"))
+        .unwrap();
+    assert!(types_of(&store, ALL_GRAPH, "ns://a").is_empty());
+
+    // The required text and the node kind: every class it conforms to, in both reads.
+    store
+        .add_link(&make_link("ns://a", "ns://kind", "ns://node", "2"))
+        .unwrap();
+    store
+        .add_link(&make_link("ns://a", "ns://text", "literal:string:hi", "2"))
+        .unwrap();
+    let mut structural = subject_class_iris_of(
+        &crate::perspectives::sparql_store::EvalStop::none(),
+        &store,
+        &resolver,
+        &["ns://a".to_string()],
+    )
+    .unwrap()
+    .remove("ns://a")
+    .unwrap();
+    structural.sort();
+    assert_eq!(
+        structural,
+        ["ns://models/ImagePost", "ns://models/Post", "ns://models/TextBlock"]
+    );
+    assert_eq!(types_of(&store, ALL_GRAPH, "ns://a"), structural);
 }
 
 /// A disjunction filters in SPARQL, and keeps its ordering and limit.

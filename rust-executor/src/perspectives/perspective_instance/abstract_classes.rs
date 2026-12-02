@@ -21,12 +21,11 @@ use crate::agent::AgentContext;
 use crate::perspectives::model_query::abstract_classes::{
     self, AbstractIndex, Resolution, ViewResolver,
 };
-use crate::perspectives::model_query::types::ShapeResolver;
 use crate::perspectives::model_query::builtin_classes::{
     builtin, CONTAINER_URI, MENTIONING_URI, TEXT_CONTENT_URI,
 };
-use crate::perspectives::sparql_store::type_index::{ClassRule, TypeRules};
-use crate::perspectives::subject_classes_of::{concrete_subject_classes, required_triples};
+use crate::perspectives::sparql_store::type_index::TypeRules;
+use crate::perspectives::subject_classes_of::{class_rules, concrete_subject_classes};
 use crate::perspectives::model_query::containment::{self, ContainmentEdges};
 use crate::perspectives::model_query::types::ModelShape;
 use crate::perspectives::model_query::{ModelQueryInput, QueryClasses};
@@ -90,27 +89,13 @@ impl PerspectiveInstance {
 
     fn try_refresh_type_index(&self) -> Result<(), AnyError> {
         let resolver = self.shape_resolver();
-        let mut rules = TypeRules::default();
-        for class in concrete_subject_classes(&EvalStop::none(), &self.sparql_store)? {
-            let Ok(shape) = resolver.get_shape(&class) else {
-                continue;
-            };
-            let Some(triples) = required_triples(&shape) else {
-                continue;
-            };
-            let mut rule = ClassRule {
-                class,
-                flags: Vec::new(),
-                required: Vec::new(),
-            };
-            for (predicate, value) in triples {
-                match value {
-                    Some(value) => rule.flags.push((predicate, value)),
-                    None => rule.required.push(predicate),
-                }
-            }
-            rules.classes.push(rule);
-        }
+        let mut rules = TypeRules {
+            classes: class_rules(
+                &resolver,
+                concrete_subject_classes(&EvalStop::none(), &self.sparql_store)?,
+            ),
+            ..TypeRules::default()
+        };
         // Container reads class-less holders too, so it stays out of the index.
         let mut abstract_classes: Vec<String> = self
             .abstract_index()?
