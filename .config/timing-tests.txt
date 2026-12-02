@@ -38,6 +38,10 @@ perspectives::perspective_instance::broadcast_diag_tests::a_slow_broadcast_logs_
 perspectives::perspective_instance::tests::test_model_query_include_waits_share_one_budget
 # Fewer than 300 signal-loop iterations over a fixed period.
 holochain_service::tests::test_signal_loop_performance
+# An httpFetch reply that trickles in over 16 s, and an upload read at 100 kB/s for 15 s,
+# both past the 10 s stall timeout in total.
+js_core::host_http_fetch_tests::http_fetch_waits_while_the_reply_body_keeps_arriving
+js_core::host_http_fetch_tests::http_fetch_waits_for_an_upload_longer_than_the_stall_timeout
 # Eight reads of 250 ms to one language end in under 1 s.
 # PR: call_deadline_tests::a_read_answers_while_other_calls_to_its_language_are_pending.
 languages::call_deadline_tests::reads_to_one_language_overlap

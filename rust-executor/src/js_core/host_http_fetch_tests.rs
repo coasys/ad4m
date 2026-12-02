@@ -368,3 +368,117 @@ async fn http_fetch_returns_status_and_body_from_a_prompt_server() {
     let (result, _) = fetch(&js, &url).await;
     assert_eq!(result, r#"ok:{"status":404,"body":"nope!"}"#);
 }
+
+/// Run `httpFetch(url, method, "", body)` and return `ok:<status>:<body length>` or
+/// `err:<message>`, with the wall time it took, within `bound`.
+async fn fetch_with_body(
+    js: &JsCore,
+    url: &str,
+    method: &str,
+    body: &str,
+    bound: Duration,
+) -> (String, Duration) {
+    let url_lit = serde_json::to_string(url).unwrap();
+    let method_lit = serde_json::to_string(method).unwrap();
+    let body_lit = serde_json::to_string(body).unwrap();
+    let script = format!(
+        r#"globalThis.__httpFetch({url_lit}, {method_lit}, "", {body_lit}).then(
+            r => "ok:" + r.status + ":" + r.body.length,
+            e => "err:" + (e && e.message))"#
+    );
+    let started = Instant::now();
+    let out = tokio::time::timeout(bound, js.execute(&script))
+        .await
+        .unwrap_or_else(|_| panic!("httpFetch({url}) did not settle within {bound:?}"));
+    (out.expect("script ran"), started.elapsed())
+}
+
+/// The reply body arrives in `chunks` chunks of one byte, `gap` apart: a transfer longer
+/// than `HTTP_FETCH_TIMEOUT_MS` in total that never stalls that long.
+fn serve_trickle(chunks: usize, gap: Duration) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}/trickle", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let head =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {chunks}\r\nConnection: close\r\n\r\n");
+        let _ = stream.write_all(head.as_bytes());
+        for _ in 0..chunks {
+            std::thread::sleep(gap);
+            let _ = stream.write_all(b"x");
+            let _ = stream.flush();
+        }
+    });
+    url
+}
+
+/// Reads a request with a `Content-Length` body at `bytes_per_s`, then answers 200: the
+/// response headers come only after the whole body arrived, as from a slow uplink.
+fn serve_slow_reader(bytes_per_s: usize) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}/commit", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if stream.read(&mut byte).unwrap_or(0) == 0 {
+                return;
+            }
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+        let length: usize = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse().ok())
+            .expect("a Content-Length body");
+        let step = bytes_per_s / 10;
+        let mut buf = vec![0u8; step];
+        let mut read = 0;
+        while read < length {
+            let want = step.min(length - read);
+            match stream.read(&mut buf[..want]) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => read += n,
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+    });
+    url
+}
+
+/// A reply whose body keeps arriving runs past `HTTP_FETCH_TIMEOUT_MS` in total: each
+/// chunk starts a new wait. Before, a fixed 10 s deadline failed it.
+#[tokio::test]
+async fn http_fetch_waits_while_the_reply_body_keeps_arriving() {
+    let (js, _dir) = language_isolate().await;
+    let url = serve_trickle(4, Duration::from_secs(4));
+    let (result, elapsed) = fetch_with_body(&js, &url, "GET", "", Duration::from_secs(40)).await;
+    assert_eq!(result, "ok:200:4");
+    assert!(
+        elapsed > Duration::from_secs(12),
+        "the reply took {elapsed:?}"
+    );
+}
+
+/// An upload that takes longer than `HTTP_FETCH_TIMEOUT_MS` succeeds: the wait for the
+/// response headers grows with the body, at `HTTP_FETCH_MIN_UPLOAD_BYTES_PER_S` (64 KiB/s).
+/// 1.5 MB read at 100 kB/s takes 15 s; the wait is 10 s + 23 s.
+#[tokio::test]
+async fn http_fetch_waits_for_an_upload_longer_than_the_stall_timeout() {
+    let (js, _dir) = language_isolate().await;
+    let url = serve_slow_reader(100_000);
+    let body = "x".repeat(1_500_000);
+    let (result, elapsed) =
+        fetch_with_body(&js, &url, "POST", &body, Duration::from_secs(60)).await;
+    assert_eq!(result, "ok:200:2");
+    assert!(
+        elapsed > Duration::from_secs(12),
+        "the upload took {elapsed:?}"
+    );
+}

@@ -121,13 +121,25 @@ export async function holochainCallAsync(dnaNick, zome, fnName, params) {
 // without linking against web_sys. Returns { status, body } so callers
 // can distinguish 200 from 4xx/5xx without catching exceptions.
 //
-// Every call is bounded by HTTP_FETCH_TIMEOUT_MS, response headers and body
-// together. A language runtime serves its requests one at a time for all
-// users, so a server that accepts and never answers would otherwise block
-// that language until the OS drops the connection (~80 s on Linux, #1041).
-// 10 s keeps two queued timeouts under the 30 s client RPC timeout.
+// A call ends when the transfer stops moving for HTTP_FETCH_TIMEOUT_MS. A
+// language runtime serves its requests one at a time for all users, so a
+// server that accepts and never answers would otherwise block that language
+// until the OS drops the connection (~80 s on Linux, #1041). 10 s keeps two
+// queued stalls under the 30 s client RPC timeout. The wait for the response
+// headers also covers the upload of the request body, which fetch does not
+// report, at HTTP_FETCH_MIN_UPLOAD_BYTES_PER_S; each chunk of the reply body
+// starts a new HTTP_FETCH_TIMEOUT_MS. So a steady transfer may take longer
+// than 10 s: a 5 MB commit to a link server 300 ms away takes 17 s.
 
 var HTTP_FETCH_TIMEOUT_MS = 10000;
+
+// The slowest upload httpFetch waits for: 64 KiB/s, a poor mobile uplink.
+var HTTP_FETCH_MIN_UPLOAD_BYTES_PER_S = 64 * 1024;
+
+// The wait for the response headers of a request with `bodyBytes` to upload.
+function headersWaitMs(bodyBytes) {
+    return HTTP_FETCH_TIMEOUT_MS + Math.ceil(bodyBytes * 1000 / HTTP_FETCH_MIN_UPLOAD_BYTES_PER_S);
+}
 
 // The most bytes of one reply body httpFetch reads, whatever the caller asks.
 // The body is read as a stream and the call is refused as soon as it passes
@@ -155,8 +167,9 @@ function tooLarge(method, url, limit) {
 }
 
 // The body of `res` as text, read chunk by chunk and refused past `limit`
-// bytes. A refusal cancels the body, which closes the connection.
-async function readCapped(res, limit, method, url) {
+// bytes. A refusal cancels the body, which closes the connection. `onChunk`
+// runs after each chunk.
+async function readCapped(res, limit, method, url, onChunk) {
     if (!res.body) return "";
     var declared = res.headers.get("content-length");
     if (declared !== null && Number(declared) > limit) {
@@ -175,6 +188,7 @@ async function readCapped(res, limit, method, url) {
             throw tooLarge(method, url, limit);
         }
         chunks.push(step.value);
+        onChunk();
     }
     var all = new Uint8Array(total);
     var at = 0;
@@ -212,23 +226,35 @@ async function httpFetchImpl(url, method, headersJson, body, maxBytes) {
             }
         } catch (_) { /* fall through -- empty headers */ }
     }
-    var signal = AbortSignal.timeout(HTTP_FETCH_TIMEOUT_MS);
-    var init = { method: method || "GET", headers: headers, signal: signal };
+    var abort = new AbortController();
+    var init = { method: method || "GET", headers: headers, signal: abort.signal };
     if (body && body.length > 0 && init.method !== "GET" && init.method !== "HEAD") {
         init.body = body;
     }
+    // The stall timer: `waitMs` is its current length, for the error.
+    var timer;
+    var waitMs;
+    function wait(ms) {
+        clearTimeout(timer);
+        waitMs = ms;
+        timer = setTimeout(function () { abort.abort(); }, ms);
+    }
+    wait(headersWaitMs(init.body ? new TextEncoder().encode(init.body).byteLength : 0));
     try {
         var res = await globalThis.fetch(url, init);
-        var text = await readCapped(res, limit, init.method, url);
+        wait(HTTP_FETCH_TIMEOUT_MS);
+        var text = await readCapped(res, limit, init.method, url, function () {
+            wait(HTTP_FETCH_TIMEOUT_MS);
+        });
         return { status: res.status, body: text };
     } catch (e) {
         if (e && e.code === "too-large") {
             throw e;
         }
-        if (signal.aborted) {
+        if (abort.signal.aborted) {
             throw new Error(
-                "httpFetch " + init.method + " " + redactUrl(url) + " timed out after " +
-                HTTP_FETCH_TIMEOUT_MS + " ms"
+                "httpFetch " + init.method + " " + redactUrl(url) + " timed out: no progress for " +
+                waitMs + " ms"
             );
         }
         // The runtime's error names the raw URL (e.g. "error sending request
@@ -238,6 +264,8 @@ async function httpFetchImpl(url, method, headersJson, body, maxBytes) {
             "httpFetch " + init.method + " " + redactUrl(url) + " failed: " +
             scrubUrl(e && e.message !== undefined ? e.message : e, url)
         );
+    } finally {
+        clearTimeout(timer);
     }
 }
 
