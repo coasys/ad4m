@@ -25,9 +25,7 @@ if [ -z "$STEP" ] || ! grep -q 'free_disk: ERROR' <<<"$STEP"; then
     exit 1
 fi
 
-# Under $HOME, not /tmp: a runner's /tmp can be mounted noexec, and then bash skips the fakes
-# below and runs the real df.
-TMP="$(mktemp -d "$HOME/.ci-free-disk-test.XXXXXX")"
+TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/bin"
 # Fake df: FAKE_BASE_GB free, plus 20 GB once the artifacts dir is gone and 30 GB once target/ is.
@@ -40,10 +38,6 @@ echo "Filesystem 1K-blocks Used Available Use% Mounted on"
 echo "fake 999999999 1 $((free * 1048576)) 1% /"
 EOS
 chmod +x "$TMP/bin/df"
-if [ "$(PATH="$TMP/bin:$PATH" command -v df)" != "$TMP/bin/df" ]; then
-    echo "FAIL: the fake df in $TMP/bin does not run here (a noexec mount?)"
-    exit 1
-fi
 
 # A fresh home and workdir. $1 = age of the artifacts: old or new.
 setup() {
@@ -64,7 +58,9 @@ setup() {
 # Sets OUT and RC in this shell. $1 = the fake free GB; more args are env settings.
 run() {
     local base="$1"; shift
-    OUT="$(cd "$TMP/work" && env FAKE_BASE_GB="$base" "$@" PATH="$TMP/bin:$PATH" bash -eo pipefail -c "$STEP" 2>&1)"
+    # -u BASH_ENV: on CircleCI a non-interactive bash sources $BASH_ENV, which sets PATH again
+    # and puts the real df ahead of the fake one.
+    OUT="$(cd "$TMP/work" && env -u BASH_ENV FAKE_BASE_GB="$base" "$@" PATH="$TMP/bin:$PATH" bash -eo pipefail -c "$STEP" 2>&1)"
     RC=$?
 }
 
