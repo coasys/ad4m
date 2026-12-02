@@ -13,6 +13,7 @@ before you work there.
 | `rust-executor/` | `rust-executor/AGENTS.md` (the runtime; the biggest package) |
 | `cli/`, `rust-client/` | `ad4m` CLI binary; Rust client for the executor's WS RPC |
 | `ad4m-hash-chain/`, `ad4m-identity-core/`, `ad4m-identity-client/` | their own `AGENTS.md` (`did:scid:coasys:1`: chain, key log, master-key side) |
+| `ad4m-keyring/` | `ad4m-keyring/AGENTS.md` (symmetric keys for data at rest and room keys) |
 | `identity-store/` | `identity-store/AGENTS.md` (shared store of key logs) |
 | `core/` | TS SDK `@coasys/ad4m` (`Ad4mClient`, generated RPC contracts); its client data mirror: `core/src/mirror/AGENTS.md` |
 | `connect/` | `@coasys/ad4m-connect`, browser/Node connection helper |
