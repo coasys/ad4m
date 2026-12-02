@@ -7,11 +7,12 @@
 //!   otherwise); at most 2 messages per writing identity at the address, so another identity
 //!   that learned the device string cannot fill the room of the holder that scanned it, and
 //!   at most 2 per offer over every address, so an identity holds at most 2 × its open offers;
-//!   each lives until the offer's `expires`. Read and
+//!   each lives until the offer's `expires`, or the writer's shorter `ttl`. Read and
 //!   acknowledged with a pre-join read (`X-Coasys-Inbox`) by `sign` for this store.
 //! - **Joined** `<scid>/<keyId>`: written by the current master key of `scid` (`403 writer`
 //!   otherwise) to a device key valid at the head without the bot mark (`404` otherwise); at
-//!   most 16 messages; each lives 30 days. Read and acknowledged by a signed request of `keyId`.
+//!   most 16 messages; each lives 30 days, or the writer's shorter `ttl` (a longer one is cut
+//!   to 30 days). Read and acknowledged by a signed request of `keyId`.
 //!
 //! Listing never deletes; an acknowledgement does. Messages go, in the transaction that ends
 //! them, when their offer leaves `open`, when the receiving key is revoked, and when a
@@ -42,10 +43,14 @@ fn reader_refused(detail: impl Into<String>) -> ApiError {
     ApiError::forbidden("signer", detail)
 }
 
-/// The sealed text as the store keeps it: `413` over 8 KiB, `400` when not base64url.
+/// The write the store takes: `413` for a sealed text over 8 KiB, `400` when it is not
+/// base64url or `ttl` is 0.
 fn check_write(write: &InboxWrite) -> Result<(), ApiError> {
     if write.sealed.len() > MAX_SEALED_BYTES {
         return Err(ApiError::too_large());
+    }
+    if write.ttl == Some(0) {
+        return Err(ApiError::invalid("malformed", "ttl is at least 1 second"));
     }
     check_sealed(&write.sealed).map_err(|e| ApiError::invalid(e.name(), e.to_string()))
 }
@@ -214,6 +219,7 @@ impl Store {
         // The request, the offer and the writer are checked against the log and the offers as
         // this transaction sees them.
         let verified = self.verify_request_in(&tx, incoming, Some(&did), Signer::AnyKey)?;
+        self.checked();
         if pre_address(&bind.sign, &bind.r).ok().as_deref() != Some(address) {
             return Err(writer_refused("the address is not the device string's"));
         }
@@ -233,7 +239,7 @@ impl Store {
         let text = pre_text(address);
         check_room(&tx, &text, &bind.scid, MAX_PRE_MESSAGES, now)?;
         check_offer_room(&tx, &bind.scid, &bind.offer_id, MAX_PRE_MESSAGES, now)?;
-        limits::take_identity_write(&tx, &self.settings, &bind.scid, now)?;
+        limits::take_identity_write(&tx, &self.settings, &bind.scid, &verified.key_id, now)?;
         let stored = insert(
             &tx,
             &text,
@@ -243,7 +249,9 @@ impl Store {
             &verified.key_id,
             &write.sealed,
             now,
-            offer.offer.expires,
+            write.ttl.map_or(offer.offer.expires, |ttl| {
+                offer.offer.expires.min(now.saturating_add(ttl))
+            }),
         )?;
         tx.commit()?;
         drop(conn);
@@ -272,6 +280,7 @@ impl Store {
         let now = self.now();
         // The writer and the receiver are checked against the log as this transaction sees it.
         let verified = self.verify_request_in(&tx, incoming, Some(&did), Signer::AnyKey)?;
+        self.checked();
         let chain = &verified.chain;
         let state = chain.state();
         if state.current_master().map(|m| &m.id) != Some(&verified.key_id) {
@@ -288,7 +297,7 @@ impl Store {
         }
         let address = joined_address(scid, key_id);
         check_room(&tx, &address, scid, MAX_JOINED_MESSAGES, now)?;
-        limits::take_identity_write(&tx, &self.settings, scid, now)?;
+        limits::take_identity_write(&tx, &self.settings, scid, &verified.key_id, now)?;
         let stored = insert(
             &tx,
             &address,
@@ -298,7 +307,7 @@ impl Store {
             &verified.key_id,
             &write.sealed,
             now,
-            now.saturating_add(JOINED_TTL_S),
+            now.saturating_add(write.ttl.map_or(JOINED_TTL_S, |ttl| ttl.min(JOINED_TTL_S))),
         )?;
         tx.commit()?;
         drop(conn);

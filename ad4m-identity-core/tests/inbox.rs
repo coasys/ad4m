@@ -9,6 +9,7 @@ use wasm_bindgen_test::wasm_bindgen_test as test;
 
 use ad4m_identity_core::inbox::*;
 use ad4m_identity_core::link::{offer_commit, LinkError, Offer, OfferKind, SignedBy, OFFER_TTL_S};
+use ad4m_identity_core::signing_bytes;
 use ad4m_identity_core::x25519_multikey_of;
 use common::*;
 
@@ -184,6 +185,28 @@ fn a_master_of_another_identity_is_refused() {
     );
 }
 
+/// A message older than the life its kind has at the store is refused: a store that keeps
+/// or replays one cannot have a device act on it later.
+#[test]
+fn a_payload_older_than_its_ttl_is_refused() {
+    let log = devices_log();
+    let master_message = master_payload(&log, 1, 0);
+    let ticket_message = ticket(&log, bound_offer(&log, Some(mk(&dev(4)))), link_secret());
+    assert_eq!(master_message.body.ttl_s(), MASTER_TTL_S);
+    assert_eq!(ticket_message.body.ttl_s(), JOINED_TTL_S);
+    for (message, me) in [(master_message, mk(&dev(1))), (ticket_message, mk(&dev(4)))] {
+        let last = message.sent_at + message.body.ttl_s();
+        assert_ne!(
+            check_payload(&message, &me, &log.chain, last),
+            Err(InboxError::Expired)
+        );
+        assert_eq!(
+            check_payload(&message, &me, &log.chain, last + 1),
+            Err(InboxError::Expired)
+        );
+    }
+}
+
 #[test]
 fn debug_output_never_shows_a_master_secret() {
     let log = devices_log();
@@ -357,6 +380,15 @@ fn a_pre_join_read_verifies_only_for_its_address_and_signature() {
     let mut other = auth.clone();
     other.method = "DELETE".into();
     assert_eq!(verify_pre_auth(&other), Err(InboxError::Signature));
+    // The same fields signed under the payload's domain are no pre-join read.
+    let mut fields = serde_json::to_value(&auth).unwrap();
+    fields.as_object_mut().unwrap().remove("sig");
+    let bytes = signing_bytes(INBOX_DOMAIN, &fields).unwrap();
+    let mut crossed = auth.clone();
+    crossed.sig = ad4m_hash_chain::encode_proof_value(
+        &ed25519_dalek::Signer::sign(&dev(4), &bytes).to_bytes(),
+    );
+    assert_eq!(verify_pre_auth(&crossed), Err(InboxError::Signature));
 }
 
 #[test]

@@ -35,6 +35,9 @@ use serde_json::Value;
 /// The secret of the store key the store tests run with (`TestStore`).
 pub const TEST_STORE_SECRET: [u8; 32] = [7; 32];
 
+/// The `sentAt` of the person's inbox messages: the test store's clock at the start.
+pub const SENT_AT: u64 = 1_800_000_000;
+
 /// The `did:key` of the test store's key: the `store` a person's requests name by default.
 pub fn test_store_did() -> String {
     identity_store::StoreKey::from_secret(TEST_STORE_SECRET).did()
@@ -461,7 +464,7 @@ impl Person {
         let payload = sign_payload(
             record.sign.clone(),
             body,
-            0,
+            SENT_AT,
             self.signed_by(),
             &self.current_master(),
         )
@@ -481,7 +484,7 @@ impl Person {
         let payload = sign_payload(
             device.sign_key(),
             body,
-            0,
+            SENT_AT,
             self.signed_by(),
             &self.current_master(),
         )

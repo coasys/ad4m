@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
-use crate::domain::{signing_bytes, verify_signed, wipe_value, DomainError};
+use crate::domain::{labelled_bytes, signing_bytes, verify_signed, wipe_value, DomainError};
 use crate::keys::{is_ed25519_multikey, X25519Secret};
 use crate::link::{
     decode_secret, offer_commit, verify_offer, LinkError, OfferString, SignedBy, SignedOffer,
@@ -30,11 +30,18 @@ use crate::link::{
 use crate::seal;
 use crate::{KelChain, KeyId};
 
-/// The signing domain of inbox payloads and of a pre-join read; also the `info` label of the
-/// seal (`"coasys:inbox" ‖ 0x00 ‖ address`).
+/// The signing domain of inbox payloads; also the `info` label of the seal
+/// (`"coasys:inbox" ‖ 0x00 ‖ address`).
 pub const INBOX_DOMAIN: &str = "coasys:inbox";
+/// The signing domain of a pre-join read.
+pub const INBOX_READ_DOMAIN: &str = "coasys:inbox-read";
+/// The label of a pre-join address's hash.
+pub const INBOX_ADDRESS_LABEL: &str = "coasys:inbox-address";
 /// A joined message waits up to 30 days.
 pub const JOINED_TTL_S: u64 = 30 * 86_400;
+/// A master key waits up to 24 hours: it is the one secret the inbox carries that does not
+/// expire by itself.
+pub const MASTER_TTL_S: u64 = 86_400;
 /// The longest sealed text (base64url) the store keeps.
 pub const MAX_SEALED_BYTES: usize = 8 * 1024;
 /// Pre-join messages per writing identity at one address, and per offer over every address.
@@ -91,6 +98,8 @@ pub enum InboxError {
     Ticket(LinkError),
     #[error("the secret is not master key {0} of the log")]
     Master(u32),
+    #[error("the message is older than its kind lives")]
+    Expired,
     #[error("{0}")]
     Domain(#[from] DomainError),
 }
@@ -106,6 +115,7 @@ impl InboxError {
             InboxError::Signature => "signature",
             InboxError::Ticket(_) => "ticket",
             InboxError::Master(_) => "master",
+            InboxError::Expired => "expired",
             InboxError::Domain(_) => "domain",
         }
     }
@@ -124,7 +134,7 @@ fn is_device_r(r: &str) -> bool {
 }
 
 /// The pre-join address of a device string's `sign` and `r`:
-/// `base58btc(sha256(signing_bytes("coasys:inbox", {"sign": sign, "r": r})))`.
+/// `base58btc(sha256(JCS({"domain": "coasys:inbox-address", "r": r, "sign": sign})))`.
 pub fn pre_address(sign: &str, r: &str) -> Result<String, InboxError> {
     if !is_ed25519_multikey(sign) {
         return Err(malformed("sign is an Ed25519 multikey"));
@@ -132,7 +142,7 @@ pub fn pre_address(sign: &str, r: &str) -> Result<String, InboxError> {
     if !is_device_r(r) {
         return Err(malformed("r is 16 bytes of base58btc"));
     }
-    let bytes = signing_bytes(INBOX_DOMAIN, &json!({ "sign": sign, "r": r }))?;
+    let bytes = labelled_bytes(INBOX_ADDRESS_LABEL, &json!({ "sign": sign, "r": r }))?;
     Ok(bs58::encode(sha256(&bytes)).into_string())
 }
 
@@ -178,6 +188,17 @@ pub enum InboxBody {
         /// The Ed25519 secret of that master key, 32 bytes, base58btc.
         secret: MasterSecret,
     },
+}
+
+impl InboxBody {
+    /// How long a message of this kind lives, in seconds: the `ttl` its sender writes it
+    /// with, and the oldest `sentAt` [`check_payload`] takes.
+    pub fn ttl_s(&self) -> u64 {
+        match self {
+            InboxBody::OfferTicket(_) => JOINED_TTL_S,
+            InboxBody::Master { .. } => MASTER_TTL_S,
+        }
+    }
 }
 
 /// The base58btc text of a master key's secret: wiped when dropped, a plain string on the wire,
@@ -329,11 +350,12 @@ pub enum Accept {
 }
 
 /// The device's checks after opening, against its replayed copy of the log, at `now`:
-/// `to` is `me`; `by` names a master key of the identity, valid at a position the log holds
-/// with that hash; the signature verifies. An offer ticket's signed offer verifies
-/// (`link::verify_offer`), names the ticket's offer, is signed by the same master key, is
-/// bound to `me`, and its commit is the ticket's `s`. A `Master` secret must be
-/// `masters[index]` of the log; `index` must be the current master, or the answer is `Stale`.
+/// `to` is `me`; `sentAt` is at most [`InboxBody::ttl_s`] before `now`; `by` names a master
+/// key of the identity, valid at a position the log holds with that hash; the signature
+/// verifies. An offer ticket's signed offer verifies (`link::verify_offer`), names the ticket's
+/// offer, is signed by the same master key, is bound to `me`, and its commit is the ticket's
+/// `s`. A `Master` secret must be `masters[index]` of the log; `index` must be the current
+/// master, or the answer is `Stale`.
 ///
 /// A payload carries no single-use mark: a store can deliver an exact copy of a message again,
 /// and while its master is still current the copy passes as the first did. A consumer acts
@@ -347,6 +369,9 @@ pub fn check_payload(
 ) -> Result<Accept, InboxError> {
     if p.to != me {
         return Err(InboxError::Recipient);
+    }
+    if p.sent_at.saturating_add(p.body.ttl_s()) < now {
+        return Err(InboxError::Expired);
     }
     let state = chain.state();
     let master = state
@@ -459,9 +484,9 @@ fn pre_auth_value(auth: &PreInboxAuth) -> Value {
     })
 }
 
-/// The bytes the device key signs: `signing_bytes("coasys:inbox", auth without sig)`.
+/// The bytes the device key signs: `signing_bytes("coasys:inbox-read", auth without sig)`.
 pub fn pre_auth_signing_bytes(auth: &PreInboxAuth) -> Result<Vec<u8>, InboxError> {
-    Ok(signing_bytes(INBOX_DOMAIN, &pre_auth_value(auth))?)
+    Ok(signing_bytes(INBOX_READ_DOMAIN, &pre_auth_value(auth))?)
 }
 
 /// A pre-join read of the inbox of `sign`'s device string with `r`, at the store whose key is
@@ -499,7 +524,7 @@ pub fn verify_pre_auth(auth: &PreInboxAuth) -> Result<(), InboxError> {
         return Err(malformed("address is not pre_address(sign, r)"));
     }
     let sig = decode_proof_value(&auth.sig).ok_or(InboxError::Signature)?;
-    if !verify_signed(INBOX_DOMAIN, &pre_auth_value(auth), &auth.sign, &sig) {
+    if !verify_signed(INBOX_READ_DOMAIN, &pre_auth_value(auth), &auth.sign, &sig) {
         return Err(InboxError::Signature);
     }
     Ok(())

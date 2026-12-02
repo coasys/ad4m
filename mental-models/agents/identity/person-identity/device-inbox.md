@@ -21,12 +21,12 @@ sender                              identity store                    device
 
 | Address | Writer | Reader | The store drops a message |
 |---|---|---|---|
-| pre-join `pre:<a>`, a hash of the device's signing key and a random value (`pre_address`) | the current master key that opened an `open` offer bound to the device key | the device key, with the `X-Coasys-Inbox` header (`PreInboxAuth`) | when the offer expires or leaves `open` |
-| joined `<scid>/<keyId>`, for a device key valid at the head without the bot mark | the current master key | a signed request of that key | after 30 days, when that key is revoked or unlinked, or when a `rotate` replaces the master key that wrote it |
+| pre-join `pre:<a>`, a hash of the device's signing key and a random value (`pre_address`) | the current master key that opened an `open` offer bound to the device key | the device key, with the `X-Coasys-Inbox` header (`PreInboxAuth`) | when the offer expires or leaves `open`, or sooner at the writer's TTL |
+| joined `<scid>/<keyId>`, for a device key valid at the head without the bot mark | the current master key | a signed request of that key | after the writer's TTL, at most 30 days; when that key is revoked or unlinked, or when a `rotate` replaces the master key that wrote it |
 
 3. A pre-join inbox holds at most 2 messages per writing identity, and one offer backs at most 2 messages. A joined inbox holds at most 16. A sealed message is at most 8 KiB.
 4. A list request deletes nothing. It can wait for a message (`?wait=`). It returns one page of at most 4 MiB, by a rising `seq`; the device continues with `?after=<last seq>` until a page is empty.
-5. The device opens a message (`open`) and checks it against its replayed log (`check_payload`). The result is `ClaimOffer`, `KeepMaster`, or `Stale` for a master key that is not the current one.
+5. The device opens a message (`open`) and checks it against its replayed log (`check_payload`). The result is `ClaimOffer`, `KeepMaster`, or `Stale` for a master key that is not the current one. A message older than the TTL of its body is refused: 24 hours for `Master`, which its sender writes with that TTL, and 30 days for `OfferTicket`.
 
 </details>
 

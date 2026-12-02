@@ -1622,6 +1622,7 @@ fn the_joined_inbox_calls_answer_and_refuse_as_the_store_does() {
     let write = InboxWrite {
         sealed: sealed.as_str().unwrap().to_string(),
         bind: None,
+        ttl: None,
     };
     let body = serde_json::to_value(&write).unwrap();
     let req = apps.signed(&server, name, "master", None, "PUT", &path, Some(&body));
@@ -1712,6 +1713,7 @@ fn the_pre_join_inbox_calls_carry_the_ticket_and_the_devices_own_read() {
             sign: pre["sign"].as_str().unwrap().to_string(),
             r: pre["r"].as_str().unwrap().to_string(),
         }),
+        ttl: None,
     };
     let path = format!("/v1/inbox/pre/{a}");
     let body = serde_json::to_value(&write).unwrap();
@@ -1861,6 +1863,7 @@ fn an_inbox_long_poll_answers_within_the_hosts_ten_seconds() {
     let write = InboxWrite {
         sealed: sealed.as_str().unwrap().to_string(),
         bind: None,
+        ttl: None,
     };
     let body = serde_json::to_value(&write).unwrap();
     let req = apps.signed(&server, name, "master", None, "PUT", &path, Some(&body));
@@ -1914,9 +1917,29 @@ fn the_record_calls_keep_the_record_byte_for_byte_and_refuse_a_stale_version() {
         })
     );
 
+    // The same envelope again (a retry): the stored receipt.
     let req = apps.signed(&server, name, "d1", Some("d1"), "PUT", &path, Some(&body));
     assert_eq!(
-        refusal(block_on(store.put_record(did, &record, &req))),
+        block_on(store.put_record(did, &record, &req)).unwrap(),
+        stored
+    );
+    // Another envelope at the stored version: refused.
+    let other: SealedRecord =
+        serde_json::from_value(apps.run("sealedRecord", json!({ "name": name, "version": 1 })))
+            .unwrap();
+    assert_ne!(other, record);
+    let other_body = serde_json::to_value(&other).unwrap();
+    let req = apps.signed(
+        &server,
+        name,
+        "d1",
+        Some("d1"),
+        "PUT",
+        &path,
+        Some(&other_body),
+    );
+    assert_eq!(
+        refusal(block_on(store.put_record(did, &other, &req))),
         IdentityErrorCode::Invalid {
             reason: "version".into()
         }

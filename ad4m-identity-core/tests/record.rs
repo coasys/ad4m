@@ -23,9 +23,12 @@ fn stores() -> Vec<String> {
     vec![mk(&store_key())]
 }
 
+/// The store's clock when it accepted a write in these tests.
+const ACCEPTED_AT: u64 = LINK_NOW;
+
 /// The store's receipt for `s`, accepted when the log was `chain` (at its head).
 fn receipt(s: &SealedRecord, chain: &KelChain) -> RecordReceipt {
-    sign_receipt(chain.id(), s, chain.head().seq, &store_key()).unwrap()
+    sign_receipt(chain.id(), s, chain.head().seq, ACCEPTED_AT, &store_key()).unwrap()
 }
 
 /// [`open_record`] of `s` as a reader fetches it right after the store accepted it: with the
@@ -36,7 +39,7 @@ fn open(
     entry: &str,
     secret: &X25519Secret,
 ) -> Result<PrivateRecord, RecordError> {
-    open_record(s, &receipt(s, chain), chain, &stores(), entry, secret)
+    open_record(s, &receipt(s, chain), chain, &stores(), 0, entry, secret)
 }
 
 /// A record of `version` signed by d1.
@@ -55,6 +58,19 @@ fn sealed_by(log: &Log, version: u64, recovery: bool, signer: &SigningKey) -> Se
         recovery,
         signer,
         &mut TestRng::new(&format!("record {version}")),
+    )
+    .unwrap()
+}
+
+/// Version 1 by d1, with the record key and nonce the `seed` draws.
+fn sealed_with_seed(log: &Log, seed: &str) -> SealedRecord {
+    seal_record(
+        &log.chain,
+        1,
+        &record_fixture(),
+        None,
+        &dev(1),
+        &mut TestRng::new(seed),
     )
     .unwrap()
 }
@@ -206,11 +222,19 @@ fn a_version_past_the_safe_integers_is_refused_not_a_panic() {
     let accepted = receipt(&s, &log.chain);
     s.version = 1 << 53;
     assert!(matches!(
-        open_record(&s, &accepted, &log.chain, &stores(), "d1", &enc_secret(1)),
+        open_record(
+            &s,
+            &accepted,
+            &log.chain,
+            &stores(),
+            0,
+            "d1",
+            &enc_secret(1)
+        ),
         Err(RecordError::Malformed(_))
     ));
     assert!(matches!(
-        RecordReceipt::unsigned(&scid(&log), &s, 1, "did:key:z"),
+        RecordReceipt::unsigned(&scid(&log), &s, 1, ACCEPTED_AT, "did:key:z"),
         Err(RecordError::Malformed(_))
     ));
     assert!(matches!(
@@ -738,6 +762,7 @@ fn a_revoked_or_bot_device_cannot_sign_a_record() {
             &accepted,
             &log.chain,
             &stores(),
+            0,
             "d1",
             &enc_secret(1)
         ),
@@ -820,6 +845,7 @@ fn the_current_master_signs_a_record_and_a_replaced_one_does_not() {
             &accepted,
             &log.chain,
             &stores(),
+            0,
             "d2",
             &enc_secret(2)
         ),
@@ -1191,7 +1217,15 @@ fn a_record_written_before_a_rotation_or_a_revocation_still_opens_for_its_reader
         (RECOVERY_ENTRY, recovery_secret_fixture()),
     ] {
         assert_eq!(
-            open_record(&by_master, &accepted, &log.chain, &stores(), entry, &secret),
+            open_record(
+                &by_master,
+                &accepted,
+                &log.chain,
+                &stores(),
+                0,
+                entry,
+                &secret
+            ),
             Ok(record_fixture()),
             "the record the old master wrote no longer opens for {entry} after the rotation"
         );
@@ -1210,6 +1244,7 @@ fn a_record_written_before_a_rotation_or_a_revocation_still_opens_for_its_reader
         &accepted,
         &log.chain,
         &stores(),
+        0,
         "d1",
         &enc_secret(1),
     );
@@ -1239,13 +1274,115 @@ fn a_record_written_before_a_rotation_or_a_revocation_still_opens_for_its_reader
     );
 }
 
+/// A device key is stolen, writes a record, and is revoked later with a `since` that names the
+/// theft. The receipt's seq is before the revoke, so only its `time` says that the thief may
+/// have written it.
+#[test]
+fn a_writer_revoked_since_before_the_receipt_time_is_not_trusted() {
+    let read_after_revoke = |since_ms: u64| {
+        let mut log = devices_log();
+        let by_d2 = sealed_by(&log, 1, false, &dev(2));
+        let accepted = receipt(&by_d2, &log.chain);
+        log.revoke_since(&["d2"], since_ms);
+        open_record(
+            &by_d2,
+            &accepted,
+            &log.chain,
+            &stores(),
+            0,
+            "d1",
+            &enc_secret(1),
+        )
+    };
+    let distrusted = Err(RecordError::Signer("d2".into()));
+    assert_eq!(read_after_revoke((ACCEPTED_AT - 100) * 1000), distrusted);
+    // `since` counts in whole seconds, as the receipt's time does.
+    assert_eq!(read_after_revoke(ACCEPTED_AT * 1000 + 999), distrusted);
+    assert_eq!(
+        read_after_revoke((ACCEPTED_AT + 1) * 1000),
+        Ok(record_fixture())
+    );
+}
+
+/// A store (or the network) serves an older envelope: its receipt still holds, so only the
+/// version the reader already had tells it apart.
+#[test]
+fn an_envelope_below_the_readers_version_is_refused() {
+    let log = devices_log();
+    let old = sealed(&log, 1, false);
+    let accepted = receipt(&old, &log.chain);
+    let read = |min_version: u64| {
+        open_record(
+            &old,
+            &accepted,
+            &log.chain,
+            &stores(),
+            min_version,
+            "d1",
+            &enc_secret(1),
+        )
+    };
+    assert_eq!(read(0), Ok(record_fixture()));
+    assert_eq!(read(1), Ok(record_fixture()));
+    assert_eq!(read(2), Err(RecordError::Rollback { version: 1, min: 2 }));
+}
+
+/// A writer gives d2 another record key and a ciphertext that opens under it, so that d2 would
+/// read another text than the rest from one envelope. The signed `keyHash` stops it.
+#[test]
+fn a_wrap_of_another_record_key_to_one_reader_does_not_open() {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use chacha20poly1305::XChaCha20Poly1305;
+
+    let log = devices_log();
+    let mut s = sealed(&log, 1, false);
+    let other = sealed_with_seed(&log, "another key");
+    let other_key = record_key(&log, &other.wrapped["d2"], &enc_secret(2));
+    assert_ne!(
+        other_key,
+        record_key(&log, &s.wrapped["d2"], &enc_secret(2))
+    );
+    // d2's wrap holds the other key, and the ciphertext is made under it with the envelope's
+    // own aad: the cipher alone accepts it.
+    let aad = record_aad(&scid(&log), 1, None, &s.key_hash).unwrap();
+    let nonce = bs58::decode(&s.nonce).into_vec().unwrap();
+    let ciphertext = XChaCha20Poly1305::new(other_key.as_slice().into())
+        .encrypt(
+            nonce.as_slice().into(),
+            Payload {
+                msg: serde_json::to_string(&record_fixture()).unwrap().as_bytes(),
+                aad: &aad,
+            },
+        )
+        .unwrap();
+    s.ciphertext = {
+        use base64::Engine;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ciphertext)
+    };
+    s.wrapped.insert("d2".into(), other.wrapped["d2"].clone());
+    resign(&mut s, &log, &dev(1));
+    assert_eq!(
+        open(&s, &log.chain, "d2", &enc_secret(2)),
+        Err(RecordError::Open)
+    );
+
+    // A keyHash that is no hash is refused by the store.
+    let mut bad = sealed(&log, 1, false);
+    bad.key_hash = "zNotAHash".into();
+    resign(&mut bad, &log, &dev(1));
+    assert!(matches!(
+        check_sealed(&bad, &log.chain),
+        Err(RecordError::Malformed(_))
+    ));
+}
+
 #[test]
 fn a_receipt_that_does_not_hold_is_refused() {
     let mut log = devices_log();
     let by_d2 = sealed_by(&log, 1, false, &dev(2));
     let good = receipt(&by_d2, &log.chain);
     let read = |r: &RecordReceipt, chain: &KelChain| {
-        open_record(&by_d2, r, chain, &stores(), "d1", &enc_secret(1))
+        open_record(&by_d2, r, chain, &stores(), 0, "d1", &enc_secret(1))
     };
     assert_eq!(read(&good, &log.chain), Ok(record_fixture()));
 
@@ -1267,6 +1404,13 @@ fn a_receipt_that_does_not_hold_is_refused() {
         read(&later, &log.chain),
         Err(RecordError::Receipt(_))
     ));
+    // The time decides whether a later revoke's `since` reaches the write, so it is signed.
+    let mut earlier = good.clone();
+    earlier.time -= 1;
+    assert!(matches!(
+        read(&earlier, &log.chain),
+        Err(RecordError::Receipt(_))
+    ));
     let mut garbled = good.clone();
     garbled.sig = "not a signature".into();
     assert!(matches!(
@@ -1274,7 +1418,14 @@ fn a_receipt_that_does_not_hold_is_refused() {
         Err(RecordError::Receipt(_))
     ));
     // A store the reader does not trust for heads, though its signature holds.
-    let other = sign_receipt(&scid(&log), &by_d2, good.seq, &sk("another store")).unwrap();
+    let other = sign_receipt(
+        &scid(&log),
+        &by_d2,
+        good.seq,
+        ACCEPTED_AT,
+        &sk("another store"),
+    )
+    .unwrap();
     assert!(matches!(
         read(&other, &log.chain),
         Err(RecordError::Receipt(_))
@@ -1311,7 +1462,14 @@ fn a_receipt_that_does_not_hold_is_refused() {
         Err(RecordError::Receipt(_))
     ));
     // A seq past the reader's log: it reads the log first.
-    let ahead = sign_receipt(&scid(&log), &by_d2, log.chain.head().seq + 1, &store_key()).unwrap();
+    let ahead = sign_receipt(
+        &scid(&log),
+        &by_d2,
+        log.chain.head().seq + 1,
+        ACCEPTED_AT,
+        &store_key(),
+    )
+    .unwrap();
     assert!(matches!(
         read(&ahead, &log.chain),
         Err(RecordError::Receipt(_))
@@ -1322,7 +1480,8 @@ fn a_receipt_that_does_not_hold_is_refused() {
     log.revoke(&["d2"]);
     let revoked_at = log.chain.head().seq;
     assert_eq!(read(&good, &log.chain), Ok(record_fixture()));
-    let backdated = sign_receipt(&scid(&log), &by_d2, revoked_at, &store_key()).unwrap();
+    let backdated =
+        sign_receipt(&scid(&log), &by_d2, revoked_at, ACCEPTED_AT, &store_key()).unwrap();
     assert_eq!(
         read(&backdated, &log.chain),
         Err(RecordError::Signer("d2".into()))
@@ -1345,14 +1504,14 @@ fn the_receipt_round_trips_as_json_and_names_the_signed_envelope() {
     let value = serde_json::to_value(&r).unwrap();
     assert_eq!(
         value.as_object().unwrap().keys().collect::<Vec<_>>(),
-        ["envelope", "scid", "seq", "sig", "store", "version"]
+        ["envelope", "scid", "seq", "sig", "store", "time", "version"]
     );
     assert_eq!(
         serde_json::from_value::<RecordReceipt>(value.clone()).unwrap(),
         r
     );
     let mut extra = value;
-    extra["time"] = json!(1);
+    extra["extra"] = json!(1);
     assert!(serde_json::from_value::<RecordReceipt>(extra).is_err());
     assert_eq!(r.store, format!("did:key:{}", mk(&store_key())));
     // The hash covers the writer's signature too: the same fields with another sig differ,

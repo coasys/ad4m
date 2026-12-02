@@ -254,6 +254,7 @@ fn genesis(event: &Event, replay: Replay) -> Result<(ChainId, KeyState), FoldErr
         }],
         next: Some(next.clone()),
         keys: BTreeMap::new(),
+        encs: Default::default(),
         ended: false,
     };
     for key in add {
@@ -450,12 +451,7 @@ fn insert_key(
     // An enc key belongs to one key of the log, for good: a record is wrapped to it, and whoever
     // held an ended key (revoked, or unlinked) may still hold its secret, so a new key with that
     // enc would open every later version for them. A device linked again gets a new enc.
-    if replay == Replay::Full
-        && state
-            .keys
-            .values()
-            .any(|r| r.enc.as_ref() == Some(&key.enc))
-    {
+    if replay == Replay::Full && state.encs.contains(&key.enc) {
         return Err(FoldError::DuplicateKey(key.enc.clone()));
     }
     let scopes = match &key.life {
@@ -465,6 +461,7 @@ fn insert_key(
             vec![(seq, scope.clone())]
         }
     };
+    state.encs.insert(key.enc.clone());
     state.keys.insert(
         key.id.clone(),
         KeyRecord {

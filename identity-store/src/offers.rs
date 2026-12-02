@@ -274,7 +274,7 @@ impl Store {
                 .unwrap_or(60);
             return Err(ApiError::rate_limited("identity", retry));
         }
-        limits::take_identity_write(&tx, &self.settings, scid, now)?;
+        limits::take_identity_write(&tx, &self.settings, scid, &signed.by.key_id, now)?;
         let offer = &signed.offer;
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO offers (scid, offer_id, signed, kind, commit_hash, bound_key, expires, state, created_at)

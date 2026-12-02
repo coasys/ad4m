@@ -108,15 +108,17 @@ impl StoreKey {
         }
     }
 
-    /// The receipt for the record write `sealed` of `scid` the store accepted at head `seq`
-    /// (domain `coasys:record-receipt`): readers check the record's writer at `seq`.
+    /// The receipt for the record write `sealed` of `scid` the store accepted at head `seq` at
+    /// `time` (domain `coasys:record-receipt`): readers check the record's writer at `seq`, and
+    /// distrust it when a revoke's `since` is at or before `time`.
     pub fn sign_receipt(
         &self,
         scid: &str,
         sealed: &SealedRecord,
         seq: u64,
+        time: u64,
     ) -> Result<RecordReceipt, RecordError> {
-        sign_receipt(scid, sealed, seq, &self.key)
+        sign_receipt(scid, sealed, seq, time, &self.key)
     }
 }
 

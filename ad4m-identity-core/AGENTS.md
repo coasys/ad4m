@@ -20,7 +20,7 @@ request box), is informative.
 | `src/state.rs` | `KeyState`, `KeyRecord`: `key_valid_at`, `key_valid_at_time`, `bot_scope_at`, `current_master`, `key_id_of`, `device_key_id_of` (content signers: device keys only), `next_device_id`, `encryption_keys_at` |
 | `src/keys.rs` | X25519 multikeys; key-type checks; `X25519Secret`, `x25519_multikey_of`, `x25519_secret_of_ed25519` (an executor key's `enc` secret) |
 | `src/seal.rs` | the one HPKE construction (RFC 9180 base mode, X25519/HKDF-SHA256/ChaCha20-Poly1305, `base64url(enc ‖ ct)`), crate-private; used by `inbox` and `record` |
-| `src/inbox.rs` | the device inbox (spec section 17): `InboxAddress`, `pre_address`, `InboxPayload`, `InboxBody` (`OfferTicket`, `Master`), `sign_payload`, `seal`/`open`, `check_payload` → `Accept` (`ClaimOffer`, `KeepMaster`, `Stale`), `PreInboxAuth` (`sign_pre_auth`, `verify_pre_auth`), `check_sealed` (the store's shape check), the limits |
+| `src/inbox.rs` | the device inbox (spec section 17): `InboxAddress`, `pre_address`, `InboxPayload`, `InboxBody` (`OfferTicket`, `Master`), `sign_payload`, `seal`/`open`, `check_payload` → `Accept` (`ClaimOffer`, `KeepMaster`, `Stale`), `PreInboxAuth` (`sign_pre_auth`, `verify_pre_auth`), `check_sealed` (the store's shape check), the limits (`InboxBody::ttl_s`: `MASTER_TTL_S` 24 hours, `JOINED_TTL_S` 30 days) |
 | `src/record.rs` | the private details record: `SealedRecord`, `PrivateRecord`, `DeviceEntry`, `DeviceKind`, `Place`, `HoldsMaster`, `PendingRevocation`, `RevocationReason`; `readers` (who a record is wrapped to), `seal_record` (signs the envelope), `open_record` (verifies the receipt and the envelope first), `verify_envelope` → `Writer` (at the head), `envelope_signing_bytes`, `check_sealed` (the store's check), the store's `RecordReceipt` (`sign_receipt`, `verify_receipt` → `Writer` at the receipt's seq, `envelope_hash`, `RECEIPT_DOMAIN`), `record_aad`, `wrap_info`; the recovery key's `RecoveryAttestation`, `Recovery`, `attest_recovery_key`, `verify_attestation`, `recovery_of`, `attestation_signing_bytes` |
 | `src/requests.rs` | the request box: `DeviceRequestBody` (`SendMaster`, `ConfirmRevoke`), `PostedRequest`, `check_post`, `posted_bytes`, `verify_posted` (a reader's check of the poster, on `BoxedRequest`/`SignedStoreRequest`), `REQUEST_TTL_S`, `MAX_OPEN_REQUESTS`, `MAX_OPEN_REQUESTS_PER_KEY` |
 | `src/document.rs` | `did_document(chain, version, also_known_as)`: `DidDocument`, `VerificationMethod`, `DocumentMetadata`, `DocumentError` (spec section 9); the contexts `DID_CONTEXT`, `MULTIKEY_CONTEXT`, `COASYS_CONTEXT` |
@@ -44,24 +44,33 @@ request box), is informative.
 - **Secrets are wiped and never printed.** The words, the seed, a record key, an opened seal's
   plaintext and a master key decoded from the inbox sit in `zeroize::Zeroizing`; `Debug` of
   `Words`, `Seed` and `InboxBody::Master` leaves the secret out.
+- **Three inbox strings.** `coasys:inbox` signs a payload (and is the seal's `info` label),
+  `coasys:inbox-read` signs a pre-join read, and the label `coasys:inbox-address` marks the hash
+  of a pre-join address.
+- **A message dies by its kind.** `check_payload` refuses a payload whose `sentAt` plus
+  `InboxBody::ttl_s` is before `now` (`InboxError::Expired`); a sender writes it to the store
+  with the same `ttl`.
 - **A record is wrapped to `record::readers`**: every device key valid at the head without the
   bot mark, plus `"recovery"` exactly when `recoveryKey` is set; a fresh record key and nonce
   every version. The store checks the set with `record::check_sealed`.
 - **A record is signed by its writer** (`coasys:private-record`, `record::verify_envelope`): a
   device key without the bot mark valid at the head, or the current master, when it writes.
   `check_sealed` (the store, on a write) verifies the signature against the log at its head;
-  the AAD binds `scid`, `version` and `recoveryKey`.
+  the AAD binds `scid`, `version`, `recoveryKey` and `keyHash`. `keyHash` (signed, the hash of
+  the record key) makes every reader of one envelope read one plaintext: `open_record` refuses a
+  wrap that holds another key.
 - **A reader trusts the store's receipt for the seq** (`record::RecordReceipt`,
-  `coasys:record-receipt` over `{scid, version, envelope, seq, store}`, signed by the store's
+  `coasys:record-receipt` over `{scid, version, envelope, seq, time, store}`, signed by the store's
   head key; `sign_receipt`, `verify_receipt`). `open_record` takes the receipt and the trusted
   store multikeys, checks that the receipt names this scid, version and envelope
   (`envelope_hash`, the signed envelope with `sig`) and that its seq is at or below the
   reader's head, then checks the writer at the receipt's seq, not at the head: a record
-  written before its writer's revocation or a rotation still opens. A new write is checked at
+  written before its writer's revocation or a rotation still opens, unless the revoke's `since`
+  is at or before the receipt's `time` (spec K17). A new write is checked at
   the head (`seal_record`, `check_sealed`), so a revoked key cannot write again. A store can
   serve back an older envelope with its receipt, so a reader keeps the highest version it has
-  read per identity and refuses a lower one; that high-water mark is the client's state, not
-  the core's.
+  read per identity and passes it as `open_record`'s `min_version`, which refuses a lower one
+  (`Rollback`); that high-water mark is the client's state, not the core's.
 - **A recovery key counts only with the current master's attestation**
   (`record::RecoveryAttestation`, `coasys:recovery-key` over `{scid, recoveryKey, keyId}`;
   `attest_recovery_key`, `verify_attestation`, `recovery_of`). A device writer passes
@@ -131,8 +140,10 @@ generator builds; after an intended change regenerate and review the diff:
 the match code, the offer and device strings, and the `add` events (device and bot) that
 spend a claim.
 `tests/inbox.rs` covers seals (round trip, wrong key, wrong address, tampering), every refusal
-of `check_payload`, offer tickets and pre-join reads; `tests/record.rs` the wrapping (device
+of `check_payload` (a payload older than its TTL included), offer tickets and pre-join reads;
+`tests/record.rs` the wrapping (device
 keys and the recovery key, never a bot key), a revoked device and the next version, the AAD,
+the key hash, the reader's `min_version`, a revoke's `since` against the receipt's time,
 the store's check and the record JSON; `tests/requests.rs` expiry, `confirm-revoke` keys and `verify_posted`.
 `vectors/devices.json` pins them with fixed X25519 secrets and the RNG stream of
 `tests/common::TestRng`.
