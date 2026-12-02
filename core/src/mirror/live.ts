@@ -69,9 +69,12 @@ export class SharedLive {
         this.#barrier = Math.max(this.#barrier ?? 0, this.subscription.changes)
     }
 
-    /** A subscription whose first open failed disposed itself: nobody can use it again. */
+    /**
+     * Whether a new handle may take the subscription: not one whose first open failed (it
+     * disposed itself), nor one the executor ended (only its holders resubscribe it).
+     */
     get usable(): boolean {
-        return this.subscription.getSnapshot().status !== 'error'
+        return this.subscription.getSnapshot().status !== 'error' && !this.subscription.ended
     }
 
     /** A new handle on the subscription; it cancels a grace running. */
@@ -179,8 +182,7 @@ class LiveView<T> implements LiveQuery<T> {
     }
 
     resubscribe(): Promise<void> {
-        if (this.#disposed) return Promise.resolve()
-        return this.#subscription.resubscribe()
+        return this.#disposed ? Promise.resolve() : this.#subscription.resubscribe()
     }
 
     dispose(): void {
