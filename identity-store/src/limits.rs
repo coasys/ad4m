@@ -1,8 +1,8 @@
 //! The identity bucket: a token bucket per identity over its writes (offer opens, inbox
 //! writes, record writes, request posts). `IDENTITY_BURST` writes pass at once, then one per
-//! `IDENTITY_REFILL_S` seconds. Inside it each writing key has its own, smaller bucket (6/10 of
-//! the burst, at least 1, refilling at half the rate), so one key cannot drain the bucket for
-//! the master and the other devices. Past either the store answers `429 {scope:"identity"}`
+//! `IDENTITY_REFILL_S` seconds (a 0 in either counts as 1). Inside it each writing key has its
+//! own, smaller bucket (6/10 of the burst, at least 1, refilling at half the rate), so one key
+//! cannot drain the bucket for the master and the other devices. Past either the store answers `429 {scope:"identity"}`
 //! with `Retry-After`. Reads and waits never count against an identity.
 //!
 //! A write takes its tokens inside its own transaction, after every other check passed, so a
@@ -24,7 +24,7 @@ pub(crate) fn take_identity_write(
     key_id: &str,
     now: u64,
 ) -> Result<(), ApiError> {
-    let burst = u64::from(settings.identity_burst);
+    let burst = u64::from(settings.identity_burst).max(1);
     let refill = settings.identity_refill_s.max(1);
     take(
         conn,

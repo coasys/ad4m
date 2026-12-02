@@ -43,7 +43,9 @@ request box), is informative.
   workspace); 0.13 moved to rand_core 0.9.
 - **Secrets are wiped and never printed.** The words, the seed, a record key, an opened seal's
   plaintext, a record's plaintext, the signing bytes of an inbox payload and a master key decoded
-  from the inbox sit in `zeroize::Zeroizing`; `Debug` of `Words`, `Seed`, `InboxBody::Master`
+  from the inbox sit in `zeroize::Zeroizing`. A JSON copy of a secret is a `domain::WipedJson`,
+  and its text is written by `ad4m_hash_chain::canonical_json_exact` (never `canonical_json`,
+  whose growing `String` leaves unwiped copies); `Debug` of `Words`, `Seed`, `InboxBody::Master`
   and `OfferTicket` leaves the secret out (`tests/wiped.rs` watches the allocator).
 - **One text per X25519 key.** `decode_x25519_multikey` refuses a non-canonical u-coordinate
   (RFC 7748), and every admission goes through it (a log's `enc` in both replays, a recovery

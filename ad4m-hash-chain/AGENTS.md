@@ -10,7 +10,7 @@ identity core, not here).
 | File | What |
 |---|---|
 | `src/lib.rs` | `Entry`, `entry_hash`, `entry_hash_json`, `entry_json`, `entry_from_json`, `ChainPolicy`, `Chain<P>`, `fold`, `fold_stored`, `import`, `compare`, `ForkEvidence`, `ChainError`, `ImportOutcome` |
-| `src/jcs.rs` | RFC 8785 canonical JSON; refuses floats (finite or not) and integers outside ±(2^53 − 1); the canonical-text check behind `entry_from_json` |
+| `src/jcs.rs` | RFC 8785 canonical JSON; refuses floats (finite or not) and integers outside ±(2^53 − 1); `canonical_json_exact` writes a secret-bearing text once, at its length, and writes none of a refused value; the canonical-text check behind `entry_from_json` |
 | `src/codec.rs` | SHA-256 multihash (`0x12 0x20`, base58btc, no multibase prefix, `Qm…`), Ed25519 multikey (`z6Mk…`), proof value |
 | `src/proof.rs` | `Proof`, `signing_input`, `signing_input_json`, `verify_proof`, `verify_proof_json` (`eddsa-jcs-2022` with `domain`, Ed25519 `verify_strict`) |
 | `src/store.rs` | feature `store`: `ChainStore`, `StoredEntry`, `StoreError`, `MemoryChainStore` |

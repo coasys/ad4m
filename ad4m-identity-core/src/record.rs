@@ -55,6 +55,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
+#[cfg(feature = "build")]
+use crate::domain::WipedJson;
 use crate::domain::{signing_bytes, verify_signed};
 use crate::keys::{is_usable_x25519_multikey, is_x25519_multikey, X25519Secret};
 use crate::seal::{self, b64};
@@ -822,8 +824,12 @@ pub fn seal_unsigned<R: CryptoRng + RngCore>(
     };
     check_operators(record)?;
     let state = chain.state();
-    let value = serde_json::to_value(record).map_err(|e| malformed(e.to_string()))?;
-    let text = canonical_json(&value).map_err(|e| malformed(e.to_string()))?;
+    // The record names the person's devices: the JSON copy and the text are wiped, and the text
+    // is written once at its length, so no shorter copy of it is left in freed memory.
+    let value = WipedJson::of(record).map_err(|e| malformed(e.to_string()))?;
+    let text = Zeroizing::new(
+        ad4m_hash_chain::canonical_json_exact(&value.0).map_err(|e| malformed(e.to_string()))?,
+    );
     let mut key = Zeroizing::new([0u8; RECORD_KEY_LEN]);
     rng.fill_bytes(key.as_mut());
     let mut nonce = [0u8; NONCE_LEN];

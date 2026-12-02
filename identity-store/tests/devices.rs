@@ -1740,6 +1740,21 @@ async fn the_bucket_size_and_refill_come_from_the_settings() {
     );
 }
 
+/// A burst of 0 would refuse every write for good, so it counts as 1, as a refill of 0 does.
+#[tokio::test]
+async fn a_bucket_size_of_0_counts_as_1() {
+    let t = TestStore::with_identity_burst(0);
+    let alice = Person::new("alice");
+    t.publish(&alice).await;
+    let path = format!("/v1/private/{}", alice.scid());
+    let d1 = ("d1", &alice.device_key(1));
+    let write = |v: u64| serde_json::to_value(alice.sealed_record(v, None)).unwrap();
+    let first = signed_body(&t, &alice, "PUT", &path, &write(1), d1).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    let second = signed_body(&t, &alice, "PUT", &path, &write(2), d1).await;
+    assert_eq!(second.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
 #[tokio::test]
 async fn a_refused_write_takes_no_token() {
     let t = TestStore::new();

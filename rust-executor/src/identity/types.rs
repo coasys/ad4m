@@ -638,7 +638,8 @@ pub struct RecordReceipt {
     pub envelope: String,
     #[ts(type = "number")]
     pub seq: u64,
-    /// The store's clock when it accepted the write, unix seconds.
+    /// The store's clock when it accepted the write, in seconds: a reader refuses a writer
+    /// revoked with a `since` at or before it.
     #[ts(type = "number")]
     pub time: u64,
     /// did:key of the store.

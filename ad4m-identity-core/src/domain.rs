@@ -223,8 +223,8 @@ fn add_domain(domain: &str, value: &mut Value) -> Result<(), DomainError> {
     Ok(())
 }
 
-/// A JSON value that holds a secret (an inbox `master` body): every string in it is wiped when
-/// it drops. Build the value inside it (`WipedJson(json!({..}))`) or with [`WipedJson::of`], so
+/// A JSON value that holds a secret (an inbox `master` body, a private record): every string in
+/// it is wiped when it drops. Build the value inside it (`WipedJson(json!({..}))`) or with [`WipedJson::of`], so
 /// that no unwiped JSON copy of the secret is left.
 pub(crate) struct WipedJson(pub(crate) Value);
 
