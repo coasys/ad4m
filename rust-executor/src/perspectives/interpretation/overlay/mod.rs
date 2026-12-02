@@ -48,6 +48,7 @@ pub(crate) use accept::{accept_interpretation, list_overlays, reject_interpretat
 pub use classes::InterpretationRunCursor;
 pub(crate) use classes::{
     ensure_interpretation_overlay_classes, mint_interpretation_run, InterpretationRunMeta,
+    INTERPRETATION_OVERLAY, INTERPRETATION_RUN,
 };
 use gate::{gate_update, inferred_snapshot};
 use write::write_overlay;
@@ -636,7 +637,7 @@ mod tests {
         .await;
 
         // Human edits the real value in place (diverging from the baseline).
-        p.update_subject(
+        p.update_subject_raw(
             SubjectClassOption {
                 class_name: Some("Intention".to_string()),
                 query: None,
@@ -691,7 +692,7 @@ mod tests {
         let base = "soa://ext/intention/seed-1";
 
         // A non-LLM actor creates the instance directly (no overlay is minted).
-        p.create_subject(
+        p.create_subject_raw(
             SubjectClassOption {
                 class_name: Some("Intention".to_string()),
                 query: None,

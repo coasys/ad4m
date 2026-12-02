@@ -26,11 +26,11 @@
 //! structure.
 
 use super::types::{ModelShape, ShapeResolver};
-use crate::perspectives::shacl_parser::{ABSTRACT_PREDICATE, ALIAS_PREDICATE};
+use crate::perspectives::shacl_parser::{class_name_of, ABSTRACT_PREDICATE, ALIAS_PREDICATE};
 use crate::perspectives::sparql_store::EvalStop;
 use crate::perspectives::sparql_store::SparqlStore;
-use crate::perspectives::subject_classes_of::{concrete_subject_class_names, local_name};
-use deno_core::anyhow::Error;
+use crate::perspectives::subject_classes_of::{concrete_subject_classes, local_name};
+use anyhow::Error;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -39,41 +39,88 @@ use std::sync::Arc;
 /// cached by the perspective until the installed shapes change.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct AbstractIndex {
+    /// By target class IRI.
     abstract_classes: BTreeSet<String>,
-    /// class name → property name → { abstract class name → alias }.
+    /// class (target class IRI) → property name → { abstract class name →
+    /// alias }. By IRI: two classes of one name have their own aliases.
     aliases: HashMap<String, HashMap<String, BTreeMap<String, String>>>,
 }
 
 impl AbstractIndex {
-    pub fn load(store: &SparqlStore) -> Result<Self, Error> {
-        let marked = format!(
+    /// The query [`load`] runs for the abstract-class markers. Every
+    /// definition triple joins a *counting* reifier through `join_once`, so a
+    /// triple asserted by two signers still yields one row.
+    fn marked_query(guard: &super::sparql_builder::LinkGuard) -> String {
+        format!(
             r#"
             SELECT ?targetClass WHERE {{
-                ?targetClass <rdf://type> <ad4m://SubjectClass> .
-                ?targetClass <ad4m://shape> ?shape .
-                ?shape <{ABSTRACT_PREDICATE}> ?marker .
+                {type_once}
+                {shape_once}
+                {marker_once}
             }}
-            "#
-        );
-        let rows: Vec<Value> = serde_json::from_str(&store.query(&EvalStop::none(), &marked)?)?;
+            "#,
+            type_once = guard.join_once(
+                "?_gr_type",
+                "?targetClass",
+                "<rdf://type>",
+                "<ad4m://SubjectClass>"
+            ),
+            shape_once = guard.join_once("?_gr_shape", "?targetClass", "<ad4m://shape>", "?shape"),
+            marker_once = guard.join_once(
+                "?_gr_marker",
+                "?shape",
+                &format!("<{ABSTRACT_PREDICATE}>"),
+                "?marker"
+            ),
+        )
+    }
+
+    /// The query [`load`] runs for the property aliases, with the same
+    /// one-row-per-guarded-triple rule as [`marked_query`].
+    fn aliased_query(guard: &super::sparql_builder::LinkGuard) -> String {
+        format!(
+            r#"
+            SELECT ?targetClass ?prop ?alias WHERE {{
+                {type_once}
+                {shape_once}
+                {prop_once}
+                {alias_once}
+            }}
+            "#,
+            type_once = guard.join_once(
+                "?_ga_type",
+                "?targetClass",
+                "<rdf://type>",
+                "<ad4m://SubjectClass>"
+            ),
+            shape_once = guard.join_once("?_ga_shape", "?targetClass", "<ad4m://shape>", "?shape"),
+            prop_once = guard.join_once("?_ga_prop", "?shape", "<sh://property>", "?prop"),
+            alias_once = guard.join_once(
+                "?_ga_alias",
+                "?prop",
+                &format!("<{ALIAS_PREDICATE}>"),
+                "?alias"
+            ),
+        )
+    }
+
+    pub fn load(store: &SparqlStore) -> Result<Self, Error> {
+        // Every definition triple joins a *counting* reifier, as the shape loader's do: a
+        // marker or an alias a peer sent whose stored verdict does not count must neither
+        // make a class abstract (which blocks its create) nor pick the property an abstract
+        // write targets.
+        let guard = super::sparql_builder::LinkGuard::default();
+        let rows: Vec<Value> =
+            serde_json::from_str(&store.query(&EvalStop::none(), &Self::marked_query(&guard))?)?;
         let abstract_classes = rows
             .iter()
             .filter_map(|r| r["targetClass"].as_str())
-            .map(local_name)
-            .filter(|n| !n.is_empty())
+            .filter(|c| !local_name(c).is_empty())
+            .map(str::to_string)
             .collect();
 
-        let aliased = format!(
-            r#"
-            SELECT ?targetClass ?prop ?alias WHERE {{
-                ?targetClass <rdf://type> <ad4m://SubjectClass> .
-                ?targetClass <ad4m://shape> ?shape .
-                ?shape <sh://property> ?prop .
-                ?prop <{ALIAS_PREDICATE}> ?alias .
-            }}
-            "#
-        );
-        let rows: Vec<Value> = serde_json::from_str(&store.query(&EvalStop::none(), &aliased)?)?;
+        let rows: Vec<Value> =
+            serde_json::from_str(&store.query(&EvalStop::none(), &Self::aliased_query(&guard))?)?;
         let mut aliases: HashMap<String, HashMap<String, BTreeMap<String, String>>> =
             HashMap::new();
         for row in &rows {
@@ -93,7 +140,7 @@ impl AbstractIndex {
             match serde_json::from_str::<BTreeMap<String, String>>(&json) {
                 Ok(map) => {
                     aliases
-                        .entry(local_name(class_uri))
+                        .entry(class_uri.to_string())
                         .or_default()
                         .entry(prop.to_string())
                         .or_default()
@@ -108,12 +155,15 @@ impl AbstractIndex {
         })
     }
 
-    pub fn is_abstract(&self, class_name: &str) -> bool {
-        self.abstract_classes.contains(class_name)
+    /// Whether `class` (a target class IRI, or a class name) is abstract.
+    pub fn is_abstract(&self, class: &str) -> bool {
+        self.abstract_classes
+            .iter()
+            .any(|c| c == class || class_name_of(c) == class)
     }
 
-    /// The name `property` of `class` answers to read through
-    /// `abstract_class`: its alias for it, or its own name.
+    /// The name `property` of `class` (a target class IRI) answers to read
+    /// through `abstract_class`: its alias for it, or its own name.
     fn name_through<'a>(&'a self, class: &str, property: &'a str, abstract_class: &str) -> &'a str {
         self.aliases
             .get(class)
@@ -141,8 +191,10 @@ impl AbstractIndex {
     }
 }
 
-/// The concrete classes an abstract class reads, each with its view (see the
-/// module docs). Sorted by class name.
+/// The concrete classes an abstract class reads, by target class IRI, each
+/// with its view (see the module docs). Sorted by IRI. Two classes of one
+/// name (`a://Task`, `b://Task`) are each their own member, read and written
+/// through their own shape.
 #[derive(Debug, Default, Clone)]
 pub struct Resolution {
     pub classes: Vec<String>,
@@ -229,7 +281,7 @@ pub fn resolve(
 ) -> Result<Resolution, Error> {
     let mut resolution = Resolution::default();
     // The classifier's list: an abstract class never conforms to another.
-    for class in concrete_subject_class_names(&EvalStop::none(), store)? {
+    for class in concrete_subject_classes(&EvalStop::none(), store)? {
         let shape = match resolver.get_shape(&class) {
             Ok(shape) => shape,
             Err(e) => {
