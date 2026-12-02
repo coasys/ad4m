@@ -66,12 +66,12 @@ example is a move to the p-diff-sync DNA that has `proof.anchor`.
 | Item | Result of the move |
 |---|---|
 | Links with the link status `Shared` | The script copies each link expression with its author, timestamp and proof. Members see the same authors and the same link verdicts. As the operator, the script copies through `runtime.exportData` and `runtime.importData`. As a managed agent, it copies through `perspective.snapshot` and `perspective.addLinkExpression`. Both paths keep the signed link expression. |
-| Links with the link status `Local` | The script copies them. They keep the link status `Local`, so they do not go to the new link-server room. |
+| Links with the link status `Local` | The script copies the local links of the owner's perspective. They keep the link status `Local`, so they do not go to the new link-server room. The local links of other members stay in the old perspective on their executors. The script does not move them, and the new URL does not give them. |
 | Links with the link verdict `invalid` | `runtime.exportData` reads all stored links, so the operator's copy has them. `runtime.importData` checks their proofs again, so they keep the link verdict `invalid`. `perspective.snapshot` does not give them, so the copy of a managed agent does not have them. |
 | Link-server room and room key | The new link-server room has a new `UID` and a new room key. The agent that runs the script authenticates first, so it becomes the admin of the new link-server room. The admitted DIDs and the room keys of the old link-server room do not move. |
 | Members | Each member joins the new URL. On a link server with an allowlist, the link-server operator must admit each member to the new link-server room first. A member who does not join stays in the old link-server room. |
 | Neighbourhood meta | The new neighbourhood expression has the meta of the old one. |
-| Executor data of the old perspective | Settings and mounts of the old perspective stay with the old perspective. |
+| Executor data of the old perspective | Settings and mounts of the old perspective stay with the old perspective. Each member sets them again on the new perspective. |
 | WE space record | The `we://url` link names the old language address. The script shows each link that names the old language address. |
 | Old link-server room and old perspective | The script does not change them. Links that members add there after the move do not go to the new neighbourhood. |
 
@@ -179,7 +179,11 @@ In these steps, `<credential file>` is a file that holds the admin credential.
    `/space/<cid>` link form.
 
 WE joins the new neighbourhood with `neighbourhood.joinFromUrl`. WE shows it
-as a new space next to the old space. The member can then leave the old space.
+as a new space next to the old space.
+
+Do not leave the old space until the new space has the same number of links
+with the link status `Shared` as the old space. The old perspective also keeps
+the member's links with the link status `Local`.
 
 The copied space record has a `we://url` link that names the old language
 address. Thus WE shows the new space with the name of the perspective and with
