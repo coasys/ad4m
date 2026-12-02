@@ -73,7 +73,8 @@ request box), is informative.
   (`envelope_hash`, the signed envelope with `sig`) and that its seq is at or below the
   reader's head, then checks the writer at the receipt's seq, not at the head: a record
   written before its writer's revocation or a rotation still opens, unless the revoke's `since`
-  is at or before the receipt's `time` (spec K17). A new write is checked at
+  is at or before the receipt's `time` (spec K17, `RecordError::Distrusted`; every other refused
+  writer is `RecordError::Signer`). A new write is checked at
   the head (`seal_record`, `check_sealed`), so a revoked key cannot write again. A store can
   serve back an older envelope with its receipt, so a reader keeps the highest version it has
   read per identity and passes it as `open_record`'s `min_version`, which refuses a lower one

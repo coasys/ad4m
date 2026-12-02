@@ -1027,8 +1027,8 @@ async fn create_makes_an_identity_that_lists_the_executor_as_d1() {
     ));
 }
 
-/// A vault that refuses to keep a master key (the person cancelled, no screen lock, …) or to
-/// raise the head mark.
+/// A vault that refuses to keep a master key (the person cancelled, no screen lock, …) or an
+/// event before its publish.
 struct RefusingVault(MemoryVault);
 
 impl Vault for RefusingVault {
@@ -1091,10 +1091,22 @@ impl Vault for RefusingVault {
         scid: &str,
         seq: u64,
     ) -> Result<Option<u64>, ad4m_identity_client::VaultError> {
-        if seq > 0 {
-            return Err(ad4m_identity_client::VaultError::Cancelled);
-        }
         self.0.head_used(scid, seq)
+    }
+
+    fn keep_publish(&self, _event: &Event) -> Result<(), ad4m_identity_client::VaultError> {
+        Err(ad4m_identity_client::VaultError::Cancelled)
+    }
+
+    fn pending_publish(
+        &self,
+        scid: &str,
+    ) -> Result<Option<Event>, ad4m_identity_client::VaultError> {
+        self.0.pending_publish(scid)
+    }
+
+    fn publish_done(&self, scid: &str) -> Result<(), ad4m_identity_client::VaultError> {
+        self.0.publish_done(scid)
     }
 }
 
@@ -1876,11 +1888,15 @@ async fn a_device_unlinks_itself_without_the_vault_and_the_master_unlinks_anothe
     assert!(chain.state().keys["d2"].revoked.is_some());
 }
 
+/// The mark goes into the vault before the publish: a vault that cannot keep it publishes
+/// nothing.
 #[tokio::test]
-async fn an_ended_key_stays_ended_when_the_vault_refuses_the_head_mark() {
+async fn nothing_is_published_when_the_vault_cannot_keep_the_event() {
     let (a, _b, _c, vault, did) = three_executors().await;
     let vault = RefusingVault(vault);
-    let revoked = revoke(
+    let events = a.events(&did).await.unwrap().len();
+    let publishes = a.fake().publishes.get();
+    let refused = revoke(
         &a,
         &vault,
         &did,
@@ -1889,22 +1905,12 @@ async fn an_ended_key_stays_ended_when_the_vault_refuses_the_head_mark() {
         &SystemClock,
         &OsRandom,
     )
-    .await
-    .unwrap();
-    assert!(
-        matches!(revoked.record, Err(ClientError::Vault(_))),
-        "{revoked:?}"
-    );
-    let unlinked = unlink_key(&a, &vault, &did, &"d3".to_string(), &SystemClock, &OsRandom)
-        .await
-        .unwrap();
-    assert!(
-        matches!(unlinked.record, Err(ClientError::Vault(_))),
-        "{unlinked:?}"
-    );
-    let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
-    assert!(chain.state().keys["d2"].revoked.is_some());
-    assert!(chain.state().keys["d3"].unlinked.is_some());
+    .await;
+    assert!(matches!(refused, Err(ClientError::Vault(_))), "{refused:?}");
+    let refused = unlink_key(&a, &vault, &did, &"d3".to_string(), &SystemClock, &OsRandom).await;
+    assert!(matches!(refused, Err(ClientError::Vault(_))), "{refused:?}");
+    assert_eq!(a.fake().publishes.get(), publishes);
+    assert_eq!(a.events(&did).await.unwrap().len(), events);
 }
 
 #[tokio::test]
@@ -1925,7 +1931,14 @@ async fn a_revoke_carries_its_since_and_the_store_refuses_one_before_the_key_was
     .await;
     assert!(early.is_err(), "{early:?}");
     assert_eq!(a.events(&did).await.unwrap().len(), seq);
-    // From now: kept in the log.
+    // The refused revoke is kept: a use that does not end d2 stays shut, since the executor's
+    // refusal does not prove the revoke never landed.
+    let shut = unlink_key(&a, &vault, &did, &"d3".to_string(), &SystemClock, &OsRandom).await;
+    assert!(
+        matches!(shut, Err(ClientError::ServedLog { .. })),
+        "{shut:?}"
+    );
+    // From now: the corrected revoke of the same key replaces it, and is kept in the log.
     revoke(
         &a,
         &vault,
@@ -4262,7 +4275,7 @@ async fn a_record_a_revoked_writer_left_is_written_over() {
     assert!(revoked.record.is_err(), "{:?}", revoked.record);
     let refused = record::read(&a, &vault, &did).await;
     assert!(
-        matches!(&refused, Err(ClientError::Record(record_core::RecordError::Signer(id))) if *id == d2),
+        matches!(&refused, Err(ClientError::Record(record_core::RecordError::Distrusted(id))) if *id == d2),
         "{refused:?}"
     );
 
@@ -4282,4 +4295,393 @@ async fn a_record_a_revoked_writer_left_is_written_over() {
         "nothing of the refused version is kept"
     );
     assert_eq!(opened.recovery, recovery);
+}
+
+/// A writer the receipt's seq does not let write is an error, not the K17 case: the record is
+/// neither read nor written over.
+#[tokio::test]
+async fn a_record_of_a_writer_not_valid_at_the_receipts_seq_is_never_written_over() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let b = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 44).await;
+    let d2 = link_app(
+        &a,
+        &vault,
+        &did,
+        &b,
+        entry("Desk", DeviceKind::DesktopApp),
+        false,
+    )
+    .await;
+    record::write(&b, &vault, &did, &[], &OsRandom)
+        .await
+        .unwrap();
+    let mut served = a.fake().call("identity.record", json!({})).await.unwrap();
+    // The store's receipt, signed again for a seq before d2's add.
+    let sealed: record_core::SealedRecord =
+        serde_json::from_value(served["record"].clone()).unwrap();
+    assert_eq!(sealed.signer, d2);
+    let receipt = record_core::sign_receipt(
+        ad4m_identity_core::scid_of(&did).unwrap(),
+        &sealed,
+        0,
+        SystemClock.now(),
+        &SigningKey::from_bytes(&STORE_SECRET),
+    )
+    .unwrap();
+    served["receipt"] = serde_json::to_value(receipt).unwrap();
+    *a.fake().serve_record.borrow_mut() = Some(served);
+
+    let puts = a.fake().record_puts.get();
+    for refused in [
+        record::read(&a, &vault, &did).await.map(|_| ()),
+        record::write(&a, &vault, &did, &[], &OsRandom)
+            .await
+            .map(|_| ()),
+    ] {
+        assert!(
+            matches!(&refused, Err(ClientError::Record(record_core::RecordError::Signer(id))) if *id == d2),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(a.fake().record_puts.get(), puts);
+}
+
+/// The desktop `d2`, which may keep the master key, linked to a new identity. Answers the
+/// identity, d2's id and the number of events of the log.
+async fn with_a_keeper(
+    a: &Custody,
+    desk: &Custody,
+    vault: &MemoryVault,
+    entropy: u8,
+) -> (String, String, usize) {
+    let did = create(a, vault, entropy).await;
+    let d2 = link_app(
+        a,
+        vault,
+        &did,
+        desk,
+        entry("Desk", DeviceKind::DesktopApp),
+        true,
+    )
+    .await;
+    let events = a.events(&did).await.unwrap().len();
+    (did, d2, events)
+}
+
+/// The executor serves the first `events` events only: sending the master key to `key_id` is
+/// refused before an unlock, a seal or an inbox put.
+async fn assert_no_master_key_on_the_prefix(
+    a: &Custody,
+    vault: &MemoryVault,
+    did: &str,
+    key_id: &str,
+    events: usize,
+) {
+    let host = ViaExecutor::new(OlderLog {
+        inner: a.rpc(),
+        events,
+    });
+    let unlocks = vault.unlocks();
+    let calls = a.fake().methods().len();
+    let refused = send_master(&host, vault, did, key_id, &SystemClock, &OsRandom).await;
+    assert!(
+        matches!(refused, Err(ClientError::ServedLog { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(vault.unlocks(), unlocks);
+    assert!(vault.pending_pushes().unwrap().is_empty());
+    let sent = a.fake().methods()[calls..].to_vec();
+    assert!(!sent.iter().any(|m| m == "identity.inboxPut"), "{sent:?}");
+}
+
+/// The executor appends the revoke or unlink, answers an error, and then serves the log from
+/// before it: the ended key gets no master key.
+#[tokio::test]
+async fn an_ended_key_whose_publish_answer_was_lost_gets_no_master_key_on_the_older_log() {
+    for unlink in [false, true] {
+        let store = TestStore::new();
+        let a = custody(&store, 1);
+        let desk = custody(&store, 2);
+        let vault = MemoryVault::new();
+        let (did, d2, before) = with_a_keeper(&a, &desk, &vault, 45).await;
+        a.fake().lose_publish_answer.set(true);
+        if unlink {
+            unlink_key(&a, &vault, &did, &d2, &SystemClock, &OsRandom)
+                .await
+                .expect_err("the answer was lost");
+        } else {
+            revoke(
+                &a,
+                &vault,
+                &did,
+                std::slice::from_ref(&d2),
+                None,
+                &SystemClock,
+                &OsRandom,
+            )
+            .await
+            .expect_err("the answer was lost");
+        }
+        assert_eq!(a.events(&did).await.unwrap().len(), before + 1);
+        assert_no_master_key_on_the_prefix(&a, &vault, &did, &d2, before).await;
+    }
+}
+
+/// A revoke whose publish never reached the store is published again by the next use of the
+/// master key, which then judges the log with it.
+#[tokio::test]
+async fn a_revoke_that_never_reached_the_store_is_published_by_the_next_master_use() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let (did, d2, before) = with_a_keeper(&a, &desk, &vault, 46).await;
+    a.fake().refuse_publish.set(true);
+    revoke(
+        &a,
+        &vault,
+        &did,
+        std::slice::from_ref(&d2),
+        None,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .expect_err("the publish failed");
+    assert_eq!(a.events(&did).await.unwrap().len(), before);
+
+    let refused = send_master(&a, &vault, &did, &d2, &SystemClock, &OsRandom).await;
+    assert!(
+        matches!(&refused, Err(ClientError::NotAKeeper(id)) if *id == d2),
+        "{refused:?}"
+    );
+    let events = a.events(&did).await.unwrap();
+    assert_eq!(events.len(), before + 1);
+    assert!(matches!(events.last().unwrap().op, Op::Revoke { .. }));
+    let scid = ad4m_identity_core::scid_of(&did).unwrap();
+    assert_eq!(vault.pending_publish(scid).unwrap(), None);
+}
+
+/// An `add` the store refuses for good (here a repeat on a spent offer) ends no key, so it does
+/// not hold the master key back.
+#[tokio::test]
+async fn an_add_the_store_refuses_for_good_does_not_hold_the_master_key_back() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 47).await;
+    let flow = LinkFlow::open(
+        &a,
+        &vault,
+        &did,
+        OfferKind::Device,
+        None,
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    desk.rpc()
+        .call(
+            "identity.claimOffer",
+            json!({ "offer": flow.offer_string(), "canKeepMaster": true }),
+        )
+        .await
+        .unwrap();
+    let claimed = flow.wait_for_claim().await.unwrap();
+    let device = entry("Desk", DeviceKind::DesktopApp);
+    let linked = flow.confirm(&claimed, device.clone(), false).await.unwrap();
+    flow.confirm(&claimed, device, false)
+        .await
+        .expect_err("the offer is spent");
+    let scid = ad4m_identity_core::scid_of(&did).unwrap();
+    assert!(vault.pending_publish(scid).unwrap().is_some());
+
+    send_master(&a, &vault, &did, &linked.key_id, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(vault.pending_publish(scid).unwrap(), None);
+}
+
+/// Forwards to the executor `a`; right after `identity.openOffer`, another holder of the master
+/// key publishes `event`.
+struct PublishAfterOpen<'a> {
+    a: &'a Custody,
+    event: Event,
+}
+
+#[async_trait(?Send)]
+impl ExecutorRpc for PublishAfterOpen<'_> {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let answer = self.a.rpc().call(method, params).await?;
+        if method == "identity.openOffer" {
+            self.a.publish(std::slice::from_ref(&self.event)).await?;
+        }
+        Ok(answer)
+    }
+}
+
+/// The offer is signed at one head, another holder revokes d2, and the ticket is signed at the
+/// next head: that head counts too, so the log from before the revoke gets no master key.
+#[tokio::test]
+async fn every_head_the_master_key_signs_at_is_noted() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let phone = custody(&store, 3);
+    let vault = MemoryVault::new();
+    let (did, d2, before) = with_a_keeper(&a, &desk, &vault, 48).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap();
+    let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
+    // The other holder's revoke: signed with the same master key, outside this vault's flows.
+    let other = vault.unlock(scid, MasterUse::Revoke, 0).unwrap();
+    let event = ad4m_identity_core::build::revoke(
+        &chain,
+        other.signer(0).unwrap(),
+        std::slice::from_ref(&d2),
+        None,
+    )
+    .unwrap();
+    let host = ViaExecutor::new(PublishAfterOpen { a: &a, event });
+    let device = device_string(&phone, STORE_URL, SystemClock.now() + 300);
+    LinkFlow::scan(
+        &host,
+        &vault,
+        &did,
+        OfferKind::Device,
+        &device,
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    assert_eq!(a.events(&did).await.unwrap().len(), before + 1);
+    assert_no_master_key_on_the_prefix(&a, &vault, &did, &d2, before).await;
+}
+
+/// Forwards to the executor `a`; after the first `identity.offers`, this holder revokes `key_id`
+/// in another flow, and the executor serves the log from before it again.
+struct RevokeDuringWait<'a> {
+    a: &'a Custody,
+    vault: &'a MemoryVault,
+    did: String,
+    key_id: String,
+    events: usize,
+    lists: Cell<usize>,
+}
+
+#[async_trait(?Send)]
+impl ExecutorRpc for RevokeDuringWait<'_> {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let mut answer = self.a.rpc().call(method, params).await?;
+        if method == "identity.log" && self.lists.get() > 0 {
+            answer["events"]
+                .as_array_mut()
+                .expect("a log has events")
+                .truncate(self.events);
+        }
+        if method == "identity.offers" {
+            self.lists.set(self.lists.get() + 1);
+            if self.lists.get() == 1 {
+                revoke(
+                    self.a,
+                    self.vault,
+                    &self.did,
+                    std::slice::from_ref(&self.key_id),
+                    None,
+                    &SystemClock,
+                    &OsRandom,
+                )
+                .await
+                .unwrap();
+            }
+        }
+        Ok(answer)
+    }
+}
+
+/// A wait for a claim keeps its first log across list requests: a mark raised meanwhile by
+/// another flow is seen before the next request is signed.
+#[tokio::test]
+async fn a_wait_for_a_claim_sees_a_mark_raised_meanwhile() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let (did, d2, before) = with_a_keeper(&a, &desk, &vault, 49).await;
+    let host = ViaExecutor::new(RevokeDuringWait {
+        a: &a,
+        vault: &vault,
+        did: did.clone(),
+        key_id: d2,
+        events: before,
+        lists: Cell::new(0),
+    });
+    let flow = LinkFlow::open(
+        &host,
+        &vault,
+        &did,
+        OfferKind::Node,
+        None,
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    let refused = flow.wait_for_claim().await;
+    assert!(
+        matches!(refused, Err(ClientError::ServedLog { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(host.rpc().lists.get(), 1);
+}
+
+/// Forwards to the executor `a`; while a push reads the store's key (`identity.log` without a
+/// refresh), another flow notes a later head of `scid`.
+struct MarkDuringPush<'a> {
+    a: &'a Custody,
+    vault: &'a MemoryVault,
+    scid: String,
+}
+
+#[async_trait(?Send)]
+impl ExecutorRpc for MarkDuringPush<'_> {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        if method == "identity.log" && params["fresh"] == false {
+            self.vault.head_used(&self.scid, 99).unwrap();
+        }
+        self.a.rpc().call(method, params).await
+    }
+}
+
+/// A mark raised between a push's log read and its seal stops the seal; the push waits on the
+/// retry list for a newer log.
+#[tokio::test]
+async fn a_push_sees_a_mark_raised_before_its_seal() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let (did, d2, _) = with_a_keeper(&a, &desk, &vault, 50).await;
+    let host = ViaExecutor::new(MarkDuringPush {
+        a: &a,
+        vault: &vault,
+        scid: ad4m_identity_core::scid_of(&did).unwrap().to_string(),
+    });
+    let calls = a.fake().methods().len();
+    let refused = send_master(&host, &vault, &did, &d2, &SystemClock, &OsRandom).await;
+    assert!(
+        matches!(refused, Err(ClientError::ServedLog { .. })),
+        "{refused:?}"
+    );
+    let sent = a.fake().methods()[calls..].to_vec();
+    assert!(!sent.iter().any(|m| m == "identity.inboxPut"), "{sent:?}");
+    assert_eq!(vault.pending_pushes().unwrap().len(), 1);
 }

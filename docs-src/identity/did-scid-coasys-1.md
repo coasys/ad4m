@@ -963,9 +963,14 @@ a new string ends the read of the last one.
 
 - *Uses the master key only on a log that is not behind.* The log it reads comes from an
   executor that may be a host's, which can serve an older, valid prefix in which a key revoked
-  since still stands. The app keeps, per identity, the highest log head seq it used the master
-  key at (raised past it by an event of its own that it published), and does not use the key on
-  a log whose head is below that. An app that has not used the key has no such mark, and a
+  since still stands. The app keeps, per identity, the highest log head seq it was served for a
+  use of the master key, and does not use the key on a log whose head is below that. Before it
+  publishes an event the master key signed, it keeps that event, whose seq counts the same way
+  until a served log reaches it: an answer that is lost does not lower the mark. A served log
+  that lacks the kept event gets it published again first. If the executor refuses that publish
+  for good, an `add` is forgotten (it ends no key), and a `revoke` or `unlink` may be replaced
+  by one the master key signs that ends all the same keys; until then the key stays unused on
+  that log. An app that has not used the key has no such mark, and a
   revocation made elsewhere is unknown to it until it is served. A revocation that races a push
   cannot be closed beyond the `since` rule (K17).
 - *Links with the holder scanning.* It reads a device string, refuses one past its `exp` or

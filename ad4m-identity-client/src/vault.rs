@@ -155,11 +155,21 @@ pub trait Vault: Send + Sync {
     /// Forgets the versions of `scid`'s record seen so far: a caller that means to read an
     /// older version on purpose resets the mark first.
     fn record_seen_reset(&self, scid: &str) -> Result<(), VaultError>;
-    /// Notes `seq` as a head of `scid`'s key log the master key was used at and answers the
-    /// highest one noted before it (`None` before the first use). An executor can serve an older
-    /// log that is still valid, with a since-revoked device in it, so a flow refuses to use the
-    /// master key on a log whose head is under the answer (`crate::request`).
+    /// Notes `seq` as a head of `scid`'s key log served for a use of the master key and answers
+    /// the highest one noted before it (`None` before the first use). An executor can serve an
+    /// older log that is still valid, with a since-revoked device in it, so a flow refuses to
+    /// use the master key on a log whose head is under the answer (`crate::request`).
     fn head_used(&self, scid: &str, seq: u64) -> Result<Option<u64>, VaultError>;
+    /// Keeps `event`, which the master key signed, before it is published; replaces the one kept
+    /// for the same identity. A publish can land while its answer is an error or lost, so until a
+    /// served log reaches the event's seq the master key is not used under it, and the event is
+    /// published again (`crate::request`). It holds public data only, no secret.
+    fn keep_publish(&self, event: &Event) -> Result<(), VaultError>;
+    /// The event of `scid` kept and not yet seen in a served log.
+    fn pending_publish(&self, scid: &str) -> Result<Option<Event>, VaultError>;
+    /// A served log reached `scid`'s kept event, or the event can never matter: the vault
+    /// forgets it (no error when it holds none).
+    fn publish_done(&self, scid: &str) -> Result<(), VaultError>;
 }
 
 /// A master key to put into a device's inbox: the identity and the device's key id. The retry
@@ -243,6 +253,7 @@ mod memory {
         unlocks: Mutex<Vec<MasterUse>>,
         record_seen: Mutex<HashMap<String, u64>>,
         head_used: Mutex<HashMap<String, u64>>,
+        publishes: Mutex<HashMap<String, Event>>,
     }
 
     impl MemoryVault {
@@ -342,6 +353,21 @@ mod memory {
 
         fn head_used(&self, scid: &str, seq: u64) -> Result<Option<u64>, VaultError> {
             raise(&self.head_used, scid, seq)
+        }
+
+        fn keep_publish(&self, event: &Event) -> Result<(), VaultError> {
+            let mut publishes = self.publishes.lock().map_err(poisoned)?;
+            publishes.insert(event.scid.clone(), event.clone());
+            Ok(())
+        }
+
+        fn pending_publish(&self, scid: &str) -> Result<Option<Event>, VaultError> {
+            Ok(self.publishes.lock().map_err(poisoned)?.get(scid).cloned())
+        }
+
+        fn publish_done(&self, scid: &str) -> Result<(), VaultError> {
+            self.publishes.lock().map_err(poisoned)?.remove(scid);
+            Ok(())
         }
     }
 

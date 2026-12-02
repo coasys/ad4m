@@ -24,7 +24,8 @@ use crate::executor::{ExecutorRpc, ViaExecutor};
 use crate::flows::master::{self, Sent};
 use crate::flows::revoke::{revoke_with, Revoked};
 use crate::request::{
-    body_bytes, master_at_head, master_log_of, master_request, scid_of, store_of, MasterPosition,
+    body_bytes, master_at_head, master_log_ending, master_log_of, master_request, scid_of,
+    store_of, MasterPosition,
 };
 use crate::vault::{MasterSigner, MasterUse, Vault};
 use crate::{ClientError, Clock, Random};
@@ -116,7 +117,15 @@ pub async fn answer<R: ExecutorRpc>(
     random: &dyn Random,
 ) -> Result<Answered, ClientError> {
     let scid = scid_of(did)?;
-    let (events, chain) = master_log_of(executor, vault, did).await?;
+    let ends: &[_] = match &request.body {
+        DeviceRequestBody::ConfirmRevoke {
+            key_ids,
+            rotate: false,
+            ..
+        } => key_ids,
+        _ => &[],
+    };
+    let (events, chain) = master_log_ending(executor, vault, did, ends).await?;
     check_poster(request, did, &chain)?;
     check_current(request, &chain, clock.now())?;
     match &request.body {

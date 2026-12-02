@@ -11,8 +11,9 @@
 //! writer got there first (the store answers a stale version) or the log's readers changed
 //! under the write, it reads and merges again.
 //!
-//! **A refused writer.** The newest version no longer opens when its writer is refused (a
-//! revoke with a `since` at or before the store's receipt time). [`read`] refuses it. [`write`]
+//! **A distrusted writer.** The newest version no longer opens when a revoke of its writer
+//! names a `since` at or before the store's receipt time (K17,
+//! [`RecordError::Distrusted`]; any other refusal stays an error). [`read`] refuses it. [`write`]
 //! still writes over it, or no later write would pass: the store keeps only the newest version
 //! and this client keeps no content, so the next version is built on an empty record that lists
 //! this device alone, with a generic entry ([`generic_entry`]) and the recovery key that counts.
@@ -72,9 +73,10 @@ enum Newest {
     Missing,
     /// Opened through this device's entry (`key_id`).
     Opened { opened: Opened, key_id: KeyId },
-    /// Its writer `writer` is refused, so nothing in it is used: only its version, which the
-    /// next write follows, and the recovery key that counts, which that write must keep.
-    Refused {
+    /// A revoke's `since` covers the write of its writer `writer` (K17), so nothing in it is
+    /// used: only its version, which the next write follows, and the recovery key that counts,
+    /// which that write must keep.
+    Distrusted {
         writer: KeyId,
         version: u64,
         recovery: Option<Recovery>,
@@ -138,8 +140,8 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
 }
 
 /// The record of `did`, the executor's identity, opened through the executor's entry; `None`
-/// before the first write. A newest version whose writer is refused is
-/// [`RecordError::Signer`].
+/// before the first write. A newest version of a distrusted writer is
+/// [`RecordError::Distrusted`].
 pub async fn read<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -149,7 +151,7 @@ pub async fn read<R: ExecutorRpc>(
     match read_at(executor, vault, did, &chain).await? {
         Newest::Missing => Ok(None),
         Newest::Opened { opened, .. } => Ok(Some(opened)),
-        Newest::Refused { writer, .. } => Err(RecordError::Signer(writer).into()),
+        Newest::Distrusted { writer, .. } => Err(RecordError::Distrusted(writer).into()),
     }
 }
 
@@ -185,9 +187,9 @@ async fn read_at<R: ExecutorRpc>(
     };
     let sealed = &stored.record;
     let stores = trusted_stores(store_of(executor, did).await?);
-    // Checked before this device's wrap is touched: what a refused writer sealed there need
+    // Checked before this device's wrap is touched: what a distrusted writer sealed there need
     // not open.
-    if let Err(RecordError::Signer(writer)) =
+    if let Err(RecordError::Distrusted(writer)) =
         verify_receipt(sealed, &stored.receipt, chain, &stores)
     {
         // The high-water holds for a version nothing is read from, too.
@@ -197,7 +199,7 @@ async fn read_at<R: ExecutorRpc>(
                 seen,
             });
         }
-        return Ok(Newest::Refused {
+        return Ok(Newest::Distrusted {
             writer,
             version: sealed.version,
             recovery: recovery_of(sealed, chain),
@@ -294,7 +296,7 @@ async fn write_from<R: ExecutorRpc>(
                 opened.recovery,
                 key_id,
             ),
-            Newest::Refused {
+            Newest::Distrusted {
                 version,
                 recovery,
                 key_id,

@@ -4,8 +4,8 @@
 
 use ad4m_hash_chain::{canonical_json, encode_proof_value, hash_bytes};
 use ad4m_identity_core::link::SignedBy;
-use ad4m_identity_core::{signing_bytes, Event, KelChain, REQUEST_DOMAIN};
-use ad4m_ldk::identity::{RequestBody, SignedRequest};
+use ad4m_identity_core::{signing_bytes, Event, KelChain, KeyId, Op, REQUEST_DOMAIN};
+use ad4m_ldk::identity::{RequestBody, SignedHead, SignedRequest};
 use serde::Serialize;
 
 use crate::executor::{ExecutorRpc, ViaExecutor};
@@ -47,15 +47,33 @@ pub(crate) async fn log_of<R: ExecutorRpc>(
     Ok((events, chain))
 }
 
-/// Refused when `chain`'s head is under the highest one this vault used the master key of
-/// `scid` at ([`Vault::head_used`]): an executor serving an older log, where a since-revoked
-/// device is still valid, gets no master signature and no master key.
+/// Whether publishing a new event that ends the keys `ends` stands in for `kept`: every key
+/// `kept` ends, the new one ends too.
+pub(crate) fn covered(kept: &Event, ends: &[KeyId]) -> bool {
+    match &kept.op {
+        Op::Revoke { revoke, .. } => revoke.iter().all(|id| ends.contains(id)),
+        Op::Unlink { unlink } => ends.contains(unlink),
+        _ => false,
+    }
+}
+
+/// Refused when `chain`'s head is under the highest one a use of the master key of `scid` was
+/// served ([`Vault::head_used`]), or under an event the master signed and no log showed yet
+/// ([`Vault::pending_publish`]; not counted when the event the caller is about to publish
+/// `replaces` it): an executor serving an older log, where a since-revoked device is still
+/// valid, gets no master signature and no master key.
 pub(crate) fn check_used(
     vault: &dyn Vault,
     scid: &str,
     chain: &KelChain,
+    replaces: bool,
 ) -> Result<(), ClientError> {
-    let used = vault.head_used(scid, 0)?.unwrap_or(0);
+    let seen = vault.head_used(scid, 0)?.unwrap_or(0);
+    let kept = vault
+        .pending_publish(scid)?
+        .filter(|_| !replaces)
+        .map_or(0, |kept| kept.seq);
+    let used = seen.max(kept);
     let served = chain.head().seq;
     if served < used {
         return Err(ClientError::ServedLog { served, used });
@@ -63,16 +81,69 @@ pub(crate) fn check_used(
     Ok(())
 }
 
-/// [`log_of`] for a use of the master key: checked with [`check_used`], so a flow calls it
-/// before its unlock, and again for every log it reads under that unlock.
+/// [`log_of`] for a use of the master key, so a flow calls it before its unlock, and again for
+/// every log it reads under that unlock: checked with [`check_used`], then the served head is
+/// noted ([`Vault::head_used`]).
 pub(crate) async fn master_log_of<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
     did: &str,
 ) -> Result<(Vec<Event>, KelChain), ClientError> {
-    let (events, chain) = log_of(executor, did).await?;
-    check_used(vault, chain.id(), &chain)?;
+    master_log_ending(executor, vault, did, &[]).await
+}
+
+/// [`master_log_of`] for a flow about to end the keys `ends` with a `revoke` or `unlink`.
+///
+/// A log without the kept event ([`Vault::pending_publish`]) gets that event published again
+/// and is read again: the way on after a publish that really failed. When the executor refuses
+/// it for good, two cases need no log that shows it. A kept event that ending `ends` stands in
+/// for is left to be replaced, so the person can sign again what the store refused (a `since`
+/// before the key's `add`). A kept `add` (its offer ended) is forgotten: it ends no key, so a
+/// log without it holds no key that a log with it revoked.
+pub(crate) async fn master_log_ending<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    did: &str,
+    ends: &[KeyId],
+) -> Result<(Vec<Event>, KelChain), ClientError> {
+    let (mut events, mut chain) = log_of(executor, did).await?;
+    let mut replaces = false;
+    if let Some(kept) = vault.pending_publish(chain.id())? {
+        if chain.head().seq < kept.seq {
+            let sent = executor.publish(std::slice::from_ref(&kept)).await;
+            if matches!(&sent, Err(e) if (400..500).contains(&e.code) && e.code != 429) {
+                if matches!(kept.op, Op::Add { .. }) {
+                    vault.publish_done(chain.id())?;
+                } else {
+                    replaces = covered(&kept, ends);
+                }
+            }
+            (events, chain) = log_of(executor, did).await?;
+        }
+    }
+    check_used(vault, chain.id(), &chain, replaces)?;
+    vault.head_used(chain.id(), chain.head().seq)?;
+    if matches!(vault.pending_publish(chain.id())?, Some(kept) if kept.seq <= chain.head().seq) {
+        vault.publish_done(chain.id())?;
+    }
     Ok((events, chain))
+}
+
+/// Publishes `event`, which the master key signed: kept in the vault first
+/// ([`Vault::keep_publish`]), so the mark stands whatever the executor answers. Once the
+/// executor takes it, the head mark holds it instead.
+pub(crate) async fn publish_by_master<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    event: &Event,
+) -> Result<SignedHead, ClientError> {
+    vault.keep_publish(event)?;
+    let head = executor.publish(std::slice::from_ref(event)).await?;
+    // The event is published: a vault that fails now keeps it, which holds the mark as well.
+    if vault.head_used(&event.scid, event.seq).is_ok() {
+        let _ = vault.publish_done(&event.scid);
+    }
+    Ok(head)
 }
 
 /// The `did:key` of the store whose head the executor accepted for `did`: a signed request is

@@ -14,8 +14,8 @@ use ad4m_identity_core::KeyId;
 use ad4m_ldk::identity::SignedHead;
 
 use crate::executor::{ExecutorRpc, ViaExecutor};
-use crate::flows::revoke::write_record_after;
-use crate::request::{chain_of, master_log_of, scid_of};
+use crate::record;
+use crate::request::{chain_of, master_log_ending, publish_by_master, scid_of};
 use crate::vault::{MasterUse, Vault};
 use crate::{ClientError, Clock, Random};
 
@@ -65,7 +65,8 @@ pub async fn unlink_key<R: ExecutorRpc>(
     random: &dyn Random,
 ) -> Result<Unlinked, ClientError> {
     let scid = scid_of(did)?;
-    let (_, chain) = master_log_of(executor, vault, did).await?;
+    let ends = std::slice::from_ref(key_id);
+    let (_, chain) = master_log_ending(executor, vault, did, ends).await?;
     if !chain.state().keys.contains_key(key_id) {
         return Err(ClientError::Protocol(format!(
             "{key_id} is no device key of {did}"
@@ -73,7 +74,7 @@ pub async fn unlink_key<R: ExecutorRpc>(
     }
     let unlocked = vault.unlock(&scid, MasterUse::Unlink, clock.now())?;
     let event = unlink_event(&chain, unlocked.signer(clock.now())?, key_id)?;
-    let head = executor.publish(std::slice::from_ref(&event)).await?;
-    let record = write_record_after(executor, vault, did, &chain, random).await;
+    let head = publish_by_master(executor, vault, &event).await?;
+    let record = record::write(executor, vault, did, &[], random).await;
     Ok(Unlinked { head, record })
 }

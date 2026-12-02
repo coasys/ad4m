@@ -1532,7 +1532,7 @@ fn a_writer_revoked_since_before_the_receipt_time_is_not_trusted() {
             &enc_secret(1),
         )
     };
-    let distrusted = Err(RecordError::Signer("d2".into()));
+    let distrusted = Err(RecordError::Distrusted("d2".into()));
     assert_eq!(read_after_revoke((ACCEPTED_AT - 100) * 1000), distrusted);
     // `since` counts in whole seconds, as the receipt's time does.
     assert_eq!(read_after_revoke(ACCEPTED_AT * 1000 + 999), distrusted);
