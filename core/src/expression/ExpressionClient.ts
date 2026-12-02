@@ -2,7 +2,7 @@ import { ApiClient, RpcError } from "../apiClient";
 import { InteractionCall, InteractionMeta } from "../language/Language";
 import { ExpressionRendered } from "./Expression";
 import { Literal } from "../Literal";
-import type { KeyedCache, StoredEntry } from "../cache/KeyedCache";
+import type { KeyedCache } from "../cache/KeyedCache";
 
 /** Most URLs the executor takes in one `expression.getMany` call. */
 const MAX_URLS_PER_CALL = 200;
@@ -42,7 +42,7 @@ export class ExpressionClient {
                 loadMany: async (urls) => (await this.#apiClient.call('expression.getMany', { urls })).map(entry =>
                     entry && 'code' in entry ? new RpcError(entry.code, entry.message) : entry as ExpressionRendered | null),
                 maxBatch: MAX_URLS_PER_CALL,
-                persistent: this.#apiClient.mirror.persistent<StoredEntry<ExpressionRendered>>('ad4m-expression-cache', 'expressions'),
+                persistent: this.#apiClient.mirror.persistent<ExpressionRendered>('expressions'),
                 maxAgeMs: () => ExpressionClient.EXPRESSION_TTL_MS,
                 persistentMaxAgeMs: () => ExpressionClient.EXPRESSION_TTL_MS,
                 limits: () => ({ entries: ExpressionClient.MAX_MEM_ENTRIES, bytes: ExpressionClient.MAX_MEM_BYTES }),

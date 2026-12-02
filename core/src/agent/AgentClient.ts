@@ -97,6 +97,7 @@ export class AgentClient {
     this.#me ??= this.#apiClient.mirror.entry<Agent>({
       method: 'agent.get',
       load: async () => toAgent(await this.#apiClient.call('agent.get', {})) as Agent,
+      fromJSON: (stored) => Agent.fromWire(stored),
       on: {
         // The identity the device key speaks for is in the status too: when it moved (a revocation), the held one is old.
         // With none held, a first read may be on its way: invalidating drops that answer, and its reader gets the next read.
@@ -132,7 +133,7 @@ export class AgentClient {
       options: () => ({
         loadMany: (dids) => this.#loadAgents(dids),
         maxBatch: MAX_DIDS_PER_CALL,
-        persistent: asAgentStore(this.#apiClient.mirror.persistent<StoredEntry<Agent>>('ad4m-agent-cache', 'agents')),
+        persistent: asAgentStore(this.#apiClient.mirror.persistent<Agent>('profiles')),
         persistentStale: true,
         maxAgeMs: () => AgentClient.REMOTE_AGENT_TTL_MS,
         limits: () => ({ entries: AgentClient.MAX_MEM_ENTRIES, bytes: AgentClient.MAX_MEM_BYTES }),
@@ -364,9 +365,13 @@ export class AgentClient {
     return this.#apiClient.call('user.verifyEmail', { email, code, verificationType });
   }
 
-  /** Revokes this client's user token. The executor then closes the client's sockets. */
+  /**
+   * Revokes this client's user token. The executor then closes the client's sockets. The client
+   * is then as one whose token was refused: it stores no more copies and its stored copies in
+   * IndexedDB go, also when the call fails; every later call fails with a 401.
+   */
   async logout(): Promise<boolean> {
-    return this.#apiClient.call('user.logout', {});
+    return this.#apiClient.logout();
   }
 
   /**
@@ -404,6 +409,8 @@ export class AgentClient {
           !!info.freeAccess,
         );
       },
+      fromJSON: (stored: HostingUserInfo) =>
+        new HostingUserInfo(stored.email, stored.remainingCredits, stored.hotWalletAddress, stored.freeAccess),
       // An operator's client hears the events of every user, so only an event for the user
       // this entry holds replaces it; any other event says the entry may be old.
       on: {

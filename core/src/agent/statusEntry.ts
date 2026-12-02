@@ -12,6 +12,7 @@ export function agentStatusEntry(apiClient: ApiClient): Entry<AgentStatus> {
     return apiClient.mirror.entry<AgentStatus>({
         method: 'agent.status',
         load: async () => new AgentStatus(await apiClient.call('agent.status', {})),
+        fromJSON: (stored) => new AgentStatus(stored),
         on: { 'agent-status-changed': (event, entry) => entry.push(new AgentStatus(event.agent)) },
     })
 }

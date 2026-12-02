@@ -1331,6 +1331,7 @@ const { results: initialRecipes } = await live.first;
 
 // Called at once with the current value (when there is one), then on each change.
 // `initial` is true only for the opening value.
+// `status` is `stale` while `data` is a result stored before a page reload.
 const stop = live.subscribe(({ status, data, initial }) => {
   if (status === "ready" && data) console.log("Currently cooking:", data.results, initial);
 });
@@ -1347,6 +1348,8 @@ live.dispose();
 count.dispose();
 page.dispose();
 ```
+
+`status` is `loading`, `stale`, `ready` or `error`. In a browser, the client stores the last result of each live query. After a page reload, `stale` shows that stored result until the first result arrives. `live.first` waits for the first result, and a one-shot query never reads the stored one.
 
 `Model.query(perspective, query?, options?)` returns a `LiveQuery<Page<T>>` and `perspective.liveSparql(sparql)` a `LiveQuery<SparqlRows>`. `getSnapshot()` returns the same object until the result, the status or `reopening` changes, so it fits `useSyncExternalStore(live.subscribe, live.getSnapshot)`. A result equal to the last emits nothing. Over the wire, `Model.query()` calls the `perspective.subscribe` RPC with `model`, and `liveSparql()` with `sparql`.
 

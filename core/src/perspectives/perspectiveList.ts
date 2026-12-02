@@ -14,10 +14,14 @@ export function perspectiveList(apiClient: ApiClient): Entry<PerspectiveHandle[]
     return apiClient.mirror.entry<PerspectiveHandle[]>({
         method: 'perspective.all',
         load: async () => (await apiClient.call('perspective.all', {})).map(PerspectiveHandle.fromWire),
+        fromJSON: (stored) => stored.map(PerspectiveHandle.fromWire),
+        // Only a list the entry takes: a reply it discards may be older than the one it holds, and
+        // the stored copy older than the stored results.
+        watch: (list, stored) => { if (!stored) apiClient.mirror.retain(list.map((h) => h.uuid)) },
         on: {
             'perspective-added': ({ perspective }, entry) => keep(entry, PerspectiveHandle.fromWire(perspective)),
             'perspective-updated': ({ perspective }, entry) => keep(entry, PerspectiveHandle.fromWire(perspective)),
-            'perspective-removed': ({ perspectiveUuid }, entry) => forget(entry, perspectiveUuid),
+            'perspective-removed': ({ perspectiveUuid }) => forgetPerspective(apiClient, perspectiveUuid),
         },
     })
 }
@@ -41,7 +45,7 @@ export class PerspectiveProxies<P extends { updateHandle(handle: PerspectiveHand
     constructor(entry: Entry<PerspectiveHandle[]>, make: (handle: PerspectiveHandle) => P) {
         this.#entry = entry
         this.#make = make
-        entry.watch((handles) => this.#follow(handles))
+        entry.watch((handles, stored) => this.#follow(handles, stored))
     }
 
     getSnapshot(): Snapshot<P[]> {
@@ -76,8 +80,9 @@ export class PerspectiveProxies<P extends { updateHandle(handle: PerspectiveHand
         return proxy
     }
 
-    #follow(handles: PerspectiveHandle[]): void {
-        const proxies = handles.map((h) => this.proxy(h))
+    #follow(handles: PerspectiveHandle[], stored?: boolean): void {
+        // A proxy held when the stored list arrives was made from an answer of the executor: it keeps that.
+        const proxies = handles.map((h) => (stored && this.#byUUID.get(h.uuid)) || this.proxy(h))
         if (handles === this.#handles) return
         const uuids = new Set(handles.map((h) => h.uuid))
         for (const { uuid } of this.#handles ?? []) if (!uuids.has(uuid)) this.#byUUID.delete(uuid)
@@ -119,13 +124,10 @@ function keep(entry: Entry<PerspectiveHandle[]>, handle: PerspectiveHandle): voi
     })
 }
 
-/** Drops a perspective an own write removed. */
+/** Drops a removed perspective, and the results the mirror keeps of it. */
 export function forgetPerspective(apiClient: ApiClient, uuid: string): void {
-    forget(perspectiveList(apiClient), uuid)
-}
-
-function forget(entry: Entry<PerspectiveHandle[]>, uuid: string): void {
-    change(entry, (list) => list.filter((h) => h.uuid !== uuid))
+    apiClient.mirror.wrote(uuid)
+    change(perspectiveList(apiClient), (list) => list.filter((h) => h.uuid !== uuid))
 }
 
 /**

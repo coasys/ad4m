@@ -1,5 +1,6 @@
 import { DEFAULT_KEEP_ALIVE_MS, type LiveQuery, type LiveQueryStatus, type LiveSubscription, type Snapshot } from '../perspectives/LiveQuery'
 import type { Unsubscribe } from './Entry'
+import type { StoredCopy } from './persisted'
 
 /**
  * What a `live` entry of the mirror is: one subscription holding the executor's raw result,
@@ -17,13 +18,32 @@ export class SharedLive {
     #written?: number
     #timer?: ReturnType<typeof setTimeout>
     #ended = false
+    #copy?: StoredCopy<unknown>
     #end: () => void
 
-    /** `end` runs once the grace after the last handle is over: the mirror forgets the entry. */
-    constructor(subscription: LiveSubscription, perspective: string, end: () => void) {
+    /**
+     * `copy` is the stored result of this query: it is shown until the first one comes, and each
+     * result that may answer a one-shot read replaces it. `end` runs once the grace after the
+     * last handle is over: the mirror forgets the entry.
+     */
+    constructor(subscription: LiveSubscription, perspective: string, copy: StoredCopy<unknown> | undefined, end: () => void) {
         this.subscription = subscription
         this.perspective = perspective
+        this.#copy = copy
         this.#end = end
+        if (!copy) return
+        copy.load().then((stored) => {
+            // A write of this client that settled meanwhile is not in the stored result.
+            if (stored !== undefined && this.#written === undefined) subscription.showStored(stored)
+        })
+        // While the subscription tells of a result it may still apply updates to it: look after.
+        subscription.subscribe(() => { void Promise.resolve().then(() => this.#keep()) })
+    }
+
+    /** Offers the result to the stored copy, if it may answer a one-shot read. */
+    #keep(): void {
+        const held = this.#copy && this.answer()
+        if (held) this.#copy!.keep(held.result)
     }
 
     /**
@@ -79,6 +99,8 @@ export class SharedLive {
         clearTimeout(this.#timer)
         this.#timer = undefined
         this.#views++
+        // A result that came while nobody held a handle is stored now.
+        this.#keep()
         return new LiveView(this.subscription, project, () => this.#release(keepAliveMs))
     }
 
@@ -146,7 +168,7 @@ class LiveView<T> implements LiveQuery<T> {
         const prev = this.#last
         if (prev?.from === from) return prev.to
         let to: Snapshot<T>
-        if (from.status !== 'ready') {
+        if (from.status === 'loading' || from.status === 'error') {
             to = from as Snapshot<T>
         } else {
             // `initial` is about this handle: the result it opened on, not the subscription's first.
@@ -156,11 +178,15 @@ class LiveView<T> implements LiveQuery<T> {
                 const data = prev?.to.status === 'ready' && prev.from.data === from.data ? prev.to.data as T : this.#project(from.data)
                 to = { ...from, data, initial }
             } catch (e) {
-                if (prev?.to.status !== 'ready') {
-                    to = { status: 'error', error: e as Error, reopening: false, initial: false }
-                } else {
+                if (prev?.to.status === 'ready') {
                     console.error('Live query result could not be read:', e)
                     to = { ...prev.to, reopening: from.reopening, initial }
+                } else if (from.status === 'stale') {
+                    // A stored result of another shape: this handle waits for the first result.
+                    console.error('Stored live query result could not be read:', e)
+                    to = { status: 'loading', reopening: false, initial: false }
+                } else {
+                    to = { status: 'error', error: e as Error, reopening: false, initial: false }
                 }
             }
         }

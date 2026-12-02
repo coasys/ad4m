@@ -1,3 +1,5 @@
+import type { StoredCopy } from './persisted'
+
 export type State = 'unknown' | 'loading' | 'fresh' | 'stale' | 'error'
 
 export type Unsubscribe = () => void
@@ -44,8 +46,9 @@ export const OVERTAKEN_READS = 3
  * makes it `stale`. An answer is kept only when nothing changed the entry since its request
  * went out; an `await` then waits for the entry's next value, up to {@link OVERTAKEN_READS}
  * more reads (see `#settle`).
- * A failure is never kept. The rules of a keyed store (age, size limits, a persistent tier)
- * are not here: see `KeyedCache`.
+ * A failure is never kept. With a stored copy, the first read shows the copy to subscribers
+ * as `stale` and then loads once; no read resolves with the copy. The other rules of a keyed
+ * store (age, size limits) are not here: see `KeyedCache`.
  */
 export class Entry<T> implements Live<T> {
     #load: () => Promise<T>
@@ -57,11 +60,15 @@ export class Entry<T> implements Live<T> {
     #version = 0
     #inflight: Promise<T> | null = null
     #listeners = new Set<(snapshot: Snapshot<T>) => void>()
-    #watchers: ((value: T) => void)[] = []
+    #watchers: ((value: T, stored?: boolean) => void)[] = []
     #snapshot: Snapshot<T>
+    #copy?: StoredCopy<T>
+    /** The flights a read (an `await`, see {@link then}) waits for, and not only a subscriber. */
+    #awaited = new WeakSet<Promise<T>>()
 
-    constructor(load: () => Promise<T>) {
+    constructor(load: () => Promise<T>, copy?: StoredCopy<T>) {
         this.#load = load
+        this.#copy = copy
         this.#snapshot = this.#makeSnapshot()
     }
 
@@ -74,18 +81,27 @@ export class Entry<T> implements Live<T> {
         return this.#version
     }
 
+    /** Whether the entry has a subscriber. */
+    get watched(): boolean {
+        return this.#listeners.size > 0
+    }
+
     /**
-     * Calls `fn` with the value held, if any, then with the value held after each answer or
-     * push the entry takes, before subscribers hear of it: how a value derived from this one
-     * stays in step. Not a subscriber: it makes nothing load.
+     * Calls `fn` with the value held, if any, then with each value the entry takes (the stored
+     * copy it starts to show, an answer, a push), before subscribers hear of it: how a value
+     * derived from this one stays in step. `stored` marks the copy as it is taken: it is older
+     * than anything the executor answered since the reload. Not a subscriber: it makes
+     * nothing load.
      */
-    watch(fn: (value: T) => void): void {
+    watch(fn: (value: T, stored?: boolean) => void): void {
         this.#watchers.push(fn)
         if (this.#hasValue) fn(this.#value as T)
     }
 
     subscribe(fn: (snapshot: Snapshot<T>) => void): Unsubscribe {
         this.#listeners.add(fn)
+        // A value read before anybody watched it is stored now.
+        if (this.#state === 'fresh') this.#copy?.keep(this.#value as T)
         if (this.#state !== 'fresh' && this.#state !== 'loading') this.#refetch()
         return () => { this.#listeners.delete(fn) }
     }
@@ -113,7 +129,42 @@ export class Entry<T> implements Live<T> {
 
     #read(): Promise<T> {
         if (this.#state === 'fresh') return Promise.resolve(this.#value as T)
+        const flight = this.#flight()
+        this.#awaited.add(flight)
+        return flight
+    }
+
+    /** The read on its way, or a new one. */
+    #flight(): Promise<T> {
         if (this.#inflight) return this.#inflight
+        return this.#copy && !this.#hasValue ? this.#restore(this.#copy) : this.#request()
+    }
+
+    /**
+     * The first read of an entry with a stored copy: the copy is loaded and shown `stale`,
+     * then the value is read. That read's answer, never the copy, settles this one.
+     */
+    #restore(copy: StoredCopy<T>): Promise<T> {
+        const version = this.#version
+        const request: Promise<T> = copy.load().then((stored) => {
+            if (version === this.#version) {
+                this.#inflight = null
+                if (stored === undefined) return this.#request()
+                this.#hold(stored, true)
+                this.#set('stale')
+            }
+            // A push, an invalidation or a loss came while the copy loaded, or from a subscriber told of
+            // it: only a read that waits goes on, so a subscriber alone sends nothing from here.
+            if (version !== this.#version && !this.#awaited.has(request)) throw new Error('Mirror entry changed while its stored copy was restored')
+            return this.#read()
+        })
+        this.#inflight = request
+        this.#error = undefined
+        this.#set('loading')
+        return request
+    }
+
+    #request(): Promise<T> {
         const version = this.#version
         // A loader that throws before it returns a promise fails the read like a rejected one.
         let loading: Promise<T>
@@ -139,7 +190,7 @@ export class Entry<T> implements Live<T> {
         const done = () => { if (this.#inflight === request) this.#inflight = null }
         request.then(done, done)
         this.#error = undefined
-        this.#set('loading')
+        if (this.#state !== 'loading') this.#set('loading')
         return request
     }
 
@@ -147,11 +198,19 @@ export class Entry<T> implements Live<T> {
     push(value: T): void {
         this.#version++
         this.#inflight = null
+        // The copy is of the value before; the new one is stored only if somebody watches.
+        this.#copy?.drop()
         this.#accept(value)
     }
 
+    /** The executor changed the value without giving it: the stored copy goes, and the entry is stale (see {@link markStale}). */
+    invalidate(): void {
+        this.#copy?.drop()
+        this.markStale()
+    }
+
     /**
-     * The executor changed the value without giving it, or the connection lost events: stale.
+     * The value may be old, for one when the connection lost events: stale. The stored copy stays.
      * With subscribers it reads again at once, unless `refetch` is false (no socket: see
      * {@link reloadWatched}). With `deferred`, the entry is stale at once but its subscribers are
      * told, and the read starts, only when the caller runs what was pushed there: a caller that
@@ -159,7 +218,7 @@ export class Entry<T> implements Live<T> {
      * of `deferred` passes a check, asked right before the read: a reset or a refusal made
      * while the callbacks ran, this entry's own subscribers included, takes the read back.
      */
-    invalidate(refetch = true, deferred?: ((current: () => boolean) => void)[]): void {
+    markStale(refetch = true, deferred?: ((current: () => boolean) => void)[]): void {
         this.#version++
         this.#inflight = null
         if (this.#state === 'unknown' || this.#state === 'stale') return
@@ -183,17 +242,22 @@ export class Entry<T> implements Live<T> {
     #accept(value: T): void {
         // An equal value stays the same object: subscribers compare snapshots by identity.
         const same = this.#listeners.size > 0 && this.#hasValue && canonical(value) === canonical(this.#value)
-        if (!same) {
-            this.#value = value
-            this.#hasValue = true
-        }
-        for (const fn of this.#watchers) fn(this.#value as T)
+        this.#hold(same ? this.#value as T : value)
         this.#error = undefined
+        // Before the subscribers are told: one of them may invalidate, which drops it again.
+        this.#copy?.keep(this.#value as T)
         if (!same || this.#state !== 'fresh') this.#set('fresh')
     }
 
+    /** Holds a value and gives it to the watchers; the caller then tells the subscribers. */
+    #hold(value: T, stored?: boolean): void {
+        this.#value = value
+        this.#hasValue = true
+        for (const fn of this.#watchers) fn(value, stored)
+    }
+
     #refetch(): void {
-        this.#read().catch(() => {})
+        this.#flight().catch(() => {})
     }
 
     #makeSnapshot(): Snapshot<T> {

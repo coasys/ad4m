@@ -1,6 +1,5 @@
 import { callSafely } from './notifyListeners'
 import { Mirror } from './mirror/Mirror'
-import { agentStatusEntry } from './agent/statusEntry'
 import { LONG_METHODS, OPENS_METHODS, READ_METHODS } from './generated/api/RpcMethods'
 import type { RpcMethod, RpcMethods } from './generated/api/RpcMethods'
 import type { EventMap, EventName } from './generated/api/Events'
@@ -205,7 +204,7 @@ export class ApiClient {
     readonly mirror = new Mirror(() => {
         // The path is part of the executor's address, as in the socket URL: two executors on one host differ by it.
         try { const url = new URL(this.baseUrl); return url.origin + url.pathname.replace(/\/+$/, '') } catch { return this.baseUrl.replace(/\/+$/, '') }
-    }, (name, handler) => this._addHandler(name, handler), () => agentStatusEntry(this).getSnapshot().value?.did || null)
+    }, (name, handler) => this._addHandler(name, handler), () => this.token ?? '')
 
     getBaseUrl(): string { return this.baseUrl }
     getToken(): string | undefined { return this.token }
@@ -1025,6 +1024,21 @@ export class ApiClient {
             // Socket evidence, not a network change: only redial.
             this._redialNow()
         }, Math.max(0, at - performance.now()))
+    }
+
+    /**
+     * Clears this token's stored copies and stops later writes before it sends `user.logout`, so
+     * the local clear does not wait for the network. After the reply, or when the call fails (the
+     * executor is unreachable), it treats the token as refused, as a refusal by the executor would.
+     * The call's error still reaches the caller.
+     */
+    async logout(): Promise<boolean> {
+        this.mirror.refuse()
+        try {
+            return await this.call('user.logout', {})
+        } finally {
+            this._failAuth('logged out')
+        }
     }
 
     /** Register a callback that fires once when the executor refuses this
