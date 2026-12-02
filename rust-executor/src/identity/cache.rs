@@ -606,6 +606,12 @@ impl Drop for FetchGate<'_> {
     }
 }
 
+/// Test seam: [`KelCache::fetch`] stores the time of the store's answer in `at` and notifies
+/// right after it takes that time, for the log `id`.
+#[cfg(test)]
+static ANSWERED_AT: StdMutex<Option<(String, Arc<AtomicU64>, Arc<tokio::sync::Notify>)>> =
+    StdMutex::new(None);
+
 /// The verified key logs, by SCID.
 pub struct KelCache {
     store: SqliteChainStore,
@@ -1716,6 +1722,13 @@ impl KelCache {
             let from = cached.as_ref().map_or(0, |c| c.head().seq);
             let page = backend.log(&did, from).await?;
             let mut answered = now();
+            #[cfg(test)]
+            if let Some((id, at, notify)) = ANSWERED_AT.lock().unwrap().as_ref() {
+                if id == scid {
+                    at.store(answered, Ordering::SeqCst);
+                    notify.notify_one();
+                }
+            }
             let Some(page) = page else {
                 return match cached {
                     // The store answers no log of one it signed a head of: it is behind (a
@@ -3084,8 +3097,7 @@ pub(crate) mod tests {
 
     /// A fresh fetch whose accept waits on the chains lock after the store answered stamps the
     /// time of the answer, not the time it got the lock: a wait there cannot make the read
-    /// look newer. The cache's clock is the wall clock in seconds, so the test holds the lock
-    /// across two second boundaries.
+    /// look newer. The test releases the lock only after the clock passed the answer's second.
     #[tokio::test]
     async fn a_fetch_that_waits_for_the_chains_lock_stamps_the_stores_answer() {
         let log = TestLog::new(1);
@@ -3094,28 +3106,28 @@ pub(crate) mod tests {
         let scid = scid_from(&log.scid()).to_string();
         let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         *store.pause_store.lock().unwrap() = Some((entered.clone(), release.clone()));
+        let (answered_at, answered) = (Arc::new(AtomicU64::new(0)), Arc::new(Notify::new()));
+        *ANSWERED_AT.lock().unwrap() = Some((scid.clone(), answered_at.clone(), answered.clone()));
         let refreshing = tokio::spawn({
             let (cache, store, did) = (cache.clone(), store.clone(), log.scid());
             async move { cache.refresh(store.as_ref(), &did).await }
         });
         entered.notified().await;
         let held = cache.chains.lock().await;
-        // Release the store's answer at the start of a second, so it is stamped in that one.
-        let start = now();
-        while now() == start {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        let answered = now();
         release.notify_one();
-        while now() < answered + 2 {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // The fetch took the answer's time; its accept now waits on the lock.
+        answered.notified().await;
+        *ANSWERED_AT.lock().unwrap() = None;
+        let at = answered_at.load(Ordering::SeqCst);
+        while now() <= at {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         drop(held);
         refreshing.await.unwrap().unwrap();
         assert_eq!(
             cache.read_ok_at(&scid),
-            Some(answered),
-            "the read is stamped when the store answered, before the lock wait"
+            Some(at),
+            "the read is stamped when the store answered, not after the lock wait"
         );
     }
 
