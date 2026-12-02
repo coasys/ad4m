@@ -2,7 +2,7 @@
 
 The **private record** is the encrypted description of the devices of a person's identity. The identity store holds one per identity and cannot open it.
 
-**Why:** Device names, addresses and the devices that hold the master key stay out of the key log. A writer takes the device keys from the log, so it encrypts to every device without an old copy of the record. Revoking a device removes its wrap from later versions; a revoked device that kept the recovery secret or the current master key can still read one.
+**Why:** Device names, addresses and the devices that hold the master key stay out of the key log. A writer takes the device keys from the log, so it encrypts to every device without an old copy of the record. Revoking a device removes its wrap from later versions. A later version stays sealed to the recovery key when one counts.
 
 **Parent:** [Person identity](README.md)
 
