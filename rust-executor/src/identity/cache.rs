@@ -3291,6 +3291,43 @@ pub(crate) mod tests {
         assert_eq!(cache.read_ok_at(&scid), Some(100));
     }
 
+    /// A fresh fetch whose accept waits on the chains lock after the store answered stamps the
+    /// time of the answer, not the time it got the lock: a wait there cannot make the read
+    /// look newer. The cache's clock is the wall clock in seconds, so the test holds the lock
+    /// across two second boundaries.
+    #[tokio::test]
+    async fn a_fetch_that_waits_for_the_chains_lock_stamps_the_stores_answer() {
+        let log = TestLog::new(1);
+        let store = Arc::new(FakeStore::new(log.events.clone()));
+        let cache = Arc::new(in_memory(vec![store.key.multikey()]));
+        let scid = scid_from(&log.scid()).to_string();
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *store.pause_store.lock().unwrap() = Some((entered.clone(), release.clone()));
+        let refreshing = tokio::spawn({
+            let (cache, store, did) = (cache.clone(), store.clone(), log.scid());
+            async move { cache.refresh(store.as_ref(), &did).await }
+        });
+        entered.notified().await;
+        let held = cache.chains.lock().await;
+        // Release the store's answer at the start of a second, so it is stamped in that one.
+        let start = now();
+        while now() == start {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let answered = now();
+        release.notify_one();
+        while now() < answered + 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        drop(held);
+        refreshing.await.unwrap().unwrap();
+        assert_eq!(
+            cache.read_ok_at(&scid),
+            Some(answered),
+            "the read is stamped when the store answered, before the lock wait"
+        );
+    }
+
     /// A refresh dropped mid-fetch — the caller's timeout cancelled it, as a
     /// renewal's read bound does — leaves no gate behind: the next refresh of the
     /// same identity reads the store again, not a stale gate, and the map holds
