@@ -31,7 +31,7 @@ app                                  executor
 | The statement's identity | Session |
 |---|---|
 | the operator record's | the [operator](../access/operator-and-main-agent.md) |
-| a local agent speaks for it, with its own valid device key (the main agent first) | a grant on that agent, with the capabilities that the app asks for, else the default user set ([Capabilities](../access/capabilities.md)); a managed agent gets at most that set |
+| a local agent speaks for it, with its own valid device key (the main agent first) | a grant on that agent, with the capabilities the app names ([Capabilities](../access/capabilities.md)); a managed agent gets at most the default user set |
 | any other | refused (`not-known`) |
 
 5. A renewal sends a new challenge in a statement that names the grant, signed with the same key. Open sockets stay open. While the executor cannot read the log, it renews on the cached log for up to 1 hour after the last successful check.
@@ -40,7 +40,7 @@ app                                  executor
    - a re-check cannot read the log, and the last successful check is 1 hour old;
    - the grant's agent no longer speaks for the identity.
 
-   At start, before the API serves, the executor ends the grants whose key the cached log refuses.
+   At start, before the API serves, the executor ends the grants whose key the cached log refuses. A cache that cannot judge keeps a grant whose last successful check is under an hour old, and ends one past that.
 7. `user.endAllSessions` from a key session ends the key sessions of its identity; that needs no capability. Ending the other grants on the agent (its password logins and approved apps) needs `agent/UPDATE`, from a key session or a session on a managed agent. `user.currentSession` answers the session's role, identity and expiry.
 8. An app that a key session approves gets a grant bound to the same key ([App grants](../access/app-grants.md)).
 9. `agent.signSessionStatement` (local only) signs a statement with the main agent's device key, as the main agent's identity.

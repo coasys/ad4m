@@ -235,9 +235,11 @@ pub struct ExecutorConfigFile {
     pub log_dir: Option<String>,
     /// The origins clients reach this executor at (`scheme://host[:port]`, e.g.
     /// `https://ad4m.example.org`). A key login or a session renewal is accepted only when its
-    /// signed statement's `audience` is one of them. Unset: only this executor's own loopback
-    /// origins (`http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>`), so
-    /// key logins come only from this machine.
+    /// signed statement's `audience` is one of them. Unset on a loopback-only listener: this
+    /// executor's own loopback origins (`http://127.0.0.1:<port>`, `http://localhost:<port>`,
+    /// `http://[::1]:<port>`). That restricts the origin the statement names, not where the
+    /// caller is. Unset on a network listener (TLS, or `localhost` off): no accepted audience,
+    /// so key login is refused until this is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_origins: Option<Vec<String>>,
     /// AI endpoints registered at startup, by name. A key comes from the
