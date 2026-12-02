@@ -2,6 +2,8 @@ import { Ad4mModel } from "./Ad4mModel";
 import { isIncludeProjection } from "./types";
 import { Model, Property, Optional, ReadOnly, HasMany, HasOne, Flag } from "./decorators";
 import { path } from "../shacl/builders";
+import { PerspectiveClient } from "../perspectives/PerspectiveClient";
+import { Mirror } from "../mirror/Mirror";
 
 describe("Ad4mModel.getModelMetadata()", () => {
   it("should extract basic model metadata with className", () => {
@@ -24,7 +26,7 @@ describe("Ad4mModel.getModelMetadata()", () => {
       @Optional({ through: "test://optional" })
       optional: string = "";
       
-      @ReadOnly({ through: "test://readonly", prologGetter: "custom_getter" })
+      @ReadOnly({ through: "test://readonly" })
       readonly: string = "";
       
       @Flag({ through: "test://type", value: "test://flag" })
@@ -51,7 +53,6 @@ describe("Ad4mModel.getModelMetadata()", () => {
     // Verify "readonly" property
     expect(metadata.properties.readonly.predicate).toBe("test://readonly");
     expect(metadata.properties.readonly.readOnly).toBe(true);
-    expect(metadata.properties.readonly.prologGetter).toBe("custom_getter");
     
     // Verify "type" property (flag)
     expect(metadata.properties.type.predicate).toBe("test://type");
@@ -101,25 +102,6 @@ describe("Ad4mModel.getModelMetadata()", () => {
     expect(metadata.properties.data.transform).toEqual(transform);
   });
 
-  it("should extract custom getter and setter from property metadata", () => {
-    @Model({ name: "CustomModel" })
-    class CustomModel extends Ad4mModel {
-      @Optional({
-        through: "test://computed",
-        prologGetter: "triple(Base, 'test://value', V), Value is V * 2",
-        prologSetter: "Value is V / 2, Actions = [{action: 'setSingleTarget', source: 'this', predicate: 'test://value', target: Value}]"
-      })
-      computed: number = 0;
-    }
-
-    const metadata = CustomModel.getModelMetadata();
-    
-    // Assert prologGetter and prologSetter contain the custom code
-    expect(metadata.properties.computed.prologGetter).toContain("triple(Base, 'test://value', V), Value is V * 2");
-    expect(metadata.properties.computed.prologSetter).toContain("Value is V / 2");
-    expect(metadata.properties.computed.prologSetter).toContain("setSingleTarget");
-  });
-
   it("should handle relation with typed target relation", () => {
     @Model({ name: "Comment" })
     class Comment extends Ad4mModel {}
@@ -156,7 +138,7 @@ describe("Ad4mModel.getModelMetadata()", () => {
       @Optional({ through: "recipe://description" })
       description: string = "";
       
-      @ReadOnly({ through: "recipe://rating", prologGetter: "avg_rating(Base, Value)" })
+      @ReadOnly({ through: "recipe://rating" })
       rating: number = 0;
       
       @HasMany({ through: "recipe://ingredient" })
@@ -188,7 +170,6 @@ describe("Ad4mModel.getModelMetadata()", () => {
     expect(metadata.properties.name.resolveLanguage).toBeUndefined();
     expect(metadata.properties.description.predicate).toBe("recipe://description");
     expect(metadata.properties.rating.predicate).toBe("recipe://rating");
-    expect(metadata.properties.rating.prologGetter).toBe("avg_rating(Base, Value)");
     expect(metadata.relations.ingredients.predicate).toBe("recipe://ingredient");
     expect(metadata.relations.steps.predicate).toBe("recipe://step");
     expect(metadata.relations.steps.local).toBe(true);
@@ -437,190 +418,6 @@ describe("Ad4mModel.fromJSONSchema() with getModelMetadata()", () => {
 
 
 
-describe("Ad4mModel.queryToSPARQL()", () => {
-  const mockPerspective = {} as any;
-
-  function normalizeQuery(query: string): string {
-    return query.replace(/\s+/g, ' ').trim();
-  }
-
-  @Model({ name: "Recipe" })
-  class Recipe extends Ad4mModel {
-    @Property({ through: "recipe://name", required: true })
-    name: string = "";
-    
-    @Property({ through: "recipe://rating", required: true })
-    rating: number = 0;
-    
-    @HasMany({ through: "recipe://ingredient" })
-    ingredients: string[] = [];
-  }
-
-  it("should generate basic SPARQL query with no filters", async () => {
-    const query = await (Recipe as any).queryToSPARQL(mockPerspective, {});
-    const norm = normalizeQuery(query);
-
-    // Must be a SPARQL SELECT
-    expect(norm).toContain("SELECT ?source ?predicate ?target ?author ?timestamp");
-    // Must have conformance JOIN for required properties using direct triple patterns
-    expect(norm).toContain("cfTarget_name");
-    expect(norm).toContain("recipe://name");
-  });
-
-  it("should generate query with simple property filter", async () => {
-    const query = await (Recipe as any).queryToSPARQL(mockPerspective, { where: { name: "Pasta" } });
-    const norm = normalizeQuery(query);
-
-    expect(norm).toContain("SELECT ?source ?predicate ?target ?author ?timestamp");
-    // For literal-stored properties, SPARQL only adds a JOIN (no FILTER value) — filtering is in JS
-    expect(norm).toContain("recipe://name");
-    // Value should NOT be in SPARQL — filtering happens in JS post-filter
-    expect(norm).toContain("?wTarget_name");
-  });
-
-  it("should generate query with NOT operator", async () => {
-    const query = await (Recipe as any).queryToSPARQL(mockPerspective, { where: { name: { not: "Salad" } } });
-    const norm = normalizeQuery(query);
-
-    // For literal-stored properties, NOT filtering is done in JS — no NOT EXISTS in SPARQL
-    expect(norm).toContain("recipe://name");
-  });
-
-  it("should generate query with NOT IN operator (array)", async () => {
-    const query = await (Recipe as any).queryToSPARQL(mockPerspective, { where: { name: { not: ["Salad", "Soup"] } } });
-    const norm = normalizeQuery(query);
-
-    // For literal-stored properties, NOT IN filtering is done in JS — no filter values in SPARQL
-    expect(norm).toContain("recipe://name");
-  });
-
-  it("should generate query with IN clause (array values)", async () => {
-    const query = await (Recipe as any).queryToSPARQL(mockPerspective, { where: { name: ["Pasta", "Pizza"] } });
-    const norm = normalizeQuery(query);
-
-    // For literal-stored properties, IN filtering is done in JS — only a JOIN exists
-    expect(norm).toContain("recipe://name");
-    expect(norm).toContain("?wTarget_name");
-  });
-
-  it("should generate query with base filter", async () => {
-    const query = await (Recipe as any).queryToSPARQL(mockPerspective, { where: { base: "ad4m://test123" } });
-    const norm = normalizeQuery(query);
-
-    expect(norm).toContain("?source =");
-    expect(norm).toContain("ad4m://test123");
-  });
-
-  it("should escape special characters in SPARQL strings", async () => {
-    const query = await (Recipe as any).queryToSPARQL(mockPerspective, { where: { name: 'O\'Brien' } });
-    const norm = normalizeQuery(query);
-
-    // Should not break the query
-    expect(norm).toContain("SELECT ?source");
-  });
-
-  // =========================================================================
-  // Additional models for thorough SPARQL structure tests
-  // =========================================================================
-
-  @Model({ name: "Task" })
-  class Task extends Ad4mModel {
-    @Property({ through: "task://title", required: true })
-    title: string = "";
-
-    @Property({ through: "task://priority" })
-    priority: number = 0;
-
-    @Property({ through: "task://done" })
-    done: boolean = false;
-
-    @Optional({ through: "task://description" })
-    description: string = "";
-
-    @HasMany({ through: "task://tag" })
-    tags: string[] = [];
-
-    @HasMany({ through: "task://assignee" })
-    assignees: string[] = [];
-  }
-
-  @Model({ name: "EmptyModel" })
-  class EmptyModel extends Ad4mModel {
-    @Optional({ through: "empty://optField" })
-    optField: string = "";
-  }
-
-  // ---- Comparison operators (gt, lt, gte, lte, between, contains) ----
-  // These are handled in JS post-processing, NOT in SPARQL.
-  // The tests verify that the SPARQL still generates valid output (conformance filters)
-  // but does NOT inject FILTER clauses for these operators.
-
-  it("should inject SPARQL FILTER for gt operator", async () => {
-    const query = await (Recipe as any).queryToSPARQL(mockPerspective, { where: { rating: { gt: 3 } } });
-    const norm = normalizeQuery(query);
-    expect(norm).toContain("SELECT ?source");
-    // gt is now handled via JS post-filter — SPARQL just joins the property
-    expect(norm).toContain("wTarget_cmp_rating");
-  });
-
-  it("should inject SPARQL FILTER for lt operator", async () => {
-    const query = await (Recipe as any).queryToSPARQL(mockPerspective, { where: { rating: { lt: 5 } } });
-    const norm = normalizeQuery(query);
-    expect(norm).toContain("SELECT ?source");
-    // lt is now handled via JS post-filter
-    expect(norm).toContain("wTarget_cmp_rating");
-  });
-
-  it("should inject SPARQL FILTER for gte/lte combined", async () => {
-    const query = await (Recipe as any).queryToSPARQL(mockPerspective, { where: { rating: { gte: 2, lte: 8 } } });
-    const norm = normalizeQuery(query);
-    expect(norm).toContain("SELECT ?source");
-    // gte/lte are now handled via JS post-filter
-    expect(norm).toContain("wTarget_cmp_rating");
-  });
-
-  it("should inject SPARQL FILTER for between operator", async () => {
-    const query = await (Recipe as any).queryToSPARQL(mockPerspective, { where: { rating: { between: [1, 10] } } });
-    const norm = normalizeQuery(query);
-    expect(norm).toContain("SELECT ?source");
-    // between is now handled via JS post-filter
-    expect(norm).toContain("wTarget_cmp_rating");
-  });
-
-  it("should inject SPARQL FILTER for contains operator", async () => {
-    const query = await (Recipe as any).queryToSPARQL(mockPerspective, { where: { name: { contains: "pasta" } } });
-    const norm = normalizeQuery(query);
-    expect(norm).toContain("SELECT ?source");
-    // contains is now handled via JS post-filter
-    expect(norm).toContain("wTarget_cmp_name");
-  });
-
-  // ---- Multiple property filters combined ----
-
-  it("should combine multiple property equality filters with &&", async () => {
-    const query = await (Recipe as any).queryToSPARQL(mockPerspective, {
-      where: { name: "Pasta", rating: ["4", "5"] }
-    });
-    const norm = normalizeQuery(query);
-    // Should have EXISTS blocks for both name and rating
-    expect(norm).toContain("recipe://name");
-    expect(norm).toContain("recipe://rating");
-    expect(norm).toContain("&&");
-  });
-
-  // ---- ORDER BY, LIMIT, OFFSET are JS post-processed ----
-
-  it("should include ORDER BY/LIMIT/OFFSET in SPARQL pagination subquery", async () => {
-    const query = await (Recipe as any).queryToSPARQL(mockPerspective, { order: { name: "ASC" }, limit: 10, offset: 5 });
-    const norm = normalizeQuery(query);
-    expect(norm).toContain("SELECT ?source");
-    // SPARQL-level pagination via subquery
-    expect(norm).toContain("ORDER BY");
-    expect(norm).toContain("LIMIT 10");
-    expect(norm).toContain("OFFSET 5");
-    expect(norm).toContain("SELECT DISTINCT ?source");
-  });
-});
 describe("Ad4mModel query methods (modelQuery integration)", () => {
   // Test Recipe model
   @Model({ name: "Recipe" })
@@ -723,7 +520,7 @@ describe("Ad4mModel query methods (modelQuery integration)", () => {
     expect(count).toBe(10);
   });
 
-  it("routes ModelQueryBuilder.get() through modelQuery", async () => {
+  it("routes findAll() with a where through modelQuery", async () => {
     mockPerspective.modelQuery.mockResolvedValue({
       instances: [
         { id: "literal:recipe1", name: "Pasta", rating: 5, ingredients: ["pasta"] }
@@ -731,9 +528,7 @@ describe("Ad4mModel query methods (modelQuery integration)", () => {
       totalCount: 1
     });
 
-    const results = await Recipe.query(mockPerspective)
-      .where({ name: "Pasta" })
-      .get();
+    const results = await Recipe.findAll(mockPerspective, { where: { name: "Pasta" } });
 
     expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
     expect(mockPerspective.infer).not.toHaveBeenCalled();
@@ -741,22 +536,20 @@ describe("Ad4mModel query methods (modelQuery integration)", () => {
     expect(results[0].name).toBe("Pasta");
   });
 
-  it("routes ModelQueryBuilder.count() through modelQuery", async () => {
+  it("routes count() with a where through modelQuery", async () => {
     mockPerspective.modelQuery.mockResolvedValue({
       instances: [],
       totalCount: 3
     });
 
-    const count = await Recipe.query(mockPerspective)
-      .where({ rating: { gt: 4 } })
-      .count();
+    const count = await Recipe.count(mockPerspective, { where: { rating: { gt: 4 } } });
 
     expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
     expect(mockPerspective.infer).not.toHaveBeenCalled();
     expect(count).toBe(3);
   });
 
-  it("routes ModelQueryBuilder.paginate() through modelQuery", async () => {
+  it("routes paginate() with a where through modelQuery", async () => {
     mockPerspective.modelQuery.mockResolvedValue({
       instances: [
         { id: "literal:recipe1", name: "Pasta", rating: 5, ingredients: ["pasta"] }
@@ -764,9 +557,7 @@ describe("Ad4mModel query methods (modelQuery integration)", () => {
       totalCount: 1
     });
 
-    const page = await Recipe.query(mockPerspective)
-      .where({ rating: { gt: 3 } })
-      .paginate(10, 1);
+    const page = await Recipe.paginate(mockPerspective, 10, 1, { where: { rating: { gt: 3 } } });
 
     expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
     expect(mockPerspective.infer).not.toHaveBeenCalled();
@@ -823,13 +614,10 @@ describe("Ad4mModel query methods (modelQuery integration)", () => {
       expect(q.count).toBeUndefined();
     });
 
-    it("ModelQueryBuilder.page() sends the cursor instead of an offset", async () => {
+    it("page() sends the cursor instead of an offset", async () => {
       mockPerspective.modelQuery.mockResolvedValue({ instances: [], nextCursor: "c2" });
 
-      const page = await Recipe.query(mockPerspective)
-        .where({ rating: { gt: 3 } })
-        .offset(30)
-        .page(10, "c1");
+      const page = await Recipe.page(mockPerspective, 10, "c1", { where: { rating: { gt: 3 } }, offset: 30 });
 
       const q = sentQuery();
       expect(q.after).toBe("c1");
@@ -858,13 +646,6 @@ describe("Ad4mModel query methods (modelQuery integration)", () => {
       expect(q.limit).toBe(0);
       expect(q.count).toBe(true);
       expect(count).toBe(7);
-
-      // The builder's count() drops it too — a seeded cursor counts the same scope.
-      const viaBuilder = await Recipe.query(mockPerspective, { after: "c1" } as any).count();
-      const q2 = sentQuery(1);
-      expect(q2.after).toBeUndefined();
-      expect(q2.limit).toBe(0);
-      expect(viaBuilder).toBe(7);
     });
 
     it("findAll forwards `after` and executeModelQuery returns nextCursor", async () => {
@@ -973,22 +754,20 @@ describe("Ad4mModel.count() with advanced where conditions", () => {
     expect(mockPerspective.modelQuery).toHaveBeenCalled();
   });
 
-  it("should apply filtering in ModelQueryBuilder.count() with gt operator", async () => {
+  it("should apply filtering in count() with gt operator", async () => {
     mockPerspective.modelQuery.mockResolvedValue({
       instances: [],
       totalCount: 2
     });
 
-    // Count recipes with rating > 3 using ModelQueryBuilder
-    const count = await Recipe.query(mockPerspective)
-      .where({ rating: { gt: 3 } })
-      .count();
+    // Count recipes with rating > 3
+    const count = await Recipe.count(mockPerspective, { where: { rating: { gt: 3 } } });
     
     expect(count).toBe(2);
     expect(mockPerspective.modelQuery).toHaveBeenCalled();
   });
 
-  it("should apply filtering in ModelQueryBuilder.count() with timestamp between", async () => {
+  it("should apply filtering in count() with timestamp between", async () => {
     mockPerspective.modelQuery.mockResolvedValue({
       instances: [],
       totalCount: 3
@@ -997,10 +776,9 @@ describe("Ad4mModel.count() with advanced where conditions", () => {
     const startTimestamp = new Date("2023-01-02T00:00:00Z").getTime();
     const endTimestamp = new Date("2023-01-04T00:00:00Z").getTime();
     
-    // Count using ModelQueryBuilder
-    const count = await Recipe.query(mockPerspective)
-      .where({ timestamp: { between: [startTimestamp, endTimestamp] } })
-      .count();
+    const count = await Recipe.count(mockPerspective, {
+      where: { timestamp: { between: [startTimestamp, endTimestamp] } },
+    });
     
     expect(count).toBe(3);
     expect(mockPerspective.modelQuery).toHaveBeenCalled();
@@ -1009,180 +787,7 @@ describe("Ad4mModel.count() with advanced where conditions", () => {
 });
 
 
-describe("SPARQL comparison filters", () => {
-  @Model({ name: "Item" })
-  class Item extends Ad4mModel {
-    @Property({ through: "item://price", required: true })
-    price!: string;
-
-    @Property({ through: "item://name", required: true })
-    name!: string;
-  }
-
-  it("should generate gt filter", async () => {
-    const mockPersp = { getLinks: jest.fn().mockResolvedValue([]) } as any;
-    const query = await (Item as any).queryToSPARQL(mockPersp, { where: { price: { gt: 10 } } });
-    // gt is now JS post-filter — SPARQL just joins the property
-    expect(query).toContain("item://price");
-  });
-
-  it("should generate between filter", async () => {
-    const mockPersp = { getLinks: jest.fn().mockResolvedValue([]) } as any;
-    const query = await (Item as any).queryToSPARQL(mockPersp, { where: { price: { between: [5, 20] } } });
-    // between is now JS post-filter
-    expect(query).toContain("item://price");
-  });
-
-  it("should generate contains filter", async () => {
-    const mockPersp = { getLinks: jest.fn().mockResolvedValue([]) } as any;
-    const query = await (Item as any).queryToSPARQL(mockPersp, { where: { name: { contains: "widget" } } });
-    // contains is now JS post-filter
-    expect(query).toContain("item://name");
-  });
-});
-
-// ──────────────────────────────────────────────────────────
-// SPARQL Direct Triple Pattern & IRI Tests
-// ──────────────────────────────────────────────────────────
-
-import { buildSPARQLQuery, formatSPARQLValue } from "./query-sparql";
 import { SHACLShape } from "../shacl/SHACLShape";
-
-describe("SPARQL direct triple pattern generation", () => {
-  @Model({ name: "Channel" })
-  class Channel extends Ad4mModel {
-    @Flag({ through: "flux://entry_type", value: "flux://channel" })
-    type: string = "";
-
-    @Property({ through: "flux://name", required: true })
-    name: string = "";
-
-    @Optional({ through: "flux://description" })
-    description: string = "";
-
-    @HasMany({ through: "flux://has_message" })
-    messages: string[] = [];
-  }
-
-  const mockPersp = {} as any;
-
-  it("generates direct triple pattern with ?source ?predicate ?target", async () => {
-    const query = await (Channel as any).queryToSPARQL(mockPersp, {});
-    // Must use direct triple pattern, not link-node reification
-    expect(query).toContain("?source ?predicate ?target");
-    expect(query).not.toContain("rdf:type");
-    expect(query).not.toContain("ad4m:Link");
-  });
-
-  it("generates Flag filter as ?source <predicate> <value>", async () => {
-    const query = await (Channel as any).queryToSPARQL(mockPersp, {});
-    expect(query).toContain("<flux://entry_type>");
-    expect(query).toContain("<flux://channel>");
-  });
-
-  it("generates Property binding as ?source <predicate> ?varName", async () => {
-    const query = await (Channel as any).queryToSPARQL(mockPersp, {});
-    expect(query).toContain("<flux://name>");
-    expect(query).toMatch(/\?source\s+<flux:\/\/name>\s+\?cfTarget_name/);
-  });
-
-  it("uses RDF 1.2 reifier pattern for author/timestamp", async () => {
-    const query = await (Channel as any).queryToSPARQL(mockPersp, {});
-    expect(query).toContain("<http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>");
-    expect(query).toContain("?source ?predicate ?target .");
-    expect(query).toContain("?_reifier <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?predicate ?target )>>");
-    expect(query).toContain("?_reifier <ad4m://ontology/author> ?author");
-    expect(query).toContain("?_reifier <ad4m://ontology/timestamp> ?timestamp");
-    expect(query).not.toContain("GRAPH");
-  });
-
-  it("uses FILTER(isIRI(?source)) to exclude non-IRI subjects", async () => {
-    const query = await (Channel as any).queryToSPARQL(mockPersp, {});
-    expect(query).toContain("FILTER(isIRI(?source)");
-  });
-});
-
-
-
-describe("formatSPARQLValue", () => {
-  it("wraps strings in double quotes", () => {
-    expect(formatSPARQLValue("hello")).toBe('"hello"');
-  });
-
-  it("escapes special characters", () => {
-    expect(formatSPARQLValue('say "hi"')).toBe('"say \\"hi\\""');
-  });
-
-  it("converts numbers to quoted strings", () => {
-    expect(formatSPARQLValue(42)).toBe('"42"');
-  });
-});
-
-// ──────────────────────────────────────────────────────────
-//  Comprehensive SPARQL migration unit tests
-// ──────────────────────────────────────────────────────────
-
-import { Literal } from "../Literal";
-
-// Helper: create literal URLs using JSON encoding (which handles all types including booleans)
-function literalUrl(value: any): string {
-  if (typeof value === 'string') return Literal.from(value).toUrl();
-  // Use JSON encoding for numbers and booleans since Literal.get() doesn't handle boolean: prefix
-  return `literal:json:${encodeURIComponent(JSON.stringify(value))}`;
-}
-
-describe("buildSPARQLQuery edge cases", () => {
-  @Model({ name: "FlagModel" })
-  class FlagModel extends Ad4mModel {
-    @Flag({ through: "flag://type", value: "flag://FlagModel" })
-    type: string = "";
-
-    @Property({ through: "flag://name", required: true })
-    name: string = "";
-  }
-
-  @Model({ name: "NoFlagModel" })
-  class NoFlagModel extends Ad4mModel {
-    @Property({ through: "noflag://title" })
-    title: string = "";
-  }
-
-  it("adds conformance JOIN for flag + required properties", () => {
-    const metadata = FlagModel.getModelMetadata();
-    const allRelsMeta = {} as any;
-    const sparql = buildSPARQLQuery(metadata, allRelsMeta, {}, FlagModel);
-    // Should contain flag triple pattern
-    expect(sparql).toContain("<flag://type>");
-    expect(sparql).toContain("<flag://FlagModel>");
-    // Should contain required property pattern
-    expect(sparql).toContain("<flag://name>");
-  });
-
-  it("uses structural subquery when no conformance patterns exist", () => {
-    const metadata = NoFlagModel.getModelMetadata();
-    const allRelsMeta = {} as any;
-    const sparql = buildSPARQLQuery(metadata, allRelsMeta, {}, NoFlagModel);
-    // Should contain structural subquery with DISTINCT
-    expect(sparql).toContain("SELECT DISTINCT ?source");
-    expect(sparql).toContain("<noflag://title>");
-  });
-
-  it("adds JOIN for where-clause on literal-stored fields", () => {
-    const metadata = FlagModel.getModelMetadata();
-    const allRelsMeta = {} as any;
-    const sparql = buildSPARQLQuery(metadata, allRelsMeta, { where: { name: "test" } }, FlagModel);
-    // Where clause should add a join pattern for name
-    expect(sparql).toContain("flag://name");
-  });
-
-  it("handles where: {id: 'specific-id'} with FILTER on ?source", () => {
-    const metadata = FlagModel.getModelMetadata();
-    const allRelsMeta = {} as any;
-    const sparql = buildSPARQLQuery(metadata, allRelsMeta, { where: { id: "expr:123" } as any }, FlagModel);
-    // Should filter by source
-    expect(sparql).toContain("expr:123");
-  });
-});
 
 // ── Batch hydration for reverse relations (3.4) ─────────────────────────────
 describe("Batch hydration for reverse relations", () => {
@@ -1282,161 +887,222 @@ describe("Batch hydration for reverse relations", () => {
 });
 
 // ── Push-down FILTER for literal equality (3.5) ──────────────────────────────
-describe("Push-down FILTER for literal equality", () => {
-  const mockPerspective = {} as any;
+// ── Model.query (live) ───────────────────────────────────────────────────────────────
 
-  @Model({ name: "FilterTest" })
-  class FilterTest extends Ad4mModel {
-    @Property({ through: "ft://name", required: true })
-    name: string = "";
-    @Property({ through: "ft://rating", required: true })
-    rating: number = 0;
-  }
-
-  const normalizeQuery = (q: string) => q.replace(/\s+/g, " ").trim();
-
-  it("SPARQL query for where: { name: 'Alice' } should use <ad4m://fn/parse_literal> FILTER", async () => {
-    const query = await (FilterTest as any).queryToSPARQL(mockPerspective, { where: { name: "Alice" } });
-    const norm = normalizeQuery(query);
-    // JOIN pattern exists
-    expect(norm).toContain("?wTarget_name");
-    // parse_literal push-down FILTER is present (using correct SPARQL IRI syntax)
-    expect(norm).toContain("ad4m://fn/parse_literal");
-    expect(norm).not.toContain("fn::parse_literal");
-  });
-
-  it("SPARQL query for where: { name: ['Alice', 'Bob'] } should use <ad4m://fn/parse_literal> IN FILTER", async () => {
-    const query = await (FilterTest as any).queryToSPARQL(mockPerspective, { where: { name: ["Alice", "Bob"] } });
-    const norm = normalizeQuery(query);
-    expect(norm).toContain("?wTarget_name");
-    expect(norm).toContain("ad4m://fn/parse_literal");
-    expect(norm).not.toContain("fn::parse_literal");
-  });
-
-  it("SPARQL query for where: { rating: { gt: 5 } } should NOT include parse_literal FILTER", async () => {
-    const query = await (FilterTest as any).queryToSPARQL(mockPerspective, { where: { rating: { gt: 5 } } });
-    const norm = normalizeQuery(query);
-    expect(norm).not.toContain("parse_literal");
-  });
-
-  it("literal property where clause adds JOIN for JS post-filter", async () => {
-    const query = await (FilterTest as any).queryToSPARQL(mockPerspective, { where: { name: "Alice" } });
-    const norm = normalizeQuery(query);
-    expect(norm).toContain("?wTarget_name");
-  });
-});
-
-// ── Lightweight fingerprint (3.7) ────────────────────────────────────────────
-describe("Lightweight fingerprint optimization", () => {
-  // Replicate the buildFingerprint logic for testing
-  const buildFingerprint = (results: any[]) => {
-    if (results.length === 0) return '0:';
-    const ids = results.map((r: any) => r.id || '').sort().join(',');
-    const ts = results.map((r: any) => r.updatedAt || r.timestamp || '').join(',');
-    return `${results.length}:${ids}:${ts}`;
-  };
-
-  const base = [
-    { id: "a", updatedAt: "100" },
-    { id: "b", updatedAt: "200" },
-  ];
-
-  it("lightweight fingerprint should detect instance addition", () => {
-    const fp1 = buildFingerprint(base);
-    const fp2 = buildFingerprint([...base, { id: "c", updatedAt: "300" }]);
-    expect(fp1).not.toBe(fp2);
-  });
-
-  it("lightweight fingerprint should detect instance removal", () => {
-    const fp1 = buildFingerprint(base);
-    const fp2 = buildFingerprint([base[0]]);
-    expect(fp1).not.toBe(fp2);
-  });
-
-  it("lightweight fingerprint should detect timestamp change", () => {
-    const fp1 = buildFingerprint(base);
-    const fp2 = buildFingerprint([{ id: "a", updatedAt: "999" }, base[1]]);
-    expect(fp1).not.toBe(fp2);
-  });
-
-  it("lightweight fingerprint should NOT false-positive for identical sets", () => {
-    const fp1 = buildFingerprint(base);
-    const fp2 = buildFingerprint([...base]); // same data, new array
-    expect(fp1).toBe(fp2);
-  });
-});
-
-
-
-/** Turn a LiveQuery's update listener into `push(result)`: each push sends the
- *  next revision of `subscriptionId` with the whole result. */
-function updatesFor(subscriptionId: string, listener: (update: any) => void) {
+/** A perspective whose client answers `subscribe` with `initial` and keeps the
+ *  update and reconnect listeners, so a test can push updates and reconnect. */
+function liveHarness(initial: any = { instances: [], totalCount: 0 }) {
+  let opens = 0;
+  let listener: ((update: any) => void) | null = null;
   let revision = 0;
-  return (result: any) => listener({ subscriptionId, revision: ++revision, result });
+  const reconnectListeners = new Set<() => void>();
+  // The real client over a bare mirror: it opens and shares live queries; its calls are the fakes below.
+  const client = Object.assign(new PerspectiveClient("http://localhost:0", undefined, { mirror: new Mirror(() => '', () => {}, () => null) } as any), {
+    subscribe: jest.fn().mockImplementation(async () => {
+      opens++;
+      revision = 0;
+      return { subscriptionId: `sub-${opens}`, revision: 0, result: typeof initial === "function" ? initial(opens) : initial };
+    }),
+    onQueryUpdate: jest.fn().mockImplementation((cb: any) => {
+      listener = cb;
+      return () => { if (listener === cb) listener = null; };
+    }),
+    onReconnect: jest.fn((cb: () => void) => {
+      reconnectListeners.add(cb);
+      return () => reconnectListeners.delete(cb);
+    }),
+    disposeQuerySubscription: jest.fn().mockResolvedValue(true),
+    resyncSubscription: jest.fn(),
+  });
+  const perspective = {
+    uuid: "test-uuid",
+    client,
+    modelQuery: jest.fn().mockResolvedValue({ instances: [{ id: "from-query" }], totalCount: 99 }),
+  } as any;
+  if (typeof initial !== "function") perspective.modelQuery.mockResolvedValue(initial);
+  /** Push the next revision of the open subscription; `update` is `{ result }` or a model delta. */
+  const push = (update: any) => listener?.({ subscriptionId: `sub-${opens}`, revision: ++revision, ...update });
+  const reconnect = async () => {
+    reconnectListeners.forEach(cb => cb());
+    await new Promise(r => setTimeout(r, 0));
+  };
+  const sent = () => client.subscribe.mock.calls.map((c: any[]) => JSON.parse(c[1].queryJson));
+  return { client, perspective, push, reconnect, sent, opens: () => opens };
 }
 
-// ── Subscribe callback timing ──────────────────────────────────────────
-describe("ModelQueryBuilder subscribe callback timing", () => {
-  it("subscribe should not invoke callback synchronously before Promise resolves", async () => {
-    // This test verifies that subscribe() uses the Rust model subscription endpoint
-    // and properly handles the subscription lifecycle.
-    
-    const mockSubscriptionId = "test-sub-123";
-    let updateCallback: ((result: any) => void) | null = null;
+function testModel(name: string) {
+  const { Ad4mModel, Model, Flag, Property } = require("./index");
+  @Model({ name })
+  class M extends Ad4mModel {
+    @Flag({ through: "test://type", value: `test://${name}` })
+    type: string = `test://${name}`;
+    @Property({ through: "test://name" })
+    name: string = "";
+  }
+  return M;
+}
 
-    const mockClient = {
-      modelSubscribe: jest.fn().mockResolvedValue({
-        subscriptionId: mockSubscriptionId,
-        revision: 0,
-        result: { instances: [], totalCount: 0 },
-      }),
-      onQueryUpdate: jest.fn().mockImplementation((cb: any) => {
-        updateCallback = updatesFor(mockSubscriptionId, cb);
-        return () => {}; // unsubscribe function
-      }),
-      onReconnect: jest.fn(() => () => {}),
-      disposeQuerySubscription: jest.fn().mockResolvedValue(true),
-    };
+const ids = (page: any) => page.results.map((r: any) => r.id);
+const settle = () => new Promise(r => setTimeout(r, 10));
 
-    const mockPerspective = {
-      uuid: "test-uuid",
-      client: mockClient,
-      modelSubscribe: jest.fn().mockImplementation(async (className: string, queryJson: string) => {
-        return mockClient.modelSubscribe("test-uuid", className, queryJson);
-      }),
-      getLinks: jest.fn().mockResolvedValue([]),
-      modelQuery: jest.fn().mockResolvedValue({ instances: [], totalCount: 0 }),
-    } as any;
+describe("Model.query (live)", () => {
+  it("opens through perspective.subscribe with the model's query and returns the first page", async () => {
+    const { perspective, client } = liveHarness({ instances: [{ id: "p2a" }, { id: "p2b" }], totalCount: 12 });
+    const live = testModel("LiveFirst").query(perspective, { limit: 10, offset: 10, count: true });
 
-    const { Ad4mModel, Model, Property, Flag } = require("./index");
+    const page = await live.first;
 
-    @Model({ name: "TimingTest" })
-    class TimingTest extends Ad4mModel {
-      @Flag({ through: "test://type", value: "test://timing" })
-      type: string = "test://timing";
-      @Property({ through: "test://name" })
-      name: string = "";
+    expect(ids(page)).toEqual(["p2a", "p2b"]);
+    expect(page.totalCount).toBe(12);
+    expect(client.subscribe).toHaveBeenCalledTimes(1);
+    const [uuid, params] = client.subscribe.mock.calls[0];
+    expect(uuid).toBe("test-uuid");
+    expect(params.className).toBeTruthy();
+    expect(JSON.parse(params.queryJson)).toMatchObject({ limit: 10, offset: 10, count: true });
+    // The subscription's first result is the page: no separate read.
+    expect(perspective.modelQuery).not.toHaveBeenCalled();
+    live.dispose();
+  });
+
+  it("marks the opening value initial and a change not", async () => {
+    const { perspective, push } = liveHarness({ instances: [{ id: "a" }], totalCount: 1 });
+    const live = testModel("LiveInitial").query(perspective);
+    await live.first;
+    expect(live.getSnapshot().initial).toBe(true);
+
+    push({ ids: ["a", "b"], upsert: [{ id: "b" }] });
+
+    expect(live.getSnapshot().initial).toBe(false);
+    expect(ids(live.getSnapshot().data)).toEqual(["a", "b"]);
+    live.dispose();
+  });
+
+  it("does not invoke a listener before the first value, then once at the opening value", async () => {
+    const { perspective } = liveHarness();
+    const live = testModel("LiveTiming").query(perspective);
+    const seen: any[] = [];
+    live.subscribe(s => seen.push(s));
+    expect(seen).toHaveLength(0);
+
+    await live.first;
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({ status: "ready", initial: true });
+    live.dispose();
+  });
+
+  it("delivers each page from the pushed rows without a second query", async () => {
+    const { perspective, push } = liveHarness();
+    const live = testModel("LivePush").query(perspective, { limit: 10 });
+    await live.first;
+    const pages: any[] = [];
+    live.subscribe(s => pages.push(s.data));
+    pages.length = 0;
+
+    push({ result: { instances: [{ id: "a" }, { id: "b" }], totalCount: 5 } });
+
+    expect(perspective.modelQuery).not.toHaveBeenCalled();
+    expect(pages).toHaveLength(1);
+    expect(ids(pages[0])).toEqual(["a", "b"]);
+    expect(pages[0].totalCount).toBe(5);
+    live.dispose();
+  });
+
+  it("delivers a change outside the page through totalCount", async () => {
+    // A create past the page leaves the rows as they were and moves the
+    // count; the executor pushes that as a delta with no upserts.
+    const { perspective, push } = liveHarness({ instances: [{ id: "a" }], totalCount: 1 });
+    const live = testModel("LiveOutside").query(perspective, { limit: 1, count: true });
+    await live.first;
+
+    push({ ids: ["a"], upsert: [], totalCount: 2 });
+
+    expect(ids(live.getSnapshot().data)).toEqual(["a"]);
+    expect(live.getSnapshot().data!.totalCount).toBe(2);
+    live.dispose();
+  });
+
+  it("emits nothing for a page equal to the last one", async () => {
+    // A resync or a reconnect re-open replaces the result wholesale.
+    const { perspective, push } = liveHarness({ instances: [{ id: "a" }], totalCount: 1 });
+    const live = testModel("LiveUnchanged").query(perspective, { limit: 1, count: true });
+    await live.first;
+    const seen: any[] = [];
+    live.subscribe(s => seen.push(s));
+    seen.length = 0;
+
+    push({ result: { instances: [{ id: "a" }], totalCount: 1 } });
+    expect(seen).toHaveLength(0);
+
+    push({ result: { instances: [{ id: "a" }], totalCount: 2 } });
+    push({ result: { instances: [{ id: "a" }], totalCount: 2 } });
+    expect(seen.map(s => s.data.totalCount)).toEqual([2]);
+    live.dispose();
+  });
+
+  it("ends on the latest state after back-to-back changes (#1051)", async () => {
+    // The pushes carry the rows, in revision order, so the last snapshot is
+    // the last push.
+    const { perspective, push } = liveHarness();
+    const live = testModel("LiveLatest").query(perspective, { limit: 10, count: true });
+    await live.first;
+    const pages: any[] = [];
+    live.subscribe(s => pages.push(s.data));
+    pages.length = 0;
+
+    push({ ids: ["m1"], upsert: [{ id: "m1" }], totalCount: 1 });
+    push({ ids: ["m1", "m2"], upsert: [{ id: "m2" }], totalCount: 2 });
+
+    expect(pages.map(ids)).toEqual([["m1"], ["m1", "m2"]]);
+    expect(pages[pages.length - 1].totalCount).toBe(2);
+    live.dispose();
+  });
+
+  it("delivers nothing after dispose", async () => {
+    const { client, perspective, push } = liveHarness();
+    const live = testModel("LiveDispose").query(perspective, {}, { keepAliveMs: 0 });
+    await live.first;
+    const callback = jest.fn();
+    live.subscribe(callback);
+    callback.mockClear();
+
+    live.dispose();
+    push({ result: { instances: [{ id: "late" }], totalCount: 1 } });
+    await settle();
+
+    expect(callback).not.toHaveBeenCalled();
+    expect(client.disposeQuerySubscription).toHaveBeenCalledWith("test-uuid", "sub-1");
+  });
+
+  it("keeps delivering after a listener throws", async () => {
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { perspective, push } = liveHarness();
+      const live = testModel("LiveThrow").query(perspective);
+      await live.first;
+      const pages: any[] = [];
+      live.subscribe(s => {
+        pages.push(s.data);
+        if (pages.length === 2) throw new Error("consumer failed");
+      });
+
+      push({ result: { instances: [{ id: "a" }], totalCount: 1 } });
+      push({ result: { instances: [{ id: "a" }, { id: "b" }], totalCount: 2 } });
+
+      expect(pages.map(ids)).toEqual([[], ["a"], ["a", "b"]]);
+      live.dispose();
+    } finally {
+      errorSpy.mockRestore();
     }
+  });
 
-    let callbackInvokedBeforeResolve = false;
-    let promiseResolved = false;
+  it("rejects `first` when the open fails", async () => {
+    const { perspective, client } = liveHarness();
+    client.subscribe.mockRejectedValueOnce(new Error("boom"));
+    const live = testModel("LiveOpenFails").query(perspective);
 
-    const query = TimingTest.query(mockPerspective);
-    const promise = query.subscribe((results: any[]) => {
-      if (!promiseResolved) {
-        callbackInvokedBeforeResolve = true;
-      }
-    });
-
-    // At this point the Promise hasn't resolved yet
-    // The callback should NOT have fired synchronously
-    expect(callbackInvokedBeforeResolve).toBe(false);
-
-    const initialResults = await promise;
-    promiseResolved = true;
-
-    expect(initialResults).toEqual([]);
-    expect(mockPerspective.modelSubscribe).toHaveBeenCalled();
+    await expect(live.first).rejects.toThrow("boom");
+    expect(live.getSnapshot()).toMatchObject({ status: "error" });
   });
 });
 
@@ -1451,42 +1117,19 @@ describe("totalCount is asked for only by the readers of it (P3)", () => {
     name: string = "";
   }
 
-  function perspective() {
-    const client = {
-      modelSubscribe: jest.fn().mockResolvedValue({
-        subscriptionId: "count-sub",
-        revision: 0,
-        result: { instances: [], totalCount: 4 },
-      }),
-      onQueryUpdate: jest.fn(() => () => {}),
-      onReconnect: jest.fn(() => () => {}),
-      disposeQuerySubscription: jest.fn().mockResolvedValue(true),
-    };
-    return {
-      uuid: "count-uuid",
-      client,
-      modelQuery: jest.fn().mockResolvedValue({ instances: [], totalCount: 4 }),
-      modelSubscribe: jest.fn((className: string, queryJson: string) =>
-        client.modelSubscribe("count-uuid", className, queryJson),
-      ),
-    } as any;
-  }
   const sentQuery = (fn: jest.Mock) => JSON.parse(fn.mock.calls[0][1]);
+  const perspective = () => liveHarness({ instances: [], totalCount: 4 }).perspective;
 
-  it("findAll() and get() send no count", async () => {
+  it("findAll() sends no count", async () => {
     const p = perspective();
     await CountedThing.findAll(p, { limit: 5 });
     expect(sentQuery(p.modelQuery)).not.toHaveProperty("count");
-    const q = perspective();
-    await CountedThing.query(q).limit(5).get();
-    expect(sentQuery(q.modelQuery)).not.toHaveProperty("count");
   });
 
-  it("findAllAndCount(), count() and the builder's count() send count: true", async () => {
+  it("findAllAndCount() and count() send count: true", async () => {
     for (const run of [
       (p: any) => CountedThing.findAllAndCount(p, { limit: 5 }),
       (p: any) => CountedThing.count(p),
-      (p: any) => CountedThing.query(p).count(),
     ]) {
       const p = perspective();
       await run(p);
@@ -1494,401 +1137,95 @@ describe("totalCount is asked for only by the readers of it (P3)", () => {
     }
   });
 
-  it("countSubscribe() opens its subscription with count: true", async () => {
-    const p = perspective();
-    const builder = CountedThing.query(p);
-    expect(await builder.countSubscribe(() => {})).toBe(4);
-    expect(sentQuery(p.modelSubscribe)).toMatchObject({ limit: 0, count: true });
-    builder.dispose();
+  it("query() with count: true opens its subscription with count: true", async () => {
+    const h = liveHarness({ instances: [], totalCount: 4 });
+    const live = CountedThing.query(h.perspective, { limit: 0, count: true });
+    expect((await live.first).totalCount).toBe(4);
+    expect(h.sent()[0]).toMatchObject({ limit: 0, count: true });
+    live.dispose();
   });
 });
 
-describe("subscriptions never send a cursor (P8)", () => {
-  const { Ad4mModel, Model, Flag, Property } = require("./index");
-
-  @Model({ name: "CursorlessThing" })
-  class CursorlessThing extends Ad4mModel {
-    @Flag({ through: "test://type", value: "test://cursorless" })
-    type: string = "test://cursorless";
-    @Property({ through: "test://name" })
-    name: string = "";
-  }
-
-  function perspective() {
-    const client = {
-      modelSubscribe: jest.fn().mockResolvedValue({
-        subscriptionId: "cursorless-sub",
-        revision: 0,
-        result: { instances: [], totalCount: 0 },
-      }),
-      onQueryUpdate: jest.fn(() => () => {}),
-      onReconnect: jest.fn(() => () => {}),
-      disposeQuerySubscription: jest.fn().mockResolvedValue(true),
-    };
-    return {
-      uuid: "cursorless-uuid",
-      client,
-      modelQuery: jest.fn().mockResolvedValue({ instances: [], totalCount: 0 }),
-      modelSubscribe: jest.fn((className: string, queryJson: string) =>
-        client.modelSubscribe("cursorless-uuid", className, queryJson),
-      ),
-    } as any;
-  }
-  const sentQueries = (fn: jest.Mock) => fn.mock.calls.map((c: any[]) => JSON.parse(c[1]));
+describe("live queries never send a cursor (P8)", () => {
   const withCursor = { limit: 5, after: "c1" };
 
-  it("subscribe() drops the query's `after`", async () => {
-    const p = perspective();
-    const builder = CursorlessThing.query(p, withCursor);
-    await builder.subscribe(() => {});
-    expect(sentQueries(p.modelSubscribe)).toHaveLength(1);
-    expect(sentQueries(p.modelSubscribe)[0]).not.toHaveProperty("after");
-    expect(sentQueries(p.modelSubscribe)[0].limit).toBe(5);
-    builder.dispose();
+  it("query() drops the query's `after`", async () => {
+    const h = liveHarness();
+    const live = testModel("CursorlessThing").query(h.perspective, withCursor);
+    await live.first;
+    expect(h.sent()).toHaveLength(1);
+    expect(h.sent()[0]).not.toHaveProperty("after");
+    expect(h.sent()[0].limit).toBe(5);
+    live.dispose();
   });
 
-  it("countSubscribe() drops the query's `after`", async () => {
-    const p = perspective();
-    const builder = CursorlessThing.query(p, withCursor);
-    await builder.countSubscribe(() => {});
-    expect(sentQueries(p.modelSubscribe)[0]).not.toHaveProperty("after");
-    builder.dispose();
-  });
-
-  it("paginateSubscribe() subscribes to its offset page without `after`", async () => {
-    const p = perspective();
-    const builder = CursorlessThing.query(p, withCursor);
-    await builder.paginateSubscribe(10, 2, () => {});
-    // The subscription is the page itself: no separate page read.
-    const [sub] = sentQueries(p.modelSubscribe);
+  it("an offset page is the subscription itself, without `after`", async () => {
+    const h = liveHarness();
+    const live = testModel("CursorlessPage").query(h.perspective, { ...withCursor, limit: 10, offset: 10, count: true });
+    await live.first;
+    const [sub] = h.sent();
     expect(sub).not.toHaveProperty("after");
     expect(sub.offset).toBe(10);
     expect(sub.limit).toBe(10);
-    expect(sentQueries(p.modelQuery)).toHaveLength(0);
-    builder.dispose();
-  });
-});
-
-describe("ModelQueryBuilder paginateSubscribe", () => {
-  // The subscription is the paged query itself (PERF-11). Since #1237 the
-  // executor re-runs a paged subscription when a record outside the page
-  // starts or stops matching (the `joins` / `scan` trigger rules), and the
-  // result carries `totalCount`, so such a write changes the result and is
-  // pushed. Each page is built from the pushed rows: no second query.
-  function buildMocks(initial: any = { instances: [], totalCount: 0 }) {
-    let listener: ((update: any) => void) | null = null;
-    let revision = 0;
-    const mockClient = {
-      modelSubscribe: jest.fn().mockResolvedValue({
-        subscriptionId: "paginate-sub",
-        revision: 0,
-        result: initial,
-      }),
-      onQueryUpdate: jest.fn().mockImplementation((cb: any) => {
-        listener = cb;
-        return () => { if (listener === cb) listener = null; };
-      }),
-      onReconnect: jest.fn(() => () => {}),
-      disposeQuerySubscription: jest.fn().mockResolvedValue(true),
-    };
-    const mockPerspective = {
-      uuid: "test-uuid",
-      client: mockClient,
-      modelSubscribe: jest.fn().mockImplementation(async (className: string, queryJson: string) =>
-        mockClient.modelSubscribe("test-uuid", className, queryJson)
-      ),
-      modelQuery: jest.fn().mockResolvedValue({ instances: [{ id: "from-query" }], totalCount: 99 }),
-    } as any;
-    /** Push the next revision; `update` is `{ result }` or a model delta. */
-    const push = (update: any) => listener?.({ subscriptionId: "paginate-sub", revision: ++revision, ...update });
-    return { mockClient, mockPerspective, push };
-  }
-
-  function testModel(name: string) {
-    const { Ad4mModel, Model, Flag, Property } = require("./index");
-    @Model({ name })
-    class M extends Ad4mModel {
-      @Flag({ through: "test://type", value: `test://${name}` })
-      type: string = `test://${name}`;
-      @Property({ through: "test://name" })
-      name: string = "";
-    }
-    return M;
-  }
-
-  const ids = (page: any) => page.results.map((r: any) => r.id);
-  const settle = () => new Promise(r => setTimeout(r, 10));
-
-  it("subscribes to the page itself and returns the initial page from the subscription", async () => {
-    const { mockPerspective } = buildMocks({ instances: [{ id: "p2a" }, { id: "p2b" }], totalCount: 12 });
-    const builder = testModel("PaginateInitial").query(mockPerspective);
-
-    const result = await builder.paginateSubscribe(10, 2, () => {});
-
-    expect(ids(result)).toEqual(["p2a", "p2b"]);
-    expect(result.totalCount).toBe(12);
-    expect(result.pageSize).toBe(10);
-    expect(result.pageNumber).toBe(2);
-
-    const queryJson = JSON.parse(mockPerspective.modelSubscribe.mock.calls[0][1]);
-    expect(queryJson.limit).toBe(10);
-    expect(queryJson.offset).toBe(10);
-    expect(queryJson.count).toBe(true);
-    // The subscription's first result is the page: no separate read.
-    expect(mockPerspective.modelQuery).not.toHaveBeenCalled();
-    builder.dispose();
-  });
-
-  it("delivers each page from the pushed rows without a second query", async () => {
-    const { mockPerspective, push } = buildMocks();
-    const pages: any[] = [];
-    const builder = testModel("PaginatePush").query(mockPerspective);
-    await builder.paginateSubscribe(10, 1, p => pages.push(p));
-
-    push({ result: { instances: [{ id: "a" }, { id: "b" }], totalCount: 5 } });
-    await settle();
-
-    expect(mockPerspective.modelQuery).not.toHaveBeenCalled();
-    expect(pages).toHaveLength(1);
-    expect(ids(pages[0])).toEqual(["a", "b"]);
-    expect(pages[0].totalCount).toBe(5);
-    expect(pages[0].pageSize).toBe(10);
-    expect(pages[0].pageNumber).toBe(1);
-    builder.dispose();
-  });
-
-  it("delivers a change outside the page through totalCount", async () => {
-    // A create past the page leaves the rows as they were and moves the
-    // count; the executor pushes that as a delta with no upserts.
-    const { mockPerspective, push } = buildMocks({ instances: [{ id: "a" }], totalCount: 1 });
-    const pages: any[] = [];
-    const builder = testModel("PaginateOutside").query(mockPerspective);
-    await builder.paginateSubscribe(1, 1, p => pages.push(p));
-
-    push({ ids: ["a"], upsert: [], totalCount: 2 });
-    await settle();
-
-    expect(pages).toHaveLength(1);
-    expect(ids(pages[0])).toEqual(["a"]);
-    expect(pages[0].totalCount).toBe(2);
-    expect(mockPerspective.modelQuery).not.toHaveBeenCalled();
-    builder.dispose();
-  });
-
-  it("skips a pushed page equal to the last one, as subscribe() does", async () => {
-    // A resync or a reconnect re-open replaces the result wholesale, and
-    // LiveQuery calls back even when nothing changed.
-    const { mockPerspective, push } = buildMocks({ instances: [{ id: "a" }], totalCount: 1 });
-    const pages: any[] = [];
-    const builder = testModel("PaginateUnchanged").query(mockPerspective);
-    await builder.paginateSubscribe(1, 1, p => pages.push(p));
-
-    push({ result: { instances: [{ id: "a" }], totalCount: 1 } });
-    await settle();
-    expect(pages).toHaveLength(0);
-
-    push({ result: { instances: [{ id: "a" }], totalCount: 2 } });
-    push({ result: { instances: [{ id: "a" }], totalCount: 2 } });
-    await settle();
-    expect(pages.map(p => p.totalCount)).toEqual([2]);
-    builder.dispose();
-  });
-
-  it("ends on the latest state after back-to-back changes (#1051)", async () => {
-    // #1051: two saves in quick succession used to leave the callback on the
-    // first save, because each push started a re-read and a re-read could
-    // finish out of order. The pushes now carry the rows, in revision order,
-    // so the last callback is the last push.
-    const { mockPerspective, push } = buildMocks();
-    const pages: any[] = [];
-    const builder = testModel("PaginateLatest").query(mockPerspective);
-    await builder.paginateSubscribe(10, 1, p => pages.push(p));
-
-    push({ ids: ["m1"], upsert: [{ id: "m1" }], totalCount: 1 });
-    push({ ids: ["m1", "m2"], upsert: [{ id: "m2" }], totalCount: 2 });
-    await settle();
-
-    expect(pages.map(ids)).toEqual([["m1"], ["m1", "m2"]]);
-    expect(pages[pages.length - 1].totalCount).toBe(2);
-    expect(mockPerspective.modelQuery).not.toHaveBeenCalled();
-    builder.dispose();
-  });
-
-  it("delivers nothing after dispose", async () => {
-    const { mockClient, mockPerspective, push } = buildMocks();
-    const callback = jest.fn();
-    const builder = testModel("PaginateDispose").query(mockPerspective);
-    await builder.paginateSubscribe(10, 1, callback);
-
-    builder.dispose();
-    push({ result: { instances: [{ id: "late" }], totalCount: 1 } });
-    await settle();
-
-    expect(callback).not.toHaveBeenCalled();
-    expect(mockClient.disposeQuerySubscription).toHaveBeenCalledWith("test-uuid", "paginate-sub");
-  });
-
-  it("logs a callback that throws and keeps delivering", async () => {
-    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
-    try {
-      const { mockPerspective, push } = buildMocks();
-      const pages: any[] = [];
-      const builder = testModel("PaginateThrow").query(mockPerspective);
-      await builder.paginateSubscribe(10, 1, p => {
-        pages.push(p);
-        if (pages.length === 1) throw new Error("consumer failed");
-      });
-
-      push({ result: { instances: [{ id: "a" }], totalCount: 1 } });
-      push({ result: { instances: [{ id: "a" }, { id: "b" }], totalCount: 2 } });
-      await settle();
-
-      expect(pages.map(ids)).toEqual([["a"], ["a", "b"]]);
-      expect(errorSpy.mock.calls.some(args => args[0] === "Paginate subscription error:")).toBe(true);
-      builder.dispose();
-    } finally {
-      errorSpy.mockRestore();
-    }
-  });
-
-  it("paginateSubscribe() rejects a first answer without totalCount and ends its subscription", async () => {
-    const { mockClient, mockPerspective } = buildMocks({ instances: [] });
-    const builder = testModel("PaginateNoCount").query(mockPerspective);
-
-    await expect(builder.paginateSubscribe(10, 1, () => {})).rejects.toThrow(/totalCount/);
-
-    expect(mockClient.disposeQuerySubscription).toHaveBeenCalledWith("test-uuid", "paginate-sub");
-    // The failed call left nothing for the builder to end.
-    builder.dispose();
-    expect(mockClient.disposeQuerySubscription).toHaveBeenCalledTimes(1);
-  });
-
-  it("countSubscribe() rejects a first answer without totalCount and ends its subscription", async () => {
-    const { mockClient, mockPerspective } = buildMocks({ instances: [] });
-    const builder = testModel("CountNoCount").query(mockPerspective);
-
-    await expect(builder.countSubscribe(() => {})).rejects.toThrow(/totalCount/);
-
-    expect(mockClient.disposeQuerySubscription).toHaveBeenCalledWith("test-uuid", "paginate-sub");
-    builder.dispose();
-    expect(mockClient.disposeQuerySubscription).toHaveBeenCalledTimes(1);
-  });
-
-  it("countSubscribe() skips a pushed update without totalCount and keeps delivering", async () => {
-    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
-    try {
-      const { mockPerspective, push } = buildMocks({ instances: [], totalCount: 1 });
-      const counts: number[] = [];
-      const builder = testModel("CountPushNoCount").query(mockPerspective);
-      expect(await builder.countSubscribe(c => counts.push(c))).toBe(1);
-
-      // The push runs the client's update dispatch: it must not throw.
-      expect(() => push({ result: { instances: [] } })).not.toThrow();
-      expect(counts).toEqual([]);
-      push({ result: { instances: [], totalCount: 2 } });
-      await settle();
-
-      expect(counts).toEqual([2]);
-      expect(errorSpy.mock.calls.some(args => args[0] === "Count subscription error:")).toBe(true);
-      builder.dispose();
-    } finally {
-      errorSpy.mockRestore();
-    }
+    expect(h.perspective.modelQuery).not.toHaveBeenCalled();
+    live.dispose();
   });
 });
 
 // ============================================================================
-// Subscriptions after a reconnect (the executor ends a socket's subscriptions
+// Live queries after a reconnect (the executor ends a socket's subscriptions
 // when it closes; there is no keepalive)
 // ============================================================================
 
-describe("ModelQueryBuilder reconnect", () => {
-  function buildMocks() {
-    let subscribeCount = 0;
-    const reconnectListeners = new Set<() => void>();
-    const mockClient = {
-      modelSubscribe: jest.fn().mockImplementation(async () => {
-        subscribeCount++;
-        return {
-          subscriptionId: `sub-${subscribeCount}`,
-          revision: 0,
-          result: { instances: [], totalCount: subscribeCount },
-        };
-      }),
-      onQueryUpdate: jest.fn(() => () => {}),
-      onReconnect: jest.fn((cb: () => void) => {
-        reconnectListeners.add(cb);
-        return () => reconnectListeners.delete(cb);
-      }),
-      disposeQuerySubscription: jest.fn().mockResolvedValue(true),
-    };
-    const mockPerspective = {
-      uuid: "test-uuid",
-      client: mockClient,
-      modelSubscribe: jest.fn().mockImplementation(
-        async (className: string, queryJson: string) =>
-          mockClient.modelSubscribe("test-uuid", className, queryJson)
-      ),
-      modelQuery: jest.fn().mockResolvedValue({ instances: [], totalCount: 0 }),
-      getLinks: jest.fn().mockResolvedValue([]),
-    } as any;
-    const reconnect = async () => {
-      reconnectListeners.forEach(cb => cb());
-      await new Promise(r => setTimeout(r, 0));
-    };
-    return { mockClient, mockPerspective, reconnect, subscribeCount: () => subscribeCount };
-  }
-
-  function testModel(name: string) {
-    const { Ad4mModel, Model, Flag, Property } = require("./index");
-    @Model({ name })
-    class M extends Ad4mModel {
-      @Flag({ through: "test://type", value: `test://${name}` })
-      type: string = `test://${name}`;
-      @Property({ through: "test://name" })
-      name: string = "";
-    }
-    return M;
-  }
-
-  it("subscribe re-opens after a reconnect", async () => {
-    const { mockClient, mockPerspective, reconnect, subscribeCount } = buildMocks();
-    const builder = testModel("ReconnectSubscribe").query(mockPerspective);
-    await builder.subscribe(() => {});
-    await reconnect();
-    expect(subscribeCount()).toBe(2);
-    builder.dispose();
-    expect(mockClient.disposeQuerySubscription).toHaveBeenCalledWith("test-uuid", "sub-2");
+describe("Model.query reconnect", () => {
+  it("re-opens after a reconnect", async () => {
+    const h = liveHarness();
+    const live = testModel("ReconnectLive").query(h.perspective, {}, { keepAliveMs: 0 });
+    await live.first;
+    await h.reconnect();
+    expect(h.opens()).toBe(2);
+    live.dispose();
+    await settle();
+    expect(h.client.disposeQuerySubscription).toHaveBeenCalledWith("test-uuid", "sub-2");
   });
 
-  it("countSubscribe delivers the count from the re-opened subscription", async () => {
-    const { mockPerspective, reconnect } = buildMocks();
-    const counts: number[] = [];
-    const builder = testModel("ReconnectCount").query(mockPerspective);
-    expect(await builder.countSubscribe(c => counts.push(c))).toBe(1);
-    await reconnect();
-    expect(counts).toEqual([2]);
-    builder.dispose();
+  it("delivers the count from the re-opened subscription, not marked initial", async () => {
+    const h = liveHarness((n: number) => ({ instances: [], totalCount: n }));
+    const live = testModel("ReconnectCount").query(h.perspective, { limit: 0, count: true });
+    expect((await live.first).totalCount).toBe(1);
+    const counts: any[] = [];
+    live.subscribe(s => counts.push([s.data!.totalCount, s.initial]));
+    counts.length = 0;
+
+    await h.reconnect();
+
+    expect(counts).toEqual([[2, false]]);
+    live.dispose();
   });
 
-  it("paginateSubscribe re-reads the page after a reconnect", async () => {
-    const { mockPerspective, reconnect, subscribeCount } = buildMocks();
-    const pages: any[] = [];
-    const builder = testModel("ReconnectPaginate").query(mockPerspective);
-    await builder.paginateSubscribe(10, 1, p => pages.push(p));
-    await reconnect();
-    expect(subscribeCount()).toBe(2);
-    expect(pages).toHaveLength(1);
-    builder.dispose();
+  it("a re-open with an equal page emits nothing", async () => {
+    const h = liveHarness({ instances: [{ id: "a" }], totalCount: 1 });
+    const live = testModel("ReconnectEqual").query(h.perspective, { limit: 10, count: true });
+    await live.first;
+    const seen = jest.fn();
+    live.subscribe(seen);
+    seen.mockClear();
+
+    await h.reconnect();
+
+    expect(h.opens()).toBe(2);
+    expect(seen).not.toHaveBeenCalled();
+    live.dispose();
   });
 
-  it("a disposed subscription does not re-open", async () => {
-    const { mockPerspective, reconnect, subscribeCount } = buildMocks();
-    const builder = testModel("ReconnectDisposed").query(mockPerspective);
-    await builder.subscribe(() => {});
-    builder.dispose();
-    await reconnect();
-    expect(subscribeCount()).toBe(1);
+  it("a disposed live query does not re-open", async () => {
+    const h = liveHarness();
+    const live = testModel("ReconnectDisposed").query(h.perspective, {}, { keepAliveMs: 0 });
+    await live.first;
+    live.dispose();
+    await settle();
+    await h.reconnect();
+    expect(h.opens()).toBe(1);
   });
 });
 
@@ -2223,16 +1560,10 @@ describe("deepQuery — getter evaluation", () => {
     });
   });
 
-  describe("deepQuery via ModelQueryBuilder", () => {
-    it("deepQuery() method sets deepQuery flag on queryParams", () => {
-      const builder = DeepQueryTestMessage.query(mockPerspective);
-      (builder as any).deepQuery();
-      expect((builder as any).queryParams.deepQuery).toBe(true);
-    });
-
+  describe("deepQuery in the query", () => {
     it("deepQuery defaults to true when not explicitly set", async () => {
       mockPerspective.modelQuery.mockResolvedValueOnce({ instances: [], totalCount: 0 });
-      await DeepQueryTestMessage.query(mockPerspective).get();
+      await DeepQueryTestMessage.findAll(mockPerspective);
 
       expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
       const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
@@ -2242,7 +1573,7 @@ describe("deepQuery — getter evaluation", () => {
 
     it("deepQuery can be explicitly set to false", async () => {
       mockPerspective.modelQuery.mockResolvedValueOnce({ instances: [], totalCount: 0 });
-      await DeepQueryTestMessage.query(mockPerspective).deepQuery(false).get();
+      await DeepQueryTestMessage.findAll(mockPerspective, { deepQuery: false });
 
       expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
       const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
@@ -2342,19 +1673,6 @@ describe("Ad4mModel.fromSHACL()", () => {
     expect(meta.properties["body"]).toBeDefined();
   });
 
-  it("flag property from fromSHACL produces SPARQL type-discriminator triple", () => {
-    const shape = makeShape("flux://Message", [
-      { name: "type", path: "flux://entry_type", hasValue: "flux://message" },
-      { name: "body", path: "flux://body", maxCount: 1 },
-    ]);
-    const Cls = Ad4mModel.fromSHACL(shape, "Message");
-    const meta = Cls.getModelMetadata();
-    const allRelsMeta = {} as any;
-    const sparql = buildSPARQLQuery(meta, allRelsMeta, {}, Cls);
-    expect(sparql).toContain("<flux://entry_type>");
-    expect(sparql).toContain("<flux://message>");
-  });
-
   it("recovers flag value from constructor_actions (backward-compat for old shapes)", () => {
     const shape = new SHACLShape("flux://Channel");
     // An old shape: property has NO hasValue, but constructor_actions carries it
@@ -2389,12 +1707,11 @@ describe("Ad4mModel.fromSHACL()", () => {
     expect(meta.relations["drafts"].local).toBe(true);
   });
 
-  it("applies Model decorator so generateSHACL and generateSDNA are available", () => {
+  it("applies Model decorator so generateSHACL is available", () => {
     const shape = makeShape("flux://Channel", [
       { name: "title", path: "flux://has_title", maxCount: 1 },
     ]);
     const Cls = Ad4mModel.fromSHACL(shape, "Channel");
-    expect(typeof (Cls as any).generateSDNA).toBe("function");
     expect(typeof (Cls as any).generateSHACL).toBe("function");
   });
 
@@ -2877,22 +2194,27 @@ describe("Relation writes: to-one batching and scalar coercion", () => {
 
   const makePerspective = () =>
     ({
-      executeAction: jest.fn().mockResolvedValue(undefined),
-      createSubject: jest.fn().mockResolvedValue(undefined),
+      mutate: jest.fn().mockResolvedValue({ ids: [] }),
       createBatch: jest.fn().mockResolvedValue("batch-generated"),
       commitBatch: jest.fn().mockResolvedValue(undefined),
       uuid: "test-perspective-uuid",
     }) as any;
 
-  /** Targets written by `executeAction`, across every call. */
+  /** The ops of every `mutate` call, in order. */
+  const sentOps = (perspective: any): any[] =>
+    perspective.mutate.mock.calls.flatMap((call: any[]) => call[0]);
+
+  /** Targets written by `mutate`: the members of every relation, across every op. */
   const writtenTargets = (perspective: any): string[] =>
-    perspective.executeAction.mock.calls.flatMap((call: any[]) =>
-      (call[2] ?? []).map((param: any) => param.value)
+    sentOps(perspective).flatMap((op: any) =>
+      [op.values, op.set, op.add, op.remove].flatMap((group) =>
+        Object.values(group ?? {}).flatMap((v) => (Array.isArray(v) ? v : typeof v === "string" && v.includes("://") ? [v] : [])) as string[]
+      )
     );
 
-  /** The batchId argument of each `executeAction` call. */
+  /** The batch of each `mutate` call. */
   const batchIds = (perspective: any): unknown[] =>
-    perspective.executeAction.mock.calls.map((call: any[]) => call[3]);
+    perspective.mutate.mock.calls.map((call: any[]) => call[1]?.batch);
 
   describe("a scalar handed to a relation field", () => {
     it("writes a link instead of being silently dropped", async () => {
@@ -2912,12 +2234,7 @@ describe("Relation writes: to-one batching and scalar coercion", () => {
       );
     });
 
-    it("writes it even when a constructor consumed the properties", async () => {
-      // `create` passes `setProperties: false` when the class has a SHACL
-      // constructor, because `createSubject` writes the values map. A relation
-      // carries `ad4m://adder` rather than `ad4m://setter`, so `createSubject`
-      // drops it — meaning the relation write has to happen here regardless of
-      // that flag, or both paths discard it at once.
+    it("puts the relation into the same create op as the properties", async () => {
       const perspective = makePerspective();
 
       await TestRelationship.create(
@@ -2926,8 +2243,13 @@ describe("Relation writes: to-one batching and scalar coercion", () => {
         { batchId: "batch-1" }
       );
 
-      expect(perspective.createSubject).toHaveBeenCalled();
-      expect(writtenTargets(perspective)).toContain("we://block/a");
+      expect(perspective.mutate).toHaveBeenCalledTimes(1);
+      expect(sentOps(perspective)).toEqual([
+        expect.objectContaining({
+          op: "create",
+          values: { label: "contradicts", source: "we://block/a" },
+        }),
+      ]);
     });
 
     it("agrees with the documented array form", async () => {
@@ -2964,8 +2286,8 @@ describe("Relation writes: to-one batching and scalar coercion", () => {
   // The failure this closes: every `save()` of a new instance logged one
   // Rust-side "declares no setter" warning per ORM-internal field, per flag,
   // and per empty HasMany relation — none of which are real model data, so
-  // none of them should ever have been offered to `createSubject` at all.
-  describe("initialValues sent to createSubject", () => {
+  // none of them should ever have been offered to the create op at all.
+  describe("values sent in the create op", () => {
     @Model({ name: "TestNoisyPost" })
     class TestNoisyPost extends Ad4mModel {
       @Flag({ through: "test://post_type", value: "test://post" })
@@ -2986,9 +2308,8 @@ describe("Relation writes: to-one batching and scalar coercion", () => {
 
       await TestNoisyPost.create(perspective, { title: "hello", channel: "test://channel/1" }, { batchId: "batch-1" });
 
-      expect(perspective.createSubject.mock.calls[0][2]).toEqual({ title: "hello" });
-      // The @HasOne value is still written, as a relation.
-      expect(writtenTargets(perspective)).toContain("test://channel/1");
+      // The @HasOne value is written as a relation; the flag and the empty tags are not sent.
+      expect(sentOps(perspective)[0].values).toEqual({ title: "hello", channel: "test://channel/1" });
     });
   });
 
@@ -3012,10 +2333,10 @@ describe("Relation writes: to-one batching and scalar coercion", () => {
       tags: string[] = [];
     }
 
-    /** Predicates written by `executeAction`, across every call. */
+    /** Properties and relations written by `mutate`, across every op. */
     const writtenPredicates = (perspective: any): string[] =>
-      perspective.executeAction.mock.calls.flatMap((call: any[]) =>
-        (call[0] ?? []).map((action: any) => action.predicate)
+      sentOps(perspective).flatMap((op: any) =>
+        [op.values, op.set, op.add, op.remove].flatMap((group) => Object.keys(group ?? {}))
       );
 
     it("are not written by create(), not even as the empty initialiser", async () => {
@@ -3027,9 +2348,9 @@ describe("Relation writes: to-one batching and scalar coercion", () => {
         { batchId: "batch-1" }
       );
 
-      expect(writtenPredicates(perspective)).toContain("test://has_tag");
-      expect(writtenPredicates(perspective)).not.toContain("test://voted_by");
-      expect(writtenPredicates(perspective)).not.toContain("test://resolved_by");
+      expect(writtenPredicates(perspective)).toContain("tags");
+      expect(writtenPredicates(perspective)).not.toContain("votedBy");
+      expect(writtenPredicates(perspective)).not.toContain("resolvedBy");
     });
 
     it("are not written by save() even when the caller sets them", async () => {
@@ -3042,9 +2363,9 @@ describe("Relation writes: to-one batching and scalar coercion", () => {
 
       await instance.save("batch-1");
 
-      expect(writtenPredicates(perspective)).toContain("test://has_tag");
-      expect(writtenPredicates(perspective)).not.toContain("test://voted_by");
-      expect(writtenPredicates(perspective)).not.toContain("test://resolved_by");
+      expect(writtenPredicates(perspective)).toContain("tags");
+      expect(writtenPredicates(perspective)).not.toContain("votedBy");
+      expect(writtenPredicates(perspective)).not.toContain("resolvedBy");
       expect(writtenTargets(perspective)).not.toContain("did:key:a");
       expect(writtenTargets(perspective)).not.toContain("did:key:b");
     });
@@ -3661,14 +2982,11 @@ describe("linkStatus — wire format", () => {
     expect(JSON.parse(queryJson)).not.toHaveProperty("linkStatus");
   });
 
-  it("travels as `linkStatus` when set, from the query and the builder", () => {
+  it("travels as `linkStatus` when set, from the query", () => {
     const { queryJson } = (LinkStatusWireCard as any).prepareModelQueryParams({
       linkStatus: "shared",
     });
     expect(JSON.parse(queryJson).linkStatus).toBe("shared");
-
-    const builder = LinkStatusWireCard.query({} as any).linkStatus("local");
-    expect((builder as any).queryParams.linkStatus).toBe("local");
   });
 });
 
@@ -3691,116 +3009,62 @@ describe("includeUnverified — wire format", () => {
     expect(JSON.parse(queryJson)).not.toHaveProperty("includeUnverified");
   });
 
-  it("travels as `includeUnverified` when set, from the query and the builder", () => {
+  it("travels as `includeUnverified` when set, from the query", () => {
     const { queryJson } = (UnverifiedWireRecipe as any).prepareModelQueryParams({
       includeUnverified: true,
     });
     expect(JSON.parse(queryJson).includeUnverified).toBe(true);
-
-    const builder = UnverifiedWireRecipe.query({} as any).includeUnverified();
-    expect((builder as any).queryParams.includeUnverified).toBe(true);
   });
 });
 
-// ── One subscription per builder ──────────────────────────────────────
-describe("ModelQueryBuilder subscription ownership", () => {
-  function makePerspective() {
-    let n = 0;
-    const mockClient = {
-      modelSubscribe: jest.fn().mockImplementation(async () => ({
-        subscriptionId: `sub-${++n}`,
-        revision: 0,
-        result: { instances: [], totalCount: 0 },
-      })),
-      onQueryUpdate: jest.fn(() => () => {}),
-      onReconnect: jest.fn(() => () => {}),
-      disposeQuerySubscription: jest.fn().mockResolvedValue(true),
-    };
-    const mockPerspective = {
-      uuid: "test-uuid",
-      client: mockClient,
-      modelSubscribe: jest.fn().mockImplementation(
-        async (className: string, queryJson: string) =>
-          mockClient.modelSubscribe("test-uuid", className, queryJson)
-      ),
-      getLinks: jest.fn().mockResolvedValue([]),
-      modelQuery: jest.fn().mockResolvedValue({ instances: [], totalCount: 0 }),
-    } as any;
-    return { mockPerspective, mockClient };
-  }
+// ── One subscription per live query ───────────────────────────────────
+describe("Model.query ownership", () => {
+  it("a failed open ends no other live query's subscription", async () => {
+    const h = liveHarness();
+    h.client.subscribe.mockRejectedValueOnce(new Error("refused"));
+    // Two queries with one key share a subscription, so these differ.
+    const failing = testModel("OwnershipFail").query(h.perspective, { limit: 1 });
+    const working = testModel("OwnershipFail").query(h.perspective, { limit: 2 }, { keepAliveMs: 0 });
 
-  const { Ad4mModel, Model, Property, Flag } = require("./index");
+    await expect(failing.first).rejects.toThrow("refused");
+    await working.first;
 
-  @Model({ name: "OwnershipTest" })
-  class OwnershipTest extends Ad4mModel {
-    @Flag({ through: "test://type", value: "test://ownership" })
-    type: string = "test://ownership";
-    @Property({ through: "test://name" })
-    name: string = "";
-  }
-
-  it("a failed open does not end a later call's subscription", async () => {
-    const { mockPerspective, mockClient } = makePerspective();
-    let rejectFirst!: (e: Error) => void;
-    mockClient.modelSubscribe
-      .mockImplementationOnce(() => new Promise((_, reject) => { rejectFirst = reject; }))
-      .mockImplementationOnce(async () => ({ subscriptionId: "sub-b", revision: 0, result: { instances: [], totalCount: 0 } }));
-    const builder = OwnershipTest.query(mockPerspective);
-
-    const first = builder.subscribe(() => {});
-    await Promise.resolve();
-    await builder.subscribe(() => {});
-    rejectFirst(new Error("refused"));
-    await expect(first).rejects.toThrow("refused");
-
-    expect(mockClient.disposeQuerySubscription).not.toHaveBeenCalledWith("test-uuid", "sub-b");
-    builder.dispose();
-    expect(mockClient.disposeQuerySubscription).toHaveBeenCalledWith("test-uuid", "sub-b");
+    expect(h.client.disposeQuerySubscription).not.toHaveBeenCalledWith("test-uuid", "sub-1");
+    working.dispose();
+    await settle();
+    expect(h.client.disposeQuerySubscription).toHaveBeenCalledWith("test-uuid", "sub-1");
   });
 
-  it("paginateSubscribe() disposed while opening leaves the builder usable", async () => {
-    const { mockPerspective, mockClient } = makePerspective();
+  it("dispose() before the first value ends the subscription once it arrives and rejects `first`", async () => {
+    const h = liveHarness();
     let resolveOpen!: (v: any) => void;
-    mockClient.modelSubscribe.mockImplementationOnce(() => new Promise(resolve => { resolveOpen = resolve; }));
+    h.client.subscribe.mockImplementationOnce(() => new Promise(resolve => { resolveOpen = resolve; }));
     const callback = jest.fn();
-    const builder = OwnershipTest.query(mockPerspective);
+    const live = testModel("OwnershipEarly").query(h.perspective, {}, { keepAliveMs: 0 });
+    live.subscribe(callback);
 
-    const page = builder.paginateSubscribe(10, 1, callback);
-    await Promise.resolve();
-    builder.dispose();
+    live.dispose();
     resolveOpen({ subscriptionId: "sub-p", revision: 0, result: { instances: [], totalCount: 0 } });
-    await page;
 
-    expect(() => builder.dispose()).not.toThrow();
-    await expect(builder.subscribe(() => {})).resolves.toBeDefined();
+    await expect(live.first).rejects.toThrow();
+    await settle();
+    expect(h.client.disposeQuerySubscription).toHaveBeenCalledTimes(1);
+    expect(h.client.disposeQuerySubscription).toHaveBeenCalledWith("test-uuid", "sub-p");
+    expect(() => live.dispose()).not.toThrow();
     expect(callback).not.toHaveBeenCalled();
   });
 
-  it("overlapping subscribe() calls leave exactly one live subscription", async () => {
-    const { mockPerspective, mockClient } = makePerspective();
-    const builder = OwnershipTest.query(mockPerspective);
-
-    await Promise.all([builder.subscribe(() => {}), builder.subscribe(() => {})]);
-
-    expect(mockPerspective.modelSubscribe).toHaveBeenCalledTimes(2);
-    // The second call ended the first subscription.
-    expect(mockClient.disposeQuerySubscription).toHaveBeenCalledTimes(1);
-    expect(mockClient.disposeQuerySubscription).toHaveBeenCalledWith("test-uuid", "sub-1");
-    builder.dispose();
-    expect(mockClient.disposeQuerySubscription).toHaveBeenCalledWith("test-uuid", "sub-2");
-  });
-
   it("dispose() ends the subscription once, however often it is called", async () => {
-    const { mockPerspective, mockClient } = makePerspective();
-    const builder = OwnershipTest.query(mockPerspective);
+    const h = liveHarness();
+    const live = testModel("OwnershipOnce").query(h.perspective, {}, { keepAliveMs: 0 });
+    await live.first;
 
-    builder.dispose();
-    await builder.subscribe(() => {});
-    builder.dispose();
-    builder.dispose();
+    live.dispose();
+    live.dispose();
+    await settle();
 
-    expect(mockClient.disposeQuerySubscription).toHaveBeenCalledTimes(1);
-    expect(mockClient.disposeQuerySubscription).toHaveBeenCalledWith("test-uuid", "sub-1");
+    expect(h.client.disposeQuerySubscription).toHaveBeenCalledTimes(1);
+    expect(h.client.disposeQuerySubscription).toHaveBeenCalledWith("test-uuid", "sub-1");
   });
 });
 
@@ -3852,13 +3116,6 @@ describe("Ad4mModel.findAllOf / queryOf (one query over several classes, #1238)"
     expect(results[1]).toBeInstanceOf(UnionNoteU);
     // A class the caller did not list stays plain JSON.
     expect(results[2]).not.toBeInstanceOf(Ad4mModel);
-  });
-
-  it("queryOf().count() reads the union's totalCount", async () => {
-    const perspective = { modelQuery: jest.fn().mockResolvedValue(rows), uuid: "p" } as any;
-    const count = await Ad4mModel.queryOf(perspective, [UnionTaskU, UnionNoteU]).count();
-    expect(count).toBe(7);
-    expect(JSON.parse(perspective.modelQuery.mock.calls[0][1]).limit).toBe(0);
   });
 
   it("refuses a projection key the classes tag with different target classes", () => {
@@ -3931,42 +3188,27 @@ describe("save() on an instance pushed by a subscription", () => {
   }
 
   const makePerspective = (initial: any[]) => {
-    let push: (result: any) => void = () => {};
-    const client = {
-      modelSubscribe: jest.fn().mockResolvedValue({
-        subscriptionId: "sub-push",
-        revision: 0,
-        result: { instances: initial, totalCount: initial.length },
-      }),
-      onQueryUpdate: jest.fn((cb: any) => {
-        push = updatesFor("sub-push", cb);
-        return () => {};
-      }),
-      onReconnect: jest.fn(() => () => {}),
-      disposeQuerySubscription: jest.fn().mockResolvedValue(true),
-    };
+    const h = liveHarness({ instances: initial, totalCount: initial.length });
     const perspective = {
-      uuid: "test-uuid",
-      client,
-      modelSubscribe: (className: any, queryJson: string) =>
-        client.modelSubscribe("test-uuid", className, queryJson),
-      executeAction: jest.fn().mockResolvedValue(undefined),
-      createSubject: jest.fn().mockResolvedValue(undefined),
+      ...h.perspective,
+      mutate: jest.fn().mockResolvedValue({ ids: [] }),
       createBatch: jest.fn().mockResolvedValue("batch-1"),
       commitBatch: jest.fn().mockResolvedValue(undefined),
       stringOrTemplateObjectToSubjectClassName: jest.fn().mockResolvedValue("PushedTask"),
     } as any;
-    return { perspective, push: (instances: any[]) => push({ instances, totalCount: instances.length }) };
+    return { perspective, push: (instances: any[]) => h.push({ result: { instances, totalCount: instances.length } }) };
   };
 
-  /** The value each executeAction call wrote. */
+  /** The ops each `mutate` call sent. */
   const written = (perspective: any) =>
-    perspective.executeAction.mock.calls.map((call: any[]) => call[2]?.[0]?.value);
+    perspective.mutate.mock.calls.map((call: any[]) => call[0]);
 
   it("updates the instance rather than creating a second one", async () => {
     const { perspective, push } = makePerspective([{ id: "push://t1", kind: "push://task", title: "v1" }]);
     let pushed: PushedTask[] = [];
-    await PushedTask.query(perspective).subscribe((results) => { pushed = results; });
+    const live = PushedTask.query(perspective);
+    live.subscribe((s) => { pushed = s.data!.results; });
+    await live.first;
 
     // The record changes elsewhere; the subscription pushes the new state.
     push([{ id: "push://t1", kind: "push://task", title: "v2" }]);
@@ -3978,14 +3220,17 @@ describe("save() on an instance pushed by a subscription", () => {
     expect(task.changedFields()).toEqual(["title"]);
     await task.save("batch-1");
 
-    expect(perspective.createSubject).not.toHaveBeenCalled();
-    expect(written(perspective)).toEqual(["literal:string:v3"]);
+    expect(written(perspective)).toEqual([
+      [{ op: "update", class: "push://PushedTask", id: "push://t1", set: { title: "v3" } }],
+    ]);
   });
 
-  it("updates an instance pushed to a queryOf() subscription", async () => {
+  it("updates an instance pushed to a queryOf() live query", async () => {
     const { perspective, push } = makePerspective([]);
     let pushed: Ad4mModel[] = [];
-    await Ad4mModel.queryOf(perspective, [PushedTask, PushedNote]).subscribe((results) => { pushed = results; });
+    const live = Ad4mModel.queryOf(perspective, [PushedTask, PushedNote]);
+    live.subscribe((s) => { pushed = s.data!.results; });
+    await live.first;
 
     push([
       { id: "push://t1", kind: "push://task", title: "v2", __subjectClass: "push://PushedTask" },
@@ -3996,8 +3241,9 @@ describe("save() on an instance pushed by a subscription", () => {
     note.body = "b2";
     await note.save("batch-1");
 
-    expect(perspective.createSubject).not.toHaveBeenCalled();
-    expect(written(perspective)).toEqual(["literal:string:b2"]);
+    expect(written(perspective)).toEqual([
+      [{ op: "update", class: "push://PushedNote", id: "push://n1", set: { body: "b2" } }],
+    ]);
   });
 });
 
@@ -4067,23 +3313,13 @@ describe("includeAll", () => {
     expect(JSON.parse(queryJson).include).toEqual({ items: false, pinned: true, owner: true });
   });
 
-  it("hydrates the forward relations of a subscription result", async () => {
-    const client = {
-      modelSubscribe: jest.fn().mockResolvedValue({ subscriptionId: "s", revision: 0, result: { instances: [row], totalCount: 1 } }),
-      onQueryUpdate: jest.fn(() => () => {}),
-      onReconnect: jest.fn(() => () => {}),
-      disposeQuerySubscription: jest.fn().mockResolvedValue(true),
-    };
-    const perspective = {
-      uuid: "p",
-      client,
-      modelSubscribe: (className: any, queryJson: string) => client.modelSubscribe("p", className, queryJson),
-    } as any;
-    const builder = IncAllList.query(perspective, { includeAll: true });
-    const [list] = await builder.subscribe(() => {});
-    builder.dispose();
+  it("hydrates the forward relations of a live query's result", async () => {
+    const h = liveHarness({ instances: [row], totalCount: 1 });
+    const live = IncAllList.query(h.perspective, { includeAll: true });
+    const [list] = (await live.first).results;
+    live.dispose();
 
-    expect(Object.keys(JSON.parse(client.modelSubscribe.mock.calls[0][2]).include).sort()).toEqual(["items", "pinned"]);
+    expect(Object.keys(h.sent()[0].include).sort()).toEqual(["items", "pinned"]);
     expect(list.items[0]).toBeInstanceOf(IncAllItem);
     expect(list.owner).toBe("inc://parent");
   });
@@ -4108,9 +3344,445 @@ describe("Ad4mModel.transaction()", () => {
       createBatch: jest.fn(async () => { const id = `batch-${++next}`; open.add(id); return id; }),
       commitBatch: jest.fn(async (id: string) => { open.delete(id); return {}; }),
       discardBatch: jest.fn(async (id: string) => open.delete(id)),
+      mutate: jest.fn(async () => ({ ids: [] })),
     } as any;
     return { perspective, open };
   };
+
+  @Model({ name: "TxCard" })
+  class TxCard extends Ad4mModel {
+    @Property({ through: "tx://title" })
+    title: string = "";
+  }
+
+  @Model({ name: "TxNote" })
+  class TxNote extends Ad4mModel {
+    @Property({ through: "tx://title" })
+    title: string = "";
+
+    @Property({ through: "tx://body" })
+    body: string = "";
+  }
+
+  it("sends the callback's model writes as one mutate call in the batch, then commits", async () => {
+    const { perspective } = makePerspective();
+    await Ad4mModel.transaction(perspective, async (tx) => {
+      const card = new TxCard(perspective, "tx://c1");
+      card.title = "one";
+      await card.save(tx.batchId);
+      card.title = "two";
+      await card.save(tx.batchId);
+      await new TxCard(perspective, "tx://c2").delete(tx.batchId);
+      // Nothing is sent until the callback returns.
+      expect(perspective.mutate).not.toHaveBeenCalled();
+    });
+    expect(perspective.mutate).toHaveBeenCalledTimes(1);
+    expect(perspective.mutate).toHaveBeenCalledWith(
+      [
+        { op: "create", class: "tx://TxCard", id: "tx://c1", values: { title: "one" } },
+        { op: "update", class: "tx://TxCard", id: "tx://c1", set: { title: "two" } },
+        { op: "delete", class: "tx://TxCard", id: "tx://c2" },
+      ],
+      { batch: "batch-1" },
+    );
+    expect(perspective.commitBatch).toHaveBeenCalledWith("batch-1");
+    expect(perspective.mutate.mock.invocationCallOrder[0]).toBeLessThan(perspective.commitBatch.mock.invocationCallOrder[0]);
+  });
+
+  it("a refused flush leaves a new instance unsaved: a retry sends a create", async () => {
+    const { perspective } = makePerspective();
+    perspective.mutate.mockRejectedValueOnce(new Error("refused"));
+    const card = new TxCard(perspective, "tx://c1");
+    jest.spyOn(card as any, "getData").mockResolvedValue(card);
+    await expect(
+      Ad4mModel.transaction(perspective, async (tx) => {
+        card.title = "one";
+        await card.save(tx.batchId);
+      }),
+    ).rejects.toThrow("refused");
+
+    await card.save();
+    expect(perspective.mutate).toHaveBeenLastCalledWith(
+      [{ op: "create", class: "tx://TxCard", id: "tx://c1", values: { title: "one" } }],
+      {},
+    );
+  });
+
+  it("a callback that throws leaves a new instance unsaved too", async () => {
+    const { perspective } = makePerspective();
+    const card = new TxCard(perspective, "tx://c1");
+    jest.spyOn(card as any, "getData").mockResolvedValue(card);
+    await expect(
+      Ad4mModel.transaction(perspective, async (tx) => {
+        card.title = "one";
+        await card.save(tx.batchId);
+        throw new Error("callback failed");
+      }),
+    ).rejects.toThrow("callback failed");
+
+    await card.save();
+    expect(perspective.mutate).toHaveBeenCalledTimes(1);
+    expect(perspective.mutate.mock.calls[0][0][0].op).toBe("create");
+  });
+
+  it("a write for a model of another perspective is refused, not queued on the transaction's", async () => {
+    const { perspective } = makePerspective();
+    perspective.uuid = "perspective-a";
+    const other = makePerspective().perspective;
+    other.uuid = "perspective-b";
+    await expect(
+      Ad4mModel.transaction(perspective, async (tx) => {
+        const card = new TxCard(other, "tx://c1");
+        card.title = "one";
+        await card.save(tx.batchId);
+      }),
+    ).rejects.toThrow(/belongs to perspective perspective-a, not perspective-b/);
+    expect(perspective.mutate).not.toHaveBeenCalled();
+    expect(other.mutate).not.toHaveBeenCalled();
+  });
+
+  it("a failed transaction does not restore a snapshot over a later save outside it", async () => {
+    const { perspective } = makePerspective();
+    const card = new TxCard(perspective, "tx://c1");
+    jest.spyOn(card as any, "getData").mockResolvedValue(card);
+    card.title = "A";
+    await card.save();
+    perspective.mutate.mockClear();
+
+    await expect(
+      Ad4mModel.transaction(perspective, async (tx) => {
+        card.title = "B";
+        await card.save(tx.batchId);
+        // A save outside the transaction commits at once.
+        card.title = "C";
+        await card.save();
+        throw new Error("callback failed");
+      }),
+    ).rejects.toThrow("callback failed");
+    expect(perspective.mutate).toHaveBeenCalledTimes(1);
+    perspective.mutate.mockClear();
+
+    // The store holds "C": setting "A" again is a change, so it is sent.
+    card.title = "A";
+    await card.save();
+    expect(perspective.mutate).toHaveBeenCalledWith(
+      [{ op: "update", class: "tx://TxCard", id: "tx://c1", set: { title: "A" } }],
+      {},
+    );
+  });
+
+  it("a no-op save after a queued write does not stop the undo: a retry sends the update", async () => {
+    const { perspective } = makePerspective();
+    const card = new TxCard(perspective, "tx://c1");
+    jest.spyOn(card as any, "getData").mockResolvedValue(card);
+    card.title = "A";
+    await card.save();
+    perspective.mutate.mockClear();
+
+    await expect(
+      Ad4mModel.transaction(perspective, async (tx) => {
+        card.title = "B";
+        await card.save(tx.batchId);
+        await card.save(tx.batchId); // nothing changed: no op
+        throw new Error("callback failed");
+      }),
+    ).rejects.toThrow("callback failed");
+    expect(perspective.mutate).not.toHaveBeenCalled();
+
+    // The store holds "A": "B" is still a change.
+    await card.save();
+    expect(perspective.mutate).toHaveBeenCalledWith(
+      [{ op: "update", class: "tx://TxCard", id: "tx://c1", set: { title: "B" } }],
+      {},
+    );
+  });
+
+  it("a no-op save after a queued create does not make the new instance look saved", async () => {
+    const { perspective } = makePerspective();
+    const card = new TxCard(perspective, "tx://c1");
+    jest.spyOn(card as any, "getData").mockResolvedValue(card);
+    await expect(
+      Ad4mModel.transaction(perspective, async (tx) => {
+        card.title = "one";
+        await card.save(tx.batchId);
+        await card.save(tx.batchId); // nothing changed: no op
+        throw new Error("callback failed");
+      }),
+    ).rejects.toThrow("callback failed");
+
+    await card.save();
+    expect(perspective.mutate).toHaveBeenCalledTimes(1);
+    expect(perspective.mutate).toHaveBeenCalledWith(
+      [{ op: "create", class: "tx://TxCard", id: "tx://c1", values: { title: "one" } }],
+      {},
+    );
+  });
+
+  it("a save of another field outside a failed transaction does not keep the transaction's field in the snapshot", async () => {
+    const { perspective } = makePerspective();
+    const note = new TxNote(perspective, "tx://n1");
+    jest.spyOn(note as any, "getData").mockResolvedValue(note);
+    note.title = "A";
+    note.body = "X";
+    await note.save();
+    perspective.mutate.mockClear();
+
+    await expect(
+      Ad4mModel.transaction(perspective, async (tx) => {
+        note.title = "B";
+        await note.save(tx.batchId);
+        // Outside the transaction: writes only the body (getData is stubbed).
+        note.body = "Y";
+        await note.save();
+        throw new Error("callback failed");
+      }),
+    ).rejects.toThrow("callback failed");
+    expect(perspective.mutate).toHaveBeenCalledTimes(1);
+    expect(perspective.mutate).toHaveBeenCalledWith(
+      [{ op: "update", class: "tx://TxNote", id: "tx://n1", set: { body: "Y" } }],
+      {},
+    );
+    perspective.mutate.mockClear();
+
+    // The store holds title "A" and body "Y": only the title is a change.
+    await note.save();
+    expect(perspective.mutate).toHaveBeenCalledTimes(1);
+    expect(perspective.mutate).toHaveBeenCalledWith(
+      [{ op: "update", class: "tx://TxNote", id: "tx://n1", set: { title: "B" } }],
+      {},
+    );
+  });
+
+  it("a queued write keeps the value it was given when the object changes before the flush", async () => {
+    const { perspective } = makePerspective();
+    await Ad4mModel.transaction(perspective, async (tx) => {
+      const card = new TxCard(perspective, "tx://j1");
+      const config = { enabled: false };
+      (card as any).title = config;
+      await card.save(tx.batchId);
+      config.enabled = true;
+      // The snapshot holds a copy too: the field is still a change, and the next save writes it.
+      expect(card.changedFields()).toEqual(["title"]);
+      await card.save(tx.batchId);
+    });
+    expect(perspective.mutate).toHaveBeenCalledWith(
+      [
+        { op: "create", class: "tx://TxCard", id: "tx://j1", values: { title: { enabled: false } } },
+        { op: "update", class: "tx://TxCard", id: "tx://j1", set: { title: { enabled: true } } },
+      ],
+      { batch: "batch-1" },
+    );
+  });
+
+  it("a read-back before the commit keeps the queued field in the snapshot, so setting the old value again is a change", async () => {
+    const { perspective } = makePerspective();
+    const note = new TxNote(perspective, "tx://n9");
+    // The store still holds title "A" when the outside save reads back.
+    jest.spyOn(TxNote as any, "executeModelQuery").mockResolvedValue({
+      results: [{ id: "tx://n9", title: "A", body: "Y" }],
+    });
+    note.title = "A";
+    note.body = "X";
+    await note.save();
+
+    await Ad4mModel.transaction(perspective, async (tx) => {
+      note.title = "B";
+      await note.save(tx.batchId);
+      note.body = "Y";
+      await note.save();
+      expect(note.title).toBe("B");
+    });
+
+    // The commit wrote "B": going back to "A" is a change.
+    note.title = "A";
+    expect(note.changedFields()).toEqual(["title"]);
+  });
+
+  it("create() keeps its no-read-back mode through a save(batchId) override", async () => {
+    @Model({ name: "TxOverride" })
+    class TxOverride extends Ad4mModel {
+      @Property({ through: "tx://title" })
+      title: string = "";
+
+      async save(batchId?: string) {
+        return super.save(batchId);
+      }
+    }
+    const { perspective } = makePerspective();
+    const read = jest.spyOn(TxOverride as any, "executeModelQuery").mockResolvedValue({ results: [] });
+    await TxOverride.create(perspective, { title: "x" });
+    expect(perspective.mutate).toHaveBeenCalledTimes(1);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("a save of another field during a failed transaction does not keep the transaction's relation in the snapshot", async () => {
+    @Model({ name: "TxTagged" })
+    class TxTagged extends Ad4mModel {
+      @Property({ through: "tx://title" })
+      title: string = "";
+
+      @HasMany({ through: "tx://tag" })
+      tags: string[] = [];
+    }
+    const { perspective } = makePerspective();
+    const item = new TxTagged(perspective, "tx://t1");
+    jest.spyOn(item as any, "getData").mockResolvedValue(item);
+    item.title = "A";
+    item.tags = ["tx://a"];
+    await item.save();
+
+    await expect(
+      Ad4mModel.transaction(perspective, async (tx) => {
+        item.tags = ["tx://b"];
+        await item.save(tx.batchId);
+        // A second save in the transaction writes only the title, and copies the tags anew.
+        item.title = "B";
+        await item.save(tx.batchId);
+        throw new Error("callback failed");
+      }),
+    ).rejects.toThrow("callback failed");
+
+    // Nothing was written: both fields are changes again.
+    expect(item.changedFields().sort()).toEqual(["tags", "title"]);
+  });
+
+  it("a failed transaction keeps a field that saves outside it wrote back to the transaction's value", async () => {
+    @Model({ name: "TxTaggedAgain" })
+    class TxTaggedAgain extends Ad4mModel {
+      @HasMany({ through: "tx://tag" })
+      tags: string[] = [];
+    }
+    const { perspective } = makePerspective();
+    const item = new TxTaggedAgain(perspective, "tx://t2");
+    jest.spyOn(item as any, "getData").mockResolvedValue(item);
+    item.tags = ["tx://a"];
+    await item.save();
+
+    await expect(
+      Ad4mModel.transaction(perspective, async (tx) => {
+        item.tags = ["tx://b"];
+        await item.save(tx.batchId);
+        // Outside the transaction: the store ends at the transaction's value.
+        item.tags = ["tx://c"];
+        await item.save();
+        item.tags = ["tx://b"];
+        await item.save();
+        throw new Error("callback failed");
+      }),
+    ).rejects.toThrow("callback failed");
+
+    // The store holds ["b"]: setting ["a"] again is a change.
+    item.tags = ["tx://a"];
+    expect(item.changedFields()).toEqual(["tags"]);
+  });
+
+  it("a save outside a failed transaction that fails after it restores what the store holds", async () => {
+    const { perspective } = makePerspective();
+    const note = new TxNote(perspective, "tx://n3");
+    jest.spyOn(note as any, "getData").mockResolvedValue(note);
+    note.title = "A";
+    await note.save();
+    let refuse!: (e: Error) => void;
+    perspective.mutate.mockImplementationOnce(() => new Promise((_, reject) => (refuse = reject)));
+
+    let outside!: Promise<void>;
+    await expect(
+      Ad4mModel.transaction(perspective, async (tx) => {
+        note.title = "B";
+        await note.save(tx.batchId);
+        // Outside the transaction, and still pending when the transaction fails.
+        note.title = "C";
+        outside = note.save();
+        await new Promise((r) => setTimeout(r, 0));
+        throw new Error("callback failed");
+      }),
+    ).rejects.toThrow("callback failed");
+    refuse(new Error("refused"));
+    await expect(outside).rejects.toThrow("refused");
+
+    // The store holds "A": setting "B" is a change.
+    note.title = "B";
+    expect(note.changedFields()).toEqual(["title"]);
+  });
+
+  it("a failed create, then a failed save of the same instance outside the transaction, leaves it unsaved", async () => {
+    const { perspective } = makePerspective();
+    const card = new TxCard(perspective, "tx://c9");
+    jest.spyOn(card as any, "getData").mockResolvedValue(card);
+    let refuse!: (e: Error) => void;
+    perspective.mutate.mockImplementationOnce(() => new Promise((_, reject) => (refuse = reject)));
+
+    let outside!: Promise<void>;
+    await expect(
+      Ad4mModel.transaction(perspective, async (tx) => {
+        card.title = "one";
+        await card.save(tx.batchId);
+        card.title = "two";
+        outside = card.save();
+        await new Promise((r) => setTimeout(r, 0));
+        throw new Error("callback failed");
+      }),
+    ).rejects.toThrow("callback failed");
+    refuse(new Error("refused"));
+    await expect(outside).rejects.toThrow("refused");
+
+    // Nothing was written: the next save creates.
+    await card.save();
+    expect(perspective.mutate).toHaveBeenLastCalledWith(
+      [{ op: "create", class: "tx://TxCard", id: "tx://c9", values: { title: "two" } }],
+      {},
+    );
+  });
+
+  it("a flush that succeeds keeps the snapshot: a later save updates", async () => {
+    const { perspective } = makePerspective();
+    const card = new TxCard(perspective, "tx://c1");
+    jest.spyOn(card as any, "getData").mockResolvedValue(card);
+    await Ad4mModel.transaction(perspective, async (tx) => {
+      card.title = "one";
+      await card.save(tx.batchId);
+    });
+    card.title = "two";
+    await card.save();
+    expect(perspective.mutate).toHaveBeenLastCalledWith(
+      [{ op: "update", class: "tx://TxCard", id: "tx://c1", set: { title: "two" } }],
+      {},
+    );
+  });
+
+  it("sends nothing when the callback writes no model", async () => {
+    const { perspective } = makePerspective();
+    await Ad4mModel.transaction(perspective, async () => {});
+    expect(perspective.mutate).not.toHaveBeenCalled();
+  });
+
+  it("discards the batch and rethrows when the mutate call is refused", async () => {
+    const { perspective, open } = makePerspective();
+    const refusal = new Error("missingRequired");
+    perspective.mutate.mockRejectedValue(refusal);
+    await expect(
+      Ad4mModel.transaction(perspective, async (tx) => {
+        const card = new TxCard(perspective, "tx://c1");
+        card.title = "one";
+        await card.save(tx.batchId);
+      }),
+    ).rejects.toBe(refusal);
+    expect(perspective.discardBatch).toHaveBeenCalledWith("batch-1");
+    expect(perspective.commitBatch).not.toHaveBeenCalled();
+    expect(open.size).toBe(0);
+  });
+
+  it("does not queue a write that names another batch", async () => {
+    const { perspective } = makePerspective();
+    await Ad4mModel.transaction(perspective, async () => {
+      await new TxCard(perspective, "tx://c3").delete("other-batch");
+    });
+    expect(perspective.mutate).toHaveBeenCalledTimes(1);
+    expect(perspective.mutate).toHaveBeenCalledWith(
+      [{ op: "delete", class: "tx://TxCard", id: "tx://c3" }],
+      { batch: "other-batch" },
+    );
+  });
 
   it("commits the batch and returns the callback's value", async () => {
     const { perspective, open } = makePerspective();
@@ -4193,45 +3865,150 @@ describe("delete() and incoming links", () => {
 
   // No getAllShacl: the cascade must not depend on registered shapes.
   const makePerspective = () => ({
-    removeSubject: jest.fn(async () => {}),
-    get: jest.fn(async (q: any) => (q.target === "del://t1" ? incoming : [])),
-    removeLinks: jest.fn(async () => []),
+    mutate: jest.fn(async () => ({ ids: [] })),
   }) as any;
 
-  it("removes every incoming link (other models, polymorphic relations) in the delete's batch", async () => {
+  // The executor's delete op removes the own links and every incoming link,
+  // so the SDK sends one op and reads nothing.
+  it("is one delete op in the delete's batch, whatever links point at the instance", async () => {
     // The declared models are only there to make the links realistic.
     expect([DelOwner, DelOther, DelContainer].every((M) => M.generateSHACL())).toBe(true);
     const perspective = makePerspective();
     await new DelTarget(perspective, "del://t1").delete("batch-1");
 
-    expect(perspective.removeSubject).toHaveBeenCalledWith(expect.anything(), "del://t1", "batch-1");
-    expect(perspective.get).toHaveBeenCalledWith(expect.objectContaining({ target: "del://t1" }));
-    expect(perspective.removeLinks).toHaveBeenCalledTimes(1);
-    expect(perspective.removeLinks).toHaveBeenCalledWith(incoming, "batch-1");
+    expect(perspective.mutate).toHaveBeenCalledTimes(1);
+    expect(perspective.mutate).toHaveBeenCalledWith(
+      [{ op: "delete", class: "del://DelTarget", id: "del://t1" }],
+      { batch: "batch-1" },
+    );
   });
 
-  it("rejects when removing the incoming links fails", async () => {
+  it("sends no batch without one", async () => {
     const perspective = makePerspective();
-    const failure = new Error("remove failed");
-    perspective.removeLinks.mockRejectedValue(failure);
+    await new DelOptional(perspective, "del://t1").delete();
+    expect(perspective.mutate).toHaveBeenCalledWith(
+      [{ op: "delete", class: "del://DelOptional", id: "del://t1" }],
+      {},
+    );
+  });
+
+  it("rejects with the executor's error", async () => {
+    const perspective = makePerspective();
+    const failure = new Error("delete refused");
+    perspective.mutate.mockRejectedValue(failure);
     await expect(new DelTarget(perspective, "del://t1").delete()).rejects.toBe(failure);
   });
+});
 
-  it("rejects when reading the incoming links fails", async () => {
+describe("relation cardinality in mutate ops", () => {
+  @Model({ name: "CardTarget" })
+  class CardTarget extends Ad4mModel {}
+
+  @Model({ name: "CardHolder" })
+  class CardHolder extends Ad4mModel {
+    @HasOne({ through: "card://owner" })
+    owner: string = "";
+
+    @HasMany({ through: "card://tags" })
+    tags: string[] = [];
+  }
+
+  const ops = (perspective: any) => perspective.mutate.mock.calls.flatMap((call: any[]) => call[0]);
+  const makePerspective = () => ({ uuid: "p", mutate: jest.fn(async () => ({ ids: [] })) }) as any;
+
+  it("a create sends a HasOne as one id and a HasMany as an array", async () => {
     const perspective = makePerspective();
-    const failure = new Error("read failed");
-    perspective.get.mockRejectedValue(failure);
-    await expect(new DelTarget(perspective, "del://t1").delete()).rejects.toBe(failure);
+    const holder = new CardHolder(perspective, "card://h1");
+    holder.owner = "card://a";
+    holder.tags = ["card://t1", "card://t2"];
+    await holder.save("b");
+    expect(ops(perspective)).toEqual([
+      { op: "create", class: "card://CardHolder", id: "card://h1", values: { owner: "card://a", tags: ["card://t1", "card://t2"] } },
+    ]);
   });
 
-  it("rejects when removing an all-optional model's own links fails", async () => {
-    const own = { author: "a", timestamp: "1", data: { source: "del://t1", predicate: "del://note", target: "literal://string:x" } };
+  it("an update replaces a HasOne with one id and clears it with null", async () => {
     const perspective = makePerspective();
-    perspective.get.mockImplementation(async (q: any) => (q.source === "del://t1" ? [own] : []));
-    const failure = new Error("remove failed");
-    perspective.removeLinks.mockRejectedValue(failure);
-    await expect(new DelOptional(perspective, "del://t1").delete()).rejects.toBe(failure);
-    expect(perspective.removeLinks).toHaveBeenCalledWith([own], undefined);
+    const holder = new CardHolder(perspective, "card://h1");
+    holder.owner = "card://a";
+    await holder.save("b");
+    perspective.mutate.mockClear();
+
+    holder.owner = "card://b";
+    await holder.save("b");
+    holder.owner = null as any;
+    await holder.save("b");
+    expect(ops(perspective)).toEqual([
+      { op: "update", class: "card://CardHolder", id: "card://h1", set: { owner: "card://b" } },
+      { op: "update", class: "card://CardHolder", id: "card://h1", set: { owner: null } },
+    ]);
+  });
+
+  it("addOwner on a HasOne is a set of one id; removeOwner stays a remove; a HasMany add stays an add", async () => {
+    const perspective = makePerspective();
+    const holder = new CardHolder(perspective, "card://h1");
+    await (holder as any).addOwner(new CardTarget(perspective, "card://a"), "b");
+    await (holder as any).removeOwner("card://a", "b");
+    await (holder as any).addTags("card://t1", "b");
+    expect(ops(perspective)).toEqual([
+      { op: "update", class: "card://CardHolder", id: "card://h1", set: { owner: "card://a" } },
+      { op: "update", class: "card://CardHolder", id: "card://h1", remove: { owner: ["card://a"] } },
+      { op: "update", class: "card://CardHolder", id: "card://h1", add: { tags: ["card://t1"] } },
+    ]);
+  });
+
+  it("an update keeps an array for a HasMany, empty included", async () => {
+    const perspective = makePerspective();
+    const holder = new CardHolder(perspective, "card://h1");
+    holder.tags = ["card://t1"];
+    await holder.save("b");
+    perspective.mutate.mockClear();
+
+    holder.tags = [];
+    await holder.save("b");
+    expect(ops(perspective)).toEqual([
+      { op: "update", class: "card://CardHolder", id: "card://h1", set: { tags: [] } },
+    ]);
+  });
+
+  it("saving an adder envelope on a HasOne is a set of one id; on a HasMany it stays an add", async () => {
+    const perspective = makePerspective();
+    const holder = new CardHolder(perspective, "card://h1");
+    holder.owner = "card://a";
+    holder.tags = ["card://t1"];
+    await holder.save("b");
+    perspective.mutate.mockClear();
+
+    holder.owner = { action: "adder", value: "card://b" } as any;
+    holder.tags = { action: "adder", value: "card://t2" } as any;
+    await holder.save("b");
+    expect(ops(perspective)).toEqual([
+      {
+        op: "update", class: "card://CardHolder", id: "card://h1",
+        set: { owner: "card://b" }, add: { tags: ["card://t2"] },
+      },
+    ]);
+  });
+
+  it("saving an adder envelope with several members on a HasOne is not truncated", async () => {
+    const perspective = makePerspective();
+    const holder = new CardHolder(perspective, "card://h1");
+    holder.owner = "card://a";
+    await holder.save("b");
+    perspective.mutate.mockClear();
+
+    holder.owner = { action: "adder", value: ["card://b", "card://c"] } as any;
+    await holder.save("b");
+    expect(ops(perspective)[0].set).toEqual({ owner: ["card://b", "card://c"] });
+  });
+
+  it("setOwner sends one id, not an array", async () => {
+    const perspective = makePerspective();
+    const holder = new CardHolder(perspective, "card://h1");
+    await (holder as any).setOwner(new CardTarget(perspective, "card://a"), "b");
+    expect(ops(perspective)).toEqual([
+      { op: "update", class: "card://CardHolder", id: "card://h1", set: { owner: "card://a" } },
+    ]);
   });
 });
 
@@ -4242,126 +4019,186 @@ describe("save() create path and its own batch", () => {
     kind: string = "";
   }
 
-  it("discards the batch it opened and rethrows when createSubject fails", async () => {
-    const failure = new Error("createSubject failed");
+  it("a create is one mutate call, with no batch of its own", async () => {
     const perspective = {
       uuid: "p",
-      createBatch: jest.fn(async () => "batch-1"),
-      commitBatch: jest.fn(async () => ({})),
-      discardBatch: jest.fn(async () => true),
-      stringOrTemplateObjectToSubjectClassName: jest.fn(async () => "SaveBatchCard"),
-      createSubject: jest.fn(async () => { throw failure; }),
+      mutate: jest.fn(async () => ({ ids: [] })),
+      createBatch: jest.fn(),
+      commitBatch: jest.fn(),
     } as any;
+    const card = new SaveBatchCard(perspective);
+    jest.spyOn(card as any, "getData").mockResolvedValue(card);
+    await card.save();
 
-    await expect(new SaveBatchCard(perspective).save()).rejects.toBe(failure);
-    expect(perspective.discardBatch).toHaveBeenCalledWith("batch-1");
+    expect(perspective.mutate).toHaveBeenCalledTimes(1);
+    expect(perspective.mutate).toHaveBeenCalledWith(
+      [{ op: "create", class: expect.stringContaining("SaveBatchCard"), id: card.id, values: {} }],
+      {},
+    );
+    expect(perspective.createBatch).not.toHaveBeenCalled();
     expect(perspective.commitBatch).not.toHaveBeenCalled();
+  });
+
+  it("a field changed while a batched save is pending stays dirty: the snapshot holds what was sent", async () => {
+    @Model({ name: "PendingCard" })
+    class PendingCard extends Ad4mModel {
+      @Property({ through: "pc://title" })
+      title: string = "";
+    }
+    let release!: () => void;
+    const perspective = {
+      uuid: "p",
+      mutate: jest.fn(() => new Promise<{ ids: string[] }>((resolve) => { release = () => resolve({ ids: [] }); })),
+    } as any;
+    const card = new PendingCard(perspective, "pc://c1");
+    card.title = "one";
+    const saving = card.save("raw-batch");
+    card.title = "two";
+    release();
+    await saving;
+    perspective.mutate.mockImplementation(async () => ({ ids: [] }));
+    await card.save("raw-batch");
+    expect(perspective.mutate).toHaveBeenLastCalledWith(
+      [{ op: "update", class: "pc://PendingCard", id: "pc://c1", set: { title: "two" } }],
+      { batch: "raw-batch" },
+    );
+  });
+
+  it("rethrows the executor's refusal and writes no snapshot when the create fails", async () => {
+    const failure = new Error("refused");
+    const perspective = { uuid: "p", mutate: jest.fn(async () => { throw failure; }) } as any;
+    const card = new SaveBatchCard(perspective);
+
+    await expect(card.save()).rejects.toBe(failure);
+    // The retry creates again: the first call wrote nothing.
+    await expect(card.save()).rejects.toBe(failure);
+    expect(perspective.mutate).toHaveBeenCalledTimes(2);
+    expect(perspective.mutate.mock.calls.map((c: any[]) => c[0][0].op)).toEqual(["create", "create"]);
   });
 
   it("updates on a retried save() when the re-read after a committed create fails", async () => {
     const perspective = {
       uuid: "p",
-      createBatch: jest.fn(async () => "batch-1"),
-      commitBatch: jest.fn(async () => ({})),
-      discardBatch: jest.fn(async () => true),
-      stringOrTemplateObjectToSubjectClassName: jest.fn(async () => "SaveBatchCard"),
-      createSubject: jest.fn(async () => {}),
+      mutate: jest.fn(async () => ({ ids: [] })),
     } as any;
     const card = new SaveBatchCard(perspective);
     const reread = new Error("read failed");
     jest.spyOn(card as any, "getData").mockRejectedValueOnce(reread).mockResolvedValue(card);
-    jest.spyOn(card as any, "innerUpdate").mockResolvedValue(undefined);
 
     await expect(card.save()).rejects.toBe(reread);
     await card.save();
 
     // The retry took the update path: the record was created once.
-    expect(perspective.createSubject).toHaveBeenCalledTimes(1);
+    expect(perspective.mutate.mock.calls.filter((c: any[]) => c[0][0].op === "create")).toHaveLength(1);
   });
 
-  it("leaves a caller's batch open when createSubject fails", async () => {
-    const failure = new Error("createSubject failed");
+  it("leaves a caller's batch open when the create fails", async () => {
+    const failure = new Error("create failed");
     const perspective = {
       uuid: "p",
       createBatch: jest.fn(async () => "own"),
       discardBatch: jest.fn(async () => true),
-      stringOrTemplateObjectToSubjectClassName: jest.fn(async () => "SaveBatchCard"),
-      createSubject: jest.fn(async () => { throw failure; }),
+      mutate: jest.fn(async () => { throw failure; }),
     } as any;
 
     await expect(new SaveBatchCard(perspective).save("caller-batch")).rejects.toBe(failure);
+    expect(perspective.mutate).toHaveBeenCalledWith(expect.anything(), { batch: "caller-batch" });
     expect(perspective.createBatch).not.toHaveBeenCalled();
     expect(perspective.discardBatch).not.toHaveBeenCalled();
   });
 
   it("create() in a caller's batch refuses a parent scope that is not one instance before it writes", async () => {
-    const perspective = {
-      uuid: "p",
-      createBatch: jest.fn(async () => "own"),
-      stringOrTemplateObjectToSubjectClassName: jest.fn(async () => "SaveBatchCard"),
-      createSubject: jest.fn(async () => true),
-    } as any;
+    const perspective = { uuid: "p", mutate: jest.fn(async () => ({ ids: [] })) } as any;
     const traverse = { ids: ["ad4m://a", "ad4m://b"] } as any;
 
     await expect(
       SaveBatchCard.create(perspective, {}, { parent: traverse, batchId: "caller-batch" }),
     ).rejects.toThrow(/traverse scope/);
-    expect(perspective.createSubject).not.toHaveBeenCalled();
+    expect(perspective.mutate).not.toHaveBeenCalled();
   });
 
   it("create() in a caller's batch refuses a parent model with no relation to it before it writes", async () => {
     @Model({ name: "UnrelatedParent" })
     class UnrelatedParent extends Ad4mModel {}
-    const perspective = {
-      uuid: "p",
-      createBatch: jest.fn(async () => "own"),
-      stringOrTemplateObjectToSubjectClassName: jest.fn(async () => "SaveBatchCard"),
-      createSubject: jest.fn(async () => true),
-    } as any;
+    const perspective = { uuid: "p", mutate: jest.fn(async () => ({ ids: [] })) } as any;
 
     await expect(
       SaveBatchCard.create(perspective, {}, { parent: { model: UnrelatedParent, id: "ad4m://p" }, batchId: "caller-batch" }),
     ).rejects.toThrow();
-    expect(perspective.createSubject).not.toHaveBeenCalled();
+    expect(perspective.mutate).not.toHaveBeenCalled();
   });
 
-  it("create() with a parent discards the batch it opened and rethrows when the parent link fails", async () => {
-    const failure = new Error("add failed");
-    const perspective = {
-      uuid: "p",
-      createBatch: jest.fn(async () => "batch-1"),
-      commitBatch: jest.fn(async () => ({})),
-      discardBatch: jest.fn(async () => true),
-      stringOrTemplateObjectToSubjectClassName: jest.fn(async () => "SaveBatchCard"),
-      createSubject: jest.fn(async () => {}),
-      add: jest.fn(async () => { throw failure; }),
-    } as any;
+  it("create() with a parent is one create op that carries the parent", async () => {
+    const perspective = { uuid: "p", mutate: jest.fn(async () => ({ ids: [] })), createBatch: jest.fn(), add: jest.fn() } as any;
 
-    await expect(
-      SaveBatchCard.create(perspective, {}, { parent: { id: "sb://parent", predicate: "sb://child" } }),
-    ).rejects.toBe(failure);
-    expect(perspective.add).toHaveBeenCalledWith(expect.objectContaining({ source: "sb://parent", predicate: "sb://child" }), "shared", "batch-1");
-    expect(perspective.discardBatch).toHaveBeenCalledWith("batch-1");
-    expect(perspective.commitBatch).not.toHaveBeenCalled();
-  });
+    await SaveBatchCard.create(perspective, {}, { parent: { id: "sb://parent", predicate: "sb://child" } });
 
-  it("create() with a parent keeps the create's error when the discard fails too", async () => {
-    const failure = new Error("createSubject failed");
-    const perspective = {
-      uuid: "p",
-      createBatch: jest.fn(async () => "batch-1"),
-      commitBatch: jest.fn(async () => ({})),
-      discardBatch: jest.fn(async () => { throw new Error("discard failed"); }),
-      stringOrTemplateObjectToSubjectClassName: jest.fn(async () => "SaveBatchCard"),
-      createSubject: jest.fn(async () => { throw failure; }),
-      add: jest.fn(async () => {}),
-    } as any;
-
-    await expect(
-      SaveBatchCard.create(perspective, {}, { parent: { id: "sb://parent", predicate: "sb://child" } }),
-    ).rejects.toBe(failure);
-    expect(perspective.discardBatch).toHaveBeenCalledWith("batch-1");
+    expect(perspective.mutate).toHaveBeenCalledTimes(1);
+    expect(perspective.mutate).toHaveBeenCalledWith(
+      [expect.objectContaining({ op: "create", parent: { id: "sb://parent", predicate: "sb://child" } })],
+      {},
+    );
+    expect(perspective.createBatch).not.toHaveBeenCalled();
     expect(perspective.add).not.toHaveBeenCalled();
+  });
+
+  it("create() goes through save(), the one entry a write check wraps, and the parent still reaches the one create op", async () => {
+    const perspective = { uuid: "p", mutate: jest.fn(async () => ({ ids: [] })), modelQuery: jest.fn() } as any;
+    const save = jest.spyOn(Ad4mModel.prototype, "save");
+    try {
+      await SaveBatchCard.create(perspective, {}, { parent: { id: "sb://parent", predicate: "sb://child" } });
+      expect(save).toHaveBeenCalledTimes(1);
+      // Without a batch the create has no read of its own.
+      expect(perspective.modelQuery).not.toHaveBeenCalled();
+      expect(perspective.mutate).toHaveBeenCalledTimes(1);
+      expect(perspective.mutate).toHaveBeenCalledWith(
+        [expect.objectContaining({ op: "create", parent: { id: "sb://parent", predicate: "sb://child" } })],
+        {},
+      );
+    } finally {
+      save.mockRestore();
+    }
+  });
+
+  it("create() with a parent still sends it when a subclass's save() forwards only the batch id", async () => {
+    @Model({ name: "OverridingCard" })
+    class OverridingCard extends Ad4mModel {
+      @Flag({ through: "sb://okind", value: "sb://ocard" })
+      kind: string = "";
+
+      async save(batchId?: string) {
+        return super.save(batchId);
+      }
+    }
+    const perspective = { uuid: "p", mutate: jest.fn(async () => ({ ids: [] })) } as any;
+
+    await OverridingCard.create(perspective, {}, { parent: { id: "sb://parent" }, batchId: "caller-batch" });
+
+    expect(perspective.mutate).toHaveBeenCalledWith(
+      [expect.objectContaining({ op: "create", parent: { id: "sb://parent" } })],
+      { batch: "caller-batch" },
+    );
+  });
+
+  it("create() with a parent rethrows the executor's refusal", async () => {
+    const failure = new Error("parent refused");
+    const perspective = { uuid: "p", mutate: jest.fn(async () => { throw failure; }) } as any;
+
+    await expect(
+      SaveBatchCard.create(perspective, {}, { parent: { id: "sb://parent", predicate: "sb://child" } }),
+    ).rejects.toBe(failure);
+  });
+
+  it("create() in a caller's batch with a parent sends the parent in the op and returns without a read", async () => {
+    const perspective = { uuid: "p", mutate: jest.fn(async () => ({ ids: [] })), modelQuery: jest.fn() } as any;
+
+    await SaveBatchCard.create(perspective, {}, { parent: { id: "sb://parent" }, batchId: "caller-batch" });
+
+    expect(perspective.mutate).toHaveBeenCalledWith(
+      [expect.objectContaining({ op: "create", parent: { id: "sb://parent" } })],
+      { batch: "caller-batch" },
+    );
+    expect(perspective.modelQuery).not.toHaveBeenCalled();
   });
 
   // create() returns what it wrote and reads nothing after the commit, unless
@@ -4378,14 +4215,9 @@ describe("save() create path and its own batch", () => {
     const reread = new Error("read failed");
     const makePerspective = () => ({
       uuid: "p",
+      mutate: jest.fn(async () => ({ ids: [] })),
       createBatch: jest.fn(async () => "batch-1"),
       commitBatch: jest.fn(async () => ({})),
-      discardBatch: jest.fn(async () => true),
-      stringOrTemplateObjectToSubjectClassName: jest.fn(async () => "ReadBackCard"),
-      createSubject: jest.fn(async () => {}),
-      executeAction: jest.fn(async () => {}),
-      setSingleTarget: jest.fn(async () => {}),
-      add: jest.fn(async () => {}),
       modelQuery: jest.fn(async () => { throw reread; }),
     }) as any;
 
@@ -4394,7 +4226,7 @@ describe("save() create path and its own batch", () => {
 
       const card = await ReadBackCard.create(perspective, { title: "written" });
 
-      expect(perspective.commitBatch).toHaveBeenCalledWith("batch-1");
+      expect(perspective.mutate).toHaveBeenCalledTimes(1);
       expect(perspective.modelQuery).not.toHaveBeenCalled();
       expect(card.id).toBeTruthy();
       expect(card.title).toBe("written");
@@ -4408,11 +4240,10 @@ describe("save() create path and its own batch", () => {
         instances: [{ id: "rb://row", author: "did:key:alice", createdAt: 1700000000000, title: "stored" }],
         totalCount: 1,
       }));
-      perspective.createSubject.mockImplementation(async (instance: any) => { instance._baseExpression = "rb://row"; });
 
       const card = await ReadBackCard.create(perspective, { title: "written" }, { returns: "row" });
 
-      expect(perspective.commitBatch.mock.invocationCallOrder[0])
+      expect(perspective.mutate.mock.invocationCallOrder[0])
         .toBeLessThan(perspective.modelQuery.mock.invocationCallOrder[0]);
       expect(card.author).toBe("did:key:alice");
       expect(card.createdAt).toBe(1700000000000);
@@ -4424,7 +4255,7 @@ describe("save() create path and its own batch", () => {
 
       const err = await ReadBackCard.create(perspective, { title: "written" }, { returns: "row" }).catch((e) => e);
 
-      expect(perspective.commitBatch).toHaveBeenCalledWith("batch-1");
+      expect(perspective.mutate).toHaveBeenCalledTimes(1);
       expect(err.message).toMatch(/was created, but reading it back failed/);
       expect(err.cause).toBe(reread);
     });
@@ -4435,52 +4266,42 @@ describe("save() create path and its own batch", () => {
       await expect(
         ReadBackCard.create(perspective, { title: "written" }, { returns: "row", batchId: "caller-batch" }),
       ).rejects.toThrow(/returns: 'row'.*batchId/);
-      expect(perspective.createSubject).not.toHaveBeenCalled();
+      expect(perspective.mutate).not.toHaveBeenCalled();
     });
 
     it("then save() updates: the snapshot is set, no second create", async () => {
       const perspective = makePerspective();
-      perspective.stringOrTemplateObjectToSubjectClassName.mockResolvedValue("ReadBackCard");
-      perspective.updateSubject = jest.fn(async () => {});
-
       const card = await ReadBackCard.create(perspective, { title: "written" });
-      perspective.createSubject.mockClear();
+      perspective.mutate.mockClear();
       card.title = "changed";
       jest.spyOn(card as any, "getData").mockResolvedValue(card);
-      jest.spyOn(card as any, "innerUpdate").mockResolvedValue(undefined);
       await card.save();
 
-      expect(perspective.createSubject).not.toHaveBeenCalled();
-      expect((card as any).innerUpdate).toHaveBeenCalled();
+      expect(perspective.mutate).toHaveBeenCalledTimes(1);
+      expect(perspective.mutate).toHaveBeenCalledWith(
+        [{ op: "update", class: expect.stringContaining("ReadBackCard"), id: card.id, set: { title: "changed" } }],
+        {},
+      );
     });
 
-    it("writes the parent link in the create's own batch, and reads nothing", async () => {
+    it("writes the parent in the create op, and reads nothing", async () => {
       const perspective = makePerspective();
 
       await ReadBackCard.create(
         perspective, { title: "written" }, { parent: { id: "rb://parent", predicate: "rb://child" } },
       );
 
-      expect(perspective.add).toHaveBeenCalledWith(
-        expect.objectContaining({ source: "rb://parent", predicate: "rb://child" }), "shared", "batch-1");
-      expect(perspective.commitBatch).toHaveBeenCalledWith("batch-1");
+      expect(perspective.mutate).toHaveBeenCalledWith(
+        [expect.objectContaining({ op: "create", parent: { id: "rb://parent", predicate: "rb://child" } })],
+        {},
+      );
       expect(perspective.modelQuery).not.toHaveBeenCalled();
     });
 
-    it("discards its batch when a write fails", async () => {
+    it("rejects with the executor's refusal and does not read", async () => {
       const perspective = makePerspective();
-      const failure = new Error("createSubject failed");
-      perspective.createSubject.mockRejectedValue(failure);
-
-      await expect(ReadBackCard.create(perspective, { title: "written" })).rejects.toBe(failure);
-      expect(perspective.discardBatch).toHaveBeenCalledWith("batch-1");
-      expect(perspective.commitBatch).not.toHaveBeenCalled();
-    });
-
-    it("still rejects when the commit fails, and does not read", async () => {
-      const perspective = makePerspective();
-      const failure = new Error("commit failed");
-      perspective.commitBatch.mockRejectedValue(failure);
+      const failure = new Error("create refused");
+      perspective.mutate.mockRejectedValue(failure);
 
       await expect(ReadBackCard.create(perspective, { title: "written" })).rejects.toBe(failure);
       expect(perspective.modelQuery).not.toHaveBeenCalled();
@@ -4500,11 +4321,9 @@ describe("get() and update() on a missing instance", () => {
   const makePerspective = (instances: any[]) => ({
     uuid: "p",
     modelQuery: jest.fn().mockResolvedValue({ instances, totalCount: instances.length }),
+    mutate: jest.fn(async () => ({ ids: [] })),
     createBatch: jest.fn(async () => "batch-1"),
     commitBatch: jest.fn(async () => ({})),
-    createSubject: jest.fn(async () => {}),
-    executeAction: jest.fn(async () => {}),
-    setSingleTarget: jest.fn(async () => {}),
     add: jest.fn(async () => {}),
   }) as any;
 
@@ -4531,7 +4350,7 @@ describe("get() and update() on a missing instance", () => {
   it("update() rejects for a missing ID and writes nothing", async () => {
     const perspective = makePerspective([]);
     await expect(MissCard.update(perspective, "miss://none", { title: "x" })).rejects.toThrow(/not found/);
-    for (const write of ["createBatch", "createSubject", "executeAction", "setSingleTarget", "add"]) {
+    for (const write of ["createBatch", "mutate", "add"]) {
       expect(perspective[write]).not.toHaveBeenCalled();
     }
   });
@@ -4553,12 +4372,12 @@ describe("get() and update() on a missing instance", () => {
     note.note = "new";
     await note.save();
 
-    expect(perspective.executeAction).toHaveBeenCalledTimes(1);
+    expect(perspective.mutate).toHaveBeenCalledTimes(1);
     expect(note.isDirty()).toBe(false);
   });
 });
 
-describe("querying by class name (overrideModelClassName)", () => {
+describe("live query by class name", () => {
   @Model({ name: "ByNameCard" })
   class ByNameCard extends Ad4mModel {
     @Flag({ through: "byname://kind", value: "byname://card" })
@@ -4567,79 +4386,53 @@ describe("querying by class name (overrideModelClassName)", () => {
     title: string = "";
   }
 
-  @Model({ name: "ByNameNote" })
-  class ByNameNote extends Ad4mModel {
-    @Property({ through: "byname://body" })
-    body: string = "";
-  }
-
   const rows = [
     { id: "byname://c1", kind: "byname://card", title: "one" },
     { id: "byname://c2", kind: "byname://card", title: "two" },
   ];
-  const makePerspective = () => {
-    const client = {
-      modelSubscribe: jest.fn().mockResolvedValue({
-        subscriptionId: "s", revision: 0, result: { instances: rows, totalCount: rows.length },
-      }),
-      onQueryUpdate: jest.fn(() => () => {}),
-      onReconnect: jest.fn(() => () => {}),
-      disposeQuerySubscription: jest.fn().mockResolvedValue(true),
-    };
-    return {
-      uuid: "p",
-      client,
-      modelQuery: jest.fn().mockResolvedValue({ instances: rows, totalCount: rows.length }),
-      modelSubscribe: (className: any, queryJson: string) => client.modelSubscribe("p", className, queryJson),
-    } as any;
-  };
+  const makeHarness = () => liveHarness({ instances: rows, totalCount: rows.length });
   const data = (results: any[]) => results.map((r) => ({ id: r.id, title: r.title }));
   const query = { where: { title: "one" }, order: { title: "ASC" as const }, limit: 5 };
 
-  it("get() sends the same query and returns the same rows as a query by class", async () => {
-    const byClass = makePerspective();
-    const byName = makePerspective();
-    const viaClass = await ByNameCard.query(byClass, query).get();
-    const viaName = await Ad4mModel.query(byName, query).overrideModelClassName("ByNameCard").get();
+  it("sends the same query body and returns the same rows as a query by class", async () => {
+    const byClass = makeHarness();
+    const byName = makeHarness();
+    const liveClass = ByNameCard.query(byClass.perspective, query);
+    const liveName = Ad4mModel.query(byName.perspective, query, { className: "ByNameCard" });
+    const viaClass = (await liveClass.first).results;
+    const viaName = (await liveName.first).results;
+    liveClass.dispose();
+    liveName.dispose();
 
     // The class name travels as given; the class query names it by its target
     // class IRI. The executor reads both as the same class (a bare name reads
     // the least IRI), so the query body is identical.
-    expect(byName.modelQuery.mock.calls[0][0]).toBe("ByNameCard");
-    expect(byName.modelQuery.mock.calls[0][1]).toBe(byClass.modelQuery.mock.calls[0][1]);
+    expect(byName.perspective.client.subscribe.mock.calls[0][1].className).toBe("ByNameCard");
+    expect(byName.perspective.client.subscribe.mock.calls[0][1].queryJson)
+      .toBe(byClass.perspective.client.subscribe.mock.calls[0][1].queryJson);
     expect(data(viaName)).toEqual(data(viaClass));
   });
 
-  it("count() and subscribe() work by class name", async () => {
-    const perspective = makePerspective();
-    const builder = Ad4mModel.query(perspective).overrideModelClassName("ByNameCard");
-    await expect(builder.count()).resolves.toBe(2);
-    const results = await builder.subscribe(() => {});
-    builder.dispose();
+  it("opens a subscription named by the class name", async () => {
+    const perspective = makeHarness().perspective;
+    const live = Ad4mModel.query(perspective, undefined, { className: "ByNameCard" });
+    const { results } = await live.first;
+    live.dispose();
 
-    expect(perspective.client.modelSubscribe.mock.calls[0][1]).toBe("ByNameCard");
+    expect(perspective.client.subscribe.mock.calls[0][1].className).toBe("ByNameCard");
     expect(data(results)).toEqual(data(rows));
   });
 
-  it("throws on a queryOf() builder instead of dropping the union", () => {
-    const perspective = makePerspective();
-    expect(() => Ad4mModel.queryOf(perspective, [ByNameCard, ByNameNote]).overrideModelClassName("ByNameCard"))
-      .toThrow(/queryOf\(\)/);
-    expect(perspective.modelQuery).not.toHaveBeenCalled();
-  });
-
-  it("rejects includeAll with a clear error (the client does not know the named model's relations)", async () => {
-    const perspective = makePerspective();
-    await expect(
-      Ad4mModel.query(perspective, { includeAll: true }).overrideModelClassName("ByNameCard").get(),
-    ).rejects.toThrow(/includeAll needs a decorated model class/);
-    expect(perspective.modelQuery).not.toHaveBeenCalled();
+  it("rejects includeAll with a clear error (the client does not know the named model's relations)", () => {
+    const perspective = makeHarness().perspective;
+    expect(() =>
+      Ad4mModel.query(perspective, { includeAll: true }, { className: "ByNameCard" }),
+    ).toThrow(/includeAll needs a decorated model class/);
+    expect(perspective.client.subscribe).not.toHaveBeenCalled();
   });
 });
 
-import { valueToLiteralIri } from "./query-sparql";
-
-describe("Model writes: one executeAction call per write (P4)", () => {
+describe("Model writes: one mutate op per write", () => {
   @Model({ name: "P4Card" })
   class P4Card extends Ad4mModel {
     @Optional({ through: "p4://title" })
@@ -4660,37 +4453,9 @@ describe("Model writes: one executeAction call per write (P4)", () => {
 
   const makePerspective = () =>
     ({
-      executeAction: jest.fn().mockResolvedValue(undefined),
+      mutate: jest.fn().mockResolvedValue({ ids: [] }),
       uuid: "test-perspective-uuid",
     }) as any;
-
-  /**
-   * The links each `executeAction` call writes, resolved as the executor's
-   * `execute_commands` resolves them: one left-to-right pass, longest
-   * parameter name first; `this` is the instance; `collectionSetter` takes
-   * every parameter of its call as a member.
-   */
-  const resolved = (perspective: any) =>
-    perspective.executeAction.mock.calls.flatMap(([commands, expression, parameters]: any[]) => {
-      const names = [...(parameters ?? [])].sort((a: any, b: any) => b.name.length - a.name.length);
-      const sub = (input?: string) => {
-        if (input == null) return input;
-        let out = "";
-        for (let i = 0; i < input.length;) {
-          const p = names.find((p: any) => p.name && input.startsWith(p.name, i));
-          if (p) { out += p.value; i += p.name.length; } else { out += input[i]; i += 1; }
-        }
-        return out;
-      };
-      const self = (s?: string) => (s === "this" ? expression : s);
-      return commands.map((c: any) => ({
-        action: c.action,
-        source: self(sub(c.source)),
-        predicate: self(sub(c.predicate)),
-        target: c.action === "collectionSetter" ? (parameters ?? []).map((p: any) => p.value) : sub(c.target),
-        local: !!c.local,
-      }));
-    });
 
   const edited = (perspective: any) => {
     const card = new P4Card(perspective, "p4://card/1") as any;
@@ -4701,67 +4466,160 @@ describe("Model writes: one executeAction call per write (P4)", () => {
     return card;
   };
 
-  it("an update of three scalar fields makes one call with each field's link and status", async () => {
+  it("an update of three scalar fields is one call with one update op, sending the raw values", async () => {
     const perspective = makePerspective();
     await edited(perspective).save("batch-1");
 
-    expect(perspective.executeAction).toHaveBeenCalledTimes(1);
-    expect(perspective.executeAction.mock.calls[0][3]).toBe("batch-1");
-    expect(resolved(perspective)).toEqual([
-      { action: "setSingleTarget", source: "p4://card/1", predicate: "p4://title", target: "literal:string:Hello", local: false },
-      { action: "setSingleTarget", source: "p4://card/1", predicate: "p4://note", target: "literal:string:private", local: true },
-      { action: "setSingleTarget", source: "p4://card/1", predicate: "p4://rank", target: valueToLiteralIri(3), local: false },
+    expect(perspective.mutate.mock.calls).toEqual([[
+      [{ op: "update", class: "p4://P4Card", id: "p4://card/1", set: { title: "Hello", note: "private", rank: 3 } }],
+      { batch: "batch-1" },
+    ]]);
+  });
+
+  it("sends only the changed fields", async () => {
+    const perspective = makePerspective();
+    const card = new P4Card(perspective, "p4://card/1") as any;
+    card.title = "Old";
+    card.takeSnapshot();
+    card.rank = 4;
+    await card.save("batch-1");
+
+    expect(perspective.mutate.mock.calls[0][0]).toEqual([
+      { op: "update", class: "p4://P4Card", id: "p4://card/1", set: { rank: 4 } },
     ]);
   });
 
-  it("adder and remover values join the scalar writes; each collection set is a call of its own", async () => {
-    const perspective = makePerspective();
-    // No snapshot: every field is written, in field order (tags, links, then the scalars).
-    const card = new P4Card(perspective, "p4://card/1") as any;
-    card.tags = { action: "adder", value: ["t1", "t2"] };
-    card.links = ["l1", "l2"];
-    card.title = "Hello";
-    card.note = "private";
-    card.rank = 3;
-    await card.innerUpdate(true, "batch-1");
-
-    // tags (two adds) in one call; links (collectionSetter) alone; the three scalars in one.
-    expect(perspective.executeAction).toHaveBeenCalledTimes(3);
-    expect(resolved(perspective)).toEqual([
-      { action: "addLink", source: "p4://card/1", predicate: "p4://tag", target: "t1", local: false },
-      { action: "addLink", source: "p4://card/1", predicate: "p4://tag", target: "t2", local: false },
-      { action: "collectionSetter", source: "p4://card/1", predicate: "p4://link", target: ["l1", "l2"], local: false },
-      { action: "setSingleTarget", source: "p4://card/1", predicate: "p4://title", target: "literal:string:Hello", local: false },
-      { action: "setSingleTarget", source: "p4://card/1", predicate: "p4://note", target: "literal:string:private", local: true },
-      { action: "setSingleTarget", source: "p4://card/1", predicate: "p4://rank", target: valueToLiteralIri(3), local: false },
-    ]);
-  });
-
-  it("a long run of writes is split into calls of at most 200 writes, in order", async () => {
-    const perspective = makePerspective();
-    const card = new P4Card(perspective, "p4://card/1") as any;
-    const tags = Array.from({ length: 450 }, (_, i) => `t${i}`);
-    card.tags = { action: "adder", value: tags };
-    await card.innerUpdate(true, "batch-1");
-
-    const tagCalls = perspective.executeAction.mock.calls.filter(([commands]: any[]) => commands[0].action === "addLink");
-    expect(tagCalls.map((call: any[]) => call[2].length)).toEqual([200, 200, 50]);
-    const added = resolved(perspective).filter((c: any) => c.action === "addLink");
-    expect(added.map((c: any) => c.target)).toEqual(tags);
-  });
-
-  it("a single write is sent as before, with its `value` parameter", async () => {
+  it("sends nothing when nothing changed", async () => {
     const perspective = makePerspective();
     const card = new P4Card(perspective, "p4://card/1") as any;
     card.takeSnapshot();
-    card.title = "Only";
+    await card.save("batch-1");
+    expect(perspective.mutate).not.toHaveBeenCalled();
+  });
+
+  it("a cleared property is null in set", async () => {
+    const perspective = makePerspective();
+    const card = new P4Card(perspective, "p4://card/1") as any;
+    card.title = "Old";
+    card.rank = 1;
+    card.takeSnapshot();
+    card.title = "";
+    card.rank = null;
     await card.save("batch-1");
 
-    expect(perspective.executeAction.mock.calls).toEqual([[
-      [{ action: "setSingleTarget", source: "this", predicate: "p4://title", target: "value" }],
-      "p4://card/1",
-      [{ name: "value", value: "literal:string:Only" }],
-      "batch-1",
+    expect(perspective.mutate.mock.calls[0][0]).toEqual([
+      { op: "update", class: "p4://P4Card", id: "p4://card/1", set: { title: null, rank: null } },
+    ]);
+  });
+
+  it("adders, removers and a set of the relations and the scalars share one update op", async () => {
+    const perspective = makePerspective();
+    const card = new P4Card(perspective, "p4://card/1") as any;
+    card.tags = ["t0"];
+    card.links = ["l0"];
+    card.takeSnapshot();
+    card.tags = { action: "adder", value: ["t1", "t2"] };
+    card.links = ["l1", "l2"];
+    card.title = "Hello";
+    await card.save("batch-1");
+
+    expect(perspective.mutate).toHaveBeenCalledTimes(1);
+    expect(perspective.mutate.mock.calls[0][0]).toEqual([{
+      op: "update",
+      class: "p4://P4Card",
+      id: "p4://card/1",
+      set: { links: ["l1", "l2"], title: "Hello" },
+      add: { tags: ["t1", "t2"] },
+    }]);
+  });
+
+  it("a new instance is one create op with the values and the members, and no empty relation", async () => {
+    const perspective = makePerspective();
+    const card = new P4Card(perspective, "p4://card/1") as any;
+    card.title = "Hello";
+    card.tags = ["t1"];
+    await card.save("batch-1");
+
+    expect(perspective.mutate.mock.calls).toEqual([[
+      [{ op: "create", class: "p4://P4Card", id: "p4://card/1", values: { title: "Hello", tags: ["t1"] } }],
+      { batch: "batch-1" },
     ]]);
+  });
+
+  it("a long run of members is one op, in order", async () => {
+    const perspective = makePerspective();
+    const card = new P4Card(perspective, "p4://card/1") as any;
+    card.tags = ["t0"];
+    card.takeSnapshot();
+    const tags = Array.from({ length: 450 }, (_, i) => `t${i}`);
+    card.tags = { action: "adder", value: tags };
+    await card.save("batch-1");
+
+    expect(perspective.mutate).toHaveBeenCalledTimes(1);
+    expect(perspective.mutate.mock.calls[0][0][0].add.tags).toEqual(tags);
+  });
+});
+
+describe("call writers on the SDK save path", () => {
+  // A class that declares call writers emits them into its shape, where the
+  // executor runs them. A `mutate` update of such a field would write it as
+  // links and bypass the language the shape says owns it, so the SDK refuses
+  // it (`refuseCallWriter`) before it sends anything.
+  @Model({ name: "CallBackedPost" })
+  class CallBackedPost extends Ad4mModel {
+    @Optional({ through: "cb://title", setter: { interaction: "set_title" } })
+    title?: string;
+
+    @HasMany({ through: "cb://member", adder: { interaction: "add_member" } })
+    members: string[] = [];
+  }
+
+  const makePerspective = () =>
+    ({
+      mutate: jest.fn().mockResolvedValue({ ids: [] }),
+      createBatch: jest.fn().mockResolvedValue("batch-generated"),
+      commitBatch: jest.fn().mockResolvedValue(undefined),
+      uuid: "test-perspective-uuid",
+    }) as any;
+
+  it("a property with a call setter cannot be written by save()", async () => {
+    const perspective = makePerspective();
+    const card = new CallBackedPost(perspective, "cb://post/1") as any;
+    card.takeSnapshot(); // as fetched — save() takes the update path
+    card.title = "new title";
+
+    await expect(card.save("batch-1")).rejects.toThrow(/call setter/);
+    expect(perspective.mutate).not.toHaveBeenCalled();
+  });
+
+  it("a relation with a call adder refuses every write kind", async () => {
+    const perspective = makePerspective();
+    const card = new CallBackedPost(perspective, "cb://post/1") as any;
+
+    // The generated helpers write the relation directly; each refuses.
+    await expect(card.addMembers("cb://m/1")).rejects.toThrow(/call adder/);
+    await expect(card.removeMembers("cb://m/1")).rejects.toThrow(/call adder/);
+    await expect(card.setMembers(["cb://m/1"])).rejects.toThrow(/call adder/);
+
+    // The action envelopes and a whole-list set go through save()'s update.
+    card.members = ["cb://m/1"];
+    card.takeSnapshot();
+    card.members = { action: "adder", value: ["cb://m/2"] };
+    await expect(card.save("batch-1")).rejects.toThrow(/call adder/);
+    card.members = { action: "remover", value: ["cb://m/1"] };
+    await expect(card.save("batch-1")).rejects.toThrow(/call adder/);
+    card.members = ["cb://m/2"];
+    await expect(card.save("batch-1")).rejects.toThrow(/call adder/);
+
+    expect(perspective.mutate).not.toHaveBeenCalled();
+  });
+
+  it("create() still hands a call-setter property to the executor, which runs the shape's call", async () => {
+    const perspective = makePerspective();
+    await CallBackedPost.create(perspective, { title: "t" }, { batchId: "batch-1" });
+
+    expect(perspective.mutate).toHaveBeenCalledTimes(1);
+    const [ops] = perspective.mutate.mock.calls[0];
+    expect(ops).toEqual([expect.objectContaining({ op: "create", values: { title: "t" } })]);
   });
 });

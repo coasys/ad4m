@@ -110,7 +110,7 @@ async fn a_model_subscriber_keeps_its_updates_when_another_disposes() {
 
     // A matching Task lands; the remaining subscriber still gets the update.
     perspective
-        .create_subject(
+        .create_subject_raw(
             SubjectClassOption {
                 class_name: Some("Task".to_string()),
                 query: None,
@@ -215,7 +215,10 @@ async fn a_rerun_update_reaches_only_its_subscriber() {
     let (mut perspective, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
     let u = "did:key:subscriber-u".to_string();
     let v = "did:key:subscriber-v".to_string();
-    perspective.persisted.lock().await.owners = Some(vec![u.clone(), v.clone()]);
+    perspective
+        .persisted
+        .update(|h| h.owners = Some(vec![u.clone(), v.clone()]))
+        .await;
     let query = "SELECT ?s ?o WHERE { ?s <ns://audience-title> ?o . }".to_string();
 
     let (id_u, _, _) = perspective
@@ -350,7 +353,7 @@ async fn union_model_subscription_reruns_on_an_edit_to_either_class() {
         ),
     ] {
         perspective
-            .create_subject(
+            .create_subject_raw(
                 SubjectClassOption {
                     class_name: Some(class.to_string()),
                     query: None,
@@ -405,7 +408,7 @@ async fn union_model_subscription_ignores_a_write_outside_its_classes() {
     let mut rx = get_global_pubsub().await.subscribe_events();
 
     perspective
-        .create_subject(
+        .create_subject_raw(
             SubjectClassOption {
                 class_name: Some("Task".to_string()),
                 query: None,
@@ -562,7 +565,7 @@ async fn identical_subscriptions_share_one_evaluation_per_pass() {
 
     let mut rx = get_global_pubsub().await.subscribe_events();
     perspective
-        .create_subject(
+        .create_subject_raw(
             SubjectClassOption {
                 class_name: Some("Task".to_string()),
                 query: None,
