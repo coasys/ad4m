@@ -473,6 +473,11 @@ pub(crate) static UNDER_GRANT_END_LOCK: GrantSeam = Mutex::new(None);
 #[cfg(test)]
 pub(crate) static BEFORE_RENEW_PUBLISH: GrantSeam = Mutex::new(None);
 
+/// Test seam: runs in [`Grants::renew`] for the grant it names when the publish's lock is
+/// held by another caller, just before the renewal waits for it.
+#[cfg(test)]
+pub(crate) static RENEW_LOCK_CONTENDED: GrantSeam = Mutex::new(None);
+
 /// The executor's grants in memory, by token id. Ended grants stay until a restart (or their
 /// expiry), so the app list shows them as revoked.
 #[derive(Default)]
@@ -776,7 +781,16 @@ impl Grants {
         // seen by that decision.
         #[cfg(test)]
         run_seam(&BEFORE_RENEW_PUBLISH, id);
+        #[cfg(not(test))]
         let _live = write(&self.live);
+        #[cfg(test)]
+        let _live = match self.live.try_write() {
+            Ok(live) => live,
+            Err(_) => {
+                run_seam(&RENEW_LOCK_CONTENDED, id);
+                write(&self.live)
+            }
+        };
         if changed == 0 || grant.is_ended() {
             return Err(GrantError::NotFound);
         }
