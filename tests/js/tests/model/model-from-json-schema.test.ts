@@ -613,7 +613,7 @@ describe("Ad4mModel.fromJSONSchema", () => {
       expect(metadata.properties.split).to.exist;
       expect(metadata.relations.split).to.be.undefined;
 
-      await perspective!.ensureSDNASubjectClass(SplitExpenseClass);
+      await SplitExpenseClass.register(perspective!);
 
       const split = [
         { did: "did:key:alice", share: 2 },
