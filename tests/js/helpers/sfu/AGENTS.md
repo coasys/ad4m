@@ -41,7 +41,12 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   devices, or a lost tab beside its successor) then swaps two streams on
   one element at every render, and headless WebKit's tab hangs or crashes
   (`Target crashed`). A tab that crashes or does not report within 30 s
-  fails with its user, browser and last console errors.
+  fails with its user, browser and last console errors. A failed report
+  also carries, per connection, the video sender's direction, track state,
+  packets sent and frames encoded (`sendVideo`): a sender that stopped
+  differs from a path that dropped its packets. To keep the browser's own
+  output for a crash (`Target crashed`), run the suite with
+  `DEBUG=pw:browser`.
 - On a host with no audio server (CI's runner: no PulseAudio or PipeWire),
   Firefox keeps every `AudioContext` `suspended` (`currentTime` 0) and its
   analyser reads silence, though the audio arrives and decodes. No Firefox
@@ -68,6 +73,12 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   packages (`apt-get download`, `dpkg -x`) and list the `.so` files,
   dependencies first, in `WEBKIT_LD_PRELOAD`. `SFU_BROWSERS_DEBUG=1` dumps
   every tab's SDPs when a wait times out.
+- CI installs the browsers' system libraries with
+  `tests/js/scripts/install-browser-deps.sh` (sfu-browsers, sfu-capacity, coasys-spaces,
+  feed-scale). Nightly jobs share one runner host and run it at the same time. apt fails at
+  once on a held lists or archives lock, so the script runs `apt-get update` itself and tries
+  again while apt is busy, within one 600 s budget (`APT_LOCK_BUDGET_S`) shared by all tries.
+  Call only the script, never a bare `apt-get`.
 - Each test hangs up (`session.leave()`) before closing its tabs: a tab
   closed mid-call keeps its SFU slot until the server drops it, and a DID
   is in at most 4 calls per node.
@@ -118,7 +129,15 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   and do not read a state change from the binding's event alone.
 - A participant process killed by a signal nobody sent (the libwebrtc binding
   crashes rarely while closing) reruns the scenario once; an assertion failure
-  never does.
+  never does. A process that dies of a signal before it sends `ready` (the
+  binding crashes while many processes load it at once) is started again
+  once by `Participant.start`, before any step has acted on it; an exit with
+  a code, or a second signal, fails the step.
+- A failed `eventually` or `holds` ends its message with each participant's
+  state, peer states, recoveries, errors, packets sent and selected media
+  address (`connectionState`); a silence names how many audio packets the
+  sender had sent and how long each process stood still, to tell a starved
+  harness process from a call that lost audio.
 - Set `E2E_DEBUG=1` to trace each description (connection, SDP version,
   DTLS role, refusals), tracks, sent simulcast layers, peer states and
   recoveries per participant, and world phase timings. `E2E_DEBUG=stack`
@@ -404,12 +423,19 @@ config file too; a build without them refuses them as unknown keys.
 
 Mesh signalling rules the scenarios pin (`core/src/neighbourhood/MeshManager.ts`):
 offers are numbered per connection and answers name theirs, so a late answer
-or an overtaken offer is dropped; `onnegotiationneeded` only ever offers and
+or an overtaken offer is dropped; an answer also names its sender's own last
+offer (`superseded`), so an offer it replaced is dropped when it arrives after
+it (the polite side may have closed the connection that made it);
+`onnegotiationneeded` only ever offers and
 the answering path only ever answers (an implicit description picked from the
 state swaps them during a rollback); the answerer holds its own first offer
 until the pair connects; `join` waits for the channel to listen before the
 session announces presence; the buffer for not-yet-listed peers never drops a
-description.
+description. The opening offer and answer carry both sides' media, so a
+connected pair renegotiates only for an ICE restart (a network change) or for a
+section `replaceTrack` has to add; the offerer's sweep resends such an offer
+while it stays unanswered. T20 pins that with a lost ICE restart offer, which
+it causes through `onNetworkChange`.
 
 Mesh presence (`core/src/neighbourhood/Session.ts`): each device in a mesh
 call puts two links into its agent's one online status, once, at join: a
