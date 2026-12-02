@@ -18,8 +18,10 @@ with its own `impl Ad4mDb` block. Child modules can use the private `conn` field
 | `ai_sessions.rs` | `ai_sessions` and `ai_messages`: AI chat sessions and their transcripts, owner-scoped (`owner_did IS ?`). Sealed under the owner's store: a session's `title`, `default_perspective`, `library_perspective`, `capabilities`; a message's `content` and `error` (its owner is its session's, `sealed::AI_MESSAGE_OWNER`). A content patch merges in Rust (`merge_patch`, RFC 7396), never with SQLite's `json_patch` |
 | `identity.rs` | `operator_record`, `identity_agents`, `identity_joins` (created in `Ad4mDb::new`; its `accept` column, added to an older table on open, holds a claim for `identity.acceptJoin` and marks it cancelled; `add_join` writes a claim's row once and never replaces it, so a repeated claim keeps the decision), read by `identity/`. The operator record functions also take a bare connection for `ad4m-executor init --operator`, which runs before any executor. The key logs and `identity_heads`/`identity_fork_signers` are `identity::cache::KelCache`'s own connection to the same file |
 
-Task CRUD (`add_task`, `get_task`, `get_tasks`, `update_task`, `remove_task`) and every
-migration still live in `db.rs`.
+Task CRUD (`add_task`, `get_task`, `get_tasks`, `update_task`, `remove_task`) still lives in
+`db.rs`, and so do the migrations of the tables it creates. A table module may own the
+migration of its table (`add_key_login_columns` in `db/grants.rs`): look there first for that
+table, and add a new migration in the module that owns the table.
 
 ## Executor code reaches the database through `DbBackend`
 

@@ -2,7 +2,7 @@
 name = "ad4m-identity-client"
 version = "0.1.0"
 edition = "2021"
-description = "The master-key side of did:scid:coasys:1 for apps: the vault, the master signer, and the create, link and revoke flows through the executor"
+description = "The master-key side of did:scid:coasys:1 for apps: the vault, the master signer, and the create, link and revoke flows through an executor or straight to the identity store"
 license = "CAL-1.0"
 homepage = "https://ad4m.dev"
 repository = "https://github.com/coasys/ad4m"

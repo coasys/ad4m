@@ -495,7 +495,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
                 return Ok(id.clone());
             }
             return Err(ClientError::Protocol(format!(
-                "this device's key was revoked from {}; it cannot join again",
+                "this device's key was revoked or unlinked from {}; it cannot join again",
                 self.did
             )));
         }
@@ -519,7 +519,8 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
         .await?;
         // The restored device holds the new master: the claim says it may keep it, so the log
         // lets it (`may_keep_master`): sent later rotations, a keeper, another copy.
-        self.executor
+        let made = self
+            .executor
             .claim_offer(&flow.offer_string(), Some(&this_device.name), true)
             .await?;
         let claimed = flow.wait_for_claim().await?;
@@ -527,6 +528,12 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             return Err(ClientError::Protocol(
                 "the claim is not this executor's device key".into(),
             ));
+        }
+        // A desktop's first claim is held until the person here accepts it, and the person here
+        // typed the 12 words. Accepted before the `add`, so the publish that spends the claim
+        // also binds the main agent and records the operator, in one write.
+        if made.needs_accept {
+            self.executor.accept_join(&made.offer_id).await?;
         }
         // The link's own record write cannot open the record yet (the newest version is not
         // wrapped to this device); the restore writes it next with the recovery key.

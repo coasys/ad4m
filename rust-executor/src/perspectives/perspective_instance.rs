@@ -7,7 +7,9 @@ use super::model_query::types::{ModelShape, ShapeResolver};
 use super::monotonic::{committable, drop_monotonic_removals, refuse_monotonic_removal};
 use super::sdna::{generic_link_fact, is_sdna_link};
 use super::shacl_parser::check_consensus_rule_links;
+use super::shacl_parser::is_own_link;
 use super::shacl_parser::property_node_name;
+use super::shacl_parser::ShapeNode;
 use super::sparql_store::EvalStop;
 use super::update_perspective_with;
 use super::utils::prolog_get_all_string_bindings;
@@ -69,25 +71,38 @@ use uuid::Uuid;
 // `perspective_instance/` layout (see perspectives/AGENTS.md).
 // Abstract classes: resolution cache, queries, subscriptions (#1435).
 mod abstract_classes;
+pub(crate) use abstract_classes::Staged;
 mod containment;
 // Class registration and the registry of shapes.
 mod shapes;
 #[cfg(test)]
 pub(crate) use abstract_classes::faults::fail_next_index;
 pub use shapes::{RegisterResult, ShapeSummary};
+mod runner;
+#[cfg(test)]
+pub(crate) use runner::hold_all_but;
 mod subscriptions;
 pub(crate) use subscriptions::{result_json, SubscriptionIdTaken};
 // Which writes re-run a model subscription (#1237).
 mod subscription_triggers;
 // Registering this executor's owners with the link language.
 mod local_agents;
+mod persisted_handle;
+pub use persisted_handle::PersistedHandle;
 // Committing a batch only if the links it expects still stand.
 mod expected_links;
 pub use expected_links::{ExpectedLinks, LinksChanged};
+// The ordering entry for members just appended to a collection.
+mod order_appended;
 // A batch's effective view of the graph for the validated write core.
 mod batch_view;
+pub(crate) use batch_view::MergeOutcome;
 // The judgement the store holds for a link a write path just persisted.
 mod stored_judgements;
+// Bulk-loading a perspective-export file straight into the SPARQL store.
+mod import;
+// Remote telepresence broadcasts, off the link-language queue's critical path.
+mod language_broadcasts;
 
 #[cfg(test)]
 #[path = "perspective_instance_subscription_tests.rs"]
@@ -106,11 +121,24 @@ mod abstract_tests;
 mod join_tests;
 
 #[cfg(test)]
+#[path = "perspective_instance_broadcast_diag_tests.rs"]
+mod broadcast_diag_tests;
+
+#[cfg(test)]
 #[path = "perspective_instance_pending_diffs_tests.rs"]
 mod pending_diffs_tests;
 
 /// The most links one re-check of verdicts judges in one perspective.
 const RECHECK_BATCH: usize = 10_000;
+
+#[cfg(test)]
+#[path = "perspective_instance_import_tests.rs"]
+mod import_tests;
+
+#[cfg(test)]
+#[path = "perspective_instance_telepresence_tests.rs"]
+mod telepresence_tests;
+
 static MAX_COMMIT_BYTES: usize = 3_000_000; //3MiB
 static MAX_PENDING_DIFFS_COUNT: usize = 150;
 static MAX_PENDING_SECONDS: u64 = 3;
@@ -129,51 +157,68 @@ fn notification_pool_name(uuid: &str) -> String {
     format!("notification_{}", uuid)
 }
 
-/// True iff any addition or removal in the diff carries a triple
-/// that would alter a class's stored SHACL definition:
-///   * a class's `ad4m://shape` index link,
-///   * a class-level `rdf://type ad4m://SubjectClass` marker (only
-///     that specific target — normal `rdf://type ns://SomeClass`
-///     application links must not flush the cache), or
-///   * any SHACL-vocabulary predicate (`sh://...`) which only
-///     appears on property-shape triples written by the SHACL
-///     writer, not on regular application data, or
-///   * an abstract-class marker or alias (#1435).
+/// True iff any of the links could be a class's own link on any of its
+/// nodes — [`is_own_link`] tried with each [`ShapeNode`], since a diff does
+/// not say which of a class's nodes its link sits on. Used by every store
+/// write (`write_link_diff`, `persist_remote_diff`) to decide whether it
+/// changed a stored SHACL definition, so the cached shapes (registry,
+/// own-link sets, `shape_cache`) must be dropped before the write returns.
 ///
-/// Used by `diff_from_link_language` to decide whether to
-/// invalidate the shape cache. The scan is one loop over
-/// (additions + removals) per inbound diff — cheap next to the
-/// SPARQL write. Kept intentionally narrow so that a chatty
-/// application (Flux message writes, etc.) doesn't churn the
-/// cache. `ad4m://resolveLanguage`, `getter`, `transform`,
-/// `interpretation_hint`, `identity` etc. also appear on live
-/// application data (a `@Property` decorator emits them onto every
-/// instance's property URI) and MUST NOT trigger invalidation.
-fn inbound_touches_shacl(diff: &DecoratedPerspectiveDiff) -> bool {
-    let iter = diff.additions.iter().chain(diff.removals.iter());
-    for decorated in iter {
-        let predicate = decorated.data.predicate.as_deref().unwrap_or("");
-        if predicate.starts_with("sh://") {
-            return true;
-        }
-        match predicate {
-            super::shacl_parser::SHAPE_PREDICATE => return true,
-            // The abstract-class marker and aliases (#1435) can sync apart
-            // from the rest of a shape.
-            super::shacl_parser::ABSTRACT_PREDICATE | super::shacl_parser::ALIAS_PREDICATE => {
-                return true
-            }
-            "rdf://type" if decorated.data.target == "ad4m://SubjectClass" => return true,
-            _ => {}
-        }
-    }
-    false
+/// The match is the whole own-link vocabulary, the same one the
+/// registry's cached triple sets hold. Only the SHACL writers
+/// (`SHACLShape.toLinks`, the MCP model tools) put `ad4m://constructor`,
+/// `setter`, `resolveLanguage` etc. on shape and property nodes, so
+/// application writes do not clear the cache. A link outside a shape that
+/// still uses one of those predicates only costs a refill. An own-link
+/// change the scan misses would leave `register_shapes` answering a
+/// stale `unchanged`, so matching too much is safe and too little is not.
+pub(super) fn touches_shape<'a>(links: impl IntoIterator<Item = &'a Link>) -> bool {
+    links.into_iter().any(|link| {
+        let predicate = link.predicate.as_deref().unwrap_or("");
+        [ShapeNode::Class, ShapeNode::Shape, ShapeNode::Property]
+            .into_iter()
+            .any(|node| is_own_link(node, predicate, &link.target))
+    })
 }
 
 /// The error a live query that is not SPARQL gets. Live queries are SPARQL or
 /// model queries; Prolog live queries were removed (a one-shot Prolog query
 /// still runs through `perspective.queryProlog`).
-pub(crate) const PROLOG_LIVE_QUERY_UNSUPPORTED: &str = "Prolog live queries are no longer supported; subscribe with a SPARQL query or a model query (perspective.modelSubscribe)";
+pub(crate) const PROLOG_LIVE_QUERY_UNSUPPORTED: &str = "Prolog live queries are no longer supported; subscribe with a SPARQL query or a model query (perspective.subscribe with `model`)";
+
+/// The error a model subscription that sends `after` gets. A subscription
+/// re-runs one query on every matching write, so a cursor would re-read the
+/// same page forever; cursor paging is a one-shot `perspective.modelQuery`.
+pub(crate) const MODEL_SUBSCRIPTION_CURSOR_UNSUPPORTED: &str = "Model subscriptions do not take an `after` cursor: a subscription re-runs one query, so it would re-read the same page forever. Subscribe without `after` (use `limit`/`offset`), and page by cursor with perspective.modelQuery";
+
+/// Whether a model query JSON sends a cursor (`after`, even `""`). `null`
+/// reads as no cursor, as it does in the query itself. JSON that does not
+/// parse is left to the query, which reports it.
+pub(crate) fn model_query_sends_cursor(query_json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(query_json)
+        .ok()
+        .and_then(|q| q.get("after").map(|a| !a.is_null()))
+        .unwrap_or(false)
+}
+
+/// The refusals [`PerspectiveInstance::model_query_classes_within`]'s early
+/// answers would skip — the `after` rules that need no shape. A union (or
+/// an abstract class, which resolves to one) refuses `after` reads itself
+/// ([`super::model_query::refuse_union_reads`]); one class refuses the
+/// unsupported cursors of [`super::model_query::refuse_unsupported_cursor`].
+fn refuse_before_empty_model_answer(
+    classes: &super::model_query::QueryClasses,
+    query_input: &super::model_query::ModelQueryInput,
+) -> Result<(), deno_core::anyhow::Error> {
+    match classes {
+        super::model_query::QueryClasses::Union(_) => {
+            super::model_query::refuse_union_reads(query_input)
+        }
+        super::model_query::QueryClasses::One(_) => {
+            super::model_query::refuse_unsupported_cursor(query_input).map(|_| ())
+        }
+    }
+}
 
 pub(crate) fn is_sparql_query(query: &str) -> bool {
     let trimmed = query.trim();
@@ -194,7 +239,7 @@ pub(crate) fn is_sparql_query(query: &str) -> bool {
 }
 
 #[cfg(test)]
-mod inbound_touches_shacl_tests {
+mod touches_shape_tests {
     //! Regression guard for the shape-cache invalidation predicate. If
     //! either the positive OR the negative set drifts, `diff_from_link_language`
     //! either misses SHACL updates (stale cache) or thrashes the cache
@@ -225,6 +270,15 @@ mod inbound_touches_shacl_tests {
         }
     }
 
+    fn diff_touches_shape(diff: &DecoratedPerspectiveDiff) -> bool {
+        touches_shape(
+            diff.additions
+                .iter()
+                .chain(diff.removals.iter())
+                .map(|l| &l.data),
+        )
+    }
+
     fn diff(additions: Vec<DecoratedLinkExpression>) -> DecoratedPerspectiveDiff {
         DecoratedPerspectiveDiff {
             additions,
@@ -236,12 +290,12 @@ mod inbound_touches_shacl_tests {
     /// own; the cached abstract index must still be dropped (#1435).
     #[test]
     fn abstract_marker_and_alias_count_as_shacl() {
-        assert!(inbound_touches_shacl(&diff(vec![link(
+        assert!(diff_touches_shape(&diff(vec![link(
             "ns://TextContentShape",
             crate::perspectives::shacl_parser::ABSTRACT_PREDICATE,
             "literal:true",
         )])));
-        assert!(inbound_touches_shacl(&diff(vec![link(
+        assert!(diff_touches_shape(&diff(vec![link(
             "ns://Message.body",
             crate::perspectives::shacl_parser::ALIAS_PREDICATE,
             "literal:string:%7B%7D",
@@ -250,7 +304,7 @@ mod inbound_touches_shacl_tests {
 
     #[test]
     fn class_shape_assignment_triggers_invalidation() {
-        assert!(inbound_touches_shacl(&diff(vec![link(
+        assert!(diff_touches_shape(&diff(vec![link(
             "ad4m://InterpretationRun",
             "ad4m://shape",
             "ad4m://InterpretationRunShape",
@@ -266,7 +320,7 @@ mod inbound_touches_shacl_tests {
             "ad4m://has_shacl",
         ] {
             assert!(
-                !inbound_touches_shacl(&diff(vec![link(
+                !diff_touches_shape(&diff(vec![link(
                     "ad4m://self",
                     predicate,
                     "literal:string:Recipe"
@@ -278,7 +332,7 @@ mod inbound_touches_shacl_tests {
 
     #[test]
     fn class_marker_rdf_type_triggers_invalidation() {
-        assert!(inbound_touches_shacl(&diff(vec![link(
+        assert!(diff_touches_shape(&diff(vec![link(
             "ad4m://InterpretationRun",
             "rdf://type",
             "ad4m://SubjectClass",
@@ -290,7 +344,7 @@ mod inbound_touches_shacl_tests {
         // A normal application instance's rdf://type link (e.g. a Flux
         // message declaring its class) MUST NOT flush the cache — every
         // message send would churn it.
-        assert!(!inbound_touches_shacl(&diff(vec![link(
+        assert!(!diff_touches_shape(&diff(vec![link(
             "flux://message/abc",
             "rdf://type",
             "ns://Message",
@@ -306,7 +360,7 @@ mod inbound_touches_shacl_tests {
             "sh://minCount",
         ] {
             assert!(
-                inbound_touches_shacl(&diff(vec![link(
+                diff_touches_shape(&diff(vec![link(
                     "ad4m://SomeShape.prop",
                     predicate,
                     "xsd:string"
@@ -319,7 +373,7 @@ mod inbound_touches_shacl_tests {
     #[test]
     fn plain_data_link_does_not_invalidate() {
         // Application data — the common case, must not touch the cache.
-        assert!(!inbound_touches_shacl(&diff(vec![link(
+        assert!(!diff_touches_shape(&diff(vec![link(
             "msg://hello",
             "ns://body",
             "literal:string:hi",
@@ -327,12 +381,13 @@ mod inbound_touches_shacl_tests {
     }
 
     #[test]
-    fn ad4m_predicates_that_also_ride_application_data_do_not_invalidate() {
+    fn own_link_predicates_invalidate_on_any_node() {
         // `resolveLanguage`, `getter`, `interpretation_hint`, `identity`
-        // appear on live property URIs on real instances (a @Property
-        // decorator writes them per-instance). They must NOT invalidate
-        // the class-shape cache — the check keys off the SHACL writer's
-        // structural triples only.
+        // are own-link predicates of a property shape. The check cannot
+        // tell which node a diff's link sits on, so it clears the cache on
+        // any node: an over-clear only costs a refill, and a missed
+        // own-link change would leave the registry answering a stale
+        // `unchanged`.
         for predicate in [
             "ad4m://resolveLanguage",
             "ad4m://getter",
@@ -341,12 +396,12 @@ mod inbound_touches_shacl_tests {
             "ad4m://transform",
         ] {
             assert!(
-                !inbound_touches_shacl(&diff(vec![link(
+                diff_touches_shape(&diff(vec![link(
                     "flux://message/abc.body",
                     predicate,
                     "some-value"
                 )])),
-                "predicate `{predicate}` should NOT invalidate on plain instance data"
+                "predicate `{predicate}` is in the own-link vocabulary, so it invalidates"
             );
         }
     }
@@ -359,12 +414,12 @@ mod inbound_touches_shacl_tests {
             "ad4m://shape",
             "ad4m://oldShape",
         ));
-        assert!(inbound_touches_shacl(&diff));
+        assert!(diff_touches_shape(&diff));
     }
 
     #[test]
     fn empty_diff_does_not_invalidate() {
-        assert!(!inbound_touches_shacl(&DecoratedPerspectiveDiff::default()));
+        assert!(!diff_touches_shape(&DecoratedPerspectiveDiff::default()));
     }
 }
 
@@ -487,6 +542,14 @@ impl SubscribedQuery {
 /// A batch with its creation timestamp, for timeout-based cleanup.
 struct TimestampedBatch {
     diff: PerspectiveDiff,
+    /// `(old, new)` pairs staged by `update_link`. Each half also sits in
+    /// `diff`, so batch-aware reads see it; `commit_batch` publishes a pair
+    /// whose halves are both still there as one update.
+    updates: Vec<(LinkExpression, LinkExpression)>,
+    /// What the replacing commands of this batch (a single-valued setter, a collection setter,
+    /// a clear) read from the store, as they read it: [`Self::commit_batch_if`] can expect it
+    /// still to stand, an empty read included.
+    reads: Vec<ExpectedLinks>,
     created_at: Instant,
 }
 
@@ -587,6 +650,10 @@ impl LoopWakes {
 /// yet fetchable). A new link language on the handle retries at once.
 const LINK_LANGUAGE_RETRY_MIN: Duration = Duration::from_millis(500);
 const LINK_LANGUAGE_RETRY_MAX: Duration = Duration::from_secs(30);
+/// How long `online_agents` waits on the link language's roster call before
+/// answering the locally known users instead: the language runtime serves
+/// one call at a time, and a stalled call must not stall the roster.
+const ONLINE_AGENTS_LANGUAGE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a notification check waits after the first changed link, so a
 /// burst of links is checked once.
 const NOTIFICATION_DEBOUNCE: Duration = Duration::from_millis(100);
@@ -594,10 +661,15 @@ const NOTIFICATION_DEBOUNCE: Duration = Duration::from_millis(100);
 /// notification's query.
 const NOTIFICATION_MIN_SPACING: Duration = Duration::from_secs(1);
 
+/// See `PerspectiveInstance::mutate_gap_hook`.
+#[cfg(test)]
+pub(crate) type MutateGapHook =
+    Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
+
 #[derive(Clone)]
 pub struct PerspectiveInstance {
-    pub persisted: Arc<Mutex<PerspectiveHandle>>,
-    /// Cached UUID — never changes after construction, avoids locking `persisted`.
+    pub persisted: Arc<PersistedHandle>,
+    /// Cached UUID — never changes after construction, avoids loading `persisted`.
     pub uuid: String,
 
     pub created_from_join: bool,
@@ -618,6 +690,10 @@ pub struct PerspectiveInstance {
     local_agents_mutex: Arc<Mutex<()>>,
     prolog_update_mutex: Arc<RwLock<()>>,
     link_language: Arc<RwLock<Option<Language>>>,
+    /// Remote telepresence broadcasts waiting on the link language, drained
+    /// one at a time by a background task so `send_broadcast` never waits on
+    /// the language's serial queue (see `language_broadcasts`).
+    language_broadcasts: Arc<std::sync::Mutex<language_broadcasts::BroadcastQueue>>,
     /// Wakes the background loops that wait on state changes instead of a
     /// timer: `ensure_link_language` when the handle's link language changes
     /// (a publish sets `neighbourhood`), `nh_sync_loop` once it attaches,
@@ -639,6 +715,8 @@ pub struct PerspectiveInstance {
     /// of every diff committed after it.
     commit_order: Arc<Mutex<()>>,
     subscribed_queries: Arc<Mutex<HashMap<String, SubscribedQuery>>>,
+    /// Model query runs in flight, shared by identical calls (see `runner.rs`).
+    runs: runner::Runs,
     batch_store: Arc<RwLock<HashMap<String, TimestampedBatch>>>,
     // Fallback sync tracking for ensure_public_links_are_shared
     last_successful_fallback_sync: Arc<Mutex<Option<tokio::time::Instant>>>,
@@ -674,6 +752,9 @@ pub struct PerspectiveInstance {
     /// `propose`, the engine's mint-and-sweep, the sync-triggered sweep),
     /// never inside `run_flow_consensus_pass`, which those nest.
     pub(crate) flow_pass_lock: Arc<Mutex<()>>,
+    /// Resource counters of this perspective (`GET /metrics`). They go with the instance:
+    /// a removed perspective leaves the output.
+    pub metrics: Arc<crate::metrics::PerspectiveCounters>,
     /// Test-only fault injection for [`Self::add_link_expression`] (#981).
     /// Compiled out entirely in non-test builds — see [`Self::fail_next_add_link`].
     /// `0` means the *next* call returns an error instead of writing, then
@@ -690,6 +771,17 @@ pub struct PerspectiveInstance {
     /// concurrent local write in that gap deterministically (#1146).
     #[cfg(test)]
     pub(crate) ingest_gap_hook: Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    /// Test-only hook run once by `perspective.mutate` after the first op of a call, so a test
+    /// can land a commit or a raw write on the caller's batch while the call is in flight.
+    #[cfg(test)]
+    pub(crate) mutate_gap_hook: Arc<std::sync::Mutex<Option<MutateGapHook>>>,
+    /// Test-only hook run once by a validated write after it read the committed links its
+    /// decision rests on (a create's existence links, a removal's remaining members) and before
+    /// it decides, so a test can land a competing write between the two.
+    /// A write that decided from a second read would see it; one that decides from the read it
+    /// recorded does not.
+    #[cfg(test)]
+    pub(crate) read_gap_hook: Arc<std::sync::Mutex<Option<MutateGapHook>>>,
     /// Test-only: makes the next [`Self::commit_batch`] fail, dropping the
     /// batch as a real failure does. Compiled out in non-test builds — see
     /// [`Self::fail_next_commit_batch`].
@@ -788,7 +880,7 @@ impl PerspectiveInstance {
         });
 
         PerspectiveInstance {
-            persisted: Arc::new(Mutex::new(handle.clone())),
+            persisted: Arc::new(PersistedHandle::new(handle.clone())),
             uuid: handle.uuid.clone(),
 
             created_from_join: created_from_join.unwrap_or(false),
@@ -800,6 +892,7 @@ impl PerspectiveInstance {
             local_agents_mutex: Arc::new(Mutex::new(())),
             prolog_update_mutex: Arc::new(RwLock::new(())),
             link_language: Arc::new(RwLock::new(None)),
+            language_broadcasts: Arc::new(std::sync::Mutex::new(Default::default())),
             wakes: Arc::new(LoopWakes::default()),
             trigger_notification_check: Arc::new(AtomicBool::new(false)),
             trigger_subscription_check: Arc::new(AtomicBool::new(false)),
@@ -809,6 +902,7 @@ impl PerspectiveInstance {
             immediate_commits_remaining: Arc::new(Mutex::new(IMMEDIATE_COMMITS_COUNT)),
             commit_order: Arc::new(Mutex::new(())),
             subscribed_queries: Arc::new(Mutex::new(HashMap::new())),
+            runs: runner::Runs::default(),
             batch_store: Arc::new(RwLock::new(HashMap::new())),
             last_successful_fallback_sync: Arc::new(Mutex::new(None)),
             fallback_sync_interval: Arc::new(Mutex::new(Duration::from_secs(30))),
@@ -822,10 +916,15 @@ impl PerspectiveInstance {
             abstract_cache: Arc::new(std::sync::RwLock::new(Default::default())),
             flow_pass_queue: Arc::new(std::sync::Mutex::new(Default::default())),
             flow_pass_lock: Arc::new(Mutex::new(())),
+            metrics: Arc::new(Default::default()),
             #[cfg(test)]
             fail_add_link_after: Arc::new(AtomicI64::new(-1)),
             #[cfg(test)]
             ingest_gap_hook: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            mutate_gap_hook: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            read_gap_hook: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             fail_next_commit: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -878,8 +977,11 @@ impl PerspectiveInstance {
     /// Local-only perspectives (no link language) behave identically
     /// to `get_shape` — a missing class there is a genuine
     /// caller bug, not a sync race, so we surface the error immediately.
+    ///
+    /// The wait ends with `stop`, returning its error.
     pub async fn get_shape_or_wait(
         &self,
+        stop: &EvalStop,
         class_name: &str,
         budget: Duration,
     ) -> Result<Arc<ModelShape>, AnyError> {
@@ -908,7 +1010,10 @@ impl PerspectiveInstance {
                 });
             }
             // Never sleep past the deadline: the caller's budget is shared.
-            sleep(poll.min(deadline - now)).await;
+            tokio::select! {
+                _ = sleep(poll.min(deadline - now)) => {}
+                err = runner::stopped(stop) => return Err(err),
+            }
             if let Ok(shape) = self.get_shape(class_name) {
                 return Ok(shape);
             }
@@ -1096,6 +1201,7 @@ impl PerspectiveInstance {
     pub async fn teardown_background_tasks(&self) {
         self.is_teardown.store(true, Ordering::Release);
         self.wakes.all();
+        self.language_broadcasts.lock().unwrap().abort();
     }
 
     /// Return diagnostic stats for this perspective's memory-relevant data structures.
@@ -1119,7 +1225,7 @@ impl PerspectiveInstance {
             (count, links)
         };
         let quad_count = self.sparql_store.quad_count();
-        let name = self.persisted.lock().await.name.clone().unwrap_or_default();
+        let name = self.persisted.load().name.clone().unwrap_or_default();
 
         PerspectiveMemoryStats {
             uuid: self.uuid.clone(),
@@ -1154,12 +1260,7 @@ impl PerspectiveInstance {
             (count, links)
         };
         let quad_count = self.sparql_store.quad_count();
-        let name = self
-            .persisted
-            .blocking_lock()
-            .name
-            .clone()
-            .unwrap_or_default();
+        let name = self.persisted.load().name.clone().unwrap_or_default();
 
         PerspectiveMemoryStats {
             uuid: self.uuid.clone(),
@@ -1208,7 +1309,7 @@ impl PerspectiveInstance {
         // One immediate check after an install that worked, rather than a wait.
         let mut just_installed = false;
         while !self.is_teardown.load(Ordering::Acquire) {
-            let Some(nh) = self.persisted.lock().await.neighbourhood.clone() else {
+            let Some(nh) = self.persisted.load().neighbourhood.clone() else {
                 self.wakes.link_language.notified().await;
                 continue;
             };
@@ -1288,14 +1389,15 @@ impl PerspectiveInstance {
         self.register_local_agents(&mut language, registered.as_deref())
             .await;
         // Cache language→perspective mapping for fast signal routing
-        {
-            let handle = self.persisted.lock().await;
-            crate::perspectives::register_link_language_perspective(
-                nh.data.link_language.clone(),
-                handle.clone(),
-            );
-        }
-        if self.persisted.lock().await.state == PerspectiveState::NeighbourhoodCreationInitiated {
+        self.persisted
+            .update(|handle| {
+                crate::perspectives::register_link_language_perspective(
+                    nh.data.link_language.clone(),
+                    handle.clone(),
+                );
+            })
+            .await;
+        if self.persisted.load().state == PerspectiveState::NeighbourhoodCreationInitiated {
             self.share_links_after_publish().await;
         }
         self.update_perspective_state_log_error(
@@ -1431,7 +1533,9 @@ impl PerspectiveInstance {
             .unwrap_or(false)
     }
 
-    async fn has_link_language(&self) -> bool {
+    /// Whether the link language is attached to this perspective. A
+    /// neighbourhood without one has no remote members to check.
+    pub(crate) async fn has_link_language(&self) -> bool {
         let link_language_guard = self.link_language.read().await;
         link_language_guard.is_some()
     }
@@ -1708,14 +1812,14 @@ impl PerspectiveInstance {
                 );
             }
 
-            //crate::db_backend::db_backend().add_many_links(&self.persisted.lock().await.uuid, &remote_links).unwrap(); // Assuming add_many_links takes a reference to a Vec<LinkExpression> and returns Result<(), AnyError>
+            //crate::db_backend::db_backend().add_many_links(&self.persisted.load().uuid, &remote_links).unwrap(); // Assuming add_many_links takes a reference to a Vec<LinkExpression> and returns Result<(), AnyError>
             return true;
         }
         false
     }
 
     pub async fn update_perspective_state(&self, state: PerspectiveState) -> Result<(), AnyError> {
-        if self.persisted.lock().await.state != state {
+        if self.persisted.load().state != state {
             let handle = update_perspective_with(&self.uuid, |h| h.state = state.clone())
                 .await
                 .map_err(|e| anyhow!(e))?;
@@ -1748,7 +1852,7 @@ impl PerspectiveInstance {
     }
 
     pub async fn commit(&self, diff: &PerspectiveDiff) -> Result<(), AnyError> {
-        let handle = self.persisted.lock().await.clone();
+        let handle = self.persisted.snapshot();
         if handle.neighbourhood.is_none() {
             log::debug!("commit({}): skipping — no neighbourhood", handle.uuid);
             return Ok(());
@@ -1869,7 +1973,7 @@ impl PerspectiveInstance {
         tokio::spawn(async move {
             if let Err(e) = self_clone.commit(&diff_clone).await {
                 log::error!("PerspectiveInstance::commit() returned error: {:?}\nStoring in pending diffs for later", e);
-                let handle_clone = self_clone.persisted.lock().await.clone();
+                let handle_clone = self_clone.persisted.snapshot();
                 crate::db_backend::db_backend().add_pending_diff(&handle_clone.uuid, &diff_clone).expect("Couldn't write pending diff. DB should be initialized and usable at this point");
             }
         });
@@ -1949,6 +2053,14 @@ impl PerspectiveInstance {
         // tombstones did folded in.
         let (applied, effects) = self.persist_remote_diff(store_diff)?;
         drop(signers);
+        // Synced links count like a local write, for no caller: the
+        // perspective's added/removed counters, no user's
+        // (`metrics::record_link_writes`).
+        crate::metrics::record_link_writes(
+            &self.metrics,
+            applied.additions.len(),
+            applied.removals.len() + effects.retracted.len(),
+        );
         let mut decorated_diff = DecoratedPerspectiveDiff {
             additions: applied
                 .additions
@@ -1963,16 +2075,8 @@ impl PerspectiveInstance {
         };
         effects.fold_into(&mut decorated_diff);
 
-        // If any of the inbound links change a class's SHACL definition,
-        // drop that entry from the in-memory shape cache so the next
-        // `model_query` re-parses fresh state from the SPARQL store.
-        // Without this, a locally cached shape can shadow updates the
-        // remote registered (rename, added property, etc.); with it, a
-        // peer that has never registered a class locally still picks up
-        // the class the moment its SHACL arrives.
-        if inbound_touches_shacl(&decorated_diff) {
-            self.clear_shape_cache();
-        }
+        // A class's SHACL arriving here has already dropped the cached
+        // shapes: `persist_remote_diff` does it with the store write.
 
         // Queue the Prolog fact update and the notification + live-query checks
         self.update_prolog_engines(decorated_diff.clone()).await;
@@ -1994,7 +2098,7 @@ impl PerspectiveInstance {
         recipient_did: Option<String>,
     ) {
         signal.verify_signatures();
-        let handle = self.persisted.lock().await.clone();
+        let handle = self.persisted.snapshot();
 
         log::debug!("telepresence_signal_from_link_language: perspective={}, recipient_did={:?}, signal_author={}",
             handle.uuid, recipient_did, signal.author);
@@ -2045,7 +2149,7 @@ impl PerspectiveInstance {
                 .ok_or(anyhow!("Batch not found"))?;
             let diff = &mut batch.diff;
 
-            let _handle = self.persisted.lock().await.clone();
+            let _handle = self.persisted.snapshot();
 
             // Query SPARQL store
             let decorated_link = self
@@ -2067,7 +2171,7 @@ impl PerspectiveInstance {
             diff.removals.push(link_from_db.clone());
             Ok(DecoratedLinkExpression::from((link_from_db, status)))
         } else {
-            let _handle = self.persisted.lock().await.clone();
+            let _handle = self.persisted.snapshot();
 
             // Query SPARQL store
             if let Some(decorated_link) = self.sparql_store.get_link(
@@ -2112,22 +2216,14 @@ impl PerspectiveInstance {
         // change to a flow definition queues the re-derivation that a synced
         // one gets from `diff_from_link_language`. A no-op for anything else.
         self.schedule_flow_pass_on_definition_change(decorated_diff);
-        // A class's SHACL written or removed by any path — `register_shapes`, a raw
-        // link write, a wipe — can change which classes are abstract, their
-        // aliases, which classes an abstract class reads (#1435) and which
-        // class a bare name reads (the least IRI of that name), so any such
-        // write drops every cached shape and what is derived from them.
-        if inbound_touches_shacl(decorated_diff) {
-            self.clear_shape_cache();
-        }
         // A `FlowInstance` minted by an agent this executor acts for gets its
         // bookkeeping row now, before any pass can treat it as a catch-up
         // (#1424). Awaited, not spawned: a client's `start` is followed at
         // once by a propose whose pass must see the row.
         self.seed_minted_flow_instances(decorated_diff).await;
 
-        // Only the recipients come from the handle; the lock is released before publishing.
-        let owners = super::event_recipients(&*self.persisted.lock().await);
+        // Take one snapshot of the recipients before publishing.
+        let owners = super::event_recipients(&self.persisted.snapshot());
 
         // One event per link, to all of the owners.
         let changes = [
@@ -2142,6 +2238,37 @@ impl PerspectiveInstance {
                 };
                 super::publish_to_owners(topic, owners.clone(), payload);
             }
+        }
+    }
+
+    /// Publish one `link-updated` event, to all of the perspective's
+    /// `event_recipients`, for each `(old, new)` pair, and queue the
+    /// flow-definition sweep that `pubsub_publish_diff` queues for other
+    /// writes (once for the whole set).
+    async fn publish_link_updates(
+        &self,
+        updates: &[(DecoratedLinkExpression, DecoratedLinkExpression)],
+    ) {
+        if updates.is_empty() {
+            return;
+        }
+        let (olds, news): (Vec<_>, Vec<_>) = updates.iter().cloned().unzip();
+        self.schedule_flow_pass_on_definition_change(&DecoratedPerspectiveDiff::from(news, olds));
+
+        // Take one snapshot of the recipients before publishing.
+        let owners = super::event_recipients(&self.persisted.snapshot());
+
+        // One event per update, to all of the owners.
+        for (old_link, new_link) in updates {
+            super::publish_to_owners(
+                Topic::LinkUpdated,
+                owners.clone(),
+                PerspectiveLinkUpdatedEvent {
+                    perspective_uuid: self.uuid.clone(),
+                    old_link: old_link.clone(),
+                    new_link: new_link.clone(),
+                },
+            );
         }
     }
 
@@ -2314,7 +2441,7 @@ impl PerspectiveInstance {
                 self.stored_judgements(decorated_perspective_diff.additions);
             let decorated_link_expressions = self.stored_judgements(decorated_link_expressions);
 
-            self.spawn_prolog_facts_update(decorated_perspective_diff.clone(), None);
+            self.record_write(decorated_perspective_diff.clone(), None);
             self.pubsub_publish_diff(&decorated_perspective_diff).await;
 
             if status == LinkStatus::Shared {
@@ -2434,7 +2561,7 @@ impl PerspectiveInstance {
         // The reply and the link-added event carry the judgement the store wrote.
         decorated_diff.additions = self.stored_judgements(decorated_diff.additions);
 
-        self.spawn_prolog_facts_update(decorated_diff.clone(), None);
+        self.record_write(decorated_diff.clone(), None);
         self.pubsub_publish_diff(&decorated_diff).await;
 
         let shared = |links: &[LinkExpression]| -> Vec<LinkExpression> {
@@ -2488,7 +2615,7 @@ impl PerspectiveInstance {
         if let Some(agent_did) = context.managed_did() {
             crate::billing::check_compute_credits(agent_did)?;
         }
-        let handle = self.persisted.lock().await.clone();
+        let handle = self.persisted.snapshot();
 
         // Query SPARQL store
         let decorated_link_option = self.sparql_store.get_link(
@@ -2525,28 +2652,25 @@ impl PerspectiveInstance {
         let new_link_expression =
             LinkExpression::from(create_signed_link(new_link.normalize(), context)?);
 
+        // Both links keep the stored status. The old one is the stored link:
+        // the caller's `old_link` may carry no status, which reads as Shared.
+        let mut stored_new = new_link_expression.clone();
+        stored_new.status = Some(link_status.clone());
+        let mut stored_old = link.clone();
+        stored_old.status = Some(link_status.clone());
+
         if let Some(batch_id) = batch_id {
             let mut batches = self.batch_store.write().await;
             let batch = batches
                 .get_mut(&batch_id)
                 .ok_or(anyhow!("Batch not found"))?;
-            let diff = &mut batch.diff;
 
-            // Queue the stored link with its stored status: the caller's
-            // `old_link` may carry none, which the commit reads as Shared.
-            let mut stored_old = link.clone();
-            stored_old.status = Some(link_status.clone());
-            diff.removals.push(stored_old);
-            let mut new_link_expr = new_link_expression.clone();
-            new_link_expr.status = Some(link_status.clone());
-            diff.additions.push(new_link_expr.clone());
+            batch.diff.removals.push(stored_old.clone());
+            batch.diff.additions.push(stored_new.clone());
+            batch.updates.push((stored_old, stored_new.clone()));
 
-            Ok(DecoratedLinkExpression::from((new_link_expr, link_status)))
+            Ok(DecoratedLinkExpression::from((stored_new, link_status)))
         } else {
-            let mut stored_new = new_link_expression.clone();
-            stored_new.status = Some(link_status.clone());
-            let mut stored_old = link.clone();
-            stored_old.status = Some(link_status.clone());
             let diff = PerspectiveDiff::from(vec![stored_new], vec![stored_old]);
             let decorated_new_link_expression =
                 DecoratedLinkExpression::from((new_link_expression.clone(), link_status.clone()));
@@ -2573,22 +2697,13 @@ impl PerspectiveInstance {
                 .unwrap_or(decorated_new_link_expression);
 
             // Queue the Prolog fact update and the notification + live-query checks
-            self.update_prolog_engines(decorated_diff.clone()).await;
+            self.update_prolog_engines(decorated_diff).await;
 
-            // An update publishes its own topic rather than going through
-            // `pubsub_publish_diff`, so it queues the definition sweep here.
-            self.schedule_flow_pass_on_definition_change(&decorated_diff);
-
-            // One event, to all of the owners.
-            super::publish_to_owners(
-                Topic::LinkUpdated,
-                super::event_recipients(&handle),
-                PerspectiveLinkUpdatedEvent {
-                    perspective_uuid: handle.uuid.clone(),
-                    old_link: decorated_old_link.clone(),
-                    new_link: decorated_new_link_expression.clone(),
-                },
-            );
+            self.publish_link_updates(&[(
+                decorated_old_link,
+                decorated_new_link_expression.clone(),
+            )])
+            .await;
 
             if link_status == LinkStatus::Shared {
                 self.spawn_commit_and_handle_error(&diff);
@@ -2615,7 +2730,7 @@ impl PerspectiveInstance {
         link_expressions: Vec<LinkExpression>,
         batch_id: Option<String>,
     ) -> Result<Vec<DecoratedLinkExpression>, AnyError> {
-        let _handle = self.persisted.lock().await.clone();
+        let _handle = self.persisted.snapshot();
 
         // Filter to only existing links and collect their statuses
         let mut existing_links = Vec::new();
@@ -2936,7 +3051,7 @@ impl PerspectiveInstance {
         // Get service reference and perspective data BEFORE acquiring write lock
         let service = get_prolog_service().await;
         let (uuid, owner_did, neighbourhood_author) = {
-            let persisted = self.persisted.lock().await;
+            let persisted = self.persisted.snapshot();
             let uuid = persisted.uuid.clone();
             let owner_did = persisted.get_primary_owner();
             let neighbourhood_author = persisted.neighbourhood.as_ref().map(|n| n.author.clone());
@@ -3191,7 +3306,7 @@ impl PerspectiveInstance {
     async fn update_prolog_engines(&self, diff: DecoratedPerspectiveDiff) {
         // Pooled-mode facts update, then notification and live-query checks
         // (spawned task)
-        self.spawn_prolog_facts_update(diff, None);
+        self.record_write(diff, None);
 
         // Mark query engine dirty for lazy update on next query
         self.mark_prolog_engine_dirty().await;
@@ -3208,7 +3323,7 @@ impl PerspectiveInstance {
 
         // Extract perspective metadata (same for Simple and SdnaOnly)
         let (perspective_uuid, neighbourhood_author) = {
-            let persisted_guard = self.persisted.lock().await;
+            let persisted_guard = self.persisted.snapshot();
             (
                 persisted_guard.uuid.clone(),
                 persisted_guard
@@ -3313,7 +3428,7 @@ impl PerspectiveInstance {
                 // In Simple mode, route to Simple engine which has SDNA facts
                 let service = get_prolog_service().await;
                 let (perspective_uuid, owner_did, neighbourhood_author) = {
-                    let persisted_guard = self.persisted.lock().await;
+                    let persisted_guard = self.persisted.snapshot();
                     let perspective_uuid = persisted_guard.uuid.clone();
                     let owner_did = persisted_guard.get_primary_owner();
                     let neighbourhood_author = persisted_guard
@@ -3342,7 +3457,7 @@ impl PerspectiveInstance {
                 // In SdnaOnly mode, route to Simple engine with only SDNA links
                 let service = get_prolog_service().await;
                 let (perspective_uuid, owner_did, neighbourhood_author) = {
-                    let persisted_guard = self.persisted.lock().await;
+                    let persisted_guard = self.persisted.snapshot();
                     let perspective_uuid = persisted_guard.uuid.clone();
                     let owner_did = persisted_guard.get_primary_owner();
                     let neighbourhood_author = persisted_guard
@@ -3401,7 +3516,7 @@ impl PerspectiveInstance {
                 // IMPORTANT: Use context user's DID as owner_did so their SDNA links are included
                 let service = get_prolog_service().await;
                 let (perspective_uuid, neighbourhood_author) = {
-                    let persisted_guard = self.persisted.lock().await;
+                    let persisted_guard = self.persisted.snapshot();
                     let perspective_uuid = persisted_guard.uuid.clone();
                     let neighbourhood_author = persisted_guard
                         .neighbourhood
@@ -3439,7 +3554,7 @@ impl PerspectiveInstance {
                 // IMPORTANT: Use context user's DID as owner_did so their SDNA links are included
                 let service = get_prolog_service().await;
                 let (perspective_uuid, neighbourhood_author) = {
-                    let persisted_guard = self.persisted.lock().await;
+                    let persisted_guard = self.persisted.snapshot();
                     let perspective_uuid = persisted_guard.uuid.clone();
                     let neighbourhood_author = persisted_guard
                         .neighbourhood
@@ -3506,7 +3621,7 @@ impl PerspectiveInstance {
         }
 
         let (perspective_uuid, neighbourhood_author) = {
-            let persisted_guard = self.persisted.lock().await;
+            let persisted_guard = self.persisted.snapshot();
             let neighbourhood_author = persisted_guard
                 .neighbourhood
                 .as_ref()
@@ -3793,7 +3908,8 @@ impl PerspectiveInstance {
     }
 
     /// Write the ordering entries that turn the collection's current order into
-    /// the desired one.
+    /// the desired one. With `appended`, `desired` only names the members to put after the
+    /// current order.
     ///
     /// Additive only: entries are never removed, and a removal writes nothing at
     /// all — dropping the data link is the whole deletion, because the ordering
@@ -3805,6 +3921,7 @@ impl PerspectiveInstance {
         predicate: &str,
         current_members: &[(String, String)],
         desired: &[String],
+        appended: bool,
         status: LinkStatus,
         batch_id: Option<String>,
         context: &AgentContext,
@@ -3863,6 +3980,20 @@ impl PerspectiveInstance {
             // that was unordered until its SHACL said otherwise.
             strategy.generate_full(desired, predicate, &agent_did, now_ms)
         } else {
+            // An append keeps the order the entries give the members now (not the order the
+            // links were listed in) and puts the members that are new after it.
+            let appended_order: Vec<String>;
+            let desired = if appended {
+                appended_order = order_appended::appended_order(
+                    strategy.as_ref(),
+                    current_members,
+                    &current_entries,
+                    desired,
+                );
+                appended_order.as_slice()
+            } else {
+                desired
+            };
             strategy
                 .diff(
                     &current_entries,
@@ -3918,21 +4049,8 @@ impl PerspectiveInstance {
         class_name: &str,
         query_json: &str,
     ) -> Result<String, deno_core::anyhow::Error> {
-        self.model_query_stopped(&EvalStop::none(), class_name, query_json)
-            .await
-    }
-
-    /// [`Self::model_query`] under `stop`: every evaluation the query makes
-    /// ends when the call's gate fires, reporting why.
-    pub async fn model_query_stopped(
-        &self,
-        stop: &EvalStop,
-        class_name: &str,
-        query_json: &str,
-    ) -> Result<String, deno_core::anyhow::Error> {
         let classes = super::model_query::QueryClasses::One(class_name.to_string());
-        self.model_query_classes_within(stop, &classes, query_json, MODEL_QUERY_SHAPE_WAIT)
-            .await
+        self.model_query_classes(&classes, query_json).await
     }
 
     /// [`Self::model_query`] over one class or a union of classes (#1238).
@@ -3941,24 +4059,19 @@ impl PerspectiveInstance {
         classes: &super::model_query::QueryClasses,
         query_json: &str,
     ) -> Result<String, deno_core::anyhow::Error> {
-        self.model_query_classes_within(
-            &EvalStop::none(),
-            classes,
-            query_json,
-            MODEL_QUERY_SHAPE_WAIT,
-        )
-        .await
+        self.model_query_classes_stopped(&EvalStop::none(), classes, query_json)
+            .await
     }
 
-    /// [`Self::model_query_classes`] under `stop` — every evaluation the
-    /// query makes ends when the call's gate fires.
+    /// [`Self::model_query_classes`] under `stop`: `stop` ends this call's
+    /// wait; the run itself is the runner's (see `runner.rs`).
     pub async fn model_query_classes_stopped(
         &self,
         stop: &EvalStop,
         classes: &super::model_query::QueryClasses,
         query_json: &str,
     ) -> Result<String, deno_core::anyhow::Error> {
-        self.model_query_classes_within(stop, classes, query_json, MODEL_QUERY_SHAPE_WAIT)
+        self.run_model_query(stop, classes, query_json, MODEL_QUERY_SHAPE_WAIT)
             .await
     }
 
@@ -3972,7 +4085,7 @@ impl PerspectiveInstance {
         shape_wait: Duration,
     ) -> Result<String, deno_core::anyhow::Error> {
         let classes = super::model_query::QueryClasses::One(class_name.to_string());
-        self.model_query_classes_within(&EvalStop::none(), &classes, query_json, shape_wait)
+        self.run_model_query(&EvalStop::none(), &classes, query_json, shape_wait)
             .await
     }
 
@@ -3988,6 +4101,16 @@ impl PerspectiveInstance {
     ) -> Result<String, deno_core::anyhow::Error> {
         let mut query_input: super::model_query::ModelQueryInput = serde_json::from_str(query_json)
             .map_err(|e| deno_core::anyhow::anyhow!("Failed to parse model query: {}", e))?;
+
+        // A malformed `after` fails the same way however the query would have
+        // been answered: the empty results below (a hard-wired class nothing
+        // wrote yet, a producedByFlow filter nothing passes) must not take an
+        // unparseable cursor for a last page.
+        if let Some(after) = query_input.after.as_deref() {
+            if !after.is_empty() {
+                super::model_query::KeysetCursor::decode(after)?;
+            }
+        }
 
         // `where.producedByFlow` is resolved here, not in the pipeline: it
         // needs the perspective (receipts, flow catalogue) and signature
@@ -4028,9 +4151,14 @@ impl PerspectiveInstance {
             one => one.clone(),
         };
         if unstored_hardwired.iter().all(|u| *u) {
+            // The empty answer still fails what the query would be refused
+            // for without a shape: a union's `after` rules, or one class's
+            // unsupported cursor.
+            refuse_before_empty_model_answer(classes, &query_input)?;
             return serde_json::to_string(&super::model_query::ModelQueryResult {
                 instances: vec![],
                 total_count: query_input.count.unwrap_or(false).then_some(0),
+                next_cursor: None,
             })
             .map_err(|e| {
                 deno_core::anyhow::anyhow!("Failed to serialize model query result: {}", e)
@@ -4042,7 +4170,7 @@ impl PerspectiveInstance {
                 continue;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
-            self.get_shape_or_wait(class_name, remaining).await?;
+            self.get_shape_or_wait(stop, class_name, remaining).await?;
         }
         // An abstract class (#1435) reads the concrete classes that have its
         // names, each through its view; none of them is an empty result.
@@ -4054,10 +4182,15 @@ impl PerspectiveInstance {
             .await?;
         let named = classes;
         let classes = &targets.classes;
+        // The early answers below — no class resolved, a `producedByFlow`
+        // filter nothing passes — skip the pipeline, so they make its
+        // shape-free refusals themselves, the same way.
+        refuse_before_empty_model_answer(classes, &query_input)?;
         if classes.names().is_empty() {
             return serde_json::to_string(&super::model_query::ModelQueryResult {
                 instances: vec![],
                 total_count: query_input.count.unwrap_or(false).then_some(0),
+                next_cursor: None,
             })
             .map_err(|e| {
                 deno_core::anyhow::anyhow!("Failed to serialize model query result: {}", e)
@@ -4075,8 +4208,16 @@ impl PerspectiveInstance {
         let resolver = self.shape_resolver();
 
         if let Some(filter) = produced_by_flow {
-            let valid = super::flow_instance::produced::flow_valid_outputs(
+            // Inside this run's slot and under its stop: see `runner::InRun`.
+            let outputs = runner::InRun {
+                perspective: self,
+                stop,
+                shape_wait,
+            };
+            let valid = super::flow_instance::produced::flow_valid_outputs_reading(
+                stop,
                 self,
+                &outputs,
                 &filter.flow,
                 filter.state.as_deref(),
             )
@@ -4109,6 +4250,7 @@ impl PerspectiveInstance {
                 return serde_json::to_string(&super::model_query::ModelQueryResult {
                     instances: vec![],
                     total_count: query_input.count.unwrap_or(false).then_some(0),
+                    next_cursor: None,
                 })
                 .map_err(|e| {
                     deno_core::anyhow::anyhow!("Failed to serialize model query result: {}", e)
@@ -4166,7 +4308,7 @@ impl PerspectiveInstance {
                 return Err(err);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
-            self.get_shape_or_wait(&missing.class_name, remaining)
+            self.get_shape_or_wait(stop, &missing.class_name, remaining)
                 .await?;
         };
         let mut result = result;
@@ -4269,8 +4411,29 @@ impl PerspectiveInstance {
         // One store transaction for the whole diff, so a batch lands as one
         // write. On failure nothing was written; fall back to one link at a
         // time.
+        //
+        // A class's SHACL written or removed by any path (`register_shapes`, a raw
+        // link write, a sync, an import) can change which classes are abstract,
+        // their aliases, which classes an abstract class reads (#1435) and which
+        // class a bare name reads (the least IRI of that name). So a write that
+        // touches a shape own link drops every cached shape and what is derived
+        // from them, here, right after the store write and before any await: a
+        // caller cancelled later cannot leave the write committed and the cache
+        // stale.
+        let touches = touches_shape(
+            removals
+                .iter()
+                .chain(additions.iter())
+                .map(|link| &link.data),
+        );
         match self.sparql_store.apply_diff(&removals, &additions, own) {
-            Ok(()) => return Ok(effects),
+            Ok(()) => {
+                if touches {
+                    self.clear_shape_cache();
+                }
+                crate::metrics::record_link_writes(&self.metrics, additions.len(), removals.len());
+                return Ok(effects);
+            }
             Err(e) => log::warn!(
                 "Failed to apply link diff to SPARQL store in one transaction, \
                  writing links one by one: {:?}",
@@ -4279,22 +4442,30 @@ impl PerspectiveInstance {
         }
 
         // Removals first
+        let mut removed = 0;
         for removal in &removals {
-            if let Err(e) = self.sparql_store.remove_link(removal) {
-                log::warn!("Failed to remove link from SPARQL store: {:?}", e);
+            match self.sparql_store.remove_link(removal) {
+                Ok(_) => removed += 1,
+                Err(e) => log::warn!("Failed to remove link from SPARQL store: {:?}", e),
             }
         }
         // Additions after
+        let mut added = 0;
         for addition in &additions {
             let write = if own {
                 self.sparql_store.add_link(addition)
             } else {
                 self.sparql_store.add_link_supplied(addition)
             };
-            if let Err(e) = write {
-                log::warn!("Failed to add link to SPARQL store: {:?}", e);
+            match write {
+                Ok(_) => added += 1,
+                Err(e) => log::warn!("Failed to add link to SPARQL store: {:?}", e),
             }
         }
+        if touches {
+            self.clear_shape_cache();
+        }
+        crate::metrics::record_link_writes(&self.metrics, added, removed);
 
         // EXPERIMENT: removed per-write flush. The fix-branch added a flush
         // call here to reclaim memtable memory, but flushing on EVERY single
@@ -4420,7 +4591,7 @@ impl PerspectiveInstance {
         let diff = rewrite_diff(&rewrites);
         self.update_prolog_engines(diff.clone()).await;
         self.schedule_flow_consensus_pass(&diff);
-        let handle = self.persisted.lock().await.clone();
+        let handle = self.persisted.snapshot();
         let recipients = super::event_recipients(&handle);
         for (old_link, new_link) in rewrites {
             super::publish_to_owners(
@@ -4546,7 +4717,11 @@ impl PerspectiveInstance {
         }
     }
 
-    fn spawn_prolog_facts_update(
+    /// Record a write for the subscription and notification checks: queue a
+    /// notification check, note the diff's predicates and flag the subscription
+    /// check, then signal `completion_sender`. In Pooled Prolog mode it also
+    /// brings the engine's facts up to date first.
+    fn record_write(
         &self,
         diff: DecoratedPerspectiveDiff,
         completion_sender: Option<tokio::sync::oneshot::Sender<()>>,
@@ -4716,7 +4891,7 @@ impl PerspectiveInstance {
     ) -> Result<BTreeMap<Notification, Vec<serde_json::Value>>, AnyError> {
         let uuid = self.uuid.clone();
 
-        let handle = self.persisted.lock().await.clone();
+        let handle = self.persisted.snapshot();
         // No agent, no owner: nothing fires.
         let Some(main_agent_did) = AgentService::with_global_instance(|a| a.did.clone()) else {
             return Ok(BTreeMap::new());
@@ -4875,7 +5050,7 @@ impl PerspectiveInstance {
     async fn update_prolog_engine_facts(&self) -> Result<(), AnyError> {
         // Get all required data before making service calls
         let (uuid, owner_did) = {
-            let persisted_guard = self.persisted.lock().await;
+            let persisted_guard = self.persisted.snapshot();
             (
                 persisted_guard.uuid.clone(),
                 persisted_guard.get_primary_owner(),
@@ -4885,7 +5060,7 @@ impl PerspectiveInstance {
         let all_links = self.get_links(&LinkQuery::default()).await?;
 
         let neighbourhood_author = {
-            let persisted_guard = self.persisted.lock().await;
+            let persisted_guard = self.persisted.snapshot();
             persisted_guard
                 .neighbourhood
                 .as_ref()
@@ -4919,7 +5094,7 @@ impl PerspectiveInstance {
 
     async fn no_link_language_error(&self) -> AnyError {
         let (uuid, state) = {
-            let handle = self.persisted.lock().await;
+            let handle = self.persisted.snapshot();
             (handle.uuid.clone(), handle.state.clone())
         };
         anyhow!(
@@ -4938,7 +5113,7 @@ impl PerspectiveInstance {
         };
 
         // Add all perspective owners (which includes local managed users)
-        let handle = self.persisted.lock().await.clone();
+        let handle = self.persisted.snapshot();
         if let Some(owners) = &handle.owners {
             log::debug!("🔍 others() - Perspective owners: {:?}", owners);
 
@@ -4971,15 +5146,49 @@ impl PerspectiveInstance {
 
     pub async fn online_agents(&self) -> Result<Vec<OnlineAgent>, AnyError> {
         // Remote peers via the link language's telepresence adapter (when one is
-        // present — i.e. a real multi-executor neighbourhood).
+        // present — i.e. a real multi-executor neighbourhood). The language
+        // runtime serves one call at a time, so the call is time-boxed: a
+        // slow or stuck language call must not stall the roster. On timeout
+        // or error the answer is that error: the remote agents are unknown,
+        // and the co-located users alone would read as a roster without
+        // them (`MeshManager.setRoster` drops every peer it does not list).
         let link_language_clone = self.link_language.read().await.clone();
         let has_link_language = link_language_clone.is_some();
+        let remote = match link_language_clone {
+            Some(mut link_language) => {
+                match time::timeout(
+                    ONLINE_AGENTS_LANGUAGE_TIMEOUT,
+                    link_language.get_online_agents(),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(anyhow!(
+                        "get_online_agents did not answer within {:?}",
+                        ONLINE_AGENTS_LANGUAGE_TIMEOUT
+                    )),
+                }
+            }
+            None => Ok(Vec::new()),
+        };
         // A remote multi-user node publishes its agents' statuses as one bundle;
         // `unpack` turns it back into one verified entry per agent.
-        let mut agents: Vec<OnlineAgent> = if let Some(mut link_language) = link_language_clone {
-            hosted_status::unpack(link_language.get_online_agents().await?)
-        } else {
-            Vec::new()
+        let mut agents: Vec<OnlineAgent> = match remote {
+            Ok(remote_agents) => {
+                let agents = hosted_status::unpack(remote_agents);
+                if let Some(url) = self.persisted.load().shared_url.clone() {
+                    for agent in &agents {
+                        crate::sfu::config_store::saw_member(&url, &agent.did);
+                    }
+                }
+                agents
+            }
+            Err(e) => {
+                log::warn!(
+                    "online_agents: the link-language call failed or timed out ({e}); the roster is unknown"
+                );
+                return Err(e);
+            }
         };
 
         // Co-located multi-tenancy users: a neighbourhood's locally-managed
@@ -4989,7 +5198,7 @@ impl PerspectiveInstance {
         // the multi-tenancy (one executor) vs. multi-executor boundary. This is
         // the presence source the auto-processor's `elect_author` reads. Their
         // status is the one each set here (see `hosted_status`), or empty.
-        let handle = self.persisted.lock().await.clone();
+        let handle = self.persisted.snapshot();
         if let Some(neighbourhood) = &handle.shared_url {
             let owners: Vec<String> = handle.owners.clone().unwrap_or_default();
             if !owners.is_empty() {
@@ -5007,11 +5216,9 @@ impl PerspectiveInstance {
         // source" error whenever there's no link language AND we found no
         // locally-online managed users. Callers (notably the auto-processor
         // watcher) rely on that error to fall through to their claim-based path
-        // rather than reading an empty set as "everyone is offline". We only
-        // diverge from the old link-language passthrough when we actually have
-        // co-located managed users to report. (A link language that returns an
-        // empty set is a genuine "nobody online" and stays `Ok(vec![])`, as
-        // before.)
+        // rather than reading an empty set as "everyone is offline". A link
+        // language that answered an empty set is a genuine "nobody online" and
+        // stays `Ok(vec![])`.
         if agents.is_empty() && !has_link_language {
             return Err(self.no_link_language_error().await);
         }
@@ -5036,7 +5243,7 @@ impl PerspectiveInstance {
     /// The online status `did` last set in this neighbourhood on this
     /// executor, if any.
     pub async fn online_status_of(&self, did: &str) -> Option<PerspectiveExpression> {
-        let neighbourhood = self.persisted.lock().await.shared_url.clone()?;
+        let neighbourhood = self.persisted.load().shared_url.clone()?;
         hosted_status::status_of(&neighbourhood, did)
     }
 
@@ -5055,7 +5262,7 @@ impl PerspectiveInstance {
         let Some(mut link_language) = link_language_clone else {
             return Err(self.no_link_language_error().await);
         };
-        let shared_url = self.persisted.lock().await.shared_url.clone();
+        let shared_url = self.persisted.load().shared_url.clone();
         let Some(neighbourhood) = shared_url else {
             return link_language.set_online_status(status).await;
         };
@@ -5084,7 +5291,7 @@ impl PerspectiveInstance {
 
         // A neighbourhood's owners are this executor's agents that joined it (or the main
         // agent for an unowned perspective): a signal to one of them is delivered here.
-        let handle = self.persisted.lock().await.clone();
+        let handle = self.persisted.snapshot();
         if handle.shared_url.is_some()
             && super::event_recipients(&handle).contains(&remote_agent_did)
         {
@@ -5118,7 +5325,15 @@ impl PerspectiveInstance {
         payload: PerspectiveExpression,
         loopback: bool,
     ) -> Result<(), AnyError> {
-        let current_perspective_handle = self.persisted.lock().await.clone();
+        // Phases for `[call-diag] event=broadcast.slow` (`call_diag::phase`).
+        let mut mark = std::time::Instant::now();
+        let mut phase = |name: &'static str| {
+            let now = std::time::Instant::now();
+            crate::call_diag::phase(name, now - mark);
+            mark = now;
+        };
+        let current_perspective_handle = self.persisted.snapshot();
+        phase("handle_snapshot");
 
         if loopback {
             // send back to all clients through neighbourhood signal subscription
@@ -5146,11 +5361,23 @@ impl PerspectiveInstance {
                 );
             }
         }
+        phase("local_delivery");
 
-        // Also send through link language for remote users
+        // Remote members get the broadcast through the link language, off
+        // this RPC's critical path: the language runtime serves one call at
+        // a time, and a slow call there must not hold — or fail — a
+        // broadcast. The send is queued and drained in the background, or
+        // skipped when every member is local; only a full queue fails here.
         let link_language_clone = self.link_language.read().await.clone();
-        if let Some(mut link_language) = link_language_clone {
-            link_language.send_broadcast(payload).await
+        phase("link_language_lock");
+        if let Some(link_language) = link_language_clone {
+            let queued = self.broadcast_remotely(
+                link_language,
+                payload,
+                current_perspective_handle.shared_url.as_deref(),
+            );
+            phase("language");
+            queued
         } else {
             Err(self.no_link_language_error().await)
         }
@@ -5288,6 +5515,16 @@ impl PerspectiveInstance {
                             include_unverified: None,
                         })
                         .await?;
+                    // A clear (`*`) read all there was; one named target read only that one.
+                    if remove_target.is_none() {
+                        self.record_read(
+                            &batch_id,
+                            &remove_source,
+                            &remove_predicate,
+                            &link_expressions,
+                        )
+                        .await;
+                    }
                     for link_expression in link_expressions {
                         self.remove_link(link_expression.into(), batch_id.clone())
                             .await?;
@@ -5327,6 +5564,8 @@ impl PerspectiveInstance {
                             include_unverified: None,
                         })
                         .await?;
+                    self.record_read(&batch_id, &source, &predicate, &link_expressions)
+                        .await;
                     for link_expression in link_expressions {
                         self.remove_link(link_expression.into(), batch_id.clone())
                             .await?;
@@ -5376,6 +5615,8 @@ impl PerspectiveInstance {
                             include_unverified: None,
                         })
                         .await?;
+                    self.record_read(&batch_id, &source, &predicate, &persisted)
+                        .await;
 
                     let desired: Vec<String> = parameters
                         .iter()
@@ -5487,6 +5728,7 @@ impl PerspectiveInstance {
                             pred,
                             &current_members,
                             &desired,
+                            false,
                             status,
                             batch_id.clone(),
                             context,
@@ -5661,12 +5903,16 @@ impl PerspectiveInstance {
             ))
     }
 
-    async fn get_property_setter_actions(
+    /// The actions that set `property`: its `ad4m://setter`, else, for a relation or
+    /// collection whose adder only appends links, a `collectionSetter` on each predicate the
+    /// adder appends to (the SDK's relation decorators declare an adder and a remover, never a
+    /// setter). A property that is neither has none.
+    pub(crate) async fn get_property_setter_actions(
         &self,
         class_name: &str,
         property: &str,
     ) -> Result<Option<Vec<Command>>, AnyError> {
-        self.get_property_actions_from_shacl(class_name, property, "ad4m://setter")
+        self.actions_for(class_name, property, abstract_classes::Op::Set, true)
             .await
     }
 
@@ -5786,7 +6032,10 @@ impl PerspectiveInstance {
     ///     value (a scalar property may legitimately hold a JSON blob).
     ///
     /// Properties with no declared setter are skipped with a warning.
-    pub async fn create_subject(
+    ///
+    /// The class-side half of a create, behind `instances::create`: it runs after that
+    /// function has validated the values. Call [`Self::create_subject`] instead.
+    pub(crate) async fn create_subject_raw(
         &mut self,
         subject_class: SubjectClassOption,
         expression_address: String,
@@ -5844,14 +6093,20 @@ impl PerspectiveInstance {
                         if setter_commands.is_empty() {
                             continue;
                         }
-                        // An array value on a property whose setter actions are all
+                        // An array value on a collection whose setter actions are all
                         // `addLink` is a collection write: one setter execution per
                         // element, accumulating N links. Everywhere else an array
                         // stays a single `literal:json:` value (a scalar property may
-                        // legitimately hold a JSON blob), because expanding over a
+                        // legitimately hold a JSON blob): expanding over a
                         // `setSingleTarget` setter would run last-element-wins and
-                        // silently drop the rest.
+                        // silently drop the rest, and over an `addLink` setter of a
+                        // single-valued property it would write more than one value.
                         let expand_collection = matches!(value, serde_json::Value::Array(_))
+                            && self
+                                .get_shape(&class_name)?
+                                .properties
+                                .iter()
+                                .any(|p| p.name == *prop && p.is_collection)
                             && setter_commands.iter().all(|c| c.action == Action::AddLink);
                         let elements: Vec<serde_json::Value> = match (expand_collection, value) {
                             (true, serde_json::Value::Array(items)) => items.clone(),
@@ -5963,12 +6218,38 @@ impl PerspectiveInstance {
     /// (rename, fill a missing field) rather than mint a duplicate.
     ///
     /// Properties with no declared setter are skipped, exactly as in
-    /// `create_subject`. An empty/absent value set is a no-op.
-    pub async fn update_subject(
+    /// `create_subject_raw`. An empty/absent value set is a no-op.
+    ///
+    /// The class-side half of an update, behind `instances::update`: it runs after that
+    /// function has validated the values. Call [`Self::update_subject`] instead.
+    pub(crate) async fn update_subject_raw(
         &mut self,
         subject_class: SubjectClassOption,
         expression_address: String,
         values: serde_json::Value,
+        batch_id: Option<String>,
+        context: &AgentContext,
+    ) -> Result<(), AnyError> {
+        self.update_subject_staged(
+            subject_class,
+            expression_address,
+            values,
+            &Staged::none(),
+            batch_id,
+            context,
+        )
+        .await
+    }
+
+    /// [`Self::update_subject_raw`] in a `perspective.mutate` call: through an abstract class,
+    /// the record's classes are those the store shows with `staged` applied (what the call's
+    /// earlier ops created and deleted).
+    pub(crate) async fn update_subject_staged(
+        &mut self,
+        subject_class: SubjectClassOption,
+        expression_address: String,
+        values: serde_json::Value,
+        staged: &Staged,
         batch_id: Option<String>,
         context: &AgentContext,
     ) -> Result<(), AnyError> {
@@ -5979,7 +6260,7 @@ impl PerspectiveInstance {
         // reads writes the value with its own setter.
         if self.is_abstract_class(&class_name)? {
             let runs = self
-                .update_through_abstract(&class_name, &expression_address, &values, context)
+                .update_through_abstract(&class_name, &expression_address, &values, staged, context)
                 .await?;
             return self
                 .execute_runs(runs, expression_address, batch_id, context)
@@ -6039,9 +6320,15 @@ impl PerspectiveInstance {
     }
 
     /// The commands `setter` runs to write `value` to `prop` of `class_name`.
-    /// Same collection expansion as `create_subject`: an array on an
-    /// all-`addLink` setter appends one link per element; any other array
-    /// stays a single `literal:json:` value.
+    /// An array on an all-`addLink` setter of a collection replaces the
+    /// members, removing those stored (and staged) and appending one link per
+    /// element; any other array stays a single `literal:json:` value, which
+    /// an all-`addLink` setter of a single-valued property replaces the same way.
+    ///
+    /// `null` and `""` clear the property instead: a `removeLink` with target
+    /// `*` per predicate the setter writes, which removes every stored link
+    /// there and prunes what the batch staged for it. A required property
+    /// (`sh://minCount` >= 1) refuses.
     async fn setter_commands(
         &self,
         class_name: &str,
@@ -6050,13 +6337,67 @@ impl PerspectiveInstance {
         value: &serde_json::Value,
         context: &AgentContext,
     ) -> Result<Vec<Command>, AnyError> {
-        let expand_collection = matches!(value, serde_json::Value::Array(_))
+        if value.is_null() || value.as_str() == Some("") {
+            let required = self
+                .get_shape(class_name)?
+                .properties
+                .iter()
+                .any(|p| p.name == prop && p.is_required);
+            if required {
+                return Err(anyhow!(
+                    "Property `{prop}` of class `{class_name}` is required and cannot be cleared"
+                ));
+            }
+            let mut cleared: Vec<Command> = Vec::new();
+            for setter_cmd in setter {
+                if !cleared
+                    .iter()
+                    .any(|c| c.predicate == setter_cmd.predicate && c.source == setter_cmd.source)
+                {
+                    cleared.push(Command {
+                        target: Some("*".to_string()),
+                        local: None,
+                        action: Action::RemoveLink,
+                        ..setter_cmd.clone()
+                    });
+                }
+            }
+            return Ok(cleared);
+        }
+        // An array is the members of a collection; on a single-valued property it is one value.
+        let is_collection = self
+            .get_shape(class_name)?
+            .properties
+            .iter()
+            .any(|p| p.name == prop && p.is_collection);
+        let expand_collection = is_collection
+            && matches!(value, serde_json::Value::Array(_))
             && setter.iter().all(|c| c.action == Action::AddLink);
         let elements: Vec<serde_json::Value> = match (expand_collection, value) {
             (true, serde_json::Value::Array(items)) => items.clone(),
             _ => vec![value.clone()],
         };
         let mut commands = Vec::new();
+        // Setting replaces: what an appending setter writes to is emptied first (in the
+        // batch's effective graph), then the new members go in, in the order given. A
+        // single-valued property replaces its one value the same way, so `maxCount: 1` holds
+        // even when the setter only adds a link.
+        if expand_collection
+            || (!is_collection && setter.iter().all(|c| c.action == Action::AddLink))
+        {
+            for setter_cmd in setter {
+                if !commands.iter().any(|c: &Command| {
+                    c.predicate == setter_cmd.predicate && c.source == setter_cmd.source
+                }) {
+                    commands.push(Command {
+                        target: Some("*".to_string()),
+                        local: None,
+                        action: Action::RemoveLink,
+                        ..setter_cmd.clone()
+                    });
+                }
+            }
+        }
         for element in &elements {
             let target_value = self
                 .resolve_property_value(class_name, prop, element, context)
@@ -6271,6 +6612,8 @@ impl PerspectiveInstance {
     ///
     /// `classes` is one class or a union (#1238). A union is one subscription:
     /// it re-runs when a diff touches the trigger set of any class it names.
+    /// A query that sends `after` fails with
+    /// [`MODEL_SUBSCRIPTION_CURSOR_UNSUPPORTED`].
     pub async fn model_subscribe_and_query(
         &self,
         stop: &EvalStop,
@@ -6280,22 +6623,27 @@ impl PerspectiveInstance {
         connection_id: String,
         subscriber: Option<String>,
     ) -> Result<(String, u64, String), AnyError> {
+        if model_query_sends_cursor(&query_json) {
+            return Err(anyhow!(MODEL_SUBSCRIPTION_CURSOR_UNSUPPORTED));
+        }
         // An abstract class (#1435) is watched through the classes it reads
         // now; `refresh_abstract_subscriptions` resolves it again when the
         // installed shapes change. The generation is read first, so a change
         // that lands while resolving is seen.
         let generation = self.shapes_generation();
         let targets = self.trigger_targets(&classes, &query_json);
-        let (trigger_sparql, predicate_set) = self.model_trigger_query(&targets, &query_json);
         // No result yet: `open_subscription` points the trigger at the
         // nodes of the first result when it stores it.
         let trigger = self.build_model_trigger_for(&targets, &query_json, "");
         let abstract_read = Self::abstract_read(&targets, generation);
 
         let subscribed_query = SubscribedQuery {
-            query: trigger_sparql,
+            // Model subscriptions re-run through `trigger`, never through
+            // this text or a predicate set; the JSON is kept so the memory
+            // estimate still sees the query.
+            query: query_json.clone(),
             last_result: String::new(),
-            predicates: predicate_set,
+            predicates: HashSet::new(),
             model_query_params: Some(ModelSubscriptionParams {
                 classes: classes.clone(),
                 abstract_read,
@@ -6307,55 +6655,20 @@ impl PerspectiveInstance {
             subscriber,
         };
         let first_result =
-            self.model_query_classes_within(stop, &classes, &query_json, MODEL_QUERY_SHAPE_WAIT);
+            self.run_model_query(stop, &classes, &query_json, MODEL_QUERY_SHAPE_WAIT);
         self.open_subscription(subscription_id, subscribed_query, first_result)
             .await
-    }
-
-    /// Extract predicates from a model shape for subscription trigger matching.
-    /// Reads the shape from the cache (which warms from SHACL triples on miss)
-    /// so subscription re-evaluation matches the same predicate set queries do.
-    fn build_model_trigger_predicates(
-        &self,
-        class_name: &str,
-        query_json: Option<&str>,
-    ) -> Vec<String> {
-        let mut predicates = Vec::new();
-
-        let shape = self.get_shape(class_name).ok();
-        if let Some(shape) = &shape {
-            predicates.extend(shape.predicates());
-        }
-
-        if let Some(qj) = query_json {
-            predicates.extend(self.model_query_side_predicates(shape.as_deref(), qj));
-        }
-
-        // Extract parent predicate from query JSON (parent-scoped subscriptions
-        // must trigger when the parent link is added/removed)
-        if let Some(qj) = query_json {
-            if let Ok(query) = serde_json::from_str::<serde_json::Value>(qj) {
-                if let Some(pred) = query
-                    .get("parent")
-                    .and_then(|p| p.get("predicate"))
-                    .and_then(|p| p.as_str())
-                {
-                    predicates.push(pred.to_string());
-                }
-            }
-        }
-
-        predicates.sort();
-        predicates.dedup();
-
-        predicates
     }
 
     async fn check_subscribed_queries(&self, changed_predicates: ChangedPredicates) {
         // First, so the queries collected below carry the new class lists.
         let reresolved = self.refresh_abstract_subscriptions().await;
 
+        // SPARQL subscriptions' re-checks, run on the re-check slots here, and
+        // the model subscriptions', whose runs take a slot themselves.
         let mut query_futures: Vec<future::BoxFuture<'static, Option<(Vec<String>, String)>>> =
+            Vec::new();
+        let mut model_futures: Vec<future::BoxFuture<'static, Option<(Vec<String>, String)>>> =
             Vec::new();
 
         // Collect only the minimal data needed: ID, query string, predicates,
@@ -6443,61 +6756,81 @@ impl PerspectiveInstance {
             // Each future returns Option<(ids, new_result)> instead of locking individually.
             // This avoids a lock convoy where N futures all contend on subscribed_queries.
             let self_clone = self.clone();
-            let query_future = Box::pin(async move {
-                #[cfg(test)]
-                subscriptions::evaluations::note(&self_clone.uuid);
-                // Model subscriptions: re-run execute_model_query instead of raw SPARQL.
-                // With no shape wait: every subscription on the perspective is
-                // re-checked in the one pass below, so a wait here for one
-                // subscription's unsynced class would hold back every other
-                // subscription's update. A class still missing fails this pass
-                // at once and is retried on the next one.
-                // A re-check runs under its own deadline gate: one slow
-                // subscription's eval stops there and is skipped for this
-                // pass — it does not kill the subscription or hold back the
-                // others. The gate drops with the future, so an eval still
-                // stopping is still ended.
-                let gate = crate::perspectives::sparql_store::EvalGate::request(
-                    crate::perspectives::sparql_store::query_deadline(),
-                    None,
-                );
-                let stop = gate.stop();
-                let result_string = if let Some(ref params) = model_params {
+            if let Some(params) = model_params {
+                // Model subscriptions run through the runner, which puts the
+                // run on a blocking slot itself and shares it with identical
+                // runs in flight. With no shape wait: every subscription on
+                // the perspective is re-checked in the one pass below, so a
+                // wait here for one subscription's unsynced class would hold
+                // back every other subscription's update. A class still
+                // missing fails this pass at once and is retried on the next
+                // one. The run has its own deadline: one slow subscription is
+                // skipped for this pass, it does not kill the subscription or
+                // hold back the others.
+                model_futures.push(Box::pin(async move {
                     match self_clone
-                        .model_query_classes_within(
-                            &stop,
+                        .run_model_query(
+                            &EvalStop::none(),
                             &params.classes,
                             &params.query_json,
                             Duration::ZERO,
                         )
                         .await
                     {
-                        Ok(r) => r,
+                        Ok(result) => Some((ids, result)),
                         Err(e) => {
-                            log::error!(
-                                "❌ 🔗 🧠 model-based subscription query failed (subscriptions {:?}): {}",
+                            // A deadline or cancel is expected under load and
+                            // retried next pass; anything else is a warning.
+                            if crate::perspectives::sparql_store::is_stop_error(&e) {
+                                log::debug!(
+                                    "🔗 🧠 model-based subscription query stopped (subscriptions {:?}): {}",
+                                    ids,
+                                    e
+                                );
+                            } else {
+                                log::warn!(
+                                    "⚠️ 🔗 🧠 model-based subscription query failed (subscriptions {:?}): {}",
+                                    ids,
+                                    e
+                                );
+                            }
+                            None
+                        }
+                    }
+                }));
+                continue;
+            }
+            // A re-check runs under its own deadline gate: one slow
+            // subscription's eval stops there and is skipped for this
+            // pass. The gate drops with the future, so an eval still
+            // stopping is still ended.
+            query_futures.push(Box::pin(async move {
+                #[cfg(test)]
+                subscriptions::evaluations::note(&self_clone.uuid);
+                let gate = crate::perspectives::sparql_store::EvalGate::request(
+                    crate::perspectives::sparql_store::query_deadline(),
+                    None,
+                );
+                match self_clone.sparql_query_stopped(&gate.stop(), &query_string) {
+                    Ok(result) => Some((ids, result)),
+                    Err(e) => {
+                        if crate::perspectives::sparql_store::is_stop_error(&e) {
+                            log::debug!(
+                                "🔗 🔎 SPARQL subscription query stopped (subscriptions {:?}): {}",
                                 ids,
                                 e
                             );
-                            return None;
-                        }
-                    }
-                } else {
-                    match self_clone.sparql_query_stopped(&stop, &query_string) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            log::error!(
-                                "❌ 🔗 🔎 SPARQL subscription query failed (subscriptions {:?}): {}",
+                        } else {
+                            log::warn!(
+                                "⚠️ 🔗 🔎 SPARQL subscription query failed (subscriptions {:?}): {}",
                                 ids,
                                 e
                             );
-                            return None;
                         }
+                        None
                     }
-                };
-                Some((ids, result_string))
-            });
-            query_futures.push(query_future);
+                }
+            }));
         }
 
         // Run the re-checks off the async workers, a bounded number at once
@@ -6505,8 +6838,17 @@ impl PerspectiveInstance {
         // held meanwhile. Each subscription runs at most once per pass and
         // passes run one after another, so the results compared below are
         // the newest.
-        let results =
-            subscriptions::run_rechecks(query_futures, &subscriptions::RECHECK_SLOTS).await;
+        // Every re-check of the pass, the model ones run by the runner too.
+        self.metrics.subscription_rechecks.fetch_add(
+            (query_futures.len() + model_futures.len()) as u64,
+            Ordering::Relaxed,
+        );
+        let (results, model_results) = future::join(
+            subscriptions::run_rechecks(query_futures, &subscriptions::RECHECK_SLOTS),
+            future::join_all(model_futures),
+        )
+        .await;
+        let results = results.into_iter().chain(model_results);
 
         // Single lock acquisition to compare and update all results
         let mut delta_updates = Vec::new();
@@ -6622,13 +6964,10 @@ impl PerspectiveInstance {
                         self.uuid,
                         queries.len()
                     );
-                    for (id, query) in queries.iter() {
-                        let query_preview = if query.query.len() > 100 {
-                            format!("{}...", &query.query[..100])
-                        } else {
-                            query.query.clone()
-                        };
-                        log::debug!("   - 🔗 [{}]: {}", id, query_preview);
+                    // Ids only: a model subscription's query is its JSON, whose `where`
+                    // values may be private.
+                    for id in queries.keys() {
+                        log::debug!("   - 🔗 [{}]", id);
                     }
                 }
             }
@@ -6646,10 +6985,10 @@ impl PerspectiveInstance {
             let should_run = {
                 // Check perspective state first
                 let is_synced_neighbourhood = {
-                    let handle = self.persisted.lock().await;
+                    let handle = self.persisted.snapshot();
                     let result =
                         handle.state == PerspectiveState::Synced && handle.neighbourhood.is_some();
-                    drop(handle); // Release lock immediately
+                    drop(handle);
                     result
                 };
 
@@ -7190,6 +7529,8 @@ impl PerspectiveInstance {
                     additions: Vec::new(),
                     removals: Vec::new(),
                 },
+                updates: Vec::new(),
+                reads: Vec::new(),
                 created_at: now,
             },
         );
@@ -7285,11 +7626,13 @@ mod tests {
             db.import_from_json(serde_json::json!({ "users": rows }), None)
         })
         .expect("seed users");
-        {
-            let mut h = perspective.persisted.lock().await;
-            h.shared_url = Some("test://neighbourhood".into());
-            h.owners = Some(users.iter().map(|(_, did, _)| did.to_string()).collect());
-        }
+        perspective
+            .persisted
+            .update(|h| {
+                h.shared_url = Some("test://neighbourhood".into());
+                h.owners = Some(users.iter().map(|(_, did, _)| did.to_string()).collect());
+            })
+            .await;
 
         let mut online: Vec<String> = perspective
             .online_agents()
@@ -7383,7 +7726,7 @@ mod tests {
     }
 
     async fn state_of(instance: &PerspectiveInstance) -> PerspectiveState {
-        instance.persisted.lock().await.state.clone()
+        instance.persisted.load().state.clone()
     }
 
     #[tokio::test(start_paused = true)]
@@ -7432,8 +7775,10 @@ mod tests {
                 while Instant::now() < deadline {
                     if state_of(&instance).await == PerspectiveState::LinkLanguageFailedToInstall {
                         attempts += 1;
-                        instance.persisted.lock().await.state =
-                            PerspectiveState::NeighbourhoodCreationInitiated;
+                        instance
+                            .persisted
+                            .update(|h| h.state = PerspectiveState::NeighbourhoodCreationInitiated)
+                            .await;
                     }
                     sleep(Duration::from_millis(10)).await;
                 }
@@ -7501,8 +7846,10 @@ mod tests {
 
         // A neighbourhood without a link language: every commit lands in the
         // pending-diff queue, which is exactly what would reach peers.
-        perspective.persisted.lock().await.neighbourhood =
-            Some(DecoratedNeighbourhoodExpression::default());
+        perspective
+            .persisted
+            .update(|h| h.neighbourhood = Some(DecoratedNeighbourhoodExpression::default()))
+            .await;
         let uuid = perspective.uuid.clone();
 
         let input = |l: &DecoratedLinkExpression| {
@@ -7569,8 +7916,10 @@ mod tests {
             .add_link(create_link(), LinkStatus::Shared, None, &context)
             .await
             .unwrap();
-        perspective.persisted.lock().await.neighbourhood =
-            Some(DecoratedNeighbourhoodExpression::default());
+        perspective
+            .persisted
+            .update(|h| h.neighbourhood = Some(DecoratedNeighbourhoodExpression::default()))
+            .await;
         let uuid = perspective.uuid.clone();
 
         let input = |l: &DecoratedLinkExpression| -> serde_json::Value {
@@ -8826,7 +9175,8 @@ mod tests {
         let bot_key = DeviceKey {
             id: chain.state().next_device_id(),
             sign: bot.key(),
-            enc: ad4m_identity_core::encode_x25519_multikey(&[seed; 32]),
+            // Its own enc: d1 holds [seed; 32], and a log admits one standing key per enc.
+            enc: ad4m_identity_core::encode_x25519_multikey(&[seed.wrapping_add(1); 32]),
             life: KeyLife::Bot(BotScope {
                 can: can.iter().map(|a| a.to_string()).collect(),
                 expires: 4_000_000_000,
@@ -9721,6 +10071,85 @@ mod tests {
         map.forget(&log.scid());
     }
 
+    /// The batch path reads the judgement back too: an update committed in a
+    /// batch, on a stale head the commit's own signer preparation refreshes,
+    /// publishes a `link-updated` event whose new link carries the verdict the
+    /// store wrote (`valid`), not the `cantCheck` it was decorated with before
+    /// `prepare_link_signers` ran.
+    ///
+    /// Red while the batch reads back only the additions: the event's new link
+    /// keeps `cantCheck`.
+    #[tokio::test]
+    async fn commit_batch_publishes_the_stored_judgement_of_an_updated_link() {
+        use crate::identity::cache::tests::TestLog;
+        use crate::identity::cache::{global_key_map, TrustedLog};
+        use crate::identity::resolver::ADMIT_FRESHNESS;
+
+        let mut perspective = setup().await;
+        let secret = crate::wallet::wallet_backend()
+            .get_secret_key(crate::wallet::KEY_NAME_MAIN)
+            .expect("the test wallet holds the main key");
+        let device = ed25519_dalek::SigningKey::from_bytes(
+            &secret[..32]
+                .try_into()
+                .expect("the wallet holds a 32-byte ed25519 secret"),
+        );
+        let log = TestLog::with_device(105, device);
+        let map = global_key_map();
+        map.publish(
+            &log.scid(),
+            TrustedLog {
+                state: log.chain().state().clone(),
+                trusted: 0,
+            },
+        );
+        let now = chrono::Utc::now().timestamp() as u64;
+        map.note_confirmed(&log.scid(), now - ADMIT_FRESHNESS - 10);
+
+        let context = AgentContext::main_agent();
+        let old: LinkExpression = perspective
+            .add_link(create_link(), LinkStatus::Local, None, &context)
+            .await
+            .unwrap()
+            .into();
+        let mut new_link = create_link();
+        new_link.target = "t://batch-updated".to_string();
+        let batch_id = perspective.create_batch().await;
+        perspective
+            .update_link(old, new_link.clone(), Some(batch_id.clone()), &context)
+            .await
+            .unwrap();
+        let mut rx = crate::pubsub::get_global_pubsub().await.subscribe_events();
+        perspective.commit_batch(batch_id, &context).await.unwrap();
+
+        let uuid = perspective.uuid.clone();
+        let mut newest = None;
+        while let Ok(event) = rx.try_recv() {
+            if event.topic == Topic::LinkUpdated
+                && event.perspective.as_deref() == Some(uuid.as_str())
+            {
+                newest = Some(event.payload.clone());
+            }
+        }
+        let event = newest.expect("the batch published a link-updated event");
+        assert_eq!(event["newLink"]["data"]["target"], new_link.target.as_str());
+        let stored = perspective
+            .get_links(&LinkQuery {
+                source: Some(new_link.source.clone()),
+                target: Some(new_link.target.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored[0].verdict, Some(LinkVerdict::Valid));
+        assert_eq!(
+            event["newLink"]["verdict"],
+            serde_json::to_value(&stored[0].verdict).unwrap(),
+            "the event reports the stored judgement"
+        );
+        map.forget(&log.scid());
+    }
+
     /// Membership is reconciled the way a model query reads it: a member
     /// whose only stored link does not count is set anew, not kept. Here the
     /// member's one link is forged, so the store judges it `invalid`.
@@ -10115,7 +10544,7 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("No SHACL constructor"), "{err}");
         let err = perspective
-            .create_subject(
+            .create_subject_raw(
                 SubjectClassOption {
                     class_name: Some("Ctorless".to_string()),
                     query: None,
@@ -10129,7 +10558,7 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("No SHACL constructor"), "{err}");
         perspective
-            .create_subject(
+            .create_subject_raw(
                 SubjectClassOption {
                     class_name: Some("Counted".to_string()),
                     query: None,
@@ -11401,7 +11830,7 @@ mod tests {
             .expect("register the shape");
 
         perspective
-            .create_subject(
+            .create_subject_raw(
                 SubjectClassOption {
                     class_name: Some("Memo".to_string()),
                     query: None,
@@ -11465,7 +11894,7 @@ mod tests {
         let ctx = AgentContext::main_agent();
 
         perspective
-            .create_subject(
+            .create_subject_raw(
                 SubjectClassOption {
                     class_name: Some("Item".to_string()),
                     query: None,
@@ -11516,10 +11945,10 @@ mod tests {
             meta_links[0].data.target,
         );
 
-        // update_subject appends further collection elements through the
-        // same expansion.
+        // update_subject replaces the collection: the derived setter removes the
+        // old members, then adds each new element as its own link.
         perspective
-            .update_subject(
+            .update_subject_raw(
                 SubjectClassOption {
                     class_name: Some("Item".to_string()),
                     query: None,
@@ -11532,10 +11961,13 @@ mod tests {
             .await
             .expect("update_subject");
         let tag_links = perspective.get_links(&links_for("t://tag")).await.unwrap();
+        let mut tag_targets: Vec<String> =
+            tag_links.iter().map(|l| l.data.target.clone()).collect();
+        tag_targets.sort();
         assert_eq!(
-            tag_links.len(),
-            4,
-            "update_subject must append each array element as its own link",
+            tag_targets,
+            vec![lit("c"), lit("d")],
+            "update_subject must replace the members, one link per new element",
         );
     }
 
@@ -11605,7 +12037,7 @@ mod tests {
         // 1. Initial value only: the `t://state` link comes from the
         //    constructor action, which the SHACL never marked local.
         perspective
-            .create_subject(
+            .create_subject_raw(
                 SubjectClassOption {
                     class_name: Some("Cache".to_string()),
                     query: None,
@@ -11639,7 +12071,7 @@ mod tests {
         //    command. Same property, same instance — must be local as well,
         //    or one property ends up with two statuses depending on the call.
         perspective
-            .create_subject(
+            .create_subject_raw(
                 SubjectClassOption {
                     class_name: Some("Cache".to_string()),
                     query: None,
@@ -11666,7 +12098,7 @@ mod tests {
 
         // 3. A later setter write on an existing instance.
         perspective
-            .update_subject(
+            .update_subject_raw(
                 SubjectClassOption {
                     class_name: Some("Cache".to_string()),
                     query: None,
@@ -11724,7 +12156,7 @@ mod tests {
             .expect("register the shape");
 
         perspective
-            .create_subject(
+            .create_subject_raw(
                 SubjectClassOption {
                     class_name: Some("Flow".to_string()),
                     query: None,
@@ -11765,7 +12197,7 @@ mod tests {
     //     };
 
     //     // Create subject in batch
-    //     perspective.create_subject(
+    //     perspective.create_subject_raw(
     //         subject_class,
     //         "test://expression1".to_string(),
     //         None,
@@ -11982,81 +12414,6 @@ mod tests {
         )
     }
 
-    /// A subscription's trigger set covers the predicates its `links` read,
-    /// including ones the shape does not declare and ones asked for inside an
-    /// `include` sub-query. Before, it held only the shape's predicates, so a
-    /// subscription asking for a revocation tombstone never re-ran when the
-    /// tombstone landed and kept reporting `[]`.
-    #[tokio::test]
-    async fn test_model_trigger_predicates_cover_links_iris() {
-        let mut perspective = setup().await;
-        perspective
-            .register_shape_json(
-                &cache_test_shacl("Recipe", "ns://"),
-                &AgentContext::main_agent(),
-            )
-            .await
-            .expect("register the shape");
-        let query = r#"{
-            "links": ["name", "ad4m://flow/role_grant_revoked"],
-            "include": { "steps": { "links": ["ns://nested_note"] } }
-        }"#;
-        let predicates = perspective.build_model_trigger_predicates("Recipe", Some(query));
-        for expected in [
-            "ns://name",
-            "ad4m://flow/role_grant_revoked",
-            "ns://nested_note",
-        ] {
-            assert!(
-                predicates.iter().any(|p| p == expected),
-                "trigger set {predicates:?} is missing {expected}"
-            );
-        }
-    }
-
-    /// A `producedByFlow` subscription's answer moves when a receipt lands
-    /// (index entry or body, which sync may deliver separately) or a flow is
-    /// registered — none of them shape predicates. Before, the trigger set
-    /// held only the shape's predicates, so a receipt minted after the
-    /// subscription never re-ran it and the new output never appeared.
-    #[tokio::test]
-    async fn test_model_trigger_predicates_cover_produced_by_flow_reads() {
-        use crate::perspectives::flow_instance::{produced, receipt};
-        let mut perspective = setup().await;
-        perspective
-            .register_shape_json(
-                &cache_test_shacl("Recipe", "ns://"),
-                &AgentContext::main_agent(),
-            )
-            .await
-            .expect("register the shape");
-        let reads = [
-            produced::FLOW_RECEIPT_INDEX_PREDICATE,
-            receipt::FLOW_RECEIPT_CONTENT_PREDICATE,
-            "rdf://type",
-        ];
-
-        let filtered = perspective.build_model_trigger_predicates(
-            "Recipe",
-            Some(r#"{ "where": { "producedByFlow": { "flow": "ns://F", "state": "done" } } }"#),
-        );
-        for expected in reads.iter().copied().chain(["ns://name"]) {
-            assert!(
-                filtered.iter().any(|p| p == expected),
-                "trigger set {filtered:?} is missing {expected}"
-            );
-        }
-
-        // Only the filter pays for them: a plain subscription stays narrow.
-        let plain = perspective.build_model_trigger_predicates("Recipe", Some("{}"));
-        for unexpected in reads {
-            assert!(
-                !plain.iter().any(|p| p == unexpected),
-                "plain trigger set {plain:?} should not carry {unexpected}"
-            );
-        }
-    }
-
     #[tokio::test]
     async fn test_get_shape_returns_error_when_no_shacl_stored() {
         let perspective = setup().await;
@@ -12066,6 +12423,92 @@ mod tests {
         assert!(
             msg.contains("No SHACL shape stored for class 'Unknown'"),
             "error should name the class, got: {msg}"
+        );
+    }
+
+    /// A malformed `after` fails even when the query would answer empty:
+    /// `ad4m://FlowInstance` is a hard-wired class nothing wrote here, so the
+    /// query returns before the pipeline's decode could run. A valid first
+    /// page still answers empty — and writes nothing.
+    #[tokio::test]
+    async fn test_model_query_decodes_after_before_an_empty_answer() {
+        use base64::Engine;
+        let perspective = setup().await;
+        let err = perspective
+            .model_query_within(
+                "ad4m://FlowInstance",
+                r#"{"after":"!","limit":1}"#,
+                Duration::from_secs(1),
+            )
+            .await
+            .expect_err("a malformed cursor is an error, not an empty page");
+        assert!(err.to_string().contains("Invalid `after` cursor"), "{err}");
+
+        // And every `after` rule the pipeline refuses without a shape fails
+        // the same way here: the empty result must not stand in for the
+        // refusal a stored class would give.
+        for (name, query) in [
+            (
+                "a property order",
+                r#"{"after":"","limit":1,"order":{"title":"ASC"}}"#,
+            ),
+            ("`limit: 0`", r#"{"after":"","limit":0}"#),
+            ("no `limit`", r#"{"after":""}"#),
+            (
+                "a non-zero `offset`",
+                r#"{"after":"","limit":1,"offset":2}"#,
+            ),
+            ("an `include` cursor", r#"{"include":{"rel":{"after":""}}}"#),
+        ] {
+            let err = perspective
+                .model_query_within("ad4m://FlowInstance", query, Duration::from_secs(1))
+                .await
+                .expect_err(&format!("{name}: refused, not an empty page"));
+            assert!(err.to_string().contains("`after`"), "{name}: {err}");
+        }
+
+        // A cursor taken from a page read the other way is refused too —
+        // the order's direction needs no shape to compare.
+        let desc_cursor = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"ts":"2026-01-01T00:00:00.000Z","id":"ns://a","desc":true}"#);
+        let err = perspective
+            .model_query_within(
+                "ad4m://FlowInstance",
+                &format!(r#"{{"after":"{desc_cursor}","limit":1,"order":{{"timestamp":"ASC"}}}}"#),
+                Duration::from_secs(1),
+            )
+            .await
+            .expect_err("a cursor from the other direction: refused");
+        assert!(
+            err.to_string().contains("opposite order direction"),
+            "{err}"
+        );
+
+        let first = perspective
+            .model_query_within(
+                "ad4m://FlowInstance",
+                r#"{"after":"","limit":1}"#,
+                Duration::from_secs(1),
+            )
+            .await
+            .expect("a first page of an unstored class reads empty");
+        let first: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(first["instances"].as_array().unwrap().len(), 0);
+        // And a well-formed cursor decodes and reads empty too.
+        let cursor = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"ts":"2026-01-01T00:00:00.000Z","id":"ns://a","desc":false}"#);
+        let query = format!(r#"{{"after":"{cursor}","limit":1}}"#);
+        perspective
+            .model_query_within("ad4m://FlowInstance", &query, Duration::from_secs(1))
+            .await
+            .expect("a well-formed cursor decodes");
+        assert!(
+            perspective
+                .get_links(&LinkQuery::default())
+                .await
+                .unwrap()
+                .is_empty(),
+            "the empty answers wrote nothing"
         );
     }
 
@@ -12809,7 +13252,7 @@ mod tests {
     /// Regression: `commit_batch()` must publish `link-added` (and
     /// the corresponding removed/updated topics) so WebSocket subscribers see
     /// batched diffs. The single-mutation paths publish synchronously before
-    /// spawning prolog, and `spawn_prolog_facts_update` deliberately skips
+    /// spawning prolog, and `record_write` deliberately skips
     /// publishing to avoid double-delivery on those paths — so without an
     /// explicit publish in `commit_batch`, batched diffs silently never reach
     /// WS subscribers. Asserts a message lands on the topic within 2s of the
@@ -12880,6 +13323,251 @@ mod tests {
             link.target,
             msg
         );
+    }
+
+    /// M9: a link updated inside a batch reaches subscribers as one
+    /// `link-updated` event to all of the owners on commit, not as a removal
+    /// plus an addition, and both links keep the stored status.
+    #[tokio::test]
+    async fn test_commit_batch_publishes_batched_update_as_link_updated() {
+        let mut perspective = setup().await;
+        let owners = vec![
+            "did:test:owner-a".to_string(),
+            "did:test:owner-b".to_string(),
+        ];
+        perspective
+            .persisted
+            .update(|h| h.owners = Some(owners.clone()))
+            .await;
+        let old: LinkExpression = perspective
+            .add_link(
+                create_link(),
+                LinkStatus::Local,
+                None,
+                &AgentContext::main_agent(),
+            )
+            .await
+            .unwrap()
+            .into();
+        let new_link = create_link();
+
+        let batch_id = perspective.create_batch().await;
+        perspective
+            .update_link(
+                old.clone(),
+                new_link.clone(),
+                Some(batch_id.clone()),
+                &AgentContext::main_agent(),
+            )
+            .await
+            .unwrap();
+
+        let pubsub = crate::pubsub::get_global_pubsub().await;
+        let mut rx = pubsub.subscribe_events();
+
+        perspective
+            .commit_batch(batch_id, &AgentContext::main_agent())
+            .await
+            .unwrap();
+
+        // The event channel is global: keep only this perspective's events.
+        let uuid = perspective.uuid.clone();
+        let mut mine = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if event.perspective.as_deref() == Some(uuid.as_str()) {
+                mine.push(event);
+            }
+        }
+        let of = |topic: Topic| {
+            mine.iter()
+                .filter(|e| e.topic == topic)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert!(of(Topic::LinkAdded).is_empty(), "no ADDED for an update");
+        assert!(
+            of(Topic::LinkRemoved).is_empty(),
+            "no REMOVED for an update"
+        );
+        let updated = of(Topic::LinkUpdated);
+        assert_eq!(updated.len(), 1, "one UPDATED for the update");
+        match &updated[0].audience {
+            crate::events::Audience::Dids(dids) => {
+                let mut dids = dids.clone();
+                dids.sort();
+                assert_eq!(dids, owners, "the UPDATED goes to all of the owners");
+            }
+            _ => panic!("the UPDATED goes to the owners' DIDs"),
+        }
+        for event in &updated {
+            let v = &event.payload;
+            assert_eq!(v["oldLink"]["data"]["target"], old.data.target.as_str());
+            assert_eq!(v["newLink"]["data"]["target"], new_link.target.as_str());
+            assert_eq!(v["oldLink"]["status"], "LOCAL");
+            assert_eq!(v["newLink"]["status"], "LOCAL");
+        }
+
+        let stored = perspective
+            .get_links(&LinkQuery {
+                source: Some(new_link.source.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].status, Some(LinkStatus::Local));
+        let old_left = perspective
+            .get_links(&LinkQuery {
+                source: Some(old.data.source.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(old_left.is_empty(), "the old link is removed");
+    }
+
+    /// M9: a batched update reaches the link language only when its link is
+    /// Shared. A Local update stays on this replica, as a non-batch one does.
+    #[tokio::test]
+    async fn test_commit_batch_sends_only_shared_updates_to_the_link_language() {
+        let mut perspective = setup().await;
+        let context = AgentContext::main_agent();
+        let local: LinkExpression = perspective
+            .add_link(create_link(), LinkStatus::Local, None, &context)
+            .await
+            .unwrap()
+            .into();
+        let shared: LinkExpression = perspective
+            .add_link(create_link(), LinkStatus::Shared, None, &context)
+            .await
+            .unwrap()
+            .into();
+
+        // A neighbourhood whose link language records what it is sent.
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let record = sent.clone();
+        perspective
+            .persisted
+            .update(|h| h.neighbourhood = Some(DecoratedNeighbourhoodExpression::default()))
+            .await;
+        *perspective.link_language.write().await = Some(Language::with_test_commit(
+            "test-link-language".to_string(),
+            Arc::new(move |diff: PerspectiveDiff| {
+                let mut sent = record.lock().unwrap();
+                sent.extend(diff.additions.iter().map(|l| format!("+{}", l.data.target)));
+                sent.extend(diff.removals.iter().map(|l| format!("-{}", l.data.target)));
+                Ok(None)
+            }),
+        ));
+
+        let new_local = create_link();
+        let new_shared = create_link();
+        let batch_id = perspective.create_batch().await;
+        for (old, new) in [(&local, &new_local), (&shared, &new_shared)] {
+            perspective
+                .update_link(old.clone(), new.clone(), Some(batch_id.clone()), &context)
+                .await
+                .unwrap();
+        }
+        perspective.commit_batch(batch_id, &context).await.unwrap();
+
+        // The commit is spawned: wait until the Shared update has arrived.
+        // (The spawned commit of the Shared add above may land here too.)
+        let shared_update = [
+            format!("+{}", new_shared.target),
+            format!("-{}", shared.data.target),
+        ];
+        let mut got = Vec::new();
+        for _ in 0..100 {
+            got = sent.lock().unwrap().clone();
+            if shared_update.iter().all(|e| got.contains(e)) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            shared_update.iter().all(|e| got.contains(e)),
+            "the Shared update is sent: {got:?}"
+        );
+        let local_targets = [&local.data.target, &new_local.target];
+        assert!(
+            !got.iter()
+                .any(|e| local_targets.iter().any(|t| &e[1..] == t.as_str())),
+            "nothing of the Local update is sent: {got:?}"
+        );
+    }
+
+    /// M9: an update whose new link later work in the batch dropped commits
+    /// as a plain removal. Here `setSingleTarget` on the same source and
+    /// predicate prunes the staged new link and sets a third target.
+    #[tokio::test]
+    async fn test_commit_batch_publishes_an_update_broken_by_set_single_target_as_a_removal() {
+        let mut perspective = setup().await;
+        let context = AgentContext::main_agent();
+        let old: LinkExpression = perspective
+            .add_link(create_link(), LinkStatus::Shared, None, &context)
+            .await
+            .unwrap()
+            .into();
+        let source = old.data.source.clone();
+        let predicate = old.data.predicate.clone();
+        let updated = Link {
+            target: "test://updated".to_string(),
+            ..old.data.clone()
+        };
+
+        let batch_id = perspective.create_batch().await;
+        perspective
+            .update_link(old.clone(), updated, Some(batch_id.clone()), &context)
+            .await
+            .unwrap();
+        perspective
+            .execute_commands(
+                vec![Command {
+                    source: Some(source.clone()),
+                    predicate: predicate.clone(),
+                    target: Some("test://final".to_string()),
+                    local: None,
+                    action: Action::SetSingleTarget,
+                }],
+                source.clone(),
+                vec![],
+                Some(batch_id.clone()),
+                &context,
+            )
+            .await
+            .unwrap();
+
+        let pubsub = crate::pubsub::get_global_pubsub().await;
+        let mut rx = pubsub.subscribe_events();
+        perspective.commit_batch(batch_id, &context).await.unwrap();
+
+        let uuid = perspective.uuid.clone();
+        let mut updates = 0;
+        while let Ok(event) = rx.try_recv() {
+            if event.perspective.as_deref() == Some(uuid.as_str())
+                && event.topic == Topic::LinkUpdated
+            {
+                updates += 1;
+            }
+        }
+        assert_eq!(
+            updates, 0,
+            "no UPDATED for an update whose new link was dropped"
+        );
+
+        let stored: Vec<String> = perspective
+            .get_links(&LinkQuery {
+                source: Some(source),
+                predicate,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|l| l.data.target)
+            .collect();
+        assert_eq!(stored, vec!["test://final".to_string()]);
     }
 
     /// Regression: paginated `get_links(limit=N)` must use the bounded-heap

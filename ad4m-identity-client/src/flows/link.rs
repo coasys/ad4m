@@ -12,9 +12,11 @@
 //!    offer is claimed; the device's co-signature must cover the claim the store answered
 //!    (`link::verify_claim_view`); the claim's device key gives the match code both sides show.
 //! 4. [`LinkFlow::confirm`] after the person sees the same code: the `add` that spends the
-//!    claim, signed by the current master key (`identity.publish`); then, when the person
-//!    ticked "Keep my master key on this device too", the master key into the device's inbox
-//!    ([`super::master`]); then the device's entry in the private record.
+//!    claim, signed by the current master key (`identity.publish`); then the device's entry in
+//!    the private record (`holdsMaster: false`); then, when the person ticked "Keep my master
+//!    key on this device too" and the entry is in, the master key into the device's inbox
+//!    ([`super::master`]), marked `"offered"` in the entry. A failed entry write leaves the
+//!    send on the retry list.
 
 use std::cell::Cell;
 

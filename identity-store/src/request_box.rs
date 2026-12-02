@@ -43,19 +43,25 @@ impl Store {
             ));
         }
         let did = ad4m_identity_core::did_of(scid);
-        let now = self.now();
         let mut conn = self.db.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // The clock is read once the write lock is held, so the expiry and the room are judged
+        // at the time the request is stored.
+        let now = self.now();
         // Checked against the log as this transaction sees it: no revoke commits in between.
         let verified = self.verify_request_in(&tx, incoming, Some(&did), Signer::AnyKey)?;
         let signed = decode_header(incoming.header.unwrap_or_default())?;
         let chain = &verified.chain;
         let state = chain.state();
         let by = &verified.key_id;
-        let device = state
-            .keys
-            .get(by)
-            .is_some_and(|r| r.scopes.is_empty() && state.key_valid_at(by, chain.head().seq));
+        // The key is a device key valid at the head and at the position the request is signed
+        // for, so a key revoked since cannot post on an old position and one added since cannot
+        // post on a position before it existed.
+        let device = state.keys.get(by).is_some_and(|r| {
+            r.scopes.is_empty()
+                && state.key_valid_at(by, chain.head().seq)
+                && state.key_valid_at(by, signed.req.kel_seq)
+        });
         if !device {
             return Err(ApiError::forbidden(
                 "signer",
@@ -123,10 +129,13 @@ impl Store {
         incoming: &Incoming<'_>,
     ) -> Result<Vec<DeviceRequest>, ApiError> {
         let did = ad4m_identity_core::did_of(scid);
-        self.verify_request(incoming, Some(&did), Signer::AnyKey)?;
+        let mut conn = self.db.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // The reader is checked and the rows are selected in one transaction: a revoke that
+        // commits after the check cannot let a request a later poster wrote reach the reader.
+        self.verify_request_in(&tx, incoming, Some(&did), Signer::AnyKey)?;
         let now = to_sql(self.now())?;
-        let conn = self.db.lock()?;
-        let mut stmt = conn.prepare_cached(
+        let mut stmt = tx.prepare_cached(
             "SELECT id, by_key, posted, signed, created, expires FROM requests
              WHERE scid = ?1 AND created >= ?2 AND expires > ?3 ORDER BY created, rowid",
         )?;
@@ -142,6 +151,8 @@ impl Store {
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        tx.commit()?;
         rows.into_iter()
             .map(|(id, by, posted, signed, created, expires)| {
                 let posted: ad4m_ldk::identity::PostedRequest = serde_json::from_str(&posted)
@@ -167,9 +178,9 @@ impl Store {
         incoming: &Incoming<'_>,
     ) -> Result<(), ApiError> {
         let did = ad4m_identity_core::did_of(scid);
-        let now = to_sql(self.now())?;
         let mut conn = self.db.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = to_sql(self.now())?;
         // Checked against the log as this transaction sees it: no rotate commits in between.
         let verified = self.verify_request_in(&tx, incoming, Some(&did), Signer::AnyKey)?;
         let master =

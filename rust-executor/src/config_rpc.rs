@@ -333,7 +333,7 @@ fn next_start_accepts(values: &Map<String, Value>, start: &Ad4mConfig) -> Result
     merged.extend(start.config_overrides.clone());
     let file: ExecutorConfigFile =
         serde_json::from_value(Value::Object(merged)).map_err(|e| e.to_string())?;
-    let secrets = ExecutorSecrets::from_env(|name| std::env::var(name).ok(), &file)
+    let secrets = ExecutorSecrets::from_env(crate::config_file::process_env, &file)
         .map_err(|e| e.to_string())?;
     let mut next = file.to_ad4m_config(&secrets).map_err(|e| e.to_string())?;
     // `run` stops on SFU addresses it cannot use.

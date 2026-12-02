@@ -49,6 +49,18 @@ pub fn is_x25519_multikey(key: &str) -> bool {
     decode_x25519_multikey(key).is_some()
 }
 
+/// True when `key` is an X25519 multikey a key exchange with it gives a secret only its holder
+/// can compute: a small-order point (all-zero among them) gives every sender the same secret,
+/// so a record wrapped to it would open for anyone.
+pub fn is_usable_x25519_multikey(key: &str) -> bool {
+    let Some(bytes) = decode_x25519_multikey(key) else {
+        return false;
+    };
+    X25519Secret::from([0x2a; 32])
+        .diffie_hellman(&x25519_dalek::PublicKey::from(bytes))
+        .was_contributory()
+}
+
 /// The X25519 multikey of `secret`'s public key.
 pub fn x25519_multikey_of(secret: &X25519Secret) -> Multikey {
     encode_x25519_multikey(x25519_dalek::PublicKey::from(secret).as_bytes())

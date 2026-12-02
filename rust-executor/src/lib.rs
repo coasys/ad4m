@@ -19,6 +19,7 @@ pub mod hosting;
 pub mod identity;
 pub mod js_core;
 pub mod mcp;
+pub mod metrics;
 pub mod perspective_snapshot;
 pub mod perspectives;
 pub mod presence;
@@ -35,6 +36,7 @@ pub mod agent;
 pub mod ai_service;
 pub mod ai_sessions;
 pub mod billing;
+pub mod call_diag;
 mod dapp_server;
 pub mod db;
 pub mod db_backend;
@@ -42,6 +44,7 @@ mod events;
 pub mod init;
 pub mod languages;
 pub mod log_files;
+pub mod log_filter;
 pub mod logging;
 mod neighbourhoods;
 mod pubsub;
@@ -152,7 +155,13 @@ async fn holochain_signal_receiver() {
                             continue;
                         }
 
-                        let maybe_lang_address: Option<String> = {
+                        // A managed user's own cell (#1775): its signal goes to the language
+                        // as that user, so what the language does with it acts for that user.
+                        let user_route = holochain_service::user_cells::UserCells::global()
+                            .route_for_cell(&cell_id_key);
+                        let maybe_lang_address: Option<String> = if let Some(route) = &user_route {
+                            Some(route.language.clone())
+                        } else {
                             let handlers = js_core::languages_extension::HOLOCHAIN_SIGNAL_HANDLERS
                                 .read()
                                 .unwrap_or_else(|p| p.into_inner());
@@ -176,10 +185,18 @@ async fn holochain_signal_receiver() {
                                 args_json
                             );
                             let lang_addr = lang_address.clone();
+                            let signal_agent = match &user_route {
+                                Some(route) => agent::AgentContext::managed(route.did.clone()),
+                                None => agent::AgentContext::main_agent(),
+                            };
                             tokio::spawn(async move {
                                 let controller = languages::LanguageController::global_instance();
                                 if let Err(e) = controller
-                                    .execute_on_language(&lang_addr, &signal_script)
+                                    .execute_on_language_with_context(
+                                        &lang_addr,
+                                        &signal_script,
+                                        &signal_agent,
+                                    )
                                     .await
                                 {
                                     log::warn!(
@@ -883,6 +900,13 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
                     &config.admin_credential,
                 )
             })
+            .and_then(|()| {
+                crate::config::refuse_custody_channel_without_loopback_listener(
+                    config.custody_channel == Some(true),
+                    config.localhost,
+                    &config.tls,
+                )
+            })
     {
         return refused_start(
             exit::StartRefused::new(exit::ExitReason::ConfigRefused, reason).into(),
@@ -1071,6 +1095,8 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     // Start periodic memory diagnostics (logs RSS, jemalloc stats,
     // per-perspective data structure sizes every 30s).
     perspectives::memory_diagnostics::start_memory_diagnostics();
+    // Every 30 s, the languages with calls waiting (`[call-diag] event=language.queue`).
+    crate::languages::queue_report::start_queue_report();
 
     let app_dir = config
         .app_data_path

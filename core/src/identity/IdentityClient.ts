@@ -219,7 +219,7 @@ export class IdentityClient {
     /**
      * This executor's device string (`coasys:device:1:…`), to show as a QR code. Until it
      * expires (5 minutes) the executor reads its pre-join inbox; a holder's ticket raises
-     * `link-ticket` (the identity and the match code) once the executor claimed it. The operator
+     * `link-ticket` (the device string, the identity and the match code) once the executor claimed it. The operator
      * on this machine only. With `enc`, the custody service's own X25519 key (custody channel
      * only, 403 otherwise), the claim says `canKeepMaster` and carries that key.
      */
@@ -271,7 +271,10 @@ export class IdentityClient {
         return this.#apiClient.call("identity.inboxSealed", {});
     }
 
-    /** Deletes inbox message `id` at the store. The operator on this machine only. */
+    /**
+     * Deletes inbox message `id` at the store. Without `--custody-channel`, the operator on this
+     * machine; with it, only the custody credential (the operator gets 403).
+     */
     async inboxAck(id: string): Promise<boolean> {
         return this.#apiClient.call("identity.inboxAck", { id });
     }
@@ -318,8 +321,9 @@ export class IdentityClient {
     }
 
     /**
-     * The custody channel: the main agent's device keys (public keys only), the keys a master
-     * key sent to this computer is sealed to. Only the custody credential (the first line of the
+     * The custody channel: the main agent's device keys (public keys only). A master key is not
+     * sealed to them: it is sealed to the custody service's own `enc`, which the service passes
+     * to `claimOffer` or `prepareDevice`. Only the custody credential (the first line of the
      * executor's stdin) on a loopback listener of an executor started with `--custody-channel`;
      * any other caller, the admin credential included, gets 403.
      */
