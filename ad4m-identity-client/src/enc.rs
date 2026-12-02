@@ -139,7 +139,7 @@ pub(crate) fn take_from(
 ) -> Result<Taken, EncOpenError<InboxError>> {
     let mut drop = Vec::new();
     for message in messages {
-        let mut payload = match enc.open(&message.address(), &message.sealed) {
+        let payload = match enc.open(&message.address(), &message.sealed) {
             Ok(payload) => payload,
             Err(EncOpenError::Sealed(_)) => {
                 drop.push(message.id.clone());
@@ -154,7 +154,7 @@ pub(crate) fn take_from(
             Ok(Accept::KeepMaster { index }) => {
                 let master = match &payload.body {
                     InboxBody::Master { did, secret, .. } => {
-                        decode_secret(secret).map(|secret| TakenMaster {
+                        decode_secret(secret.as_str()).map(|secret| TakenMaster {
                             message_id: message.id.clone(),
                             did: did.clone(),
                             index,
@@ -163,7 +163,6 @@ pub(crate) fn take_from(
                     }
                     InboxBody::OfferTicket(_) => None,
                 };
-                payload.body.wipe();
                 match master {
                     Some(master) => {
                         return Ok(Taken {
@@ -174,9 +173,8 @@ pub(crate) fn take_from(
                     None => drop.push(message.id.clone()),
                 }
             }
-            Ok(Accept::ClaimOffer(_)) => payload.body.wipe(),
+            Ok(Accept::ClaimOffer(_)) => {}
             Ok(Accept::Stale) | Err(_) => {
-                payload.body.wipe();
                 drop.push(message.id.clone());
             }
         }
@@ -316,7 +314,7 @@ impl<R: ExecutorRpc> WithEncKey<R> {
     async fn inbox(&self) -> Result<Value, RpcError> {
         let mut entries = Vec::new();
         for message in self.sealed().await? {
-            let mut payload = match self.enc.open(&message.address(), &message.sealed) {
+            let payload = match self.enc.open(&message.address(), &message.sealed) {
                 Ok(payload) => payload,
                 Err(EncOpenError::Sealed(_)) => continue,
                 Err(EncOpenError::Unavailable(m)) => {
@@ -329,7 +327,6 @@ impl<R: ExecutorRpc> WithEncKey<R> {
                 InboxBody::Master { .. } => "master",
                 InboxBody::OfferTicket(_) => "offer-ticket",
             };
-            payload.body.wipe();
             entries.push(json!({
                 "id": message.id,
                 "kind": kind,
@@ -477,7 +474,7 @@ mod tests {
         let body = InboxBody::Master {
             did: chain.state().did.clone(),
             index,
-            secret: bs58::encode(secret.to_bytes()).into_string(),
+            secret: bs58::encode(secret.to_bytes()).into_string().into(),
         };
         let by = SignedBy {
             key_id: by.into(),

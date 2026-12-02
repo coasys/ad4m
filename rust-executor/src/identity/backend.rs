@@ -141,12 +141,15 @@ pub trait IdentityBackend: Send + Sync {
         write: &InboxWrite,
         req: &SignedRequest,
     ) -> Result<InboxStored, IdentityError>;
-    /// The messages of an inbox, oldest first, waiting up to `wait_s` (0–8) for one.
+    /// One page of an inbox: the messages with `seq` above `after` (0: from the first), oldest
+    /// first, as many as the store sends in one answer; empty once none is left. Waits up to
+    /// `wait_s` (0–8) for one.
     async fn inbox_list(
         &self,
         address: &InboxAddress,
         auth: &InboxAuth,
         wait_s: u8,
+        after: u64,
     ) -> Result<Vec<InboxMessage>, IdentityError>;
     /// Deletes message `id` of an inbox.
     async fn inbox_ack(
@@ -469,10 +472,11 @@ impl IdentityBackend for AgentLanguageBackend {
         address: &InboxAddress,
         auth: &InboxAuth,
         wait_s: u8,
+        after: u64,
     ) -> Result<Vec<InboxMessage>, IdentityError> {
         self.call(
             Capability::IdentityInboxList,
-            &[json(address)?, json(auth)?, wait_s.into()],
+            &[json(address)?, json(auth)?, wait_s.into(), after.into()],
             CallKind::Concurrent,
         )
         .await
