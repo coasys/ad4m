@@ -62,9 +62,11 @@ pub struct Settings {
     /// `CORS_ORIGINS`: the origins allowed to call from a browser (the auth domain, the web app).
     pub cors_origins: Vec<String>,
     /// `IDENTITY_BURST`: writes per identity at once (offer opens, inbox writes, record writes,
-    /// request posts), the identity bucket's size (default 10).
+    /// request posts), the identity bucket's size (default 10; 0 counts as 1). Each writing
+    /// key's bucket inside it holds 6/10 of that, at least 1 (`limits.rs`).
     pub identity_burst: u32,
-    /// `IDENTITY_REFILL_S`: seconds per write the identity bucket refills (default 60).
+    /// `IDENTITY_REFILL_S`: seconds per write the identity bucket refills (default 60); a
+    /// key's bucket takes twice as long. 0 counts as 1.
     pub identity_refill_s: u64,
     /// `HELD_LOG_BYTES`: the most heap the logs held folded in memory take together, by
     /// `held::held_bytes_of` (default 256 MiB; `held.rs`). A log whose fold is larger is folded
@@ -147,6 +149,9 @@ pub struct Store {
     started_at: u64,
     waits: Mutex<Waits>,
     fault: AtomicU8,
+    /// Run once by [`Store::checked`].
+    #[cfg(test)]
+    after_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Store {
@@ -161,6 +166,8 @@ impl Store {
             started_at,
             waits: Mutex::new(Waits::default()),
             fault: AtomicU8::new(Fault::None as u8),
+            #[cfg(test)]
+            after_check: Mutex::new(None),
         })
     }
 
@@ -175,6 +182,14 @@ impl Store {
             return Err(ApiError::internal(format!("injected fault {at:?}")));
         }
         Ok(())
+    }
+
+    /// A write calls this between its request check and its write: a test acts there.
+    pub(crate) fn checked(&self) {
+        #[cfg(test)]
+        if let Some(act) = self.after_check.lock().ok().and_then(|mut a| a.take()) {
+            act()
+        }
     }
 
     /// Now by the store's clock (unix seconds).
@@ -301,6 +316,13 @@ impl Store {
         Ok(gone)
     }
 }
+
+/// The store tests' person (`tests/common/agent.rs`) names this crate from outside.
+#[cfg(test)]
+extern crate self as identity_store;
+
+#[cfg(test)]
+mod race_tests;
 
 #[cfg(test)]
 mod tests {

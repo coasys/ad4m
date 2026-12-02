@@ -50,7 +50,7 @@
 //! each stale version, so two holders removing it at once leave one copy.
 
 use ad4m_identity_core::build::Signer;
-use ad4m_identity_core::inbox::{InboxAddress, InboxError};
+use ad4m_identity_core::inbox::{InboxAddress, InboxError, MASTER_TTL_S};
 use ad4m_identity_core::link::may_keep_master;
 use ad4m_identity_core::record::{DeviceEntry, DeviceKind, HoldsMaster, PrivateRecord};
 use ad4m_identity_core::{Event, KelChain, KeyId};
@@ -163,6 +163,8 @@ pub(crate) async fn push<R: ExecutorRpc>(
         let write = InboxWrite {
             sealed: signer.seal_self(did, sign, enc, &address, by.clone(), clock.now(), random)?,
             bind: None,
+            // The store drops the key when it stops being good ([`MASTER_TTL_S`]).
+            ttl: Some(MASTER_TTL_S),
         };
         let at = MasterPosition {
             did,
@@ -172,9 +174,7 @@ pub(crate) async fn push<R: ExecutorRpc>(
         let path = format!("/v1/inbox/{scid}/{key_id}");
         let body = body_bytes(&write)?;
         let request = master_request(&at, signer, "PUT", &path, &body, random, clock.now())?;
-        let stored = executor
-            .inbox_put(&address, &write.sealed, None, &request)
-            .await?;
+        let stored = executor.inbox_put(&address, &write, &request).await?;
         Ok::<_, ClientError>(stored.id)
     };
     let sent = put.await;

@@ -10,7 +10,7 @@ use ad4m_identity_core::inbox::InboxAddress;
 use ad4m_identity_core::record::{RecordReceipt, SealedRecord, RECORD_KEY_LEN};
 use ad4m_identity_core::Event;
 use ad4m_ldk::identity::{
-    DeviceRequest, DeviceRequestBody, InboxBind, InboxStored, OfferListing, OfferOpened,
+    DeviceRequest, DeviceRequestBody, InboxStored, InboxWrite, OfferListing, OfferOpened,
     SignedHead, SignedOffer, SignedRequest,
 };
 use zeroize::Zeroize;
@@ -273,23 +273,18 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
         .await
     }
 
-    /// Puts a sealed message into an inbox with the master-signed `request` of the write
-    /// (`bind` names the bound offer of a pre-join address).
+    /// Puts `write` into an inbox with the master-signed `request` of it. The request signs the
+    /// body the store reads, so every field of `write` goes along (`bind` names the bound offer
+    /// of a pre-join address, `ttl` how long the store keeps the message).
     pub async fn inbox_put(
         &self,
         address: &InboxAddress,
-        sealed: &str,
-        bind: Option<&InboxBind>,
+        write: &InboxWrite,
         request: &SignedRequest,
     ) -> Result<InboxStored, RpcError> {
-        let mut params = json!({
-            "address": address_json(address),
-            "sealed": sealed,
-            "request": json_of(request)?,
-        });
-        if let Some(bind) = bind {
-            params["bind"] = json_of(bind)?;
-        }
+        let mut params = json_of(write)?;
+        params["address"] = address_json(address);
+        params["request"] = json_of(request)?;
         self.call("identity.inboxPut", params).await
     }
 

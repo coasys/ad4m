@@ -48,6 +48,7 @@ fn receipt(version: u64) -> RecordReceipt {
         version,
         envelope: "QmEnvelope".into(),
         seq: 4,
+        time: 1_700_000_000,
         store: "did:key:zStore".into(),
         sig: "zReceiptSig".into(),
     }
@@ -534,6 +535,7 @@ fn identity_inbox_record_and_request_calls() {
     let write = InboxWrite {
         sealed: "AAAA".into(),
         bind: None,
+        ttl: None,
     };
     assert_eq!(
         block_on(lang.identity_inbox_put(joined.clone(), write.clone(), request()))
@@ -571,6 +573,7 @@ fn identity_inbox_record_and_request_calls() {
         wrapped: [("d1".to_string(), "AAAA".to_string())]
             .into_iter()
             .collect(),
+        key_hash: "QmKey".into(),
         recovery_key: None,
         recovery_attestation: None,
         nonce: "zNonce".into(),
@@ -630,13 +633,15 @@ fn inbox_record_and_request_wire_types_use_the_stores_field_names() {
                 sign: "z6MkDev".into(),
                 r: "zR".into(),
             }),
+            ttl: Some(60),
         },
-        json!({"sealed": "AAAA", "bind": {"scid": "zScid", "offerId": "zOffer", "sign": "z6MkDev", "r": "zR"}}),
+        json!({"sealed": "AAAA", "bind": {"scid": "zScid", "offerId": "zOffer", "sign": "z6MkDev", "r": "zR"}, "ttl": 60}),
     );
     wire(
         &InboxWrite {
             sealed: "AAAA".into(),
             bind: None,
+            ttl: None,
         },
         json!({"sealed": "AAAA"}),
     );
@@ -665,6 +670,7 @@ fn inbox_record_and_request_wire_types_use_the_stores_field_names() {
             wrapped: [("d1".to_string(), "AAAA".to_string())]
                 .into_iter()
                 .collect(),
+            key_hash: "QmKey".into(),
             recovery_key: Some("z6LSRec".into()),
             recovery_attestation: Some(RecoveryAttestation {
                 key_id: "m0".into(),
@@ -675,10 +681,10 @@ fn inbox_record_and_request_wire_types_use_the_stores_field_names() {
             signer: "d1".into(),
             sig: "zSig".into(),
         },
-        json!({"version": 2, "wrapped": {"d1": "AAAA"}, "recoveryKey": "z6LSRec", "recoveryAttestation": {"keyId": "m0", "sig": "zAtt"},
+        json!({"version": 2, "wrapped": {"d1": "AAAA"}, "keyHash": "QmKey", "recoveryKey": "z6LSRec", "recoveryAttestation": {"keyId": "m0", "sig": "zAtt"},
                "nonce": "zNonce", "ciphertext": "BBBB", "signer": "d1", "sig": "zSig"}),
     );
-    let receipt_json = json!({"scid": "zScid", "version": 2, "envelope": "QmEnvelope", "seq": 4,
+    let receipt_json = json!({"scid": "zScid", "version": 2, "envelope": "QmEnvelope", "seq": 4, "time": 1_700_000_000u64,
                               "store": "did:key:zStore", "sig": "zReceiptSig"});
     wire(&receipt(2), receipt_json.clone());
     wire(
@@ -695,6 +701,7 @@ fn inbox_record_and_request_wire_types_use_the_stores_field_names() {
                 wrapped: [("d1".to_string(), "AAAA".to_string())]
                     .into_iter()
                     .collect(),
+                key_hash: "QmKey".into(),
                 recovery_key: None,
                 recovery_attestation: None,
                 nonce: "zNonce".into(),
@@ -704,8 +711,8 @@ fn inbox_record_and_request_wire_types_use_the_stores_field_names() {
             },
             receipt: receipt(2),
         },
-        json!({"record": {"version": 2, "wrapped": {"d1": "AAAA"}, "nonce": "zNonce", "ciphertext": "BBBB",
-                          "signer": "d1", "sig": "zSig"},
+        json!({"record": {"version": 2, "wrapped": {"d1": "AAAA"}, "keyHash": "QmKey", "nonce": "zNonce",
+                          "ciphertext": "BBBB", "signer": "d1", "sig": "zSig"},
                "receipt": receipt_json}),
     );
     wire(
