@@ -1310,6 +1310,7 @@ mod tests {
         let _serial = TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let (paths, spawned) = never_ready_llama(dir.path());
+        let (_held, held_port) = supervisor::silent_port();
         let failed = Supervised::start(
             ChildSpec {
                 name: "fake".into(),
@@ -1317,7 +1318,7 @@ mod tests {
                 args: vec!["-c".into(), "exit 3".into()],
                 env: vec![],
                 cwd: dir.path().to_path_buf(),
-                port: supervisor::choose_port(None, &[]).unwrap(),
+                port: held_port,
                 readiness: Readiness::Tcp,
                 log_file: dir.path().join("failed.log"),
             },
@@ -1427,7 +1428,7 @@ mod tests {
     async fn the_exit_stop_also_stops_a_runtime_that_is_starting() {
         let _serial = TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
-        let port = supervisor::choose_port(None, &[]).unwrap();
+        let (_held, port) = supervisor::silent_port();
         let supervised = Supervised::start(
             ChildSpec {
                 name: "fake".into(),
