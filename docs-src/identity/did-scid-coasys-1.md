@@ -788,8 +788,9 @@ new master and rewraps the record to the log's readers at the new head; until th
 still open the stored record, but no writer copies its recovery key. The record
 key is sealed (above) with `info = "coasys:record" ‖ 0x00 ‖ scid` to the `enc` key of every
 device key valid at the head without the bot mark (`wrapped[keyId]`), and to `recoveryKey` when
-set (`wrapped["recovery"]`). A writer reads the `enc` keys from the log, so a removed or revoked
-device cannot read a later version. `version` rises by one with each write (a host refuses any
+set (`wrapped["recovery"]`). A writer reads the `enc` keys from the log. A later version is not
+sealed to a device key the log has revoked. It is still sealed to the recovery key when one
+counts. `version` rises by one with each write (a host refuses any
 other than the stored version plus one; with no record stored the version is 0, so the first write
 is version 1); a reader refuses a version lower than one it has read. A host can serve back an
 older version with its valid receipt, so that high-water mark is the reader's own state: the
