@@ -732,6 +732,11 @@ request: a host refuses a read signed for another store (`403 store`), so a read
 replayed to a second host. A host checks the store, the method, the path (without the query),
 `expires` (at most 5 minutes ahead) and that the nonce is new.
 
+**Spent nonces.** A signed store request or pre-join read whose checks pass, the nonce's included,
+spends its nonce, whatever the host then answers: a write refused for room, rate or version, an
+acknowledgement of a message that is not there (`404`). The refused request changes nothing else,
+and a host refuses the same nonce for 10 minutes (`403 signer`), so a client signs again to retry.
+
 **Inbox reads.** A host answers a read with messages in a rising `seq` order after the
 `after` cursor (query, not signed), within a 4 MiB serialized page and with at least one
 message. The reader acknowledges what it handled and continues from the last `seq` until a page

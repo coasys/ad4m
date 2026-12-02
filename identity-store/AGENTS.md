@@ -22,7 +22,7 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `src/held.rs` | `HeldLogs`: the folds of recently used logs at their stored heads, bounded, least recently used out; `Store::held_chain`; `fold_bytes_of` (a fold's whole heap and its live part, for the bound and the per-log budget); `state_before` (a log's state before a seq, rebuilt from a later state) |
 | `src/log.rs` | `POST …/events` with the admission checks (below), log pages, heads, the key index; `admit_new_log` (the brake's place) |
 | `src/offers.rs` | the offer routes, the claim route, the device's state poll, the store's side of the claim check (`check_spend`, `spend`, `supersede`) |
-| `src/request.rs` | signed requests (`X-Coasys-Request`): checks, nonce replay guard (`take_nonce`, shared with pre-join reads), `percent_decode` |
+| `src/request.rs` | signed requests (`X-Coasys-Request`): checks, nonce replay guard (`take_nonce`, shared with pre-join reads), `SignedTx` (the transaction that keeps a spent nonce when its route refuses), `percent_decode` |
 | `src/inbox.rs` | the device inbox: pre-join and joined writes, reads (`X-Coasys-Inbox` for a pre-join read) and acknowledgements; `purge_ended` and `drop_closed_offer_messages`, which the append and the offer state changes call in their transactions |
 | `src/private.rs` | the private details record: one per identity, versioned, wrapped to exactly the log's readers |
 | `src/request_box.rs` | the request box: post, list, delete |
@@ -160,6 +160,13 @@ tests name them by these names.
   **path** (percent-decoded, without the query) match; `bodyHash` is the multihash of the raw
   body bytes; the nonce is new in 10 minutes. Offer routes take only the current master key.
   The agent language sends every body as its canonical JSON, so a signer hashes `JCS(body)`.
+- **A passed request spends its nonce**, signed request or pre-join read, whatever the route
+  then answers (`403 reader`/`writer`, `404`, `409`, `429`, …), so nobody who saw a refused
+  request can send it later. Every route that records a nonce runs in a `request::SignedTx`
+  (`take_nonce` takes no other transaction): dropped without `commit`, it rolls back to the
+  savepoint behind the nonce row and commits the nonce. A refusal before the nonce check (a bad
+  signature, an expired or frozen request, a `kelHash` the store does not hold) spends
+  nothing.
 - **Agent records**: `version` is unix milliseconds; the store takes a record only when its
   version is above the stored one and at most `MAX_VERSION_AHEAD_S` (300 s) past its clock
   (`400 version` otherwise, before any other check). Without that ceiling one write at a huge
@@ -393,8 +400,7 @@ tests name them by these names.
   method and path, with a fresh nonce. Listing never deletes. A read returns messages by a rising `seq` cursor (`?after=`) within a
   4 MiB serialized page (`MAX_INBOX_PAGE_BYTES`, at least one message per page), and the
   reader continues from the last `seq` until a page is empty; no write cap hides a ticket.
-  An acknowledgement checks the reader, spends the nonce and deletes in one transaction, and a
-  `404` spends no nonce.
+  An acknowledgement checks the reader and deletes in one transaction.
   Pre-join messages go whenever their offer leaves `open` (`offers::end`, the claim,
   `supersede`, `refresh`).
 - **Record rules.** Readers and writers are the identity's device keys without the bot mark and

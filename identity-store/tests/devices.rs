@@ -74,6 +74,17 @@ async fn signed_body(
     t.send(method, path, Some(bytes), Some(header)).await
 }
 
+/// The refusal of a request whose nonce the store has seen.
+fn assert_nonce_seen(reply: &Reply) {
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
+    assert_eq!(reply.body["error"], "signer", "{}", reply.body);
+    assert!(
+        reply.body.to_string().contains("the nonce was seen"),
+        "{}",
+        reply.body
+    );
+}
+
 fn bot_scope() -> BotScope {
     BotScope {
         can: vec!["read".into()],
@@ -249,24 +260,70 @@ async fn an_inbox_read_pages_by_a_rising_seq_within_a_byte_budget_and_the_reader
 }
 
 #[tokio::test]
-async fn a_refused_acknowledgement_spends_no_nonce() {
+async fn a_refused_acknowledgement_spends_its_nonce() {
     let t = TestStore::with_identity_burst(100);
     let alice = Person::new("alice");
     t.publish(&alice).await;
+    let d1 = ("d1", &alice.device_key(1));
     let ack = format!("/v1/inbox/{}/d1/nosuchmessage", alice.scid());
-    let header = alice.request(
-        "d1",
-        &alice.device_key(1),
-        "DELETE",
-        &ack,
-        b"",
-        t.now() + 60,
-    );
+    let header = alice.request(d1.0, d1.1, "DELETE", &ack, b"", t.now() + 60);
     let first = t.send("DELETE", &ack, None, Some(header.clone())).await;
     assert_eq!(first.status, StatusCode::NOT_FOUND);
-    // The 404 rolled the nonce back with the delete: the same request answers the same.
-    let again = t.send("DELETE", &ack, None, Some(header)).await;
-    assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.body);
+    assert_nonce_seen(&t.send("DELETE", &ack, None, Some(header)).await);
+}
+
+#[tokio::test]
+async fn a_refused_write_spends_its_nonce() {
+    // One token per key, so the second post is refused until the bucket refills.
+    let t = TestStore::with_settings(identity_store::Settings {
+        identity_burst: 1,
+        ..identity_store::Settings::default()
+    });
+    let alice = Person::new("alice");
+    t.publish(&alice).await;
+    let path = format!("/v1/requests/{}", alice.scid());
+    let d1 = ("d1", &alice.device_key(1));
+    let send = json!({"body": {"kind": "send-master"}, "expires": T0 + 3600});
+    let first = signed_body(&t, &alice, "POST", &path, &send, d1).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.body);
+
+    // The second send-master drops the older one and then finds no token.
+    let bytes = body(&send);
+    let header = alice.request(d1.0, d1.1, "POST", &path, &bytes, T0 + 300);
+    let refused = t
+        .send("POST", &path, Some(bytes.clone()), Some(header.clone()))
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        refused.body
+    );
+
+    // The bucket refills; whoever saw the refused post sends it again.
+    t.set_now(T0 + 240);
+    assert_nonce_seen(&t.send("POST", &path, Some(bytes), Some(header)).await);
+    // Only the nonce of the refused post was kept: the older request is still there.
+    let list = signed(&t, &alice, "GET", &path, d1).await;
+    assert_eq!(list.body.as_array().unwrap().len(), 1, "{}", list.body);
+    assert_eq!(list.body[0]["id"], first.body["id"]);
+}
+
+#[tokio::test]
+async fn a_refused_record_write_spends_its_nonce() {
+    let t = TestStore::with_identity_burst(100);
+    let alice = Person::new("alice");
+    t.publish(&alice).await;
+    let path = format!("/v1/private/{}", alice.scid());
+    let d1 = ("d1", &alice.device_key(1));
+    let v2 = body(&serde_json::to_value(alice.sealed_record(2, None)).unwrap());
+    let header = alice.request(d1.0, d1.1, "PUT", &path, &v2, t.now() + 60);
+    let refused = t
+        .send("PUT", &path, Some(v2.clone()), Some(header.clone()))
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    // Refused for its nonce now, before the version is looked at.
+    assert_nonce_seen(&t.send("PUT", &path, Some(v2), Some(header)).await);
 }
 
 #[tokio::test]
