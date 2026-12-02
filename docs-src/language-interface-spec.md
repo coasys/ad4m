@@ -430,7 +430,7 @@ path makes these calls.
 | `identityClaimOffer(did, offerId, claim)` | `string`, `string`, `Claim` | `Promise<ClaimReceipt>` | `POST /v1/offers/{scid}/{offerId}/claim` |
 | `identityOfferState(did, offerId, key, waitSec?)` | `string`, `string`, `string`, `number` | `Promise<OfferProgress>` | `GET /v1/offers/{scid}/{offerId}/state` |
 | `identityInboxPut(address, write, req)` | `InboxAddress`, `InboxWrite`, `SignedRequest` | `Promise<InboxStored>` | `PUT /v1/inbox/pre/{pre}` or `PUT /v1/inbox/{scid}/{keyId}` |
-| `identityInboxList(address, auth, waitSec?)` | `InboxAddress`, `SignedRequest \| PreInboxAuth`, `number` (0–8) | `Promise<InboxMessage[]>` | `GET` of the inbox `?wait=` |
+| `identityInboxList(address, auth, waitSec?, after?)` | `InboxAddress`, `SignedRequest \| PreInboxAuth`, `number` (0–8), `number` | `Promise<InboxMessage[]>` | `GET` of the inbox `?wait=&after=`: one page of the messages whose `seq` is above `after`; ask again with the last `seq` until a page is empty |
 | `identityInboxAck(address, id, auth)` | `InboxAddress`, `string`, `SignedRequest \| PreInboxAuth` | `Promise<void>` | `DELETE` of the inbox's `/{id}` |
 | `identityGetRecord(did, req)` | `string`, `SignedRequest` | `Promise<StoredRecord \| null>` (`{record, receipt}`) | `GET /v1/private/{scid}` |
 | `identityPutRecord(did, record, req)` | `string`, `SealedRecord`, `SignedRequest` | `Promise<RecordStored>` | `PUT /v1/private/{scid}` |
@@ -637,6 +637,20 @@ Language about the *set of local agents that exist on this executor*
 (used for routing and remote membership advertisement). The ambient
 acting agent is *which one of those local agents is currently
 acting*. Both concepts are needed; neither substitutes for the other.
+
+**Call scheduling and callbacks.** The executor may run more than one
+call at a time against a JS language's instance (eligible reads run
+beside other calls), each with its own acting agent. It never does so
+against a WASM language: wasm-bindgen polls all of a module's futures
+from one microtask queue that does not restore each task's acting-agent
+context, and the Rust ALDK's async exports hold the instance's single
+lock across their awaits, so every call into a WASM language runs
+ordered. Whatever fires from inside an export's invocation — an `emit*`
+import, a callback closure the language was handed, a promise it
+started — runs as that invoking call's agent, whichever agent that is.
+A call with no acting-agent token acts as no agent: the agent
+operations (`agentDid()`, `agentSign()`, `createSignedExpression()`,
+the sealed boxes) refuse rather than fall back to the main agent.
 
 #### Multi-user imports
 

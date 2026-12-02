@@ -88,7 +88,8 @@ CREATE TABLE IF NOT EXISTS claims (
     PRIMARY KEY (scid, offer_id)
 );
 CREATE TABLE IF NOT EXISTS inbox (
-    id         TEXT PRIMARY KEY,
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    id         TEXT NOT NULL UNIQUE,
     address    TEXT NOT NULL,
     scid       TEXT NOT NULL,
     key_id     TEXT,
@@ -99,7 +100,7 @@ CREATE TABLE IF NOT EXISTS inbox (
     expires    INTEGER NOT NULL,
     CHECK ((key_id IS NULL) <> (offer_id IS NULL))
 );
-CREATE INDEX IF NOT EXISTS inbox_address ON inbox(address, stored_at);
+CREATE INDEX IF NOT EXISTS inbox_address ON inbox(address, seq);
 CREATE INDEX IF NOT EXISTS inbox_scid ON inbox(scid);
 CREATE INDEX IF NOT EXISTS inbox_expires ON inbox(expires);
 CREATE TABLE IF NOT EXISTS records (

@@ -183,6 +183,11 @@ struct TestExecutor {
     device: SigningKey,
     identity: RefCell<Option<String>>,
     joins: RefCell<Vec<(String, String)>>,
+    /// A desktop executor with no operator record: a claim for its unbound agent is held
+    /// until `identity.acceptJoin`.
+    first_run: Cell<bool>,
+    /// The offer id of the held claim: the listed key binds nothing while it is set.
+    held: RefCell<Option<String>>,
     /// `identity.publish` calls that reached the store.
     publishes: Cell<usize>,
     /// The next `identity.publish` commits, then its answer is lost (a transport failure).
@@ -220,6 +225,8 @@ impl TestExecutor {
             device: SigningKey::from_bytes(&[seed; 32]),
             identity: RefCell::new(None),
             joins: RefCell::new(Vec::new()),
+            first_run: Cell::new(false),
+            held: RefCell::new(None),
             publishes: Cell::new(0),
             lose_publish_answer: Cell::new(false),
             refuse_publish: Cell::new(false),
@@ -272,7 +279,7 @@ impl TestExecutor {
         Ok(page)
     }
 
-    /// Records the identity when its log lists this executor's key.
+    /// Records the identity when its log lists this executor's key and no held claim listed it.
     async fn record_if_listed(&self, scid: &str) -> Result<Option<String>, RpcError> {
         let page = self.log(scid).await?;
         let events: Vec<Event> = page["events"]
@@ -283,7 +290,7 @@ impl TestExecutor {
             .collect();
         let chain = ad4m_identity_core::fold(&events).unwrap();
         let id = chain.state().key_id_of(&self.device_key()).cloned();
-        if id.is_some() {
+        if id.is_some() && self.held.borrow().is_none() {
             self.identity.borrow_mut().get_or_insert(scid.to_string());
         }
         Ok(id)
@@ -666,14 +673,17 @@ impl TestExecutor {
                 self.joins
                     .borrow_mut()
                     .push((offer.offer_id.clone(), offer.scid.clone()));
+                let needs_accept = self.first_run.get() && self.identity.borrow().is_none();
+                if needs_accept {
+                    *self.held.borrow_mut() = Some(offer.offer_id.clone());
+                }
                 Ok(json!({
                     "did": did_of(&offer.scid),
                     "offerId": offer.offer_id,
                     "matchCode": link::match_code(&offer.scid, &offer.offer_id, &self.device_key()),
                     "kind": body["kind"],
                     "expires": body["expires"],
-                    // An executor with an operator record: its claims need no accept.
-                    "needsAccept": false,
+                    "needsAccept": needs_accept,
                 }))
             }
             "identity.joinStatus" => {
@@ -703,6 +713,14 @@ impl TestExecutor {
                 if code != 200 {
                     return Err(Self::refused(code, &body));
                 }
+                if self.held.borrow().as_deref() == Some(offer_id)
+                    && (body["state"] == "claimed" || body["state"] == "spent")
+                {
+                    return Ok(json!({
+                        "state": "awaiting-accept", "did": did_of(&scid), "keyId": null,
+                        "seq": body["seq"],
+                    }));
+                }
                 let mut key_id = None;
                 if body["state"] == "spent" {
                     key_id = self.record_if_listed(&scid).await?;
@@ -710,6 +728,16 @@ impl TestExecutor {
                 Ok(json!({
                     "state": body["state"], "did": did_of(&scid), "keyId": key_id, "seq": body["seq"],
                 }))
+            }
+            "identity.acceptJoin" => {
+                if self.held.borrow().as_deref() != p["offerId"].as_str() {
+                    return Err(RpcError {
+                        code: 404,
+                        message: "not-found: no claim of this offer awaits accept".into(),
+                    });
+                }
+                *self.held.borrow_mut() = None;
+                Ok(json!({ "accepted": true }))
             }
             "identity.inboxPut" => {
                 if self.refuse_inbox_put.replace(false) {
@@ -6001,6 +6029,48 @@ async fn a_restore_whose_vault_refuses_after_the_publish_is_recovered_by_the_wor
     let status = new.status().await.unwrap();
     assert_eq!(status.did.as_deref(), Some(did.as_str()));
     assert_eq!(status.key_id.as_deref(), Some(enrolled.key_id.as_str()));
+}
+
+/// A restore on a desktop executor with no operator record: the executor holds the claim of
+/// the restoring computer until `identity.acceptJoin`. A restore that answers success leaves
+/// this computer speaking for the identity, on the first run and on the words typed again.
+#[tokio::test]
+async fn a_restore_on_a_first_run_desktop_binds_this_computer() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let new = custody(&store, 4);
+    new.fake().first_run.set(true);
+    let vault = MemoryVault::new();
+    let new_vault = MemoryVault::new();
+    let did = create(&a, &vault, 52).await;
+    let words = words::from_entropy(&[52; 16]);
+
+    // What the executor speaks for after the restore, and after a second one.
+    let mut spoken_for = Vec::new();
+    for _ in 0..2 {
+        let mut flow =
+            RestoreFlow::start(&new, &new_vault, words.phrase(), &SystemClock, &OsRandom)
+                .await
+                .unwrap();
+        let restored = flow
+            .finish(&[], None, entry("New laptop", DeviceKind::DesktopApp))
+            .await
+            .unwrap();
+        // The flow reports success: the log lists the key and the record is written.
+        let enrolled = restored.enrolled.as_ref().unwrap();
+        enrolled.record.as_ref().unwrap();
+        let chain = ad4m_identity_core::fold(&new.events(&did).await.unwrap()).unwrap();
+        assert!(chain
+            .state()
+            .key_valid_at(&enrolled.key_id, chain.head().seq));
+        spoken_for.push(new.status().await.unwrap().did);
+    }
+    assert_eq!(
+        spoken_for,
+        vec![Some(did.clone()), Some(did)],
+        "calls that reached the executor: {:?}",
+        new.fake().methods()
+    );
 }
 
 /// An executor that refuses `identity.claimOffer` while `refuse` is set (the link of the

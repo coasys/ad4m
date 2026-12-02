@@ -793,10 +793,8 @@ mod resolution_tests {
             .may_receive(&event(Audience::LocalOperator)));
     }
 
-    /// Review coasys/ad4m#1635: the custody credential exists for the custody calls on this
-    /// machine. Today it opens a full operator (`ALL_CAPABILITY`) on any listener, network
-    /// included, so it is a second administrator. It must be refused off loopback and hold no
-    /// capability beyond the custody calls. Fails at 6e0ac329e.
+    /// The custody credential exists for the custody calls on this machine: it is refused off
+    /// loopback and holds no capability, so it is never a second administrator.
     #[test]
     fn the_custody_credential_is_no_operator_off_loopback_or_outside_the_custody_calls() {
         ensure_db();

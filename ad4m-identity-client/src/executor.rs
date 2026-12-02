@@ -103,6 +103,10 @@ pub struct OfferClaimed {
     pub offer_id: String,
     pub match_code: String,
     pub expires: u64,
+    /// A desktop executor's first claim is held until the person at this computer accepts it
+    /// ([`ViaExecutor::accept_join`]); until then the `add` binds nothing.
+    #[serde(default)]
+    pub needs_accept: bool,
 }
 
 /// `identity.log`.
@@ -392,6 +396,16 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
             params["hint"] = json!(hint);
         }
         self.call("identity.claimOffer", params).await
+    }
+
+    /// Accepts the held first claim `offer_id` of a desktop executor, the person at this
+    /// computer's call: the `add` that spends it then binds the main agent and records the
+    /// operator.
+    pub async fn accept_join(&self, offer_id: &str) -> Result<(), RpcError> {
+        let _: Value = self
+            .call("identity.acceptJoin", json!({ "offerId": offer_id }))
+            .await?;
+        Ok(())
     }
 
     /// The record key that `wrapped` (the executor's entry of a record's `wrapped`) seals to

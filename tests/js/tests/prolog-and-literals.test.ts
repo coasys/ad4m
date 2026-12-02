@@ -8,6 +8,7 @@ import { Ad4mClient, Link, LinkQuery, Literal, PerspectiveProxy,
     ReadOnly,
     HasMany,
     Model,
+    LiveQuery,
     Optional,
     PropertyOptions,
     concat,
@@ -15,8 +16,20 @@ import { Ad4mClient, Link, LinkQuery, Literal, PerspectiveProxy,
     focus,
     path as shaclPath,
 } from "@coasys/ad4m";
-import { readFileSync } from "node:fs";
-import { startExecutor, baseUrl, quitExecutor, pollUntil, assertStaysFalse, sleep } from "../utils/utils";
+
+/** Opens the live query's first value, then calls `onChange` with every
+ *  later result (`initial` false), and returns the opening value. */
+async function watch<T>(
+    live: LiveQuery<T>,
+    onChange: (data: T) => void,
+): Promise<T> {
+    const opening = await live.first;
+    live.subscribe((s) => {
+        if (s.status === "ready" && !s.initial) onChange(s.data!);
+    });
+    return opening;
+}
+import { startExecutor, baseUrl, quitExecutor, pollUntil, assertStaysFalse } from "../utils/utils";
 import { getFreePorts, registerPorts, deregisterPorts } from "../helpers/ports.js";
 import path from "path";
 import { fileURLToPath } from 'url';
@@ -90,7 +103,7 @@ describe("Prolog + Literals", () => {
                 type: string = ""
 
                 static async all(perspective: PerspectiveProxy): Promise<Message[]> {
-                    return Message.query(perspective).get() as Promise<Message[]>
+                    return Message.findAll(perspective) as Promise<Message[]>
                 }
 
                 @Optional({
@@ -120,15 +133,15 @@ describe("Prolog + Literals", () => {
                 // isSubjectInstance = [hasLink("todo://state")]
 
                 static async all(perspective: PerspectiveProxy): Promise<Todo[]> {
-                    return Todo.query(perspective).get() as Promise<Todo[]>
+                    return Todo.findAll(perspective) as Promise<Todo[]>
                 }
 
                 static async allReady(perspective: PerspectiveProxy): Promise<Todo[]> {
-                    return Todo.query(perspective).where({ state: "todo://ready" }).get() as Promise<Todo[]>
+                    return Todo.findAll(perspective, { where: { state: "todo://ready" } }) as Promise<Todo[]>
                 }
 
                 static async allDone(perspective: PerspectiveProxy): Promise<Todo[]> {
-                    return Todo.query(perspective).where({ state: "todo://done" }).get() as Promise<Todo[]>
+                    return Todo.findAll(perspective, { where: { state: "todo://done" } }) as Promise<Todo[]>
                 }
 
                 //@ts-ignore
@@ -163,19 +176,6 @@ describe("Prolog + Literals", () => {
                 const classes = await perspective!.shapes();
 
                 expect(classes.map((c) => c.name)).to.deep.equal(["Todo"])
-            })
-
-            it.skip("should generate correct SDNA from a JS class", async () => {
-                // @ts-ignore
-                const { name, sdna } = Todo.generateSDNA();
-
-                const regExp = /\("Todo", ([^)]+)\)/;
-                const matches = regExp.exec(sdna);
-                const value = matches![1];
-
-                const equal = readFileSync("./sdna/subject.pl").toString().replace(/c\)/g, `${value})`).replace(/\(c/g, `(${value}`);
-
-                expect(sdna.normalize('NFC')).to.equal(equal.normalize('NFC'))
             })
 
             it("should be possible to use that class for type-safe interaction with subject instances", async () => {
@@ -793,10 +793,10 @@ describe("Prolog + Literals", () => {
                     await recipe2.get();
 
                     const me = await ad4m!.agent.me();
-                    // @ts-ignore - author and timestamp are added by the system
+                    // @ts-ignore - author and createdAt are added by the system
                     expect(recipe2.author).to.equal(me!.did)
                     // @ts-ignore
-                    expect(recipe2.timestamp).to.not.be.undefined;
+                    expect(recipe2.createdAt).to.be.a('number');
                 })
 
                 it("get() returns all subject entity properties (via getData())", async () => {
@@ -811,7 +811,7 @@ describe("Prolog + Literals", () => {
 
                     await recipe.save();
 
-                    const data = await recipe.get();
+                    const data = (await recipe.get())!;
 
                     expect(data.name).to.equal("getData all test");
                     expect(data.booleanTest).to.equal(true);
@@ -1144,14 +1144,9 @@ describe("Prolog + Literals", () => {
 
                     // 2. Timestamps
                     // Sort recipes by timestamp to ensure consistent ordering
-                    const sortedRecipes = [...allRecipes].sort((a, b) => {
-                        const aTime = typeof a.timestamp === 'number' ? a.timestamp : parseInt(a.timestamp);
-                        const bTime = typeof b.timestamp === 'number' ? b.timestamp : parseInt(b.timestamp);
-                        return aTime - bTime;
-                    });
-                    const recipe2timestamp = typeof sortedRecipes[1].timestamp === 'number' 
-                        ? sortedRecipes[1].timestamp 
-                        : parseInt(sortedRecipes[1].timestamp); // Second recipe by timestamp
+                    const sortedRecipes = [...allRecipes].sort((a, b) => a.createdAt - b.createdAt);
+                    const recipe2timestamp = sortedRecipes[1].createdAt; // Second recipe by timestamp
+                    expect(recipe2timestamp).to.be.a('number');
                     
                     // Test less than (lt) operation on timestamp
                     const recipes5 = await Recipe.findAll(perspective!, { where: { timestamp: { lt: recipe2timestamp } } });
@@ -1539,7 +1534,7 @@ describe("Prolog + Literals", () => {
                     expect(count3).to.equal(5);
                 });
 
-                it("count() and countSubscribe() work on the query builder", async () => {
+                it("count() and a live count", async () => {
                     // Create recipes
                     const recipe1 = new Recipe(perspective!);
                     recipe1.name = "Recipe 1";
@@ -1553,30 +1548,23 @@ describe("Prolog + Literals", () => {
                     recipe3.name = "Recipe 3";
                     await recipe3.save();
 
-                    // Test count() on query builder
-                    const query = Recipe.query(perspective!);
-                    const count = await query.count();
+                    // Test count()
+                    const count = await Recipe.count(perspective!);
                     expect(count).to.equal(3);
 
                     // Test count with where clause
-                    const filteredQuery = Recipe.query(perspective!)
-                        .where({ name: ["Recipe 1", "Recipe 2"] });
-                    const filteredCount = await filteredQuery.count();
+                    const filteredCount = await Recipe.count(perspective!, {
+                        where: { name: ["Recipe 1", "Recipe 2"] }
+                    });
                     expect(filteredCount).to.equal(2);
 
-                    // Test countSubscribe
+                    // A live count
                     let lastCount = 0;
-                    const builder = Recipe.query(perspective!);
-                    const subscription = await builder
-                        .countSubscribe((count) => {
-                            lastCount = count;
-                        });
+                    const live = Recipe.query(perspective!, { limit: 0, count: true });
+                    const subscription = (await watch(live, (page) => {
+                        lastCount = page.totalCount!;
+                    })).totalCount;
                     expect(subscription).to.equal(3);
-
-                    // Subscription-init delay: SPARQL change-watchers register
-                    // asynchronously inside the executor — no observable "ready"
-                    // state exists to poll for, so a fixed delay is required.
-                    await sleep(500);
 
                     // Add another recipe and verify callback is called
                     const recipe4 = new Recipe(perspective!);
@@ -1595,7 +1583,7 @@ describe("Prolog + Literals", () => {
                     expect(lastCount).to.equal(4);
 
                     // Dispose the subscription to prevent cross-test interference
-                    builder.dispose();
+                    live.dispose();
                 })
 
                 it("count() works with advanced where conditions (gt, between, timestamp)", async () => {
@@ -1649,51 +1637,27 @@ describe("Prolog + Literals", () => {
                     expect(countLt3).to.equal(findAllLt3.length);
                     expect(countLt3).to.equal(2); // recipes 1 and 2
 
-                    // Test query builder count() with gt operator
-                    const queryCountGt3 = await Recipe.query(perspective!)
-                        .where({ number: { gt: 3 } })
-                        .count();
-                    const queryGetGt3 = await Recipe.query(perspective!)
-                        .where({ number: { gt: 3 } })
-                        .get();
-                    expect(queryCountGt3).to.equal(queryGetGt3.length);
-                    expect(queryCountGt3).to.equal(2);
-
-                    // Test query builder count() with between operator
-                    const queryCountBetween = await Recipe.query(perspective!)
-                        .where({ number: { between: [2, 4] } })
-                        .count();
-                    const queryGetBetween = await Recipe.query(perspective!)
-                        .where({ number: { between: [2, 4] } })
-                        .get();
-                    expect(queryCountBetween).to.equal(queryGetBetween.length);
-                    expect(queryCountBetween).to.equal(3);
-
                     // Test count() with timestamp filtering
                     // Get the timestamp of recipe3
                     const allRecipes = await Recipe.findAll(perspective!);
                     const recipe3Instance = allRecipes.find((r: any) => r.name === "Recipe 3");
                     expect(recipe3Instance).to.not.be.undefined;
                     
-                    if (recipe3Instance && recipe3Instance.timestamp) {
-                        // Convert timestamp to number if it's a string
-                        const recipe3Timestamp = typeof recipe3Instance.timestamp === 'string' 
-                            ? new Date(recipe3Instance.timestamp).getTime() 
-                            : recipe3Instance.timestamp;
-                        
-                        // Count recipes with timestamp greater than recipe3's timestamp
-                        const countAfterRecipe3 = await Recipe.count(perspective!, { 
-                            where: { timestamp: { gt: recipe3Timestamp } } 
-                        });
-                        const findAllAfterRecipe3 = await Recipe.findAll(perspective!, { 
-                            where: { timestamp: { gt: recipe3Timestamp } } 
-                        });
-                        expect(countAfterRecipe3).to.equal(findAllAfterRecipe3.length);
-                        expect(countAfterRecipe3).to.be.at.least(2); // At least recipes 4 and 5
-                    }
+                    const recipe3Timestamp = recipe3Instance!.createdAt;
+                    expect(recipe3Timestamp).to.be.a('number');
+
+                    // Count recipes with timestamp greater than recipe3's timestamp
+                    const countAfterRecipe3 = await Recipe.count(perspective!, {
+                        where: { timestamp: { gt: recipe3Timestamp } }
+                    });
+                    const findAllAfterRecipe3 = await Recipe.findAll(perspective!, {
+                        where: { timestamp: { gt: recipe3Timestamp } }
+                    });
+                    expect(countAfterRecipe3).to.equal(findAllAfterRecipe3.length);
+                    expect(countAfterRecipe3).to.be.at.least(2); // At least recipes 4 and 5
                 })
 
-                it("paginate() and paginateSubscribe() work on the query builder", async () => {
+                it("paginate() and a live page", async () => {
                     // Create test recipes
                     for (let i = 1; i <= 10; i++) {
                         const recipe = new Recipe(perspective!);
@@ -1702,24 +1666,24 @@ describe("Prolog + Literals", () => {
                     }
 
                     // Test paginate()
-                    const query = Recipe.query(perspective!);
-                    const page1 = await query.paginate(3, 1);
+                    const page1 = await Recipe.paginate(perspective!, 3, 1);
                     expect(page1.results.length).to.equal(3);
                     expect(page1.totalCount).to.equal(10);
                     expect(page1.results[0].name).to.equal("Recipe 1");
                     expect(page1.results[2].name).to.equal("Recipe 3");
 
-                    const page2 = await query.paginate(3, 2);
+                    const page2 = await Recipe.paginate(perspective!, 3, 2);
                     expect(page2.results.length).to.equal(3);
                     expect(page2.results[0].name).to.equal("Recipe 4");
 
-                    const lastPage = await query.paginate(3, 4);
+                    const lastPage = await Recipe.paginate(perspective!, 3, 4);
                     expect(lastPage.results.length).to.equal(1);
                     expect(lastPage.results[0].name).to.equal("Recipe 10");
 
-                    // Test paginateSubscribe()
+                    // A live page
                     let lastResult: any = null;
-                    const initialResult = await query.paginateSubscribe(3, 1, (result) => {
+                    const live = Recipe.query(perspective!, { limit: 3, offset: 0, count: true });
+                    const initialResult = await watch(live, (result) => {
                         lastResult = result;
                     });
 
@@ -1727,10 +1691,6 @@ describe("Prolog + Literals", () => {
                     expect(initialResult.totalCount).to.equal(10);
                     // Reset lastResult to verify we get an update
                     lastResult = null;
-
-                    // Subscription-init delay: SPARQL change-watchers register
-                    // asynchronously — no observable "ready" state to poll for.
-                    await sleep(500);
 
                     // Add a new recipe and verify subscription updates
                     const newRecipe = new Recipe(perspective!);
@@ -1753,10 +1713,10 @@ describe("Prolog + Literals", () => {
                     expect(lastResult.totalCount).to.equal(11);
 
                     // Dispose the subscription to prevent cross-test interference
-                    query.dispose();
+                    live.dispose();
                 })
 
-                it("query builder works with subscriptions", async () => {
+                it("a live query works with subscriptions", async () => {
                     @Model({
                         name: "Notification"
                     })
@@ -1789,22 +1749,19 @@ describe("Prolog + Literals", () => {
 
                     // Set up subscription for high-priority unread notifications
                     let updateCount = 0;
-                    const builder = Notification
-                        .query(perspective!)
-                        .where({ 
+                    const live = Notification.query(perspective!, {
+                        where: {
                             priority: { gt: 5 },
                             read: false
-                        });
-                    const initialResults = await builder
-                        .subscribe((newNotifications) => {
-                            notifications = newNotifications;
-                            updateCount++;
-                        });
+                        }
+                    });
+                    const initialResults = (await watch(live, (page) => {
+                        notifications = page.results;
+                        updateCount++;
+                    })).results;
 
-                    // Initially no results (subscribe() invokes callback with initial results)
+                    // Initially no results; the callback only sees later changes
                     expect(initialResults.length).to.equal(0);
-                    // Reset updateCount since subscribe() fires the callback once with initial results
-                    updateCount = 0;
 
                     // Add matching notification - should trigger subscription
                     const notification1 = new Notification(perspective!);
@@ -1855,10 +1812,10 @@ describe("Prolog + Literals", () => {
                     expect(notifications.length).to.equal(1);
 
                     // Dispose the subscription to prevent cross-test interference
-                    builder.dispose();
+                    live.dispose();
                 });
 
-                it("query builder should filter by subject class", async () => {
+                it("a query should filter by subject class", async () => {
                     // Define a second subject class
                     @Model({
                         name: "Note1"
@@ -1910,15 +1867,14 @@ describe("Prolog + Literals", () => {
                     await note2.save();
 
                     // Query for recipes - this should only return the recipe instance
-                    const note1Results = await Note1.query(perspective!).where({ name: "Test Item" }).get()
-                    
-                    //console.log("note1Results: ", note1Results)
-                    // This assertion will fail because the query builder doesn't filter by class
+                    const note1Results = await Note1.findAll(perspective!, { where: { name: "Test Item" } })
+
+                    // The query filters by class, so Note2's instance is not returned
                     expect(note1Results.length).to.equal(1);
                     expect(note1Results[0]).to.be.instanceOf(Note1);
                 });
 
-                it("query builder works with single query object, complex query and subscriptions", async () => {
+                it("a live query works with a single query object, a complex query and subscriptions", async () => {
                     @Model({
                         name: "Task"
                     })
@@ -1966,17 +1922,17 @@ describe("Prolog + Literals", () => {
 
                     // Set up subscription for upcoming incomplete tasks assigned to "alice"
                     let updateCount = 0;
-                    const builder = Task.query(perspective!, { 
+                    const live = Task.query(perspective!, { 
                         where: { 
                             dueDate: { lte: nextWeekTimestamp },
                             completed: false,
                             assignee: "alice"
                         }
                     });
-                    const initialResults = await builder.subscribe((newTasks) => {
-                        tasks = newTasks;
+                    const initialResults = (await watch(live, (page) => {
+                        tasks = page.results;
                         updateCount++;
-                    });
+                    })).results;
 
                     // Initially no results (returned via Promise, callback not fired)
                     expect(initialResults.length).to.equal(0);
@@ -2053,7 +2009,7 @@ describe("Prolog + Literals", () => {
                     expect(tasks.length).to.equal(1);   
 
                     // Dispose the subscription to prevent cross-test interference
-                    builder.dispose();
+                    live.dispose();
                 });
 
                 it("transform option in property decorators works", async () => {
@@ -2255,8 +2211,8 @@ describe("Prolog + Literals", () => {
                     it("should demonstrate subscription performance", async () => {
                         // Measure latency of update
                         const subscriptionCallback = sinon.fake();
-                        const queryBuilder = TestModel.query(perspective).where({ status: "perf-test" });
-                        await queryBuilder.subscribe(subscriptionCallback);
+                        const live = TestModel.query(perspective, { where: { status: "perf-test" } });
+                        await watch(live, subscriptionCallback);
 
                         const start = Date.now();
                         const model = new TestModel(perspective);
@@ -2285,21 +2241,26 @@ describe("Prolog + Literals", () => {
                         console.log(`TestModel.save() latency: ${saveLatency}ms`);
                         console.log(`Subscription update latency: ${subscriptionLatency}ms`);
 
-                        queryBuilder.dispose();
+                        live.dispose();
                     });
 
-                    // Two subscribeQuery() callers on the same query each get their
+                    // Two liveSparql() callers on the same query each get their
                     // own executor subscription. Disposing one, even twice, must not
                     // stop the other's updates.
-                    it("keeps the other subscribeQuery subscription alive when one proxy is disposed twice", async () => {
+                    it("keeps the other liveSparql subscription alive when one handle is disposed twice", async () => {
                         const query = "SELECT ?source ?predicate ?target WHERE { ?source ?predicate ?target . FILTER(?predicate = <test://shared-proxy>) }";
-                        const subA = await perspective.subscribeQuery(query);
-                        const subB = await perspective.subscribeQuery(query);
-                        expect(subB.id).to.not.equal(subA.id);
+                        const subA = perspective.liveSparql(query);
+                        const subB = perspective.liveSparql(query);
+                        await subA.first;
+                        await subB.first;
+                        expect(subA.getSnapshot().initial).to.equal(true);
                         const callbackA = sinon.fake();
                         const callbackB = sinon.fake();
-                        subA.onResult(callbackA);
-                        subB.onResult(callbackB);
+                        const onChange = (cb: sinon.SinonSpy) => (s: any) => {
+                            if (s.status === "ready" && !s.initial) cb(s.data);
+                        };
+                        subA.subscribe(onChange(callbackA));
+                        subB.subscribe(onChange(callbackB));
 
                         subA.dispose();
                         subA.dispose();
@@ -2312,7 +2273,7 @@ describe("Prolog + Literals", () => {
 
                         await pollUntil(() => callbackB.callCount >= 1, {
                             timeoutMs: 20000, intervalMs: 50,
-                            label: "remaining subscribeQuery proxy still receives updates after the other was disposed twice"
+                            label: "remaining liveSparql handle still receives updates after the other was disposed twice"
                         });
                         expect(JSON.stringify(callbackB.lastCall.args[0])).to.include("test://shared-proxy-target");
                         expect(callbackA.callCount).to.equal(0);
@@ -2321,7 +2282,7 @@ describe("Prolog + Literals", () => {
                     });
                 });
 
-                describe('ModelQueryBuilder', () => {
+                describe('Model.query (live)', () => {
                     let perspective: PerspectiveProxy;
 
                     // Define a simple test model
@@ -2341,7 +2302,7 @@ describe("Prolog + Literals", () => {
                     }
 
                     beforeEach(async () => {
-                        perspective = await ad4m!.perspective.add("query-builder-test");
+                        perspective = await ad4m!.perspective.add("query-live-test");
                         await TestModel.register(perspective!);
                     });
 
@@ -2353,16 +2314,13 @@ describe("Prolog + Literals", () => {
                     });
 
                     it('handles subscriptions and disposal correctly', async () => {
-                        // Create a query builder
-                        const builder = TestModel.query(perspective)
-                            .where({ status: "active" });
-
                         // Set up callback spies
                         const callback1 = sinon.fake();
                         const callback2 = sinon.fake();
 
                         // Create first subscription
-                        const initialResults1 = await builder.subscribe(callback1);
+                        const live1 = TestModel.query(perspective, { where: { status: "active" } });
+                        const initialResults1 = (await watch(live1, (page) => callback1(page.results))).results;
                         expect(initialResults1).to.be.an('array');
                         expect(initialResults1.length).to.equal(0);
 
@@ -2389,8 +2347,10 @@ describe("Prolog + Literals", () => {
                         expect(callback1.lastCall.args[0].length).to.equal(1);
                         expect(callback1.lastCall.args[0][0].name).to.equal("Test 1");
 
-                        // Create second subscription (should dispose first one)
-                        const initialResults2 = await builder.subscribe(callback2);
+                        // Dispose the first subscription, then open a second one
+                        live1.dispose();
+                        const live = TestModel.query(perspective, { where: { status: "active" } });
+                        const initialResults2 = (await watch(live, (page) => callback2(page.results))).results;
                         expect(initialResults2).to.be.an('array');
                         expect(initialResults2.length).to.equal(1);
 
@@ -2417,7 +2377,7 @@ describe("Prolog + Literals", () => {
                         expect(callback2.lastCall.args[0].length).to.equal(2);
 
                         // Dispose subscription
-                        builder.dispose();
+                        live.dispose();
 
                         // Add another model - should not trigger callback
                         const model3 = new TestModel(perspective);
@@ -2435,21 +2395,21 @@ describe("Prolog + Literals", () => {
                         expect(callback2.callCount).to.equal(1);
                     });
 
-                    // Builder A's dispose must leave builder B's subscription on the
+                    // Live query A's dispose must leave live B's subscription on the
                     // same query running.
-                    it('keeps another builder on the same query alive when one disposes', async () => {
-                        const builderA = TestModel.query(perspective).where({ status: "active" });
-                        const builderB = TestModel.query(perspective).where({ status: "active" });
+                    it('keeps another live on the same query alive when one disposes', async () => {
+                        const liveA = TestModel.query(perspective, { where: { status: "active" } });
+                        const liveB = TestModel.query(perspective, { where: { status: "active" } });
                         const callbackA = sinon.fake();
                         const callbackB = sinon.fake();
 
-                        const initialA = await builderA.subscribe(callbackA);
-                        const initialB = await builderB.subscribe(callbackB);
+                        const initialA = (await watch(liveA, (page) => callbackA(page.results))).results;
+                        const initialB = (await watch(liveB, (page) => callbackB(page.results))).results;
                         expect(initialA.length).to.equal(0);
                         expect(initialB.length).to.equal(0);
 
                         // A lets go; the executor must keep the subscription for B.
-                        await builderA.dispose();
+                        liveA.dispose();
 
                         const model = new TestModel(perspective);
                         model.name = "Shared 1";
@@ -2465,7 +2425,7 @@ describe("Prolog + Literals", () => {
                         expect(callbackA.callCount).to.equal(0);
 
                         // B lets go too: nothing fires any more.
-                        await builderB.dispose();
+                        liveB.dispose();
                         const model2 = new TestModel(perspective);
                         model2.name = "Shared 2";
                         model2.status = "active";
@@ -2476,16 +2436,13 @@ describe("Prolog + Literals", () => {
                     });
 
                     it('handles count subscriptions and disposal', async () => {
-                        const builder = TestModel.query(perspective)
-                            .where({ status: "active" });
+                        const live = TestModel.query(perspective, {
+                            where: { status: "active" }, limit: 0, count: true,
+                        });
 
                         const countCallback = sinon.fake();
-                        const initialCount = await builder.countSubscribe(countCallback);
+                        const initialCount = (await watch(live, (page) => countCallback(page.totalCount))).totalCount;
                         expect(initialCount).to.equal(0);
-
-                        // Subscription-init delay: SPARQL change-watchers register
-                        // asynchronously — no observable "ready" state to poll for.
-                        await sleep(500);
 
                         // Add a matching model
                         const model = new TestModel(perspective);
@@ -2494,8 +2451,8 @@ describe("Prolog + Literals", () => {
                         await model.save();
 
                         // Wait for subscription update with proper condition checking
-                        // countSubscribe() returns initial count via Promise only —
-                        // callback fires only for subsequent updates
+                        // The opening count comes from `first`; the callback
+                        // fires only for subsequent updates
                         await waitForCondition(
                             () => countCallback.callCount >= 1,
                             {
@@ -2510,7 +2467,7 @@ describe("Prolog + Literals", () => {
                         let count = countCallback.callCount
 
                         // Dispose subscription
-                        builder.dispose();
+                        live.dispose();
 
                         // Add another model - should not trigger callback
                         const model2 = new TestModel(perspective);
@@ -2526,17 +2483,14 @@ describe("Prolog + Literals", () => {
                     });
 
                     it('handles paginated subscriptions and disposal', async () => {
-                        const builder = TestModel.query(perspective)
-                            .where({ status: "active" });
+                        const live = TestModel.query(perspective, {
+                            where: { status: "active" }, limit: 2, offset: 0, count: true,
+                        });
 
                         const pageCallback = sinon.fake();
-                        const initialPage = await builder.paginateSubscribe(2, 1, pageCallback);
+                        const initialPage = await watch(live, pageCallback);
                         expect(initialPage.results.length).to.equal(0);
                         expect(initialPage.totalCount).to.equal(0);
-
-                        // Subscription-init delay: SPARQL change-watchers register
-                        // asynchronously — no observable "ready" state to poll for.
-                        await sleep(500);
 
                         // Add the first model and synchronize on its dispatch before
                         // saving the second. The underlying change-detection SPARQL is
@@ -2579,7 +2533,7 @@ describe("Prolog + Literals", () => {
                         let count = pageCallback.callCount
 
                         // Dispose subscription
-                        builder.dispose();
+                        live.dispose();
 
                         // Add another model - should not trigger callback
                         const model3 = new TestModel(perspective);
@@ -2719,16 +2673,14 @@ describe("Prolog + Literals", () => {
                         // Set up subscription for emoji content
                         let updateCount = 0;
                         let subscriptionResults: EmojiMessage[] = [];
-                        const builder = EmojiMessage.query(perspective!);
-                        const initialResults = await builder.subscribe((messages: EmojiMessage[]) => {
-                            subscriptionResults = messages;
+                        const live = EmojiMessage.query(perspective!);
+                        const initialResults = (await watch(live, (page) => {
+                            subscriptionResults = page.results;
                             updateCount++;
-                        });
+                        })).results;
 
-                        // Initially no results
+                        // Initially no results; the callback only sees later changes
                         expect(initialResults.length).to.equal(0);
-                        // Reset updateCount since subscribe() fires the callback once with initial results
-                        updateCount = 0;
 
                         // Create a message after setting up subscription - should trigger callback
                         const subscriptionMessage = new EmojiMessage(perspective!);
@@ -2776,7 +2728,7 @@ describe("Prolog + Literals", () => {
                         expect(found!.body).to.equal("Subscription test with emoji: 🎯✅");
 
                         // Dispose the subscription to prevent cross-test interference
-                        builder.dispose();
+                        live.dispose();
                     });
                 });
             })
@@ -3206,92 +3158,6 @@ describe("Prolog + Literals", () => {
 
     })
 
-    // SKIPPED: Embedding cache tests - only applies to Prolog-pooled mode
-    // These tests verify embedding URL post-processing with Prolog infer() queries.
-    // With SHACL migration, embedding queries should use SPARQL vector search instead.
-    // Keeping as reference for future SPARQL vector embedding implementation.
-    describe.skip('Embedding cache', () => {
-        let perspective: PerspectiveProxy | null = null;
-        const EMBEDDING_LANG = "QmzSYwdbqjGGbYbWJvdKA4WnuFwmMx3AsTfgg7EwbeNUGyE555c";
-
-        before(async () => {
-            perspective = await ad4m!.perspective.add("embedding-cache-test");
-        });
-
-        it('correctly post-processes nested query results containing embedding URLs', async () => {
-            // Create some links with embedding URLs
-            const embeddingUrl1 = `${EMBEDDING_LANG}://vector1/1.2,3.4,5.6`;
-            const embeddingUrl2 = `${EMBEDDING_LANG}://vector2/7.8,9.0,1.2`;
-            const embeddingUrl3 = `${EMBEDDING_LANG}://vector3/2.3,4.5,6.7`;
-
-            // Create a link structure that will produce nested results
-            await perspective!.add({
-                source: "test://root",
-                predicate: "test://has-vector",
-                target: embeddingUrl1
-            });
-
-            await perspective!.add({
-                source: embeddingUrl1,
-                predicate: "test://related-to",
-                target: embeddingUrl2
-            });
-
-            await perspective!.add({
-                source: embeddingUrl2,
-                predicate: "test://points-to",
-                target: embeddingUrl3
-            });
-
-            // Query that will produce nested results with embedding URLs at different levels
-            const result = await perspective!.infer(`
-                % Find all vectors connected to root
-                findall(
-                    [FirstVector, RelatedVectors],
-                    (
-                        % Get first vector from root
-                        triple("test://root", "test://has-vector", FirstVector),
-                        % Find all vectors related to the first one
-                        findall(
-                            [SecondVector, ThirdVector],
-                            (
-                                triple(FirstVector, "test://related-to", SecondVector),
-                                triple(SecondVector, "test://points-to", ThirdVector)
-                            ),
-                            RelatedVectors
-                        )
-                    ),
-                    Results
-                ).
-            `);
-
-            // The query should return a deeply nested structure:
-            // Results = [
-            //   [embeddingUrl1, [
-            //     [embeddingUrl2, embeddingUrl3]
-            //   ]]
-            // ]
-            console.log("result", result)
-            expect(result).to.be.an('array')
-            expect(result.length).to.be.greaterThan(0)
-
-            let binding = result[0]
-            expect(binding.Results).to.be.an('array');
-            expect(binding.Results).to.have.lengthOf(1);
-            
-            const [firstLevel] = binding.Results;
-            expect(firstLevel).to.be.an('array');
-            expect(firstLevel[0]).to.equal(embeddingUrl1);
-            expect(firstLevel[1]).to.be.an('array');
-            
-            const relatedVectors = firstLevel[1];
-            expect(relatedVectors).to.have.lengthOf(1);
-            expect(relatedVectors[0]).to.be.an('array');
-            expect(relatedVectors[0][0]).to.equal(embeddingUrl2);
-            expect(relatedVectors[0][1]).to.equal(embeddingUrl3);
-        });
-    });
-
     describe("Ad4mModel.fromJSONSchema", () => {
         let perspective: PerspectiveProxy | null = null
 
@@ -3433,12 +3299,6 @@ describe("Prolog + Literals", () => {
                 // @ts-ignore - properties are added dynamically from JSON Schema
                 expect(bob!.email).to.equal("bob.wilson@company.com")
 
-                // Verify the custom predicates were used by checking the generated SDNA
-                // @ts-ignore - generateSDNA is added dynamically
-                const sdna = ContactClass.generateSDNA()
-                expect(sdna.sdna).to.include("foaf://name")
-                expect(sdna.sdna).to.include("foaf://mbox")
-
                 // Test querying works with custom predicates
                 const bobQuery = await ContactClass.findAll(perspective!, {
                     where: { name: "Bob Wilson" }
@@ -3532,12 +3392,6 @@ describe("Prolog + Literals", () => {
                 // @ts-ignore - properties are added dynamically from JSON Schema
                 expect(expensiveProducts[0].name).to.equal("Gaming Laptop")
 
-                // Verify custom predicates from x-ad4m were used
-                // @ts-ignore - generateSDNA is added dynamically
-                const sdna = ProductClass.generateSDNA()
-                expect(sdna.sdna).to.include("product://title") // custom predicate for name
-                expect(sdna.sdna).to.include("product://cost")  // custom predicate for price
-                expect(sdna.sdna).to.include("product://description") // inferred from namespace + property
             })
         })
 
@@ -3609,12 +3463,6 @@ describe("Prolog + Literals", () => {
                 // @ts-ignore - properties are added dynamically from JSON Schema
                 expect(fitzgeraldBooks[0].title).to.equal("The Great Gatsby")
 
-                // Verify inferred predicates (should be book://title, book://author, etc.)
-                // @ts-ignore - generateSDNA is added dynamically
-                const sdna = BookClass.generateSDNA()
-                expect(sdna.sdna).to.include("book://title")
-                expect(sdna.sdna).to.include("book://writer")
-                expect(sdna.sdna).to.include("book://isbn")
             })
         })
 
@@ -3661,10 +3509,6 @@ describe("Prolog + Literals", () => {
                 // @ts-ignore - properties are added dynamically from JSON Schema
                 expect(instance.__ad4m_type).to.be.undefined
 
-                // Verify SDNA does NOT include ad4m://type auto-flag
-                // @ts-ignore - generateSDNA is added dynamically
-                const sdna = OptionalClass.generateSDNA()
-                expect(sdna.sdna).to.not.include('ad4m://type')
             })
 
             it("should work when properties have explicit initial values even if not required", async () => {
@@ -3693,12 +3537,6 @@ describe("Prolog + Literals", () => {
                 // @ts-ignore - className is added dynamically
                 expect(TestClass.className).to.equal("WithInitials")
 
-                // Verify SDNA has constructor actions
-                // @ts-ignore - generateSDNA is added dynamically
-                const sdna = TestClass.generateSDNA()
-                expect(sdna.sdna).to.include('constructor(')
-                expect(sdna.sdna).to.include('test://active')
-                expect(sdna.sdna).to.include('literal:number:0')
             })
 
             it("should handle complex property types with full data storage and retrieval", async () => {
@@ -3806,15 +3644,6 @@ describe("Prolog + Literals", () => {
                 // @ts-ignore - properties are added dynamically from JSON Schema
                 expect(advancedPosts[0].metadata.author).to.equal("Bob")
 
-                // Verify SDNA structure for complex types
-                // @ts-ignore - generateSDNA is added dynamically
-                const sdna = BlogPostClass.generateSDNA()
-                expect(sdna.sdna).to.include('collection(') // tags and categories should be collections
-                expect(sdna.sdna).to.include('property(') // title and metadata should be properties
-                expect(sdna.sdna).to.include('blogpost://title')
-                expect(sdna.sdna).to.include('blogpost://tags')
-                expect(sdna.sdna).to.include('blogpost://metadata')
-                expect(sdna.sdna).to.include('blogpost://categories')
             })
 
             it("should handle realistic Holon-like schema with nested objects", async () => {

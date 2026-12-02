@@ -167,14 +167,15 @@ pub async fn answer<R: ExecutorRpc>(
     }
 }
 
-/// [`answer`] with the 12 `words`, which a `confirm-revoke` asking for a rotation needs: the
+/// [`answer`] with the 12 `words`, which a `confirm-revoke` asking for a rotation needs. A
+/// `confirm-revoke` answered here always rotates, whether or not it asked to: the
 /// `rotate` to master *n*+1 is published first (it unlinks the listed keys still valid, so the
 /// log shows them ended there), then the listed keys are revoked with master
 /// *n*+1 ([`super::revoke::revoke_and_rotate`]; this device keeps *n*+1 and sends it to the apps
 /// that kept the master key, never to the keys being revoked), and the request is deleted with
 /// master *n*+1. A rotation that landed with a revoke that failed is `RotatedNotRevoked`, the
 /// request stays, and [`finish_answer`] publishes only the revoke (answering again would rotate
-/// again). Any other request is answered as [`answer`] does.
+/// again). A request of another kind is answered as [`answer`] does.
 pub async fn answer_with_words<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -240,8 +241,8 @@ pub async fn ask_for_master<R: ExecutorRpc>(
 }
 
 /// The device's side: asks a holder to revoke `key_ids` of `did`, its executor's identity,
-/// and with `rotate` to replace the master key in the same event ("Also replace my master
-/// key"; the holder needs the 12 words for it). Refused before the post when no key is named
+/// and with `rotate` to replace the master key too ("Also replace my master key": a
+/// `rotate` event, then the revoke; the holder needs the 12 words for it). Refused before the post when no key is named
 /// or a named key is not valid at the head. Answers the request's id.
 pub async fn ask_confirm_revoke<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,

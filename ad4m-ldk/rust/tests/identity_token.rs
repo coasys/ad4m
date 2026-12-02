@@ -266,9 +266,10 @@ impl IdentityCapability for Agent {
         _address: InboxAddress,
         auth: InboxAuth,
         wait_s: u8,
+        after: u64,
     ) -> LanguageResult<Vec<InboxMessage>> {
         self.calls.push(format!(
-            "inbox {} {wait_s}",
+            "inbox {} {wait_s} {after}",
             match auth {
                 InboxAuth::Request(_) => "request",
                 InboxAuth::Pre(_) => "pre",
@@ -335,6 +336,7 @@ impl IdentityCapability for Agent {
 
 fn message() -> InboxMessage {
     InboxMessage {
+        seq: 41,
         id: "zMsg".into(),
         sealed: "AAAA".into(),
         writer: InboxWriter::Master {
@@ -547,11 +549,11 @@ fn identity_inbox_record_and_request_calls() {
         })
     );
     assert_eq!(
-        block_on(lang.identity_inbox_list(joined.clone(), InboxAuth::Request(request()), 8))
+        block_on(lang.identity_inbox_list(joined.clone(), InboxAuth::Request(request()), 8, 41))
             .unwrap(),
         vec![message()]
     );
-    block_on(lang.identity_inbox_list(pre.clone(), InboxAuth::Pre(pre_auth()), 0)).unwrap();
+    block_on(lang.identity_inbox_list(pre.clone(), InboxAuth::Pre(pre_auth()), 0, 0)).unwrap();
     block_on(lang.identity_inbox_ack(pre, "zMsg".into(), InboxAuth::Pre(pre_auth()))).unwrap();
     let err =
         block_on(lang.identity_inbox_ack(joined, "zOther".into(), InboxAuth::Request(request())))
@@ -598,8 +600,8 @@ fn identity_inbox_record_and_request_calls() {
     assert_eq!(
         lang.calls,
         vec![
-            "inbox request 8",
-            "inbox pre 0",
+            "inbox request 8 41",
+            "inbox pre 0 0",
             "requests 7",
             "delete zReq"
         ]
@@ -640,7 +642,7 @@ fn inbox_record_and_request_wire_types_use_the_stores_field_names() {
     );
     wire(
         &message(),
-        json!({"id": "zMsg", "sealed": "AAAA", "writer": {"kind": "master", "scid": "zScid", "keyId": "m1"},
+        json!({"seq": 41, "id": "zMsg", "sealed": "AAAA", "writer": {"kind": "master", "scid": "zScid", "keyId": "m1"},
                "storedAt": 1_700_000_000u64, "expires": 1_702_592_000u64}),
     );
     wire(
