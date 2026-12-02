@@ -448,10 +448,35 @@ const PENDING_DELETE: &str = "delete";
 #[cfg(test)]
 pub(crate) static BEFORE_KEY_SELECTION: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
 
-/// Test seam: runs once in [`Grants::end_pending`], before the grants end, so a test can run
-/// a renewal at that point.
+/// A test seam that runs once for the grant it names.
 #[cfg(test)]
-pub(crate) static BEFORE_GRANT_END: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+pub(crate) type GrantSeam = Mutex<Option<(TokenId, Box<dyn FnOnce() + Send>)>>;
+
+/// Runs `seam` when it names `id`.
+#[cfg(test)]
+fn run_seam(seam: &GrantSeam, id: &TokenId) {
+    let mut slot = seam.lock().unwrap();
+    if slot.as_ref().is_some_and(|(named, _)| named == id) {
+        let (_, hook) = slot.take().unwrap();
+        drop(slot);
+        hook();
+    }
+}
+
+/// Test seam: runs in [`Grants::end_if`] under the lock, before `ends` judges the grant it
+/// names, so a test can start a renewal or pass time at that point.
+#[cfg(test)]
+pub(crate) static UNDER_GRANT_END_LOCK: GrantSeam = Mutex::new(None);
+
+/// Test seam: runs in [`Grants::renew`] for the grant it names, after the table's write and
+/// before the lock the end check and the publish run under.
+#[cfg(test)]
+pub(crate) static BEFORE_RENEW_PUBLISH: GrantSeam = Mutex::new(None);
+
+/// Test seam: runs in [`Grants::renew`] for the grant it names when the publish's lock is
+/// held by another caller, just before the renewal waits for it.
+#[cfg(test)]
+pub(crate) static RENEW_LOCK_CONTENDED: GrantSeam = Mutex::new(None);
 
 /// The executor's grants in memory, by token id. Ended grants stay until a restart (or their
 /// expiry), so the app list shows them as revoked.
@@ -571,10 +596,6 @@ impl Grants {
     /// `Store` when the grant's own write did not land; the op is then owed, noted
     /// and retried.
     fn end_pending(&self, grants: &[Arc<LiveGrant>], op: PendingWrite) -> Result<(), GrantError> {
-        #[cfg(test)]
-        if let Some(hook) = BEFORE_GRANT_END.lock().unwrap().take() {
-            hook();
-        }
         // (i) the grants end in memory before any persistence attempt or retry:
         // their tokens stop and their sockets close at once, whatever the store does.
         for grant in grants {
@@ -714,6 +735,10 @@ impl Grants {
     ) -> Result<usize, GrantError> {
         let ended = {
             let _live = write(&self.live);
+            #[cfg(test)]
+            for grant in grants {
+                run_seam(&UNDER_GRANT_END_LOCK, &grant.id);
+            }
             let chosen: Vec<Arc<LiveGrant>> = grants.iter().filter(|g| ends(g)).cloned().collect();
             let active = chosen.iter().filter(|g| !g.is_ended()).count();
             for grant in &chosen {
@@ -754,7 +779,18 @@ impl Grants {
         // The end check and the publish run under the lock `end_if` decides and ends under:
         // a grant ended on its old check is refused here, and a renewal published first is
         // seen by that decision.
+        #[cfg(test)]
+        run_seam(&BEFORE_RENEW_PUBLISH, id);
+        #[cfg(not(test))]
         let _live = write(&self.live);
+        #[cfg(test)]
+        let _live = match self.live.try_write() {
+            Ok(live) => live,
+            Err(_) => {
+                run_seam(&RENEW_LOCK_CONTENDED, id);
+                write(&self.live)
+            }
+        };
         if changed == 0 || grant.is_ended() {
             return Err(GrantError::NotFound);
         }
