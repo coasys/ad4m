@@ -21,8 +21,13 @@ neighbourhood. The move has three steps:
 3. Each member joins the new `neighbourhood://` URL.
 
 `scripts/republish-space` does steps 1 and 2 for a neighbourhood on the server
-link language. The script needs Python 3 and the Python package `websockets`.
-To install the package, run `pip3 install websockets`.
+link language. After step 2, the script reads the old neighbourhood one more
+time. It adds to the copy each link with the link status `Shared` that the
+copy does not have. This catch-up pass occurs one time only. Thus tell the
+members to stop writing to the old neighbourhood when they get the new URL.
+
+The script needs Python 3 and the Python package `websockets`. To install the
+package, run `pip3 install websockets`.
 
 ## When to move neighbourhoods
 
@@ -65,15 +70,16 @@ example is a move to the p-diff-sync DNA that has `proof.anchor`.
 
 | Item | Result of the move |
 |---|---|
-| Links with the link status `Shared` | The script copies each link expression with its author, timestamp and proof. Members see the same authors and the same link verdicts. As the operator, the script copies through `runtime.exportData` and `runtime.importData`. As a managed agent, it copies through `perspective.snapshot` and `perspective.addLinkExpression`. Both paths keep the signed link expression. |
+| Links with the link status `Shared` | The script copies each link expression with its author, timestamp and proof. Members see the same authors. As the operator, the script copies through `runtime.exportData` and `runtime.importData`. As a managed agent, it copies through `perspective.queryLinks` and `perspective.addLinkExpression`. Both paths keep the signed link expression. `runtime.importData` skips a link whose predicate is in the metadata vocabulary of the store (`rdf:reifies`, `ad4m://ontology/…`, `ad4m://system/…`). The script shows the number of skipped links and does not count them as copied. |
+| Link verdicts | Each executor judges each copied link again when it stores the link in the new perspective. Thus a link verdict can be different from the link verdict in the old perspective. A link of a key that is revoked when the executor stores the copy can get the link verdict `flagged`, also if the old perspective shows `valid`. A `revoke` with a `since` time flags each link that the executor first receives at or after `since`. The executor receives each copied link again. A link can be `cantCheck` until the executor reads the key log of the signer. |
 | Links with the link status `Local` | The script copies the local links of the owner's perspective. They keep the link status `Local`, so they do not go to the new link-server room. The local links of other members stay in the old perspective on their executors. The script does not move them, and the new URL does not give them. |
-| Links with the link verdict `invalid` | `runtime.exportData` reads all stored links, so the operator's copy has them. `runtime.importData` checks their proofs again, so they keep the link verdict `invalid`. `perspective.snapshot` does not give them, so the copy of a managed agent does not have them. |
+| Links with the link verdict `invalid` | Both paths copy them: `runtime.exportData` reads all stored links, and the script reads with `perspective.queryLinks` and `includeUnverified: true`. The executor judges them again when it stores the copy. The verification in step 5 does not expect them, because `perspective.snapshot` does not show them. |
 | Link-server room and room key | The new link-server room has a new `UID` and a new room key. The agent that runs the script authenticates first, so it becomes the admin of the new link-server room. The admitted DIDs and the room keys of the old link-server room do not move. |
 | Members | Each member joins the new URL. On a link server with an allowlist, the link-server operator must admit each member to the new link-server room first. A member who does not join stays in the old link-server room. |
 | Neighbourhood meta | The new neighbourhood expression has the meta of the old one. |
 | Executor data of the old perspective | Settings and mounts of the old perspective stay with the old perspective. Each member sets them again on the new perspective. |
-| WE space record | The `we://url` link names the old language address. The script shows each link that names the old language address. |
-| Old link-server room and old perspective | The script does not change them. Links that members add there after the move do not go to the new neighbourhood. |
+| WE space record | The `we://url` link names the old neighbourhood address (the old URL without `neighbourhood://`). The script shows each link that names the old neighbourhood address. |
+| Old link-server room and old perspective | The script does not change them. The catch-up pass after the publish copies the links with the link status `Shared` that the old perspective has at that time. Links that members add there after the catch-up pass do not go to the new neighbourhood. |
 
 ## Release order
 
@@ -130,13 +136,17 @@ In these steps, `<credential file>` is a file that holds the admin credential.
      values;
    - the new source language and a new `UID`.
 
+   The new source language is the server link language of the bootstrap seed
+   in the checkout of the script (`rust-executor/src/mainnet_seed.json`). The
+   executor must know it: `runtime.linkLanguageTemplates` must list it. Thus
+   run the script from a checkout of the release that the executor runs. To
+   use a different source language, give `--template <language address>`.
+
    The script refuses these perspectives:
    - a perspective that is not a neighbourhood on the server link language;
-   - a neighbourhood that already uses the new source language;
+   - a neighbourhood that already uses the new source language, also with
+     `--template`;
    - a neighbourhood that another agent owns.
-
-   If the executor knows more than one other source language for the server
-   link language, give `--template <language address>`.
 
 3. Run the script again without `--dry-run`.
 
@@ -147,9 +157,11 @@ In these steps, `<credential file>` is a file that holds the admin credential.
 
    Make sure that stdout shows one line: `<old url> <new url>`. Stderr shows
    these numbers:
-   - the number of links that the script copied;
+   - the number of links that the script copied, and the number of links that
+     `runtime.importData` skipped;
+   - the number of links that the catch-up pass added;
    - the number of links that go to the new link-server room;
-   - the links that name the old language address.
+   - the links that name the old neighbourhood address.
 
    If you run the script again, it shows the same line and changes nothing.
 
@@ -157,20 +169,26 @@ In these steps, `<credential file>` is a file that holds the admin credential.
    Its name is `<name> (republished from <uuid>)`. Remove this perspective
    with `perspective.remove`, then run the script again.
 
-4. Make sure that a second agent gets the links. Give `--verify-url` and
-   `--verify-auth-file` for an agent on a different executor. The script
+4. On a link server with an allowlist, admit the verification agent of step 5.
+   The link-server operator admits its DID to the new link-server room. To do
+   this, use the operator page or `POST /api/rooms/<new UID>/acl`. Refer to
+   "Approving DIDs" in `link-server/README.md`.
+
+5. Make sure that a second agent gets the links. Run the script again with
+   `--verify-url` and `--verify-auth-file` for an agent on a different
+   executor. The script finds the copy of step 3 and makes no second copy. It
    makes this agent join the new URL. Then it waits until the agent has each
-   link with the link status `Shared`, with the same author, timestamp and
-   link. If a link is missing after `--verify-timeout` seconds, the script
-   stops with an error.
+   link of the copy with the link status `Shared`, with the same author,
+   timestamp and link. If a link is missing after `--verify-timeout` seconds,
+   the script stops with an error. On a link server with no allowlist, you can
+   also give these options in step 3.
 
-5. On a link server with an allowlist, admit the members. The admitted DIDs of
+6. On a link server with an allowlist, admit the members. The admitted DIDs of
    the old link-server room are the list of members. The link-server operator
-   admits each DID to the new link-server room. To do this, use the operator
-   page or `POST /api/rooms/<new UID>/acl`. Refer to "Approving DIDs" in
-   `link-server/README.md`.
+   admits each DID to the new link-server room, as in step 4.
 
-6. Send the new URL to the members.
+7. Send the new URL to the members. Tell them to stop writing to the old
+   neighbourhood.
 
 ### Steps for a WE member
 
@@ -185,8 +203,8 @@ Do not leave the old space until the new space has the same number of links
 with the link status `Shared` as the old space. The old perspective also keeps
 the member's links with the link status `Local`.
 
-The copied space record has a `we://url` link that names the old language
-address. Thus WE shows the new space with the name of the perspective and with
+The copied space record has a `we://url` link that names the old neighbourhood
+address (the old URL without `neighbourhood://`). Thus WE shows the new space with the name of the perspective and with
 no avatar. To correct this, the owner changes the link to the new address with
 `perspective.updateLink`. The owner signs the new link. This step is not
 tested in WE.
@@ -202,12 +220,18 @@ Each owner moves the neighbourhoods that it owns:
 For the operator, `--list` shows all neighbourhoods and the DID of the owner of
 each. Use this list to find the users that must move their neighbourhoods.
 
+With `--mine`, `--list` shows only the neighbourhoods that the caller can move.
+The loop below uses `--mine`, thus the script does not stop at a neighbourhood
+of a different owner. The operator runs the loop with the admin credential. The
+user of a managed agent runs the same loop with
+`--auth-file <file with the user token>`.
+
 Keep the output of the loop. It is the record of each old URL and its new URL.
 
 ```bash
 auth=(--auth-file <credential file>)
 old=<old source language address>
-scripts/republish-space --list "${auth[@]}" | awk -v t="$old" '$3 == t { print $1 }' |
+scripts/republish-space --list --mine "${auth[@]}" | awk -v t="$old" '$3 == t { print $1 }' |
   while read -r uuid; do
     scripts/republish-space "$uuid" "${auth[@]}" --dry-run >> migrations.txt || break
   done
@@ -245,6 +269,10 @@ This test ran on one link server with `--auto-admit` and two executors in
 multi-user mode. Alice owns a neighbourhood on executor 1. It has 301 links:
 150 links by Alice, 150 links by Bob, and one WE space record. Bob is on
 executor 2. Both executors know the old and the new source language.
+
+The output below comes from an earlier version of the script. The current
+script also shows a `catch-up` line, copies through `perspective.queryLinks`
+and shows the copied links as `<copied> of <read> links read`.
 
 ```text
 $ republish-space <alice's uuid> --login alice@example.com \

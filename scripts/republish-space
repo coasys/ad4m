@@ -3,40 +3,46 @@
 republish-space: copy one server-link neighbourhood into a fresh room on another
 server-link-language template, through the executor of the space's owner.
 
-  republish-space --list [--url WS] (--auth-file FILE | --login EMAIL)
+  republish-space --list [--mine] [--url WS] (--auth-file FILE | --login EMAIL)
   republish-space <source uuid> [--url WS] (--auth-file FILE | --login EMAIL)
       [--template ADDRESS] [--dry-run] [--export-file PATH]
       [--verify-url WS --verify-auth-file FILE] [--verify-timeout 300]
 
 --list prints one line per server-link neighbourhood the caller sees: uuid, URL, the
-template of its link language, the first owner's DID ("-" for none) and the name.
+template of its link language, the first owner's DID ("-" for none) and the name. With
+--mine, only the neighbourhoods the caller may move: those it owns or that name no owner.
 
 A run does this:
   1. Reads the source perspective: neighbourhood URL, link language, meta. language.meta
      of the link language gives its template and templateAppliedParams. Refuses a source
      whose template does not declare SERVER_URL or whose params carry no UID, and one
      that another agent owns (agent.status names the caller).
-  2. Picks the new template: --template, else the one server-link template in
-     runtime.linkLanguageTemplates other than the source's.
+  2. Picks the new template: --template, else the server-link template that both the
+     bootstrap seed of this checkout (rust-executor/src/mainnet_seed.json) and the
+     executor's runtime.linkLanguageTemplates name. Refuses a source already on it.
   3. Copies the links into a new perspective named "<name> (republished from <uuid>)":
      runtime.exportData of the source to --export-file, perspective.create, then
      runtime.importData of the file. importData is operator-only; for any other caller
-     (a multi-user JWT) the copy is perspective.snapshot of the source, then
-     perspective.addLinkExpression per link. Both keep each link's author, timestamp,
-     proof and status.
+     (a multi-user JWT) the copy is perspective.queryLinks of the source (includeUnverified,
+     so links with the verdict invalid too), then perspective.addLinkExpression per link.
+     Both keep each link's author, timestamp, proof and status. importData skips a link
+     whose predicate is in the store's own metadata vocabulary; the run counts those apart.
   4. language.applyTemplate on the new template: the source's params with a fresh UID.
      neighbourhood.publish of the copy with that language and the source's meta. The
      executor then commits the copy's shared links to the new room; the caller is its
-     admin. Prints the links of the copy that name the old address, as WE's space record
-     does: they still point at the old space.
+     admin. Then one catch-up pass: each shared link the source got after step 3 is added
+     to the copy (perspective.addLinkExpression). Prints the links of the copy that name
+     the old neighbourhood address, as WE's space record does: they still point at the
+     old space.
   5. With --verify-url and --verify-auth-file, a second agent runs neighbourhood.join on
-     the new URL and waits until it holds every shared link, same author, timestamp and
-     link.
+     the new URL and waits until it holds every shared link of the copy that is not
+     invalid, same author, timestamp and link.
 
 The source is only read. stdout gets one line, "<old url> <new url>"; progress goes to
-stderr. A second run finds the published copy by name and prints the same line; an
-unpublished copy left by a broken run is refused. Credentials come from a file or the
-terminal, so no secret appears in argv or in the shell history.
+stderr. A second run finds the published copy by name, prints the same line and, with
+--verify-url, runs step 5 on it; an unpublished copy left by a broken run is refused.
+Credentials come from a file or the terminal, so no secret appears in argv or in the
+shell history.
 """
 
 import argparse
@@ -54,6 +60,8 @@ except ImportError:
     sys.exit("Error: the 'websockets' package is required: pip3 install websockets")
 
 PIPELINE = 500
+# The bootstrap seed of this checkout: its server-link entry is the new template.
+SEED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "rust-executor", "src", "mainnet_seed.json")
 
 
 class RpcError(RuntimeError):
@@ -113,6 +121,26 @@ def link_key(link):
     return (link["author"], link["timestamp"], d["source"], d.get("predicate") or "", d["target"])
 
 
+def is_shared(link):
+    return (link.get("status") or "SHARED").upper() == "SHARED"
+
+
+async def links_of(rpc, uuid):
+    """Every stored link of a perspective with its status and verdict, `invalid` ones too."""
+    return await rpc("perspective.queryLinks", {"uuid": uuid, "includeUnverified": True})
+
+
+def shown_shared(links):
+    """The shared links a member's executor shows (`perspective.snapshot` leaves out `invalid` ones)."""
+    return {link_key(l) for l in links if is_shared(l) and (l.get("verdict") or {}).get("kind") != "invalid"}
+
+
+def owned_by(p, did):
+    """Whether `did` may move perspective `p`: it owns it, or no agent is named as owner."""
+    owners = p.get("owners") or []
+    return not owners or did in owners
+
+
 def log(msg):
     print(msg, file=sys.stderr, flush=True)
 
@@ -137,7 +165,10 @@ async def server_link_source(rpc, p):
 
 async def list_spaces(args):
     async with Rpc(args.url, args.token) as rpc:
+        me = (await rpc("agent.status"))["did"] if args.mine else None
         for p in await rpc("perspective.all"):
+            if me and not owned_by(p, me):
+                continue
             source = await server_link_source(rpc, p)
             if source:
                 owner = (p.get("owners") or ["-"])[0]
@@ -145,20 +176,28 @@ async def list_spaces(args):
 
 
 async def pick_template(rpc, old_template, override):
+    """--template, else the server-link template of the bootstrap seed (SEED) that the executor
+    knows. runtime.linkLanguageTemplates also lists templates added at runtime, an old one
+    included, so only the seed tells which one is new."""
     if override:
         if not await is_server_link_template(rpc, override):
             sys.exit(f"Refusing: template {override} does not declare SERVER_URL")
         new = override
     else:
+        try:
+            with open(SEED) as f:
+                seed = set(json.load(f)["knownLinkLanguages"])
+        except OSError as e:
+            sys.exit(f"Refusing: cannot read the bootstrap seed ({e}); pass --template")
         known = await rpc("runtime.linkLanguageTemplates")
         candidates = [m["address"] for m in known
-                      if m["address"] != old_template and "SERVER_URL" in (m.get("possibleTemplateParams") or [])]
+                      if m["address"] in seed and "SERVER_URL" in (m.get("possibleTemplateParams") or [])]
         if len(candidates) != 1:
-            sys.exit(f"Refusing: {len(candidates)} server-link templates other than the source's "
-                     f"({old_template}) among {[m['address'] for m in known]}; pass --template")
+            sys.exit(f"Refusing: the executor knows {len(candidates)} server-link templates of the bootstrap "
+                     f"seed {SEED} {sorted(seed)}; update the executor and run init, or pass --template")
         new = candidates[0]
     if new == old_template:
-        sys.exit(f"Refusing: {old_template} is already the source's template")
+        sys.exit(f"Refusing: the source already uses the new template {old_template}")
     return new
 
 
@@ -175,7 +214,7 @@ async def add_link_expressions(rpc, new_uuid, links):
 
 
 async def copy_links(rpc, src_uuid, name, export_file):
-    """Creates the copy and fills it. Returns (new uuid, links read, how)."""
+    """Creates the copy and fills it. Returns (new uuid, links read, links skipped, how)."""
     exported = True
     try:
         await rpc("runtime.exportData", {"type": "perspective", "filePath": export_file, "perspectiveUuid": src_uuid})
@@ -189,13 +228,24 @@ async def copy_links(rpc, src_uuid, name, export_file):
             stats = await rpc("runtime.importData",
                               {"type": "perspective", "filePath": export_file, "perspectiveUuid": new_uuid})
             read = stats["imported"] + stats["covered"] + stats["skipped"]
-            return new_uuid, read, f"runtime export/import ({stats}), backup at {export_file} on the executor's host"
+            return (new_uuid, read, stats["skipped"],
+                    f"runtime export/import ({stats}), backup at {export_file} on the executor's host")
         except RpcError as e:
             if e.code != 403:
                 raise
-    links = (await rpc("perspective.snapshot", {"uuid": src_uuid}))["links"]
+    links = await links_of(rpc, src_uuid)
     await add_link_expressions(rpc, new_uuid, links)
-    return new_uuid, len(links), "perspective.snapshot + perspective.addLinkExpression (not the operator)"
+    return new_uuid, len(links), 0, "perspective.queryLinks + perspective.addLinkExpression (not the operator)"
+
+
+async def catch_up(rpc, src_uuid, new_uuid):
+    """Adds to the copy each shared link of the source that it lacks: links that reached the
+    source after the first read. addLinkExpression, as the copy is published: an import
+    sends nothing to the link language. Returns how many."""
+    have = {link_key(l) for l in await links_of(rpc, new_uuid)}
+    missing = [l for l in await links_of(rpc, src_uuid) if is_shared(l) and link_key(l) not in have]
+    await add_link_expressions(rpc, new_uuid, missing)
+    return len(missing)
 
 
 async def verify(args, url, expected):
@@ -229,9 +279,8 @@ async def run(args):
         # The copy belongs to the caller and the caller becomes the new room's admin, so the
         # operator must not run it for a managed user's space.
         me = (await rpc("agent.status"))["did"]
-        owners = p.get("owners") or []
-        if owners and me not in owners:
-            sys.exit(f"Refusing: perspective {args.uuid} belongs to {owners}, not to {me}; "
+        if not owned_by(p, me):
+            sys.exit(f"Refusing: perspective {args.uuid} belongs to {p['owners']}, not to {me}; "
                      "run it as the owner (--login <the owner's email>)")
         old_template, params = source
         nh = p["neighbourhood"]["data"]
@@ -242,8 +291,11 @@ async def run(args):
 
         existing = [q for q in await rpc("perspective.all") if q.get("name") == name]
         if existing and existing[0].get("sharedUrl"):
+            new_url = existing[0]["sharedUrl"]
             log(f"already republished as perspective {existing[0]['uuid']}")
-            print(f"{old_url} {existing[0]['sharedUrl']}")
+            print(f"{old_url} {new_url}")
+            if args.verify_url:
+                await verify(args, new_url, shown_shared(await links_of(rpc, existing[0]["uuid"])))
             return
         if existing:
             sys.exit(f"Refusing: perspective {existing[0]['uuid']} ({name!r}) is an unpublished copy from an "
@@ -258,20 +310,25 @@ async def run(args):
 
         t0 = time.time()
         export_file = os.path.abspath(args.export_file or f"republish-{args.uuid}.json")
-        new_uuid, read, how = await copy_links(rpc, args.uuid, name, export_file)
-        copied = (await rpc("perspective.snapshot", {"uuid": new_uuid}))["links"]
-        shared = {link_key(l) for l in copied if (l.get("status") or "SHARED").upper() == "SHARED"}
-        log(f"copied      {read} links read, {len(copied)} in the copy, via {how} ({time.time() - t0:.1f}s)")
+        new_uuid, read, skipped, how = await copy_links(rpc, args.uuid, name, export_file)
+        log(f"copied      {read - skipped} of {read} links read, via {how} ({time.time() - t0:.1f}s)")
+        if skipped:
+            log(f"            {skipped} links not copied: their predicate is in the store's own metadata "
+                "vocabulary (rdf:reifies, ad4m://ontology/..., ad4m://system/...)")
 
         lang = await rpc("language.applyTemplate", {"sourceLanguageHash": template, "templateData": json.dumps(new_params)})
         new_url = await rpc("neighbourhood.publish", {"perspectiveUuid": new_uuid, "linkLanguage": lang["address"], "meta": nh["meta"]})
+        log(f"published   {new_url}, link language {lang['address']}, perspective {new_uuid}")
+        log(f"catch-up    {await catch_up(rpc, args.uuid, new_uuid)} shared links of the source added after the first read")
+        copied = await links_of(rpc, new_uuid)
+        shared = shown_shared(copied)
+        local = sum(1 for l in copied if not is_shared(l))
+        log(f"            {len(copied)} links in the copy: {len(shared)} shared links go to the new room, {local} local "
+            f"links stay on this executor ({time.time() - t0:.1f}s)")
         old_address = old_url.removeprefix("neighbourhood://")
         naming_old = [l for l in copied if old_address in l["data"]["source"] or old_address in l["data"]["target"]]
-        log(f"published   {new_url}, link language {lang['address']}, perspective {new_uuid}")
-        log(f"            {len(shared)} shared links go to the new room; {len(copied) - len(shared)} local links "
-            f"stay on this executor ({time.time() - t0:.1f}s)")
         if naming_old:
-            log(f"            {len(naming_old)} links name the old address {old_address}, e.g. "
+            log(f"            {len(naming_old)} links name the old neighbourhood address {old_address}, e.g. "
                 f"{[l['data'] for l in naming_old[:3]]}")
         print(f"{old_url} {new_url}")
     if args.verify_url:
@@ -284,14 +341,15 @@ def main():
                                  epilog=__doc__.split("\n\n", 1)[1])
     ap.add_argument("uuid", nargs="?", help="source perspective (the old neighbourhood)")
     ap.add_argument("--list", action="store_true", help="list the server-link neighbourhoods and exit")
+    ap.add_argument("--mine", action="store_true", help="with --list: only the neighbourhoods the caller may move")
     ap.add_argument("--url", default="ws://127.0.0.1:12000/api/v1/ws", help="the executor's WS-RPC endpoint")
     who = ap.add_mutually_exclusive_group(required=True)
     who.add_argument("--auth-file", help="file holding the admin credential (the main agent's spaces) "
                                          "or the multi-user JWT of the space's owner")
     who.add_argument("--login", metavar="EMAIL", help="a multi-user account: log in with user.login, "
                                                       "the password read from the terminal")
-    ap.add_argument("--template", help="new server-link template (default: the one known server-link "
-                                       "template other than the source's)")
+    ap.add_argument("--template", help="new server-link template (default: the server-link template of "
+                                       "the bootstrap seed rust-executor/src/mainnet_seed.json)")
     ap.add_argument("--export-file", help="operator only: where the executor writes the export, a path on "
                                           "its host (default ./republish-<uuid>.json)")
     ap.add_argument("--dry-run", action="store_true", help="print the plan, change nothing")

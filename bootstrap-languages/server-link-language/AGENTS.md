@@ -36,8 +36,8 @@ node --experimental-vm-modules --import tsx --test tests/*.test.ts
 npx tsc --noEmit
 ```
 
-The tests need Node 22.20 or later (`engines` in `package.json`): `sealBatch`
-uses `CompressionStream("brotli")`, which older Node lacks.
+The tests need Node 22.20+ on 22.x or 24.7+ (`engines` in `package.json`):
+`sealBatch` uses `CompressionStream("brotli")`, which older Node lacks.
 
 `AD4M_LDK_ENTRY` env var overrides the default `../../ad4m-ldk/js/lib/index.js`
 resolution (both in `esbuild.ts` and `tsconfig.json`'s `paths`) — same
@@ -93,8 +93,10 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
 - **A link no key opens yet is held, never dropped.** `openedOrHeld` stores
   the batch under `held-batch/<sequence>` and each hash it names under
   `held/<link_hash>` with its op and that sequence; a later op on the same
-  link replaces it, and a batch no held link names any more is dropped. `retryHeld()` opens what the key ring opens, then releases each held
-  record and applies its op with no `await` between them, so the host never
+  link replaces it (an accepted local `commit` too: it releases the held ops
+  of older batches on its links), and a batch no held link names any more is
+  dropped. `retryHeld()` opens what the key ring opens, then releases each
+  record still held and applies its op with no `await` between them, so the host never
   stores one without the other: `setupKeyRing` calls it
   after every successful load, `catchUp` at the end of every cycle (re-reading
   `/keys` first while anything is held). Because nothing is lost the cursor

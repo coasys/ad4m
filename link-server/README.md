@@ -286,7 +286,7 @@ GET  /api/logs                  -> text/event-stream; the last 1000 lines, then 
                                      (404 when logging is off, 429 past 8 open streams)
 ```
 
-JSON answers over 1 kB are compressed (br or gzip) when the request sends `Accept-Encoding`, and sent plain when it does not. `/render` and `/sync` always answer one page of about 1 MB of stored JSON and at most 5000 items; the server sizes pages and ignores a `limit` parameter. A batch counts with all its active hashes, so a diff or batch larger than a page is sent alone in its own page and never split. See the next section.
+JSON answers over 1 kB are compressed (br or gzip) when the request sends `Accept-Encoding`, and sent plain when it does not. `/render` and `/sync` always answer one page of about 1 MB (UTF-8 bytes) of stored JSON and at most 5000 items; the server sizes pages and ignores a `limit` parameter. A batch counts with all its active hashes, so a diff or batch larger than a page is sent alone in its own page and never split. See the next section.
 
 ### Commits: per link or per batch
 

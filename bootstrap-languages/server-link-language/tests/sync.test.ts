@@ -1004,6 +1004,71 @@ describe("sync: no history is lost", () => {
         assert.deepEqual(store.heldBatchSequences(), [], "a batch no held link names is not kept");
     });
 
+    /** A held removal of `link` at sequence 1 under key version 2, and a server that puts our next commit at 2. */
+    async function heldRemovalThenCommit(link: LinkExpression): Promise<void> {
+        const transport = new MockTransport();
+        setup(transport);
+        const v2 = generateRoomKey();
+        await push(1, { removals: [link] }, "rev-1", v2, 2);
+        assert.ok(syncModule.hasHeldLinks());
+        transport.route(
+            (url, method) => method === "POST" && url.endsWith("/commit"),
+            () => jsonResponse({ sequence: 2, revision: "rev-2" }),
+        );
+        keyRing = new Map([[1, TEST_KEY], [2, v2]]);
+    }
+
+    it("a held removal does not remove a link a later local commit added", async () => {
+        const link = makeLink({ source: "re-added" });
+        await heldRemovalThenCommit(link);
+
+        await syncModule.commit({ additions: [link], removals: [] });
+        await syncModule.retryHeld();
+
+        assert.deepEqual(store.allLinks().links, [link]);
+        assert.equal(emitCounts("removals").get("re-added"), undefined);
+        assert.equal(syncModule.hasHeldLinks(), false);
+    });
+
+    it("a held removal being opened does not remove a link a local commit adds meanwhile", async () => {
+        const link = makeLink({ source: "re-added" });
+        await heldRemovalThenCommit(link);
+        // Holds the held batch's decompression until the commit is stored.
+        const Real = globalThis.DecompressionStream;
+        let opening!: () => void;
+        const opened = new Promise<void>((resolve) => (opening = resolve));
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => (release = resolve));
+        globalThis.DecompressionStream = class {
+            readonly writable: WritableStream<Uint8Array>;
+            readonly readable: ReadableStream<Uint8Array>;
+            constructor(format: CompressionFormat) {
+                const held = new TransformStream<Uint8Array, Uint8Array>({
+                    async transform(chunk, controller) {
+                        await gate;
+                        controller.enqueue(chunk);
+                    },
+                });
+                this.writable = held.writable;
+                this.readable = held.readable.pipeThrough(new Real(format));
+                opening();
+            }
+        } as unknown as typeof DecompressionStream;
+        try {
+            const retrying = syncModule.retryHeld();
+            await opened;
+            await syncModule.commit({ additions: [link], removals: [] });
+            release();
+            await retrying;
+        } finally {
+            globalThis.DecompressionStream = Real;
+        }
+
+        assert.deepEqual(store.allLinks().links, [link]);
+        assert.equal(emitCounts("removals").get("re-added"), undefined);
+        assert.equal(syncModule.hasHeldLinks(), false);
+    });
+
     it("a link that arrives twice (own commit fetched back, a WS push and a catch-up) is emitted once", async () => {
         setup(new MockTransport());
         const link = makeLink({ source: "twice" });

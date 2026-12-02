@@ -20,7 +20,7 @@ for the skeleton this project extends.
 ## Prerequisites
 
 - **[Deno](https://deno.land/)** (v1.32+) — the executor runtime and the build script
-- **[Node.js](https://nodejs.org/)** (v22.20+, for brotli in `CompressionStream`) + npm/pnpm — dev dependencies and tests
+- **[Node.js](https://nodejs.org/)** (v22.20+ on 22.x or v24.7+, for brotli in `CompressionStream`) + npm/pnpm — dev dependencies and tests
 - **`@coasys/ad4m-ldk`** cloned at a sibling path (`../ad4m/ad4m-ldk/js/`), or set `AD4M_LDK_ENTRY` to the compiled `lib/index.js`
 
 ## Quick start
@@ -192,7 +192,7 @@ safely. `retryHeld` opens every held batch the key ring opens,
 and runs whenever the key ring loads (init, a `keys-granted` push, a commit)
 and at the end of every catch-up; while links are held, each catch-up
 re-reads `/keys` first. A later operation on the same link replaces its held
-one, so a link added and then removed before the key arrived is never
+one (this agent's own accepted commit too), so a link added and then removed before the key arrived is never
 emitted. A batch the key it names does not open (malformed ciphertext or
 payload) is logged and skipped, inbound or held: no key ever opens it, and it
 costs that one batch, not the rest of its catch-up page or the other held links.

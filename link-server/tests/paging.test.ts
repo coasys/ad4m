@@ -98,9 +98,9 @@ async function syncAll(server: TestServerHandle, roomId: string, token: string, 
   }
 }
 
-/** The JSON a page's items take, as the server counts them. */
+/** The UTF-8 bytes of the JSON a page's items take, as the server counts them. */
 function itemBytes(items: unknown[]): number {
-  return items.reduce<number>((sum, item) => sum + JSON.stringify(item).length, 0);
+  return items.reduce<number>((sum, item) => sum + Buffer.byteLength(JSON.stringify(item), "utf8"), 0);
 }
 
 /** The hashes of the room's active links, read straight from the DB. */
@@ -152,6 +152,33 @@ test("render and sync pages are sized by bytes, whatever limit the client sends"
     assert.deepEqual(syncPages.flatMap((p) => p.diffs.map((d) => d.sequence)), links.map((_, i) => i + 1));
     assert.deepEqual(syncPages.map((p) => p.next), [...syncPages.slice(1).map((p) => p.diffs[0].sequence - 1), null]);
     assert.deepEqual(await syncAll(server, roomId, token, 0, "limit=100"), syncPages);
+  });
+});
+
+test("pages count UTF-8 bytes, not characters", async () => {
+  await withRoom(async ({ server, roomId, agent, token }) => {
+    // 200,000 three-byte characters: 600 kB each, so two never share a page,
+    // though their 400,000 characters would.
+    const wide = "€".repeat(200_000);
+    const links = [
+      await createSignedLink(agent, { source: "wide-0", predicate: "p", target: wide }),
+      await createSignedLink(agent, { source: "wide-1", predicate: "p", target: wide }),
+    ];
+    for (const link of links) commit(server, roomId, agent.did, { additions: [link], removals: [] });
+    for (let i = 0; i < 2; i++) {
+      commit(server, roomId, agent.did, {
+        batch: { ciphertext: wide, nonce: `n${i}`, key_version: 1 },
+        added: [randomLinkHash()],
+        removed: [],
+      });
+    }
+
+    const pages = await renderAll(server, roomId, token);
+    assert.equal(pages.length, 4, "each wide link or batch takes a page of its own");
+    for (const page of pages) assert.ok(itemBytes([...page.links, ...page.batches]) <= PAGE_BYTES);
+
+    const syncPages = await syncAll(server, roomId, token);
+    assert.deepEqual(syncPages.map((p) => p.diffs.map((d) => d.sequence)), [[1], [2], [3], [4]]);
   });
 });
 

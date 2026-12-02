@@ -5,7 +5,7 @@
   "type": "module",
   "main": "index.ts",
   "engines": {
-    "node": ">=22.20"
+    "node": "^22.20.0 || >=24.7.0"
   },
   "scripts": {
     "build": "deno run --allow-all esbuild.ts",

@@ -122,10 +122,9 @@ function jwtRateLimit(limiter: SlidingWindowLimiter) {
 }
 
 /**
- * The JSON one `/render` or `/sync` page carries, in characters of the stored
- * rows (about bytes: the rows are ASCII JSON). A page is about 3 s at the
- * 0.36 MB/s one connection to a far server gets, before compression. The
- * server sizes pages; a client's `limit` is ignored. A page stops before the
+ * The JSON one `/render` or `/sync` page carries, in UTF-8 bytes of the
+ * stored rows. A page is about 3 s at the 0.36 MB/s one connection to a far
+ * server gets, before compression. The server sizes pages; a client's `limit` is ignored. A page stops before the
  * diff, link or batch that would cross it, unless the page is empty: a diff
  * or batch larger than this goes alone, never split. A batch counts with
  * all its hashes.
@@ -367,11 +366,12 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
       let bytes = 0;
       let next: number | null = null;
       for (const row of ctx.db.diffsSince(claims.roomId, since)) {
-        if (pageFull(diffs.length, bytes, 1, row.diff_data.length)) {
+        const size = Buffer.byteLength(row.diff_data, "utf8");
+        if (pageFull(diffs.length, bytes, 1, size)) {
           next = diffs[diffs.length - 1].sequence;
           break;
         }
-        bytes += row.diff_data.length;
+        bytes += size;
         diffs.push({ ...(JSON.parse(row.diff_data) as CommitEntry), sequence: row.sequence });
       }
       return reply.send({ diffs, revision, sequence, next });
@@ -412,7 +412,9 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
           const batch = row.link_data === null ? batchAt(ctx, claims.roomId, row.sequence) : null;
           // A batch is admitted with all its active hashes (each quoted, with a comma).
           const count = batch ? ctx.db.countLinksAt(claims.roomId, row.sequence) : 1;
-          const size = batch ? JSON.stringify(batch).length + count * (row.link_hash.length + 3) : row.link_data!.length;
+          const size = batch
+            ? Buffer.byteLength(JSON.stringify(batch), "utf8") + count * (row.link_hash.length + 3)
+            : Buffer.byteLength(row.link_data!, "utf8");
           if (pageFull(items, bytes, count, size)) {
             next = encodeRenderCursor({ upto: cursor.upto, ...last! });
             break;

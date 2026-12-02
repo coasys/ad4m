@@ -276,9 +276,13 @@ export function retryHeld(): Promise<PerspectiveDiff> {
         }
         // No await from here on: a held record is released in the same step as
         // its op is applied, so the host never persists one without the other.
+        // A commit while the batches opened can have released a held op (see
+        // `commit`): only the ops still held are applied.
+        const stillHeld = new Map(store.heldLinks().map((h) => [h.id, h]));
         const additions: LinkExpression[] = [];
         const removals: LinkExpression[] = [];
-        for (const [sequence, held, opened] of opens) {
+        for (const [sequence, captured, opened] of opens) {
+            const held = captured.filter((h) => stillHeld.get(h.id)?.batch === sequence);
             // Opened, or never will be: either way its links no longer wait for a key.
             const diff = opened === UNOPENABLE
                 ? nothing()
@@ -318,8 +322,10 @@ export function retryHeld(): Promise<PerspectiveDiff> {
  * committed these links and already holds them. When the server put the
  * commit right after our cursor, the cursor moves past it so catch-up does
  * not fetch our own links back (otherwise another agent's diff is between).
- * A resend the server already holds changes nothing, and its answer names no
- * sequence: the cursor stays.
+ * An accepted commit also drops the held ops of older batches on its links,
+ * so `retryHeld` cannot undo it later. A resend the server already holds
+ * changes nothing, and its answer names no sequence: the cursor and the held
+ * ops stay.
  */
 export async function commit(diff: PerspectiveDiff): Promise<void> {
     const { config } = deps();
@@ -335,9 +341,15 @@ export async function commit(diff: PerspectiveDiff): Promise<void> {
     const sealed = await sealBatch(diff, key, version);
     const res = await withToken((token) => api.commitDiff(config, token, sealed));
     store.applyDiff(diff);
-    if (typeof res.sequence === "number" && res.sequence === store.getSequence() + 1) {
-        store.setSequence(res.sequence);
-        if (res.revision) store.setRevision(res.revision);
+    if (typeof res.sequence === "number") {
+        const ours = new Set([...sealed.added, ...sealed.removed]);
+        for (const h of store.heldLinks()) {
+            if (ours.has(h.id) && h.batch < res.sequence) store.releaseHeld(h.id);
+        }
+        if (res.sequence === store.getSequence() + 1) {
+            store.setSequence(res.sequence);
+            if (res.revision) store.setRevision(res.revision);
+        }
     }
     emitSyncStateSafe("Synced");
 }
