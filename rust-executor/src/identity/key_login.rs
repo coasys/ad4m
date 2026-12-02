@@ -4993,8 +4993,9 @@ mod tests {
 
     // A renewal that reaches its publish while the outage end holds the lock waits for the
     // decision and the end, then is refused: it never publishes a token for the grant the end
-    // judged on its old check. Without the lock the renewal publishes during the end's wait,
-    // the decision sees the fresh check, and the grant stays.
+    // judged on its old check. The renewal signals once its next step is the publish's lock,
+    // and the end, holding the lock, waits for that signal. Without the lock the renewal
+    // finishes during the end's wait.
     #[tokio::test(start_paused = true)]
     async fn a_renewal_that_publishes_while_the_outage_end_holds_the_lock_is_refused() {
         use std::sync::mpsc::channel;
@@ -5010,27 +5011,48 @@ mod tests {
         // The renewal writes the table, then waits at its publish until the end holds the lock.
         let (parked_tx, parked) = channel();
         let (go_tx, go) = channel::<()>();
+        let (attempting_tx, attempting) = channel();
+        let (done_tx, done) = channel();
         *grants::BEFORE_RENEW_PUBLISH.lock().unwrap() = Some((
             grant.id.clone(),
             Box::new(move || {
                 parked_tx.send(()).unwrap();
                 go.recv().unwrap();
+                // The next step is the publish's lock.
+                attempting_tx.send(()).unwrap();
             }),
         ));
         let id = grant.id.clone();
-        let renewal =
-            std::thread::spawn(move || Grants::global().renew(&id, now() + 7200, 1, now()));
+        let renewal = std::thread::spawn(move || {
+            let result = Grants::global().renew(&id, now() + 7200, 1, now());
+            // The end's wait is over by now when the lock held the renewal back.
+            let _ = done_tx.send(());
+            result
+        });
         parked.recv().unwrap();
+        // Under the end's lock, before the decision: the renewal goes on, and the end waits
+        // until it has reached the publish's lock. A renewal that finishes then published
+        // without the lock; with the lock it cannot finish, so that wait has a bound.
+        let finished_under_lock = Arc::new(std::sync::atomic::AtomicBool::new(false));
         *grants::UNDER_GRANT_END_LOCK.lock().unwrap() = Some((
             grant.id.clone(),
-            Box::new(move || {
-                go_tx.send(()).unwrap();
-                std::thread::sleep(Duration::from_millis(200));
+            Box::new({
+                let finished_under_lock = finished_under_lock.clone();
+                move || {
+                    go_tx.send(()).unwrap();
+                    attempting.recv().unwrap();
+                    let finished = done.recv_timeout(Duration::from_millis(200)).is_ok();
+                    finished_under_lock.store(finished, Ordering::SeqCst);
+                }
             }),
         ));
         release.notify_one();
         recheck.await.unwrap();
         let renewal = renewal.join().unwrap();
+        assert!(
+            !finished_under_lock.load(Ordering::SeqCst),
+            "a renewal finished while the end held the lock"
+        );
         assert!(
             matches!(renewal, Err(grants::GrantError::NotFound)) && grant.is_ended(),
             "a renewal that tried to publish under the end's lock was published: {:?}",
