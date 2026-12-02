@@ -1,9 +1,7 @@
 # cargo-nextest runs each test in its own process, so the suite can run in parallel
 # (`cargo test` needs `--test-threads=1`: the services are global singletons). `ci` is
-# the profile of two CI jobs. The PR job rust-tests runs nextest and then the serial
-# `cargo test --release -- --test-threads=1` on the same compile, both without the
-# timing tests on `.config/timing-tests.txt`. The nightly job rust-tests-timing runs
-# only those, under this profile too.
+# the profile of two CI jobs. The PR job rust-tests runs every test except the timing
+# tests on `.config/timing-tests.txt`; the nightly job rust-tests-timing runs only those.
 [profile.ci]
 retries = 0
 fail-fast = false
