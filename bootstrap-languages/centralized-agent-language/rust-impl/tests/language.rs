@@ -1822,6 +1822,35 @@ fn the_test_agent_answers_an_unknown_inbox_key_with_a_json_error() {
 }
 
 #[test]
+fn the_test_agent_answers_a_value_it_cannot_sign_or_seal_with_a_json_error() {
+    let mut apps = Apps::start();
+    let name = "vic unsignable";
+    apps.run("person", json!({ "name": name }));
+
+    // Past the largest integer canonical JSON signs.
+    let pre_auth = json!({ "device": "vic phone", "store": "did:key:zStore", "method": "GET",
+        "path": "/v1/inbox/pre/zA", "expires": 9_007_199_254_740_992_u64 });
+    apps.try_run("preAuth", pre_auth).unwrap_err();
+
+    // An offer signature past what a sealed message holds.
+    let offered = apps.run(
+        "offer",
+        json!({ "name": name, "kind": "device", "ttl": 300, "now": 1_800_000_000_u64,
+            "bound": "vic phone" }),
+    );
+    let mut offer = offered["offer"].clone();
+    offer["sig"] = json!("z".repeat(9000));
+    let ticket = json!({ "name": name, "device": "vic phone", "offer": offer, "s": offered["s"] });
+    apps.try_run("ticket", ticket).unwrap_err();
+
+    // The agent is still answering after both errors.
+    apps.run(
+        "ticket",
+        json!({ "name": name, "device": "vic phone", "offer": offered["offer"], "s": offered["s"] }),
+    );
+}
+
+#[test]
 fn an_inbox_long_poll_answers_within_the_hosts_ten_seconds() {
     let server = StoreProcess::start();
     let mut apps = Apps::start();

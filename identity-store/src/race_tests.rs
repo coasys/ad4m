@@ -1,7 +1,7 @@
 //! A revoke or rotate never commits between a device-slice write's request check and its
 //! write: the check and the write are one `Immediate` transaction.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use ad4m_hash_chain::canonical_json;
@@ -19,7 +19,7 @@ use crate::{Settings, Store, StoreKey};
 #[path = "../tests/common/agent.rs"]
 mod agent;
 
-use agent::{Device, Person, TEST_STORE_SECRET};
+use agent::{Device, Person, TEST_STORE_SECRET, UNOPENABLE_SEALED};
 
 const NOW: u64 = 1_800_000_000;
 
@@ -126,7 +126,7 @@ fn no_revoke_commits_between_a_joined_writes_check_and_its_write() {
     let scid = alice.scid();
     let path = format!("/v1/inbox/{scid}/d1");
     let write = InboxWrite {
-        sealed: "AAAA".into(),
+        sealed: UNOPENABLE_SEALED.into(),
         bind: None,
         ttl: None,
     };
@@ -155,7 +155,7 @@ fn no_rotate_commits_between_a_pre_join_writes_check_and_its_write() {
     let address = phone.pre_address();
     let path = format!("/v1/inbox/pre/{address}");
     let write = InboxWrite {
-        sealed: "AAAA".into(),
+        sealed: UNOPENABLE_SEALED.into(),
         bind: Some(InboxBind {
             scid: scid.clone(),
             offer_id: offer.offer.offer_id.clone(),
@@ -197,4 +197,53 @@ fn no_revoke_commits_between_a_request_posts_check_and_its_write() {
         store.post_request(&scid, &post, &incoming)
     });
     assert_eq!(count(&store, "requests"), 0);
+}
+
+#[test]
+fn no_rotate_commits_between_an_offer_cancels_check_and_its_write() {
+    let (_dir, store, other, mut alice) = published();
+    let scid = alice.scid();
+    let (offer, _) = alice.offer(OfferKind::Device, None, None, NOW + 300);
+    assert!(store.open_offer(&scid, &offer).is_ok());
+    let path = format!("/v1/offers/{scid}/{}", offer.offer.offer_id);
+    let header = alice.master_request("DELETE", &path, b"", NOW + 60);
+    let incoming = Incoming {
+        header: Some(&header),
+        method: "DELETE",
+        path: &path,
+        body: b"",
+    };
+    append_during(&store, &other, &scid, alice.rotate(&[]), || {
+        store.cancel_offer(&scid, &offer.offer.offer_id, &incoming)
+    });
+    // The cancel committed first: the rotation found no open offer to supersede.
+    let state: String = store
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT state FROM offers", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(state, "cancelled");
+}
+
+#[test]
+fn an_inbox_page_reads_the_clock_once_it_holds_the_database_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let watched: Arc<OnceLock<Weak<Store>>> = Arc::default();
+    let (seen, of) = (held.clone(), watched.clone());
+    let store = Store::new(
+        Db::open(dir.path().join("store.sqlite")).unwrap(),
+        StoreKey::from_secret(TEST_STORE_SECRET),
+        Arc::new(move || {
+            if let Some(store) = of.get().and_then(Weak::upgrade) {
+                seen.lock().unwrap().push(store.db.is_locked());
+            }
+            NOW
+        }),
+        Settings::default(),
+    );
+    watched.set(Arc::downgrade(&store)).unwrap();
+    assert!(store.inbox_list("pre/zAddress", 0).is_ok());
+    assert_eq!(*held.lock().unwrap(), [true]);
 }

@@ -20,7 +20,7 @@ use ed25519_dalek::SigningKey;
 use identity_store::Fault;
 use serde_json::{json, Value};
 
-use common::agent::{person_enc_secret, Device, Person, RECORD_DEVICE_NAME};
+use common::agent::{person_enc_secret, Device, Person, RECORD_DEVICE_NAME, UNOPENABLE_SEALED};
 use common::{Reply, TestStore, T0};
 
 // ----- helpers -----
@@ -195,14 +195,16 @@ async fn an_inbox_read_pages_by_a_rising_seq_within_a_byte_budget_and_the_reader
         ids.iter().collect::<Vec<_>>()
     );
     assert!(all.windows(2).all(|w| w[0].seq < w[1].seq));
-    let one = serde_json::to_vec(&all[0]).unwrap().len();
+    let one = serde_json::to_vec(&all[..1]).unwrap().len();
     for budget in [0, one, one + 1] {
         let page = t.store.inbox_page(&address, 0, budget).unwrap();
         assert_eq!(page.len(), 1, "budget {budget}");
     }
-    // Two messages fit when the budget is theirs, and not three.
-    let two = one + serde_json::to_vec(&all[1]).unwrap().len();
+    // The budget counts the page as it is served: two messages fit at its exact length, and
+    // only one at a byte less.
+    let two = serde_json::to_vec(&all[..2]).unwrap().len();
     assert_eq!(t.store.inbox_page(&address, 0, two).unwrap().len(), 2);
+    assert_eq!(t.store.inbox_page(&address, 0, two - 1).unwrap().len(), 1);
 
     // The reader continues from the last seq it has until a page is empty: every message once.
     let (mut after, mut seen) = (0, Vec::new());
@@ -323,8 +325,16 @@ async fn a_joined_write_needs_the_current_master_and_a_valid_device_key_without_
             .status,
         StatusCode::BAD_REQUEST
     );
+    // A text that decodes to no more than a seal's framing (48 bytes) holds no message.
+    let framing_only = "A".repeat(64);
+    for short in ["AAAA", framing_only.as_str()] {
+        let reply = master_put_joined(&t, &alice, "d1", short).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+        assert_eq!(reply.body["error"], "malformed");
+    }
+    assert_eq!(t.count("inbox"), 0);
     let path = format!("/v1/inbox/{}/d1", alice.scid());
-    let with_bind = json!({"sealed": "AAAA", "bind": {"scid": alice.scid(), "offerId": "x", "sign": "y", "r": "z"}});
+    let with_bind = json!({"sealed": UNOPENABLE_SEALED, "bind": {"scid": alice.scid(), "offerId": "x", "sign": "y", "r": "z"}});
     let master = alice.current_master();
     let reply = signed_body(
         &t,
@@ -339,10 +349,10 @@ async fn a_joined_write_needs_the_current_master_and_a_valid_device_key_without_
 
     // Sixteen messages fit; the seventeenth is 429.
     for _ in 0..16 {
-        let reply = master_put_joined(&t, &alice, "d1", "AAAA").await;
+        let reply = master_put_joined(&t, &alice, "d1", UNOPENABLE_SEALED).await;
         assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
     }
-    let reply = master_put_joined(&t, &alice, "d1", "AAAA").await;
+    let reply = master_put_joined(&t, &alice, "d1", UNOPENABLE_SEALED).await;
     assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(reply.body["scope"], "identity");
     assert!(reply.headers.contains_key("retry-after"));
@@ -420,8 +430,8 @@ async fn a_waiting_inbox_read_answers_within_one_second_of_a_write_to_its_addres
 async fn a_revoke_deletes_the_revoked_keys_inbox_in_its_transaction() {
     let t = TestStore::with_identity_burst(100);
     let (mut alice, phone) = alice_with_phone(&t).await;
-    master_put_joined(&t, &alice, "d2", "AAAA").await;
-    master_put_joined(&t, &alice, "d1", "BBBB").await;
+    master_put_joined(&t, &alice, "d2", UNOPENABLE_SEALED).await;
+    master_put_joined(&t, &alice, "d1", UNOPENABLE_SEALED).await;
     let post = json!({"body": {"kind": "send-master"}, "expires": T0 + 60});
     let path = format!("/v1/requests/{}", alice.scid());
     let reply = signed_body(&t, &alice, "POST", &path, &post, ("d2", &phone.key)).await;
@@ -1806,12 +1816,12 @@ async fn an_inbox_message_lives_the_ttl_its_writer_set_up_to_30_days() {
         (JOINED_TTL_S + 1, JOINED_TTL_S),
         (u64::MAX >> 11, JOINED_TTL_S),
     ] {
-        let write = json!({"sealed": "AAAA", "ttl": ttl});
+        let write = json!({"sealed": UNOPENABLE_SEALED, "ttl": ttl});
         let reply = signed_body(&t, &alice, "PUT", &path, &write, master).await;
         assert_eq!(reply.status, StatusCode::CREATED, "{ttl}: {}", reply.body);
         assert_eq!(reply.body["expires"], T0 + life, "{ttl}");
     }
-    let write = json!({"sealed": "AAAA", "ttl": 0});
+    let write = json!({"sealed": UNOPENABLE_SEALED, "ttl": 0});
     let reply = signed_body(&t, &alice, "PUT", &path, &write, master).await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
     assert_eq!(reply.body["error"], "malformed");
@@ -1824,7 +1834,7 @@ async fn an_inbox_message_lives_the_ttl_its_writer_set_up_to_30_days() {
     let bind = json!({"scid": alice.scid(), "offerId": offer.offer.offer_id,
         "sign": phone.sign_key(), "r": phone.r()});
     for (ttl, life) in [(60, 60), (3600, 300)] {
-        let write = json!({"sealed": "AAAA", "bind": bind, "ttl": ttl});
+        let write = json!({"sealed": UNOPENABLE_SEALED, "bind": bind, "ttl": ttl});
         let reply = signed_body(&t, &alice, "PUT", &path, &write, master).await;
         assert_eq!(reply.status, StatusCode::CREATED, "{ttl}: {}", reply.body);
         assert_eq!(reply.body["expires"], T0 + life, "{ttl}");

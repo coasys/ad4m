@@ -147,8 +147,9 @@ pub fn pre_address(sign: &str, r: &str) -> Result<String, InboxError> {
 }
 
 /// What a holder sends a device it scanned: the offer to claim, the offer string's fields and
-/// the signed offer, which the device checks against the log before it claims.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// the signed offer, which the device checks against the log before it claims. `Debug` never
+/// prints the offer secret.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OfferTicket {
     /// The store's base URL.
@@ -158,6 +159,17 @@ pub struct OfferTicket {
     /// The offer secret, 32 bytes, base58btc.
     pub s: String,
     pub signed_offer: SignedOffer,
+}
+
+impl fmt::Debug for OfferTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OfferTicket")
+            .field("store", &self.store)
+            .field("scid", &self.scid)
+            .field("offer_id", &self.offer_id)
+            .field("signed_offer", &self.signed_offer)
+            .finish_non_exhaustive()
+    }
 }
 
 impl OfferTicket {
@@ -265,17 +277,18 @@ pub struct InboxPayload {
 }
 
 /// The bytes a master key signs for a payload:
-/// `signing_bytes("coasys:inbox", {to, body, sentAt, by})`.
+/// `signing_bytes("coasys:inbox", {to, body, sentAt, by})`. They hold a master key's secret for
+/// a `Master` body, so they are wiped when dropped.
 pub fn payload_signing_bytes(
     to: &str,
     body: &InboxBody,
     sent_at: u64,
     by: &SignedBy,
-) -> Result<Vec<u8>, InboxError> {
+) -> Result<Zeroizing<Vec<u8>>, InboxError> {
     let mut value = json!({ "to": to, "body": body, "sentAt": sent_at, "by": by });
     let bytes = signing_bytes(INBOX_DOMAIN, &value);
     wipe_value(&mut value);
-    Ok(bytes?)
+    Ok(Zeroizing::new(bytes?))
 }
 
 /// A payload to `to`, signed by `master` at the position `by`.
@@ -287,7 +300,7 @@ pub fn sign_payload(
     by: SignedBy,
     master: &dyn crate::build::Signer,
 ) -> Result<InboxPayload, InboxError> {
-    let bytes = Zeroizing::new(payload_signing_bytes(&to, &body, sent_at, &by)?);
+    let bytes = payload_signing_bytes(&to, &body, sent_at, &by)?;
     let sig = ad4m_hash_chain::encode_proof_value(&master.sign(&bytes));
     Ok(InboxPayload {
         to,
@@ -404,8 +417,7 @@ pub fn check_payload(
                 .masters
                 .get(*index as usize)
                 .ok_or(InboxError::Master(*index))?;
-            let secret =
-                Zeroizing::new(decode_secret(secret.as_str()).ok_or(InboxError::Master(*index))?);
+            let secret = decode_secret(secret.as_str()).ok_or(InboxError::Master(*index))?;
             let key = ed25519_dalek::SigningKey::from_bytes(&secret);
             let multikey = ad4m_hash_chain::encode_ed25519_multikey(key.verifying_key().as_bytes());
             if multikey != listed.sign {
@@ -530,16 +542,20 @@ pub fn verify_pre_auth(auth: &PreInboxAuth) -> Result<(), InboxError> {
     Ok(())
 }
 
-/// Checks a sealed text's shape as the store keeps it: base64url, at most
-/// [`MAX_SEALED_BYTES`]. The store cannot open it.
+/// Checks a sealed text's shape as the store keeps it: at most [`MAX_SEALED_BYTES`] of
+/// base64url that decodes to more than a seal's framing (the encapsulated key and the tag), so
+/// it holds a ciphertext of at least one byte. The store cannot open it.
 pub fn check_sealed(sealed: &str) -> Result<(), InboxError> {
     if sealed.len() > MAX_SEALED_BYTES {
         return Err(malformed(format!(
             "a sealed message is at most {MAX_SEALED_BYTES} bytes"
         )));
     }
-    if !seal::is_base64url(sealed) {
-        return Err(malformed("sealed is base64url without padding"));
+    let framing = seal::sealed_len(0);
+    if seal::decoded_len(sealed).is_none_or(|n| n <= framing) {
+        return Err(malformed(format!(
+            "sealed is base64url without padding of more than {framing} bytes"
+        )));
     }
     Ok(())
 }

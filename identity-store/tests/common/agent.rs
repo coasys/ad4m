@@ -38,6 +38,11 @@ pub const TEST_STORE_SECRET: [u8; 32] = [7; 32];
 /// The `sentAt` of the person's inbox messages: the test store's clock at the start.
 pub const SENT_AT: u64 = 1_800_000_000;
 
+/// A `sealed` text the store takes and no key opens: base64url of 51 bytes, more than a seal's
+/// framing.
+pub const UNOPENABLE_SEALED: &str =
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
 /// The `did:key` of the test store's key: the `store` a person's requests name by default.
 pub fn test_store_did() -> String {
     identity_store::StoreKey::from_secret(TEST_STORE_SECRET).did()
@@ -122,8 +127,21 @@ impl Device {
         path: &str,
         expires: u64,
     ) -> PreInboxAuth {
+        self.try_pre_auth_value(store, method, path, expires)
+            .unwrap()
+    }
+
+    /// [`Device::pre_auth_value`], an error text for a value that cannot be signed.
+    pub fn try_pre_auth_value(
+        &self,
+        store: &str,
+        method: &str,
+        path: &str,
+        expires: u64,
+    ) -> Result<PreInboxAuth, String> {
         let nonce = bs58::encode(rand::random::<[u8; 16]>()).into_string();
-        sign_pre_auth(&self.r(), store, method, path, &nonce, expires, &self.key).unwrap()
+        sign_pre_auth(&self.r(), store, method, path, &nonce, expires, &self.key)
+            .map_err(|e| e.to_string())
     }
 
     /// The `X-Coasys-Inbox` header of a pre-join read of `method path` at the test store,
@@ -474,6 +492,16 @@ impl Person {
 
     /// The ticket of the bound `offer` (secret `s`), sealed for `device`'s pre-join inbox.
     pub fn seal_ticket(&self, device: &Device, offer: &SignedOffer, s: [u8; 32]) -> String {
+        self.try_seal_ticket(device, offer, s).unwrap()
+    }
+
+    /// [`Person::seal_ticket`], an error text for a ticket that cannot be signed or sealed.
+    pub fn try_seal_ticket(
+        &self,
+        device: &Device,
+        offer: &SignedOffer,
+        s: [u8; 32],
+    ) -> Result<String, String> {
         let body = InboxBody::OfferTicket(Box::new(OfferTicket {
             store: "https://store.example".into(),
             scid: self.scid(),
@@ -488,14 +516,14 @@ impl Person {
             self.signed_by(),
             &self.current_master(),
         )
-        .unwrap();
+        .map_err(|e| e.to_string())?;
         seal(
             &enc_of(&device.key),
             &InboxAddress::Pre(device.pre_address()),
             &payload,
             &mut rand::rngs::OsRng,
         )
-        .unwrap()
+        .map_err(|e| e.to_string())
     }
 
     /// A private record of `version`, wrapped to the readers of the person's log at its head

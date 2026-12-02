@@ -41,8 +41,12 @@ pub fn mk(key: &SigningKey) -> Multikey {
     encode_ed25519_multikey(key.verifying_key().as_bytes())
 }
 
+/// An X25519 multikey from a label: `sha256("enc <label>")` with the top bit cleared, which makes
+/// it a canonical u-coordinate of the same key.
 pub fn enc(label: &str) -> Multikey {
-    encode_x25519_multikey(&sha256(format!("enc {label}").as_bytes()))
+    let mut key = sha256(format!("enc {label}").as_bytes());
+    key[31] &= 0x7f;
+    encode_x25519_multikey(&key)
 }
 
 pub fn master(n: u32) -> SigningKey {
@@ -1667,7 +1671,7 @@ fn build_devices() -> Value {
         },
         "payload": {
             "value": payload,
-            "signingBytes": String::from_utf8(payload_signing_bytes(&payload.to, &payload.body, payload.sent_at, &payload.by).unwrap()).unwrap(),
+            "signingBytes": String::from_utf8(payload_signing_bytes(&payload.to, &payload.body, payload.sent_at, &payload.by).unwrap().to_vec()).unwrap(),
         },
         "seal": {
             "recipientSecret": hex(&enc_secret(1).to_bytes()),
@@ -1732,7 +1736,9 @@ fn check_devices(file: &Value) {
 
     let payload: InboxPayload = serde_json::from_value(file["payload"]["value"].clone()).unwrap();
     assert_eq!(
-        payload_signing_bytes(&payload.to, &payload.body, payload.sent_at, &payload.by).unwrap(),
+        payload_signing_bytes(&payload.to, &payload.body, payload.sent_at, &payload.by)
+            .unwrap()
+            .as_slice(),
         file["payload"]["signingBytes"].as_str().unwrap().as_bytes()
     );
     assert_eq!(

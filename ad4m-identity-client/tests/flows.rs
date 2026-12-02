@@ -366,7 +366,7 @@ impl ExecutorRpc for TestExecutor {
                 let claim = link::make_claim(
                     &offer.scid,
                     &offer.offer_id,
-                    s,
+                    *s,
                     &self.device,
                     self.device_enc(),
                     false,

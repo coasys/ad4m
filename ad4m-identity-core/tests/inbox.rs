@@ -400,3 +400,58 @@ fn the_store_takes_only_base64url_up_to_8_kib() {
     assert!(check_sealed("").is_err());
     assert!(check_sealed(&"A".repeat(MAX_SEALED_BYTES + 1)).is_err());
 }
+
+/// A seal is an encapsulated key (32 bytes), a ciphertext and a tag (16 bytes): the store keeps
+/// no text that cannot hold all three.
+#[test]
+fn the_store_refuses_a_text_too_short_to_be_a_seal() {
+    // 64 characters decode to 48 bytes, the framing alone; 66 to 49; 65 to nothing.
+    for short in ["AAAA".to_string(), "A".repeat(64), "A".repeat(65)] {
+        assert!(check_sealed(&short).is_err(), "{}", short.len());
+    }
+    assert_eq!(check_sealed(&"A".repeat(66)), Ok(()));
+}
+
+#[test]
+fn debug_prints_neither_an_offer_secret_nor_a_master_secret() {
+    let log = devices_log();
+    let offer = link_offer(&log, OfferKind::Device, None);
+    let s = bs58::encode(link_secret()).into_string();
+    let ticket = OfferTicket {
+        store: "https://store.example".into(),
+        scid: offer.scid.clone(),
+        offer_id: offer.offer_id.clone(),
+        s: s.clone(),
+        signed_offer: signed_offer(&log, offer),
+    };
+    let body = InboxBody::OfferTicket(Box::new(ticket.clone()));
+    let payload = InboxPayload {
+        body: body.clone(),
+        ..master_payload(&log, 1, 0)
+    };
+    for printed in [
+        format!("{ticket:?}"),
+        format!("{body:?}"),
+        format!("{payload:?}"),
+        format!("{:?}", Accept::ClaimOffer(Box::new(ticket.clone()))),
+    ] {
+        assert!(printed.contains("https://store.example"), "{printed}");
+        assert!(!printed.contains(&s), "{printed}");
+    }
+    // The wire form keeps it.
+    assert_eq!(serde_json::to_value(&ticket).unwrap()["s"], s);
+}
+
+/// The bytes a master signs for a `Master` body hold the secret, so the type wipes them.
+#[test]
+fn payload_signing_bytes_are_wiped_when_dropped() {
+    let log = devices_log();
+    let p = master_payload(&log, 1, 0);
+    let bytes: zeroize::Zeroizing<Vec<u8>> =
+        payload_signing_bytes(&p.to, &p.body, p.sent_at, &p.by).unwrap();
+    let InboxBody::Master { secret, .. } = &p.body else {
+        panic!("a master payload");
+    };
+    let secret = secret.as_str().as_bytes();
+    assert!(bytes.windows(secret.len()).any(|w| w == secret));
+}

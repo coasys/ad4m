@@ -42,8 +42,12 @@ request box), is informative.
   one place never opens at another. `hpke` stays on 0.12 (rand_core 0.6, like the rest of the
   workspace); 0.13 moved to rand_core 0.9.
 - **Secrets are wiped and never printed.** The words, the seed, a record key, an opened seal's
-  plaintext and a master key decoded from the inbox sit in `zeroize::Zeroizing`; `Debug` of
-  `Words`, `Seed` and `InboxBody::Master` leaves the secret out.
+  plaintext, a record's plaintext, the signing bytes of an inbox payload and a master key decoded
+  from the inbox sit in `zeroize::Zeroizing`; `Debug` of `Words`, `Seed`, `InboxBody::Master`
+  and `OfferTicket` leaves the secret out (`tests/wiped.rs` watches the allocator).
+- **One text per X25519 key.** `decode_x25519_multikey` refuses a non-canonical u-coordinate
+  (RFC 7748), and every admission goes through it (a log's `enc` in both replays, a recovery
+  key, a claim's `encKey`, a seal's recipient), so code compares keys by their multikey text.
 - **Three inbox strings.** `coasys:inbox` signs a payload (and is the seal's `info` label),
   `coasys:inbox-read` signs a pre-join read, and the label `coasys:inbox-address` marks the hash
   of a pre-join address.
@@ -110,13 +114,15 @@ request box), is informative.
 - Who signs is checked strictly: each required signer has exactly one proof, and any other
   proof fails the event (`BadProof`).
 - `fold_stored` is for a host's own stored, already-verified log only (the identity store on
-  a miss in its held folds). It leaves out the signature checks and the duplicate-key scan
-  (K8, quadratic over a long log), both of which only refuse, and gives the same chain as
-  `fold` for every log `fold` accepts (`tests/fold_stored.rs`). Never use it on events from a
+  a miss in its held folds). It leaves out checks that only refuse: the proofs' signatures, a
+  duplicate signing key (a master on `rotate` included, K8; the scan is quadratic over a long
+  log), and a duplicate or small-order `enc` (K9; a log stored before those applied stays
+  readable). It gives the same chain as `fold` for every log `fold` accepts
+  (`tests/fold_stored.rs`). Never use it on events from a
   peer, a client or a wallet: a forged proof or a reused key would pass. Executors and
   wallets use `fold` and `import`. It sits behind the `stored-fold` feature, which only the
-  identity store enables, so no other crate reaches it by accident. Every check that is not a
-  signature or the duplicate-key scan runs in it, the bot actions of a `scope` included.
+  identity store enables, so no other crate reaches it by accident. Every other check runs in
+  it, the canonical X25519 encoding and the bot actions of a `scope` included.
 - Changing an encoding, a field or a derivation changes the vectors: that is a format change
   and needs the spec updated with it.
 

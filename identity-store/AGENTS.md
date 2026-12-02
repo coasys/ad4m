@@ -31,7 +31,7 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `src/head.rs` | `StoreKey` (key file, `keygen`), `sign_head` (the core's `HeadStatement`; executors verify it with the same type) |
 | `src/routes.rs` | the axum router, body limit, CORS, waits, the feed (token compared in constant time) |
 | `src/error.rs` | `ApiError`: every refusal as a status and a JSON body with an `error` name |
-| `src/race_tests.rs` | no revoke or rotate commits between the request check and the write of a record, an inbox message or a request post: a second process on the same file appends at the `#[cfg(test)]` seam `Store::checked` |
+| `src/race_tests.rs` | no revoke or rotate commits between the request check and the write of a record, an inbox message, a request post or an offer cancel: a second process on the same file appends at the `#[cfg(test)]` seam `Store::checked`; an inbox page reads the clock under the database lock |
 | `tests/common/agent.rs` | a test person: fixed keys, a log built with the core's builders, offers, claims, signed requests, records |
 | `tests/common/mod.rs` | `TestStore`: a real store on a temp file with an injected clock, called through the router |
 | `tests/logs.rs`, `tests/offers.rs`, `tests/devices.rs` | the store's acceptance tests: logs, heads, the key index, signed requests, limits and agent records; offers, claims, the state poll and the claim check; the inbox, the record, the request box, the purges, the sweeper and the identity bucket |
@@ -237,8 +237,8 @@ tests name them by these names.
   bound, and the bound holds about 670 000 rotations' worth of folds.
 - **A miss trusts the database** (`db::load_chain_before`): every event in `chain_entries`
   passed the full replay when the store appended it, so a miss rebuilds the fold with the
-  core's `fold_stored`, which leaves out the proofs' signatures and the duplicate-key scan
-  (rule K8, quadratic over a long log) and runs every other rule, giving the same state as
+  core's `fold_stored`, which leaves out the proofs' signatures, the duplicate-key checks and
+  the small-order `enc` check (rules K8, K9; see the core's AGENTS.md), giving the same state as
   `fold` (`ad4m-identity-core/tests/fold_stored.rs` pins that on a log of every op). A miss
   costs the parse and the hashing of the log, linear in its length: one signed request on a
   miss took 219 ms on a full rotation log (1 161 ms with every proof checked) and 77 ms on a
@@ -377,7 +377,8 @@ tests name them by these names.
   request body (`send-master`, `confirm-revoke`) is readable by the store. The request box
   read runs its signed request and its row selection in one transaction
   (`Store::verify_request_in`), so a revoke that lands first drops the posts it would show.
-- **Inbox rules.** A pre-join write needs an `open` offer bound to `bind.sign`,
+- **Inbox rules.** A `sealed` text is at most 8 KiB (`413`) of base64url that decodes to more
+  than a seal's 48 bytes of framing (`inbox::check_sealed`, `400`). A pre-join write needs an `open` offer bound to `bind.sign`,
   `pre_address(sign, r)` equal to the route's address, and a request by the current master that
   signed the offer (`403 writer` otherwise); its message expires with the offer, or sooner by the
   write's `ttl`; a joined message lives for `ttl`, at most and by default 30 days (a `Master`
@@ -400,7 +401,8 @@ tests name them by these names.
   the current master (`Signer::AnyKey`). The envelope must be signed by its writer, a device key
   without the bot mark valid at the head or the current master (`record::verify_envelope`,
   `400 signer`/`signature`; the writer need not be the request's signer), and wrapped to
-  exactly the log's readers at the head (`record::check_sealed`, `400 wrapped`), its version must be the stored one plus
+  exactly the log's readers at the head, none of whose keys is another key's `enc`
+  (`record::check_sealed`, `400 wrapped`), its version must be the stored one plus
   one, an absent record counting as version 0 so the first write is version 1 (`409 {version}`). A `recoveryKey` needs the current master's
   attestation (`record::verify_attestation`, `400 attestation`). A device-signed write copies
   the stored record's counting recovery key and attestation unchanged (`record::recovery_of`),

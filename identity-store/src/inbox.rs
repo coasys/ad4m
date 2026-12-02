@@ -411,15 +411,17 @@ impl Store {
         after: u64,
         budget: usize,
     ) -> Result<Vec<InboxMessage>, ApiError> {
-        let now = to_sql(self.now())?;
         let conn = self.db.lock()?;
+        // Read once the lock is held: a message that expires while this read waits is gone.
+        let now = to_sql(self.now())?;
         let mut stmt = conn.prepare_cached(
             "SELECT seq, id, sealed, scid, key_id, offer_id, writer_key, stored_at, expires FROM inbox
              WHERE address = ?1 AND expires > ?2 AND seq > ?3 ORDER BY seq",
         )?;
         let mut rows = stmt.query(params![address, now, to_sql(after)?])?;
         let mut page = Vec::new();
-        let mut bytes = 0;
+        // The page as served: `[`, then each message with the `,` or `]` after it.
+        let mut bytes = 1;
         while let Some(r) = rows.next()? {
             let scid: String = r.get(3)?;
             let key_id: Option<String> = r.get(4)?;
@@ -442,7 +444,8 @@ impl Store {
             };
             bytes += serde_json::to_vec(&message)
                 .map_err(|e| ApiError::internal(e.to_string()))?
-                .len();
+                .len()
+                + 1;
             if !page.is_empty() && bytes > budget {
                 break;
             }

@@ -88,7 +88,7 @@ impl ClaimService<'_> {
         let claim = link::make_claim(
             &offer.scid,
             &offer.offer_id,
-            secret,
+            *secret,
             &signer,
             enc,
             // An executor never keeps the master key: `canKeepMaster` is false.

@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 
 use crate::db::{self, from_sql, to_sql};
 use crate::error::ApiError;
+use crate::request::{Incoming, Signer};
 use crate::{inbox, limits, Store, Topic};
 
 /// How long a terminal offer stays readable.
@@ -330,11 +331,21 @@ impl Store {
         Ok(out)
     }
 
-    /// `DELETE /v1/offers/{scid}/{offerId}`: an open or claimed offer becomes `cancelled`.
-    pub fn cancel_offer(&self, scid: &str, offer_id: &str) -> Result<(), ApiError> {
-        let now = self.now();
+    /// `DELETE /v1/offers/{scid}/{offerId}`, by the current master key: an open or claimed offer
+    /// becomes `cancelled`. The request is checked in the write's transaction, so a master key
+    /// that a rotation replaces meanwhile cancels nothing.
+    pub fn cancel_offer(
+        &self,
+        scid: &str,
+        offer_id: &str,
+        incoming: &Incoming<'_>,
+    ) -> Result<(), ApiError> {
+        let did = ad4m_identity_core::did_of(scid);
         let mut conn = self.db.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = self.now();
+        self.verify_request_in(&tx, incoming, Some(&did), Signer::Master)?;
+        self.checked();
         refresh(&tx, scid, now)?;
         let row =
             read_offer(&tx, scid, offer_id)?.ok_or_else(|| ApiError::not_found("no such offer"))?;

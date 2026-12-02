@@ -53,7 +53,6 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rand_core::{CryptoRng, RngCore};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
-#[cfg(feature = "build")]
 use zeroize::Zeroizing;
 
 use crate::domain::{signing_bytes, verify_signed};
@@ -233,7 +232,8 @@ pub struct DeviceEntry {
     pub address: Option<String>,
     pub runs_executor: bool,
     pub holds_master: HoldsMaster,
-    /// For an executor: who operates it, as a bare did:scid, when known.
+    /// For an executor: who operates it, as a bare did:scid, when known. A record with anything
+    /// else here is not sealed and does not open.
     #[serde(default)]
     pub operator: Option<String>,
 }
@@ -367,6 +367,21 @@ impl RecordError {
 
 fn malformed(what: impl Into<String>) -> RecordError {
     RecordError::Malformed(what.into())
+}
+
+/// Every [`DeviceEntry::operator`] is a bare did:scid: the record is long-lived and signed, so it
+/// names an identity, never a DID URL that also says where to fetch it.
+fn check_operators(record: &PrivateRecord) -> Result<(), RecordError> {
+    match record.devices.iter().find(|(_, d)| {
+        d.operator
+            .as_deref()
+            .is_some_and(|did| crate::scid_of(did).is_none())
+    }) {
+        Some((id, _)) => Err(malformed(format!(
+            "the operator of {id} is not a bare did:scid"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// The record ciphertext's AAD: `JCS({"scid": scid, "version": version, "recoveryKey":
@@ -716,12 +731,13 @@ pub fn readers(
     out
 }
 
-/// [`readers`] of a log a record may be written for: at least one reader, and no reader's key
-/// shared with another key of the log. A wrap goes to a key, not to a key id, so a revoked or
-/// bot key that holds the secret of a standing device's `enc` would still open the next
-/// version. The master revokes every key that shares an `enc` and links replacements with fresh
-/// ones before the next write; the log refuses a reused `enc` from the time it is admitted
-/// (`DuplicateKey`).
+/// [`readers`] of a log a record may be written for: at least one reader, and no reader's key,
+/// the recovery key among them, that is also the `enc` of another key the log ever held. A wrap
+/// goes to a key, not to a key id, so a revoked, unlinked or bot key that holds the secret would
+/// still open the next version. The log admits no `enc` twice (`DuplicateKey`), so two device
+/// keys share one only in a log stored before that rule; the recovery key is no key of the log,
+/// so this is its only check. Comparing the texts compares the keys: `decode_x25519_multikey`
+/// takes one text per key.
 fn writable_readers(
     state: &KeyState,
     head_seq: u64,
@@ -733,15 +749,20 @@ fn writable_readers(
             "the log has no reader: no standing device key and no recovery key".into(),
         ));
     }
-    for (entry, enc) in out.iter().filter(|(e, _)| *e != RECOVERY_ENTRY) {
-        if let Some(other) = state
-            .keys
-            .values()
-            .find(|r| r.id != *entry && r.enc.as_ref() == Some(enc))
-        {
+    // Every enc the log holds, in one pass: the store runs this under its database lock.
+    let mut holders: BTreeMap<&Multikey, Vec<&KeyId>> = BTreeMap::new();
+    for key in state.keys.values() {
+        if let Some(enc) = &key.enc {
+            holders.entry(enc).or_default().push(&key.id);
+        }
+    }
+    for (entry, enc) in &out {
+        let other = holders
+            .get(enc)
+            .and_then(|ids| ids.iter().find(|id| **id != entry));
+        if let Some(other) = other {
             return Err(RecordError::Wrapped(format!(
-                "{entry} and {} share one enc key: revoke both and link new devices",
-                other.id
+                "{entry} and {other} share one enc key"
             )));
         }
     }
@@ -774,6 +795,7 @@ pub fn seal_record<R: CryptoRng + RngCore>(
         Some(r) => (Some(r.key), Some(r.attestation)),
         None => (None, None),
     };
+    check_operators(record)?;
     let state = chain.state();
     let signer_key = signer.key();
     let signer_id = state
@@ -886,6 +908,7 @@ pub fn open_record(
     let ciphertext = b64()
         .decode(&sealed.ciphertext)
         .map_err(|_| malformed("ciphertext is base64url"))?;
+    // The record names the person's devices: wiped when dropped, like the record key.
     let plain = XChaCha20Poly1305::new(key.as_slice().into())
         .decrypt(
             XNonce::from_slice(&nonce),
@@ -894,8 +917,11 @@ pub fn open_record(
                 aad: &aad,
             },
         )
+        .map(Zeroizing::new)
         .map_err(|_| RecordError::Open)?;
-    serde_json::from_slice(&plain).map_err(|e| malformed(e.to_string()))
+    let record = serde_json::from_slice(&plain).map_err(|e| malformed(e.to_string()))?;
+    check_operators(&record)?;
+    Ok(record)
 }
 
 fn decode_nonce(text: &str) -> Result<[u8; NONCE_LEN], RecordError> {

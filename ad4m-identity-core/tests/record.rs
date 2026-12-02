@@ -550,6 +550,136 @@ fn a_small_order_enc_or_recovery_key_is_refused_wherever_a_record_would_be_wrapp
 }
 
 #[test]
+fn a_non_canonical_enc_or_recovery_key_is_refused_wherever_a_record_would_be_wrapped_to_it() {
+    use ad4m_identity_core::{decode_x25519_multikey, encode_x25519_multikey};
+    let log = devices_log();
+    // d1's key with the top bit set: another text, the same key to X25519.
+    let mut bytes = decode_x25519_multikey(&x25519_multikey_of(&enc_secret(1))).unwrap();
+    bytes[31] |= 0x80;
+    let twin = encode_x25519_multikey(&bytes);
+    let mut key = sealable_device(4, KeyLife::Standing);
+    key.enc = twin.clone();
+    let mut event =
+        ad4m_identity_core::build::add_unsigned(&log.chain, key, "offer-1", "z3coSig").unwrap();
+    let id = log.chain.state().current_master().unwrap().id.clone();
+    sign(&mut event, &id, &master(log.n));
+    assert_eq!(
+        log.try_push(&event).unwrap_err(),
+        ad4m_hash_chain::ChainError::Policy(ad4m_identity_core::FoldError::UnsupportedKeyType)
+    );
+    assert!(matches!(
+        attest_recovery_key(&log.chain, twin, &master(log.n)),
+        Err(RecordError::Malformed(_))
+    ));
+}
+
+#[test]
+fn the_recovery_key_is_no_enc_the_log_ever_held() {
+    let mut log = devices_log();
+    let refused = |log: &Log, n: u32| {
+        let recovery = attest(log, &x25519_multikey_of(&enc_secret(n)));
+        let err = seal_record(
+            &log.chain,
+            1,
+            &record_fixture(),
+            Some(recovery),
+            &master(log.n),
+            &mut TestRng::new("recovery enc"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            RecordError::Wrapped(format!("recovery and d{n} share one enc key"))
+        );
+    };
+    // A standing device's enc, and a bot's.
+    refused(&log, 2);
+    refused(&log, 3);
+    // An ended key's enc: its holder may still have the secret.
+    log.revoke(&["d2"]);
+    refused(&log, 2);
+    log.unlink("d1");
+    refused(&log, 1);
+    // The record now has no device reader: a recovery key of its own is taken, a logged one not.
+    sealed_by(&log, 1, true, &master(log.n));
+}
+
+/// `s` with `record` as its plaintext, under its own record key, signed again by d1: what a
+/// writer that skips [`seal_record`]'s checks can make.
+fn with_plaintext(s: &SealedRecord, log: &Log, record: &PrivateRecord) -> SealedRecord {
+    use base64::Engine;
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use chacha20poly1305::XChaCha20Poly1305;
+
+    let key = record_key(log, &s.wrapped["d1"], &enc_secret(1));
+    let aad = record_aad(&scid(log), s.version, None, &s.key_hash).unwrap();
+    let nonce = bs58::decode(&s.nonce).into_vec().unwrap();
+    let ciphertext = XChaCha20Poly1305::new(key.as_slice().into())
+        .encrypt(
+            nonce.as_slice().into(),
+            Payload {
+                msg: &serde_json::to_vec(record).unwrap(),
+                aad: &aad,
+            },
+        )
+        .unwrap();
+    let mut out = s.clone();
+    out.ciphertext = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ciphertext);
+    resign(&mut out, log, &dev(1));
+    out
+}
+
+#[test]
+fn a_record_names_an_operator_only_by_its_bare_did() {
+    let log = devices_log();
+    let operated_by = |operator: &str| {
+        let mut record = record_fixture();
+        record.devices.get_mut("d1").unwrap().operator = Some(operator.into());
+        record
+    };
+    let seal = |record: &PrivateRecord| {
+        seal_record(
+            &log.chain,
+            1,
+            record,
+            None,
+            &dev(1),
+            &mut TestRng::new("operator"),
+        )
+    };
+    let bare = ad4m_identity_core::did_of(&scid(&log));
+    let good = seal(&operated_by(&bare)).unwrap();
+    assert_eq!(
+        open(&good, &log.chain, "d1", &enc_secret(1)),
+        Ok(operated_by(&bare))
+    );
+    for operator in [
+        format!("{bare}?src=https://store.example"),
+        format!("{bare}#d1"),
+        format!("did:key:{}", mk(&dev(1))),
+        String::new(),
+    ] {
+        let record = operated_by(&operator);
+        assert!(
+            matches!(seal(&record), Err(RecordError::Malformed(_))),
+            "sealed {operator:?}"
+        );
+        assert!(
+            matches!(
+                open(
+                    &with_plaintext(&good, &log, &record),
+                    &log.chain,
+                    "d1",
+                    &enc_secret(1)
+                ),
+                Err(RecordError::Malformed(_))
+            ),
+            "opened {operator:?}"
+        );
+    }
+}
+
+#[test]
 fn a_record_too_large_for_a_store_is_refused_at_sealing_with_its_size() {
     let log = Log::new();
     let mut record = record_fixture();
@@ -1398,12 +1528,18 @@ fn a_receipt_that_does_not_hold_is_refused() {
         read(&forged, &log.chain),
         Err(RecordError::Receipt(_))
     ));
+    // Another seq the log holds, at which d2 may write too: only the signature refuses it.
+    log.add_key(sealable_device(4, KeyLife::Standing));
+    assert_eq!(read(&good, &log.chain), Ok(record_fixture()));
     let mut later = good.clone();
-    later.seq += 1;
-    assert!(matches!(
+    later.seq = log.chain.head().seq;
+    assert_ne!(later.seq, good.seq);
+    assert_eq!(
         read(&later, &log.chain),
-        Err(RecordError::Receipt(_))
-    ));
+        Err(RecordError::Receipt(
+            "the store's signature does not verify".into()
+        ))
+    );
     // The time decides whether a later revoke's `since` reaches the write, so it is signed.
     let mut earlier = good.clone();
     earlier.time -= 1;

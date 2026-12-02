@@ -49,6 +49,11 @@ KERI's rules in did:webvh's encoding, with no witnesses, no consensus and no ser
 | Proof value | `z` + base58btc(64-byte Ed25519 signature) |
 | Salt in a commitment | base58btc of 16 bytes, no multibase prefix |
 
+An encryption key is the canonical u-coordinate of RFC 7748: the top bit of its last byte is
+clear and its little-endian value is below 2^255 − 19. Any other 32 bytes name a point that a
+canonical value also names, so they are no encryption key: not in a log (K9), as a recovery key
+or as the recipient of a seal. One key so has one multikey, and equal texts mean equal keys.
+
 Canonical form: RFC 8785 (JCS) for every object that is hashed or signed. A hashed or signed
 object holds no floating-point number and no integer at or above 2^53.
 
@@ -162,14 +167,15 @@ rule. Each rule names the error that the reference implementation returns
 - **K8** One key, one place: a signing multikey appears at most once in a log, as a master or a
   device key, revoked or not (`DuplicateKey`).
 - **K9** Key types: every `sign` and `master` is an Ed25519 signing multikey, every `enc` an
-  X25519 multikey that is not a small-order point (`UnsupportedKeyType`). A full check also
+  X25519 multikey (section 2) that is not a small-order point (`UnsupportedKeyType`). A full check also
   refuses an `enc` that any key of the log has held, standing or ended (`DuplicateKey`). Whoever
   held an ended key may still hold its X25519 secret, so a new reader with that `enc` would let
   them open every later record. A device that is linked again (a custody service included)
-  makes a new X25519 key for the new link. A log that already shares an
-  `enc` between keys replays as stored; its owner revokes every sharing key and links new
-  devices before the next record, because a record write is refused while a standing reader's
-  `enc` is shared.
+  makes a new X25519 key for the new link. A log that already shares an `enc` between keys
+  fails a full replay (`DuplicateKey`); only a host that replays its own stored log reads it
+  ("Replay of stored events"). Revoking and linking again adds events and does not remove the
+  event that shares the `enc`, and this specification defines no repair yet. A record write is
+  refused while a standing reader's `enc` is shared.
 - **K10** Proofs: each required signer has exactly one proof naming `<did>#<keyId>`, with
   `proofPurpose: "assertionMethod"`, domain `coasys:kel` and a valid signature by its key
   (`MissingProof(id)` when absent, `BadProof(id)` otherwise). A proof by any other key fails
@@ -618,10 +624,13 @@ Coasys identity store adds these checks:
   bounds how many there are. An append with any other event is measured, a `rotate` in it
   included, so a wallet sends a recovery `rotate` on its own.
 - **Replay of stored events.** A host checks every event in full (`fold`, every proof) before
-  it stores it. When it replays a log from its own storage, it may leave out the checks that
-  every stored event already passed and that only refuse: the proofs' signatures and the
-  duplicate-key check (rule K8). The state is the same. This trusts the host's own storage
-  only; events from anyone else are always checked in full.
+  it stores it. When it replays a log from its own storage, it may leave out checks that only
+  refuse an event: the proofs' signatures (which proofs an event carries is still checked), the
+  duplicate-key checks (a signing key, a master on `rotate`: K8; an `enc`: K9) and the
+  small-order check of K9. A stored event passed them when the host took it, or was taken
+  before the host applied the check, and the log must stay readable to its owner. Every other
+  rule runs, the key encodings (section 2) included, and the state is the same. This trusts the
+  host's own storage only; events from anyone else are always checked in full.
 - **Signed before read.** Before it replays a stored log for an append, the store checks the
   first event's proof against the key that signs at its seq, from its key index at the head
   (the master current there; for a `rotate`, the key the stored next-key commitment names).
@@ -681,7 +690,8 @@ DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD. A sealed 
 with its 16-byte tag). The recipient is an X25519 key: a device key's `enc` in the log (for a
 desktop computer whose custody service may keep the master key, an X25519 key the custody service
 makes for that link, never one an earlier key of the log held (K9); for any other executor's key, the Montgomery form of its Ed25519 key), or the recovery key
-(section 15).
+(section 15). A sender refuses a recipient that is not an encryption key of section 2: HPKE
+binds the recipient's bytes, so its holder could not open a seal to another encoding of it.
 
 **Inbox addresses.** Before a device joins, its device string gives the pre-join address
 `base58btc(sha256(JCS({"domain": "coasys:inbox-address", "r": r, "sign": sign})))` (raw digest), written
@@ -727,7 +737,8 @@ replayed to a second host. A host checks the store, the method, the path (withou
 message. The reader acknowledges what it handled and continues from the last `seq` until a page
 is empty.
 
-**Inbox room.** A host keeps sealed texts of at most 8 KiB. A write is `{sealed, ttl?}` (a
+**Inbox room.** A host keeps sealed texts of at most 8 KiB that are base64url without padding
+and decode to more than 48 bytes (the encapsulated key and the tag), `400` otherwise. A write is `{sealed, ttl?}` (a
 pre-join write adds `bind`), `ttl` in whole seconds, at least 1 (`400`). A joined inbox holds at
 most 16 messages, each for `ttl` and at most 30 days (30 days with no `ttl`). A pre-join message
 lives until its offer leaves `open` (at most 5 minutes), or for a shorter `ttl`. A pre-join address holds at most 2 messages per writing identity, and one offer backs
@@ -757,7 +768,9 @@ keyHash, recoveryKey, recoveryAttestation, nonce, ciphertext, signer})`, an abse
 it keeps a write: anyone can seal to the log's public keys, so an unsigned or wrongly signed
 envelope, or one by a key revoked, replaced or with the bot mark, is refused. A host also
 refuses an envelope with no reader (no wrap and no recovery key), a ciphertext of 16 bytes or
-less, a wrap that does not decode to 80 bytes (32-byte key, 32-byte record key, 16-byte tag), and
+less, a wrap that does not decode to 80 bytes (32-byte key, 32-byte record key, 16-byte tag), a
+reader's key (the recovery key included) that is also the `enc` of another key the log has ever
+held, standing or ended (the holder of that key could open the record), and
 one whose canonical JSON exceeds the 64 KiB event limit: a record with many devices can be
 too large to seal (`too-large`).
 
@@ -811,7 +824,9 @@ answered `200` with the stored receipt); a reader refuses a version lower than o
 older version with its valid receipt, so that high-water mark is the reader's own state: the
 client keeps the highest version it has read per identity and passes it to every open
 (`open_record`'s `min_version`), which refuses a lower one; the core functions keep none. A device entry's `holdsMaster` is `false`, `"offered"` or
-`true`; a pending revocation's `reason` is `left-host` or `account-deleted`.
+`true`; a pending revocation's `reason` is `left-host` or `account-deleted`. A device entry's
+`operator` is absent, `null` or a bare `did:scid`, never a DID URL: a writer seals no record
+with another value, and a reader refuses to open one.
 
 **The request box.** A device key without the bot mark posts `{body, expires}` with `body`
 `{kind: "send-master"}` or `{kind: "confirm-revoke", keyIds, rotate}`; `expires` lies at most 7
