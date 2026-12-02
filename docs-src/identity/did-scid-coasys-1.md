@@ -724,7 +724,9 @@ ticket's offer, be signed by the same master key, be bound to `to`, and commit t
 not the current master the message is stale: the device acknowledges it and drops it. A payload
 has no single-use mark, so a host can deliver an exact copy again and, while its master is
 current and `sentAt` is recent enough, the copy passes these checks: a device acts on a message
-idempotently.
+idempotently. A payload signed at a `by.kelSeq` past the receiver's log head cannot be judged
+yet (the receiver's copy of the log is behind): the receiver leaves the message in the inbox,
+reads the log again and judges it then. This holds until the payload's time to live ends.
 
 Each body kind has a time to live: 86 400 s (24 hours) for `master`, the one secret the inbox
 carries that does not expire by itself, and 30 days for `offer-ticket`. A sender writes the
@@ -830,7 +832,16 @@ is version 1; a write of the envelope the host already holds, a retry after a lo
 answered `200` with the stored receipt); a reader refuses a version lower than one it has read. A host can serve back an
 older version with its valid receipt, so that high-water mark is the reader's own state: the
 client keeps the highest version it has read per identity and passes it to every open
-(`open_record`'s `min_version`), which refuses a lower one; the core functions keep none. A device entry's `holdsMaster` is `false`, `"offered"` or
+(`open_record`'s `min_version`), which refuses a lower one; the core functions keep none.
+
+When the newest version's writer is refused (a `since` at or before its receipt's `time`), no
+reader uses it. A writer still writes the version after it: the host keeps only the newest
+version and takes only that one plus one, so the record would take no write again. The writer
+builds that version on content it trusts and takes nothing from the refused one. A writer that
+keeps no record content starts from an empty record that lists its own device, and carries the
+recovery key and attestation that count (a device-signed write must copy them).
+
+A device entry's `holdsMaster` is `false`, `"offered"` or
 `true`; a pending revocation's `reason` is `left-host` or `account-deleted`. A device entry's
 `operator` is absent, `null` or a bare `did:scid`, never a DID URL: a writer seals no record
 with another value, and a reader refuses to open one.
@@ -945,6 +956,13 @@ a new string ends the read of the last one.
 
 **The holder's side.** An app that holds the current master key:
 
+- *Uses the master key only on a log that is not behind.* The log it reads comes from an
+  executor that may be a host's, which can serve an older, valid prefix in which a key revoked
+  since still stands. The app keeps, per identity, the highest log head seq it used the master
+  key at (raised past it by an event of its own that it published), and does not use the key on
+  a log whose head is below that. An app that has not used the key has no such mark, and a
+  revocation made elsewhere is unknown to it until it is served. A revocation that races a push
+  cannot be closed beyond the `since` rule (K17).
 - *Links with the holder scanning.* It reads a device string, refuses one past its `exp` or
   naming another host, opens an offer bound to the string's `sign`, and puts the offer ticket,
   signed by the master key and sealed to the string's `enc`, at the string's pre-join address

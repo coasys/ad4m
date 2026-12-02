@@ -11,6 +11,13 @@
 //! writer got there first (the store answers a stale version) or the log's readers changed
 //! under the write, it reads and merges again.
 //!
+//! **A refused writer.** The newest version no longer opens when its writer is refused (a
+//! revoke with a `since` at or before the store's receipt time). [`read`] refuses it. [`write`]
+//! still writes over it, or no later write would pass: the store keeps only the newest version
+//! and this client keeps no content, so the next version is built on an empty record that lists
+//! this device alone, with a generic entry ([`generic_entry`]) and the recovery key that counts.
+//! Nothing of the refused version is used.
+//!
 //! A read checks the store's receipt before it trusts any field ([`decrypt_record`]): the
 //! store key the client trusts for signed heads signed over this identity, version and
 //! envelope, so the envelope's writer is checked at the seq the store accepted it — a record
@@ -22,8 +29,8 @@
 //! ([`Vault::record_seen`]) and passes it to [`decrypt_record`], which refuses a lower one.
 
 use ad4m_identity_core::record::{
-    decrypt_record, recovery_of, seal_unsigned, DeviceEntry, HoldsMaster, PendingRevocation,
-    PrivateRecord, RecordError, Recovery,
+    decrypt_record, recovery_of, seal_unsigned, verify_receipt, DeviceEntry, DeviceKind,
+    HoldsMaster, PendingRevocation, PrivateRecord, RecordError, Recovery,
 };
 use ad4m_identity_core::{KelChain, KeyId, Multikey};
 
@@ -57,6 +64,36 @@ pub struct Opened {
     /// The recovery key that counts ([`recovery_of`]): attested by the log's current master.
     /// A device write copies it unchanged into the next version.
     pub recovery: Option<Recovery>,
+}
+
+/// The store's newest record, as [`read_at`] found it.
+enum Newest {
+    /// Nothing written yet.
+    Missing,
+    /// Opened through this device's entry (`key_id`).
+    Opened { opened: Opened, key_id: KeyId },
+    /// Its writer `writer` is refused, so nothing in it is used: only its version, which the
+    /// next write follows, and the recovery key that counts, which that write must keep.
+    Refused {
+        writer: KeyId,
+        version: u64,
+        recovery: Option<Recovery>,
+        key_id: KeyId,
+    },
+}
+
+/// The entry of a device whose name and kind this client does not have: a surface can rename
+/// it.
+pub(crate) fn generic_entry(key_id: &str) -> DeviceEntry {
+    DeviceEntry {
+        name: key_id.to_string(),
+        kind: DeviceKind::DesktopApp,
+        place: None,
+        address: None,
+        runs_executor: true,
+        holds_master: HoldsMaster::No,
+        operator: None,
+    }
 }
 
 /// Applies `changes` to `record`, then keeps only what the log at `chain`'s head still holds:
@@ -101,16 +138,19 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
 }
 
 /// The record of `did`, the executor's identity, opened through the executor's entry; `None`
-/// before the first write.
+/// before the first write. A newest version whose writer is refused is
+/// [`RecordError::Signer`].
 pub async fn read<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
     did: &str,
 ) -> Result<Option<Opened>, ClientError> {
     let chain = chain_of(executor, did).await?;
-    Ok(read_at(executor, vault, did, &chain)
-        .await?
-        .map(|(opened, _)| opened))
+    match read_at(executor, vault, did, &chain).await? {
+        Newest::Missing => Ok(None),
+        Newest::Opened { opened, .. } => Ok(Some(opened)),
+        Newest::Refused { writer, .. } => Err(RecordError::Signer(writer).into()),
+    }
 }
 
 /// [`read`] against the log `chain` of `did`, with the executor's device key id: the store's
@@ -123,7 +163,7 @@ async fn read_at<R: ExecutorRpc>(
     vault: &dyn Vault,
     did: &str,
     chain: &KelChain,
-) -> Result<Option<(Opened, KeyId)>, ClientError> {
+) -> Result<Newest, ClientError> {
     let status = executor.status().await?;
     if status.did.as_deref() != Some(did) {
         return Err(ClientError::Protocol(format!(
@@ -141,15 +181,34 @@ async fn read_at<R: ExecutorRpc>(
         if seen > 0 {
             return Err(ClientError::ServedRecordVersion { served: 0, seen });
         }
-        return Ok(None);
+        return Ok(Newest::Missing);
     };
     let sealed = &stored.record;
+    let stores = trusted_stores(store_of(executor, did).await?);
+    // Checked before this device's wrap is touched: what a refused writer sealed there need
+    // not open.
+    if let Err(RecordError::Signer(writer)) =
+        verify_receipt(sealed, &stored.receipt, chain, &stores)
+    {
+        // The high-water holds for a version nothing is read from, too.
+        if sealed.version < seen {
+            return Err(ClientError::ServedRecordVersion {
+                served: sealed.version,
+                seen,
+            });
+        }
+        return Ok(Newest::Refused {
+            writer,
+            version: sealed.version,
+            recovery: recovery_of(sealed, chain),
+            key_id,
+        });
+    }
     let wrapped = sealed
         .wrapped
         .get(&key_id)
         .ok_or_else(|| RecordError::NoEntry(key_id.clone()))?;
     let key = executor.unwrap_record_key(wrapped).await?;
-    let stores = trusted_stores(store_of(executor, did).await?);
     let record = decrypt_record(sealed, &stored.receipt, chain, &stores, seen, key.expose())
         .map_err(|e| match e {
             RecordError::Rollback { version, min } => ClientError::ServedRecordVersion {
@@ -164,7 +223,7 @@ async fn read_at<R: ExecutorRpc>(
         record,
         recovery: recovery_of(sealed, chain),
     };
-    Ok(Some((opened, key_id)))
+    Ok(Newest::Opened { opened, key_id })
 }
 
 /// The store keys a receipt verifies against: the multikeys of the `did:key`s of the stores
@@ -227,17 +286,33 @@ async fn write_from<R: ExecutorRpc>(
 ) -> Result<u64, ClientError> {
     for _ in 0..MAX_WRITES {
         let chain = chain_of(executor, did).await?;
-        let opened = read_at(executor, vault, did, &chain).await?;
-        check(opened.as_ref().map(|(o, _)| &o.record), &chain)?;
-        let (version, mut record, recovery, key_id) = match opened {
-            Some((opened, key_id)) => (opened.version + 1, opened.record, opened.recovery, key_id),
-            None => {
+        // The record the next version builds on (`None` before the first write).
+        let (version, base, recovery, key_id) = match read_at(executor, vault, did, &chain).await? {
+            Newest::Opened { opened, key_id } => (
+                opened.version + 1,
+                Some(opened.record),
+                opened.recovery,
+                key_id,
+            ),
+            Newest::Refused {
+                version,
+                recovery,
+                key_id,
+                ..
+            } => {
+                let mut own = PrivateRecord::default();
+                own.devices.insert(key_id.clone(), generic_entry(&key_id));
+                (version + 1, Some(own), recovery, key_id)
+            }
+            Newest::Missing => {
                 let key_id = executor.status().await?.key_id.ok_or_else(|| {
                     ClientError::Protocol("the executor's device key is in no log".into())
                 })?;
-                (1, PrivateRecord::default(), None, key_id)
+                (1, None, None, key_id)
             }
         };
+        check(base.as_ref(), &chain)?;
+        let mut record = base.unwrap_or_default();
         merge(&mut record, &chain, changes);
         // A `holdsMaster` for a device the record does not list would be a silent no-op that
         // its caller reports as done: refuse it instead.

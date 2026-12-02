@@ -20,7 +20,7 @@ use ad4m_ldk::identity::SignedHead;
 
 use crate::executor::{ExecutorRpc, ViaExecutor};
 use crate::record;
-use crate::request::{chain_of, scid_of};
+use crate::request::{master_log_of, scid_of};
 use crate::vault::{MasterSigner, MasterUse, Vault};
 use crate::{fold, ClientError, Clock, Random};
 
@@ -44,7 +44,7 @@ pub async fn revoke<R: ExecutorRpc>(
     random: &dyn Random,
 ) -> Result<Revoked, ClientError> {
     let scid = scid_of(did)?;
-    let chain = chain_of(executor, did).await?;
+    let (_, chain) = master_log_of(executor, vault, did).await?;
     check_keys(&chain, did, key_ids)?;
     let unlocked = vault.unlock(&scid, MasterUse::Revoke, clock.now())?;
     revoke_with(
@@ -75,9 +75,7 @@ fn check_keys(chain: &KelChain, did: &str, key_ids: &[KeyId]) -> Result<(), Clie
 }
 
 /// [`revoke`] under an unlock the caller holds, once the caller checked `key_ids` against the
-/// log. The record write after the publish reads the newest version with its receipt: a
-/// version a revoked key wrote before the revocation still opens (the writer is checked at
-/// the seq the store accepted it), so the write builds on it and keeps what it says.
+/// log. The record write after the publish is [`write_record_after`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn revoke_with<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
@@ -91,8 +89,24 @@ pub(crate) async fn revoke_with<R: ExecutorRpc>(
 ) -> Result<Revoked, ClientError> {
     let event = revoke_event(chain, signer, key_ids, since)?;
     let head = executor.publish(std::slice::from_ref(&event)).await?;
-    let record = record::write(executor, vault, did, &[], random).await;
+    let record = write_record_after(executor, vault, did, chain, random).await;
     Ok(Revoked { head, record })
+}
+
+/// After the master's `revoke` or `unlink` on `chain` is published: the vault marks the new
+/// head as used, and the record is written without the ended keys. The event stands whatever
+/// this answers. The write reads the newest version with its receipt, so a version an ended key
+/// wrote still opens and is built on (the writer is checked at the seq the store accepted it),
+/// unless a revoke's `since` refuses that writer ([`record::write`]).
+pub(crate) async fn write_record_after<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    did: &str,
+    chain: &KelChain,
+    random: &dyn Random,
+) -> Result<u64, ClientError> {
+    vault.head_used(chain.id(), chain.head().seq + 1)?;
+    record::write(executor, vault, did, &[], random).await
 }
 
 /// The id of the device key `device_key` (a multikey) in the log of `did`, if the log lists it.

@@ -157,6 +157,10 @@ pub enum ClientError {
     /// client already opened for the identity: a replayed older version, refused.
     #[error("the store served version {served} of the record, under version {seen} read before")]
     ServedRecordVersion { served: u64, seen: u64 },
+    /// The executor served a log whose head is `served`, under the head `used` this vault used
+    /// the master key at: an older log, refused before the master key signs or seals anything.
+    #[error("the executor served the log up to seq {served}, under seq {used} the master key was used at")]
+    ServedLog { served: u64, used: u64 },
     /// The record's version moved under every write tried.
     #[error("the private record kept changing; try again")]
     RecordBusy,

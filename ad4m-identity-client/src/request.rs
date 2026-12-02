@@ -9,7 +9,7 @@ use ad4m_ldk::identity::{RequestBody, SignedRequest};
 use serde::Serialize;
 
 use crate::executor::{ExecutorRpc, ViaExecutor};
-use crate::vault::MasterSigner;
+use crate::vault::{MasterSigner, Vault};
 use crate::{fold, ClientError, Random};
 
 /// How long a signed store request stays valid (the store takes at most 300 s).
@@ -44,6 +44,34 @@ pub(crate) async fn log_of<R: ExecutorRpc>(
             chain.state().did
         )));
     }
+    Ok((events, chain))
+}
+
+/// Refused when `chain`'s head is under the highest one this vault used the master key of
+/// `scid` at ([`Vault::head_used`]): an executor serving an older log, where a since-revoked
+/// device is still valid, gets no master signature and no master key.
+pub(crate) fn check_used(
+    vault: &dyn Vault,
+    scid: &str,
+    chain: &KelChain,
+) -> Result<(), ClientError> {
+    let used = vault.head_used(scid, 0)?.unwrap_or(0);
+    let served = chain.head().seq;
+    if served < used {
+        return Err(ClientError::ServedLog { served, used });
+    }
+    Ok(())
+}
+
+/// [`log_of`] for a use of the master key: checked with [`check_used`], so a flow calls it
+/// before its unlock, and again for every log it reads under that unlock.
+pub(crate) async fn master_log_of<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    did: &str,
+) -> Result<(Vec<Event>, KelChain), ClientError> {
+    let (events, chain) = log_of(executor, did).await?;
+    check_used(vault, chain.id(), &chain)?;
     Ok((events, chain))
 }
 

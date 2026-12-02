@@ -1027,7 +1027,8 @@ async fn create_makes_an_identity_that_lists_the_executor_as_d1() {
     ));
 }
 
-/// A vault that refuses to keep a master key (the person cancelled, no screen lock, …).
+/// A vault that refuses to keep a master key (the person cancelled, no screen lock, …) or to
+/// raise the head mark.
 struct RefusingVault(MemoryVault);
 
 impl Vault for RefusingVault {
@@ -1083,6 +1084,17 @@ impl Vault for RefusingVault {
 
     fn record_seen_reset(&self, scid: &str) -> Result<(), ad4m_identity_client::VaultError> {
         self.0.record_seen_reset(scid)
+    }
+
+    fn head_used(
+        &self,
+        scid: &str,
+        seq: u64,
+    ) -> Result<Option<u64>, ad4m_identity_client::VaultError> {
+        if seq > 0 {
+            return Err(ad4m_identity_client::VaultError::Cancelled);
+        }
+        self.0.head_used(scid, seq)
     }
 }
 
@@ -1862,6 +1874,37 @@ async fn a_device_unlinks_itself_without_the_vault_and_the_master_unlinks_anothe
     .unwrap();
     let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
     assert!(chain.state().keys["d2"].revoked.is_some());
+}
+
+#[tokio::test]
+async fn an_ended_key_stays_ended_when_the_vault_refuses_the_head_mark() {
+    let (a, _b, _c, vault, did) = three_executors().await;
+    let vault = RefusingVault(vault);
+    let revoked = revoke(
+        &a,
+        &vault,
+        &did,
+        &["d2".to_string()],
+        None,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(revoked.record, Err(ClientError::Vault(_))),
+        "{revoked:?}"
+    );
+    let unlinked = unlink_key(&a, &vault, &did, &"d3".to_string(), &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(
+        matches!(unlinked.record, Err(ClientError::Vault(_))),
+        "{unlinked:?}"
+    );
+    let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
+    assert!(chain.state().keys["d2"].revoked.is_some());
+    assert!(chain.state().keys["d3"].unlinked.is_some());
 }
 
 #[tokio::test]
@@ -4026,4 +4069,217 @@ async fn a_locked_custody_enc_key_leaves_the_master_key_in_the_inbox() {
         .unwrap()
         .expect("the master key still waits");
     assert_eq!(taken.index, 0);
+}
+
+/// Forwards to `inner`, but `identity.log` serves the first `events` events only: an older log
+/// that still folds and verifies.
+struct OlderLog<'a, R> {
+    inner: &'a R,
+    events: usize,
+}
+
+#[async_trait(?Send)]
+impl<R: ExecutorRpc> ExecutorRpc for OlderLog<'_, R> {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let mut answer = self.inner.call(method, params).await?;
+        if method == "identity.log" {
+            answer["events"]
+                .as_array_mut()
+                .expect("a log has events")
+                .truncate(self.events);
+        }
+        Ok(answer)
+    }
+}
+
+/// An executor that is not the person's own can serve the log as it was before a revoke, where
+/// the revoked desktop may still keep the master key. The vault used the key past that head, so
+/// nothing is unlocked, signed or sealed on the older log.
+#[tokio::test]
+async fn a_master_key_is_not_used_on_a_log_below_the_vaults_last_seq() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 41).await;
+    let d2 = link_app(
+        &a,
+        &vault,
+        &did,
+        &desk,
+        entry("Desk", DeviceKind::DesktopApp),
+        true,
+    )
+    .await;
+    let before_revoke = a.events(&did).await.unwrap().len();
+    revoke(
+        &a,
+        &vault,
+        &did,
+        std::slice::from_ref(&d2),
+        None,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+
+    let host = ViaExecutor::new(OlderLog {
+        inner: a.rpc(),
+        events: before_revoke,
+    });
+    let unlocks = vault.unlocks();
+    let calls = a.fake().methods().len();
+    // The head seq of the older log, and of the log the revoke made.
+    let served = before_revoke as u64 - 1;
+    let refused = send_master(&host, &vault, &did, &d2, &SystemClock, &OsRandom).await;
+    assert!(
+        matches!(refused, Err(ClientError::ServedLog { served: s, used }) if s == served && used == served + 1),
+        "{refused:?}"
+    );
+    let refused = unlink_key(&host, &vault, &did, &d2, &SystemClock, &OsRandom).await;
+    assert!(
+        matches!(refused, Err(ClientError::ServedLog { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(vault.unlocks(), unlocks);
+    assert!(vault.pending_pushes().unwrap().is_empty());
+    let sent = a.fake().methods()[calls..].to_vec();
+    assert!(
+        sent.iter().all(|m| m == "identity.log"),
+        "called past the log: {sent:?}"
+    );
+}
+
+/// A device whose log copy ends before the position the master signed at cannot judge the
+/// message: it stays in the inbox, unacknowledged, and the next read with the newer log takes
+/// the key.
+#[tokio::test]
+async fn a_master_message_signed_past_the_local_head_is_kept() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let other = custody(&store, 3);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 42).await;
+    let d2 = link_app(
+        &a,
+        &vault,
+        &did,
+        &desk,
+        entry("Desk", DeviceKind::DesktopApp),
+        true,
+    )
+    .await;
+    let desk_has = a.events(&did).await.unwrap().len();
+    link_app(
+        &a,
+        &vault,
+        &did,
+        &other,
+        entry("Phone", DeviceKind::DesktopApp),
+        false,
+    )
+    .await;
+    send_master(&a, &vault, &did, &d2, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+
+    let behind = ViaExecutor::new(WithEncKey::new(
+        OlderLog {
+            inner: desk.fake(),
+            events: desk_has,
+        },
+        Box::new(custody_enc(2)),
+        Box::new(SystemClock),
+    ));
+    let desk_vault = MemoryVault::new();
+    let taken = take_master(&behind, &desk_vault, &OsRandom).await;
+    assert!(matches!(taken, Ok(None)), "{taken:?}");
+    assert!(!desk
+        .fake()
+        .methods()
+        .iter()
+        .any(|m| m == "identity.inboxAck"));
+
+    let taken = take_master(&desk, &desk_vault, &OsRandom)
+        .await
+        .unwrap()
+        .expect("the master key still waits");
+    assert_eq!(taken.did, did);
+}
+
+/// A stolen device wrote the newest version, then was revoked with a `since` before that write:
+/// no reader opens that version (K17). A later write still passes, built on nothing of it.
+#[tokio::test]
+async fn a_record_a_revoked_writer_left_is_written_over() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let b = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 43).await;
+    let d2 = link_app(
+        &a,
+        &vault,
+        &did,
+        &b,
+        entry("Desk", DeviceKind::DesktopApp),
+        false,
+    )
+    .await;
+    let stolen_at = SystemClock.now() * 1000;
+    let theirs = record::write(
+        &b,
+        &vault,
+        &did,
+        &[Change::Rename {
+            key_id: "d1".into(),
+            name: "Not mine".into(),
+        }],
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    let recovery = record::read(&a, &vault, &did)
+        .await
+        .unwrap()
+        .unwrap()
+        .recovery;
+
+    // The revoke's own record write fails, so the stolen device's version stays the newest.
+    a.fake().refuse_record_puts.set(1);
+    let revoked = revoke(
+        &a,
+        &vault,
+        &did,
+        std::slice::from_ref(&d2),
+        Some(stolen_at),
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    assert!(revoked.record.is_err(), "{:?}", revoked.record);
+    let refused = record::read(&a, &vault, &did).await;
+    assert!(
+        matches!(&refused, Err(ClientError::Record(record_core::RecordError::Signer(id))) if *id == d2),
+        "{refused:?}"
+    );
+
+    let written = record::write(&a, &vault, &did, &[], &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(written, theirs + 1);
+    let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
+    assert_eq!(opened.version, written);
+    assert_eq!(
+        opened.record.devices.keys().collect::<Vec<_>>(),
+        vec!["d1"],
+        "the writing device alone"
+    );
+    assert_eq!(
+        opened.record.devices["d1"].name, "d1",
+        "nothing of the refused version is kept"
+    );
+    assert_eq!(opened.recovery, recovery);
 }

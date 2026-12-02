@@ -24,14 +24,15 @@
 use ad4m_identity_core::build::Signer;
 use ad4m_identity_core::inbox::{InboxAddress, InboxError, MASTER_TTL_S};
 use ad4m_identity_core::link::may_keep_master;
-use ad4m_identity_core::record::{DeviceEntry, DeviceKind, HoldsMaster, PrivateRecord};
+use ad4m_identity_core::record::{HoldsMaster, PrivateRecord};
 use ad4m_identity_core::{Event, KelChain, KeyId};
 use ad4m_ldk::identity::InboxWrite;
 
 use crate::executor::{ExecutorRpc, RpcError, ViaExecutor};
 use crate::record::{self, Change};
 use crate::request::{
-    body_bytes, chain_of, log_of, master_at_head, master_request, scid_of, store_of, MasterPosition,
+    body_bytes, chain_of, master_at_head, master_log_of, master_request, scid_of, store_of,
+    MasterPosition,
 };
 use crate::vault::{KeySigner, MasterSigner, MasterUse, PendingPush, Vault};
 use crate::{ClientError, Clock, Random};
@@ -139,6 +140,9 @@ pub(crate) async fn push<R: ExecutorRpc>(
         Ok::<_, ClientError>(stored.id)
     };
     let sent = put.await;
+    if sent.is_ok() {
+        vault.head_used(&scid, chain.head().seq)?;
+    }
     if !matches!(&sent, Err(e) if transient(e)) {
         vault.push_done(&pending)?;
     }
@@ -158,7 +162,7 @@ pub async fn send_master<R: ExecutorRpc>(
     random: &dyn Random,
 ) -> Result<Sent, ClientError> {
     let scid = scid_of(did)?;
-    let (events, chain) = log_of(executor, did).await?;
+    let (events, chain) = master_log_of(executor, vault, did).await?;
     check_keeper(&events, &chain, key_id)?;
     let unlocked = vault.unlock(&scid, MasterUse::SendMaster, clock.now())?;
     let signer = unlocked.signer(clock.now())?;
@@ -276,7 +280,8 @@ pub async fn retry_pushes<R: ExecutorRpc>(
     if pending.is_empty() {
         return Ok(retried);
     }
-    let (events, chain) = log_of(executor, did).await?;
+    // Before any push is judged: an older log lists no key added since, and would drop its push.
+    let (events, chain) = master_log_of(executor, vault, did).await?;
     let mut live = Vec::new();
     for push in pending {
         if keeper(&events, &chain, &push.key_id).is_ok() {
@@ -312,7 +317,8 @@ pub async fn retry_pushes<R: ExecutorRpc>(
                 did,
                 &[Change::Device {
                     key_id: key_id.clone(),
-                    entry: retry_entry(&key_id),
+                    // The confirm's name and kind were lost with its failed write.
+                    entry: record::generic_entry(&key_id),
                 }],
                 &absent,
                 random,
@@ -339,21 +345,6 @@ pub async fn retry_pushes<R: ExecutorRpc>(
         retried.record = Some(mark_offered(executor, vault, did, offered, random).await);
     }
     Ok(retried)
-}
-
-/// The entry a retried push writes for a device the record does not list (`retry_pushes`):
-/// the confirm's name and kind were lost with its failed write, so the entry is generic; a
-/// surface can rename it.
-fn retry_entry(key_id: &str) -> DeviceEntry {
-    DeviceEntry {
-        name: key_id.to_string(),
-        kind: DeviceKind::DesktopApp,
-        place: None,
-        address: None,
-        runs_executor: true,
-        holds_master: HoldsMaster::No,
-        operator: None,
-    }
 }
 
 /// The device's side, after its own unlock: takes the master key sealed to its enc key
