@@ -385,7 +385,8 @@ impl IdentityBackend for AgentLanguageBackend {
     }
 
     async fn pow_params(&self) -> Result<PowParams, IdentityError> {
-        self.call(Capability::IdentityPowParams, &[]).await
+        self.call(Capability::IdentityPowParams, &[], CallKind::Concurrent)
+            .await
     }
 
     async fn attach_note(
@@ -397,6 +398,7 @@ impl IdentityBackend for AgentLanguageBackend {
         self.call(
             Capability::IdentityAttachNote,
             &[did.into(), token.into(), json(req)?],
+            CallKind::Ordered,
         )
         .await
     }
