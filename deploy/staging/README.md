@@ -340,16 +340,6 @@ systemd-run --user --wait --collect --pipe -p EnvironmentFile="$HOME/.config/ad4
 Expected, at the end: `update: deployed <sha>` and
 `Finished with result: success`.
 
-### Releases that change a link language
-
-A release whose `rust-executor/src/mainnet_seed.json` changes
-`knownLinkLanguages` gives new neighbourhoods the new bundle; existing ones
-keep the old one. To move them, deploy the link server first, then this
-release, then re-publish each community from its owner's account:
-`scripts/republish-space --list --url ws://127.0.0.1:12400/api/v1/ws --auth-file ~/.config/ad4m-staging/secrets/admin-credential`
-lists them. See
-[Moving neighbourhoods to a new link language](../../docs-src/link-language-migration.md).
-
 ## SFU
 
 Calls in a space set to SFU send audio and video to this executor's SFU over

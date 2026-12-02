@@ -403,10 +403,9 @@ the offer's state).
 - **Rollout.** The anchor is in the link's proof on the wire. A neighbourhood whose link
   language predates it (the old p-diff-sync DNA) drops `proof.anchor`, so an anchored link
   arrives with a signature over bytes the receiver cannot rebuild and is `invalid`. Moving a
-  neighbourhood whose members bind identities to this release is a migration to a link
-  language from the new DNA, not a mixed-version rollout. See
-  `bootstrap-languages/p-diff-sync/README.md`, "Link proofs", and
-  `docs-src/link-language-migration.md`.
+  neighbourhood whose members bind identities to this release is a migration (published
+  again on a link language from the new DNA, its links copied), not a mixed-version
+  rollout. See `bootstrap-languages/p-diff-sync/README.md`, "Link proofs".
 - **Reads.** Logic reads (model queries, flows, SHACL, SDNA facts) count only links with
   `proofValid` `true`; so does the shape registry (`shape_registry`, behind `shapes`,
   `class_names`, `class_keys`, and the diff `register_shapes` makes), as `load_shape` does, so
