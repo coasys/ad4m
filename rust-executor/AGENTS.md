@@ -198,8 +198,8 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   verdict's `SessionKey::checked_at` (taken before the waits on the chains lock). A live
   renewal and a periodic re-check record the caller's `now`. A renewal the cache admits keeps
   the grant's existing `checked_at`. A renewal on the cached log checks the grace again at the commit,
-  after its last wait (the agent's lookup included). `user.logout` ends any grant. `user.endAllSessions` from a key session ends that identity's key sessions and needs no capability; ending a managed agent's password logins and approved apps needs `agent/UPDATE`. A grant `agent.generateJwt` mints on an approval a
-  key-bound session made inherits that session's binding, delegated (`KeyBinding::delegated`,
+  after its last wait (the agent's lookup included). The outage fallback of the re-check judges the grace the same way: after the agents' lookups, and in the same step as the end (`Grants::end_if`, under the lock `Grants::renew` publishes under): a renewal that races the end is refused (`NotFound`), never published on an ended grant. A failed clear of a pending write's note queues the op again and starts the retry loop. `user.logout` ends any grant. `user.endAllSessions` from a key session ends that identity's key sessions and needs no capability; ending a managed agent's password logins and approved apps needs `agent/UPDATE`. A grant `agent.generateJwt` mints on an approval a
+  key-bound session made inherits that session's binding as it is at the redemption, delegated (`KeyBinding::delegated`,
   column `delegated`): `revoke_key` and `revoke_identity` reach it, but it is no key session —
   `Session::key_binding()`, `user.renewSession`, `end_all_sessions` and the renewal-challenge
   slot treat it as any other grant. An approval still waiting for its code is no grant yet, so
@@ -207,7 +207,9 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   `revoke_identity` and `revoke_agent_except` first drop the approvals they would end
   (`PendingRequests::drop_*`, same selection as the grants, `keep`/`before` on the approval's
   time), and select and end the grants (in memory) under the lock an approval and a redemption
-  take, so a redemption lands before the selection (its grant is in it) or finds the approver ended; `generate_capability_token` also refuses an
+  take, so a redemption lands before the selection (its grant is in it) or finds the approver ended. The selection takes
+  expired grants too: a renewal writes its later expiry before it publishes it, so a grant
+  whose old expiry passed is still ended, and the renewal then finds it ended. `generate_capability_token` also refuses an
   approval whose session's grant no longer holds. An approval from a session with no key binding (the admin credential) carries none and stays. An approval from a key-bound session, a key-login operator included, carries that binding and drops with the grant.
 - **Managed agents' wallet keys** are named by the DID (`KEY_NAME_MAIN` for the main agent):
   `AgentService::create_managed_agent_key` creates one under its DID,

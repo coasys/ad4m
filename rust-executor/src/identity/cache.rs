@@ -560,6 +560,11 @@ pub enum Ingested {
 /// Called once for each fork the cache records for the first time: `(did, evidence)`.
 pub type ForkListener = Box<dyn Fn(&str, &ForkEvidence) + Send + Sync>;
 
+/// Called with an SCID each time the cache takes new state for its log: events appended, a
+/// head accepted that changed the trusted seq, or the log dropped (`reset`). It runs while the
+/// cache holds its locks: it must not wait on the cache (spawn instead).
+pub type ChangeListener = Box<dyn Fn(&str) + Send + Sync>;
+
 /// One identity's fetch gate: one fetch at a time, and which of them succeeded.
 #[derive(Default)]
 struct Gate {
@@ -607,6 +612,12 @@ impl Drop for FetchGate<'_> {
     }
 }
 
+/// Test seam: [`KelCache::fetch`] stores the time of the store's answer in `at` and notifies
+/// right after it takes that time, for the log `id`.
+#[cfg(test)]
+static ANSWERED_AT: StdMutex<Option<(String, Arc<AtomicU64>, Arc<tokio::sync::Notify>)>> =
+    StdMutex::new(None);
+
 /// The verified key logs, by SCID.
 pub struct KelCache {
     store: SqliteChainStore,
@@ -633,6 +644,7 @@ pub struct KelCache {
     behind: StdMutex<HashMap<String, StoreBehind>>,
     store_keys: Vec<String>,
     on_fork: Option<ForkListener>,
+    on_change: Option<ChangeListener>,
     /// What every trusted log says, for synchronous readers (the link check).
     key_map: Arc<KeyMap>,
     /// Key verdicts that an accepted head changed ([`KelCache::subscribe`]).
@@ -885,6 +897,7 @@ impl KelCache {
             behind: StdMutex::new(HashMap::new()),
             store_keys,
             on_fork: None,
+            on_change: None,
             key_map,
             changes: broadcast::channel(CHANGES_CAPACITY).0,
         })
@@ -1099,6 +1112,18 @@ impl KelCache {
         self.on_fork = Some(listener);
     }
 
+    /// Calls `listener` with the SCID each time the cache takes new state for a log (see
+    /// [`ChangeListener`]): the one place every refresh, ingest and accepted head goes through.
+    pub fn set_change_listener(&mut self, listener: ChangeListener) {
+        self.on_change = Some(listener);
+    }
+
+    fn changed(&self, scid: &str) {
+        if let Some(listener) = &self.on_change {
+            listener(scid);
+        }
+    }
+
     /// The cached log of `scid` (memory, else rebuilt from the database with `fold`).
     pub async fn chain(&self, scid: &str) -> Result<Option<KelChain>, CacheError> {
         let mut chains = self.chains.lock().await;
@@ -1230,13 +1255,17 @@ impl KelCache {
     fn accept_head(&self, head: &SignedHead) -> Result<(), CacheError> {
         let text = serde_json::to_string(head).map_err(storage)?;
         let meta = self.meta.lock().map_err(storage)?;
-        meta.execute(
-            "INSERT INTO identity_heads (scid, head, accepted_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(scid) DO UPDATE SET head = ?2, accepted_at = ?3
-             WHERE excluded.head != identity_heads.head",
-            params![head.scid, text, now() as i64],
-        )
-        .map_err(storage)?;
+        let rows = meta
+            .execute(
+                "INSERT INTO identity_heads (scid, head, accepted_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(scid) DO UPDATE SET head = ?2, accepted_at = ?3
+                 WHERE excluded.head != identity_heads.head",
+                params![head.scid, text, now() as i64],
+            )
+            .map_err(storage)?;
+        if rows > 0 {
+            self.changed(&head.scid);
+        }
         Ok(())
     }
 
@@ -1287,6 +1316,7 @@ impl KelCache {
         }
         self.note_behind(scid, None);
         self.key_map.forget(scid);
+        self.changed(scid);
         Ok(())
     }
 
@@ -1411,6 +1441,7 @@ impl KelCache {
                 let fresh: Vec<&Event> = entries.iter().collect();
                 self.persist(scid, Some(&before), &fresh).await?;
                 chains.insert(scid.to_string(), next);
+                self.changed(scid);
                 Ok(Ingested::Appended(head))
             }
         }
@@ -1427,6 +1458,7 @@ impl KelCache {
         let refs: Vec<&Event> = sorted.iter().collect();
         self.persist(scid, None, &refs).await?;
         chains.insert(scid.to_string(), chain);
+        self.changed(scid);
         Ok(Ingested::Appended(head))
     }
 
@@ -1746,6 +1778,13 @@ impl KelCache {
             let from = cached.as_ref().map_or(0, |c| c.head().seq);
             let page = backend.log(&did, from).await?;
             let mut answered = now();
+            #[cfg(test)]
+            if let Some((id, at, notify)) = ANSWERED_AT.lock().unwrap().as_ref() {
+                if id == scid {
+                    at.store(answered, Ordering::SeqCst);
+                    notify.notify_one();
+                }
+            }
             let Some(page) = page else {
                 return match cached {
                     // The store answers no log of one it signed a head of: it is behind (a
@@ -2546,6 +2585,40 @@ pub(crate) mod tests {
         forks
     }
 
+    /// The change listener hears every way the cache takes new state: events appended, a head
+    /// accepted, the log dropped; and nothing when a refresh finds nothing new.
+    #[tokio::test]
+    async fn the_change_listener_hears_appended_events_accepted_heads_and_a_reset() {
+        let mut log = TestLog::new(3);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let heard = seen.clone();
+        let mut cache = in_memory(vec![store_key().multikey()]);
+        cache.set_change_listener(Box::new(move |scid| {
+            heard.lock().unwrap().push(scid.into())
+        }));
+        let scid = log.scid();
+        let count = || seen.lock().unwrap().len();
+
+        cache.ingest(&scid, &log.events).await.unwrap();
+        assert_eq!(count(), 1, "a new log");
+        cache.ingest(&scid, &log.events).await.unwrap();
+        assert_eq!(count(), 1, "events it holds");
+
+        let head = log.chain().head();
+        let signed = store_key().sign_head(&scid, head.seq, &head.hash, 1);
+        cache.accept(&scid, &signed, &log.events).await.unwrap();
+        assert_eq!(count(), 2, "a head that makes the incept trusted");
+        cache.accept(&scid, &signed, &log.events).await.unwrap();
+        assert_eq!(count(), 2, "the same head again");
+
+        log.revoke_d1();
+        accept_signed(&cache, &log.events).await;
+        assert_eq!(count(), 4, "the revocation and its head");
+        cache.reset(&scid).await.unwrap();
+        assert_eq!(count(), 5, "a reset");
+        assert!(seen.lock().unwrap().iter().all(|s| *s == scid));
+    }
+
     /// A "no log" answer holds for `NO_LOG_TTL`, then the key counts as unknown again, so a
     /// later claim of the key shows.
     #[test]
@@ -3327,8 +3400,7 @@ pub(crate) mod tests {
 
     /// A fresh fetch whose accept waits on the chains lock after the store answered stamps the
     /// time of the answer, not the time it got the lock: a wait there cannot make the read
-    /// look newer. The cache's clock is the wall clock in seconds, so the test holds the lock
-    /// across two second boundaries.
+    /// look newer. The test releases the lock only after the clock passed the answer's second.
     #[tokio::test]
     async fn a_fetch_that_waits_for_the_chains_lock_stamps_the_stores_answer() {
         let log = TestLog::new(1);
@@ -3337,28 +3409,28 @@ pub(crate) mod tests {
         let scid = scid_from(&log.scid()).to_string();
         let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         *store.pause_store.lock().unwrap() = Some((entered.clone(), release.clone()));
+        let (answered_at, answered) = (Arc::new(AtomicU64::new(0)), Arc::new(Notify::new()));
+        *ANSWERED_AT.lock().unwrap() = Some((scid.clone(), answered_at.clone(), answered.clone()));
         let refreshing = tokio::spawn({
             let (cache, store, did) = (cache.clone(), store.clone(), log.scid());
             async move { cache.refresh(store.as_ref(), &did).await }
         });
         entered.notified().await;
         let held = cache.chains.lock().await;
-        // Release the store's answer at the start of a second, so it is stamped in that one.
-        let start = now();
-        while now() == start {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        let answered = now();
         release.notify_one();
-        while now() < answered + 2 {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // The fetch took the answer's time; its accept now waits on the lock.
+        answered.notified().await;
+        *ANSWERED_AT.lock().unwrap() = None;
+        let at = answered_at.load(Ordering::SeqCst);
+        while now() <= at {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         drop(held);
         refreshing.await.unwrap().unwrap();
         assert_eq!(
             cache.read_ok_at(&scid),
-            Some(answered),
-            "the read is stamped when the store answered, before the lock wait"
+            Some(at),
+            "the read is stamped when the store answered, not after the lock wait"
         );
     }
 

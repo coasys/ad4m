@@ -302,11 +302,11 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         const expression = await b.client.expression.get(`${agentLanguage}://${did}`);
         expect(expression.author).to.equal(did);
         expect(expression.proof.valid).to.be.true;
-        const person = await b.client.agent.byDID(did);
+        const person = (await b.client.agent.byDID(did))!;
         expect(person.did).to.equal(did);
         expect(person.perspective!.links.map((l) => l.data.target)).to.deep.equal(["literal://string:Ada"]);
         // The device's own profile stays under its did:key.
-        expect((await b.client.agent.byDID(await keyOf(a))).did).to.equal(await keyOf(a));
+        expect((await b.client.agent.byDID(await keyOf(a)))?.did).to.equal(await keyOf(a));
     });
 
     /** `signer` signs a login to `target` with its own device key; `target` answers the session. */
@@ -701,9 +701,16 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         expect(bStatus.did).to.be.null;
         expect(bStatus.keyId).to.be.null;
         expect(bStatus.revoked).to.be.null;
-        // agent.status (and agent.get) name the new did:key and no identity.
-        expect((await b.client.agent.status()).did).to.equal(`did:key:${bStatus.deviceKey}`);
-        expect((await b.client.agent.status()).identity).to.be.null;
+        // agent.status (and agent.get) name the new did:key and no identity. The client keeps
+        // the status until the executor's agent-status-changed (sent by the re-key) reaches it,
+        // which can come after the identity.status reply.
+        await pollUntil(
+            async () => {
+                const status = await b.client.agent.status();
+                return status.did === `did:key:${bStatus.deviceKey}` && status.identity === null;
+            },
+            { timeoutMs: 10000, label: "B's agent.status to name the new did:key and no identity" },
+        );
         expect((await a.client.agent.status()).identity).to.equal(did);
         const devices = await a.client.identity.devices();
         expect(devices.find((d) => d.keyId === "d2")!.revokedSeq).to.equal(2);
