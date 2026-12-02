@@ -202,7 +202,7 @@ async fn seal_master(
     let body = InboxBody::Master {
         did: did.to_string(),
         index: index as u32,
-        secret: secret.clone(),
+        secret: secret.clone().into(),
     };
     let enc = device
         .enc
