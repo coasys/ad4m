@@ -706,8 +706,9 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
     it("ends B's key session on A once A learns B's key is revoked", async () => {
         expect(bOnA, "the key login test ran").to.not.be.null;
         // A reads the log the revoke made (its accepted head moves): the key's verdict changes,
-        // and every grant bound to it ends. The executor ends the grant after the read returns
-        // and closes no idle socket for it: the session's next call is the first signal.
+        // and every grant bound to it ends, and its socket closes with 1008. An earlier test may
+        // already have let A learn the revocation, so that close can come before this test
+        // starts: the test checks the session's state, not for one close event.
         await a.client.identity.log(did, 0, true);
         await pollUntil(
             () => bOnA!.agent.currentSession().then(() => false, (e) => e?.status === 401),
