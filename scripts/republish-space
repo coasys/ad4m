@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""
+republish-space: copy one server-link neighbourhood into a fresh room on another
+server-link-language template, through the executor of the space's owner.
+
+  republish-space --list [--url WS] (--auth-file FILE | --login EMAIL)
+  republish-space <source uuid> [--url WS] (--auth-file FILE | --login EMAIL)
+      [--template ADDRESS] [--dry-run] [--export-file PATH]
+      [--verify-url WS --verify-auth-file FILE] [--verify-timeout 300]
+
+--list prints one line per server-link neighbourhood the caller sees: uuid, URL, the
+template of its link language, the first owner's DID ("-" for none) and the name.
+
+A run does this:
+  1. Reads the source perspective: neighbourhood URL, link language, meta. language.meta
+     of the link language gives its template and templateAppliedParams. Refuses a source
+     whose template does not declare SERVER_URL or whose params carry no UID, and one
+     that another agent owns (agent.status names the caller).
+  2. Picks the new template: --template, else the one server-link template in
+     runtime.linkLanguageTemplates other than the source's.
+  3. Copies the links into a new perspective named "<name> (republished from <uuid>)":
+     runtime.exportData of the source to --export-file, perspective.create, then
+     runtime.importData of the file. importData is operator-only; for any other caller
+     (a multi-user JWT) the copy is perspective.snapshot of the source, then
+     perspective.addLinkExpression per link. Both keep each link's author, timestamp,
+     proof and status.
+  4. language.applyTemplate on the new template: the source's params with a fresh UID.
+     neighbourhood.publish of the copy with that language and the source's meta. The
+     executor then commits the copy's shared links to the new room; the caller is its
+     admin. Prints the links of the copy that name the old address, as WE's space record
+     does: they still point at the old space.
+  5. With --verify-url and --verify-auth-file, a second agent runs neighbourhood.join on
+     the new URL and waits until it holds every shared link, same author, timestamp and
+     link.
+
+The source is only read. stdout gets one line, "<old url> <new url>"; progress goes to
+stderr. A second run finds the published copy by name and prints the same line; an
+unpublished copy left by a broken run is refused. Credentials come from a file or the
+terminal, so no secret appears in argv or in the shell history.
+"""
+
+import argparse
+import asyncio
+import getpass
+import json
+import os
+import sys
+import time
+import uuid as uuid_mod
+
+try:
+    import websockets
+except ImportError:
+    sys.exit("Error: the 'websockets' package is required: pip3 install websockets")
+
+PIPELINE = 500
+
+
+class RpcError(RuntimeError):
+    def __init__(self, op, error):
+        super().__init__(f"{op}: {error}")
+        self.code = error.get("code") if isinstance(error, dict) else None
+
+
+class Rpc:
+    """One WS-RPC connection. Replies are matched to requests by id."""
+
+    def __init__(self, url, token):
+        self.url = f"{url}{'&' if '?' in url else '?'}token={token}"
+        self.replies = {}
+
+    async def __aenter__(self):
+        # The snapshot of a large perspective arrives as one frame of tens of MB.
+        self.ws = await websockets.connect(self.url, max_size=None)
+        return self
+
+    async def __aexit__(self, *exc):
+        await self.ws.close()
+
+    async def send(self, op, params):
+        req_id = str(uuid_mod.uuid4())
+        await self.ws.send(json.dumps({"id": req_id, "type": op, "params": params}))
+        return req_id
+
+    async def reply(self, op, req_id):
+        # Pipelined replies come in any order: each is kept until it is asked for.
+        while req_id not in self.replies:
+            resp = json.loads(await asyncio.wait_for(self.ws.recv(), timeout=600))
+            if "id" in resp:
+                self.replies[resp["id"]] = resp
+        resp = self.replies.pop(req_id)
+        if resp.get("error") is not None:
+            raise RpcError(op, resp["error"])
+        return resp.get("result")
+
+    async def __call__(self, op, params=None):
+        return await self.reply(op, await self.send(op, params or {}))
+
+
+def read_secret(path):
+    with open(path) as f:
+        return f.read().strip()
+
+
+async def login(url, email):
+    """A multi-user JWT from user.login; the password is read from the terminal."""
+    async with Rpc(url, "") as rpc:
+        return await rpc("user.login", {"email": email, "password": getpass.getpass(f"password for {email}: ")})
+
+
+def link_key(link):
+    d = link["data"]
+    return (link["author"], link["timestamp"], d["source"], d.get("predicate") or "", d["target"])
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+async def is_server_link_template(rpc, address):
+    meta = await rpc("language.meta", {"address": address}) or {}
+    return "SERVER_URL" in (meta.get("possibleTemplateParams") or [])
+
+
+async def server_link_source(rpc, p):
+    """(template, params) of a server-link neighbourhood, else None."""
+    nh = (p.get("neighbourhood") or {}).get("data")
+    if not p.get("sharedUrl") or not nh:
+        return None
+    lang = await rpc("language.meta", {"address": nh["linkLanguage"]}) or {}
+    template = lang.get("templateSourceLanguageAddress")
+    params = json.loads(lang.get("templateAppliedParams") or "{}")
+    if not template or "UID" not in params or not await is_server_link_template(rpc, template):
+        return None
+    return template, params
+
+
+async def list_spaces(args):
+    async with Rpc(args.url, args.token) as rpc:
+        for p in await rpc("perspective.all"):
+            source = await server_link_source(rpc, p)
+            if source:
+                owner = (p.get("owners") or ["-"])[0]
+                print(f"{p['uuid']} {p['sharedUrl']} {source[0]} {owner} {p.get('name') or ''}")
+
+
+async def pick_template(rpc, old_template, override):
+    if override:
+        if not await is_server_link_template(rpc, override):
+            sys.exit(f"Refusing: template {override} does not declare SERVER_URL")
+        new = override
+    else:
+        known = await rpc("runtime.linkLanguageTemplates")
+        candidates = [m["address"] for m in known
+                      if m["address"] != old_template and "SERVER_URL" in (m.get("possibleTemplateParams") or [])]
+        if len(candidates) != 1:
+            sys.exit(f"Refusing: {len(candidates)} server-link templates other than the source's "
+                     f"({old_template}) among {[m['address'] for m in known]}; pass --template")
+        new = candidates[0]
+    if new == old_template:
+        sys.exit(f"Refusing: {old_template} is already the source's template")
+    return new
+
+
+async def add_link_expressions(rpc, new_uuid, links):
+    for i in range(0, len(links), PIPELINE):
+        ids = [await rpc.send("perspective.addLinkExpression", {
+            "uuid": new_uuid,
+            "link": {k: l[k] for k in ("author", "data", "proof", "timestamp")},
+            "status": l.get("status") or "SHARED",
+        }) for l in links[i:i + PIPELINE]]
+        for req_id in ids:
+            await rpc.reply("perspective.addLinkExpression", req_id)
+        log(f"  added {min(i + PIPELINE, len(links))}/{len(links)}")
+
+
+async def copy_links(rpc, src_uuid, name, export_file):
+    """Creates the copy and fills it. Returns (new uuid, links read, how)."""
+    exported = True
+    try:
+        await rpc("runtime.exportData", {"type": "perspective", "filePath": export_file, "perspectiveUuid": src_uuid})
+    except RpcError as e:
+        if e.code != 403:
+            raise
+        exported = False
+    new_uuid = (await rpc("perspective.create", {"name": name}))["uuid"]
+    if exported:
+        try:
+            stats = await rpc("runtime.importData",
+                              {"type": "perspective", "filePath": export_file, "perspectiveUuid": new_uuid})
+            read = stats["imported"] + stats["covered"] + stats["skipped"]
+            return new_uuid, read, f"runtime export/import ({stats}), backup at {export_file} on the executor's host"
+        except RpcError as e:
+            if e.code != 403:
+                raise
+    links = (await rpc("perspective.snapshot", {"uuid": src_uuid}))["links"]
+    await add_link_expressions(rpc, new_uuid, links)
+    return new_uuid, len(links), "perspective.snapshot + perspective.addLinkExpression (not the operator)"
+
+
+async def verify(args, url, expected):
+    async with Rpc(args.verify_url, read_secret(args.verify_auth_file)) as rpc:
+        t0 = time.time()
+        handle = await rpc("neighbourhood.join", {"url": url})
+        while True:
+            links = (await rpc("perspective.snapshot", {"uuid": handle["uuid"]}))["links"]
+            seen = {link_key(l) for l in links}
+            if seen >= expected or time.time() - t0 > args.verify_timeout:
+                break
+            log(f"  joiner holds {len(links)}/{len(expected)}")
+            await asyncio.sleep(1)
+        missing = expected - seen
+        authors = sorted({k[0] for k in seen})
+        log(f"verify      joiner {handle['uuid']} holds {len(links)} links, {len(expected) - len(missing)}/"
+            f"{len(expected)} shared links with the same author, timestamp and link, after "
+            f"{time.time() - t0:.1f}s; authors {authors}")
+        if missing:
+            sys.exit(f"verify FAILED: {len(missing)} shared links missing, e.g. {sorted(missing)[:3]}")
+
+
+async def run(args):
+    async with Rpc(args.url, args.token) as rpc:
+        p = await rpc("perspective.get", {"uuid": args.uuid})
+        if not p:
+            sys.exit(f"Refusing: no perspective {args.uuid} for this caller")
+        source = await server_link_source(rpc, p)
+        if not source:
+            sys.exit(f"Refusing: perspective {args.uuid} is not a neighbourhood on a templated server-link language")
+        # The copy belongs to the caller and the caller becomes the new room's admin, so the
+        # operator must not run it for a managed user's space.
+        me = (await rpc("agent.status"))["did"]
+        owners = p.get("owners") or []
+        if owners and me not in owners:
+            sys.exit(f"Refusing: perspective {args.uuid} belongs to {owners}, not to {me}; "
+                     "run it as the owner (--login <the owner's email>)")
+        old_template, params = source
+        nh = p["neighbourhood"]["data"]
+        old_url = p["sharedUrl"]
+        name = f"{p.get('name') or 'space'} (republished from {args.uuid})"
+        log(f"source      {old_url} ({p.get('name')})")
+        log(f"            link language {nh['linkLanguage']}, template {old_template}, params {json.dumps(params)}")
+
+        existing = [q for q in await rpc("perspective.all") if q.get("name") == name]
+        if existing and existing[0].get("sharedUrl"):
+            log(f"already republished as perspective {existing[0]['uuid']}")
+            print(f"{old_url} {existing[0]['sharedUrl']}")
+            return
+        if existing:
+            sys.exit(f"Refusing: perspective {existing[0]['uuid']} ({name!r}) is an unpublished copy from an "
+                     "earlier run; remove it (perspective.remove) and run again")
+
+        template = await pick_template(rpc, old_template, args.template)
+        new_params = {**params, "UID": str(uuid_mod.uuid4())}
+        log(f"new         template {template}, params {json.dumps(new_params)}")
+        if args.dry_run:
+            log(f"dry run: would create {name!r}, copy the links, apply the template above and publish")
+            return
+
+        t0 = time.time()
+        export_file = os.path.abspath(args.export_file or f"republish-{args.uuid}.json")
+        new_uuid, read, how = await copy_links(rpc, args.uuid, name, export_file)
+        copied = (await rpc("perspective.snapshot", {"uuid": new_uuid}))["links"]
+        shared = {link_key(l) for l in copied if (l.get("status") or "SHARED").upper() == "SHARED"}
+        log(f"copied      {read} links read, {len(copied)} in the copy, via {how} ({time.time() - t0:.1f}s)")
+
+        lang = await rpc("language.applyTemplate", {"sourceLanguageHash": template, "templateData": json.dumps(new_params)})
+        new_url = await rpc("neighbourhood.publish", {"perspectiveUuid": new_uuid, "linkLanguage": lang["address"], "meta": nh["meta"]})
+        old_address = old_url.removeprefix("neighbourhood://")
+        naming_old = [l for l in copied if old_address in l["data"]["source"] or old_address in l["data"]["target"]]
+        log(f"published   {new_url}, link language {lang['address']}, perspective {new_uuid}")
+        log(f"            {len(shared)} shared links go to the new room; {len(copied) - len(shared)} local links "
+            f"stay on this executor ({time.time() - t0:.1f}s)")
+        if naming_old:
+            log(f"            {len(naming_old)} links name the old address {old_address}, e.g. "
+                f"{[l['data'] for l in naming_old[:3]]}")
+        print(f"{old_url} {new_url}")
+    if args.verify_url:
+        await verify(args, new_url, shared)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog=__doc__.split("\n\n", 1)[1])
+    ap.add_argument("uuid", nargs="?", help="source perspective (the old neighbourhood)")
+    ap.add_argument("--list", action="store_true", help="list the server-link neighbourhoods and exit")
+    ap.add_argument("--url", default="ws://127.0.0.1:12000/api/v1/ws", help="the executor's WS-RPC endpoint")
+    who = ap.add_mutually_exclusive_group(required=True)
+    who.add_argument("--auth-file", help="file holding the admin credential (the main agent's spaces) "
+                                         "or the multi-user JWT of the space's owner")
+    who.add_argument("--login", metavar="EMAIL", help="a multi-user account: log in with user.login, "
+                                                      "the password read from the terminal")
+    ap.add_argument("--template", help="new server-link template (default: the one known server-link "
+                                       "template other than the source's)")
+    ap.add_argument("--export-file", help="operator only: where the executor writes the export, a path on "
+                                          "its host (default ./republish-<uuid>.json)")
+    ap.add_argument("--dry-run", action="store_true", help="print the plan, change nothing")
+    ap.add_argument("--verify-url", help="WS-RPC endpoint of a second agent that joins the new URL")
+    ap.add_argument("--verify-auth-file", help="file holding the credential for --verify-url")
+    ap.add_argument("--verify-timeout", type=int, default=300, help="seconds (300)")
+    args = ap.parse_args()
+    if not args.list and not args.uuid:
+        ap.error("name the source perspective's uuid, or pass --list")
+    if bool(args.verify_url) != bool(args.verify_auth_file):
+        ap.error("--verify-url and --verify-auth-file go together")
+    args.token = asyncio.run(login(args.url, args.login)) if args.login else read_secret(args.auth_file)
+    asyncio.run(list_spaces(args) if args.list else run(args))
+
+
+if __name__ == "__main__":
+    main()

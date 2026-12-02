@@ -18,7 +18,7 @@ The **server link language** (`@coasys/server-link-language`) syncs a neighbourh
 7. Telepresence: online roster, signals and broadcasts over the WebSocket.
 8. Sync status (`emitSyncStateChange`): `Synced` after a commit, a catch-up with no render stored, and a WebSocket open; `LinkLanguageInstalledButNotSynced` while a render is stored, after a failed `perspectiveSyncSync`, and on a WebSocket close. `perspectiveSyncSync` (`performSync`) never throws, and runs the key grants (`performKeyGrants`) whether its catch-up succeeded or not.
 
-The local store in the language is always plaintext. Every commit on the wire is one sealed batch, with ciphertext and nonce in base64; an inbound entry that is not a batch (a per-link diff of an older bundle's room) is skipped.
+The local store in the language is always plaintext. Every commit on the wire is one sealed batch, with ciphertext and nonce in base64; an inbound entry that is not a batch (a per-link diff of an older bundle's room) is skipped. A community on an older bundle moves by being published again in a new room ([docs-src/link-language-migration.md](../../../docs-src/link-language-migration.md)).
 
 </details>
 

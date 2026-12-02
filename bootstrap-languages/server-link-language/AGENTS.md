@@ -173,7 +173,9 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   commit or render applies (`named`), so a link is applied only where its
   hash is listed. This language speaks only batches, so it serves rooms
   made with it; a room an older bundle wrote per link stays with that
-  bundle. (Sealed key boxes are hex: that is the host contract's format,
+  bundle until its owner re-publishes the community
+  (`docs-src/link-language-migration.md`, `scripts/republish-space`).
+  (Sealed key boxes are hex: that is the host contract's format,
   not the link wire format.)
 - **The executor owns the outbox; the language keeps none.** `commit`
   (index.ts) awaits the POST and throws on any failure (server down,

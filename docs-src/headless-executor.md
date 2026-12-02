@@ -290,6 +290,10 @@ on failure, publish the result), see `deploy/staging/update.sh` in this
 repository and its test, which exercise the failure paths with the build
 and systemd stubbed out.
 
+An update whose network seed names a new link-language bundle does not move
+existing neighbourhoods to it. To move them, see
+[Migrating communities to a new link language](link-language-migration.md).
+
 ## Roll back
 
 To go back to the previous build and the data from before its update:
