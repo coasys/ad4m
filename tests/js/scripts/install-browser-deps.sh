@@ -34,21 +34,26 @@ declare -A RENAME=([libjpeg62-turbo]=libjpeg62)
 
 # Nightly jobs on one runner host run this at the same time. apt waits for dpkg's lock
 # (DPkg::Lock::Timeout) but not for the lists and archives locks: it fails at once with
-# "Could not get lock". So a run that finds apt busy tries again, for up to 10 minutes.
+# "Could not get lock". So a run that finds apt busy tries again. All the tries share one
+# budget, APT_LOCK_BUDGET_S (600 s) from the first: each passes what is left of it as dpkg's
+# lock timeout, and none starts once it is spent. apt's output is shown as it comes, so a long
+# wait is not silent.
 apt_get() {
-  local out try
-  for ((try = 1; try <= 60; try++)); do
-    if out=$(sudo apt-get -o DPkg::Lock::Timeout=600 "$@" 2>&1); then
-      printf '%s\n' "$out"
-      return 0
-    fi
+  local out start budget=${APT_LOCK_BUDGET_S:-600} left
+  start=$(date +%s)
+  while :; do
+    left=$((budget - ($(date +%s) - start)))
+    ((left > 0)) || left=0
+    if out=$(sudo apt-get -o DPkg::Lock::Timeout="$left" "$@" 2>&1 | tee /dev/stderr); then return 0; fi
     # Only a held lock: "Unable to lock directory" also follows a lock file apt cannot open.
-    grep -q 'Could not get lock' <<<"$out" || break
+    grep -q 'Could not get lock' <<<"$out" || return 1
+    if (($(date +%s) - start >= budget)); then
+      echo "apt stayed busy for ${budget} s (another job on this host): giving up" >&2
+      return 1
+    fi
     echo "apt is busy (another job on this host): trying again in ${APT_BUSY_WAIT_S:-10} s"
     sleep "${APT_BUSY_WAIT_S:-10}"
   done
-  printf '%s\n' "$out" >&2
-  return 1
 }
 
 apt_get update -qq || exit 1

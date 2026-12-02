@@ -29,11 +29,15 @@ if [ "$n" -le "${FAKE_APT_BUSY:-0}" ]; then
 fi
 if [ -n "${FAKE_APT_ERROR:-}" ]; then echo "E: $FAKE_APT_ERROR"; exit 100; fi
 EOF
+  # A clock that moves FAKE_CLOCK_STEP seconds (0 unless a test sets it) each time it is read.
+  cat >"$TMP/bin/date" <<'EOF'
+#!/bin/bash
+t=$(($(cat "$TMP/clock" 2>/dev/null || echo 0) + ${FAKE_CLOCK_STEP:-0}))
+echo "$t" >"$TMP/clock"
+echo "$t"
+EOF
   chmod +x "$TMP/bin/"*
   export TMP PATH="$TMP/bin:$PATH" PLAYWRIGHT_BROWSERS_PATH="$TMP/browsers" APT_BUSY_WAIT_S=0
-  # On CircleCI a non-interactive bash sources $BASH_ENV, which sets PATH again and puts the
-  # real apt tools ahead of the fakes.
-  unset BASH_ENV
 }
 
 # Without BASH_ENV: CircleCI's puts the system's bin directories before the fakes again.
@@ -58,14 +62,19 @@ test_a_lock_file_that_cannot_open_fails_at_once() {
   [ "$(cat "$TMP/calls")" = 1 ] || fail "a lock file that cannot open was tried $(cat "$TMP/calls") times"
 }
 
-test_gives_up_when_apt_stays_busy() {
-  out="$(FAKE_APT_BUSY=1000 run 2>&1)" && fail "a lock that never freed passed"
-  [ "$(cat "$TMP/calls")" = 60 ] || fail "tried $(cat "$TMP/calls") times, not 60"
+# Each read of the clock moves it 100 s: the 600 s budget is spent after a few tries, and every
+# try's dpkg lock timeout is what is left of the budget, never a fresh 600.
+test_gives_up_when_the_budget_is_spent() {
+  out="$(FAKE_APT_BUSY=1000 FAKE_CLOCK_STEP=100 run 2>&1)" && fail "a lock that never freed passed"
+  grep -q "apt stayed busy for 600 s" <<<"$out" || fail "did not say it gave up: $out"
   grep -q "Could not get lock" <<<"$out" || fail "the lock error is not shown: $out"
+  local timeouts
+  timeouts="$(grep -o 'Lock::Timeout=[0-9]*' "$TMP/apt.log" | cut -d= -f2 | tr '\n' ' ')"
+  [ "$timeouts" = "500 300 100 " ] || fail "lock timeouts were '$timeouts', not '500 300 100 '"
 }
 
 for t in test_waits_while_apt_is_busy test_another_error_fails_at_once test_a_lock_file_that_cannot_open_fails_at_once \
-  test_gives_up_when_apt_stays_busy; do
+  test_gives_up_when_the_budget_is_spent; do
   echo "$t"
   setup
   "$t"

@@ -77,7 +77,8 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   `tests/js/scripts/install-browser-deps.sh` (sfu-browsers, sfu-capacity, coasys-spaces,
   feed-scale). Nightly jobs share one runner host and run it at the same time. apt fails at
   once on a held lists or archives lock, so the script runs `apt-get update` itself and tries
-  again while apt is busy. Call only the script, never a bare `apt-get`.
+  again while apt is busy, within one 600 s budget (`APT_LOCK_BUDGET_S`) shared by all tries.
+  Call only the script, never a bare `apt-get`.
 - Each test hangs up (`session.leave()`) before closing its tabs: a tab
   closed mid-call keeps its SFU slot until the server drops it, and a DID
   is in at most 4 calls per node.
