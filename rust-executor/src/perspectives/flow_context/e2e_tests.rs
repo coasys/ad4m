@@ -281,6 +281,10 @@ async fn gather_active_flow_contexts_cache_first_skips_derive() {
     .await
     .expect("mint_flow_instance");
 
+    // The definition links queued a sweep that records the fold's
+    // "identified"; let it finish so it cannot overwrite the record below.
+    perspective.settle_flow_passes().await;
+
     // Record "scoped" WITHOUT any proposals.
     // The fold sees no quorum and would return "identified".
     // Only a cache-first reader can produce "scoped".
