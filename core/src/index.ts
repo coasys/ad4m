@@ -45,6 +45,7 @@ export * from "./utils";
 export * from "./agent/AgentClient";
 export * from "./ai/AIClient"
 export * from "./identity/IdentityClient"
+export * from "./hosting/HostingIndexClient"
 export * from "./bot/BotClient"
 export * from "./host/HostClient"
 export * from "./data/DataClient"
