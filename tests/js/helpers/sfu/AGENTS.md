@@ -41,7 +41,12 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   devices, or a lost tab beside its successor) then swaps two streams on
   one element at every render, and headless WebKit's tab hangs or crashes
   (`Target crashed`). A tab that crashes or does not report within 30 s
-  fails with its user, browser and last console errors.
+  fails with its user, browser and last console errors. A failed report
+  also carries, per connection, the video sender's direction, track state,
+  packets sent and frames encoded (`sendVideo`): a sender that stopped
+  differs from a path that dropped its packets. To keep the browser's own
+  output for a crash (`Target crashed`), run the suite with
+  `DEBUG=pw:browser`.
 - On a host with no audio server (CI's runner: no PulseAudio or PipeWire),
   Firefox keeps every `AudioContext` `suspended` (`currentTime` 0) and its
   analyser reads silence, though the audio arrives and decodes. No Firefox
@@ -118,7 +123,15 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   and do not read a state change from the binding's event alone.
 - A participant process killed by a signal nobody sent (the libwebrtc binding
   crashes rarely while closing) reruns the scenario once; an assertion failure
-  never does.
+  never does. A process that dies of a signal before it sends `ready` (the
+  binding crashes while many processes load it at once) is started again
+  once by `Participant.start`, before any step has acted on it; an exit with
+  a code, or a second signal, fails the step.
+- A failed `eventually` or `holds` ends its message with each participant's
+  state, peer states, recoveries, errors, packets sent and selected media
+  address (`connectionState`); a silence names how many audio packets the
+  sender had sent and how long each process stood still, to tell a starved
+  harness process from a call that lost audio.
 - Set `E2E_DEBUG=1` to trace each description (connection, SDP version,
   DTLS role, refusals), tracks, sent simulcast layers, peer states and
   recoveries per participant, and world phase timings. `E2E_DEBUG=stack`
