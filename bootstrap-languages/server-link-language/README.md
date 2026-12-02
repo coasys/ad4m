@@ -314,7 +314,7 @@ every commit and on every sync while it holds links it cannot open, and a
 
 A new bundle is a new template address. Existing neighbourhoods keep the
 bundle they were published with; to move them, see
-[Migrating communities to a new link language](../../docs-src/link-language-migration.md)
+[Moving neighbourhoods to a new link language](../../docs-src/link-language-migration.md)
 (`scripts/republish-space`).
 
 ## License

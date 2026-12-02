@@ -348,7 +348,7 @@ keep the old one. To move them, deploy the link server first, then this
 release, then re-publish each community from its owner's account:
 `scripts/republish-space --list --url ws://127.0.0.1:12400/api/v1/ws --auth-file ~/.config/ad4m-staging/secrets/admin-credential`
 lists them. See
-[Migrating communities to a new link language](../../docs-src/link-language-migration.md).
+[Moving neighbourhoods to a new link language](../../docs-src/link-language-migration.md).
 
 ## SFU
 

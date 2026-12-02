@@ -292,7 +292,7 @@ and systemd stubbed out.
 
 An update whose network seed names a new link-language bundle does not move
 existing neighbourhoods to it. To move them, see
-[Migrating communities to a new link language](link-language-migration.md).
+[Moving neighbourhoods to a new link language](link-language-migration.md).
 
 ## Roll back
 

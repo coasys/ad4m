@@ -1,179 +1,246 @@
-# Migrating communities to a new link language
+# Moving neighbourhoods to a new link language
 
-A neighbourhood's link language is a template filled with its parameters
-(`SERVER_URL` and `UID` for the server link language). Its address is the hash
-of the bundle and those parameters, and the neighbourhood URL names it. So a
-neighbourhood uses the bundle it was published with for as long as it exists.
-A new bundle reaches an existing community only when the community moves to a
-new neighbourhood: its links are copied into a perspective that is published
-again with the new bundle, in a new room, and its members join the new URL.
+This guide tells how to move an existing neighbourhood to a new server link
+language. Terms in this guide have the meanings in
+[the glossary](../mental-models/GLOSSARY.md).
 
-`scripts/republish-space` does this for server-link neighbourhoods. It needs
-Python 3 and the `websockets` package (`pip3 install websockets`).
+## How a neighbourhood keeps its link language
 
-## When a migration is needed
+The link language of a neighbourhood is a templated language. The executor
+makes it from a source language and two template values: `SERVER_URL` and
+`UID`. The language address is the hash of the bundle that results. The
+neighbourhood expression names this language address. Thus a neighbourhood
+uses one bundle for all of its life.
 
-Only a change inside a link-language bundle needs one: a release whose network
-seed names a new link-language template. Changes to the executor or to the
-link server need none; every neighbourhood picks them up when the service is
-updated.
+A new bundle can only reach the links of a neighbourhood through a new
+neighbourhood. The move has three steps:
 
-To tell which kind a release is, compare the seed of the running build with
-the new one:
+1. The owner copies the links of the neighbourhood into a new perspective.
+2. The owner publishes the new perspective with the new source language. This
+   makes a new link-server room with a new `UID`.
+3. Each member joins the new `neighbourhood://` URL.
+
+`scripts/republish-space` does steps 1 and 2 for a neighbourhood on the server
+link language. The script needs Python 3 and the Python package `websockets`.
+To install the package, run `pip3 install websockets`.
+
+## When to move neighbourhoods
+
+A release needs a move only when it changes a link-language bundle. A change
+to the executor or to the link server needs no move. Each neighbourhood gets
+that change when you update the executor or the link server.
+
+To find the type of a release, compare the bootstrap seed of the running build
+with the bootstrap seed of the new build:
 
 ```bash
 git diff <running sha> <new sha> -- rust-executor/src/mainnet_seed.json
 ```
 
-No change to `knownLinkLanguages`: no migration. A changed entry: new
-neighbourhoods use the new bundle (`[0]` is p-diff-sync, `[1]` the server link
-language) and existing ones keep the old one. The CI workflow
-`bootstrap-publish.yml` writes the seed after a merge to `dev` that touches a
-language directory or `ad4m-ldk/`, so a PR that changes those paths is the kind
-that can need a migration.
+- If `knownLinkLanguages` has no change, no move is necessary.
+- If an entry in `knownLinkLanguages` changes, new neighbourhoods use the new
+  bundle. Existing neighbourhoods keep the old bundle. Entry `[0]` is
+  p-diff-sync. Entry `[1]` is the server link language.
 
-A changed bundle does not always force one. Existing communities keep working
-on the old bundle as long as the link server still serves it. Migrate when they
-need what the new bundle brings, or when the new bundle cannot read what the
-old one wrote: the server link language that writes one sealed batch per
-commit skips per-link entries, so it cannot take over an older room.
+The CI workflow `bootstrap-publish.yml` writes the bootstrap seed. It runs
+after a merge to `dev` that changes a language directory or `ad4m-ldk/`. Thus
+only a pull request that changes these paths can make a move necessary.
 
-The script handles the server link language only. A p-diff-sync migration
-(for example to the DNA that carries `proof.anchor`) follows the same plan, but
-the script refuses such a source.
+A changed bundle does not always make a move necessary. An existing
+neighbourhood continues to work on its old bundle while the link server
+accepts that bundle. Move a neighbourhood in these two conditions:
 
-## What moves and what does not
+- Its members need a function that only the new bundle has.
+- The new bundle cannot read the data that the old bundle wrote.
 
-| | After the migration |
+Example: the server link language that commits one sealed batch for each
+commit ignores entries with one link each. Thus it cannot read the
+link-server room of an older bundle.
+
+The script accepts only the server link language. A move of p-diff-sync uses
+the same three steps, but the script refuses a p-diff-sync neighbourhood. An
+example is a move to the p-diff-sync DNA that has `proof.anchor`.
+
+## What the move copies
+
+| Item | Result of the move |
 |---|---|
-| Shared links | Copied with their author, timestamp and proof (signature), so members see the same authors and verdicts. The copy goes through `runtime.exportData` and `runtime.importData` for the operator, through `perspective.snapshot` and `perspective.addLinkExpression` for a managed user; both keep the link expression as signed. |
-| Local links | Copied, and stay local: they do not reach the new room. |
-| Links with an `invalid` verdict | The operator's copy (`runtime.exportData` reads every stored link) keeps them, and the import judges their proofs again, so they stay `invalid`. A managed user's copy (`perspective.snapshot` leaves them out) does not. |
-| Room and keys | A new link-server room (a fresh `UID`) with new room keys. The caller of the script authenticates first and becomes its admin. The old room's ACL and keys do not move. |
-| Members | Each member joins the new URL. On an allowlist server they must be admitted to the new room first. Until they join, they stay in the old one. |
-| Neighbourhood meta | The source's meta is published with the new neighbourhood. |
-| Per-executor state | Settings and mounts tied to the old perspective stay with it. |
-| WE's space record | The `we://url` link names the old address. The script prints every link that does. |
-| The old room and perspective | Untouched. Links posted there after the run do not move. |
+| Links with the link status `Shared` | The script copies each link expression with its author, timestamp and proof. Members see the same authors and the same link verdicts. As the operator, the script copies through `runtime.exportData` and `runtime.importData`. As a managed agent, it copies through `perspective.snapshot` and `perspective.addLinkExpression`. Both paths keep the signed link expression. |
+| Links with the link status `Local` | The script copies them. They keep the link status `Local`, so they do not go to the new link-server room. |
+| Links with the link verdict `invalid` | `runtime.exportData` reads all stored links, so the operator's copy has them. `runtime.importData` checks their proofs again, so they keep the link verdict `invalid`. `perspective.snapshot` does not give them, so the copy of a managed agent does not have them. |
+| Link-server room and room key | The new link-server room has a new `UID` and a new room key. The agent that runs the script authenticates first, so it becomes the admin of the new link-server room. The admitted DIDs and the room keys of the old link-server room do not move. |
+| Members | Each member joins the new URL. On a link server with an allowlist, the link-server operator must admit each member to the new link-server room first. A member who does not join stays in the old link-server room. |
+| Neighbourhood meta | The new neighbourhood expression has the meta of the old one. |
+| Executor data of the old perspective | Settings and mounts of the old perspective stay with the old perspective. |
+| WE space record | The `we://url` link names the old language address. The script shows each link that names the old language address. |
+| Old link-server room and old perspective | The script does not change them. Links that members add there after the move do not go to the new neighbourhood. |
 
 ## Release order
 
-1. Deploy the link server that accepts both the old and the new wire format.
-2. Release the executor whose seed names the new bundle, and run `init` on each
-   executor (the update procedures in `headless-executor.md` and
-   `deploy/staging/README.md` do). Once it has run, the executor knows the new
-   template, and new neighbourhoods use it.
-3. Re-publish each existing community, once, from its owner's executor.
+1. Deploy a link server that accepts the old and the new commit format.
+2. Release the executor whose bootstrap seed names the new bundle. Run `init`
+   on each executor. The update procedures in `headless-executor.md` and
+   `deploy/staging/README.md` include this step. After `init`, the executor
+   knows the new source language, and new neighbourhoods use it.
+3. Move each existing neighbourhood one time, from the executor of its owner.
 
-## Who runs it
+## Who runs the script
 
-The owner of the community runs it, on the executor that holds it: the copy
-belongs to the caller, and the caller becomes the new room's admin.
+The owner of the neighbourhood runs the script on the executor that holds the
+neighbourhood. The copy belongs to the agent that runs the script. That agent
+becomes the admin of the new link-server room.
 
-- The main agent's spaces: the operator, with `--auth-file` naming a file that
-  holds the admin credential.
-- A managed user's space (multi-user mode): that user, with `--login <email>`
-  (the script asks for the password) or `--auth-file` with their JWT. The
-  script refuses the operator on a space the main agent does not own.
+- For a neighbourhood of the main agent, the operator runs the script. Give
+  `--auth-file` with a file that holds the admin credential.
+- For a neighbourhood of a managed agent (multi-user mode), the user of that
+  managed agent runs the script. Give `--login <email>`, and the script asks
+  for the password. Or give `--auth-file` with a file that holds the user
+  token.
 
-`--url` is the executor's WS-RPC endpoint (default
-`ws://127.0.0.1:12000/api/v1/ws`).
+The script refuses the operator on a neighbourhood that the main agent does
+not own.
 
-## One community
+`--url` gives the WS-RPC endpoint of the executor. The default is
+`ws://127.0.0.1:12000/api/v1/ws`.
 
-1. Inventory. List the server-link neighbourhoods the caller sees: uuid, URL,
-   template, owner DID, name.
+## Move one neighbourhood
 
-   ```bash
-   scripts/republish-space --list --auth-file ~/.config/ad4m/secrets/admin-credential
-   ```
+In these steps, `<credential file>` is a file that holds the admin credential.
 
-   A source still on the old template shows the old template address; a copy
-   already on the new one shows the new address.
-
-2. Dry run. It reads the source and picks the new template, then stops.
+1. Make a list of the neighbourhoods on the server link language:
 
    ```bash
-   scripts/republish-space <uuid> --auth-file ~/.config/ad4m/secrets/admin-credential --dry-run
+   scripts/republish-space --list --auth-file <credential file>
    ```
 
-   Expected on stderr: the source URL, its link language, template and params,
-   then the new template with a fresh `UID`. It refuses a source that is not a
-   server-link neighbourhood, a source already on the new template, and a
-   space another agent owns. If the executor knows more than one other
-   server-link template, pass `--template <address>`.
+   Each line shows the perspective UUID, the URL, the source language address,
+   the DID of the first owner and the name. A neighbourhood on the old bundle
+   shows the old source language address. A neighbourhood on the new bundle
+   shows the new source language address.
 
-3. Run. Drop `--dry-run`. As the operator, `--export-file` sets where the
-   executor writes the export (a path on the executor's host; default
-   `./republish-<uuid>.json`). The file stays as a backup of the space.
+2. Do a dry run. The dry run reads the neighbourhood, selects the new source
+   language and then stops. It changes nothing.
 
-   Expected: stdout is one line, `<old url> <new url>`. Stderr reports the
-   links copied, the shared links that go to the new room, and the links that
-   name the old address. A second run prints the same line and changes
-   nothing. A run that broke before publishing leaves an unpublished copy
-   named `<name> (republished from <uuid>)`; remove it with `perspective.remove`
-   and run again.
+   ```bash
+   scripts/republish-space <uuid> --auth-file <credential file> --dry-run
+   ```
 
-4. Verify. Pass `--verify-url` and `--verify-auth-file` of a second agent on
-   another executor. It runs `neighbourhood.join` on the new URL and waits until
-   it holds every shared link with the same author, timestamp and link. The
-   script exits non-zero if any is missing after `--verify-timeout` seconds.
+   Make sure that stderr shows these items:
+   - the old URL, its link language, its source language and its template
+     values;
+   - the new source language and a new `UID`.
 
-5. Admit the members (allowlist servers only). The old room's ACL lists them.
-   The link-server operator admits each DID to the new room (the new `UID`) on
-   the operator page or with `POST /api/rooms/<new UID>/acl`
-   (`link-server/README.md`, "Approving DIDs").
+   The script refuses these perspectives:
+   - a perspective that is not a neighbourhood on the server link language;
+   - a neighbourhood that already uses the new source language;
+   - a neighbourhood that another agent owns.
 
-6. Tell the members the new URL.
+   If the executor knows more than one other source language for the server
+   link language, give `--template <language address>`.
 
-### What a WE user does
+3. Run the script again without `--dry-run`.
 
-A member opens WE's join dialog and pastes the new URL (`neighbourhood://<cid>`
-or a `/space/<cid>` link). WE joins it with `neighbourhood.joinFromUrl` and
-shows it as a new space beside the old one; the member can leave the old one.
+   As the operator, `--export-file` sets the file that the executor writes
+   the export to. This path is on the host of the executor. The default is
+   `./republish-<uuid>.json`. The file stays after the move as a backup of
+   the neighbourhood.
 
-The copied space record still names the old address in its `we://url` link, so
-WE shows the new space with the perspective's name and no avatar. The owner
-points the link at the new address with `perspective.updateLink` (the new link
-is signed by the owner). This step has not been tried in WE.
+   Make sure that stdout shows one line: `<old url> <new url>`. Stderr shows
+   these numbers:
+   - the number of links that the script copied;
+   - the number of links that go to the new link-server room;
+   - the links that name the old language address.
 
-## All communities on an executor
+   If you run the script again, it shows the same line and changes nothing.
 
-Each owner runs the loop on their own spaces: the operator for the main
-agent's, each managed user for theirs (`--list` shows the operator every
-space with its owner DID, so the operator knows whom to ask). Keep the output:
-it is the record of old URL to new URL.
+   If the script stops before it publishes, an unpublished perspective stays.
+   Its name is `<name> (republished from <uuid>)`. Remove this perspective
+   with `perspective.remove`, then run the script again.
+
+4. Make sure that a second agent gets the links. Give `--verify-url` and
+   `--verify-auth-file` for an agent on a different executor. The script
+   makes this agent join the new URL. Then it waits until the agent has each
+   link with the link status `Shared`, with the same author, timestamp and
+   link. If a link is missing after `--verify-timeout` seconds, the script
+   stops with an error.
+
+5. On a link server with an allowlist, admit the members. The admitted DIDs of
+   the old link-server room are the list of members. The link-server operator
+   admits each DID to the new link-server room. To do this, use the operator
+   page or `POST /api/rooms/<new UID>/acl`. Refer to "Approving DIDs" in
+   `link-server/README.md`.
+
+6. Send the new URL to the members.
+
+### Steps for a WE member
+
+1. Open the WE join dialog.
+2. Paste the new URL. Use the `neighbourhood://<cid>` form or the
+   `/space/<cid>` link form.
+
+WE joins the new neighbourhood with `neighbourhood.joinFromUrl`. WE shows it
+as a new space next to the old space. The member can then leave the old space.
+
+The copied space record has a `we://url` link that names the old language
+address. Thus WE shows the new space with the name of the perspective and with
+no avatar. To correct this, the owner changes the link to the new address with
+`perspective.updateLink`. The owner signs the new link. This step is not
+tested in WE.
+
+## Move all neighbourhoods on an executor
+
+Each owner moves the neighbourhoods that it owns:
+
+- The operator moves the neighbourhoods of the main agent.
+- The user of each managed agent moves the neighbourhoods of that managed
+  agent.
+
+For the operator, `--list` shows all neighbourhoods and the DID of the owner of
+each. Use this list to find the users that must move their neighbourhoods.
+
+Keep the output of the loop. It is the record of each old URL and its new URL.
 
 ```bash
-auth=(--auth-file ~/.config/ad4m/secrets/admin-credential)
-old=<old template address>
+auth=(--auth-file <credential file>)
+old=<old source language address>
 scripts/republish-space --list "${auth[@]}" | awk -v t="$old" '$3 == t { print $1 }' |
   while read -r uuid; do
     scripts/republish-space "$uuid" "${auth[@]}" --dry-run >> migrations.txt || break
   done
 ```
 
-Read the dry runs, then run the loop again without `--dry-run`.
+1. Run the loop with `--dry-run`.
+2. Read the result of each dry run.
+3. Run the loop again without `--dry-run`.
+4. Send `migrations.txt` to the person who tells the members.
 
-The loop is safe to run again: a migrated space prints its line again. On a
-headless executor or staging, run it on the host with the admin credential
-and `--url` of the executor's RPC port (staging: `ws://127.0.0.1:12400/api/v1/ws`).
-Then hand `migrations.txt` to whoever tells the members.
+You can run the loop again with no risk. For a moved neighbourhood, the script
+shows the same line again.
+
+On a headless executor or on staging, run the loop on the host of the
+executor. Use the admin credential and give `--url` with the RPC port of the
+executor. On staging, the URL is `ws://127.0.0.1:12400/api/v1/ws`.
 
 ## Rollback
 
-The source perspective and the old room are only read, so the old URL keeps
-working. To roll back, members go back to the old URL, and the owner removes
-the copy with `perspective.remove`. Links posted to the new room in between
-stay there; copy them back by hand if they matter. The new room stays on the
-link server until its operator deletes it.
+The script only reads the old perspective and the old link-server room. Thus
+the old URL continues to work.
 
-## Worked example
+To go back:
 
-A local run: one link server with `--auto-admit`, two multi-user executors.
-Alice owns a space on executor 1 with 301 links: 150 by Alice, 150 by Bob
-(executor 2) and one WE space record. Both templates are known to both
-executors.
+1. Tell the members to use the old URL again.
+2. As the owner, remove the copy with `perspective.remove`.
+
+Links that members added to the new link-server room stay there. If you need
+these links, copy them to the old neighbourhood manually. The new link-server
+room stays on the link server until the link-server operator deletes it.
+
+## Example
+
+This test ran on one link server with `--auto-admit` and two executors in
+multi-user mode. Alice owns a neighbourhood on executor 1. It has 301 links:
+150 links by Alice, 150 links by Bob, and one WE space record. Bob is on
+executor 2. Both executors know the old and the new source language.
 
 ```text
 $ republish-space <alice's uuid> --login alice@example.com \
@@ -186,9 +253,13 @@ $ republish-space <alice's uuid> --login alice@example.com \
 neighbourhood://QmzSYwdj5rTB… neighbourhood://QmzSYwdbjD9L…
 ```
 
-The script ran in 1.4 s. A second run printed the same line in 0.1 s. Bob joined
-the new URL on executor 2 and held the same 301 links, 150 by Bob and 151 by
-Alice. The source kept its 301 links and its URL, and the copy held the same
-links with the same signatures. As the operator, the main agent's space of 301
-links copied through export and import (`imported 301, covered 0, skipped 0`)
-in 0.1 s, and a joiner held all 301 after 1.0 s.
+Results:
+
+| Check | Result |
+|---|---|
+| Time of the run | 1.4 s |
+| Second run | Same line, no change, 0.1 s |
+| Bob joins the new URL on executor 2 | Bob has the same 301 links: 150 by Bob, 151 by Alice |
+| Old perspective | Same 301 links and same URL |
+| Copy | Same links with the same signatures |
+| Operator: a neighbourhood of the main agent with 301 links | `runtime.importData` gives `imported 301, covered 0, skipped 0` in 0.1 s. A second agent has all 301 links after 1.0 s. |

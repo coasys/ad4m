@@ -17,7 +17,7 @@ Unanchored links sync there as before.
 
 So this is a migration, not a mixed-version rollout: a neighbourhood on the old DNA whose members
 bind identities must move to a link language built from this DNA before their anchored links can
-sync ([Migrating communities to a new link language](../../docs-src/link-language-migration.md);
+sync ([Moving neighbourhoods to a new link language](../../docs-src/link-language-migration.md);
 its script handles server-link sources only). Until it moves, links
 those members sign fail on receipt.
 
