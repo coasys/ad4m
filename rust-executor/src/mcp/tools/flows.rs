@@ -834,6 +834,10 @@ mod tests {
         .await
         .expect("mint_flow_instance");
 
+        // The definition links queued a sweep that records the fold's
+        // "identified"; let it finish so it cannot overwrite the record below.
+        perspective.settle_flow_passes().await;
+
         // Record "scoped" WITHOUT any proposals.
         // Without cache-first, derive would return "identified" (no quorum).
         let did = crate::agent::did_for_context(&ctx).expect("did");
