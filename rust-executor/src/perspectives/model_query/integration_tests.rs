@@ -8,33 +8,23 @@ use super::projection::{
 use super::shape::parse_shape_from_json;
 use super::sparql_builder::{build_instance_sparql, LinkGuard};
 use super::test_helpers::{
-    evaluate_getters_batch_from_json, execute_model_query_from_json, StaticShapeResolver,
+    evaluate_getters_batch_from_json, execute_model_query_from_json, signed_link,
+    StaticShapeResolver,
 };
 use super::types::{ModelQueryInput, ModelShape, Scope, ScopeDirection, ShapeProperty};
 use super::utils::literal_percent_encode;
 use super::*;
 use crate::perspectives::sparql_store::SparqlStore;
-use crate::types::{ExpressionProof, Link, LinkExpression};
+use crate::types::LinkExpression;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 
+/// Signed for real: the classifier these fixtures feed (`subject_classes_of`,
+/// the polymorphic include) counts a link only when its stored verdict is
+/// `valid`, so a fake proof reads as no link at all. `ts` stays the stored
+/// timestamp verbatim when it names a date.
 fn make_link(source: &str, predicate: &str, target: &str, ts: &str) -> LinkExpression {
-    LinkExpression {
-        author: "did:key:test123".to_string(),
-        timestamp: ts.to_string(),
-        data: Link {
-            source: source.to_string(),
-            predicate: Some(predicate.to_string()),
-            target: target.to_string(),
-        },
-        proof: ExpressionProof {
-            key: "key".to_string(),
-            signature: "sig".to_string(),
-        },
-        // The store refuses status-less inserts; Shared is the plain case,
-        // `make_link_with_status` overrides for the local-property tests.
-        status: Some(crate::types::LinkStatus::Shared),
-    }
+    signed_link(source, predicate, target, ts)
 }
 
 /// `make_link` with an explicit [`LinkStatus`], for the local-property read tests.
@@ -2938,7 +2928,7 @@ async fn test_full_model_query_where_ops_not() {
 // -----------------------------------------------------------------------
 // build_instance_sparql: predicate projection tests
 //
-// Verifies that the VALUES ?predicate clause correctly excludes
+// Verifies that the `FILTER(?predicate IN …)` clause correctly excludes
 // collection properties that have SPARQL getters (i.e. typed @HasMany
 // relations resolved by evaluate_getters) while retaining scalar
 // properties, flags, and raw-predicate collections without getters.
@@ -3011,7 +3001,7 @@ fn make_shape(props: Vec<ShapeProperty>) -> ModelShape {
 #[tokio::test]
 async fn test_build_instance_sparql_scalar_only_model_uses_values_clause() {
     // A model with only scalar properties (like ChannelSummary) should
-    // produce a VALUES ?predicate clause listing only those predicates.
+    // produce a predicate filter listing only those predicates.
     let shape = make_shape(vec![
         scalar_prop("type", "flux://entry_type", true, true),
         scalar_prop("name", "flux://name", false, false),
@@ -3021,8 +3011,8 @@ async fn test_build_instance_sparql_scalar_only_model_uses_values_clause() {
     let sparql = build_instance_sparql(&shape, &query, None, None).into_single();
 
     assert!(
-        sparql.contains("VALUES ?predicate"),
-        "Should have VALUES clause, got:\n{}",
+        sparql.contains("FILTER(?predicate IN"),
+        "Should have the predicate filter, got:\n{}",
         sparql
     );
     assert!(sparql.contains("<flux://entry_type>"));
@@ -3055,8 +3045,8 @@ async fn test_build_instance_sparql_excludes_getter_backed_collections() {
     let sparql = build_instance_sparql(&shape, &query, None, None).into_single();
 
     assert!(
-        sparql.contains("VALUES ?predicate"),
-        "Should have VALUES clause"
+        sparql.contains("FILTER(?predicate IN"),
+        "Should have the predicate filter"
     );
     assert!(sparql.contains("<flux://entry_type>"));
     assert!(sparql.contains("<flux://name>"));
@@ -3088,7 +3078,7 @@ async fn test_build_instance_sparql_retains_raw_predicate_collections() {
     let query = ModelQueryInput::default();
     let sparql = build_instance_sparql(&shape, &query, None, None).into_single();
 
-    assert!(sparql.contains("VALUES ?predicate"));
+    assert!(sparql.contains("FILTER(?predicate IN"));
     assert!(sparql.contains("<flux://entry_type>"));
     assert!(
         sparql.contains("<flux://has_participant>"),
@@ -3119,7 +3109,7 @@ async fn test_build_instance_sparql_shared_predicate_mixed_getter() {
     let query = ModelQueryInput::default();
     let sparql = build_instance_sparql(&shape, &query, None, None).into_single();
 
-    assert!(sparql.contains("VALUES ?predicate"));
+    assert!(sparql.contains("FILTER(?predicate IN"));
     // ad4m://has_child should appear because raw_children needs it
     assert!(
         sparql.contains("<ad4m://has_child>"),
@@ -3130,14 +3120,14 @@ async fn test_build_instance_sparql_shared_predicate_mixed_getter() {
 #[tokio::test]
 async fn test_build_instance_sparql_empty_shape_falls_back_to_wildcard() {
     // A shape with no properties at all should fall back to the
-    // unrestricted wildcard (no VALUES clause).
+    // unrestricted wildcard (no predicate filter).
     let shape = make_shape(vec![]);
     let query = ModelQueryInput::default();
     let sparql = build_instance_sparql(&shape, &query, None, None).into_single();
 
     assert!(
-        !sparql.contains("VALUES ?predicate"),
-        "Empty shape should produce wildcard (no VALUES clause)"
+        !sparql.contains("FILTER(?predicate IN"),
+        "Empty shape should produce wildcard (no predicate filter)"
     );
     // Should still have the basic pattern
     assert!(sparql.contains("?source ?predicate ?target"));
@@ -3155,16 +3145,16 @@ async fn test_build_instance_sparql_values_clause_is_deduplicated() {
     let query = ModelQueryInput::default();
     let sparql = build_instance_sparql(&shape, &query, None, None).into_single();
 
-    assert!(sparql.contains("VALUES ?predicate"));
+    assert!(sparql.contains("FILTER(?predicate IN"));
     // Count occurrences of the shared predicate in the VALUES clause
     let values_line = sparql
         .lines()
-        .find(|l| l.contains("VALUES ?predicate"))
+        .find(|l| l.contains("FILTER(?predicate IN"))
         .unwrap();
     let count = values_line.matches("<ns://shared_pred>").count();
     assert_eq!(
         count, 1,
-        "Shared predicate should appear exactly once in VALUES clause"
+        "Shared predicate should appear exactly once in the predicate filter"
     );
 }
 
@@ -7018,8 +7008,14 @@ async fn test_polymorphic_include_hydrates_each_child_as_its_own_class() {
         .find(|c| c["id"] == "we://i/1")
         .expect("the image block");
 
-    assert_eq!(text["__subjectClass"].as_str(), Some("TextBlock"));
-    assert_eq!(image["__subjectClass"].as_str(), Some("ImageBlock"));
+    assert_eq!(
+        text["__subjectClass"].as_str(),
+        Some("we://models/TextBlock")
+    );
+    assert_eq!(
+        image["__subjectClass"].as_str(),
+        Some("we://models/ImageBlock")
+    );
     // The property that only exists on the concrete class — the thing a
     // base-class hydration silently drops.
     assert_eq!(text["text"].as_str(), Some("hello"));
@@ -7135,7 +7131,10 @@ async fn test_polymorphic_include_hydrates_the_most_derived_class() {
     assert_eq!(children.len(), 1, "one link, one child");
 
     let child = &children[0];
-    assert_eq!(child["__subjectClass"].as_str(), Some("TextBlock"));
+    assert_eq!(
+        child["__subjectClass"].as_str(),
+        Some("we://models/TextBlock")
+    );
     // `text` exists only on the subclass, so its presence is the proof that the
     // subclass's shape did the hydrating and not the parent's.
     assert_eq!(child["text"].as_str(), Some("hello"));
@@ -7143,7 +7142,7 @@ async fn test_polymorphic_include_hydrates_the_most_derived_class() {
     // simply true, and it is reported.
     assert_eq!(
         child["__subjectClasses"],
-        serde_json::json!(["TextBlock", "Block"]),
+        serde_json::json!(["we://models/TextBlock", "we://models/Block"]),
         "the whole set, most specific first"
     );
 }
@@ -7267,7 +7266,7 @@ async fn test_polymorphic_include_returns_one_member_per_link_for_a_multi_class_
     assert_eq!(child["id"].as_str(), Some("we://b/1"));
     assert_eq!(
         child["__subjectClass"].as_str(),
-        Some("Bookmark"),
+        Some("we://models/Bookmark"),
         "the ranking ties, so the tie-break decides — and decides the same way everywhere"
     );
     assert_eq!(child["url"].as_str(), Some("https://ad4m.dev"));
@@ -7275,7 +7274,7 @@ async fn test_polymorphic_include_returns_one_member_per_link_for_a_multi_class_
     // `TextBlock` for it directly.
     assert_eq!(
         child["__subjectClasses"],
-        serde_json::json!(["Bookmark", "TextBlock"])
+        serde_json::json!(["we://models/Bookmark", "we://models/TextBlock"])
     );
 }
 
@@ -7456,7 +7455,7 @@ async fn test_polymorphic_include_prefers_a_class_the_caller_named() {
 
     assert_eq!(
         entry["__subjectClass"].as_str(),
-        Some("Post"),
+        Some("we://models/Post"),
         "the caller named Post, and the target is one"
     );
     assert_eq!(entry["title"].as_str(), Some("Chocolate Cake"));
@@ -7465,7 +7464,7 @@ async fn test_polymorphic_include_prefers_a_class_the_caller_named() {
     // preference was applied precisely because the head is not the chosen class.
     assert_eq!(
         entry["__subjectClasses"],
-        serde_json::json!(["ImagePost", "Post"]),
+        serde_json::json!(["we://models/ImagePost", "we://models/Post"]),
         "the whole set, still most specific first"
     );
 }
@@ -7579,7 +7578,10 @@ async fn test_preferring_classes_does_not_drop_the_ones_not_named() {
         .iter()
         .find(|e| e["id"] == "we://r/1")
         .expect("the unnamed class is still a member");
-    assert_eq!(recipe["__subjectClass"].as_str(), Some("Recipe"));
+    assert_eq!(
+        recipe["__subjectClass"].as_str(),
+        Some("we://models/Recipe")
+    );
     assert_eq!(recipe["ingredients"].as_str(), Some("flour, sugar"));
 }
 
@@ -7808,8 +7810,11 @@ async fn test_polymorphic_reverse_include_hydrates_each_source_as_its_own_class(
         .find(|c| c["id"] == "we://b/1")
         .expect("the board");
 
-    assert_eq!(collection["__subjectClass"].as_str(), Some("Collection"));
-    assert_eq!(board["__subjectClass"].as_str(), Some("Board"));
+    assert_eq!(
+        collection["__subjectClass"].as_str(),
+        Some("we://models/Collection")
+    );
+    assert_eq!(board["__subjectClass"].as_str(), Some("we://models/Board"));
     // The property that exists only on the concrete class — before this, both
     // took the same path through the declared target class and arrived empty.
     assert_eq!(collection["title"].as_str(), Some("Reading list"));
@@ -8853,7 +8858,7 @@ const LOOSE_SHAPE_JSON: &str = r#"{
 fn lopsided_property_store() -> SparqlStore {
     let store = SparqlStore::new(None).unwrap();
     let mut t = 1000;
-    let mut link = |s: &str, p: &str, o: &str, t: &mut i32| {
+    let link = |s: &str, p: &str, o: &str, t: &mut i32| {
         *t += 1;
         store
             .add_link(&make_link(s, p, o, &format!("2026-01-01T00:00:{:04}Z", t)))
@@ -9349,8 +9354,15 @@ fn link_by(author: &str, source: &str, predicate: &str, target: &str, ts: &str) 
 }
 
 /// Role instance created at T0 (type + name by admin), one member added at T1
-/// by admin, and — when `revoked` — a tombstone on the instance at T2.
-fn seed_role(store: &SparqlStore, role: &str, member: &str, revoked: bool) {
+/// by admin, and — when `revoked` — a tombstone on the instance at T2, which
+/// the caller gets back: each one is signed fresh, so a test comparing a row
+/// against it needs the very link that landed, not a second mint of it.
+fn seed_role(
+    store: &SparqlStore,
+    role: &str,
+    member: &str,
+    revoked: bool,
+) -> Option<LinkExpression> {
     for l in [
         link_by(ROLE_ADMIN, role, "ad4m://type", "role://Reviewer", ROLE_T0),
         link_by(
@@ -9365,9 +9377,11 @@ fn seed_role(store: &SparqlStore, role: &str, member: &str, revoked: bool) {
         store.add_link(&l).unwrap();
     }
     if revoked {
-        store
-            .add_link(&link_by(ROLE_ADMIN, role, REVOKED, member, ROLE_T2))
-            .unwrap();
+        let tombstone = link_by(ROLE_ADMIN, role, REVOKED, member, ROLE_T2);
+        store.add_link(&tombstone).unwrap();
+        Some(tombstone)
+    } else {
+        None
     }
 }
 
@@ -9383,7 +9397,7 @@ fn links_query(keys: &[&str]) -> ModelQueryInput {
 /// the full signed link.
 ///
 /// Before `links` there was no way to reach it through the class layer at all:
-/// the instance query binds `VALUES ?predicate` to the shape's predicates and
+/// the instance query keeps `?predicate` to the shape's predicates and
 /// hydration drops the rest, so a revoked role kept voting unless the caller
 /// went around `model_query` to raw `get_links`. Fails on `dev`: `__links` is
 /// absent (the `links` key is ignored by deserialization).
@@ -9392,7 +9406,7 @@ async fn a_revocation_tombstone_is_reachable_through_links() {
     let store = SparqlStore::new(None).unwrap();
     let role = "role://instance/1";
     let member = "did:key:zMember";
-    seed_role(&store, role, member, true);
+    let tombstone = seed_role(&store, role, member, true).expect("seeded");
 
     let result = fixture_query_from_json(
         &store,
@@ -9417,7 +9431,7 @@ async fn a_revocation_tombstone_is_reachable_through_links() {
     // deserialize it and check the signature, which is what the flow engine's
     // revocation rule does.
     let parsed: LinkExpression = serde_json::from_value(rows[0].clone()).expect("LinkExpression");
-    assert_eq!(parsed, link_by(ROLE_ADMIN, role, REVOKED, member, ROLE_T2));
+    assert_eq!(parsed, tombstone);
 }
 
 /// A `__links` row carries the link's status, spelled as `perspective.get`
@@ -10044,9 +10058,9 @@ async fn test_polymorphic_has_one_hydrates_as_one_record_of_its_own_class() {
         task.is_object(),
         "a to-one hydrates as one object, got {task}"
     );
-    assert_eq!(task["__subjectClass"], "TaskBlock");
+    assert_eq!(task["__subjectClass"], "we://models/TaskBlock");
     assert_eq!(task["title"], "ship");
-    assert_eq!(note["__subjectClass"], "NoteBlock");
+    assert_eq!(note["__subjectClass"], "we://models/NoteBlock");
     assert_eq!(note["text"], "hello");
 }
 
