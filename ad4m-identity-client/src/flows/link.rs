@@ -265,6 +265,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
         let pre = pre_address(&device.sign, &device.r)?;
         let address = InboxAddress::Pre(pre.clone());
         let ticket = InboxBody::OfferTicket(Box::new(self.ticket()));
+        let ttl = Some(ticket.ttl_s());
         let mut payload = sign_payload(device.sign.clone(), ticket, now, by.clone(), signer)?;
         let sealed = seal(&device.enc, &address, &payload, &mut RandomRng(self.random));
         if let InboxBody::OfferTicket(ticket) = &mut payload.body {
@@ -278,7 +279,8 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
         };
         let write = InboxWrite {
             sealed: sealed?,
-            bind: Some(bind.clone()),
+            bind: Some(bind),
+            ttl,
         };
         let at = MasterPosition {
             did: &self.did,
@@ -295,9 +297,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
             self.random,
             now,
         )?;
-        self.executor
-            .inbox_put(&address, &write.sealed, Some(&bind), &request)
-            .await?;
+        self.executor.inbox_put(&address, &write, &request).await?;
         Ok(())
     }
 

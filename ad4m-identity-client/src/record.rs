@@ -14,17 +14,17 @@
 //! A read checks the store's receipt before it trusts any field ([`decrypt_record`]): the
 //! store key the client trusts for signed heads signed over this identity, version and
 //! envelope, so the envelope's writer is checked at the seq the store accepted it — a record
-//! whose writer was revoked after writing still opens — and the recovery key's attestation
-//! against the log. The recovery key that counts is [`recovery_of`]. A device write copies that
+//! whose writer was revoked after writing still opens, unless the revoke's `since` is at or
+//! before the receipt's time (K17) — and the recovery key's attestation against the log. The recovery key that counts is [`recovery_of`]. A device write copies that
 //! recovery key and its attestation unchanged: only a master-signed write installs, replaces or
 //! drops it. When the stored pair's attestation is stale — by a master a rotation replaced — a
 //! device write is refused [`ClientError::RecoveryNeedsReattest`] rather than seal the record
 //! without the recovery key (the store takes the stale pair as none, and the words could not
 //! open it any more); a device holding the new master re-attests it with a master-signed write
 //! ([`Reader::Master`]), as a rotation's rewrite does ([`Reader::Recovery`]). A store can
-//! serve back an older version with a receipt that still verifies, so a
-//! read also keeps each identity's highest version read in the vault
-//! ([`Vault::record_seen`]) and refuses a lower one.
+//! serve back an older version with a receipt that still verifies, so this client keeps each
+//! identity's highest version read in the vault ([`Vault::record_seen`]) and passes it to
+//! every open ([`decrypt_record`], [`open_record`]), which refuses a lower one.
 //!
 //! A restore reads and writes the record before its device can: as [`Reader::Recovery`], the
 //! words' recovery key opens the record's `"recovery"` entry, and the current master key signs
@@ -195,8 +195,8 @@ pub async fn read<R: ExecutorRpc>(
 /// [`read`] against the log `chain` of `did`, with the executor's device key id: the store's
 /// receipt for the stored record is checked against the store key the client trusts for
 /// signed heads (the one whose head the executor accepted, [`store_of`]), so the envelope's
-/// writer is checked at the seq the store accepted it, and the version is kept as the
-/// identity's high-water in `vault` — a record served back under it is refused.
+/// writer is checked at the seq the store accepted it. A record served back under the
+/// identity's high-water in `vault` is refused, and the opened version becomes that mark.
 async fn read_at<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -212,33 +212,32 @@ async fn read_at<R: ExecutorRpc>(
     let key_id = status
         .key_id
         .ok_or_else(|| ClientError::Protocol("the executor's device key is in no log".into()))?;
+    // Read before the fetch, so a write that lands meanwhile never counts against it.
+    let seen = vault.record_seen(chain.id(), 0)?.unwrap_or(0);
     let Some(stored) = executor.record().await? else {
         // No record is version 0. A store that answers "missing" after this client read a
         // version has rolled the record back: refused like any lower version.
-        if let Some(high) = vault.record_seen(chain.id(), 0)? {
-            if high > 0 {
-                return Err(ClientError::ServedRecordVersion {
-                    served: 0,
-                    seen: high,
-                });
-            }
+        if seen > 0 {
+            return Err(ClientError::ServedRecordVersion { served: 0, seen });
         }
         return Ok(None);
     };
     let sealed = &stored.record;
-    let record = open_as_device(executor, did, sealed, &stored.receipt, chain).await?;
+    let record = open_as_device(executor, did, sealed, &stored.receipt, chain, seen).await?;
     let opened = opened_of(vault, chain, sealed, record)?;
     Ok(Some((opened, key_id)))
 }
 
 /// `sealed` opened through the executor's device entry: its `wrapped[key_id]` unwrapped in
-/// the executor's wallet, the receipt checked before the record is trusted.
+/// the executor's wallet, the receipt checked and a version below `seen` refused before the
+/// record is trusted.
 async fn open_as_device<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     did: &str,
     sealed: &ad4m_identity_core::record::SealedRecord,
     receipt: &ad4m_identity_core::record::RecordReceipt,
     chain: &KelChain,
+    seen: u64,
 ) -> Result<PrivateRecord, ClientError> {
     let status = executor.status().await?;
     if status.did.as_deref() != Some(did) {
@@ -255,32 +254,29 @@ async fn open_as_device<R: ExecutorRpc>(
         .ok_or_else(|| RecordError::NoEntry(key_id.clone()))?;
     let key = executor.unwrap_record_key(wrapped).await?;
     let stores = trusted_stores(store_of(executor, did).await?);
-    Ok(decrypt_record(
-        sealed,
-        receipt,
-        chain,
-        &stores,
-        key.expose(),
-    )?)
+    decrypt_record(sealed, receipt, chain, &stores, seen, key.expose()).map_err(refused)
 }
 
-/// `record`, opened from `sealed`: its version against the identity's high-water in `vault`
-/// (a record served back under it is refused), and the recovery key that counts at `chain`'s
-/// head.
+/// An open's refusal: a version under the high-water is the store serving an old record.
+fn refused(e: RecordError) -> ClientError {
+    match e {
+        RecordError::Rollback { version, min } => ClientError::ServedRecordVersion {
+            served: version,
+            seen: min,
+        },
+        e => e.into(),
+    }
+}
+
+/// `record`, opened from `sealed`: its version becomes the identity's high-water in `vault`,
+/// with the recovery key that counts at `chain`'s head.
 fn opened_of(
     vault: &dyn Vault,
     chain: &KelChain,
     sealed: &ad4m_identity_core::record::SealedRecord,
     record: PrivateRecord,
 ) -> Result<Opened, ClientError> {
-    if let Some(high) = vault.record_seen(chain.id(), sealed.version)? {
-        if sealed.version < high {
-            return Err(ClientError::ServedRecordVersion {
-                served: sealed.version,
-                seen: high,
-            });
-        }
-    }
+    vault.record_seen(chain.id(), sealed.version)?;
     Ok(Opened {
         version: sealed.version,
         record,
@@ -337,15 +333,12 @@ pub async fn read_as<R: ExecutorRpc>(
     };
     let request =
         master_record_request(executor, did, chain, *master, "GET", b"", *clock, random).await?;
+    // Read before the fetch, as in `read_at`.
+    let seen = vault.record_seen(chain.id(), 0)?.unwrap_or(0);
     let Some(stored) = executor.record_with(&request).await? else {
         // No record is version 0, refused after a seen version as `read_at` refuses it.
-        if let Some(high) = vault.record_seen(chain.id(), 0)? {
-            if high > 0 {
-                return Err(ClientError::ServedRecordVersion {
-                    served: 0,
-                    seen: high,
-                });
-            }
+        if seen > 0 {
+            return Err(ClientError::ServedRecordVersion { served: 0, seen });
         }
         return Ok(None);
     };
@@ -357,13 +350,17 @@ pub async fn read_as<R: ExecutorRpc>(
             &stored.receipt,
             chain,
             &stores,
+            seen,
             RECOVERY_ENTRY,
             secret,
-        )?
+        )
+        .map_err(refused)?
     } else {
         // Written before the recovery key was set: only a device of the log opens it.
-        match open_as_device(executor, did, sealed, &stored.receipt, chain).await {
+        match open_as_device(executor, did, sealed, &stored.receipt, chain, seen).await {
             Ok(record) => record,
+            // An old version is refused as that, whoever reads it.
+            Err(e @ ClientError::ServedRecordVersion { .. }) => return Err(e),
             Err(_) => return Err(RecordError::NoEntry(RECOVERY_ENTRY.into()).into()),
         }
     };

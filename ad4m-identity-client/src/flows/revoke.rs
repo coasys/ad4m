@@ -12,7 +12,9 @@
 //!
 //! Then the private record is written again: the revoked devices leave it, with any pending
 //! revocation of theirs, and the new version's record key is wrapped to the remaining devices
-//! only, so a revoked device cannot read it.
+//! only, so a revoked device cannot read it. When a revoked key wrote the newest version at or
+//! after `since`, that version does not open (K17): the revocation stands and the write is
+//! refused.
 //!
 //! "Also replace my master key" ([`revoke_and_rotate`]): a `rotate` replaces the master key
 //! first (it needs the 12 words), unlinking the keys to revoke that are still valid (so the log
@@ -302,7 +304,9 @@ pub(crate) fn check_keys(
 /// [`revoke`] under an unlock the caller holds, once the caller checked `key_ids` against the
 /// log. The record write after the publish reads the newest version with its receipt: a
 /// version a revoked key wrote before the revocation still opens (the writer is checked at
-/// the seq the store accepted it), so the write builds on it and keeps what it says.
+/// the seq the store accepted it), so the write builds on it and keeps what it says. Not so
+/// when `since` is at or before the store time of that version: it does not open (K17), and
+/// [`Revoked::record`] is the refusal.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn revoke_with<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,

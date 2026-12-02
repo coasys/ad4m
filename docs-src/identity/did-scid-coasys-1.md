@@ -49,6 +49,11 @@ KERI's rules in did:webvh's encoding, with no witnesses, no consensus and no ser
 | Proof value | `z` + base58btc(64-byte Ed25519 signature) |
 | Salt in a commitment | base58btc of 16 bytes, no multibase prefix |
 
+An encryption key is the canonical u-coordinate of RFC 7748: the top bit of its last byte is
+clear and its little-endian value is below 2^255 − 19. Any other 32 bytes name a point that a
+canonical value also names, so they are no encryption key: not in a log (K9), as a recovery key
+or as the recipient of a seal. One key so has one multikey, and equal texts mean equal keys.
+
 Canonical form: RFC 8785 (JCS) for every object that is hashed or signed. A hashed or signed
 object holds no floating-point number and no integer at or above 2^53.
 
@@ -162,14 +167,15 @@ rule. Each rule names the error that the reference implementation returns
 - **K8** One key, one place: a signing multikey appears at most once in a log, as a master or a
   device key, revoked or not (`DuplicateKey`).
 - **K9** Key types: every `sign` and `master` is an Ed25519 signing multikey, every `enc` an
-  X25519 multikey that is not a small-order point (`UnsupportedKeyType`). A full check also
+  X25519 multikey (section 2) that is not a small-order point (`UnsupportedKeyType`). A full check also
   refuses an `enc` that any key of the log has held, standing or ended (`DuplicateKey`). Whoever
   held an ended key may still hold its X25519 secret, so a new reader with that `enc` would let
   them open every later record. A device that is linked again (a custody service included)
-  makes a new X25519 key for the new link. A log that already shares an
-  `enc` between keys replays as stored; its owner revokes every sharing key and links new
-  devices before the next record, because a record write is refused while a standing reader's
-  `enc` is shared.
+  makes a new X25519 key for the new link. A log that already shares an `enc` between keys
+  fails a full replay (`DuplicateKey`); only a host that replays its own stored log reads it
+  ("Replay of stored events"). Revoking and linking again adds events and does not remove the
+  event that shares the `enc`, and this specification defines no repair yet. A record write is
+  refused while a standing reader's `enc` is shared.
 - **K10** Proofs: each required signer has exactly one proof naming `<did>#<keyId>`, with
   `proofPurpose: "assertionMethod"`, domain `coasys:kel` and a valid signature by its key
   (`MissingProof(id)` when absent, `BadProof(id)` otherwise). A proof by any other key fails
@@ -197,7 +203,8 @@ rule. Each rule names the error that the reference implementation returns
   appends a `revoke` refuses a `since` later than its own append time of the event, or before
   its append time of the `add` of any key the event names (there is no other lower bound). Omitted, `since` means the append time of the revoke. `since` is
   the time from which the person no longer trusts the key; a reader uses it for links it
-  received at or after that time (the executor's link rules).
+  received at or after that time (the executor's link rules), and for a private record the store
+  accepted at or after it (section 17).
 - **K15** A bot scope (in `add` or `scope`) names at least one action (`EmptyScope`), each one of
   `read`, `write`, `join` (`Format(UnknownAction)`). `expires` is checked only as an integer
   below 2^53; the core reads no clock.
@@ -625,10 +632,13 @@ Coasys identity store adds these checks:
   bounds how many there are. An append with any other event is measured, a `rotate` in it
   included, so a wallet sends a recovery `rotate` on its own.
 - **Replay of stored events.** A host checks every event in full (`fold`, every proof) before
-  it stores it. When it replays a log from its own storage, it may leave out the checks that
-  every stored event already passed and that only refuse: the proofs' signatures and the
-  duplicate-key check (rule K8). The state is the same. This trusts the host's own storage
-  only; events from anyone else are always checked in full.
+  it stores it. When it replays a log from its own storage, it may leave out checks that only
+  refuse an event: the proofs' signatures (which proofs an event carries is still checked), the
+  duplicate-key checks (a signing key, a master on `rotate`: K8; an `enc`: K9) and the
+  small-order check of K9. A stored event passed them when the host took it, or was taken
+  before the host applied the check, and the log must stay readable to its owner. Every other
+  rule runs, the key encodings (section 2) included, and the state is the same. This trusts the
+  host's own storage only; events from anyone else are always checked in full.
 - **Signed before read.** Before it replays a stored log for an append, the store checks the
   first event's proof against the key that signs at its seq, from its key index at the head
   (the master current there; for a `rotate`, the key the stored next-key commitment names).
@@ -669,12 +679,12 @@ Every domain other than `coasys:kel` (section 7) signs `JCS(value + {"domain": d
 Ed25519 (the value is an object without a `domain` member). The registry is
 `ad4m_identity_core::domain::SIGNING_DOMAINS`:
 `coasys:kel`, `coasys:link`, `coasys:agent-record`, `coasys:store-request`, `coasys:head`,
-`coasys:vouch`, `coasys:offer`, `coasys:claim`, `coasys:pause`, `coasys:inbox`,
+`coasys:vouch`, `coasys:offer`, `coasys:claim`, `coasys:pause`, `coasys:inbox`, `coasys:inbox-read`,
 `coasys:private-record`, `coasys:recovery-key`, `coasys:record-receipt`, `coasys:session`, `coasys:account`, `coasys:room-key`, `coasys:bot-grant`. These labels enter a hash or a key
 derivation and are never signing domains; every signing API refuses them: `coasys:pow`,
 `coasys:pair-id:1`, `coasys:pair-key:1`, `coasys:match`, `coasys:wrap:1`, `coasys:auth:1`,
-`coasys:record`. Two signing domains also serve as a hash or `info` prefix: `coasys:offer`
-(the offer commit) and `coasys:inbox` (the inbox seal, section 17).
+`coasys:record`, `coasys:inbox-address`. Two signing domains also serve as a hash or `info`
+prefix: `coasys:offer` (the offer commit) and `coasys:inbox` (the inbox seal, section 17).
 
 ## 17. The device inbox, the private record and the request box
 
@@ -688,10 +698,11 @@ DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD. A sealed 
 with its 16-byte tag). The recipient is an X25519 key: a device key's `enc` in the log (for a
 desktop computer whose custody service may keep the master key, an X25519 key the custody service
 makes for that link, never one an earlier key of the log held (K9); for any other executor's key, the Montgomery form of its Ed25519 key), or the recovery key
-(section 15).
+(section 15). A sender refuses a recipient that is not an encryption key of section 2: HPKE
+binds the recipient's bytes, so its holder could not open a seal to another encoding of it.
 
 **Inbox addresses.** Before a device joins, its device string gives the pre-join address
-`base58btc(sha256(signing_bytes("coasys:inbox", {"sign": sign, "r": r})))` (raw digest), written
+`base58btc(sha256(JCS({"domain": "coasys:inbox-address", "r": r, "sign": sign})))` (raw digest), written
 `pre:<address>`; after, the device's key id: `<scid>/<keyId>`. A key with the bot mark has no
 inbox.
 
@@ -713,11 +724,17 @@ ticket's offer, be signed by the same master key, be bound to `to`, and commit t
 `master` body's `secret` must be the key `masters[index]` of the log of `did`; when `index` is
 not the current master the message is stale: the device acknowledges it and drops it. A payload
 has no single-use mark, so a host can deliver an exact copy again and, while its master is
-current, the copy passes these checks: a device acts on a message idempotently.
+current and `sentAt` is recent enough, the copy passes these checks: a device acts on a message
+idempotently.
+
+Each body kind has a time to live: 86 400 s (24 hours) for `master`, the one secret the inbox
+carries that does not expire by itself, and 30 days for `offer-ticket`. A sender writes the
+message with that `ttl` (below), and the receiver refuses a payload whose `sentAt` plus its
+kind's time to live is before its own clock, whatever the host kept.
 
 **Pre-join reads.** A device whose key is in no log yet reads its pre-join inbox with
 `PreInboxAuth { address, sign, r, store, method, path, nonce, expires, sig }`, `sig` by `sign`
-over `signing_bytes("coasys:inbox", every field but sig)`; `address` must be the pre-join address
+over `signing_bytes("coasys:inbox-read", every field but sig)`; `address` must be the pre-join address
 of `sign` and `r`. `store` is the `did:key` of the host's store key, as in a signed store
 request: a host refuses a read signed for another store (`403 store`), so a read cannot be
 replayed to a second host. A host checks the store, the method, the path (without the query),
@@ -728,9 +745,11 @@ replayed to a second host. A host checks the store, the method, the path (withou
 message. The reader acknowledges what it handled and continues from the last `seq` until a page
 is empty.
 
-**Inbox room.** A host keeps sealed texts of at most 8 KiB. A joined inbox holds at most 16
-messages, each for 30 days. A pre-join message lives until its offer leaves `open` (at most 5
-minutes). A pre-join address holds at most 2 messages per writing identity, and one offer backs
+**Inbox room.** A host keeps sealed texts of at most 8 KiB that are base64url without padding
+and decode to more than 48 bytes (the encapsulated key and the tag), `400` otherwise. A write is `{sealed, ttl?}` (a
+pre-join write adds `bind`), `ttl` in whole seconds, at least 1 (`400`). A joined inbox holds at
+most 16 messages, each for `ttl` and at most 30 days (30 days with no `ttl`). A pre-join message
+lives until its offer leaves `open` (at most 5 minutes), or for a shorter `ttl`. A pre-join address holds at most 2 messages per writing identity, and one offer backs
 at most 2 pre-join messages over every address. The room at an address is counted per identity
 because any identity with an open offer bound to the device key may write there: the holder
 that scanned the device string delivers its ticket while its offer is open, whatever another
@@ -741,41 +760,49 @@ addresses. An identity holds at most 5 open offers, so it holds at most 10 pre-j
 (80 KiB) at a time over every address; one address holds 2 per identity with an open offer
 bound to its key.
 
-**The private details record.** `SealedRecord { version, wrapped, recoveryKey?,
+**The private details record.** `SealedRecord { version, wrapped, keyHash, recoveryKey?,
 recoveryAttestation?, nonce, ciphertext, signer, sig }`. The record (`PrivateRecord { devices, wordsCheckedAt, pendingRevocations,
 safeguards }`, no other field: person settings stay per device) is encrypted with
 XChaCha20-Poly1305 under a fresh 32-byte record key for every version, nonce 24 bytes
 (base58btc), `aad = JCS({"scid": scid, "version": version, "recoveryKey": recoveryKey or
-null})`, ciphertext in base64url. The writer signs the whole envelope: `signer` is its key id,
+null, "keyHash": keyHash})`, ciphertext in base64url. `keyHash` is the hash (section 4) of the
+32-byte record key: a reader refuses a wrap that holds any other key, so a writer cannot wrap
+different keys to different readers and give them different plaintexts under one envelope (the
+cipher's tag does not commit to its key). The writer signs the whole envelope: `signer` is its key id,
 a device key without the bot mark valid at the head or the current master, and `sig` (base58btc
 multibase) is that key over `signing_bytes("coasys:private-record", {scid, version, wrapped,
-recoveryKey, recoveryAttestation, nonce, ciphertext, signer})`, an absent `recoveryKey` or
+keyHash, recoveryKey, recoveryAttestation, nonce, ciphertext, signer})`, an absent `recoveryKey` or
 `recoveryAttestation` as `null`. A host checks the signature against the log at its head before
 it keeps a write: anyone can seal to the log's public keys, so an unsigned or wrongly signed
 envelope, or one by a key revoked, replaced or with the bot mark, is refused. A host also
 refuses an envelope with no reader (no wrap and no recovery key), a ciphertext of 16 bytes or
-less, a wrap that does not decode to 80 bytes (32-byte key, 32-byte record key, 16-byte tag), and
+less, a wrap that does not decode to 80 bytes (32-byte key, 32-byte record key, 16-byte tag), a
+reader's key (the recovery key included) that is also the `enc` of another key the log has ever
+held, standing or ended (the holder of that key could open the record), and
 one whose canonical JSON exceeds the 64 KiB event limit: a record with many devices can be
 too large to seal (`too-large`).
 
 When a host keeps a write it signs a receipt with its store key, the key that signs its heads:
-`RecordReceipt { scid, version, envelope, seq, store, sig }`, where `envelope` is the hash
-(section 4) of `JCS({scid, version, wrapped, recoveryKey, recoveryAttestation, nonce,
+`RecordReceipt { scid, version, envelope, seq, time, store, sig }`, where `envelope` is the hash
+(section 4) of `JCS({scid, version, wrapped, keyHash, recoveryKey, recoveryAttestation, nonce,
 ciphertext, signer, sig})` (the signed envelope with its signature), `seq` is the log's head
-the host checked the write against, `store` is the `did:key` of the store key, and `sig`
-(base58btc multibase) is that key over `signing_bytes("coasys:record-receipt", {scid, version,
-envelope, seq, store})`. The host keeps the receipt beside the record, answers a write with
+the host checked the write against, `time` is the host's clock when it accepted the write (unix
+seconds), `store` is the `did:key` of the store key, and `sig` (base58btc multibase) is that key
+over `signing_bytes("coasys:record-receipt", {scid, version, envelope, seq, time, store})`. The host keeps the receipt beside the record, answers a write with
 `{version, receipt}` and a read with `{record, receipt}`. A reader checks, before it uses any
 field, that the receipt names this identity, the record's version and this envelope, that a
 store key it trusts for heads signed it, and that its log has reached `seq` (else it reads
 the log first); then that the envelope's `signer` was a device key without the bot mark or the
-master key valid at `seq`, and signed it. So a record a device wrote before its revocation, or
+master key valid at `seq`, and signed it, and that no `revoke` of a writing device key names a
+`since` (K17, in ms) with `floor(since / 1000) <= time`: from `since` on the person does not
+trust the key, so what the host accepted from it then does not count. A `revoke` that omits
+`since` adds nothing here, and a master key has none. So a record a device wrote before its revocation, or
 the old master before a rotation, still opens for every reader the record is wrapped to; a key
 revoked at or before `seq` does not count. A new write is always checked at the head, so a
 revoked key cannot write again by naming an old seq: the host names the seq. The receipt is a
 statement by the store about when it admitted a record that is not in the log, so it extends
 the trust a reader already gives the store for heads: a dishonest trusted store could sign an
-older `seq` for a fresh envelope signed by a key revoked since. It carries a `seq` and no head
+older `seq` and `time` for a fresh envelope signed by a key revoked since. It carries a `seq` and no head
 hash, so a reader relies on its own fork policy for the log at `seq`, and it does not replace
 the reader's high-water version for the record.
 
@@ -807,12 +834,17 @@ set (`wrapped["recovery"]`). A writer reads the `enc` keys from the log. A later
 sealed to a device key the log has revoked. It is still sealed to the recovery key when one
 counts. `version` rises by one with each write (a host refuses any
 other than the stored version plus one; with no record stored the version is 0, so the first write
-is version 1); a reader refuses a version lower than one it has read. A host can serve back an
+is version 1; a write of the envelope the host already holds, a retry after a lost response, is
+answered `200` with the stored receipt); a reader refuses a version lower than one it has read. A host can serve back an
 older version with its valid receipt, so that high-water mark is the reader's own state: the
-client keeps the highest version it has read per identity; the core functions keep none. A device entry's `holdsMaster` is `false`, `"offered"` or
-`true`; with `true` it carries `masterIndex`, the index *n* of the master key the device's
-vault keeps, written by the device (or the flow that put the key there). An entry without
-`masterIndex` (written before it existed) is read as an unknown index. A pending revocation's `reason` is `left-host` or `account-deleted`.
+client keeps the highest version it has read per identity and passes it to every open
+(`open_record`'s `min_version`), which refuses a lower one; the core functions keep none. A
+device entry's `holdsMaster` is `false`, `"offered"` or `true`; with `true` it carries
+`masterIndex`, the index *n* of the master key the device's vault keeps, written by the device
+(or the flow that put the key there). An entry without `masterIndex` (written before it existed)
+is read as an unknown index. A pending revocation's `reason` is `left-host` or
+`account-deleted`. A device entry's `operator` is absent, `null` or a bare `did:scid`, never a
+DID URL: a writer seals no record with another value, and a reader refuses to open one.
 
 **The request box.** A device key without the bot mark posts `{body, expires}` with `body`
 `{kind: "send-master"}` or `{kind: "confirm-revoke", keyIds, rotate}`; `expires` lies at most 7
@@ -829,6 +861,14 @@ the host drops it with the revocation; and its `coasys:store-request` signature 
 store request's own `expires` and `store` are not read. A host keeps at most 16 open requests
 per identity and 4 per posting key, so one device key cannot fill the box and keep the
 identity's other device keys out. A request changes no key and no log event by itself.
+
+**Write limits.** Offer opens (section 12), inbox writes, record writes and request posts of one
+identity share a token bucket: 10 writes at once, then one per 60 seconds. Inside it each writing
+key has its own bucket of 6, refilled one per 120 seconds, so one key cannot drain the identity's
+bucket and keep the master and the other devices from writing. A write takes a token from both;
+with either empty a host answers `429 {"scope": "identity"}` with `Retry-After`. A refused write
+takes none. A host may set other numbers: a key's share is 6/10 of the burst (at least 1) at half
+the refill rate.
 
 **An executor as a device.** An AD4M executor is a device whose key is its wallet key. It
 reads its joined inbox when it starts, when its wallet unlocks, when its key joins an

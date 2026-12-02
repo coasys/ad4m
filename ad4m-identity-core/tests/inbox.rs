@@ -9,6 +9,7 @@ use wasm_bindgen_test::wasm_bindgen_test as test;
 
 use ad4m_identity_core::inbox::*;
 use ad4m_identity_core::link::{offer_commit, LinkError, Offer, OfferKind, SignedBy, OFFER_TTL_S};
+use ad4m_identity_core::signing_bytes;
 use ad4m_identity_core::x25519_multikey_of;
 use common::*;
 
@@ -184,6 +185,28 @@ fn a_master_of_another_identity_is_refused() {
     );
 }
 
+/// A message older than the life its kind has at the store is refused: a store that keeps
+/// or replays one cannot have a device act on it later.
+#[test]
+fn a_payload_older_than_its_ttl_is_refused() {
+    let log = devices_log();
+    let master_message = master_payload(&log, 1, 0);
+    let ticket_message = ticket(&log, bound_offer(&log, Some(mk(&dev(4)))), link_secret());
+    assert_eq!(master_message.body.ttl_s(), MASTER_TTL_S);
+    assert_eq!(ticket_message.body.ttl_s(), JOINED_TTL_S);
+    for (message, me) in [(master_message, mk(&dev(1))), (ticket_message, mk(&dev(4)))] {
+        let last = message.sent_at + message.body.ttl_s();
+        assert_ne!(
+            check_payload(&message, &me, &log.chain, last),
+            Err(InboxError::Expired)
+        );
+        assert_eq!(
+            check_payload(&message, &me, &log.chain, last + 1),
+            Err(InboxError::Expired)
+        );
+    }
+}
+
 #[test]
 fn debug_output_never_shows_a_master_secret() {
     let log = devices_log();
@@ -357,6 +380,15 @@ fn a_pre_join_read_verifies_only_for_its_address_and_signature() {
     let mut other = auth.clone();
     other.method = "DELETE".into();
     assert_eq!(verify_pre_auth(&other), Err(InboxError::Signature));
+    // The same fields signed under the payload's domain are no pre-join read.
+    let mut fields = serde_json::to_value(&auth).unwrap();
+    fields.as_object_mut().unwrap().remove("sig");
+    let bytes = signing_bytes(INBOX_DOMAIN, &fields).unwrap();
+    let mut crossed = auth.clone();
+    crossed.sig = ad4m_hash_chain::encode_proof_value(
+        &ed25519_dalek::Signer::sign(&dev(4), &bytes).to_bytes(),
+    );
+    assert_eq!(verify_pre_auth(&crossed), Err(InboxError::Signature));
 }
 
 #[test]
@@ -367,4 +399,59 @@ fn the_store_takes_only_base64url_up_to_8_kib() {
     assert!(check_sealed("not base64url!").is_err());
     assert!(check_sealed("").is_err());
     assert!(check_sealed(&"A".repeat(MAX_SEALED_BYTES + 1)).is_err());
+}
+
+/// A seal is an encapsulated key (32 bytes), a ciphertext and a tag (16 bytes): the store keeps
+/// no text that cannot hold all three.
+#[test]
+fn the_store_refuses_a_text_too_short_to_be_a_seal() {
+    // 64 characters decode to 48 bytes, the framing alone; 66 to 49; 65 to nothing.
+    for short in ["AAAA".to_string(), "A".repeat(64), "A".repeat(65)] {
+        assert!(check_sealed(&short).is_err(), "{}", short.len());
+    }
+    assert_eq!(check_sealed(&"A".repeat(66)), Ok(()));
+}
+
+#[test]
+fn debug_prints_neither_an_offer_secret_nor_a_master_secret() {
+    let log = devices_log();
+    let offer = link_offer(&log, OfferKind::Device, None);
+    let s = bs58::encode(link_secret()).into_string();
+    let ticket = OfferTicket {
+        store: "https://store.example".into(),
+        scid: offer.scid.clone(),
+        offer_id: offer.offer_id.clone(),
+        s: s.clone(),
+        signed_offer: signed_offer(&log, offer),
+    };
+    let body = InboxBody::OfferTicket(Box::new(ticket.clone()));
+    let payload = InboxPayload {
+        body: body.clone(),
+        ..master_payload(&log, 1, 0)
+    };
+    for printed in [
+        format!("{ticket:?}"),
+        format!("{body:?}"),
+        format!("{payload:?}"),
+        format!("{:?}", Accept::ClaimOffer(Box::new(ticket.clone()))),
+    ] {
+        assert!(printed.contains("https://store.example"), "{printed}");
+        assert!(!printed.contains(&s), "{printed}");
+    }
+    // The wire form keeps it.
+    assert_eq!(serde_json::to_value(&ticket).unwrap()["s"], s);
+}
+
+/// The bytes a master signs for a `Master` body hold the secret, so the type wipes them.
+#[test]
+fn payload_signing_bytes_are_wiped_when_dropped() {
+    let log = devices_log();
+    let p = master_payload(&log, 1, 0);
+    let bytes: zeroize::Zeroizing<Vec<u8>> =
+        payload_signing_bytes(&p.to, &p.body, p.sent_at, &p.by).unwrap();
+    let InboxBody::Master { secret, .. } = &p.body else {
+        panic!("a master payload");
+    };
+    let secret = secret.as_str().as_bytes();
+    assert!(bytes.windows(secret.len()).any(|w| w == secret));
 }
