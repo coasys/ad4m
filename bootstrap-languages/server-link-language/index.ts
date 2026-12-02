@@ -202,7 +202,7 @@ async function rotateIfAdminWithoutKey(): Promise<void> {
  * lacking them. Any member does this, not only the admin: a member's key
  * follows from its DID, so a joiner gets the room's history from whichever
  * member holding it is online first. Runs after setupKeyRing, after every
- * sync and on peer-joined events; the server rate-limits the calls.
+ * sync and on peer-joined and key-needed events; the server rate-limits the calls.
  */
 async function performKeyGrants(): Promise<void> {
     if (!keyRing || keyRing.size === 0) return;
@@ -289,7 +289,7 @@ const language = defineLanguage({
             getKeyRing: () => keyRing,
             refreshKeyRing: () => setupKeyRingCoalesced(),
             // Periodic key grants — fallback for when the WS
-            // `peer-joined` event never fires (WS down, CI, firewalls).
+            // `peer-joined` and `key-needed` events never fire (WS down, CI, firewalls).
             // Each successful HTTP sync triggers a check so a member
             // holding keys discovers members who lack them.
             onPostSync: () => performKeyGrants(),
@@ -328,6 +328,13 @@ const language = defineLanguage({
                     // or explicit admin action.
                     void performKeyGrants().catch((err) => {
                         console.error("[server-link-language] peer-joined key grant failed:", err);
+                    });
+                },
+                onKeyNeeded() {
+                    // A member signed in without the room's keys; it may
+                    // never open a WebSocket, so this is not presence.
+                    void performKeyGrants().catch((err) => {
+                        console.error("[server-link-language] key-needed key grant failed:", err);
                     });
                 },
                 onPeerLeft(msg) {

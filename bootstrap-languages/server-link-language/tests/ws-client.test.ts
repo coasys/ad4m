@@ -54,6 +54,7 @@ const noopHandlers: WsClientHandlers = {
     onPeerJoined() {},
     onPeerLeft() {},
     onKeysGranted() {},
+    onKeyNeeded() {},
 };
 
 async function until(cond: () => boolean, label: string, timeoutMs = 2000): Promise<void> {
@@ -152,5 +153,33 @@ describe("ws-client: keys-granted", () => {
         conn.receive({ type: "keys-granted", versions: [1, 2] });
 
         assert.deepEqual(grants, [[1, 2]]);
+    });
+});
+
+describe("ws-client: key-needed", () => {
+    it("hands key-needed to onKeyNeeded and not to presence", async () => {
+        const factory = new MockFactory();
+        initAdapters({ wsFactory: factory });
+        const needed: string[] = [];
+        const joined: string[] = [];
+        client = new WsClient({
+            getUrl: async () => "wss://server.example/rooms/r/ws",
+            getToken: async () => "token-1",
+            handlers: {
+                ...noopHandlers,
+                onKeyNeeded: (msg) => needed.push(msg.did),
+                onPeerJoined: (msg) => joined.push(msg.did),
+            },
+        });
+
+        await client.connect();
+        const conn = factory.connections[0];
+        conn.open();
+        await until(() => conn.sent.length > 0, "auth frame");
+        conn.receive({ type: "online-agents", agents: [] });
+        conn.receive({ type: "key-needed", did: "did:key:joiner" });
+
+        assert.deepEqual(needed, ["did:key:joiner"]);
+        assert.deepEqual(joined, []);
     });
 });

@@ -206,6 +206,9 @@ export class LinkServerDB {
          WHERE room_id = ? AND sequence <= ? AND (sequence > ? OR (sequence = ? AND link_hash > ?))
          ORDER BY sequence ASC, link_hash ASC`
       ),
+      countLinksAt: this.raw.prepare(
+        "SELECT COUNT(*) AS count FROM links WHERE room_id = ? AND sequence = ?"
+      ),
 
       getNextSequence: this.raw.prepare(
         "SELECT COALESCE(MAX(sequence), 0) + 1 AS next FROM diffs WHERE room_id = ?"
@@ -376,6 +379,11 @@ export class LinkServerDB {
     ) as IterableIterator<LinkRow>;
   }
 
+  /** How many active links the commit at `sequence` added: for a batch commit, the hashes of its links still active. */
+  countLinksAt(roomId: string, sequence: number): number {
+    return (this.stmts.countLinksAt.get(roomId, sequence) as { count: number }).count;
+  }
+
   // ---- diffs (append-only log) ----
 
   getNextSequence(roomId: string): number {
@@ -410,8 +418,9 @@ export class LinkServerDB {
    * Applies a commit's additions/removals to the active link set (OR-Set:
    * add-wins insert, remove-by-hash) and appends to the append-only diff log
    * the part that changed it, all in one transaction. A link already active
-   * is not added again and a link not active is not removed, so a resent
-   * commit appends nothing: the answer then carries `entry: null` and the
+   * is not added again, a link not active is not removed, and a link the
+   * commit also removes is not added, so a resent commit, or one whose
+   * additions and removals cancel out, appends nothing: the answer then carries `entry: null` and the
    * room's current sequence and revision. A batch commit's links are stored
    * without data; their data is the batch, kept in the diff log.
    *
@@ -428,11 +437,14 @@ export class LinkServerDB {
       ? commit.added.map((hash) => ({ hash, data: null }))
       : commit.additions.map((link) => ({ hash: linkHash(link), data: JSON.stringify(link) }));
     const removals = isBatchCommit(commit) ? commit.removed : commit.removals.map(linkHash);
+    const removing = new Set(removals);
     const run = this.raw.transaction(() => {
       const sequence = this.getNextSequence(roomId);
       let revision = this.getRoomRevision(roomId);
       const added = additions.map(({ hash, data }) => {
-        const inserted = this.insertLink(roomId, hash, data, sequence);
+        // The removal wins: a hash this commit also removes is not inserted,
+        // so an absent hash in both lists changes nothing.
+        const inserted = !removing.has(hash) && this.insertLink(roomId, hash, data, sequence);
         if (inserted) revision = xorHex(revision, hash);
         return inserted;
       });

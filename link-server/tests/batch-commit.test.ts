@@ -129,6 +129,24 @@ test("a per-link commit that changes nothing is not logged, not broadcast, and i
   });
 });
 
+test("a commit that adds and removes the same absent hash changes nothing and is not logged; for an active hash the removal wins", async () => {
+  await withRoom(async (room) => {
+    const agent = await createTestAgent();
+    const link = await createSignedLink(agent, { source: "a", predicate: "p", target: "b" });
+    const absent = randomLinkHash();
+    assert.deepEqual((await room.commit({ additions: [link], removals: [link] })).body, { revision: EMPTY_REVISION });
+    assert.deepEqual((await room.commit(makeBatchCommit([absent], [absent]))).body, { revision: EMPTY_REVISION });
+    assert.equal(await sentinel(room), 1, "the no-ops took no sequence");
+    assert.deepEqual(diffsSeen(room.listener).map((m) => m.sequence), [1]);
+
+    const active = randomLinkHash();
+    await room.commit(makeBatchCommit([active]));
+    const reply = await room.commit(makeBatchCommit([active], [active]));
+    assert.equal(reply.body.sequence, 3);
+    assert.deepEqual((await room.sync(2)).diffs.map((d) => [d.added, d.removed]), [[[], [active]]]);
+  });
+});
+
 test("a partly new per-link commit logs and broadcasts only the part that changed", async () => {
   await withRoom(async (room) => {
     const agent = await createTestAgent();

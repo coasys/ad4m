@@ -189,6 +189,7 @@ export type ServerWsMessage =
     | { type: "peer-left"; did: DID }
     | { type: "status-changed"; did: DID; status: unknown }
     | { type: "keys-granted"; versions: number[] }
+    | { type: "key-needed"; did: DID }
     | { type: "auth-error"; error: string };
 
 export type ClientWsMessage =

@@ -10,7 +10,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ed25519, x25519 } from "@noble/curves/ed25519";
 import { gcm } from "@noble/ciphers/aes";
-import { brotliCompressSync, brotliDecompressSync } from "node:zlib";
+import { brotliCompressSync, brotliDecompressSync, constants as zlibConstants } from "node:zlib";
 
 import type { AgentAdapter } from "../src/adapters.js";
 import {
@@ -22,6 +22,7 @@ import {
     generateRoomKey,
     hexToBytes,
     latestKeyVersion,
+    MAX_BATCH_BYTES,
     openRoomKey,
     openBatch,
     opensOwnBoxes,
@@ -243,6 +244,27 @@ describe("encryption: sealBatch / openBatch", () => {
         // Author, timestamp and proof always travel inside the batch: a link's data alone is not a link.
         const dataOnly = { additions: [{ source: "s", predicate: "p", target: "t" }], removals: [] };
         await assert.rejects(openBatch(handBatch(dataOnly, key), ring), /not \{author, timestamp, proof, data\}/);
+    });
+
+    it("stops decompressing a batch at MAX_BATCH_BYTES: a small brotli bomb does not fill the memory", async () => {
+        const key = generateRoomKey();
+        const nonce = randomBytes(12);
+        // 64 MiB of zeros compress to a few hundred bytes.
+        const bomb = brotliCompressSync(Buffer.alloc(64 * 1024 * 1024), {
+            params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 1 },
+        });
+        assert.ok(bomb.length < 100_000);
+        const batch: EncryptedBatch = {
+            ciphertext: bytesToBase64(gcm(key, nonce).encrypt(new Uint8Array(bomb))),
+            nonce: bytesToBase64(nonce),
+            key_version: 1,
+        };
+        await assert.rejects(openBatch(batch, new Map([[1, key]])), /more than MAX_BATCH_BYTES/);
+    });
+
+    it("does not seal a diff whose JSON passes MAX_BATCH_BYTES", async () => {
+        const huge = makeLink({ target: "x".repeat(MAX_BATCH_BYTES) });
+        await assert.rejects(sealBatch({ additions: [huge], removals: [] }, generateRoomKey(), 1), /more than MAX_BATCH_BYTES/);
     });
 
     it("names a link by the same hash whichever key version carries it, so a removal meets its addition", async () => {

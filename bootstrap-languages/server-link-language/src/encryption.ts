@@ -323,11 +323,27 @@ export function wireLinkHash(link: LinkExpression): string {
     return bytesToHex(sha256(utf8ToBytes(canonical)));
 }
 
-/** Runs `bytes` through a compression or decompression stream. */
-async function transform(bytes: Uint8Array, stream: CompressionStream | DecompressionStream): Promise<Uint8Array> {
+/**
+ * The most bytes the JSON of one batch's diff may take, before compression:
+ * the server's default request limit. `sealBatch` does not seal a larger
+ * diff, and `openBatch` stops decompressing past it, so a small compressed
+ * batch cannot expand without bound in a receiving executor.
+ */
+export const MAX_BATCH_BYTES = 10 * 1024 * 1024;
+
+function tooLarge(): Error {
+    return new Error(`the batch's JSON takes more than MAX_BATCH_BYTES (${MAX_BATCH_BYTES})`);
+}
+
+/** Runs `bytes` through a compression or decompression stream; throws once the output passes `limit` bytes. */
+async function transform(
+    bytes: Uint8Array,
+    stream: CompressionStream | DecompressionStream,
+    limit = Infinity,
+): Promise<Uint8Array> {
     const writer = stream.writable.getWriter();
     const written = writer.write(bytes as Uint8Array<ArrayBuffer>).then(() => writer.close());
-    // A stream that errors rejects the read below too, which throws first: this rejection must not go unhandled.
+    // A stream that errors or is cancelled rejects this too, after the read below throws: it must not go unhandled.
     written.catch(() => undefined);
     const chunks: Uint8Array[] = [];
     let length = 0;
@@ -335,8 +351,12 @@ async function transform(bytes: Uint8Array, stream: CompressionStream | Decompre
     for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
-        chunks.push(value);
         length += value.length;
+        if (length > limit) {
+            await reader.cancel();
+            throw tooLarge();
+        }
+        chunks.push(value);
     }
     await written;
     const out = new Uint8Array(length);
@@ -360,6 +380,7 @@ const BROTLI = "brotli" as CompressionFormat;
  */
 export async function sealBatch(diff: PerspectiveDiff, roomKey: Uint8Array, keyVersion: number): Promise<BatchCommit> {
     const plaintext = utf8ToBytes(JSON.stringify({ additions: diff.additions, removals: diff.removals }));
+    if (plaintext.length > MAX_BATCH_BYTES) throw tooLarge();
     const compressed = await transform(plaintext, new CompressionStream(BROTLI));
     const nonce = randomBytes(AES_NONCE_BYTES);
     return {
@@ -402,7 +423,8 @@ export async function openBatch(batch: EncryptedBatch, ring: KeyRing): Promise<P
         throw new Error(`openBatch: no key for version ${batch.key_version} (have ${[...ring.keys()].join(", ")})`);
     }
     const compressed = gcm(key, base64ToBytes(batch.nonce)).decrypt(base64ToBytes(batch.ciphertext));
-    const parsed = JSON.parse(bytesToUtf8(await transform(compressed, new DecompressionStream(BROTLI)))) as {
+    const json = await transform(compressed, new DecompressionStream(BROTLI), MAX_BATCH_BYTES);
+    const parsed = JSON.parse(bytesToUtf8(json)) as {
         additions?: unknown;
         removals?: unknown;
     };

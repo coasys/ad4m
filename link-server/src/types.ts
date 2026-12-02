@@ -118,6 +118,8 @@ export type ServerWsMessage =
   | { type: "peer-left"; did: string }
   | { type: "status-changed"; did: string; status: unknown }
   | { type: "keys-granted"; versions: number[] }
+  /** A member signed in without every version of the room's key: a member online that holds them grants them. Not presence. */
+  | { type: "key-needed"; did: string }
   | { type: "auth-error"; error: string };
 
 /** Client -> server WebSocket messages. */

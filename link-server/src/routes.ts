@@ -127,16 +127,21 @@ function jwtRateLimit(limiter: SlidingWindowLimiter) {
  * 0.36 MB/s one connection to a far server gets, before compression. The
  * server sizes pages; a client's `limit` is ignored. A page stops before the
  * diff, link or batch that would cross it, unless the page is empty: a diff
- * or batch larger than this goes alone, never split.
+ * or batch larger than this goes alone, never split. A batch counts with
+ * all its hashes.
  */
 export const PAGE_BYTES = 1_000_000;
 
-/** The most links (`/render`) or diffs (`/sync`) one page carries, however small they are. */
+/**
+ * The most links (`/render`) or diffs (`/sync`) one page carries, however
+ * small they are. A batch counts one item per hash; a batch with more
+ * hashes than this goes alone on a page, never split.
+ */
 export const MAX_PAGE_ITEMS = 5000;
 
-/** Whether a page holding `items` items and `bytes` bytes is full before an item of `size` bytes. */
-function pageFull(items: number, bytes: number, size: number): boolean {
-  return items > 0 && (items >= MAX_PAGE_ITEMS || bytes + size > PAGE_BYTES);
+/** Whether a page holding `items` items and `bytes` bytes is full before `count` more items of `size` bytes. */
+function pageFull(items: number, bytes: number, count: number, size: number): boolean {
+  return items > 0 && (items + count > MAX_PAGE_ITEMS || bytes + size > PAGE_BYTES);
 }
 
 const LINK_HASH = /^[0-9a-f]{64}$/;
@@ -296,11 +301,12 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
       }
 
       const { token, expiresAt } = await ctx.auth.issueSession(body.did, roomId);
-      // A member joins without the room's keys; the members online grant them on
-      // peer-joined. Its WebSocket may never connect (the joiner's catch-up can
-      // fail first), so the join is announced here, not only on a WebSocket.
+      // A member joins without the room's keys, and its WebSocket may never
+      // connect (the joiner's catch-up can fail first). `key-needed` tells the
+      // members online to grant them; it is not presence, so a sign-in does
+      // not make the DID an online peer.
       if (lacksRoomKey(ctx, roomId, body.did)) {
-        ctx.ws.broadcast(roomId, { type: "peer-joined", did: body.did }, { excludeDid: body.did });
+        ctx.ws.broadcast(roomId, { type: "key-needed", did: body.did }, { excludeDid: body.did });
       }
       return reply.send({ token, expiresAt });
     }
@@ -361,7 +367,7 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
       let bytes = 0;
       let next: number | null = null;
       for (const row of ctx.db.diffsSince(claims.roomId, since)) {
-        if (pageFull(diffs.length, bytes, row.diff_data.length)) {
+        if (pageFull(diffs.length, bytes, 1, row.diff_data.length)) {
           next = diffs[diffs.length - 1].sequence;
           break;
         }
@@ -400,21 +406,22 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
       for (const row of ctx.db.activeLinksAfter(claims.roomId, cursor.upto, cursor)) {
         const open = batches[batches.length - 1];
         if (row.link_data === null && open?.sequence === row.sequence) {
-          // The batch already on this page: only its hash (quoted, with a comma).
+          // The batch already on this page, counted whole when it was admitted.
           open.hashes.push(row.link_hash);
-          bytes += row.link_hash.length + 3;
         } else {
           const batch = row.link_data === null ? batchAt(ctx, claims.roomId, row.sequence) : null;
-          const json = batch ? JSON.stringify(batch) + row.link_hash : row.link_data!;
-          if (pageFull(items, bytes, json.length)) {
+          // A batch is admitted with all its active hashes (each quoted, with a comma).
+          const count = batch ? ctx.db.countLinksAt(claims.roomId, row.sequence) : 1;
+          const size = batch ? JSON.stringify(batch).length + count * (row.link_hash.length + 3) : row.link_data!.length;
+          if (pageFull(items, bytes, count, size)) {
             next = encodeRenderCursor({ upto: cursor.upto, ...last! });
             break;
           }
-          bytes += json.length;
+          items += count;
+          bytes += size;
           if (batch) batches.push({ sequence: row.sequence, batch, hashes: [row.link_hash] });
-          else links.push(JSON.parse(json) as LinkExpression);
+          else links.push(JSON.parse(row.link_data!) as LinkExpression);
         }
-        items += 1;
         last = { sequence: row.sequence, hash: row.link_hash };
       }
       return reply.send({ links, batches, revision, sequence, upto: cursor.upto, next });

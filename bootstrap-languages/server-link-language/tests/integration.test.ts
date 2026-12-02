@@ -925,19 +925,24 @@ describe("integration: key grants do not wait for catch-up", () => {
     const transport = new RecordingTransport();
     transport.failIf = (url) => url.includes("/sync");
     const { syncStates } = wireClient(server.url, roomId, admin, new MemoryStorage(), transport, ring);
-    let granted!: (grants: Array<{ did: string; versions: number[] }>) => void;
-    const grants = new Promise<Array<{ did: string; versions: number[] }>>((resolve) => { granted = resolve; });
+    // performSync calls onPostSync before it returns, so the grant run exists
+    // once it has returned, or the test fails at once; a failed grant rejects it.
+    let grants: Promise<Array<{ did: string; versions: number[] }>> | undefined;
     syncModule.initSync({
       config,
       getToken: () => auth.getValidToken(),
       emitDiff: () => {},
       emitSyncState: (state) => syncStates.push(state),
       getKeyRing: () => ring,
-      onPostSync: async () => granted(await grantMissingRoomKeys(config, await auth.getValidToken(), ring, admin.did())),
+      onPostSync: async () => {
+        grants = auth.getValidToken().then((token) => grantMissingRoomKeys(config, token, ring, admin.did()));
+        await grants;
+      },
     });
 
     await syncModule.performSync();
     assert.ok(syncStates.includes("LinkLanguageInstalledButNotSynced"), "the catch-up failed");
+    assert.ok(grants, "onPostSync ran after the failed catch-up");
     assert.deepEqual(await grants, [{ did: joiner.did(), versions: [1] }]);
 
     wireClient(server.url, roomId, joiner);

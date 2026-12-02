@@ -20,7 +20,7 @@ for the skeleton this project extends.
 ## Prerequisites
 
 - **[Deno](https://deno.land/)** (v1.32+) — the executor runtime and the build script
-- **[Node.js](https://nodejs.org/)** (v20+) + npm/pnpm — dev dependencies and tests
+- **[Node.js](https://nodejs.org/)** (v22.20+, for brotli in `CompressionStream`) + npm/pnpm — dev dependencies and tests
 - **`@coasys/ad4m-ldk`** cloned at a sibling path (`../ad4m/ad4m-ldk/js/`), or set `AD4M_LDK_ENTRY` to the compiled `lib/index.js`
 
 ## Quick start
@@ -130,7 +130,8 @@ self-hosted HTTP+WebSocket server. One "room" = one AD4M neighbourhood.
 
 Server → client: `diff`, `telepresence-signal`, `telepresence-broadcast`,
 `online-agents`, `peer-joined`, `peer-left`, `status-changed`,
-`keys-granted {versions}` (to the grantee's sockets after a stored grant: the
+`key-needed {did}` (a member signed in without every room key version: the
+language grants it the keys; not presence), `keys-granted {versions}` (to the grantee's sockets after a stored grant: the
 language refreshes its key ring and catches up), `auth-error`.
 Client → server: `telepresence-signal`, `telepresence-broadcast`,
 `set-online-status`.
@@ -253,7 +254,10 @@ summary:
 - **Link confidentiality.** A commit is one batch: `sealBatch` brotli-compresses
   the JSON `{additions, removals}` of whole links (`author`, `timestamp`,
   `proof`, `data`) and seals it once with AES-256-GCM (fresh nonce per
-  batch); `openBatch` reverses it. The server sees only
+  batch); `openBatch` reverses it. Neither handles a batch whose JSON passes
+  `MAX_BATCH_BYTES` (10 MB, the server's request limit): `sealBatch` throws,
+  and `openBatch` stops decompressing there, so a small brotli bomb fails
+  instead of filling the memory. The server sees only
   `{batch: {ciphertext, nonce, key_version}, added, removed}`, the hash lists
   holding each link's `link_hash`, a SHA-256 of its canonical plaintext
   fields, for OR-Set matching. This language reads only batches, so it
@@ -293,7 +297,7 @@ every room, before any key exists. The agent that creates the room (its
 admin: it is the first to sign in) mints key version 1 in its `init()`,
 before its first commit; the commit path rotates too, if `init()` could not,
 and reads the ACL again first only if the read at `init()` failed. Members receive keys from any member
-holding them (grants run on `peer-joined`, at init and after every sync); a
+holding them (grants run on `peer-joined` and `key-needed`, at init and after every sync); a
 member without a key commits nothing until it has one, re-checks `/keys` on
 every commit and on every sync while it holds links it cannot open, and a
 `keys-granted` push re-checks at once. There is no plaintext mode.

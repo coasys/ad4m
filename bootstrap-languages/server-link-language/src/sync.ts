@@ -268,12 +268,17 @@ export function retryHeld(): Promise<PerspectiveDiff> {
             if (!bySequence.has(sequence)) store.releaseHeldBatch(sequence);
         }
         if (!deps().getKeyRing()) return nothing();
-        const additions: LinkExpression[] = [];
-        const removals: LinkExpression[] = [];
+        const opens: Array<[number, store.HeldLink[], PerspectiveDiff | typeof UNOPENABLE]> = [];
         for (const [sequence, held] of bySequence) {
             const batch = store.heldBatch(sequence);
             const opened = batch ? await openWireBatch(sequence, batch) : UNOPENABLE;
-            if (!opened) continue;
+            if (opened) opens.push([sequence, held, opened]);
+        }
+        // No await from here on: a held record is released in the same step as
+        // its op is applied, so the host never persists one without the other.
+        const additions: LinkExpression[] = [];
+        const removals: LinkExpression[] = [];
+        for (const [sequence, held, opened] of opens) {
             // Opened, or never will be: either way its links no longer wait for a key.
             const diff = opened === UNOPENABLE
                 ? nothing()
@@ -615,7 +620,7 @@ export async function performSync(): Promise<PerspectiveDiff> {
     } finally {
         // Grant historical keys to members who joined while the WebSocket
         // was down. Without this, key grants depend entirely on the WS
-        // `peer-joined` event, which may never fire if the WebSocket can't
+        // `peer-joined` and `key-needed` events, which never fire if the WebSocket can't
         // connect (CI, firewalls, transient outages). It runs whether the
         // catch-up succeeded or not: a catch-up that fails here (a page that
         // does not load) does not stop a joiner from getting its keys.

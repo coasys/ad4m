@@ -425,6 +425,69 @@ async fn a_refused_diff_does_not_block_the_diffs_behind_it() {
     assert_eq!(parked_targets(&perspective), vec![REFUSED]);
 }
 
+/// A diff of `REFUSED` and links padded to about `bytes` in all, serialized.
+fn refused_with_padding(bytes: usize) -> PerspectiveDiff {
+    let pad = "p".repeat(1_000);
+    let mut additions = vec![link("did:key:alice", REFUSED)];
+    additions.extend(
+        targets(&format!("pad-{}-", pad), bytes / 1_200)
+            .iter()
+            .map(|t| link("did:key:alice", t)),
+    );
+    PerspectiveDiff {
+        additions,
+        removals: vec![],
+    }
+}
+
+/// A refused diff that the size cap selects alone, because it is above the cap
+/// (it goes in batches) or does not fit with the next one, is parked like any
+/// refused diff: the diffs behind it still reach the language.
+#[tokio::test(start_paused = true)]
+async fn a_refused_diff_selected_alone_does_not_block_the_diffs_behind_it() {
+    for refused_bytes in [MAX_COMMIT_BYTES * 6 / 5, MAX_COMMIT_BYTES * 9 / 10] {
+        let fake = Arc::new(FakeLanguage::default());
+        let perspective = neighbourhood_perspective(&fake).await;
+        let refused = refused_with_padding(refused_bytes);
+        let after = {
+            let mut diff = refused_with_padding(MAX_COMMIT_BYTES / 5);
+            diff.additions[0] = link("did:key:alice", "after");
+            diff
+        };
+        assert_eq!(
+            serde_json::to_string(&refused).unwrap().len() > MAX_COMMIT_BYTES,
+            refused_bytes > MAX_COMMIT_BYTES
+        );
+        enqueue(&perspective, &refused);
+        enqueue(&perspective, &after);
+        let task = start_loop(&perspective);
+
+        let drained = run_until(Duration::from_secs(60), || pending(&perspective) == 0).await;
+        task.abort();
+
+        assert!(
+            drained.is_some(),
+            "{} bytes: {} diffs still pending after {} commit attempts",
+            refused_bytes,
+            pending(&perspective),
+            fake.attempts()
+        );
+        let sent: Vec<String> = after
+            .additions
+            .iter()
+            .map(|l| format!("+{}", l.data.target))
+            .collect();
+        assert_eq!(fake.committed(), sent, "{} bytes", refused_bytes);
+        let parked = parked_targets(&perspective);
+        assert_eq!(parked.first().map(String::as_str), Some(REFUSED));
+        assert_eq!(
+            parked.len(),
+            refused.additions.len(),
+            "the whole refused diff is kept"
+        );
+    }
+}
+
 /// One queued diff above `MAX_COMMIT_BYTES` (a share of thousands of links)
 /// goes in commits of at most the cap, removals first, then additions, each
 /// link once. A batch that fails is the only one sent again: the batches

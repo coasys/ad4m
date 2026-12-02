@@ -1536,6 +1536,41 @@ impl PerspectiveInstance {
         link_language_guard.is_some()
     }
 
+    /// Commit one queued row. A row above the cap goes a batch at a time: the row
+    /// keeps only what is not committed yet, so a failure costs one batch and a
+    /// committed batch is never sent again. A row that fits is cleared once sent.
+    async fn commit_pending_row(
+        link_language: &mut Language,
+        uuid: &str,
+        id: u64,
+        diff: &PerspectiveDiff,
+    ) -> Result<(), AnyError> {
+        let db = crate::db_backend::db_backend();
+        match crate::db::split_off_commit_batch(diff, MAX_COMMIT_BYTES)? {
+            Some((batch, rest)) => {
+                let links = batch.additions.len() + batch.removals.len();
+                link_language.commit(batch).await.map_err(|e| {
+                    e.context(format!("a batch of {} links of pending diff {}", links, id))
+                })?;
+                db.replace_pending_diff(uuid, id, &rest)?;
+                log::debug!(
+                    "✅ 💾 committed {} links of pending diff {}, {} left",
+                    links,
+                    id,
+                    rest.additions.len() + rest.removals.len()
+                );
+            }
+            None => {
+                link_language
+                    .commit(diff.clone())
+                    .await
+                    .map_err(|e| e.context(format!("pending diff {}", id)))?;
+                db.clear_pending_diffs(uuid, vec![id])?;
+            }
+        }
+        Ok(())
+    }
+
     async fn commit_pending_diffs(&self) -> Result<(), AnyError> {
         let uuid = self.uuid.clone();
 
@@ -1555,26 +1590,38 @@ impl PerspectiveInstance {
                 // rest. It holds this lock across its read and commit, and never
                 // waits on this loop.
                 let _sharing = self.share_links_mutex.lock().await;
-                // One queued diff above the cap goes a batch at a time: the row keeps
-                // only what is not committed yet, so a failure costs one batch and a
-                // committed batch is never sent again.
+                // A row the size cap selects alone (one above the cap, or one that
+                // does not fit with the next) is isolated like a batch below: if the
+                // language fails it but takes the next row, it is parked; if it takes
+                // neither, it is down.
                 if let [id] = pending_ids[..] {
-                    if let Some((batch, rest)) =
-                        crate::db::split_off_commit_batch(&pending_diffs, MAX_COMMIT_BYTES)?
+                    if let Err(refusal) =
+                        Self::commit_pending_row(&mut link_language, &uuid, id, &pending_diffs)
+                            .await
                     {
-                        let links = batch.additions.len() + batch.removals.len();
-                        link_language.commit(batch).await.map_err(|e| {
-                            e.context(format!("a batch of {} links of pending diff {}", links, id))
-                        })?;
-                        crate::db_backend::db_backend().replace_pending_diff(&uuid, id, &rest)?;
-                        log::debug!(
-                            "✅ 💾 committed {} links of pending diff {}, {} left",
-                            links,
+                        let (_, ids) =
+                            crate::db_backend::db_backend().get_pending_diffs(&uuid, Some(2))?;
+                        let Some(&next) = ids.iter().find(|&&other| other != id) else {
+                            return Err(refusal);
+                        };
+                        let next_diff = crate::db_backend::db_backend()
+                            .get_pending_diffs_among(&uuid, &[next])?;
+                        if Self::commit_pending_row(&mut link_language, &uuid, next, &next_diff)
+                            .await
+                            .is_err()
+                        {
+                            return Err(refusal);
+                        }
+                        log::error!(
+                            "💾 perspective {}: the link language failed pending diff {} and accepted the one after it; parked it (kept, no longer sent), its links stay local only: {:#}",
+                            uuid,
                             id,
-                            rest.additions.len() + rest.removals.len()
+                            refusal
                         );
-                        return Ok(());
+                        crate::db_backend::db_backend().park_pending_diffs(&uuid, vec![id])?;
                     }
+                    self.set_immediate_commits(IMMEDIATE_COMMITS_COUNT).await;
+                    return Ok(());
                 }
                 log::debug!("💾 committing {} pending diffs...", pending_ids.len());
                 let committed_ids = match link_language.commit(pending_diffs.clone()).await {
@@ -1597,7 +1644,7 @@ impl PerspectiveInstance {
                     // either, since that would reorder it behind newer diffs.
                     // If it takes neither, it is down: keep the batch and back
                     // off.
-                    Err(e) if pending_ids.len() > 1 => {
+                    Err(e) => {
                         let (oldest, oldest_ids) =
                             crate::db_backend::db_backend().get_pending_diffs(&uuid, Some(1))?;
                         match link_language.commit(oldest.clone()).await {
@@ -1631,11 +1678,6 @@ impl PerspectiveInstance {
                                 rest_ids
                             }
                         }
-                    }
-                    // The batch this commit sent: the size cap can make it smaller
-                    // than the queue.
-                    Err(e) => {
-                        return Err(e.context(format!("a batch of {} diffs", pending_ids.len())))
                     }
                 };
                 crate::db_backend::db_backend().clear_pending_diffs(&uuid, committed_ids)?;

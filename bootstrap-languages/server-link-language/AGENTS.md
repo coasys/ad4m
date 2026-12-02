@@ -36,6 +36,9 @@ node --experimental-vm-modules --import tsx --test tests/*.test.ts
 npx tsc --noEmit
 ```
 
+The tests need Node 22.20 or later (`engines` in `package.json`): `sealBatch`
+uses `CompressionStream("brotli")`, which older Node lacks.
+
 `AD4M_LDK_ENTRY` env var overrides the default `../../ad4m-ldk/js/lib/index.js`
 resolution (both in `esbuild.ts` and `tsconfig.json`'s `paths`) — same
 override mechanism as the standalone repo, just a different default target.
@@ -90,7 +93,9 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
 - **A link no key opens yet is held, never dropped.** `openedOrHeld` stores
   the batch under `held-batch/<sequence>` and each hash it names under
   `held/<link_hash>` with its op and that sequence; a later op on the same
-  link replaces it, and a batch no held link names any more is dropped. `retryHeld()` opens what the key ring opens: `setupKeyRing` calls it
+  link replaces it, and a batch no held link names any more is dropped. `retryHeld()` opens what the key ring opens, then releases each held
+  record and applies its op with no `await` between them, so the host never
+  stores one without the other: `setupKeyRing` calls it
   after every successful load, `catchUp` at the end of every cycle (re-reading
   `/keys` first while anything is held). Because nothing is lost the cursor
   may move past held links; there is no recovery re-bootstrap, key-ring-size
@@ -165,7 +170,10 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
 - **A commit is one sealed batch.** `sealBatch` brotli-compresses the JSON
   `{additions, removals}` (the `CompressionStream` the runtime provides:
   Deno's runs at quality 6, Node's in the tests at 11, which is slower),
-  then seals it once with AES-256-GCM under the newest key version. The
+  then seals it once with AES-256-GCM under the newest key version. JSON
+  past `MAX_BATCH_BYTES` (10 MB, the server's request limit) is not sealed,
+  and `openBatch` stops decompressing there, so a brotli bomb from another
+  member fails instead of filling the memory. The
   commit posts `{batch: {ciphertext, nonce, key_version}, added, removed}`:
   the link hashes (`wireLinkHash`) travel in the clear for the server's
   OR-Set, the links do not. Ciphertext and nonce are base64. A batch can

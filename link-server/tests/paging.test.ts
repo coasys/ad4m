@@ -201,6 +201,32 @@ test("a page carries at most MAX_PAGE_ITEMS links or diffs, however small", asyn
   });
 });
 
+test("render counts every hash of a batch against the page budgets before it admits the batch", async () => {
+  await withRoom(async ({ server, roomId, agent, token }) => {
+    const hashes = (n: number) => Array.from({ length: n }, randomLinkHash);
+    const hashCounts = async () =>
+      (await renderAll(server, roomId, token)).map((p) => p.batches.map((b) => b.hashes.length));
+
+    // Two batches of 3,000 hashes each fit MAX_PAGE_ITEMS alone, not together.
+    for (const entry of [makeBatchCommit(hashes(3000)), makeBatchCommit(hashes(3000))]) {
+      commit(server, roomId, agent.did, entry);
+    }
+    assert.deepEqual(await hashCounts(), [[3000], [3000]]);
+
+    // A batch with more hashes than MAX_PAGE_ITEMS goes alone, on a page of its own.
+    commit(server, roomId, agent.did, makeBatchCommit(hashes(MAX_PAGE_ITEMS + 1)));
+    assert.deepEqual(await hashCounts(), [[3000], [3000], [MAX_PAGE_ITEMS + 1]]);
+  });
+
+  await withRoom(async ({ server, roomId, agent, token }) => {
+    // 800 kB of base64 and 4,000 hashes (about 270 kB) pass PAGE_BYTES together, not MAX_PAGE_ITEMS.
+    commit(server, roomId, agent.did, makeBatchCommit([randomLinkHash()], [], 600_000));
+    commit(server, roomId, agent.did, makeBatchCommit(Array.from({ length: 4000 }, randomLinkHash)));
+    const pages = await renderAll(server, roomId, token);
+    assert.deepEqual(pages.map((p) => p.batches.map((b) => b.hashes.length)), [[1], [4000]]);
+  });
+});
+
 test("a paged render stays a snapshot under concurrent writes, and the tail from upto completes it", async () => {
   await withRoom(async ({ server, roomId, agent, token }) => {
     const initial = await makeLinks(agent, 30, "init", 130_000);

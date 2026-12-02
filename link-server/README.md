@@ -286,7 +286,7 @@ GET  /api/logs                  -> text/event-stream; the last 1000 lines, then 
                                      (404 when logging is off, 429 past 8 open streams)
 ```
 
-JSON answers over 1 kB are compressed (br or gzip) when the request sends `Accept-Encoding`, and sent plain when it does not. `/render` and `/sync` always answer one page of about 1 MB of stored JSON and at most 5000 items; the server sizes pages and ignores a `limit` parameter. A diff or batch larger than a page is sent alone in its own page. See the next section.
+JSON answers over 1 kB are compressed (br or gzip) when the request sends `Accept-Encoding`, and sent plain when it does not. `/render` and `/sync` always answer one page of about 1 MB of stored JSON and at most 5000 items; the server sizes pages and ignores a `limit` parameter. A batch counts with all its active hashes, so a diff or batch larger than a page is sent alone in its own page and never split. See the next section.
 
 ### Commits: per link or per batch
 
@@ -295,9 +295,9 @@ The server keeps two commit formats side by side, one per room in practice:
 - **Per link** (rooms made before batches): each `LinkExpression` is encrypted on its own and carries its `link_hash`.
 - **Batch** (rooms made since): one commit is one sealed blob, `batch` = AES-256-GCM over the compressed JSON `{additions, removals}`, plus the link hashes it adds (`added`) and removes (`removed`) in the clear. The server stores the blob once in the diff log at the commit's sequence and an active-set row per added hash with no data. `/render` returns the batches that still hold an active link, each with the hashes of it that are still active; a client applies only those links of the opened batch.
 
-A commit that changes nothing (every added hash already active, every removed hash absent) is not logged and not broadcast; its reply carries the revision and no sequence. A partly new commit logs and broadcasts only what changes: the new links of a per-link commit, or the batch with only its new hashes.
+A commit that changes nothing (every added hash already active or removed by the same commit, every removed hash absent) is not logged and not broadcast; its reply carries the revision and no sequence. A partly new commit logs and broadcasts only what changes: the new links of a per-link commit, or the batch with only its new hashes.
 
-An agent that signs in while it lacks a version of the room's key is announced to the room's online members as `peer-joined`, so a member holding the key grants it even when the joiner never opens a WebSocket.
+An agent that signs in while it lacks a version of the room's key is announced to the room's online members as `key-needed {did}`, so a member holding the key grants it even when the joiner never opens a WebSocket. `key-needed` is not presence: only a WebSocket connection sends `peer-joined`.
 
 ### Paged snapshot, then tail
 
@@ -320,7 +320,7 @@ What a client does:
 
 ### WebSocket messages
 
-Server -> client: `diff`, `telepresence-signal`, `telepresence-broadcast`, `online-agents`, `peer-joined`, `peer-left`, `status-changed`, `keys-granted {versions}` (to the grantee's sockets after a stored grant), `auth-error`.
+Server -> client: `diff`, `telepresence-signal`, `telepresence-broadcast`, `online-agents`, `peer-joined`, `peer-left`, `status-changed`, `key-needed {did}` (a member signed in without every room key version), `keys-granted {versions}` (to the grantee's sockets after a stored grant), `auth-error`.
 Client -> server: `auth { token }` (first message only), `telepresence-signal { toDid, payload }`, `telepresence-broadcast { payload }`, `set-online-status { status }`.
 
 ### Rate limits

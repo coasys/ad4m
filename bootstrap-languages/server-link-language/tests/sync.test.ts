@@ -1042,6 +1042,40 @@ describe("sync: a batch no key opens costs that batch only", () => {
         assert.deepEqual(store.heldBatchSequences(), []);
     });
 
+    it("a held removal is released only together with its application: no await sits between them", async () => {
+        setup(new MockTransport());
+        const stale = makeLink({ source: "stale" });
+        await push(1, { additions: [stale] });
+        keyRing = null;
+        await push(2, { removals: [stale] });
+        await push(3, { additions: [makeLink({ source: "later" })] });
+        assert.deepEqual(store.heldBatchSequences().sort(), [2, 3]);
+
+        // The host persists the store at any await. Each open of a held batch
+        // reads the key ring first: there, a stop must not find the removal
+        // released while the link is still stored.
+        const lost: number[] = [];
+        let reads = 0;
+        syncModule.initSync({
+            config,
+            getToken: async () => "test-token",
+            emitDiff: (diff) => emittedDiffs.push(diff),
+            emitSyncState: (state) => syncStates.push(state),
+            getKeyRing: () => {
+                reads += 1;
+                const held = store.heldLinks().some((h) => h.id === wireLinkHash(stale));
+                if (!held && store.hasLink(stale)) lost.push(reads);
+                return new Map([[1, TEST_KEY]]);
+            },
+        });
+        await syncModule.retryHeld();
+
+        assert.deepEqual(lost, [], "a stop here would lose the removal: its held record is gone, the link is not");
+        assert.equal(store.hasLink(stale), false);
+        assert.ok(emittedDiffs.some((d) => d.removals.some((l) => l.data.source === "stale")));
+        assert.equal(syncModule.hasHeldLinks(), false);
+    });
+
     it("a catch-up page with a batch the key does not open still applies the rest of the page", async () => {
         const transport = new MockTransport();
         setup(transport);

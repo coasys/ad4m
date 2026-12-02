@@ -103,7 +103,7 @@ test("on connect, agent receives an online-agents snapshot; a second connect tri
   });
 });
 
-test("a member that authenticates without the room's keys is announced with peer-joined, once it holds them no more", async () => {
+test("a member that authenticates without the room's keys is announced with key-needed, not as an online peer, and no more once it holds them", async () => {
   await withServer(async (server) => {
     const roomId = randomUUID();
     const admin = await createTestAgent();
@@ -116,7 +116,7 @@ test("a member that authenticates without the room's keys is announced with peer
     const joiner = await createTestAgent();
     await postJson(`${server.url}/rooms/${roomId}/acl`, { action: "add", did: joiner.did }, adminToken);
     await authenticateAgent(server.url, roomId, joiner);
-    assert.deepEqual(await adminMessages.waitForType("peer-joined"), { type: "peer-joined", did: joiner.did });
+    assert.deepEqual(await adminMessages.waitForType("key-needed"), { type: "key-needed", did: joiner.did });
 
     const grant = await postJson(
       `${server.url}/rooms/${roomId}/keys/grant`,
@@ -129,11 +129,13 @@ test("a member that authenticates without the room's keys is announced with peer
     const second = await createTestAgent();
     await postJson(`${server.url}/rooms/${roomId}/acl`, { action: "add", did: second.did }, adminToken);
     await authenticateAgent(server.url, roomId, second);
-    await waitFor(() => adminMessages.messages.some((m) => m.type === "peer-joined" && m.did === second.did));
+    await waitFor(() => adminMessages.messages.some((m) => m.type === "key-needed" && m.did === second.did));
     assert.deepEqual(
-      adminMessages.messages.filter((m) => m.type === "peer-joined").map((m) => m.did),
+      adminMessages.messages.filter((m) => m.type === "key-needed").map((m) => m.did),
       [joiner.did, second.did],
     );
+    // Neither opened a WebSocket, so neither is an online peer.
+    assert.deepEqual(adminMessages.messages.filter((m) => m.type === "peer-joined"), []);
     closeAll(adminWs);
   });
 });
