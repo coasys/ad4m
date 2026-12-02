@@ -16,13 +16,16 @@
 
 use std::fmt;
 
-use ad4m_hash_chain::{canonical_json, decode_proof_value, sha256, Multikey};
+use ad4m_hash_chain::{canonical_json_exact, decode_proof_value, sha256, Multikey};
 use rand_core::{CryptoRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
-use crate::domain::{labelled_bytes, signing_bytes, verify_signed, wipe_value, DomainError};
+use crate::domain::{
+    labelled_bytes, secret_signing_bytes, signing_bytes, verify_secret_signed, verify_signed,
+    DomainError, WipedJson,
+};
 use crate::keys::{is_ed25519_multikey, X25519Secret};
 use crate::link::{
     decode_secret, offer_commit, verify_offer, LinkError, OfferString, SignedBy, SignedOffer,
@@ -277,18 +280,19 @@ pub struct InboxPayload {
 }
 
 /// The bytes a master key signs for a payload:
-/// `signing_bytes("coasys:inbox", {to, body, sentAt, by})`. They hold a master key's secret for
-/// a `Master` body, so they are wiped when dropped.
+/// `signing_bytes("coasys:inbox", {to, body, sentAt, by})`. A `master` body holds a secret, so
+/// the JSON copy made for the text is wiped and the bytes are wiped when they drop
+/// ([`crate::domain::secret_signing_bytes`]).
 pub fn payload_signing_bytes(
     to: &str,
     body: &InboxBody,
     sent_at: u64,
     by: &SignedBy,
 ) -> Result<Zeroizing<Vec<u8>>, InboxError> {
-    let mut value = json!({ "to": to, "body": body, "sentAt": sent_at, "by": by });
-    let bytes = signing_bytes(INBOX_DOMAIN, &value);
-    wipe_value(&mut value);
-    Ok(Zeroizing::new(bytes?))
+    Ok(secret_signing_bytes(
+        INBOX_DOMAIN,
+        WipedJson(json!({ "to": to, "body": body, "sentAt": sent_at, "by": by })),
+    )?)
 }
 
 /// A payload to `to`, signed by `master` at the position `by`.
@@ -323,10 +327,11 @@ pub fn seal<R: CryptoRng + RngCore>(
     payload: &InboxPayload,
     rng: &mut R,
 ) -> Result<String, InboxError> {
-    let mut value = serde_json::to_value(payload).map_err(|e| malformed(e.to_string()))?;
-    let text = canonical_json(&value);
-    wipe_value(&mut value);
-    let text = Zeroizing::new(text.map_err(|e| malformed(e.to_string()))?);
+    // A `master` body holds a secret: the JSON copy and the text are wiped, and the text is
+    // written once at its length, so no shorter copy of it is left in freed memory.
+    let value = WipedJson::of(payload).map_err(|e| malformed(e.to_string()))?;
+    let text =
+        Zeroizing::new(canonical_json_exact(&value.0).map_err(|e| malformed(e.to_string()))?);
     let sealed = seal::seal(to_enc, &seal_info(address), text.as_bytes(), rng)
         .map_err(|_| malformed("the recipient is an X25519 multikey"))?;
     if sealed.len() > MAX_SEALED_BYTES {
@@ -398,10 +403,9 @@ pub fn check_payload(
         return Err(InboxError::Signer);
     }
     let sig = decode_proof_value(&p.sig).ok_or(InboxError::Signature)?;
-    let mut signed = json!({ "to": p.to, "body": p.body, "sentAt": p.sent_at, "by": p.by });
-    let verified = verify_signed(INBOX_DOMAIN, &signed, &master.sign, &sig);
-    wipe_value(&mut signed);
-    if !verified {
+    // A `master` body holds a secret: the copies made to check the signature are wiped.
+    let signed = WipedJson(json!({ "to": p.to, "body": p.body, "sentAt": p.sent_at, "by": p.by }));
+    if !verify_secret_signed(INBOX_DOMAIN, signed, &master.sign, &sig) {
         return Err(InboxError::Signature);
     }
     match &p.body {
