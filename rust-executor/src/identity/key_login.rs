@@ -1859,6 +1859,7 @@ mod tests {
             inbox: Default::default(),
             audiences: Audiences::loopback(LOCAL_PORT),
             store_keys_source: crate::identity::StoreSource::Config,
+            main_identity: Default::default(),
         }
     }
 
@@ -1881,6 +1882,7 @@ mod tests {
                 inbox: Default::default(),
                 audiences: Audiences::loopback(LOCAL_PORT),
                 store_keys_source: crate::identity::StoreSource::Config,
+                main_identity: Default::default(),
             };
             self.store = store;
             self
@@ -1959,6 +1961,7 @@ mod tests {
             audiences: Audiences::loopback(LOCAL_PORT),
             store_keys_source: crate::identity::StoreSource::Config,
             inbox: Default::default(),
+            main_identity: Default::default(),
         };
         let world = World {
             service,
@@ -2869,6 +2872,7 @@ mod tests {
             audiences: Audiences::loopback(LOCAL_PORT),
             store_keys_source: crate::identity::StoreSource::Config,
             inbox: Default::default(),
+            main_identity: Default::default(),
         };
         assert!(
             reloaded.get(&grant_id).is_some(),

@@ -240,6 +240,7 @@ pub fn no_store_keys_cause(store_url: Option<&str>, keys_source: StoreSource) ->
 pub fn init(db_path: &Path, settings: &IdentitySettings) -> Result<(), CacheError> {
     let mut cache = KelCache::open(db_path, settings.store_keys.clone())?;
     cache.set_fork_listener(Box::new(publish_fork));
+    cache.set_change_listener(service::change_listener(|| SERVICE.get().cloned()));
     if let Some(warning) = missing_store_keys_warning(settings) {
         log::warn!("{warning}");
     }
@@ -273,6 +274,7 @@ pub fn init(db_path: &Path, settings: &IdentitySettings) -> Result<(), CacheErro
         challenges: Default::default(),
         inbox: Default::default(),
         audiences,
+        main_identity: Default::default(),
     };
     let service = Arc::new(service);
     if SERVICE.set(service.clone()).is_err() {
