@@ -17,7 +17,7 @@
 //! a device of the log.
 //!
 //! The device's side ([`take_master`]): its custody service opens the key with its own enc key
-//! (`identity.takeMaster`, answered by [`crate::WithEncKey`] from the sealed inbox, or on a
+//! ([`crate::KeyCalls::take_master`], answered by [`crate::WithEncKey`] from the sealed inbox, or on a
 //! phone by `ViaStore` from the store's inbox, both through one `take_from`; the executor
 //! opens nothing), checks it against its own fold of the log, notes the mark it owes
 //! (an intent, before the key exists), keeps it in the vault — under the vault's
@@ -522,7 +522,7 @@ fn retry_entry(key_id: &str) -> DeviceEntry {
 }
 
 /// The device's side, after its own unlock: takes the master key sealed to its enc key
-/// (`identity.takeMaster`, which [`crate::WithEncKey`] answers, or a phone's `ViaStore`; never
+/// ([`crate::KeyCalls::take_master`], which [`crate::WithEncKey`] answers, or a phone's `ViaStore`; never
 /// the executor), checks that it is the current master of the log as this app folds it, puts
 /// its intent on the custody note ([`CustodyNote::MarkOwed`] with the custody epoch read
 /// before it), keeps the key in `vault`, makes the intent a

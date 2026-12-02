@@ -529,9 +529,10 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
                 "the claim is not this executor's device key".into(),
             ));
         }
-        // A desktop's first claim is held until the person here accepts it, and the person here
-        // typed the 12 words. Accepted before the `add`, so the publish that spends the claim
-        // also binds the main agent and records the operator, in one write.
+        // A desktop's first claim and a phone's claim are held until the person here accepts
+        // them, and the person here typed the 12 words. Accepted before the `add`, so the
+        // publish that spends the claim also binds (a desktop binds its main agent and records
+        // the operator in one write).
         if made.needs_accept {
             self.executor.accept_join(&made.offer_id).await?;
         }

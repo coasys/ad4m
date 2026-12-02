@@ -2,7 +2,7 @@
 
 **Joining** makes the main agent's key a device key of a person's identity, after a holder of that identity confirms the executor's claim of its offer. The offer arrives as an offer link, or as a ticket in the pre-join inbox of the executor's **device string**.
 
-**Why:** On an executor with an operator record, the operator names the identity before the first link. A desktop executor can lack that record at its first link, so the person at it accepts the claim before the executor binds.
+**Why:** On an executor with an operator record, the operator names the identity before the first link. A desktop executor can lack that record at its first link, and a phone has none, so the person accepts the claim before the device binds.
 
 **Parent:** [Person identity](README.md)
 
@@ -25,7 +25,7 @@
 8. The holder's side is one `LinkFlow`, under one unlock of the vault. `open` opens an offer that the current master key signs. `scan` refuses a device string that is expired or names another store. Then it opens an offer bound to the string's signing key and puts the offer ticket into that pre-join inbox ([Device inbox](store-data/device-inbox.md)).
 9. `wait_for_claim` checks that the device's co-signature covers the claim, and gives the match code. After the person sees the same code, `confirm` does these steps in order: publish the `add`; write the device's entry in the [Private record](store-data/private-record.md) with `holdsMaster: false`; send the master key, if the person chose it.
 10. The person can choose it only for a `device` offer whose claim says `canKeepMaster` (`may_keep`). If the entry write fails, the send waits on the retry list, and `confirm` tries the entry again. The `add` stays when a later step fails. If the store took the `add` but the holder got no answer, a second `confirm` publishes nothing and runs the later steps.
-11. A device without an executor claims with its own keys ([ViaStore](client-flows/via-store.md)). No operator record applies, and the claim is not held. The claim refuses a key that speaks for an identity (`already-linked`) and an offer for another store (`offer-store`). While its device string is valid, `identity.inbox` claims a ticket that passes the checks and drops a master key that it finds. `identity.joinStatus` takes the identity when the offer is spent and the log lists the key.
+11. A device without an executor claims with its own keys ([ViaStore](client-flows/via-store.md)). No operator record applies, so each of its claims is held (`needsAccept`) until the person on it accepts. The claim refuses a key that speaks for an identity (`already-linked`), an offer for another store (`offer-store`) and a held offer id under another identity (`offer-held`). While its device string is valid, `identity.inbox` claims each ticket that passes the checks and drops a master key that it finds. `identity.acceptJoin` keeps one claim, drops the others and ends the device string. `identity.joinStatus` takes the identity when that claim's offer is spent and the log lists the key. The claims are in memory.
 
 </details>
 
@@ -38,7 +38,7 @@
 - [rust-executor/src/db/identity.rs](../../../../rust-executor/src/db/identity.rs): the `identity_joins` table.
 - [cli/src/identity.rs](../../../../cli/src/identity.rs): `claim`, `link_code`.
 - [ad4m-identity-client/src/flows/link.rs](../../../../ad4m-identity-client/src/flows/link.rs): `LinkFlow`, `Linked`.
-- [ad4m-identity-client/src/store.rs](../../../../ad4m-identity-client/src/store.rs): `ViaStore`'s claim, device string and join status.
+- [ad4m-identity-client/src/store.rs](../../../../ad4m-identity-client/src/store.rs): `ViaStore`'s claim, accept, device string and join status.
 - [docs-src/identity/did-scid-coasys-1.md](../../../../docs-src/identity/did-scid-coasys-1.md): the specification.
 
 </details>

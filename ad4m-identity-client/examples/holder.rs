@@ -57,7 +57,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 
 use ad4m_client::ws_rpc::WsRpcClient;
-use ad4m_identity_client::executor::{ExecutorRpc, RpcError};
+use ad4m_identity_client::executor::{ExecutorRpc, KeyCalls, RpcError};
 use ad4m_identity_client::flows::create::{CreateFlow, CreateScreen};
 use ad4m_identity_client::flows::link::{Claimed, LinkFlow};
 use ad4m_identity_client::flows::master::{
@@ -93,6 +93,13 @@ impl ExecutorRpc for Rpc {
         match self {
             Rpc::Plain(client) => ExecutorRpc::call(client, method, params).await,
             Rpc::Custody(adapted) => adapted.call(method, params).await,
+        }
+    }
+
+    fn keys(&self) -> &dyn KeyCalls {
+        match self {
+            Rpc::Plain(client) => client,
+            Rpc::Custody(adapted) => adapted,
         }
     }
 }

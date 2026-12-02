@@ -33,6 +33,38 @@ pub struct RpcError {
 #[async_trait(?Send)]
 pub trait ExecutorRpc {
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError>;
+
+    /// The calls on this transport whose answer is a secret key. Required, so a transport
+    /// that wraps another says where they go.
+    fn keys(&self) -> &dyn KeyCalls;
+}
+
+/// The calls that answer a secret key. They answer it typed, in a [`Secret`] that wipes it:
+/// a key an app opens or reads itself is never a `String` in a JSON value, which nothing
+/// wipes. The defaults are those of a plain executor connection.
+#[async_trait(?Send)]
+pub trait KeyCalls: ExecutorRpc {
+    /// The oldest current master key sealed to this device; `None` when none waits. No
+    /// executor answers it: [`crate::WithEncKey`] and the phone's `ViaStore` do.
+    async fn take_master(&self) -> Result<Option<TakenMaster>, RpcError> {
+        Err(RpcError {
+            code: 404,
+            message:
+                "not-found: an executor takes no master key; the adapter with the enc key does"
+                    .into(),
+        })
+    }
+
+    /// The record key that `wrapped` seals to this device's enc key. The default is the
+    /// executor's `identity.unwrapRecordKey`, which answers it as JSON over its transport.
+    async fn unwrap_record_key(
+        &self,
+        wrapped: &str,
+    ) -> Result<Secret<[u8; RECORD_KEY_LEN]>, RpcError> {
+        const METHOD: &str = "identity.unwrapRecordKey";
+        let mut value = self.call(METHOD, json!({ "wrapped": wrapped })).await?;
+        take_secret(&mut value, METHOD, "key")
+    }
 }
 
 /// `identity.status`.
@@ -103,8 +135,9 @@ pub struct OfferClaimed {
     pub offer_id: String,
     pub match_code: String,
     pub expires: u64,
-    /// A desktop executor's first claim is held until the person at this computer accepts it
-    /// ([`ViaExecutor::accept_join`]); until then the `add` binds nothing.
+    /// A desktop executor's first claim, and every claim of a phone (`ViaStore`), is held
+    /// until the person on that device accepts it ([`ViaExecutor::accept_join`]); until then
+    /// the `add` binds nothing.
     #[serde(default)]
     pub needs_accept: bool,
 }
@@ -128,8 +161,8 @@ pub struct StoredRecord {
     pub receipt: RecordReceipt,
 }
 
-/// `identity.takeMaster`: a master key sealed to this device's enc key, opened by
-/// [`crate::WithEncKey`] with that key, never by the executor. The secret is wiped when this
+/// A master key sealed to this device's enc key, opened by [`crate::WithEncKey`] (or the
+/// phone's `ViaStore`) with that key, never by the executor. The secret is wiped when this
 /// drops.
 pub struct TakenMaster {
     /// Acknowledge it (`identity.inboxAck`) once the vault keeps the key.
@@ -288,34 +321,11 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
         self.call("identity.inboxPut", params).await
     }
 
-    /// The oldest current master key sealed to this device; `None` when none waits. Only
-    /// [`crate::WithEncKey`] answers it: it reads the sealed inbox (`identity.inboxSealed`, the
-    /// custody channel's call) and opens it with the device's enc key. The executor does not.
+    /// The oldest current master key sealed to this device; `None` when none waits
+    /// ([`KeyCalls::take_master`]). Only [`crate::WithEncKey`] and the phone's `ViaStore`
+    /// answer it: they open the sealed inbox with the device's enc key. The executor does not.
     pub async fn take_master(&self) -> Result<Option<TakenMaster>, RpcError> {
-        const METHOD: &str = "identity.takeMaster";
-        let mut value = self.rpc.call(METHOD, json!({})).await?;
-        if value.is_null() {
-            return Ok(None);
-        }
-        let secret = take_secret(&mut value, METHOD, "secret")?;
-        let field = |name: &str| {
-            value[name].as_str().map(str::to_string).ok_or(RpcError {
-                code: 502,
-                message: format!("{METHOD} answered no {name}"),
-            })
-        };
-        Ok(Some(TakenMaster {
-            message_id: field("messageId")?,
-            did: field("did")?,
-            index: value["index"]
-                .as_u64()
-                .and_then(|i| u32::try_from(i).ok())
-                .ok_or(RpcError {
-                    code: 502,
-                    message: format!("{METHOD} answered no index"),
-                })?,
-            secret,
-        }))
+        self.rpc.keys().take_master().await
     }
 
     /// Acknowledges message `id` of this device's inbox: the store deletes it.
@@ -393,12 +403,20 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
         self.call("identity.claimOffer", params).await
     }
 
-    /// Accepts the held first claim `offer_id` of a desktop executor, the person at this
-    /// computer's call: the `add` that spends it then binds the main agent and records the
-    /// operator.
+    /// Accepts the held claim `offer_id`, the call of the person on the claiming device (a
+    /// desktop's first claim, any claim of a phone): the `add` that spends it then binds the
+    /// device (a desktop binds its main agent and records the operator).
     pub async fn accept_join(&self, offer_id: &str) -> Result<(), RpcError> {
         let _: Value = self
             .call("identity.acceptJoin", json!({ "offerId": offer_id }))
+            .await?;
+        Ok(())
+    }
+
+    /// Forgets the held claim `offer_id`, so it never binds.
+    pub async fn cancel_join(&self, offer_id: &str) -> Result<(), RpcError> {
+        let _: Value = self
+            .call("identity.cancelJoin", json!({ "offerId": offer_id }))
             .await?;
         Ok(())
     }
@@ -410,9 +428,7 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
         &self,
         wrapped: &str,
     ) -> Result<Secret<[u8; RECORD_KEY_LEN]>, RpcError> {
-        const METHOD: &str = "identity.unwrapRecordKey";
-        let mut value = self.rpc.call(METHOD, json!({ "wrapped": wrapped })).await?;
-        take_secret(&mut value, METHOD, "key")
+        self.rpc.keys().unwrap_record_key(wrapped).await
     }
 
     /// The request box since `since` (unix seconds), read with the executor's device key.
@@ -472,11 +488,18 @@ mod ws {
     }
 
     #[async_trait(?Send)]
+    impl KeyCalls for ad4m_client::ws_rpc::WsRpcClient {}
+
+    #[async_trait(?Send)]
     impl ExecutorRpc for ad4m_client::ws_rpc::WsRpcClient {
         async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
             ad4m_client::ws_rpc::WsRpcClient::call::<Value>(self, method, params)
                 .await
                 .map_err(|e| rpc_error(e.to_string()))
+        }
+
+        fn keys(&self) -> &dyn KeyCalls {
+            self
         }
     }
 

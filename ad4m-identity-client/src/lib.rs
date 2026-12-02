@@ -15,7 +15,7 @@
 //!   inbox and the record key here: the executor passes only sealed text.
 //! - `store` (feature `store`): `ViaStore`, the identity store's routes as an
 //!   [`executor::ExecutorRpc`] for a device with no executor (the phone), with its own
-//!   [`EncKey`]; its `identity.takeMaster` runs the same open, check and choice as
+//!   [`EncKey`]; its [`KeyCalls::take_master`] runs the same open, check and choice as
 //!   [`WithEncKey`] (`enc`'s `take_from`).
 //! - [`flows::revoke`]: a `revoke` signed by the current master key, published, with an
 //!   optional `since` for a lost or stolen key; or, with the 12 words, a `rotate` to master *n*+1
@@ -51,7 +51,7 @@ pub mod vault;
 
 pub use ad4m_identity_core::record::VaultId;
 pub use enc::{EncKey, EncOpenError, SealedInboxMessage, SoftEncKey, WithEncKey};
-pub use executor::{ExecutorRpc, RpcError, ViaExecutor};
+pub use executor::{ExecutorRpc, KeyCalls, RpcError, ViaExecutor};
 pub use secret::Secret;
 #[cfg(feature = "store")]
 pub use store::{

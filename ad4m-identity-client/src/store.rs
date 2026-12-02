@@ -12,10 +12,10 @@
 //!   `X-Coasys-Request` header of a signed route, the `X-Coasys-Inbox` header of a pre-join
 //!   read, and a claim's co-signature. The seed stays behind the trait.
 //! - [`EncKey`]: the X25519 key a device string carries as `enc`. It opens inbox messages
-//!   (`identity.inbox`, `identity.takeMaster`, a pre-join ticket's claim) and unwraps the
-//!   record key (`identity.unwrapRecordKey`). [`crate::SoftEncKey`] is the software version. An
-//!   `EncOpenError::Unavailable` (a locked keystore) keeps the message and answers 503; a
-//!   `Sealed` drops it.
+//!   (`identity.inbox`, [`KeyCalls::take_master`], a pre-join ticket's claim) and unwraps the
+//!   record key ([`KeyCalls::unwrap_record_key`]). [`crate::SoftEncKey`] is the software
+//!   version. An `EncOpenError::Unavailable` (a locked keystore) keeps the message and
+//!   answers 503; a `Sealed` drops it.
 //! - `clock` and `random`: a signed request's `expires` and `nonce`, and a device string's
 //!   `r`.
 //! - [`StoreEndpoint`]: the store's base URL (an offer or device string names it) and the
@@ -28,8 +28,13 @@
 //!   the refusal to survive a restart passes a persisting port. Without one, a restart
 //!   starts with no checkpoint.
 //!
-//! `identity` is the SCID this device's key speaks for. A caller reloads it from its own
-//! storage; when it is `None`, the store's key index (`GET /v1/keys/{key}`) discovers it.
+//! `identity` is the SCID this device's key speaks for. Only two things set it: this device
+//! publishing an incept that lists its key (a create), and a claim the person accepted
+//! (`identity.acceptJoin`) once the log lists the key. A caller reads it with
+//! [`ViaStore::identity`], keeps it in its own storage and passes it to [`ViaStore::new`];
+//! with `None`, a log that lists the key binds nothing, since whoever confirms this
+//! device's claim of their offer can put the key into their log. A claim is held in memory: after a restart before the
+//! identity is set, no claim of before binds.
 //!
 //! Every call is one store route, as the executor's backend maps them (`rust-executor`'s
 //! identity module, and the agent language's `store.rs`, which sends the same canonical
@@ -37,23 +42,24 @@
 //!
 //! | `identity.*` | Route |
 //! |---|---|
-//! | `status` | `GET /v1/keys/{deviceKey}`, then `GET /v1/logs/{scid}` for `keyId`, `revoked`, `head` |
+//! | `status` | for the identity above, `GET /v1/logs/{scid}` for `keyId`, `revoked`, `head` |
 //! | `log` | `GET /v1/logs/{scid}` paged from 0 to the head; `from` only trims the answer |
 //! | `keyOwner` | `GET /v1/keys/{key}` (`404` → `null`) |
 //! | `publish` | `POST /v1/logs/{scid}/events` (`409` → head when the log holds the events) |
 //! | `openOffer` | `POST /v1/offers/{scid}` |
 //! | `offers` | `GET /v1/offers/{scid}?wait=` with the caller's `X-Coasys-Request` |
-//! | `claimOffer` | `POST /v1/offers/{scid}/{offerId}/claim`, the claim co-signed by `device` |
-//! | `joinStatus` | `GET /v1/offers/{scid}/{offerId}/state?key=` |
+//! | `claimOffer` | `POST /v1/offers/{scid}/{offerId}/claim`, the claim co-signed by `device`; the claim is held (`needsAccept`) |
+//! | `joinStatus` | `GET /v1/offers/{scid}/{offerId}/state?key=`; `awaiting-accept` until accepted |
+//! | `acceptJoin`, `cancelJoin` | local: the person's answer to a held claim |
 //! | `devices` | folded `GET /v1/logs/{scid}`, the record's names stay in the app |
 //! | `prepareDevice` | local device string; `identity.inbox` reads `/v1/inbox/pre/{a}` |
 //! | `inbox` | `GET /v1/inbox/pre/{a}` (`X-Coasys-Inbox`), `GET /v1/inbox/{scid}/{keyId}` (signed) |
 //! | `inboxAck` | `DELETE /v1/inbox/{scid}/{keyId}/{id}` signed by `device` |
-//! | `takeMaster` | the joined read above; each message opened by `enc`, checked against the log |
+//! | `take_master` ([`KeyCalls`], typed) | the joined read above; each message opened by `enc`, checked against the log |
 //! | `inboxPut` | `PUT /v1/inbox/pre/{a}` / `PUT /v1/inbox/{scid}/{keyId}` with the caller's request |
 //! | `record` | `GET /v1/private/{scid}`: `device`-signed, or the caller's master-signed request |
 //! | `recordPut` | `PUT /v1/private/{scid}` the same way (`404`/`200` → `null`/record) |
-//! | `unwrapRecordKey` | local: `enc` unwraps this device's entry |
+//! | `unwrap_record_key` ([`KeyCalls`], typed) | local: `enc` unwraps this device's entry |
 //! | `requests` | `GET /v1/requests/{scid}?since=` signed by `device` |
 //! | `postRequest` | `POST /v1/requests/{scid}` signed by `device` |
 //! | `deleteRequest` | `DELETE` to the caller request's signed `path` |
@@ -77,7 +83,7 @@ use ad4m_identity_core::inbox::{
     PreInboxAuth,
 };
 use ad4m_identity_core::link::{decode_secret, make_claim, match_code, DeviceString, OfferString};
-use ad4m_identity_core::record::{envelope_signing_bytes, SealedRecord};
+use ad4m_identity_core::record::{envelope_signing_bytes, SealedRecord, RECORD_KEY_LEN};
 use ad4m_identity_core::{
     did_of, is_ed25519_multikey, scid_of, signing_bytes, Event, HeadStatement, KelChain, Op,
     REQUEST_DOMAIN,
@@ -92,8 +98,9 @@ use serde_json::{json, Value};
 use zeroize::Zeroize;
 
 use crate::enc::{take_from, EncKey, EncOpenError, SealedInboxMessage};
-use crate::executor::{ExecutorRpc, RpcError};
+use crate::executor::{ExecutorRpc, KeyCalls, RpcError, TakenMaster};
 use crate::request::REQUEST_TTL_S;
+use crate::secret::Secret;
 use crate::{Clock, Random};
 
 /// `X-Coasys-Request`: base64url(JCS(SignedRequest)), on every signed route.
@@ -150,6 +157,14 @@ fn no_identity() -> RpcError {
     error(
         409,
         "no-identity: this device's key speaks for no identity".to_string(),
+    )
+}
+
+/// A claim or an accept on a device that is a device of `scid` already.
+fn already_linked(scid: &str) -> RpcError {
+    error(
+        409,
+        format!("already-linked: this device's key speaks for an identity already ({scid})"),
     )
 }
 
@@ -456,6 +471,16 @@ struct Prepared {
     expires: u64,
 }
 
+/// A claim this device made. It is held until the person on this device accepts it
+/// (`identity.acceptJoin`): whoever sees the device string can open an offer, deliver its
+/// ticket and confirm the claim, so neither the claim nor a log listing the key says that
+/// the person chose this identity.
+#[derive(Clone)]
+struct Join {
+    scid: String,
+    accepted: bool,
+}
+
 /// This device key's position in its identity's log: `key_id` at the verified `head` a
 /// signed request names (the executor's `device_position` over its cache's trusted seq).
 struct Position {
@@ -486,8 +511,8 @@ pub struct ViaStore {
     can_keep_master: bool,
     /// The SCID this device's key speaks for, once settled.
     identity: RefCell<Option<String>>,
-    /// offer id → scid, of claims this device made (`identity.joinStatus` looks one up).
-    joins: RefCell<BTreeMap<String, String>>,
+    /// offer id → the claim this device made of it. Only an accepted one can bind.
+    joins: RefCell<BTreeMap<String, Join>>,
     /// The pre-join inbox `identity.prepareDevice` opened, until its device string expires.
     prepared: RefCell<Option<Prepared>>,
     /// Per identity, the head this phone last accepted: a store that serves a lower seq,
@@ -498,8 +523,10 @@ pub struct ViaStore {
 }
 
 impl ViaStore {
-    /// The executor of a phone. `identity` is the SCID this device's key speaks for, reloaded
-    /// from the caller's storage; `None` and the key index discovers it.
+    /// The executor of a phone. `identity` is the SCID this device's key speaks for, as the
+    /// caller stored it from [`ViaStore::identity`]; with `None` the phone is a device of
+    /// nothing until it publishes an incept or the person accepts a claim
+    /// (`identity.acceptJoin`). A log that merely lists this device's key binds nothing.
     pub fn new(
         http: Box<dyn HttpClient>,
         device: Box<dyn Signer>,
@@ -799,43 +826,29 @@ impl ViaStore {
         Ok((chain, head))
     }
 
-    /// The SCID this device's key speaks for: `identity`, else the key index's entry for the
-    /// device key (`None` when it sits in no log). The index's answer is a candidate, never
-    /// the binding: its log is admitted here first, and `identity` installs only when that
-    /// log lists this key — the executor's `trusted_listing`. A candidate that fails to
-    /// read, or names a log the key is not in, installs nothing and is never exposed (a
-    /// confirmed-but-revoked binding stays a binding: `position` judges validity).
+    /// The SCID this device's key speaks for: `identity`, else that of the accepted claim,
+    /// once its admitted log lists this key (`None` until then). The store's key index is not
+    /// asked: that a log lists the key does not say that the person chose it. A
+    /// confirmed-but-revoked binding stays a binding: `position` judges validity.
     async fn scid_of_self(&self) -> Result<Option<String>, RpcError> {
         if let Some(scid) = self.identity.borrow().as_ref() {
             return Ok(Some(scid.clone()));
         }
-        let key = self.device.key();
-        let (status, body) = self
-            .send("GET", &format!("/v1/keys/{key}"), None, Auth::None)
-            .await?;
-        match status {
-            200 => {
-                let entry: ad4m_ldk::identity::KeyIndexEntry = serde_json::from_slice(&body)
-                    .map_err(|e| {
-                        bad_reply(format!("the store's key index entry does not parse: {e}"))
-                    })?;
-                let Some(scid) = scid_of(&entry.did).map(str::to_string) else {
-                    return Err(bad_reply(format!(
-                        "the store's key index names {} for this key",
-                        entry.did
-                    )));
-                };
-                let (chain, _head) = self.chain(&scid).await?;
-                if chain.state().device_key_id_of(&self.device.key()).is_none() {
-                    // The index names a log this key is not in: nothing binds.
-                    return Ok(None);
-                }
-                *self.identity.borrow_mut() = Some(scid.clone());
-                Ok(Some(scid))
-            }
-            404 => Ok(None),
-            _ => Err(refused(status, &body)),
+        let accepted = self
+            .joins
+            .borrow()
+            .values()
+            .find(|join| join.accepted)
+            .map(|join| join.scid.clone());
+        let Some(scid) = accepted else {
+            return Ok(None);
+        };
+        let (chain, _head) = self.chain(&scid).await?;
+        if chain.state().device_key_id_of(&self.device.key()).is_none() {
+            return Ok(None);
         }
+        *self.identity.borrow_mut() = Some(scid.clone());
+        Ok(Some(scid))
     }
 
     /// This device key's position in its identity's log: `scid`, `key_id` and the verified
@@ -871,7 +884,7 @@ impl ViaStore {
     }
 
     /// [`ViaStore::position`] as an option: `None` when this device's key speaks for no
-    /// identity, for calls that answer `null` or an empty list then (`takeMaster`, the
+    /// identity, for calls that answer nothing or an empty list then (`take_master`, the
     /// joined `inbox`).
     async fn maybe_position(&self) -> Result<Option<Position>, RpcError> {
         match self.position().await {
@@ -936,8 +949,8 @@ impl ViaStore {
         let _ = self.as_device(position, "DELETE", &path, None).await;
     }
 
-    /// `identity.status`: the keys this device holds, the identity the key index settles,
-    /// and `keyId`, `revoked`, `head` from the folded log.
+    /// `identity.status`: the keys this device holds, the identity it speaks for
+    /// ([`ViaStore::scid_of_self`]), and `keyId`, `revoked`, `head` from the folded log.
     async fn status(&self) -> Result<Value, RpcError> {
         let mut out = json!({
             "did": Value::Null,
@@ -1124,8 +1137,15 @@ impl ViaStore {
                 "bad-head: the confirmed log does not hold the events published",
             ));
         }
-        // The publish bound this key to `scid` when the log lists it; the index settles it on
-        // the next `scid_of_self`.
+        // An incept published from this device that lists its key is the person's own create:
+        // it binds without an accept.
+        let key = self.device.key();
+        if events
+            .iter()
+            .any(|e| matches!(&e.op, Op::Incept { add, .. } if add.iter().any(|d| d.sign == key)))
+        {
+            self.identity.borrow_mut().get_or_insert(scid);
+        }
         serde_json::to_value(head).map_err(|e| internal(e.to_string()))
     }
 
@@ -1194,11 +1214,18 @@ impl ViaStore {
             ));
         }
         if let Some(scid) = self.scid_of_self().await? {
+            return Err(already_linked(&scid));
+        }
+        // `acceptJoin` names a claim by its offer id alone, which the offer's maker chooses.
+        if self
+            .joins
+            .borrow()
+            .get(&offer.offer_id)
+            .is_some_and(|held| held.scid != offer.scid)
+        {
             return Err(error(
                 409,
-                format!(
-                    "already-linked: this device's key speaks for an identity already ({scid})"
-                ),
+                "offer-held: this device holds a claim of another identity under this offer id",
             ));
         }
         let secret = decode_secret(&offer.s)
@@ -1224,27 +1251,31 @@ impl ViaStore {
                 Auth::None,
             )
             .await?;
-        self.joins
+        // A repeat of a claim keeps what the person decided about it.
+        let accepted = self
+            .joins
             .borrow_mut()
-            .insert(offer.offer_id.clone(), offer.scid.clone());
+            .entry(offer.offer_id.clone())
+            .or_insert_with(|| Join {
+                scid: offer.scid.clone(),
+                accepted: false,
+            })
+            .accepted;
         Ok(json!({
             "did": did_of(&offer.scid),
             "offerId": offer.offer_id,
             "matchCode": match_code(&offer.scid, &offer.offer_id, &self.device.key()),
             "kind": receipt["kind"],
             "expires": receipt["expires"],
+            "needsAccept": !accepted,
         }))
     }
 
-    /// `identity.joinStatus`: the offer's `state` for this device's key; on `spent` the log
-    /// lists the key and `identity` settles.
+    /// `identity.joinStatus`: the offer's `state` for this device's key. While the claim is not
+    /// accepted, a `claimed` or `spent` offer answers `awaiting-accept` and nothing binds. On
+    /// `spent` of an accepted one the log lists the key and `identity` settles.
     async fn join_status(&self, params: &Value) -> Result<Value, RpcError> {
-        let offer_id = params["offerId"]
-            .as_str()
-            .ok_or_else(|| bad_request("offerId"))?;
-        let Some(scid) = self.joins.borrow().get(offer_id).cloned() else {
-            return Err(error(404, "not-found: no claim of this device"));
-        };
+        let (offer_id, Join { scid, accepted }) = self.join_of(params)?;
         let progress = self
             .fetch(
                 "GET",
@@ -1256,13 +1287,17 @@ impl ViaStore {
                 Auth::None,
             )
             .await?;
+        let state = match progress["state"].as_str() {
+            Some("claimed" | "spent") if !accepted => json!("awaiting-accept"),
+            _ => progress["state"].clone(),
+        };
         let mut out = json!({
-            "state": progress["state"],
+            "state": state,
             "did": did_of(&scid),
             "keyId": Value::Null,
             "seq": progress["seq"],
         });
-        if progress["state"].as_str() == Some("spent") {
+        if state == "spent" {
             let (chain, _head) = self.chain(&scid).await?;
             if let Some(key_id) = chain.state().device_key_id_of(&self.device.key()) {
                 *self.identity.borrow_mut() = Some(scid.clone());
@@ -1270,6 +1305,54 @@ impl ViaStore {
             }
         }
         Ok(out)
+    }
+
+    /// The claim `params.offerId` names; `404` when this device holds none under it.
+    fn join_of(&self, params: &Value) -> Result<(String, Join), RpcError> {
+        let offer_id = params["offerId"]
+            .as_str()
+            .ok_or_else(|| bad_request("offerId"))?;
+        let join = self
+            .joins
+            .borrow()
+            .get(offer_id)
+            .cloned()
+            .ok_or_else(|| error(404, "not-found: no claim of this device"))?;
+        Ok((offer_id.to_string(), join))
+    }
+
+    /// `identity.acceptJoin`: the person on this device accepts the claim of `offerId`, the one
+    /// call that lets a claim bind. Every other claim is dropped and the pre-join inbox is
+    /// closed. `409 already-linked` once this device is a device of an identity; an earlier
+    /// accept whose offer never spent is replaced.
+    async fn accept_join(&self, params: &Value) -> Result<Value, RpcError> {
+        let (offer_id, join) = self.join_of(params)?;
+        if !join.accepted {
+            if let Some(scid) = self.scid_of_self().await? {
+                return Err(already_linked(&scid));
+            }
+            let accepted = Join {
+                accepted: true,
+                ..join
+            };
+            *self.joins.borrow_mut() = BTreeMap::from([(offer_id, accepted)]);
+            self.prepared.take();
+        }
+        Ok(json!({ "accepted": true }))
+    }
+
+    /// `identity.cancelJoin`: forgets the claim of `offerId`, so it never binds. `409
+    /// already-joined` once it has bound this device.
+    async fn cancel_join(&self, params: &Value) -> Result<Value, RpcError> {
+        let (offer_id, join) = self.join_of(params)?;
+        if join.accepted && self.scid_of_self().await?.as_ref() == Some(&join.scid) {
+            return Err(error(
+                409,
+                "already-joined: this device is a device of the identity already",
+            ));
+        }
+        self.joins.borrow_mut().remove(&offer_id);
+        Ok(json!({ "cancelled": true }))
     }
 
     /// `identity.devices`: the log's device keys as `DeviceView`s; the names stay in the
@@ -1345,8 +1428,9 @@ impl ViaStore {
     }
 
     /// `identity.inbox`: the waiting messages of the pre-join inbox (while a device string is
-    /// live; a ticket that passes its checks is claimed at once, like the executor's
-    /// pre-join read) and of the joined inbox, by `id` and `kind` only.
+    /// live and no claim is accepted; a ticket that passes its checks is claimed at once, like
+    /// the executor's pre-join read, and held for `identity.acceptJoin`) and of the joined
+    /// inbox, by `id` and `kind` only.
     async fn inbox(&self, params: &Value) -> Result<Value, RpcError> {
         let mut entries = Vec::new();
         let prepared = self.prepared.borrow().clone();
@@ -1493,7 +1577,8 @@ impl ViaStore {
         self.ack_pre(pre, &id).await;
         match claimed {
             Ok(claim) => {
-                self.prepared.take();
+                // The inbox stays open: this claim is only held, and a ticket someone else
+                // delivered first must not keep the person's own from arriving.
                 Ok(Some(json!({
                     "id": id,
                     "kind": "offer-ticket",
@@ -1502,6 +1587,7 @@ impl ViaStore {
                     "did": claim["did"],
                     "offerId": claim["offerId"],
                     "matchCode": claim["matchCode"],
+                    "needsAccept": claim["needsAccept"],
                 })))
             }
             // As `take_ticket` on the executor: after a failed claim the message is
@@ -1511,14 +1597,14 @@ impl ViaStore {
         }
     }
 
-    /// `identity.takeMaster`: the oldest waiting master key sealed to this device, opened by
-    /// `enc` and checked against the fresh log ([`take_from`], the same open, check and choice
-    /// as a desktop's [`crate::WithEncKey`]); `null` when none waits. Each message that does
-    /// not open, is stale or fails the check is acknowledged (`DELETE`); a locked keystore
-    /// answers 503 and keeps them all.
-    async fn take_master(&self) -> Result<Value, RpcError> {
+    /// The oldest waiting master key sealed to this device, opened by `enc` and checked
+    /// against the fresh log ([`take_from`], the same open, check and choice as a desktop's
+    /// [`crate::WithEncKey`]); `None` when none waits. Each message that does not open, is
+    /// stale or fails the check is acknowledged (`DELETE`); a locked keystore answers 503 and
+    /// keeps them all.
+    async fn take(&self) -> Result<Option<TakenMaster>, RpcError> {
         let Some(position) = self.maybe_position().await? else {
-            return Ok(Value::Null);
+            return Ok(None);
         };
         let (chain, _head) = self.chain(&position.scid).await?;
         let path = format!("/v1/inbox/{}/{}", position.scid, position.key_id);
@@ -1553,15 +1639,7 @@ impl ViaStore {
         for id in &taken.drop {
             self.drop_joined(&position, id).await;
         }
-        Ok(match taken.master {
-            Some(master) => json!({
-                "messageId": master.message_id,
-                "did": master.did,
-                "index": master.index,
-                "secret": bs58::encode(master.secret.expose()).into_string(),
-            }),
-            None => Value::Null,
-        })
+        Ok(taken.master)
     }
 
     /// `identity.inboxAck`: `DELETE` of message `id` of the joined inbox, signed by `device`;
@@ -1679,23 +1757,17 @@ impl ViaStore {
         }
     }
 
-    /// `identity.unwrapRecordKey`: `enc` unwraps this device's entry of the identity's record
-    /// — local.
-    async fn unwrap_record_key(&self, params: &Value) -> Result<Value, RpcError> {
+    /// `enc` unwraps this device's entry of the identity's record — local.
+    async fn unwrap_key(&self, wrapped: &str) -> Result<Secret<[u8; RECORD_KEY_LEN]>, RpcError> {
         let Some(scid) = self.scid_of_self().await? else {
             return Err(no_identity());
         };
-        let wrapped = params["wrapped"]
-            .as_str()
-            .ok_or_else(|| bad_request("wrapped"))?;
-        let key = self
-            .enc
+        self.enc
             .unwrap_record_key(&scid, wrapped)
             .map_err(|e| match e {
                 EncOpenError::Sealed(e) => error(400, format!("open: {e}")),
                 EncOpenError::Unavailable(_) => unavailable("the wallet is locked"),
-            })?;
-        Ok(json!({ "key": bs58::encode(key.expose()).into_string() }))
+            })
     }
 
     /// `identity.requests`: `GET /v1/requests/{scid}?since=` signed by `device`.
@@ -1810,7 +1882,25 @@ impl Drop for HeldOffer {
 }
 
 #[async_trait(?Send)]
+impl KeyCalls for ViaStore {
+    async fn take_master(&self) -> Result<Option<TakenMaster>, RpcError> {
+        self.take().await
+    }
+
+    async fn unwrap_record_key(
+        &self,
+        wrapped: &str,
+    ) -> Result<Secret<[u8; RECORD_KEY_LEN]>, RpcError> {
+        self.unwrap_key(wrapped).await
+    }
+}
+
+#[async_trait(?Send)]
 impl ExecutorRpc for ViaStore {
+    fn keys(&self) -> &dyn KeyCalls {
+        self
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         match method {
             "identity.status" => self.status().await,
@@ -1821,15 +1911,15 @@ impl ExecutorRpc for ViaStore {
             "identity.offers" => self.offers(&params).await,
             "identity.claimOffer" => self.claim_offer(&params).await,
             "identity.joinStatus" => self.join_status(&params).await,
+            "identity.acceptJoin" => self.accept_join(&params).await,
+            "identity.cancelJoin" => self.cancel_join(&params).await,
             "identity.devices" => self.devices().await,
             "identity.prepareDevice" => self.prepare_device().await,
             "identity.inbox" => self.inbox(&params).await,
             "identity.inboxAck" => self.inbox_ack(&params).await,
-            "identity.takeMaster" => self.take_master().await,
             "identity.inboxPut" => self.inbox_put(&params).await,
             "identity.record" => self.record(&params).await,
             "identity.recordPut" => self.record_put(&params).await,
-            "identity.unwrapRecordKey" => self.unwrap_record_key(&params).await,
             "identity.requests" => self.requests(&params).await,
             "identity.postRequest" => self.post_request(&params).await,
             "identity.deleteRequest" => self.delete_request(&params).await,

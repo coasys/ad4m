@@ -5,8 +5,8 @@
 //! the master key and wraps the record key to it. The executor never holds it. It passes the
 //! joined inbox through as sealed text (`identity.inboxSealed`); this crate opens each message
 //! with the enc key and checks it against its own fold of the log ([`take_from`]). The adapter
-//! keeps the wire shapes of `identity.takeMaster`, `identity.inbox` and
-//! `identity.unwrapRecordKey` for its caller, so every flow runs unchanged over
+//! answers `identity.inbox` for its caller, and the master key and the record key typed
+//! ([`KeyCalls`], never as JSON), so every flow runs unchanged over
 //! `ViaExecutor<WithEncKey<R>>`.
 //!
 //! A phone has no executor: its `ViaStore` (feature `store`) holds its own enc key, reads the
@@ -24,7 +24,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::executor::{ExecutorRpc, IdentityLog, IdentityStatus, RpcError, TakenMaster};
+use crate::executor::{ExecutorRpc, IdentityLog, IdentityStatus, KeyCalls, RpcError, TakenMaster};
 use crate::secret::Secret;
 use crate::Clock;
 
@@ -265,18 +265,17 @@ impl<R: ExecutorRpc> WithEncKey<R> {
         Ok(chain)
     }
 
-    /// The oldest current master key sealed to this device, opened here: the `TakenMaster` JSON
-    /// (`messageId`, `did`, `index`, `secret`) or `null`. Each message that does not open, is
-    /// stale or fails the check is acknowledged; a failed acknowledgement is tried again at the
-    /// next take.
-    async fn take_master(&self) -> Result<Value, RpcError> {
+    /// The oldest current master key sealed to this device, opened here, or `None`. Each
+    /// message that does not open, is stale or fails the check is acknowledged; a failed
+    /// acknowledgement is tried again at the next take.
+    async fn take(&self) -> Result<Option<TakenMaster>, RpcError> {
         let status = self.status().await?;
         let (Some(did), Some(_)) = (status.did, status.key_id) else {
-            return Ok(Value::Null);
+            return Ok(None);
         };
         let messages = self.sealed().await?;
         if messages.is_empty() {
-            return Ok(Value::Null);
+            return Ok(None);
         }
         let chain = self.chain(&did).await?;
         let taken = take_from(
@@ -301,15 +300,7 @@ impl<R: ExecutorRpc> WithEncKey<R> {
                 .call("identity.inboxAck", json!({ "id": id }))
                 .await;
         }
-        Ok(match taken.master {
-            Some(master) => json!({
-                "messageId": master.message_id,
-                "did": master.did,
-                "index": master.index,
-                "secret": bs58::encode(master.secret.expose()).into_string(),
-            }),
-            None => Value::Null,
-        })
+        Ok(taken.master)
     }
 
     /// The joined inbox with each message's kind: `[{id, kind, storedAt, expires}]`, `kind`
@@ -341,15 +332,11 @@ impl<R: ExecutorRpc> WithEncKey<R> {
         Ok(Value::Array(entries))
     }
 
-    /// `{key}`: the record key `params.wrapped` wraps to this device's enc key, base58btc.
-    /// An entry this key does not open goes to the executor: a device linked without keeping
-    /// the master key claimed with its wallet enc key (the adapter names its own only with
-    /// `canKeepMaster`), so the log lists that one and the executor's wallet opens the entry.
-    async fn unwrap_record_key(&self, params: Value) -> Result<Value, RpcError> {
-        let wrapped = params["wrapped"].as_str().ok_or(RpcError {
-            code: 400,
-            message: "identity.unwrapRecordKey takes {wrapped}".into(),
-        })?;
+    /// The record key `wrapped` wraps to this device's enc key. An entry this key does not
+    /// open goes to the executor: a device linked without keeping the master key claimed with
+    /// its wallet enc key (the adapter names its own only with `canKeepMaster`), so the log
+    /// lists that one and the executor's wallet opens the entry.
+    async fn unwrap_key(&self, wrapped: &str) -> Result<Secret<[u8; RECORD_KEY_LEN]>, RpcError> {
         let did = self.status().await?.did.ok_or(RpcError {
             code: 404,
             message: "the executor's device key is in no log".into(),
@@ -359,8 +346,8 @@ impl<R: ExecutorRpc> WithEncKey<R> {
             message: format!("identity.status answered {did}, not a did:scid:coasys:1"),
         })?;
         match self.enc.unwrap_record_key(scid, wrapped) {
-            Ok(key) => Ok(json!({ "key": bs58::encode(key.expose()).into_string() })),
-            Err(EncOpenError::Sealed(_)) => self.rpc.call("identity.unwrapRecordKey", params).await,
+            Ok(key) => Ok(key),
+            Err(EncOpenError::Sealed(_)) => self.rpc.keys().unwrap_record_key(wrapped).await,
             Err(EncOpenError::Unavailable(m)) => Err(unavailable(format!(
                 "the enc key is locked, so the record does not open: {m}"
             ))),
@@ -393,12 +380,30 @@ impl<R: ExecutorRpc> WithEncKey<R> {
 }
 
 #[async_trait(?Send)]
+impl<R: ExecutorRpc> KeyCalls for WithEncKey<R> {
+    async fn take_master(&self) -> Result<Option<TakenMaster>, RpcError> {
+        self.take().await
+    }
+
+    async fn unwrap_record_key(
+        &self,
+        wrapped: &str,
+    ) -> Result<Secret<[u8; RECORD_KEY_LEN]>, RpcError> {
+        self.unwrap_key(wrapped).await
+    }
+}
+
+#[async_trait(?Send)]
 impl<R: ExecutorRpc> ExecutorRpc for WithEncKey<R> {
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         match method {
-            "identity.takeMaster" => self.take_master().await,
             "identity.inbox" => self.inbox().await,
-            "identity.unwrapRecordKey" => self.unwrap_record_key(params).await,
+            // The key calls answer through `keys`; passed on, the executor's would answer
+            // in the adapter's place.
+            "identity.takeMaster" | "identity.unwrapRecordKey" => Err(RpcError {
+                code: 404,
+                message: format!("not-found: {method} has no JSON answer"),
+            }),
             "identity.status" => self.with_enc_answered(method, params, "deviceEnc").await,
             "identity.custodyStatus" => self.with_enc_answered(method, params, "enc").await,
             "identity.claimOffer" if params["canKeepMaster"] == true => {
@@ -407,6 +412,10 @@ impl<R: ExecutorRpc> ExecutorRpc for WithEncKey<R> {
             "identity.prepareDevice" => self.with_enc_sent(method, params).await,
             _ => self.rpc.call(method, params).await,
         }
+    }
+
+    fn keys(&self) -> &dyn KeyCalls {
+        self
     }
 }
 

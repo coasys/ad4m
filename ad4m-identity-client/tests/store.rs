@@ -18,8 +18,8 @@ use ad4m_identity_client::store::{
     MemoryCheckpoints, StoreEndpoint, ViaStore,
 };
 use ad4m_identity_client::{
-    ClientError, EncKey, EncOpenError, ExecutorRpc, MemoryVault, OsRandom, Secret, SoftEncKey,
-    SystemClock, Vault, ViaExecutor,
+    ClientError, EncKey, EncOpenError, ExecutorRpc, MemoryVault, OsRandom, Random, Secret,
+    SoftEncKey, SystemClock, Vault, ViaExecutor,
 };
 use ad4m_identity_core::inbox::{InboxAddress, InboxError, InboxPayload, MASTER_TTL_S};
 use ad4m_identity_core::link::{DeviceString, OfferKind};
@@ -276,6 +276,346 @@ fn scid(did: &str) -> &str {
     ad4m_identity_core::scid_of(did).unwrap()
 }
 
+/// `identity.acceptJoin`: the person on the phone accepts the claim of `offer_id`.
+async fn accept(e: &ViaExecutor<ViaStore>, offer_id: &Value) {
+    e.accept_join(offer_id.as_str().unwrap()).await.unwrap();
+}
+
+/// A device offer of identity `did`, opened by `holder`.
+async fn open_offer<'a>(
+    holder: &'a ViaExecutor<ViaStore>,
+    vault: &'a MemoryVault,
+    did: &str,
+    random: &'a dyn Random,
+) -> LinkFlow<'a, ViaStore> {
+    LinkFlow::open(
+        holder,
+        vault,
+        did,
+        OfferKind::Device,
+        None,
+        STORE_URL,
+        &SystemClock,
+        random,
+    )
+    .await
+    .unwrap()
+}
+
+/// The holder confirms the claim that waits on `flow`: its log lists the claimer's key.
+async fn confirm(flow: &LinkFlow<'_, ViaStore>) {
+    let seen = flow.wait_for_claim().await.unwrap();
+    flow.confirm(&seen, this_phone(), false).await.unwrap();
+}
+
+/// The phone is a device of nothing: no `did` in its status, no binding.
+async fn assert_unbound(e: &ViaExecutor<ViaStore>) {
+    let status = status(e).await;
+    assert!(status["did"].is_null(), "the phone joined: {status}");
+    assert_eq!(e.rpc().identity(), None);
+}
+
+// A claim binds nothing on its own, even once the identity that made the offer lists the
+// phone's key: `joinStatus` and `status` bind it only after `identity.acceptJoin`.
+#[tokio::test]
+async fn a_phone_binds_no_identity_before_the_person_accepts() {
+    let (router, _dir) = store();
+    let holder = phone(&router, 1, None);
+    let holder_vault = MemoryVault::new();
+    let did = create(&holder, &holder_vault, 101).await;
+    let flow = open_offer(&holder, &holder_vault, &did, &OsRandom).await;
+
+    let phone_rpc = phone(&router, 2, None);
+    let claimed = claim(&phone_rpc, &flow.offer_string(), None).await;
+    confirm(&flow).await;
+
+    let join = join_status(&phone_rpc, &claimed["offerId"]).await;
+    assert_eq!(join["state"], json!("awaiting-accept"), "{join}");
+    assert!(join["keyId"].is_null(), "{join}");
+    assert_unbound(&phone_rpc).await;
+    assert!(take_master(&phone_rpc, &MemoryVault::new(), &OsRandom)
+        .await
+        .unwrap()
+        .is_none());
+    assert_unbound(&phone_rpc).await;
+    assert_eq!(claimed["needsAccept"], json!(true), "{claimed}");
+
+    // The accept is what binds.
+    accept(&phone_rpc, &claimed["offerId"]).await;
+    assert_eq!(status(&phone_rpc).await["did"], json!(did));
+    assert_eq!(phone_rpc.rpc().identity().as_deref(), Some(scid(&did)));
+    let join = join_status(&phone_rpc, &claimed["offerId"]).await;
+    assert_eq!(join["state"], json!("spent"), "{join}");
+    assert_eq!(join["keyId"], json!("d2"), "{join}");
+}
+
+// Whoever sees the phone's device string can deliver a ticket first. That claim is only held,
+// and the phone goes on reading its pre-join inbox, so the person's own ticket still arrives
+// and is the one they accept.
+#[tokio::test]
+async fn a_ticket_of_another_identity_delivered_first_does_not_block_the_persons_link() {
+    let (router, _dir) = store();
+    let attacker = phone(&router, 1, None);
+    let attacker_vault = MemoryVault::new();
+    let attacker_did = create(&attacker, &attacker_vault, 102).await;
+    let person = phone(&router, 2, None);
+    let person_vault = MemoryVault::new();
+    let did = create(&person, &person_vault, 103).await;
+
+    let phone_rpc = phone(&router, 3, None);
+    let prepared = phone_rpc
+        .rpc()
+        .call("identity.prepareDevice", json!({}))
+        .await
+        .unwrap();
+    let device = DeviceString::parse(prepared["device"].as_str().unwrap()).unwrap();
+
+    LinkFlow::scan(
+        &attacker,
+        &attacker_vault,
+        &attacker_did,
+        OfferKind::Device,
+        &device,
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    let first = inbox(&phone_rpc).await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["did"], json!(attacker_did));
+    assert_unbound(&phone_rpc).await;
+
+    let flow = LinkFlow::scan(
+        &person,
+        &person_vault,
+        &did,
+        OfferKind::Device,
+        &device,
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    let second = inbox(&phone_rpc).await;
+    assert_eq!(second.len(), 1, "the person's ticket was not read");
+    assert_eq!(second[0]["did"], json!(did));
+    assert_eq!(second[0]["needsAccept"], json!(true), "{second:?}");
+
+    accept(&phone_rpc, &second[0]["offerId"]).await;
+    confirm(&flow).await;
+    let join = join_status(&phone_rpc, &second[0]["offerId"]).await;
+    assert_eq!(join["state"], json!("spent"), "{join}");
+    assert_eq!(status(&phone_rpc).await["did"], json!(did));
+}
+
+// A claim made after an accept replaces nothing: it is held, and the accepted identity stays
+// the only one that can bind, even when the later offer's holder confirms.
+#[tokio::test]
+async fn a_later_claim_does_not_replace_an_accepted_one() {
+    let (router, _dir) = store();
+    let person = phone(&router, 1, None);
+    let person_vault = MemoryVault::new();
+    let did = create(&person, &person_vault, 104).await;
+    let other = phone(&router, 2, None);
+    let other_vault = MemoryVault::new();
+    let other_did = create(&other, &other_vault, 105).await;
+
+    let theirs = open_offer(&person, &person_vault, &did, &OsRandom).await;
+    let later = open_offer(&other, &other_vault, &other_did, &OsRandom).await;
+    let phone_rpc = phone(&router, 3, None);
+    let accepted = claim(&phone_rpc, &theirs.offer_string(), None).await;
+    accept(&phone_rpc, &accepted["offerId"]).await;
+    let pending = claim(&phone_rpc, &later.offer_string(), None).await;
+    assert_eq!(pending["needsAccept"], json!(true), "{pending}");
+
+    confirm(&later).await;
+    let join = join_status(&phone_rpc, &pending["offerId"]).await;
+    assert_eq!(join["state"], json!("awaiting-accept"), "{join}");
+    assert_unbound(&phone_rpc).await;
+    // The accepted claim is still held.
+    let join = join_status(&phone_rpc, &accepted["offerId"]).await;
+    assert_eq!(join["state"], json!("claimed"), "{join}");
+}
+
+// Once the phone is bound, no other claim is accepted and the bound one is not cancelled.
+#[tokio::test]
+async fn a_bound_phone_accepts_no_second_claim_and_cancels_no_join() {
+    let (router, _dir) = store();
+    let person = phone(&router, 1, None);
+    let person_vault = MemoryVault::new();
+    let did = create(&person, &person_vault, 106).await;
+    let other = phone(&router, 2, None);
+    let other_vault = MemoryVault::new();
+    let other_did = create(&other, &other_vault, 107).await;
+
+    let theirs = open_offer(&person, &person_vault, &did, &OsRandom).await;
+    let second = open_offer(&other, &other_vault, &other_did, &OsRandom).await;
+    let phone_rpc = phone(&router, 3, None);
+    let accepted = claim(&phone_rpc, &theirs.offer_string(), None).await;
+    let pending = claim(&phone_rpc, &second.offer_string(), None).await;
+    accept(&phone_rpc, &accepted["offerId"]).await;
+    // The accept dropped the claim the person did not pick.
+    let gone = phone_rpc
+        .rpc()
+        .call(
+            "identity.joinStatus",
+            json!({ "offerId": pending["offerId"] }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(gone.code, 404, "{gone}");
+    let pending = claim(&phone_rpc, &second.offer_string(), None).await;
+    confirm(&theirs).await;
+
+    let refused = phone_rpc
+        .rpc()
+        .call(
+            "identity.acceptJoin",
+            json!({ "offerId": pending["offerId"] }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, 409, "{refused}");
+    assert!(refused.message.starts_with("already-linked"), "{refused}");
+    let refused = phone_rpc
+        .rpc()
+        .call(
+            "identity.cancelJoin",
+            json!({ "offerId": accepted["offerId"] }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, 409, "{refused}");
+    assert!(refused.message.starts_with("already-joined"), "{refused}");
+    assert_eq!(status(&phone_rpc).await["did"], json!(did));
+}
+
+// A cancelled claim never binds: it is forgotten, so a later confirm changes nothing.
+#[tokio::test]
+async fn a_cancelled_claim_never_binds() {
+    let (router, _dir) = store();
+    let holder = phone(&router, 1, None);
+    let holder_vault = MemoryVault::new();
+    let did = create(&holder, &holder_vault, 108).await;
+    let flow = open_offer(&holder, &holder_vault, &did, &OsRandom).await;
+
+    let phone_rpc = phone(&router, 2, None);
+    let claimed = claim(&phone_rpc, &flow.offer_string(), None).await;
+    accept(&phone_rpc, &claimed["offerId"]).await;
+    phone_rpc
+        .cancel_join(claimed["offerId"].as_str().unwrap())
+        .await
+        .unwrap();
+    confirm(&flow).await;
+
+    assert_unbound(&phone_rpc).await;
+    let params = json!({ "offerId": claimed["offerId"] });
+    for method in ["identity.joinStatus", "identity.acceptJoin"] {
+        let refused = phone_rpc
+            .rpc()
+            .call(method, params.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, 404, "{method}: {refused}");
+    }
+}
+
+/// A `Random` that counts: two of them draw the same bytes in the same order, so two offers
+/// opened with them have the same id.
+#[derive(Default)]
+struct CountingRandom(Cell<u8>);
+
+impl Random for CountingRandom {
+    fn fill(&self, bytes: &mut [u8]) {
+        self.0.set(self.0.get().wrapping_add(1));
+        bytes.fill(self.0.get());
+    }
+}
+
+// `acceptJoin` names an offer by its id alone, and the id is whoever opened the offer's to
+// choose: a second identity's offer under a held id is refused, so it never takes the place
+// (or the accept) of the claim held under it.
+#[tokio::test]
+async fn another_identitys_offer_under_a_held_id_is_refused() {
+    let (router, _dir) = store();
+    let person = phone(&router, 1, None);
+    let person_vault = MemoryVault::new();
+    let did = create(&person, &person_vault, 109).await;
+    let other = phone(&router, 2, None);
+    let other_vault = MemoryVault::new();
+    let other_did = create(&other, &other_vault, 110).await;
+
+    let (first_random, second_random) = (CountingRandom::default(), CountingRandom::default());
+    let theirs = open_offer(&person, &person_vault, &did, &first_random).await;
+    let copy = open_offer(&other, &other_vault, &other_did, &second_random).await;
+
+    let phone_rpc = phone(&router, 3, None);
+    let claimed = claim(&phone_rpc, &theirs.offer_string(), None).await;
+    accept(&phone_rpc, &claimed["offerId"]).await;
+    let refused = phone_rpc
+        .rpc()
+        .call(
+            "identity.claimOffer",
+            json!({ "offer": copy.offer_string(), "canKeepMaster": true }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, 409, "{refused}");
+    assert!(refused.message.starts_with("offer-held"), "{refused}");
+
+    confirm(&theirs).await;
+    assert_eq!(status(&phone_rpc).await["did"], json!(did));
+}
+
+// The phone's adapter and its vault are one process: the master key and the record key leave
+// the adapter as `Secret`s only, never as a JSON answer.
+#[tokio::test]
+async fn the_master_and_record_keys_have_no_json_form() {
+    let (router, _dir) = store();
+    let holder = phone(&router, 1, None);
+    let holder_vault = MemoryVault::new();
+    let did = create(&holder, &holder_vault, 111).await;
+    let flow = open_offer(&holder, &holder_vault, &did, &OsRandom).await;
+
+    let phone_rpc = phone(&router, 2, None);
+    let claimed = claim(&phone_rpc, &flow.offer_string(), None).await;
+    accept(&phone_rpc, &claimed["offerId"]).await;
+    let seen = flow.wait_for_claim().await.unwrap();
+    flow.confirm(&seen, this_phone(), true).await.unwrap();
+    join_status(&phone_rpc, &claimed["offerId"]).await;
+
+    let answer = phone_rpc.rpc().call("identity.takeMaster", json!({})).await;
+    assert!(answer.is_err(), "the master key was answered as JSON");
+    let stored = phone_rpc
+        .rpc()
+        .call("identity.record", json!({}))
+        .await
+        .unwrap();
+    let wrapped = &stored["record"]["wrapped"]["d2"];
+    assert!(wrapped.is_string(), "{stored}");
+    let answer = phone_rpc
+        .rpc()
+        .call("identity.unwrapRecordKey", json!({ "wrapped": wrapped }))
+        .await;
+    assert!(answer.is_err(), "the record key was answered as JSON");
+
+    // The typed calls the flows use still carry both.
+    let phone_vault = MemoryVault::new();
+    take_master(&phone_rpc, &phone_vault, &OsRandom)
+        .await
+        .unwrap()
+        .expect("the master key waits");
+    assert_eq!(phone_vault.master_index(scid(&did)).unwrap(), Some(0));
+    let opened = record::read(&phone_rpc, &phone_vault, &did)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(opened.record.devices["d2"].name, "My phone");
+}
+
 // A phone-side claimer joins through a holder's offer: `identity.claimOffer` claims, the
 // holder confirms with "keep the master key", the phone reads it from its joined inbox over
 // the store — the vault gets it, the message is acknowledged, and the record says it holds
@@ -305,6 +645,7 @@ async fn a_phone_claims_an_offer_and_takes_the_master_key_from_its_inbox() {
     let claimed = claim(&phone_rpc, &flow.offer_string(), Some("My phone")).await;
     assert_eq!(claimed["did"].as_str().unwrap(), did);
     assert_eq!(claimed["kind"].as_str().unwrap(), "device");
+    accept(&phone_rpc, &claimed["offerId"]).await;
 
     let seen = flow.wait_for_claim().await.unwrap();
     assert_eq!(seen.match_code, claimed["matchCode"].as_str().unwrap());
@@ -341,11 +682,12 @@ async fn a_phone_claims_an_offer_and_takes_the_master_key_from_its_inbox() {
     assert_eq!(opened.record.devices["d2"].holds_master, HoldsMaster::Yes);
     assert_eq!(opened.record.devices["d2"].master_index, Some(0));
 
-    // `identity.status` settles the identity from the key index: a fresh phone object for
-    // the same key discovers it too.
+    // A new `ViaStore` of the same key is bound by the identity the app stored, never by the
+    // key index: the log lists the key, and that alone binds nothing.
     assert_eq!(status(&phone_rpc).await["did"].as_str().unwrap(), did);
-    let reloaded = phone(&router, 2, None);
+    let reloaded = phone(&router, 2, phone_rpc.rpc().identity());
     assert_eq!(status(&reloaded).await["did"].as_str().unwrap(), did);
+    assert_unbound(&phone(&router, 2, None)).await;
 }
 
 // A holder scans the phone's device string: the ticket lands in the phone's pre-join inbox;
@@ -380,12 +722,14 @@ async fn a_phone_claims_a_ticket_from_its_pre_join_inbox() {
     .await
     .unwrap();
 
-    // The ticket is in the phone's pre-join inbox; `identity.inbox` claims it at once.
+    // The ticket is in the phone's pre-join inbox; `identity.inbox` claims it at once, and
+    // holds the claim for the person.
     let entries = inbox(&phone_rpc).await;
     assert_eq!(entries.len(), 1);
     let seen_ticket = &entries[0];
     assert_eq!(seen_ticket["kind"].as_str().unwrap(), "offer-ticket");
     assert_eq!(seen_ticket["did"].as_str().unwrap(), did);
+    accept(&phone_rpc, &seen_ticket["offerId"]).await;
 
     let claimed = flow.wait_for_claim().await.unwrap();
     assert_eq!(
@@ -430,6 +774,7 @@ async fn a_phone_posts_send_master_and_the_holder_answers() {
     .unwrap();
     let phone_rpc = phone(&router, 4, None);
     let claimed = claim(&phone_rpc, &flow.offer_string(), None).await;
+    accept(&phone_rpc, &claimed["offerId"]).await;
     let seen = flow.wait_for_claim().await.unwrap();
     // No "keep the master key": the phone joins without it.
     flow.confirm(&seen, entry("My phone", DeviceKind::PhoneApp), false)
@@ -513,6 +858,7 @@ async fn a_device_reads_writes_and_merges_the_record() {
     .await
     .unwrap();
     let claimed = claim(&phone_rpc, &flow.offer_string(), None).await;
+    accept(&phone_rpc, &claimed["offerId"]).await;
     let seen = flow.wait_for_claim().await.unwrap();
     flow.confirm(&seen, entry("My phone", DeviceKind::PhoneApp), false)
         .await
@@ -684,6 +1030,7 @@ async fn a_phone_links_another_device_and_revokes_it() {
     .await
     .unwrap();
     let claimed = claim(&phone_rpc, &flow.offer_string(), None).await;
+    accept(&phone_rpc, &claimed["offerId"]).await;
     let seen = flow.wait_for_claim().await.unwrap();
     flow.confirm(&seen, entry("Phone one", DeviceKind::PhoneApp), true)
         .await
@@ -709,6 +1056,7 @@ async fn a_phone_links_another_device_and_revokes_it() {
     .await
     .unwrap();
     let claimed_other = claim(&other, &flow.offer_string(), None).await;
+    accept(&other, &claimed_other["offerId"]).await;
     let seen = flow.wait_for_claim().await.unwrap();
     let linked = flow
         .confirm(&seen, entry("Phone two", DeviceKind::PhoneApp), false)
@@ -877,6 +1225,7 @@ async fn a_keystore_that_cannot_open_keeps_the_master_key_in_the_inbox() {
     let phone_rpc = lockable_phone(&router, 10, lock.clone());
     let phone_vault = MemoryVault::new();
     let claimed = claim(&phone_rpc, &flow.offer_string(), None).await;
+    accept(&phone_rpc, &claimed["offerId"]).await;
     let seen = flow.wait_for_claim().await.unwrap();
     flow.confirm(&seen, entry("My phone", DeviceKind::PhoneApp), true)
         .await
@@ -1024,10 +1373,11 @@ fn phone_over(http: LyingHttp, seed: u8, identity: Option<String>) -> ViaExecuto
     phone_with(http, seed, identity)
 }
 
-/// A phone on `http` keeping its accepted heads in `checkpoints`.
+/// A phone on `http` speaking for `identity`, keeping its accepted heads in `checkpoints`.
 fn phone_over_checkpoints(
     http: impl HttpClient + 'static,
     seed: u8,
+    identity: Option<String>,
     checkpoints: impl LogCheckpoints + 'static,
 ) -> ViaExecutor<ViaStore> {
     let key = SigningKey::from_bytes(&[seed; 32]);
@@ -1043,7 +1393,7 @@ fn phone_over_checkpoints(
                 url: STORE_URL.to_string(),
                 keys: store_keys(),
             },
-            None,
+            identity,
         )
         .with_checkpoints(Box::new(checkpoints)),
     )
@@ -1143,6 +1493,7 @@ async fn a_lower_signed_head_after_a_newer_one_is_refused() {
     .await
     .unwrap();
     let claimed = claim(&other, &flow.offer_string(), None).await;
+    accept(&other, &claimed["offerId"]).await;
     let seen = flow.wait_for_claim().await.unwrap();
     flow.confirm(&seen, entry("Other", DeviceKind::PhoneApp), false)
         .await
@@ -1206,6 +1557,7 @@ async fn identity_log_binds_the_head_to_the_events_and_keeps_the_checkpoint() {
     .await
     .unwrap();
     let claimed = claim(&other, &flow.offer_string(), None).await;
+    accept(&other, &claimed["offerId"]).await;
     let seen = flow.wait_for_claim().await.unwrap();
     flow.confirm(&seen, entry("Other", DeviceKind::PhoneApp), false)
         .await
@@ -1258,37 +1610,34 @@ async fn identity_log_binds_the_head_to_the_events_and_keeps_the_checkpoint() {
 
 /// A `HttpClient` over the router that answers every `GET /v1/keys/{key}` with a chosen
 /// `did` — a key index whose answer does not come from the logs — and that can fail every
-/// log read (`fail_logs`). Review of coasys/ad4m#1673 (Lal P2): the index's answer
-/// installed the binding before any log was read.
-struct LyingIndexHttp<H = RouterHttp> {
-    inner: H,
+/// log read (`fail_logs`).
+struct LyingIndexHttp {
+    inner: RouterHttp,
     /// The `did` every key-index answer names.
-    did: Rc<RefCell<Option<String>>>,
+    did: String,
     /// While set, `GET /v1/logs/…` is a transport error.
     fail_logs: Rc<Cell<bool>>,
 }
 
 #[async_trait(?Send)]
-impl<H: HttpClient> HttpClient for LyingIndexHttp<H> {
+impl HttpClient for LyingIndexHttp {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
         if request.method == "GET" {
             if request.url.starts_with(&format!("{STORE_URL}/v1/keys/")) {
-                if let Some(did) = self.did.borrow().as_ref() {
-                    return Ok(HttpResponse {
-                        status: 200,
-                        headers: Vec::new(),
-                        body: serde_json::to_vec(&json!({
-                            "did": did,
-                            "keyId": "d1",
-                            "added": 0,
-                            "head": {
-                                "scid": "", "seq": 0, "hash": "",
-                                "time": 0, "store": "", "sig": "",
-                            },
-                        }))
-                        .unwrap(),
-                    });
-                }
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: serde_json::to_vec(&json!({
+                        "did": self.did,
+                        "keyId": "d1",
+                        "added": 0,
+                        "head": {
+                            "scid": "", "seq": 0, "hash": "",
+                            "time": 0, "store": "", "sig": "",
+                        },
+                    }))
+                    .unwrap(),
+                });
             }
             if self.fail_logs.get() && request.url.starts_with(&format!("{STORE_URL}/v1/logs/")) {
                 return Err(HttpError("the connection was refused".into()));
@@ -1298,12 +1647,8 @@ impl<H: HttpClient> HttpClient for LyingIndexHttp<H> {
     }
 }
 
-/// Review coasys/ad4m#1673 (Lal P2): `scid_of_self` installed the key index's answer as the
-/// binding before fetching — or validating — the log it names, so a lying index bound this
-/// device's key to a foreign identity: `status` reported it and `claim`/`cosignIncept`
-/// refused on it. The index's answer is a candidate now: the binding stands only when the
-/// admitted log lists the key (as the executor's `trusted_listing`). Fails at 1bf063ca7,
-/// where the index's answer was installed at once.
+/// The key index's answer binds nothing, whether it is false or true: only a stored binding,
+/// a create or an accepted claim does. A claim and a create stay possible.
 #[tokio::test]
 async fn an_index_answer_naming_another_identity_binds_nothing() {
     let (router, _dir) = store();
@@ -1312,60 +1657,38 @@ async fn an_index_answer_naming_another_identity_binds_nothing() {
     let did_a = create(&holder, &holder_vault, 81).await;
 
     // The index answers the other identity for every key.
-    let index_did = Rc::new(RefCell::new(Some(did_a.clone())));
     let fresh = phone_with(
         LyingIndexHttp {
             inner: RouterHttp {
                 router: router.clone(),
             },
-            did: index_did.clone(),
+            did: did_a.clone(),
             fail_logs: Rc::new(Cell::new(false)),
         },
         20,
         None,
     );
-    let before = status(&fresh).await;
-    assert!(
-        before["did"].is_null(),
-        "the key index bound this key to a foreign identity: {before}"
-    );
-    assert_eq!(fresh.rpc().identity(), None);
+    assert_unbound(&fresh).await;
 
     // A claim is still possible (no false `already-linked`): the holder opens an offer,
     // the phone claims it.
-    let flow = LinkFlow::open(
-        &holder,
-        &holder_vault,
-        &did_a,
-        OfferKind::Device,
-        None,
-        STORE_URL,
-        &SystemClock,
-        &OsRandom,
-    )
-    .await
-    .unwrap();
+    let flow = open_offer(&holder, &holder_vault, &did_a, &OsRandom).await;
     let claimed = claim(&fresh, &flow.offer_string(), None).await;
     assert_eq!(claimed["did"].as_str().unwrap(), did_a);
 
-    // And a create: `cosignIncept` and `publish` are not refused.
+    // And a create: `cosignIncept` and `publish` are not refused, and the publish binds.
     let did_new = create(&fresh, &MemoryVault::new(), 82).await;
-
-    // When the index answers truthfully again, the new identity settles.
-    *index_did.borrow_mut() = None;
-    let settled = status(&fresh).await;
-    assert_eq!(settled["did"].as_str().unwrap(), did_new, "{settled}");
     assert_eq!(fresh.rpc().identity().as_deref(), Some(scid(&did_new)));
+    assert_eq!(status(&fresh).await["did"], json!(did_new));
 }
 
 /// Review coasys/ad4m#1673 at b3d9e7002 (Lal): `admitted` bound the signed head's seq and
 /// hash to the folded log, and `check_head` the head's `scid` label to the SCID read, but
 /// nothing compared the folded log's own, self-certifying SCID with the one read. A store
 /// whose signing key is compromised labels a genuine log that lists this device's key with
-/// another SCID (the index names it, the head names it, signed): the phone bound its key to
-/// that SCID. The folded log's SCID must be the one read. Fails at b3d9e7002.
+/// another SCID (the head names it, signed). The folded log's SCID must be the one read.
 #[tokio::test]
-async fn a_genuine_log_relabelled_with_another_scid_binds_nothing() {
+async fn a_genuine_log_relabelled_with_another_scid_is_refused() {
     let (router, _dir) = store();
     // This device's key (seed 1) is in A's log; B's is another identity's.
     let did_a = create(&phone(&router, 1, None), &MemoryVault::new(), 84).await;
@@ -1383,64 +1706,60 @@ async fn a_genuine_log_relabelled_with_another_scid_binds_nothing() {
     ))
     .unwrap();
 
-    let fresh = phone_with(
-        LyingIndexHttp {
-            inner: LyingHttp {
-                inner: RouterHttp {
-                    router: router.clone(),
-                },
-                scid: Rc::new(RefCell::new(scid_b.to_string())),
-                foreign_head: Rc::new(RefCell::new(None)),
-                replay: Rc::new(RefCell::new(Some(serde_json::to_vec(&relabelled).unwrap()))),
+    let fooled = phone_over(
+        LyingHttp {
+            inner: RouterHttp {
+                router: router.clone(),
             },
-            did: Rc::new(RefCell::new(Some(did_b.clone()))),
-            fail_logs: Rc::new(Cell::new(false)),
+            scid: Rc::new(RefCell::new(scid_b.to_string())),
+            foreign_head: Rc::new(RefCell::new(None)),
+            replay: Rc::new(RefCell::new(Some(serde_json::to_vec(&relabelled).unwrap()))),
         },
         1,
-        None,
+        Some(scid_b.to_string()),
     );
-    let answer = fresh.rpc().call("identity.status", json!({})).await;
+    let answer = fooled.rpc().call("identity.status", json!({})).await;
     assert!(
         answer.is_err(),
-        "a relabelled log bound this key to another SCID: {answer:?}"
+        "a relabelled log was read as another SCID's: {answer:?}"
     );
     let message = answer.unwrap_err().message;
     assert!(message.starts_with("bad-log"), "{message}");
-    assert_eq!(
-        fresh.rpc().identity(),
-        None,
-        "a relabelled log installed a binding"
-    );
 }
 
-/// Same review: a candidate whose log the store will not serve installs nothing — no
-/// binding is cached or exposed.
+/// An accepted claim whose log the store will not serve installs nothing — no binding is
+/// cached or exposed.
 #[tokio::test]
-async fn a_candidate_whose_log_fails_to_read_binds_nothing() {
+async fn an_accepted_claim_whose_log_fails_to_read_binds_nothing() {
     let (router, _dir) = store();
     let holder = phone(&router, 1, None);
-    let did_a = create(&holder, &MemoryVault::new(), 83).await;
+    let holder_vault = MemoryVault::new();
+    let did_a = create(&holder, &holder_vault, 83).await;
+    let flow = open_offer(&holder, &holder_vault, &did_a, &OsRandom).await;
 
+    let fail_logs = Rc::new(Cell::new(false));
     let fresh = phone_with(
         LyingIndexHttp {
             inner: RouterHttp {
                 router: router.clone(),
             },
-            did: Rc::new(RefCell::new(Some(did_a))),
-            fail_logs: Rc::new(Cell::new(true)),
+            did: did_a.clone(),
+            fail_logs: fail_logs.clone(),
         },
         21,
         None,
     );
+    let claimed = claim(&fresh, &flow.offer_string(), None).await;
+    accept(&fresh, &claimed["offerId"]).await;
+    confirm(&flow).await;
+
+    fail_logs.set(true);
     let answer = fresh.rpc().call("identity.status", json!({})).await;
-    assert!(
-        answer.is_err(),
-        "the failed candidate was ignored: {answer:?}"
-    );
+    assert!(answer.is_err(), "the failed read was ignored: {answer:?}");
     assert_eq!(
         fresh.rpc().identity(),
         None,
-        "a failed candidate installed a binding"
+        "an unread log installed a binding"
     );
 }
 
@@ -1712,7 +2031,7 @@ async fn a_checkpoint_kept_by_the_port_survives_a_new_via_store() {
     };
     let port = MemoryCheckpoints::default();
     let holder_vault = MemoryVault::new();
-    let holder = phone_over_checkpoints(http(), 1, port.clone());
+    let holder = phone_over_checkpoints(http(), 1, None, port.clone());
     let did = create(&holder, &holder_vault, 95).await;
     let old_page = log_page(&router, scid(&did)).await;
     assert_eq!(
@@ -1735,6 +2054,7 @@ async fn a_checkpoint_kept_by_the_port_survives_a_new_via_store() {
     .await
     .unwrap();
     let claimed = claim(&other, &flow.offer_string(), None).await;
+    accept(&other, &claimed["offerId"]).await;
     let seen = flow.wait_for_claim().await.unwrap();
     flow.confirm(&seen, entry("Other", DeviceKind::PhoneApp), false)
         .await
@@ -1747,7 +2067,8 @@ async fn a_checkpoint_kept_by_the_port_survives_a_new_via_store() {
     // the port's checkpoint still refuses it.
     *lied_about.borrow_mut() = scid(&did).to_string();
     *replay.borrow_mut() = Some(old_page);
-    let restarted = phone_over_checkpoints(http(), 1, port);
+    let stored = Some(scid(&did).to_string());
+    let restarted = phone_over_checkpoints(http(), 1, stored.clone(), port);
     let answer = restarted.rpc().call("identity.status", json!({})).await;
     let message = answer
         .expect_err("the replayed seq-0 page stays refused across a restart")
@@ -1756,7 +2077,7 @@ async fn a_checkpoint_kept_by_the_port_survives_a_new_via_store() {
 
     // A port that kept nothing (the in-memory default after a real restart without
     // persistence) accepts the same page: the refusal lived in the port.
-    let fresh = phone_over_checkpoints(http(), 1, MemoryCheckpoints::default());
+    let fresh = phone_over_checkpoints(http(), 1, stored, MemoryCheckpoints::default());
     let forgotten = status(&fresh).await;
     assert_eq!(forgotten["head"]["seq"], json!(0), "{forgotten}");
 }
@@ -1788,7 +2109,7 @@ async fn a_checkpoint_port_that_fails_closes_the_read() {
     let http = || RouterHttp {
         router: router.clone(),
     };
-    let broken = phone_over_checkpoints(http(), 1, BrokenCheckpoints);
+    let broken = phone_over_checkpoints(http(), 1, None, BrokenCheckpoints);
     let read = broken
         .rpc()
         .call("identity.log", json!({ "did": did, "from": 0 }))
@@ -1806,7 +2127,7 @@ async fn a_checkpoint_port_that_fails_closes_the_read() {
         "{reset:?}"
     );
     // The same phone over a working port reads fine: the failure was the port's.
-    let working = phone_over_checkpoints(http(), 1, MemoryCheckpoints::default());
+    let working = phone_over_checkpoints(http(), 1, None, MemoryCheckpoints::default());
     assert!(working
         .rpc()
         .call("identity.log", json!({ "did": did, "from": 0 }))

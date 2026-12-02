@@ -27,9 +27,9 @@ use ad4m_identity_client::flows::rotate::{rotate, MAX_TRIES};
 use ad4m_identity_client::flows::unlink::{unlink_key, unlink_self};
 use ad4m_identity_client::record::{self, Change};
 use ad4m_identity_client::{
-    ClientError, Clock, CustodyNote, EncKey, ExecutorRpc, MasterUse, MemoryVault, OsRandom,
-    PendingPush, Random, RpcError, SoftEncKey, StageToken, SystemClock, Vault, ViaExecutor,
-    WithEncKey,
+    ClientError, Clock, CustodyNote, EncKey, ExecutorRpc, KeyCalls, MasterUse, MemoryVault,
+    OsRandom, PendingPush, Random, RpcError, SoftEncKey, StageToken, SystemClock, Vault,
+    ViaExecutor, WithEncKey,
 };
 use ad4m_identity_core::build::{self, cosign, Signer};
 use ad4m_identity_core::inbox::{
@@ -421,7 +421,14 @@ impl TestExecutor {
 }
 
 #[async_trait(?Send)]
+impl KeyCalls for TestExecutor {}
+
+#[async_trait(?Send)]
 impl ExecutorRpc for TestExecutor {
+    fn keys(&self) -> &dyn KeyCalls {
+        self
+    }
+
     async fn call(&self, method: &str, p: Value) -> Result<Value, RpcError> {
         let params = p.to_string();
         let answer = self.answer(method, p).await;
@@ -2681,6 +2688,10 @@ struct AlwaysStale<'a>(&'a Adapted);
 
 #[async_trait(?Send)]
 impl ExecutorRpc for AlwaysStale<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.0.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         if method == "identity.recordPut" {
             return Err(RpcError {
@@ -2816,6 +2827,10 @@ async fn a_conditional_write_checks_every_version_it_builds_on() {
     }
     #[async_trait(?Send)]
     impl ExecutorRpc for RenamedFirst<'_> {
+        fn keys(&self) -> &dyn KeyCalls {
+            self.inner.keys()
+        }
+
         async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
             if method == "identity.recordPut" && !self.done.replace(true) {
                 let rename = Change::Rename {
@@ -2868,6 +2883,10 @@ struct HeldAfterPush<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for HeldAfterPush<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         if method == "identity.recordPut" && self.pushed.get() && !self.held.replace(true) {
             while !self.released.get() {
@@ -3722,6 +3741,10 @@ struct Gated<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for Gated<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         if method == "identity.recordPut" && !self.waited.replace(true) {
             self.arrived.set(self.arrived.get() + 1);
@@ -3811,6 +3834,10 @@ struct Yielding<'a>(&'a Adapted);
 
 #[async_trait(?Send)]
 impl ExecutorRpc for Yielding<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.0.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         tokio::task::yield_now().await;
         self.0.call(method, params).await
@@ -4040,6 +4067,10 @@ struct Racing<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for Racing<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let race = (method == "identity.publish" && !self.races.borrow().is_empty())
             .then(|| self.races.borrow_mut().remove(0));
@@ -4595,6 +4626,10 @@ struct RefusingRevoke<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for RefusingRevoke<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         if method == "identity.publish" && self.refuse.get() {
             let first = Event::from_json(&params["events"][0]).unwrap();
@@ -5533,6 +5568,10 @@ struct RefusingPublish<'a>(&'a Adapted);
 
 #[async_trait(?Send)]
 impl ExecutorRpc for RefusingPublish<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.0.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         if method == "identity.publish" {
             return Err(RpcError {
@@ -5600,6 +5639,10 @@ struct CutOffAfterPublish<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for CutOffAfterPublish<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let answer = self.inner.call(method, params).await;
         if method == "identity.publish" {
@@ -5736,6 +5779,10 @@ impl<'a> HeldPublish<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for HeldPublish<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         if method != "identity.publish" {
             return self.inner.call(method, params).await;
@@ -6162,6 +6209,10 @@ struct RefusingClaim<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for RefusingClaim<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         if method == "identity.claimOffer" && self.refuse.get() {
             return Err(RpcError {
@@ -6438,6 +6489,10 @@ struct RefusingDelete<'a>(&'a Adapted);
 
 #[async_trait(?Send)]
 impl ExecutorRpc for RefusingDelete<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.0.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         if method == "identity.deleteRequest" {
             return Err(RpcError {
@@ -6650,6 +6705,10 @@ struct ReadBeforePublish<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for ReadBeforePublish<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         if method == "identity.publish" && self.read.borrow().is_none() {
             let read = refresh_master(
@@ -7001,6 +7060,10 @@ impl<'a> GatedPublishes<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for GatedPublishes<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         if method == "identity.publish" {
             let nth = self.reached.get();
@@ -7285,13 +7348,33 @@ struct InstallDuringTake<'a> {
 }
 
 #[async_trait(?Send)]
-impl ExecutorRpc for InstallDuringTake<'_> {
-    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
-        if method == "identity.takeMaster" && !self.installed.replace(true) {
+impl KeyCalls for InstallDuringTake<'_> {
+    async fn take_master(
+        &self,
+    ) -> Result<Option<ad4m_identity_client::executor::TakenMaster>, RpcError> {
+        if !self.installed.replace(true) {
             self.other_vault
                 .store_master(&self.scid, 1, ad4m_identity_client::Secret::new(self.key))
                 .unwrap();
         }
+        self.inner.keys().take_master().await
+    }
+
+    async fn unwrap_record_key(
+        &self,
+        wrapped: &str,
+    ) -> Result<ad4m_identity_client::Secret<[u8; 32]>, RpcError> {
+        self.inner.keys().unwrap_record_key(wrapped).await
+    }
+}
+
+#[async_trait(?Send)]
+impl ExecutorRpc for InstallDuringTake<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         self.inner.call(method, params).await
     }
 }
@@ -7378,6 +7461,10 @@ struct InstallNewerInStatus<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for InstallNewerInStatus<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         if method == "identity.status" && !self.installed.replace(true) {
             self.other_vault
@@ -7963,6 +8050,10 @@ struct EntryLandsBetween<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for EntryLandsBetween<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         if method == "identity.record" {
             let n = self.reads.get() + 1;
@@ -9217,6 +9308,10 @@ struct RemovalBeforeRecordPut<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for RemovalBeforeRecordPut<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         if method == "identity.recordPut" && !self.done.replace(true) {
             remove_master(
@@ -9425,6 +9520,10 @@ struct RemovalAt<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for RemovalAt<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         if method == self.method && !self.done.replace(true) {
             remove_master(
@@ -9450,6 +9549,10 @@ struct ReattestedBeforePush<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for ReattestedBeforePush<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         if method == "identity.inboxPut" && !self.checked.replace(true) {
             let fake = self.inner.rpc();
@@ -9520,6 +9623,10 @@ struct TakeBeforeRecordRead<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for TakeBeforeRecordRead<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         if method == "identity.inboxPut" {
             self.armed.set(true);
@@ -9611,6 +9718,10 @@ struct DuplicateTakeAndOtherRemoval<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for DuplicateTakeAndOtherRemoval<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let answer = self.inner.call(method, params).await;
         if method == "identity.recordPut" && !self.done.replace(true) {
@@ -9703,6 +9814,10 @@ struct NewerGenerationBeforeAck<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for NewerGenerationBeforeAck<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         if method == "identity.inboxAck" && !self.done.replace(true) {
             let scid = ad4m_identity_core::scid_of(&self.did).unwrap();
@@ -9800,6 +9915,10 @@ struct RemovalInsideRecordWrite<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for RemovalInsideRecordWrite<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         if method == "identity.record" && !self.done.replace(true) {
             remove_master(
@@ -9897,6 +10016,10 @@ struct MarkAfterRemovalWrite<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for MarkAfterRemovalWrite<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let answer = self.inner.call(method, params).await;
         if method == "identity.recordPut" && answer.is_ok() && !self.done.replace(true) {
@@ -10355,6 +10478,10 @@ struct RemovalBeforeHandOver<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for RemovalBeforeHandOver<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         if method == "identity.log" && self.published.get() && !self.done.replace(true) {
             let scid = ad4m_identity_core::scid_of(&self.did).unwrap().to_string();
@@ -10500,6 +10627,10 @@ impl Phased<'_> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for Phased<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         match self.role {
             Removal::First if method == "identity.log" && !self.fired.replace(true) => {
@@ -10842,6 +10973,10 @@ struct TakeAt<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for TakeAt<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         if method == self.method && !self.done.replace(true) {
             let taken = take_master(
@@ -11111,6 +11246,10 @@ struct RemovalAfterPublish<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for RemovalAfterPublish<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let answer = self.inner.call(method, params).await;
         if method == "identity.publish" && answer.is_ok() && !self.done.replace(true) {
@@ -11291,6 +11430,10 @@ impl Nested<'_> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for Nested<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         match method {
             "identity.log" if self.outer && !self.fired.replace(true) => {
@@ -11934,6 +12077,10 @@ impl TakeAroundRecordPut<'_> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for TakeAroundRecordPut<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let put = method == "identity.recordPut";
         if put && !self.after && !self.done.replace(true) {
@@ -12074,6 +12221,10 @@ struct MarkThenRemoveAfterRemovalWrite<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for MarkThenRemoveAfterRemovalWrite<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let answer = self.inner.call(method, params).await;
         if method == "identity.recordPut" && answer.is_ok() && !self.done.replace(true) {
@@ -12211,6 +12362,10 @@ struct StoreAroundRemovalWrite<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for StoreAroundRemovalWrite<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let put = method == "identity.recordPut";
         if put && !self.stored.replace(true) {
@@ -12520,6 +12675,10 @@ impl<'a> Stepped<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for Stepped<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         tokio::task::yield_now().await;
         self.step(method, false).await;
@@ -12824,6 +12983,10 @@ struct EmptiedUnderMarkAgain<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for EmptiedUnderMarkAgain<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let scid = ad4m_identity_core::scid_of(&self.did).unwrap().to_string();
         let put = method == "identity.recordPut";
@@ -12942,6 +13105,10 @@ struct CutAfterWrite<'a> {
 
 #[async_trait(?Send)]
 impl ExecutorRpc for CutAfterWrite<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let answer = self.inner.call(method, params).await;
         if method == "identity.recordPut" && answer.is_ok() {
@@ -13108,6 +13275,10 @@ struct OtherLog<'a, R> {
 
 #[async_trait(?Send)]
 impl<R: ExecutorRpc> ExecutorRpc for OtherLog<'_, R> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
     async fn call(&self, method: &str, mut params: Value) -> Result<Value, RpcError> {
         if method == "identity.log" && params["did"] == json!(self.asked) {
             params["did"] = json!(self.served);
@@ -13211,6 +13382,55 @@ async fn send_master_refuses_a_log_of_another_identity() {
         sent.iter().all(|m| m == "identity.log"),
         "called past the log: {sent:?}"
     );
+}
+
+/// The custody adapter and the vault are one process: the master key and a record key it
+/// opens leave it as `Secret`s only, never as a JSON answer.
+#[tokio::test]
+async fn the_custody_adapter_answers_no_json_form_of_a_key() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 38).await;
+    let d2 = link_app(
+        &a,
+        &vault,
+        &did,
+        &desk,
+        entry("Desk", DeviceKind::DesktopApp),
+        true,
+    )
+    .await;
+    send_master(&a, &vault, &did, &d2, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+
+    let answer = desk.rpc().call("identity.takeMaster", json!({})).await;
+    assert!(answer.is_err(), "the master key was answered as JSON");
+    let stored = desk
+        .fake()
+        .call("identity.record", json!({}))
+        .await
+        .unwrap();
+    let wrapped = &stored["record"]["wrapped"][&d2];
+    assert!(wrapped.is_string(), "{stored}");
+    let answer = desk
+        .rpc()
+        .call("identity.unwrapRecordKey", json!({ "wrapped": wrapped }))
+        .await;
+    assert!(answer.is_err(), "the record key was answered as JSON");
+
+    // The typed calls the flows use still carry both.
+    let desk_vault = MemoryVault::new();
+    take_master(&desk, &desk_vault, &OsRandom)
+        .await
+        .unwrap()
+        .expect("the master key waits");
+    assert!(record::read(&desk, &desk_vault, &did)
+        .await
+        .unwrap()
+        .is_some());
 }
 
 /// A plain executor no longer opens the master key for anyone: `identity.takeMaster` reaches
