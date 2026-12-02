@@ -211,7 +211,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-255 methods: Cap 89, CapAnyPointer 1, Executor 48, Open 9, Operator 39, Owns 64, UserLoginOrOperator 1, UserOrOperator 4. Local only (the operator on this machine): 14.
+255 methods: Cap 92, CapAnyPointer 1, Executor 45, Open 9, Operator 39, Owns 64, UserLoginOrOperator 1, UserOrOperator 4. Local only (the operator on this machine): 14.
 
 | Method | Guard |
 |---|---|
@@ -278,10 +278,10 @@ the guard checked:
 | `ai.updateModel` | `Executor(artificial intelligence:UPDATE)` |
 | `ai.updateTask` | `Owns(Task task.taskId, artificial intelligence:CREATE)` |
 | `bot.createAgent` | `Executor(agent:UPDATE)` |
-| `bot.grant` | `Executor(agent:READ)` |
-| `bot.list` | `Executor(agent:READ)` |
+| `bot.grant` | `Cap(agent:READ)` |
+| `bot.list` | `Cap(agent:READ)` |
 | `bot.log` | `Executor(agent:READ)` |
-| `bot.setGrant` | `Executor(agent:UPDATE)` |
+| `bot.setGrant` | `Cap(agent:UPDATE)` |
 | `expression.create` | `Cap(expression:CREATE)` |
 | `expression.get` | `Cap(expression:READ)` |
 | `expression.getMany` | `Cap(expression:READ)` |
