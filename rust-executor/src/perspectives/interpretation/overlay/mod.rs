@@ -60,11 +60,12 @@ use crate::perspectives::perspective_instance::PerspectiveInstance;
 use crate::types::{AITask, Link};
 use std::collections::BTreeMap;
 
-/// The `(parent id, predicate)` of every mint scope. Only [`Scope::Raw`]
+/// The distinct `(parent id, predicate)` of the mint scopes, first-seen order: a scope named
+/// twice would otherwise write two link expressions for one triple. Only [`Scope::Raw`]
 /// carries an explicit predicate, so any other form is a configuration error
 /// that names its index in `scopes`, never a silent no-op.
 pub(crate) fn mint_scope_parents(scopes: &[Scope]) -> anyhow::Result<Vec<(String, String)>> {
-    scopes
+    let mut parents = scopes
         .iter()
         .enumerate()
         .map(|(index, scope)| match scope {
@@ -85,7 +86,10 @@ pub(crate) fn mint_scope_parents(scopes: &[Scope]) -> anyhow::Result<Vec<(String
                  a containment scope `{{ id }}` names no predicate to write"
             )),
         })
-        .collect()
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut seen = std::collections::HashSet::new();
+    parents.retain(|parent| seen.insert(parent.clone()));
+    Ok(parents)
 }
 
 // ---- shared predicate vocabulary -------------------------------------------
@@ -434,6 +438,32 @@ mod tests {
     use crate::perspectives::perspective_instance::{PerspectiveInstance, SubjectClassOption};
     use crate::types::{AITask, LinkQuery};
     use serde_json::json;
+
+    /// A scope named twice yields one parent: `apply_with_overlay` emits one `AddLinks` per
+    /// returned parent, so a repeat would write two link expressions for one triple. Order is
+    /// first-seen.
+    #[test]
+    fn mint_scope_parents_returns_each_distinct_scope_once_in_first_seen_order() {
+        use super::mint_scope_parents;
+        use crate::perspectives::model_query::types::Scope;
+        let raw = |id: &str, predicate: &str| Scope::Raw {
+            id: id.into(),
+            predicate: predicate.into(),
+        };
+        let parents = mint_scope_parents(&[
+            raw("soa://a", "soa://contains"),
+            raw("soa://a", "soa://contains"),
+            raw("soa://b", "soa://holds"),
+        ])
+        .expect("all Raw");
+        assert_eq!(
+            parents,
+            vec![
+                ("soa://a".to_string(), "soa://contains".to_string()),
+                ("soa://b".to_string(), "soa://holds".to_string()),
+            ]
+        );
+    }
 
     /// The predicate a provenance snapshot uses for a real predicate.
     fn inferred_pred(real: &str) -> String {

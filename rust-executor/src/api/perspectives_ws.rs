@@ -1585,6 +1585,9 @@ async fn add_auto_processor_handler(
     if body.max_wait_ms.is_some_and(|w| w < 0) {
         return Err(WsRpcError::bad_request("`maxWaitMs` must be >= 0 when set"));
     }
+    // A scope that is not `Raw` would fail the pass every time it runs: refuse it before the write.
+    crate::perspectives::interpretation::mint_scope_parents(&body.mint_scopes)
+        .map_err(|e| WsRpcError::bad_request(format!("addAutoProcessor: {e:#}")))?;
 
     let mut perspective = guarded_perspective(&params).await?;
     let agent_context = ctx.acts_as();

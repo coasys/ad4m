@@ -118,3 +118,43 @@ async fn a_non_raw_scope_is_refused_before_the_model_runs() {
         "no link is written when a scope is refused"
     );
 }
+
+/// `addAutoProcessor` refuses a scope that is not `Raw` with 400 naming its index, and stores
+/// no processor.
+#[tokio::test]
+async fn add_auto_processor_refuses_a_non_raw_scope_and_stores_nothing() {
+    let p = registered_perspective(&[("Task", TASK_SDNA)]).await;
+    let (code, message) = {
+        let err = build_handler_map()
+            .dispatch(
+                "perspective.addAutoProcessor",
+                json!({
+                    "uuid": p.0,
+                    "processorId": "proc",
+                    "sourceScopeQuery": "SELECT * {}",
+                    "interpretationClasses": ["Task"],
+                    "debounceMs": 0,
+                    "batchMax": 1,
+                    "claimTtlMs": 1000,
+                    "mintScopes": [
+                        { "id": "soa://project/42", "predicate": "soa://contains" },
+                        { "model": "Project", "id": "soa://project/43" },
+                    ],
+                }),
+                admin_ctx(),
+            )
+            .await
+            .expect_err("a Model scope is refused");
+        (err.code, err.message)
+    };
+    assert_eq!(code, 400, "{message}");
+    assert!(
+        message.contains("mintScopes[1] must be a `Raw` scope"),
+        "the error names the index: {message}"
+    );
+    let perspective = crate::perspectives::get_perspective(&p.0).expect("perspective");
+    let stored = crate::perspectives::auto_processor::config::load_processors(&perspective)
+        .await
+        .expect("load_processors");
+    assert!(stored.is_empty(), "no processor is stored: {stored:?}");
+}
