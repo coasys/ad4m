@@ -10,7 +10,8 @@ pub fn signing_key_name() -> String {
 }
 
 /// The executor's DID: the `did:key` of its token signing key, the `iss` of every token it
-/// issues, and the audience a key statement names.
+/// issues, and the `executor` a key statement names (its `audience` is the origin the client
+/// dialed).
 pub fn issuer_did() -> Result<String, AnyError> {
     let backend = wallet_backend();
     let name = signing_key_name();

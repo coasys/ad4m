@@ -3,6 +3,9 @@ import { Perspective, PerspectiveExpression } from "../perspectives/Perspective"
 import { RuntimeInfo, SentMessage, NotificationInput, NotificationUpdate, Notification, ImportResult, UserStatistics } from "./RuntimeTypes"
 import type { HostRate, LogFilter, LogTail, RuntimeConfig, RuntimeImportPerspectiveResult, SetConfigResult, StorageStatus, StorageUnlockResult, UnytVersionInfo } from "../generated/api"
 import { LanguageMeta } from "../language/LanguageMeta"
+import type { SfuStatus } from "../generated/api/SfuStatus"
+import type { Live } from "../mirror/Mirror"
+import { sfuStatusEntry } from "./sfuStatus"
 
 export class RuntimeClient {
     #apiClient: ApiClient
@@ -25,6 +28,16 @@ export class RuntimeClient {
      *  operator on the executor's machine can call it. */
     async unlockStorage(secret: string): Promise<StorageUnlockResult> {
         return this.#apiClient.call('storage.unlock', { secret })
+    }
+
+    /**
+     * Whether this executor can relay media to remote participants: `public`, behind NAT
+     * (`nat`) or `unknown`. Fixed for an executor process, so one value is kept per client
+     * and read again after a reconnect; an answer sent before a reconnect is not kept, and
+     * the reader gets the value read after it. A failure (the SFU is not running yet) is not kept: the next read asks again.
+     */
+    sfuStatus(): Live<SfuStatus> {
+        return sfuStatusEntry(this.#apiClient)
     }
 
     async tlsDomain(): Promise<string | null> {

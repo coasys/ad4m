@@ -173,9 +173,8 @@ export class Ad4mClient {
         this.#apiClient.setToken(token)
     }
 
-    /** Close all event connections and clear in-memory caches */
+    /** Close all event connections. The client's mirror goes with the client. */
     close(): void {
-        this.#agentClient.clearByDidCache()
         this.#apiClient.closeAll()
     }
 }
