@@ -4991,38 +4991,79 @@ mod tests {
         no_operator();
     }
 
-    // A renewal on another thread between the grace decision and the end must not leave a
-    // renewed token for an ended grant: the decision and the end hold the lock the renewal
-    // publishes under, so the renewal is refused or the decision sees it.
+    // A renewal that reaches its publish while the outage end holds the lock waits for the
+    // decision and the end, then is refused: it never publishes a token for the grant the end
+    // judged on its old check. Without the lock the renewal publishes during the end's wait,
+    // the decision sees the fresh check, and the grant stays.
     #[tokio::test(start_paused = true)]
-    async fn a_renewal_racing_the_outage_end_is_refused_not_published_on_an_ended_grant() {
+    async fn a_renewal_that_publishes_while_the_outage_end_holds_the_lock_is_refused() {
+        use std::sync::mpsc::channel;
         let mut world = world(242).await;
         world.operate();
         let (_bound, grant, entered, release) =
             grant_the_fallback_waits_on(&mut world, now() - STORE_OUTAGE_GRACE - 10).await;
-        let renewal = Arc::new(std::sync::Mutex::new(None));
-        *grants::BEFORE_GRANT_END.lock().unwrap() = Some(Box::new({
-            let (grant, renewal) = (grant.clone(), renewal.clone());
-            move || {
-                let id = grant.id.clone();
-                let result =
-                    std::thread::spawn(move || Grants::global().renew(&id, now() + 7200, 1, now()))
-                        .join()
-                        .unwrap();
-                *renewal.lock().unwrap() = Some(result.map(|_| ()));
-            }
-        }));
         let service = Arc::new(world.service);
         let recheck = tokio::spawn(async move {
             recheck_key_grants(&service, now(), &RecheckAttempts::default()).await
         });
         entered_store(&entered).await;
+        // The renewal writes the table, then waits at its publish until the end holds the lock.
+        let (parked_tx, parked) = channel();
+        let (go_tx, go) = channel::<()>();
+        *grants::BEFORE_RENEW_PUBLISH.lock().unwrap() = Some((
+            grant.id.clone(),
+            Box::new(move || {
+                parked_tx.send(()).unwrap();
+                go.recv().unwrap();
+            }),
+        ));
+        let id = grant.id.clone();
+        let renewal =
+            std::thread::spawn(move || Grants::global().renew(&id, now() + 7200, 1, now()));
+        parked.recv().unwrap();
+        *grants::UNDER_GRANT_END_LOCK.lock().unwrap() = Some((
+            grant.id.clone(),
+            Box::new(move || {
+                go_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+            }),
+        ));
         release.notify_one();
         recheck.await.unwrap();
-        let renewal = renewal.lock().unwrap().take().expect("the hook ran");
+        let renewal = renewal.join().unwrap();
         assert!(
-            renewal.is_err() && grant.is_ended(),
-            "a renewal that raced the end was published on an ended grant: {renewal:?}"
+            matches!(renewal, Err(grants::GrantError::NotFound)) && grant.is_ended(),
+            "a renewal that tried to publish under the end's lock was published: {:?}",
+            renewal.map(|_| ())
+        );
+        end_leftover_key_grants();
+        no_operator();
+    }
+
+    // The grace is judged at the decision, under the end's lock: time that passes before it,
+    // such as a wait for that lock, counts. A grace that runs out then ends the grant.
+    // Real time: the paused clock does not move while a thread waits.
+    #[tokio::test]
+    async fn an_outage_grace_that_ends_before_the_decision_under_the_lock_ends_the_grant() {
+        let mut world = world(243).await;
+        world.operate();
+        let start = now();
+        let (_bound, grant, entered, release) =
+            grant_the_fallback_waits_on(&mut world, start - STORE_OUTAGE_GRACE + 1).await;
+        *grants::UNDER_GRANT_END_LOCK.lock().unwrap() = Some((
+            grant.id.clone(),
+            Box::new(|| std::thread::sleep(Duration::from_millis(1100))),
+        ));
+        let service = Arc::new(world.service);
+        let recheck = tokio::spawn(async move {
+            recheck_key_grants(&service, start, &RecheckAttempts::default()).await
+        });
+        entered_store(&entered).await;
+        release.notify_one();
+        recheck.await.unwrap();
+        assert!(
+            grant.is_ended(),
+            "the grace ran out before the decision under the lock"
         );
         end_leftover_key_grants();
         no_operator();
