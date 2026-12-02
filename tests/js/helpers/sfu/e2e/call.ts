@@ -142,14 +142,16 @@ export class Call {
   async eventually(check: Check, timeoutMs: number, label: string): Promise<number> {
     const started = Date.now();
     let problems: string[] = [];
+    let last: Map<string, Snapshot>;
     for (;;) {
-      problems = check(await this.snapshots(), false);
+      last = await this.snapshots();
+      problems = check(last, false);
       if (problems.length === 0) return Date.now() - started;
       if (Date.now() - started > timeoutMs) break;
       await new Promise((r) => setTimeout(r, 500));
     }
     const shown = problems.slice(0, 12).join("; ") + (problems.length > 12 ? `; … ${problems.length - 12} more` : "");
-    throw new Error(`${label}: not true within ${timeoutMs} ms — ${shown}; ${connectionState(await this.snapshots().catch(() => new Map()))}`);
+    throw new Error(`${label}: not true within ${timeoutMs} ms — ${shown}; ${connectionState(last)}`);
   }
 
   /**

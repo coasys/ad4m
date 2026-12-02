@@ -42,7 +42,8 @@ chmod +x "$TMP/bin/df"
 # A fresh home and workdir. $1 = age of the artifacts: old or new.
 setup() {
     rm -rf "$TMP/home" "$TMP/work"
-    export HOME="$TMP/home" FAKE_WORKDIR="$TMP/work"
+    # XDG_CACHE_HOME too: the step reads its cache from there when it is set.
+    export HOME="$TMP/home" FAKE_WORKDIR="$TMP/work" XDG_CACHE_HOME="$TMP/home/.cache"
     mkdir -p "$HOME/.cache/ad4m-ci/coasys-spaces/artifacts" "$HOME/.cache/ad4m-ci/coasys-spaces/we" \
         "$HOME/.local/state/ad4m-ci" "$TMP/work/target"
     echo x > "$HOME/.cache/ad4m-ci/coasys-spaces/artifacts/shot.png"

@@ -43,7 +43,10 @@ apt_get() {
   start=$(date +%s)
   while :; do
     left=$((budget - ($(date +%s) - start)))
-    ((left > 0)) || left=0
+    if ((left <= 0)); then
+      echo "apt stayed busy for ${budget} s (another job on this host): giving up" >&2
+      return 1
+    fi
     if out=$(sudo apt-get -o DPkg::Lock::Timeout="$left" "$@" 2>&1 | tee /dev/stderr); then return 0; fi
     # Only a held lock: "Unable to lock directory" also follows a lock file apt cannot open.
     grep -q 'Could not get lock' <<<"$out" || return 1

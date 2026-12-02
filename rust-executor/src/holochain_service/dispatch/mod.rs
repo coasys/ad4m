@@ -493,6 +493,10 @@ impl RequestDispatch for ConductorDispatch {
                 }
             }
             HolochainServiceRequest::PackDna(path, response_tx) => {
+                // A caller that stopped waiting (the extension's 90 s) gets no late pack.
+                if response_tx.is_closed() {
+                    return;
+                }
                 match timeout(BUNDLE_TIMEOUT, HolochainService::pack_dna(path))
                     .await
                     .map_err(|_| anyhow!("Timeout error; PackDna"))
@@ -506,6 +510,10 @@ impl RequestDispatch for ConductorDispatch {
                 }
             }
             HolochainServiceRequest::UnPackDna(path, response_tx) => {
+                // A caller that stopped waiting (the extension's 90 s) gets no late pack.
+                if response_tx.is_closed() {
+                    return;
+                }
                 match timeout(BUNDLE_TIMEOUT, HolochainService::unpack_dna(path))
                     .await
                     .map_err(|_| anyhow!("Timeout error; UnpackDna"))
@@ -519,6 +527,10 @@ impl RequestDispatch for ConductorDispatch {
                 }
             }
             HolochainServiceRequest::PackHapp(path, response_tx) => {
+                // A caller that stopped waiting (the extension's 90 s) gets no late pack.
+                if response_tx.is_closed() {
+                    return;
+                }
                 match timeout(BUNDLE_TIMEOUT, HolochainService::pack_happ(path))
                     .await
                     .map_err(|_| anyhow!("Timeout error; PackHapp"))
@@ -532,6 +544,10 @@ impl RequestDispatch for ConductorDispatch {
                 }
             }
             HolochainServiceRequest::UnPackHapp(path, response_tx) => {
+                // A caller that stopped waiting (the extension's 90 s) gets no late pack.
+                if response_tx.is_closed() {
+                    return;
+                }
                 match timeout(BUNDLE_TIMEOUT, HolochainService::unpack_happ(path))
                     .await
                     .map_err(|_| anyhow!("Timeout error; UnPackHapp"))

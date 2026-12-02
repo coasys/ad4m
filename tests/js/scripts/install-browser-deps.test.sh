@@ -73,8 +73,18 @@ test_gives_up_when_the_budget_is_spent() {
   [ "$timeouts" = "500 300 100 " ] || fail "lock timeouts were '$timeouts', not '500 300 100 '"
 }
 
+# A 500 s budget runs out during the wait after the second try (checked at 400 s, next try at
+# 500 s): no third try starts with nothing left.
+test_starts_no_try_once_the_budget_ran_out() {
+  out="$(FAKE_APT_BUSY=1000 FAKE_CLOCK_STEP=100 APT_LOCK_BUDGET_S=500 run 2>&1)" && fail "a lock that never freed passed"
+  grep -q "apt stayed busy for 500 s" <<<"$out" || fail "did not say it gave up: $out"
+  local timeouts
+  timeouts="$(grep -o 'Lock::Timeout=[0-9]*' "$TMP/apt.log" | cut -d= -f2 | tr '\n' ' ')"
+  [ "$timeouts" = "400 200 " ] || fail "lock timeouts were '$timeouts', not '400 200 '"
+}
+
 for t in test_waits_while_apt_is_busy test_another_error_fails_at_once test_a_lock_file_that_cannot_open_fails_at_once \
-  test_gives_up_when_the_budget_is_spent; do
+  test_gives_up_when_the_budget_is_spent test_starts_no_try_once_the_budget_ran_out; do
   echo "$t"
   setup
   "$t"

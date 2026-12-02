@@ -42,7 +42,10 @@ jobs:
               -H "Circle-Token: $CIRCLECI_TOKEN" -H 'content-type: application/json' \
               -d "$body")" || code=000
             case "$code" in
-              2??) echo "Started: $(cat response.json)"; exit 0 ;;
+              # 201 is a created pipeline. 200 means CircleCI created none (for example a
+              # CI-skip commit), so it is no nightly.
+              201) echo "Started: $(cat response.json)"; exit 0 ;;
+              200) echo "::error::CircleCI created no pipeline: $(cat response.json)"; exit 1 ;;
               5??|000) echo "CircleCI answered $code (attempt $try of 3)"; sleep 30 ;;
               *) echo "::error::CircleCI answered $code: $(cat response.json)"; exit 1 ;;
             esac
