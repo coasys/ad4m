@@ -17,10 +17,13 @@ REST/WS shim. Split plan: spec item 6.
 `*_ws.rs`, one per RPC namespace: `agent`, `ai`, `expressions`, `hosting`,
 `languages`, `neighbourhoods`, `perspectives` (largest; also SHACL + interpretation
 handlers), `runtime`, `config` (`runtime.config`, `runtime.setConfig`), `users`, `identity`,
-`agent_session` (`perspective.runAgent`), and `perspective_instances` (`perspective.instance*`:
-validated instance writes over `perspectives/instances/`, the same functions as the MCP
-`instance_*` tools; a refused write is a `WsRpcError` with the `InstanceError` as `data`: 422
-for a shape violation, see the module doc). Each exposes `register_ws_handlers(&mut HandlerMap)`
+`agent_session` (`perspective.runAgent`), and `perspective_instances` (`perspective.mutate`:
+an ordered list of validated instance writes over `perspectives/instances/`, the same
+functions as the MCP `instance_*` tools; a refused write is a `WsRpcError` with the
+`InstanceError` plus the failing op's `opIndex` as `data`: 422 for a shape violation, see the
+module doc; the guard is `perspective:UPDATE`, and a call with `returns: { kind: "rows" }` also needs
+`perspective:READ`, so a write-only caller is refused before anything is written).
+Each exposes `register_ws_handlers(&mut HandlerMap)`
 called from `ws_handler::build_handler_map`.
 
 Handler shape (`perspectives_ws.rs::add_link` is representative):
@@ -86,6 +89,7 @@ handler. `HandlerMap::admit` runs the steps before the handler alone.
 | `Cap(cap)` | none: any caller holding `cap`. An anonymous caller holds only the anonymous set (request a capability, redeem it, sign up, log in, verify an email); the handler acts on `ctx.acts_as()` |
 | `Executor(cap)` | the operator or a grant on the main agent: 403 naming the method to a session on a managed agent, whatever its capabilities, and to an anonymous caller. A grant on the main agent passes (D5): WE web administers a local executor with an app token holding `*` |
 | `UserOrOperator(cap)` | the operator, or a session on a managed agent (a user, or an app the user approved): 403 "<method> for the main agent needs the admin credential" to a grant on the main agent, whatever its capabilities, and to an anonymous caller. For calls that bind the caller's agent for good (`identity.cosignIncept`, `identity.publish`): every app holds their capabilities by default |
+| `UserLoginOrOperator(cap)` | the operator, or a user's login on a managed agent (`LiveGrant::is_login`: the grant answers no capability request): 403 "<method> may not be called by an app, a user must call it" to an app the user approved, though it holds the capability; 403 "<method> for the main agent needs the admin credential" to a grant on the main agent and to an anonymous caller. For a call that ends the device's key for good (`identity.unlinkSelf`) |
 | `Owns { cap, id, owner }` | the resource `id` reads from the params exists and the operator or the session's agent owns it (`guards::owns`), else 404, missing or not |
 
 `Owns` per `Owner` (who owns the resource; the operator reaches all):
@@ -173,7 +177,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-238 methods: Cap 83, CapAnyPointer 1, Executor 43, Open 5, Operator 28, Owns 76, UserOrOperator 2. Local only (the operator on this machine): 5.
+229 methods: Cap 83, CapAnyPointer 1, Executor 43, Open 5, Operator 30, Owns 64, UserLoginOrOperator 1, UserOrOperator 2. Local only (the operator on this machine): 5.
 
 | Method | Guard |
 |---|---|
@@ -224,7 +228,6 @@ the guard checked:
 | `ai.removeEndpoint` | `Executor(artificial intelligence:DELETE)` |
 | `ai.removeModel` | `Executor(artificial intelligence:DELETE)` |
 | `ai.removeTask` | `Owns(Task id, artificial intelligence:CREATE)` |
-| `ai.session` | `Owns(AiSession id, artificial intelligence:READ)` |
 | `ai.sessionCancel` | `Owns(AiSession sessionId, artificial intelligence:CREATE)` |
 | `ai.sessionCreate` | `Cap(artificial intelligence:CREATE)` |
 | `ai.sessionDelete` | `Owns(AiSession id, artificial intelligence:CREATE)` |
@@ -263,6 +266,7 @@ the guard checked:
 | `identity.resetLog` | `Operator` |
 | `identity.resolve` | `Cap(agent:READ)` |
 | `identity.status` | `Cap(agent:READ)` |
+| `identity.unlinkSelf` | `UserLoginOrOperator(agent:UPDATE)` |
 | `language.all` | `Cap(language:READ)` |
 | `language.applyTemplate` | `Cap(language:CREATE)` |
 | `language.applyTemplateLocal` | `Cap(language:CREATE)` |
@@ -291,27 +295,19 @@ the guard checked:
 | `perspective.commitBatch` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.create` | `Cap(perspective:CREATE)` |
 | `perspective.createBatch` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.createSubject` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.discardBatch` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.disposeQuery` | `Owns(Perspective uuid, perspective:READ)` |
-| `perspective.disposeSparql` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.evaluateGetters` | `Owns(Perspective uuid, perspective:READ)` |
-| `perspective.executeCommands` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.flowFired` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.flowStates` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.flowValidOutputs` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.get` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
 | `perspective.getSubjectData` | `Owns(Perspective uuid, perspective:READ)` |
-| `perspective.instanceAddToCollection` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.instanceCreate` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.instanceRemove` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.instanceRemoveFromCollection` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.instanceUpdate` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.interpretationOverlays` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.linkMutations` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.mintFlowReceipt` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.modelQuery` | `Owns(Perspective uuid, perspective:READ)` |
-| `perspective.modelSubscribe` | `Owns(Perspective uuid, perspective:READ)` |
+| `perspective.mutate` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.proposeFlowTransition` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.publishSnapshot` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.queryLinks` | `Owns(Perspective uuid, perspective:READ)` |
@@ -324,7 +320,6 @@ the guard checked:
 | `perspective.removeAutoProcessor` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.removeLink` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.removeLinks` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.removeSubject` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.resyncSubscription` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.runAgent` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.runInterpretation` | `Owns(Perspective uuid, perspective:UPDATE)` |
@@ -332,11 +327,9 @@ the guard checked:
 | `perspective.shapes` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.snapshot` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
 | `perspective.subjectClassesOf` | `Owns(Perspective uuid, perspective:READ)` |
-| `perspective.subscribeQuery` | `Owns(Perspective uuid, perspective:READ)` |
-| `perspective.subscribeSparql` | `Owns(Perspective uuid, perspective:READ)` |
+| `perspective.subscribe` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.update` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.updateLink` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.updateSubject` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.verifyFlowReceipt` | `Owns(Perspective uuid, perspective:READ)` |
 | `runtime.addFriends` | `Executor(runtime.friends:CREATE)` |
 | `runtime.addHcAgentInfos` | `Executor(runtime.hc_agent_info:CREATE)` |
@@ -356,6 +349,7 @@ the guard checked:
 | `runtime.inbox` | `Cap(runtime.messages:READ)` |
 | `runtime.info` | `Open` |
 | `runtime.linkLanguageTemplates` | `Cap(runtime.known_link_languages:READ)` |
+| `runtime.logFilter` | `Operator` |
 | `runtime.logTail` | `Operator` |
 | `runtime.networkMetrics` | `Cap(runtime.hc_agent_info:READ)` |
 | `runtime.notifications` | `Cap(agent:UPDATE)` |
@@ -370,6 +364,7 @@ the guard checked:
 | `runtime.setConfig` | `Operator` |
 | `runtime.setFreeHostingEnabled` | `Executor(*:*)` |
 | `runtime.setHostRates` | `Operator` |
+| `runtime.setLogFilter` | `Operator` |
 | `runtime.setStatus` | `Cap(runtime.my_status:UPDATE)` |
 | `runtime.setUnytMembraneProof` | `Operator` |
 | `runtime.tlsDomain` | `Open` |
@@ -457,9 +452,9 @@ them against those two guards.
   `events_ws::event_specs()` is keyed by `Topic`. A socket's stream
   (`events_ws::build_event_stream`) delivers an event when `Session::may_receive` and
   `event_interest::wants` (the watch, keyed by `Topic`) hold, as `events_ws::wire_message`.
-- `Audience = Everyone | Dids(Vec<String>) | Operator`. `may_receive` needs both: the session is
-  in the audience (everyone, `Session::acts_as_did` is one of the DIDs, or for `Operator` the
-  operator principal only; a grant acts as its agent, the operator as the main agent it owns),
+- `Audience = Everyone | Dids(Vec<String>) | Operator | DidsAndOperator(Vec<String>)`. `may_receive`
+  needs both: the session is in the audience (everyone, `Session::acts_as_did` is one of the DIDs,
+  for `Operator` the operator principal only, for `DidsAndOperator` either of the two, once; a grant acts as its agent, the operator as the main agent it owns),
   and it holds `Event::capability`. `Event::new` fills
   the capability from `Topic::capability(perspective)`, the capability of the RPC method that
   reads the same data (#1284): per-perspective topics name the event's perspective
@@ -474,14 +469,20 @@ them against those two guards.
   (`Session::is_authenticated`: not anonymous) get a stream. The stream ends at the first event
   the session may receive after `Session::check()` fails. `audience_matrix_tests` in
   `events_ws.rs` pins who receives each audience; a new topic or audience adds its cases there.
-- The operator has no view of other agents' events: it receives what the main agent receives,
-  plus `Operator` events (what only the operator may read).
+- The operator receives what the main agent receives, plus `Operator` events (what only the
+  operator may read), plus the perspective list events of every perspective (below). It
+  receives no other agent's link, state or query events.
 - Audiences. Every per-perspective topic reads its recipients from one helper,
   `perspectives::event_recipients`: the owners, or the main agent for an unowned perspective
   (or one whose owner list is empty), read when the event is published. No per-perspective event
-  goes to `Everyone`. Each goes out once, to all recipients (`perspectives::publish_to_owners`),
-  and no payload names an `owner`: `perspective-added/-updated/-removed`, `sync-state-change`,
-  `link-added/-removed/-updated`. `query-subscription-update`
+  goes to `Everyone`, and no payload names an `owner`. Each goes out once, to all recipients.
+  `sync-state-change` and `link-added/-removed/-updated` go to the owners only
+  (`perspectives::publish_to_owners`, `Audience::Dids`). The list events
+  `perspective-added/-updated/-removed` follow another rule: whoever `perspective.all` lists a
+  perspective to must hear its list events, because an SDK client mirrors that list and
+  refreshes it from those events. `perspective.all` lists every perspective to the operator, so
+  the list events go out as `Audience::DidsAndOperator(recipients)`
+  (`perspectives::publish_list_event`). `query-subscription-update`
   (`PerspectiveInstance::send_delta_update`, which reads the recipients when it publishes)
   goes only to the subscriber (`SubscribedQuery::subscriber`, the main agent for `None`) when it
   is one of them: the query ran as the subscriber, so a co-owner must not get its results.
@@ -525,7 +526,11 @@ them against those two guards.
   already-cancelled child, so there is no race to check. Only the socket's own task writes the
   close frame. The RPC socket first delivers in-flight replies for up to `REPLY_GRACE`, so
   `user.logout` gets its answer; each call's `cancel_token` is a child of the socket's token, so
-  the calls still running are cancelled (401). Expiry closes an idle socket the same way:
+  the calls still running are cancelled (401). A socket whose token opens no session is closed
+  by `close_refused` right after the upgrade, which then reads (and ignores) what the client
+  sends until the client's close, for up to `REPLY_GRACE`: a client writes as soon as the socket
+  opens, and a connection dropped under those writes makes the client abort (1006) without
+  reading the 1008 and its reason. Expiry closes an idle socket the same way:
   every socket (and the SSE chat stream, and the RPC socket's event stream,
   `build_event_stream`) also waits on `session.over()`, which completes when
   the grant ends or the token expires (leeway included). A new socket type must watch
@@ -573,8 +578,9 @@ them against those two guards.
   the auto-permit as its caller, so `agent.permitCapability`'s guard decides whether the caller
   may approve and its handler caps the approval at the caller's own capabilities.
   `capabilities::permit_capability` is the dev-mode auto-permit.
-- Live queries: `subscribeQuery` / `modelSubscribe` take the id the client minted
-  (`subscriptionId`, required: 1 to 64 characters of `[A-Za-z0-9-]`, else 400) and reply
+- Live queries: `perspective.subscribe { uuid, subscriptionId, model | sparql }` (exactly one of
+  `model` and `sparql`, else 400; `model` is `{ className | classNames, queryJson }`) takes the id
+  the client minted (`subscriptionId`, required: 1 to 64 characters of `[A-Za-z0-9-]`, else 400) and reply
   `{ subscriptionId, result, revision }` with it (revision 0, or later if a write landed while
   the first result was computed: the subscription is registered first). An id already
   registered on the perspective, by any connection, is refused with 409 and registers nothing
@@ -589,14 +595,14 @@ them against those two guards.
   bypass `events.watch`), and `ws_rpc::serve` ends them when the socket closes, and again as each
   call still in flight ends (a late subscribe). No keepalive; subscribing without a connection
   (REST) is a 400.
-- Opening a live query (the methods registered `.opens()`: `subscribeQuery` / `modelSubscribe`,
+- Opening a live query (the method registered `.opens()`: `subscribe`,
   generated into `OPENS_METHODS`) is the one kind of call that a socket close cancels (its
   `cancel_token` is a child of `Connection::closed`); every other call still finishes after the
   close. One connection runs at most `MAX_OPENING_LIVE_QUERIES` (8) of these opens at once, and
   the rest wait, cancellably. A subscribe cancelled before its reply unregisters its query again
   (`open_subscription`), and one whose open completed in the same poll as the cancel disposes it
   (`perspectives_ws::subscribed` checks the token). Cancelling cannot stop a SPARQL statement
-  that is already running: it stops at the next await, and the plain `subscribeQuery` first
+  that is already running: it stops at the next await, and a SPARQL `subscribe` first
   result has none (#1595). The SDK cancels an `OPENS_METHODS` call that timed out or was
   aborted, then disposes its id (`PerspectiveClient`): `request.cancel` is handled inline, before
   the dispose is dispatched, so whichever wins, nothing stays registered.

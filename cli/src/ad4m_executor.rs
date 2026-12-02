@@ -141,7 +141,7 @@ enum Domain {
     /// `init --operator`. A plaintext executor off loopback is refused unless
     /// `--allow-insecure-remote` is set.
     Claim {
-        /// The offer link (`https://id.coasys.org/o#coasys:offer:1:…`) or the offer string.
+        /// The offer link (`https://coasys.id/o#coasys:offer:1:…`) or the offer string.
         offer: String,
         /// A name for this executor the app shows on its confirm card.
         #[arg(long)]

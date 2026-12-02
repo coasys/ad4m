@@ -220,6 +220,60 @@ async fn refresh_keeps_foreign_type_links() {
     }
 }
 
+/// A property the new shape drops is stale own links: they go, while an
+/// annotation another app put on the same property node stays.
+#[tokio::test]
+async fn refresh_drops_a_removed_property_but_keeps_its_annotations() {
+    let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+    perspective
+        .register_shapes(vec![note()], &ctx)
+        .await
+        .unwrap();
+    let body = property_node("body");
+    perspective
+        .add_link(
+            Link {
+                source: body.clone(),
+                predicate: Some("we://display".into()),
+                target: "we://card".into(),
+            },
+            LinkStatus::Shared,
+            None,
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+    let mut slim = note();
+    slim.properties
+        .retain(|p| p.name.as_deref() != Some("body"));
+    let result = perspective
+        .register_shapes(vec![slim.clone()], &ctx)
+        .await
+        .unwrap();
+
+    assert_eq!(result.written, vec!["ns://Note".to_string()]);
+    assert_eq!(
+        count(&perspective, "ns://NoteShape", "sh://property", &body),
+        0,
+        "the shape no longer lists the property"
+    );
+    let remaining: Vec<(String, String)> = perspective
+        .sparql_store
+        .get_links_by_source(&crate::perspectives::sparql_store::EvalStop::none(), &body)
+        .unwrap()
+        .into_iter()
+        .map(|l| (l.data.predicate.unwrap_or_default(), l.data.target))
+        .collect();
+    assert_eq!(
+        remaining,
+        vec![("we://display".to_string(), "we://card".to_string())],
+        "the dropped node's own links are gone; only the annotation stays"
+    );
+    let stored = perspective.shapes(None).unwrap();
+    assert_eq!(stored[0].shape, stored_form(&slim));
+}
+
 #[tokio::test]
 async fn shapes_equals_the_stored_shape() {
     let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
@@ -758,7 +812,7 @@ async fn an_imported_extra_own_link_is_removed_not_read_as_unchanged() {
         .unwrap();
     assert_eq!(repeat.unchanged, vec!["ns://Note".to_string()]);
 
-    let handle = perspective.persisted.lock().await.clone();
+    let handle = perspective.persisted.snapshot();
     crate::perspectives::register_perspective(handle.uuid.clone(), perspective.clone());
     let extra = "literal://string:extra";
     let imported = crate::perspectives::SerializedPerspective {
@@ -811,11 +865,14 @@ async fn a_persisted_own_link_drops_the_cache_before_the_write_returns() {
 
     let extra = "literal://string:extra";
     perspective
-        .persist_link_diff(&PerspectiveDiff::from_additions(vec![peer_copy(&Link {
-            source: "ns://NoteShape".into(),
-            predicate: Some("ad4m://constructor".into()),
-            target: extra.into(),
-        })]))
+        .persist_link_diff(
+            &PerspectiveDiff::from_additions(vec![peer_copy(&Link {
+                source: "ns://NoteShape".into(),
+                predicate: Some("ad4m://constructor".into()),
+                target: extra.into(),
+            })]),
+            false,
+        )
         .await
         .unwrap();
 
@@ -1031,7 +1088,7 @@ async fn create_task(
     ctx: &AgentContext,
 ) {
     perspective
-        .create_subject(
+        .create_subject_raw(
             SubjectClassOption {
                 class_name: Some(class.into()),
                 query: None,
@@ -1147,7 +1204,7 @@ async fn two_classes_of_one_name_coexist_by_iri() {
     // The relation reads `b://Task`, the class of its `sh:class`, though
     // the bare name `Task` reads `a://Task`.
     perspective
-        .create_subject(
+        .create_subject_raw(
             SubjectClassOption {
                 class_name: Some("p://Project".into()),
                 query: None,
@@ -1256,7 +1313,7 @@ async fn a_query_and_a_create_by_name_use_the_registered_class() {
         .unwrap();
 
     perspective
-        .create_subject(
+        .create_subject_raw(
             SubjectClassOption {
                 class_name: Some("Task".into()),
                 query: None,
@@ -1333,7 +1390,7 @@ async fn a_name_finds_only_the_class_of_exactly_that_name() {
     let before = all_links(&perspective);
 
     let created = perspective
-        .create_subject(
+        .create_subject_raw(
             SubjectClassOption {
                 class_name: Some("Message".into()),
                 query: None,

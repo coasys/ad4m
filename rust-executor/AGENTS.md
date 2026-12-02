@@ -1,11 +1,8 @@
 # rust-executor — agent guide
 
-Crate `ad4m-executor` (lib `rust_executor`). The AD4M runtime. Refactoring plan and
-conventions: `../planning/rust-executor-refactoring-spec-2026-09-04.md`. Read the
-"Conventions" section there before adding files.
-
-`CLAUDE.md` next to this file is a Claude Code entrypoint (`@AGENTS.md`). Edit this
-file; keep `CLAUDE.md` as `@AGENTS.md`.
+Crate `ad4m-executor` (lib `rust_executor`). The AD4M runtime. The "spec item" notes in
+the `AGENTS.md` files under `src/` refer to the refactoring spec
+(`planning/rust-executor-refactoring-spec-2026-09-04.md`) in open PR #970, which has not reached `dev`.
 
 ## Build and test
 
@@ -21,12 +18,18 @@ cargo test --release -- --test-threads=1 <name>   # one test
 cd .. && pnpm run test-main                        # JS integration suites against built binary; pkill -9 ad4m-executor first
 ```
 
-`--release` and `--test-threads=1` are required (see `.claude/skills/rust-executor-testing.md`).
+`--release` and `--test-threads=1` are required: the tests share global singletons, and some
+are time-sensitive and expect a release build.
 
 **Where a create or join spends its time:** `grep 'timing:'` in the executor log. Each line is
 `timing: <step> [address] <ms>ms` (`logging::span`), logged when the step ends. `applyTemplate`,
 `publish` and `join` are the totals of the three calls; `applyTemplate.*`, `publish.*`,
 `installLanguage.*`, `loadLanguage.*` and `holochain.*` are their steps.
+
+**Where a call spends its time:** `grep '\[call-diag\]'` (`call_diag.rs`): socket open and close,
+late pongs, RPCs over 2 s, broadcasts over 1 s, language queues every 30 s. `runtime.setLogFilter`
+raises a module's level for a while without a restart (`log_filter.rs`, `LOGGING.md`).
+
 Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call real LLMs.
 
 ## Module map (what lives where)
@@ -99,7 +102,13 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 - **JS ↔ Rust bridge**: `#[op2]` extensions in `js_core/*_extension.rs`, `holochain_service/`,
   `runtime_service/`; JS side in the sibling `.js` file and `js_core/host.js`. Every Language
   runtime gets every one of these extensions, so third-party language code reaches every op: an op
-  that signs must sign as `get_runtime_agent_context()`, never as the main agent directly. The one
+  that signs must take the call's agent token (`#[cppgc] call: Option<&CallAgent>`, passed by
+  `caller()` in `agent_extension.js`) and sign as `agent_of(call)?`, never as the main agent
+  directly: calls into one language overlap, so the agent travels with the call, not the thread
+  (`js_core/agent_extension.rs`, "The agent a call acts as"). No token means no agent: the op
+  refuses. Host code that enters language JS goes through the token machinery
+  (`__ad4mRunCall` via `LanguageRuntime::execute_as_host` for scripts, `__ad4mEnterCallAgent`
+  via `JsCore::load_module_from_source` for the bundle's `mod_evaluate`), never a bare `execute`. The one
   other kind of JS runtime is a tool bundle's (`tool_bundles/sandbox.rs`), and it gets none of
   them: only its own `tool_bundle_host` extension. Never register a `js_core` extension there.
   Languages are called by building JS source strings and evaluating them (`languages/mod.rs`).
@@ -210,11 +219,35 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   that is not open at the time keeps the retired DID as owner until a later unlock moves it.
   `identity.custodyStatus` is the custody channel (`identity/custody.rs`).
 
+- **The SFU media loop has no tick** (`sfu/server.rs`, `SfuServer::event_loop`). A packet,
+  a command, a due timer or written media drives only the peers it touches: the loop keeps a
+  `to_poll` set, and polls each peer in it until str0m returns `Output::Timeout`
+  (recorded in `PeerTimers`). A packet finds its peer through `PeerRoutes`, a
+  `(local, remote)` address map that is only a hint: the peer it names must still `accepts`
+  the packet, else the peers are searched. The loop sleeps until the earliest of the peers'
+  str0m timeouts, `LayerSelector::next_wake`, and `SfuPeer::next_sweep_at` (offer resend,
+  establishment window, disconnect grace); with none it waits for a packet or a command.
+  New code that gives a peer's `Rtc` an input outside those paths must add the peer to
+  `to_poll`. A wake for another peer does not poll it: its output waits for its own next
+  input or recorded timeout, and with neither it waits forever. A new time-based sweep over
+  peers needs its deadline in `next_sweep_at`.
+
 ## Do / don't
 
 - Don't add to `perspective_instance.rs`, `db.rs`, `languages/mod.rs`, `ai_service/mod.rs`: they are
   being split (spec items 3, 4, 9). Put new code in a new file with its own `impl` block.
 - New directory ⇒ add an `AGENTS.md` (≤ 40 lines: purpose, files, entry points, invariants,
-  "do not") and a sibling `CLAUDE.md` containing only `@AGENTS.md`.
+  "do not"). No `CLAUDE.md` (see the root `AGENTS.md`).
 - Mechanical moves and behaviour changes in separate commits.
-- Stale docs in this dir: `LOGGING.md` is current. Anything named `PHASE1_*` is obsolete.
+
+## Lib-test prerequisites and target dirs
+
+- On a fresh checkout, lib tests do not compile until two build outputs exist,
+  in this order. First run `pnpm build-dapp` at the repo root: it produces
+  `rust-executor/dapp/dist`, which `dapp_server.rs` embeds with `include_dir!`.
+  Then run `rust-executor/scripts/build-deno-snapshot.sh` (the same as
+  `pnpm build` here): it compiles the executor lib, so it needs `dapp/dist`.
+- A gate uses its own `CARGO_TARGET_DIR` per worktree. A shared one can run a
+  stale test binary.
+- `bootstrap-languages` builds ignore `CARGO_TARGET_DIR`. Run them with
+  `env -u CARGO_TARGET_DIR`.
