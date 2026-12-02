@@ -115,6 +115,7 @@ Beside agents, languages and perspectives, the executor holds AI, SFU, Holochain
   - [Perspectives](perspectives/README.md)
     - [Links and store](perspectives/links/README.md)
       - [Links](perspectives/links/link-expressions.md)
+      - [Link verdicts](perspectives/links/verdicts.md)
       - [Local and shared links](perspectives/links/local-and-shared.md)
       - [Oxigraph store](perspectives/links/oxigraph-store.md)
       - [Link write path](perspectives/links/write-path.md)

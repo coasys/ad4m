@@ -249,6 +249,24 @@ async fn a_literal_target_is_not_read_as_the_node_its_text_names() {
     }
 }
 
+/// The count agrees with the rows: a literal target is no member, so it is not counted
+/// (`totalCount` of a count-only read, and of a page).
+#[tokio::test]
+async fn the_count_does_not_include_a_literal_target() {
+    let store = parent_with_a_literal_target();
+    let scope = json!({ "id": "pc://parent", "predicate": "pc://child" });
+    for query in [
+        json!({ "parent": scope, "count": true, "limit": 0 }),
+        json!({ "parent": scope, "count": true, "limit": 1 }),
+    ] {
+        let input: ModelQueryInput = serde_json::from_value(query.clone()).unwrap();
+        let got = execute_model_query_from_json(&store, "Item", &input, ITEM_SHAPE_JSON)
+            .await
+            .unwrap();
+        assert_eq!(got.total_count, Some(1), "{query}");
+    }
+}
+
 /// A record whose id is no IRI the query text may hold (a space in it) is read with its fields,
 /// unpaged as on a page: the write path stores such ids, and the hydration matches them by text.
 #[tokio::test]

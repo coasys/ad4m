@@ -8,6 +8,7 @@ A perspective's data is a set of **link expressions**: signed `(source, predicat
 
 ## Parts
 - [Links](link-expressions.md): the `Link` and `LinkExpression` types, how a link is signed and verified, and literal targets.
+- [Link verdicts](verdicts.md): whether a link counts, judged from its signature and the signer's key log.
 - [Local and shared links](local-and-shared.md): what link status decides, and which paths set it.
 - [Oxigraph store](oxigraph-store.md): how a link becomes RDF triples, where the store lives, migration and backup.
 - [Link write path](write-path.md): the steps of every write, batches, and the events a write emits.
