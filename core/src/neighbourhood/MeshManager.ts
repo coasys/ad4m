@@ -96,10 +96,16 @@ export type CallBody =
     /**
      * `offer` numbers the offers of one connection: an offer carries its own,
      * an answer the one it answers. An answer to an offer this side has since
-     * replaced is refused by the browser, so it is dropped instead. Optional:
-     * a peer predating it sends none, and its answers apply as before.
+     * replaced is refused by the browser, so it is dropped instead.
+     *
+     * `superseded`, on an answer, is the number of the sender's own last offer.
+     * Answering ends every offer the sender made before: a polite sender drops
+     * the one it had out, and the connection it came from may be closed. Such
+     * an offer arriving after the answer is dropped.
+     *
+     * Both are optional: a message without them is applied as it arrives.
      */
-    | { kind: "description"; description: RTCSessionDescriptionInit; offer?: number }
+    | { kind: "description"; description: RTCSessionDescriptionInit; offer?: number; superseded?: number }
     | { kind: "ice"; candidate: RTCIceCandidateInit }
     /** Throw this pair's connection away and build a new one. */
     | { kind: "reset" }
@@ -145,12 +151,13 @@ export function parseCallMessage(payload: unknown): CallMessage | null {
         const { type, sdp } = description as RTCSessionDescriptionInit
         if (type !== "offer" && type !== "answer" && type !== "pranswer" && type !== "rollback") return null
         if (sdp !== undefined && typeof sdp !== "string") return null
-        const offer = (msg as { offer?: unknown }).offer
+        const { offer, superseded } = msg as { offer?: unknown; superseded?: unknown }
         return {
             ...envelope,
             kind: "description",
             description: { type, sdp },
             ...(Number.isSafeInteger(offer) ? { offer: offer as number } : {}),
+            ...(Number.isSafeInteger(superseded) ? { superseded: superseded as number } : {}),
         }
     }
 
@@ -484,15 +491,17 @@ interface PeerSlot {
     offers: number
     /** The `offer` number of the peer's last applied offer, which this side's answer names. */
     remoteOffer: number | undefined
+    /** The peer's offers up to this number ended with an answer it sent; see {@link CallBody}. */
+    supersededOffer: number
     /** The `sdp` already resent once. Resending is worth exactly one try per description. */
     lastResent: string | null
     /** Connected at least once: what broke is the transport, not a message. */
     everConnected: boolean
     /**
      * When this side sent an offer that has had no answer yet, or 0. Tracked
-     * apart from the connection state because a pair renegotiates after it
-     * connects: the answerer's media travels in its own offer, sent once the
-     * pair is up. See {@link MeshManager.dueForRepair}.
+     * apart from the connection state because a connected pair can renegotiate
+     * and stays `connected` while that offer is out. See
+     * {@link MeshManager.dueForRepair}.
      */
     offeredAt: number
     /** The pending offer was made while the pair was already connected: a renegotiation. */
@@ -982,7 +991,13 @@ export class MeshManager {
     private sendDescription(peerId: string, slot: PeerSlot): void {
         const { type, sdp } = slot.pc.localDescription!
         const offer = type === "offer" ? ++slot.offers : slot.remoteOffer
-        slot.lastSent = { kind: "description", description: { type, sdp }, ...(offer !== undefined ? { offer } : {}) }
+        const superseded = type === "answer" && slot.offers > 0 ? slot.offers : undefined
+        slot.lastSent = {
+            kind: "description",
+            description: { type, sdp },
+            ...(offer !== undefined ? { offer } : {}),
+            ...(superseded !== undefined ? { superseded } : {}),
+        }
         this.sendFrom(peerId, slot, slot.lastSent)
     }
 
@@ -1019,6 +1034,7 @@ export class MeshManager {
             lastSent: null,
             offers: 0,
             remoteOffer: undefined,
+            supersededOffer: 0,
             lastResent: null,
             everConnected: false,
             offeredAt: 0,
@@ -1733,15 +1749,15 @@ export class MeshManager {
 
             if (message.kind === "description") {
                 const { description } = message
-                // An offer older than one already applied — overtaken on this
-                // unordered transport — describes m-lines the connection has
-                // moved past. The same number again is the resend rung's copy,
-                // and is answered.
+                // An offer overtaken on this unordered transport, by a later
+                // offer or by an answer, describes a negotiation, or a whole
+                // connection, the peer has moved past. The number last applied
+                // arriving again is the resend rung's copy, and is answered.
                 if (
                     description.type === "offer" &&
                     message.offer !== undefined &&
-                    slot.remoteOffer !== undefined &&
-                    message.offer < slot.remoteOffer
+                    ((slot.remoteOffer !== undefined && message.offer < slot.remoteOffer) ||
+                        message.offer <= slot.supersededOffer)
                 ) return
                 const collision =
                     description.type === "offer" &&
@@ -1768,6 +1784,9 @@ export class MeshManager {
                 await slot.pc.setRemoteDescription(description)
                 this.releaseRejectedSenders(slot)
                 if (description.type === "offer") slot.remoteOffer = message.offer
+                if (description.type === "answer" && message.superseded !== undefined) {
+                    slot.supersededOffer = message.superseded
+                }
                 // An answer settles this side's offer, and accepting the
                 // peer's offer rolled it back. Either way none is pending.
                 // An answered renegotiation is the evidence the connected-pair
@@ -1936,13 +1955,13 @@ export class MeshManager {
         const state = slot.pc.connectionState
         if (slot.attempts >= MAX_RECOVERY_ATTEMPTS) return false
         /*
-         * Connected, with an offer of this side's never answered. A pair
-         * renegotiates after it connects — the answerer's media travels in
-         * its own offer — and on a reordering transport that offer can reach
-         * an impolite peer before the answer it follows, which reads it as
-         * glare and ignores it. Nothing else revisits a connected pair, so
-         * the media in that direction would never arrive. Only this side can
-         * see the offer is pending, so it acts without the polite wait.
+         * Connected, with an offer of this side's never answered: an ICE
+         * restart, or the offer for a section `replaceTrack` had to add. It
+         * can be lost, or reach an impolite peer before an answer it follows,
+         * which reads it as glare and ignores it. Nothing else revisits a
+         * connected pair, so what the offer asked for would never happen.
+         * Only this side can see the offer is pending, so it acts without the
+         * polite wait.
          */
         if (state === "connected") {
             if (!slot.offeredAt || slot.pc.signalingState !== "have-local-offer") return false
