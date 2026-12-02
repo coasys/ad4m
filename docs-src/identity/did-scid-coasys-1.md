@@ -824,7 +824,8 @@ a new string ends the read of the last one.
   joined inbox unopened and logs an error. Its claims never say `canKeepMaster`.
 - On an executor with the custody channel (the desktop app's) whose claim carried the custody
   service's `enc` (`prepareDevice {enc}`, or `claimOffer` with `enc`), the device key's `enc` in the
-  log is the custody service's own X25519 key, so the executor cannot open a joined message
+  log is an X25519 key the custody service made for that link (a new one for every link: K9
+  refuses an `enc` the log has held), so the executor cannot open a joined message
   and never tries. It leaves each message at the host and tells the operator on its machine of
   a new one once (`inbox-message {id}`, never a body). Its custody service then calls
   `identity.inboxSealed`, which answers each joined message as the host holds it, oldest first:
