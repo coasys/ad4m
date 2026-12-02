@@ -142,14 +142,16 @@ export class Call {
   async eventually(check: Check, timeoutMs: number, label: string): Promise<number> {
     const started = Date.now();
     let problems: string[] = [];
+    let last: Map<string, Snapshot>;
     for (;;) {
-      problems = check(await this.snapshots(), false);
+      last = await this.snapshots();
+      problems = check(last, false);
       if (problems.length === 0) return Date.now() - started;
       if (Date.now() - started > timeoutMs) break;
       await new Promise((r) => setTimeout(r, 500));
     }
     const shown = problems.slice(0, 12).join("; ") + (problems.length > 12 ? `; … ${problems.length - 12} more` : "");
-    throw new Error(`${label}: not true within ${timeoutMs} ms — ${shown}`);
+    throw new Error(`${label}: not true within ${timeoutMs} ms — ${shown}; ${connectionState(last)}`);
   }
 
   /**
@@ -165,8 +167,9 @@ export class Call {
     }
     const until = Date.now() + durationMs;
     while (Date.now() < until) {
-      const problems = check(await this.snapshots(), true);
-      if (problems.length) throw new Error(`${label}: broke — ${problems.slice(0, 12).join("; ")}`);
+      const snapshots = await this.snapshots();
+      const problems = check(snapshots, true);
+      if (problems.length) throw new Error(`${label}: broke — ${problems.slice(0, 12).join("; ")}; ${connectionState(snapshots)}`);
       await new Promise((r) => setTimeout(r, 500));
     }
   }
@@ -231,7 +234,9 @@ export class Call {
       }
       if (theirs.length === 0) return `hears nothing from ${other}`;
       const heard = theirs.map((s) => (s.tone == null ? "silence" : `${s.tone} Hz (${this.toneOwner(s.tone)})`)).join(", ");
-      return `hears ${heard} from ${other}, who sends ${expected} Hz`;
+      // Where the silence began: the sender's process starved, the sender sent nothing, or only this receiver heard none.
+      const at = (name: string) => `${name} sent ${snapshots.get(name)?.sent?.audio.packets ?? "?"} audio packets, stood still ${snapshots.get(name)?.pausedMs ?? "?"} ms`;
+      return `hears ${heard} from ${other}, who sends ${expected} Hz (${at(other)}; ${at(me)})`;
     });
   }
 
@@ -321,6 +326,19 @@ export class Call {
   async end(): Promise<void> {
     await Promise.all(this.participants.map((p) => p.close()));
   }
+}
+
+/**
+ * What each participant's connections were doing when a check failed: whether a call that never
+ * recovered still looked up, and where its media went (a flake's first question).
+ */
+export function connectionState(snapshots: Map<string, Snapshot>): string {
+  const states = [...snapshots].map(([name, s]) => {
+    const video = Object.values(s.sent?.video ?? {}).reduce((n, layer) => n + layer.packets, 0);
+    const sent = s.sent ? `, sent ${s.sent.audio.packets} audio ${video} video packets` : "";
+    return `${name}: ${s.state}, peers ${JSON.stringify(s.peerStates)}, ${s.recoveries} recoveries, ${s.errors.length} errors${sent}, media via ${s.selectedRemotes.join(" ") || "none"}`;
+  });
+  return `state: ${states.join(" | ")}`;
 }
 
 /** The user a participant name belongs to: `u1:phone` is u1's. */
