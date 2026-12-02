@@ -5,8 +5,8 @@
  * Shaping is per TCP connection, as a congestion window limits a real WAN flow: two parallel
  * connections each get the full rate. Each direction is a queue with no burst: a byte leaves
  * at the link rate after the bytes before it, then arrives `rttMs / 2` later. While more than
- * `QUEUE_HIGH_WATER` bytes wait, the proxy stops reading that side, so the sender sees TCP
- * backpressure instead of an unbounded buffer.
+ * `QUEUE_HIGH_WATER` bytes wait, or while the receiver does not take what was written, the
+ * proxy stops reading that side, so the sender sees TCP backpressure instead of an unbounded buffer.
  *
  * Users: the link-scale wind tunnel (tests/link-scale.test.ts) and the throttled commit test of
  * the server-link language (bootstrap-languages/server-link-language/tests/integration.test.ts).
@@ -42,7 +42,7 @@ export function parseProfiles(raw: string | undefined, fallback: string, envName
   const text = raw && raw.trim() ? raw : fallback;
   const names = text.split(",").map((part) => part.trim());
   for (const name of names) {
-    if (name !== LOOPBACK && !(name in NET_PROFILES)) {
+    if (name !== LOOPBACK && !Object.hasOwn(NET_PROFILES, name)) {
       throw new Error(`${envName}: "${name}" is not a profile (${[LOOPBACK, ...Object.keys(NET_PROFILES)].join(", ")})`);
     }
   }
@@ -59,6 +59,8 @@ class ShapedPipe {
   /** When the link is free to send the next byte (performance.now() ms). */
   private linkFreeAt = 0;
   private timer: NodeJS.Timeout | null = null;
+  /** The destination's buffer is full: nothing more is written, or read from `from`, until it drains. */
+  private draining = false;
   private ended = false;
 
   constructor(
@@ -87,13 +89,21 @@ class ShapedPipe {
   }
 
   private pump(): void {
-    if (this.timer) return;
+    if (this.timer || this.draining) return;
     const now = performance.now();
     while (this.queue.length > 0 && this.queue[0].at <= now) {
       const { chunk } = this.queue.shift()!;
       this.queuedBytes -= chunk.length;
       this.count(chunk.length);
-      if (!this.to.destroyed) this.to.write(chunk);
+      if (!this.to.destroyed && !this.to.write(chunk)) {
+        this.draining = true;
+        this.from.pause();
+        this.to.once("drain", () => {
+          this.draining = false;
+          this.pump();
+        });
+        return;
+      }
     }
     if (this.queuedBytes <= QUEUE_HIGH_WATER && this.from.isPaused()) this.from.resume();
     if (this.queue.length > 0) {
@@ -126,14 +136,13 @@ export interface ThrottleProxy {
 /** Listen on a free loopback port and forward every connection to `target`, shaped by `profile`. */
 export async function startThrottleProxy(target: { host: string; port: number }, profile: NetProfile): Promise<ThrottleProxy> {
   const stats = { connections: 0, upBytes: 0, downBytes: 0 };
-  const sockets = new Set<net.Socket>();
+  /** Stops both pipes of a connection and resets its sockets. */
+  const teardowns = new Set<() => void>();
   // Half-open on both sides: an end (FIN) travels through the delay like data, so a reply the
   // server sends just before it closes still arrives.
   const server = net.createServer({ allowHalfOpen: true }, (client) => {
     stats.connections++;
     const upstream = net.connect({ port: target.port, host: target.host, allowHalfOpen: true });
-    sockets.add(client);
-    sockets.add(upstream);
     client.setNoDelay(true);
     upstream.setNoDelay(true);
     const up = new ShapedPipe(client, upstream, profile.upBytesPerS, profile.rttMs / 2, (n) => (stats.upBytes += n));
@@ -144,12 +153,13 @@ export async function startThrottleProxy(target: { host: string; port: number },
       if (!client.destroyed) client.resetAndDestroy();
       if (!upstream.destroyed) upstream.resetAndDestroy();
     };
+    teardowns.add(teardown);
     // An error on either side resets the other; a clean end is passed on by the pipes.
     client.on("error", teardown);
     upstream.on("error", teardown);
     for (const socket of [client, upstream]) {
       socket.on("close", (hadError) => {
-        sockets.delete(socket);
+        if (client.destroyed && upstream.destroyed) teardowns.delete(teardown);
         if (hadError) teardown();
       });
     }
@@ -166,8 +176,8 @@ export async function startThrottleProxy(target: { host: string; port: number },
     stats,
     close: () =>
       new Promise<void>((resolve) => {
-        for (const s of sockets) s.destroy();
-        sockets.clear();
+        for (const teardown of teardowns) teardown();
+        teardowns.clear();
         server.close(() => resolve());
       }),
   };

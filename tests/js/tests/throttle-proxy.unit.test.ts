@@ -9,14 +9,23 @@
 import { expect } from "chai";
 import { randomBytes } from "node:crypto";
 import net from "node:net";
+import * as sinon from "sinon";
 
 import { NET_PROFILES, parseProfiles, startThrottleProxy, type NetProfile, type ThrottleProxy } from "../helpers/throttle-proxy.js";
 
 /** Fast enough that a few hundred kB pass in milliseconds. */
 const FAST: NetProfile = { name: "fast", rttMs: 2, upBytesPerS: 200_000_000, downBytesPerS: 200_000_000 };
 
+/** The server sockets of the current test, destroyed after it: a socket that never reads holds its server open. */
+const accepted = new Set<net.Socket>();
+
 async function listen(onConnection: (socket: net.Socket) => void): Promise<net.Server> {
-  const server = net.createServer({ allowHalfOpen: true }, onConnection);
+  const server = net.createServer({ allowHalfOpen: true }, (socket) => {
+    accepted.add(socket);
+    // The proxy resets its connections when it closes.
+    socket.on("error", () => {});
+    onConnection(socket);
+  });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
   return server;
 }
@@ -40,6 +49,8 @@ describe("throttle proxy", () => {
   afterEach(async () => {
     await proxy?.close();
     proxy = null;
+    for (const socket of accepted) socket.destroy();
+    accepted.clear();
     await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
     server = null;
   });
@@ -75,10 +86,52 @@ describe("throttle proxy", () => {
     expect(hadError).to.equal(true);
   });
 
+  it("stops reading the sender while the receiver does not read", async function () {
+    this.timeout(30_000);
+    // A server that never reads: only the kernel buffers between the proxy and it take bytes.
+    server = await listen((socket) => socket.pause());
+    proxy = await startThrottleProxy({ host: "127.0.0.1", port: portOf(server) }, FAST);
+    const total = 64 * 1024 * 1024;
+    const client = net.connect({ port: proxy.port, host: "127.0.0.1" });
+    client.on("error", () => {});
+    client.write(Buffer.alloc(total));
+    // Nothing tells when the proxy stops, so wait until its count holds still for a second
+    // (or it took everything). A slow machine can only make a proxy that soaks look bounded.
+    let last = -1;
+    let still = 0;
+    while (still < 10 && proxy.stats.upBytes < total) {
+      still = proxy.stats.upBytes === last ? still + 1 : 0;
+      last = proxy.stats.upBytes;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    // Socket buffers on loopback hold a few MB at most; the rest must wait at the sender.
+    expect(proxy.stats.upBytes).to.be.below(total / 4);
+    client.destroy();
+  });
+
+  it("stops delivering when it closes", async () => {
+    server = await listen(() => {});
+    const clock = sinon.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      proxy = await startThrottleProxy({ host: "127.0.0.1", port: portOf(server) }, { ...FAST, rttMs: 60_000 });
+      const client = net.connect({ port: proxy.port, host: "127.0.0.1" });
+      client.on("error", () => {});
+      client.write(Buffer.alloc(100));
+      // The proxy has the bytes once it set a timer to deliver them.
+      while (clock.countTimers() === 0) await new Promise((resolve) => setImmediate(resolve));
+      await proxy.close();
+      proxy = null;
+      expect(clock.countTimers(), "timers left after close").to.equal(0);
+    } finally {
+      clock.restore();
+    }
+  });
+
   it("reads a profile list", () => {
     expect(parseProfiles(undefined, "loopback,wan", "X")).to.deep.equal(["loopback", "wan"]);
     expect(parseProfiles(" mobile , wan,mobile", "loopback", "X")).to.deep.equal(["mobile", "wan"]);
     expect(() => parseProfiles("lan", "loopback", "LINK_SCALE_PROFILES")).to.throw('LINK_SCALE_PROFILES: "lan" is not a profile');
+    expect(() => parseProfiles("constructor", "loopback", "X")).to.throw('X: "constructor" is not a profile');
     expect(NET_PROFILES.wan).to.include({ rttMs: 285, upBytesPerS: 320_000, downBytesPerS: 640_000 });
   });
 });

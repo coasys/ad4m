@@ -8,7 +8,8 @@
  *
  * With PERF_RESULTS_DIR set it also writes <dir>/link-server-bench.json for the nightly
  * history (scripts/perf/perf.mjs): each number below as `link_scale.bench.*`, params
- * {links, encoding}. The nightly link-scale job runs it.
+ * {links, encoding, page} (page: RENDER_PAGE links or SYNC_PAGE diffs). The nightly link-scale
+ * job runs it.
  *
  * Each link is a real AES-256-GCM encryption of a ~575-byte link JSON (the
  * mean size of a team-room link), in base64 as the language writes it.
@@ -165,8 +166,9 @@ async function main(): Promise<void> {
         `${pr.pages}`, mb(pr.totalBytes), ms(pr.totalMs), kb(pr.maxBytes), ms(pr.maxMs),
         `${ps.pages}`, mb(ps.totalBytes), ms(ps.totalMs), kb(ps.maxBytes), ms(ps.maxMs),
       ]);
-      const params = { links: LINKS, encoding: accept ?? "none" };
-      for (const [kind, p] of [["render", pr], ["sync", ps]] as const) {
+      for (const [kind, p, page] of [["render", pr, RENDER_PAGE], ["sync", ps, SYNC_PAGE]] as const) {
+        // Another page size is another workload: a series of its own.
+        const params = { links: LINKS, encoding: accept ?? "none", page };
         metrics.push(
           { metric: `link_scale.bench.${kind}.total_ms`, value: p.totalMs, unit: "ms", better: "lower", params },
           { metric: `link_scale.bench.${kind}.total_bytes`, value: p.totalBytes, unit: "bytes", better: "lower", params },

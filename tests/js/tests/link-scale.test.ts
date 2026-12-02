@@ -8,22 +8,22 @@
  * For each profile in LINK_SCALE_PROFILES (default loopback,wan) and each N in LINK_SCALE_COUNTS
  * (default 1000,5000,20000), on fresh executors:
  *
- *   1 publish   Alice writes N links to a private perspective and publishes it: the language
- *               sends them in one commit. Time until the server accepts it.
+ *   1 publish   Alice writes N links to a private perspective and publishes it. Time until the
+ *               link server holds all N (its database), in one commit or several.
  *   2 join      Bob joins. Time to Bob holding the room key, to his first query that finds a
- *               link, and to his holding all N; meanwhile Bob calls the language again and again
- *               (`otherAgents`), and the time of those calls is the wait in the language's queue
- *               behind the render.
+ *               link, and to his holding all N; meanwhile Bob makes a small language call again
+ *               and again (`otherAgents`), and its end-to-end time is `small_call_latency_ms`.
  *   3 commits   20 one-link commits, Alice and Bob in turn: time until the other side sees each.
- *   4 catch-up  Bob stops; Alice commits N/4 links; Bob starts again. Time from his executor
- *               ready to his holding every link.
+ *   4 catch-up  Bob stops; Alice commits N/4 links and the server holds them; Bob starts again.
+ *               Time from his executor ready to his holding every link.
  *
  * Then a breaking-point ramp per profile (LINK_SCALE_RAMP, default 2000,5000,10000,15000):
- * Alice commits ever larger diffs in one call, each to a room of its own, until one is not taken
- * at the first attempt. The largest taken is `max_commit_links`. A diff the server refuses must
- * fail cleanly: the language may try it a few times, not again and again (`RAMP_MAX_ATTEMPTS`).
- * A diff taken only after a retry (the client gave up while the server was still reading) ends
- * the ramp without failing it: that is a duplicate commit, and `server.commit_attempts` shows it.
+ * Alice adds ever larger diffs in one call, each to a room of its own that Bob has joined.
+ * `max_received_diff_links` is the largest diff Bob holds whole within the deadline. The ramp
+ * ends without failing only on a clean refusal: the server answers a commit with 4xx, the
+ * language tries it at most `RAMP_MAX_ATTEMPTS` times, and no commit is left unanswered. A diff
+ * that does not arrive in time fails the step. The ramp expects an executor that commits a large
+ * diff in batches; one that sends it in a single commit can fail the ramp on a large diff.
  *
  * The link server's request log counts every commit attempt; the executors log the language's
  * console at debug, where the key ring line is.
@@ -31,7 +31,7 @@
  * Writes $PERF_RESULTS_DIR/link-scale.json (when set) for the nightly history, params
  * {links, profile}; `scripts/perf/check` judges the numbers (rules `link-scale` in
  * scripts/perf/thresholds.json). The test fails only on a functional error: a link that never
- * arrives, a key that is never granted, a commit retried without end.
+ * arrives, a key that is never granted, a commit retried without end, a ramp step that hangs.
  *
  * Needs the local test languages (`pnpm run prepare-test-local`) and the built link server
  * (link-server/dist); run it with `pnpm run test:link-scale`.
@@ -39,6 +39,7 @@
 
 import { ChildProcess } from "node:child_process";
 import { readFileSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as chai from "chai";
@@ -49,6 +50,15 @@ import { parseCounts, percentile, writeResultsFile, type HistoryMetric } from ".
 import { LOOPBACK, NET_PROFILES, parseProfiles, startThrottleProxy, type ThrottleProxy } from "../helpers/throttle-proxy.js";
 import { startLinkServer, type LinkServerHandle } from "../utils/linkServer";
 import { serverLinkLang, type LinkLangConfig } from "../utils/linkLangConfig";
+
+/** The part of node:sqlite (Node 22.5+) used here: this package's @types/node predates it. */
+interface SqliteDb {
+  prepare(sql: string): { get(...params: unknown[]): unknown };
+  close(): void;
+}
+const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as {
+  DatabaseSync: new (file: string, options: { readOnly: boolean }) => SqliteDb;
+};
 
 const expect = chai.expect;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -176,14 +186,6 @@ class CommitLog {
   since(t: number, room: string): CommitAttempt[] {
     return this.attempts.filter((a) => a.at >= t && a.room === room);
   }
-
-  /** Resolves once a commit to `room` made after `t` is accepted; the error lists the answers there were. */
-  async waitAccepted(t: number, room: string, timeoutMs: number, label: string): Promise<void> {
-    await pollUntil(() => this.since(t, room).some((a) => a.status === 200), { timeoutMs, intervalMs: 100, label }).catch((err) => {
-      const statuses = this.since(t, room).map((a) => a.status ?? "no answer");
-      throw new Error(`${err.message}; commit attempts since: ${statuses.length === 0 ? "none" : statuses.join(", ")}`);
-    });
-  }
 }
 
 /** One executor in multi-user mode with one signed-in user. */
@@ -199,11 +201,22 @@ interface Node {
   clients: Ad4mClient[];
 }
 
+/** What `stopNode` releases: the ports, data, clients and process of a node, from its first step on. */
+type Started = Pick<Node, "name" | "ports" | "dataPath" | "clients"> & { executor: ChildProcess | null };
+
+/**
+ * Every node not stopped yet. The suite's afterEach stops them: a failed setup, a failed case
+ * and a case past its timeout (which Mocha does not cancel) all release their executors there.
+ */
+const running = new Set<Started>();
+
 async function startNode(name: string): Promise<Node> {
   const ports = await getFreePorts(3);
   registerPorts(ports);
   const [port, hcAdmin, hcApp] = ports;
   const dataPath = path.join(__dirname, "..", "tst-tmp", "agents", `link-scale-${name}`);
+  const started: Started = { name, ports, dataPath, executor: null, clients: [] };
+  running.add(started);
   const executor = await startExecutor(
     dataPath, BOOTSTRAP_SEED, port, hcAdmin, hcApp,
     false, ADMIN_CREDENTIAL, undefined, undefined, undefined, false, undefined, undefined,
@@ -211,9 +224,11 @@ async function startNode(name: string): Promise<Node> {
     true, // sharedStores: Bob finds the language and the neighbourhood Alice published
     EXECUTOR_ENV,
   );
+  started.executor = executor;
   const lines = new LineWatch();
   lines.follow(executor);
   const admin = new Ad4mClient(baseUrl(port), ADMIN_CREDENTIAL);
+  started.clients.push(admin);
   await admin.agent.generate("passphrase");
   await admin.runtime.setMultiUserEnabled(true);
   const email = `${name}@example.com`;
@@ -223,7 +238,8 @@ async function startNode(name: string): Promise<Node> {
   const token = await admin.agent.loginUser(email, PASSWORD);
   expect(token, `loginUser ${email}`).to.be.a("string").and.not.equal("");
   const user = new Ad4mClient(baseUrl(port), token);
-  return { name, port, ports, dataPath, executor, token, user, lines, clients: [admin, user] };
+  started.clients.push(user);
+  return Object.assign(started, { port, executor, token, user, lines });
 }
 
 /** Stop the node's executor and start it again on the same data; the user signs in again. */
@@ -241,8 +257,8 @@ async function restartNode(node: Node, stop: () => Promise<void> = async () => {
   node.clients.push(admin, node.user);
 }
 
-async function stopNode(node: Node | null): Promise<void> {
-  if (!node) return;
+async function stopNode(node: Started): Promise<void> {
+  if (!running.delete(node)) return;
   for (const client of node.clients) client.close();
   await gracefulShutdown(node.executor, `link-scale ${node.name}`, 60_000);
   deregisterPorts(node.ports);
@@ -270,8 +286,23 @@ describe("Link scale: the server link language over a growing room", function ()
   const metrics: HistoryMetric[] = [];
   let server: LinkServerHandle | null = null;
   let commits: CommitLog;
+  let serverDb: SqliteDb | null = null;
   const proxies = new Map<string, ThrottleProxy>();
   let languageHash = "";
+
+  /** The links the link server holds in the room: its active set, read from its database. */
+  const serverLinks = (roomId: string): number =>
+    (serverDb!.prepare("SELECT COUNT(*) AS n FROM links WHERE room_id = ?").get(roomId) as { n: number }).n;
+
+  /**
+   * Resolves once the server holds `n` links in the room, however many commits carry them; the
+   * error lists the commits made since `t`.
+   */
+  const serverHolds = (t: number, roomId: string, n: number, timeoutMs: number, label: string): Promise<void> =>
+    pollUntil(() => serverLinks(roomId) === n, { timeoutMs, intervalMs: 100, label }).catch((err) => {
+      const statuses = commits.since(t, roomId).map((a) => a.status ?? "no answer");
+      throw new Error(`${err.message}; the server holds ${serverLinks(roomId)}; commit attempts since: ${statuses.length === 0 ? "none" : statuses.join(", ")}`);
+    });
 
   /** The language config whose SERVER_URL is the profile's way to the server. */
   const configFor = (profile: string): LinkLangConfig =>
@@ -282,13 +313,20 @@ describe("Link scale: the server link language over a growing room", function ()
     expect(languageHash, `${SERVER_LINK_HASH_PATH}: run pnpm run prepare-test-local`).to.not.equal("");
     server = await startLinkServer();
     commits = new CommitLog(server.process);
+    serverDb = new DatabaseSync(path.join(server.dataDir, "data.sqlite"), { readOnly: true });
     for (const profile of PROFILES) {
       if (profile !== LOOPBACK) proxies.set(profile, await startThrottleProxy({ host: "127.0.0.1", port: server.port }, NET_PROFILES[profile]));
     }
   });
 
+  afterEach(async () => {
+    for (const node of [...running]) await stopNode(node);
+  });
+
   after(async () => {
+    for (const node of [...running]) await stopNode(node);
     for (const proxy of proxies.values()) await proxy.close();
+    serverDb?.close();
     await server?.kill();
     // Print and write what was measured, also when a case failed half way.
     if (metrics.length === 0) return;
@@ -310,162 +348,158 @@ describe("Link scale: the server link language over a growing room", function ()
           put(`${metric}.p95`, percentile(ms, 95), "ms");
         };
         const caseStart = now();
-        let alice: Node | null = null;
-        let bob: Node | null = null;
-        try {
-          alice = await startNode(`alice-${profile}-${n}`);
-          bob = await startNode(`bob-${profile}-${n}`);
+        const alice = await startNode(`alice-${profile}-${n}`);
+        const bob = await startNode(`bob-${profile}-${n}`);
 
-          // 1. Alice publishes a room holding n links: one commit.
-          const publishStart = now();
-          const room = await publishRoom(alice, configFor(profile), `link-scale ${profile} ${n}`, n);
-          await commits.waitAccepted(publishStart, room.roomId, timeoutMs, `the server accepts Alice's ${n} links`);
-          put("publish.accepted_ms", now() - publishStart, "ms");
+        // 1. Alice publishes a room holding n links: the server holds all of them, in one
+        // commit or several.
+        const publishStart = now();
+        const room = await publishRoom(alice, configFor(profile), `link-scale ${profile} ${n}`, n);
+        await serverHolds(publishStart, room.roomId, n, timeoutMs, `the server holds Alice's ${n} links`);
+        put("publish.accepted_ms", now() - publishStart, "ms");
 
-          // 2. Bob joins.
-          const key = bob.lines.watch(KEY_RING_LINE);
-          const joinStart = now();
-          const joined = await bob.user.neighbourhood.joinFromUrl(room.url);
-          const bobRoom = (await bob.user.perspective.byUUID(joined.uuid))!;
-          expect(bobRoom, "Bob has the joined perspective").to.not.equal(null);
-          const neighbourhood = bobRoom.getNeighbourhoodProxy();
-          let firstSeen = NaN;
-          let allSeen = NaN;
-          const smallCalls: number[] = [];
-          let stopCalls = false;
-          let lastCallError = "none";
-          // A small language call, again and again, until Bob holds every link: its time is
-          // mostly the wait in the language's queue behind the render. Each is a GET /peers on
-          // Bob's token, so they start SMALL_CALL_SPACING_MS apart: back to back they use up the
-          // server's per-token limit and Bob's own key fetch gets a 429.
-          const caller = (async () => {
-            while (!stopCalls) {
-              const t0 = now();
-              try {
-                await neighbourhood.otherAgents();
-                smallCalls.push(now() - t0);
-              } catch (err) {
-                // The link language is not installed yet: no queue to wait in.
-                lastCallError = String(err);
-              }
-              await sleep(Math.max(0, SMALL_CALL_SPACING_MS - (now() - t0)));
+        // 2. Bob joins.
+        const key = bob.lines.watch(KEY_RING_LINE);
+        const joinStart = now();
+        const joined = await bob.user.neighbourhood.joinFromUrl(room.url);
+        const bobRoom = (await bob.user.perspective.byUUID(joined.uuid))!;
+        expect(bobRoom, "Bob has the joined perspective").to.not.equal(null);
+        const neighbourhood = bobRoom.getNeighbourhoodProxy();
+        let firstSeen = NaN;
+        let allSeen = NaN;
+        const smallCalls: number[] = [];
+        let stopCalls = false;
+        let lastCallError = "none";
+        // A small language call, again and again, until Bob holds every link: its time is the
+        // whole call (RPC, the language's queue behind the render, GET /peers). Each is a GET
+        // /peers on Bob's token, so they start SMALL_CALL_SPACING_MS apart: back to back they use
+        // up the server's per-token limit and Bob's own key fetch gets a 429. Not awaited: a call
+        // that never answers must not hold up the teardown.
+        void (async () => {
+          while (!stopCalls) {
+            const t0 = now();
+            try {
+              await neighbourhood.otherAgents();
+              smallCalls.push(now() - t0);
+            } catch (err) {
+              // The link language is not installed yet.
+              lastCallError = String(err);
             }
-          })();
-          try {
-            await pollUntil(async () => {
-              const seen = await count(bobRoom);
-              if (seen > 0 && Number.isNaN(firstSeen)) firstSeen = now();
-              return seen === n;
-            }, { timeoutMs, intervalMs: 100, label: `Bob holds all ${n} links` });
-            allSeen = now();
-            // A small room can be whole before the language answers its first call.
-            await pollUntil(() => smallCalls.length > 0, { timeoutMs, intervalMs: 100, label: "Bob's language answers a small call" }).catch((err) => {
-              throw new Error(`${err.message}; last error: ${lastCallError}`);
-            });
-          } finally {
-            stopCalls = true;
-            await caller;
+            await sleep(Math.max(0, SMALL_CALL_SPACING_MS - (now() - t0)));
           }
-          expect(key.at, "Bob holds the room key").to.not.equal(null);
-          put("join.key_ms", key.at! - joinStart, "ms");
-          put("join.first_query_ms", firstSeen - joinStart, "ms");
-          put("join.all_links_ms", allSeen - joinStart, "ms");
-          putCalls("join.small_call_ms", smallCalls);
-
-          // 3. Small commits, Alice and Bob in turn, each seen by the other.
-          const seenAt = new Map<string, number>();
-          for (const p of [room.perspective, bobRoom]) {
-            p.on("link-added", ({ link }) => {
-              if (!seenAt.has(`${p.uuid} ${link.data.target}`)) seenAt.set(`${p.uuid} ${link.data.target}`, now());
-            });
-          }
-          // The listeners are registered on the executors before the first write.
-          await Promise.all([alice.user.perspective.all(), bob.user.perspective.all()]);
-          const latencies: number[] = [];
-          for (let i = 0; i < SMALL_COMMITS; i++) {
-            const [writer, reader] = i % 2 === 0 ? [room.perspective, bobRoom] : [bobRoom, room.perspective];
-            const [link] = links(`small-${i}`, 0, 1);
-            const sentAt = now();
-            await writer.add(link);
-            const seenKey = `${reader.uuid} ${link.target}`;
-            await pollUntil(() => seenAt.has(seenKey), { timeoutMs: signalTimeout(1, profile), intervalMs: 20, label: `small commit ${i} reaches the other side` });
-            latencies.push(seenAt.get(seenKey)! - sentAt);
-          }
-          putCalls("commit.latency_ms", latencies);
-
-          // 4. Bob offline while Alice commits n/4 links; time for Bob to catch up after his start.
-          const diff = Math.ceil(n / 4);
-          const total = n + SMALL_COMMITS + diff;
-          await restartNode(bob, async () => {
-            const diffAt = now();
-            await room.perspective.addLinks(links("offline", 0, diff));
-            await commits.waitAccepted(diffAt, room.roomId, signalTimeout(diff, profile), `the server accepts Alice's ${diff}-link diff`);
-          });
-          const readyAt = now();
-          let catchUpRoom: PerspectiveProxy | null = null;
+        })();
+        try {
           await pollUntil(async () => {
-            catchUpRoom ??= await bob!.user.perspective.byUUID(joined.uuid);
-            if (catchUpRoom === null) return false;
-            return (await count(catchUpRoom)) >= total;
-          }, { timeoutMs: signalTimeout(diff, profile), intervalMs: 100, label: `Bob holds all ${total} links after his restart` });
-          put("catchup.all_links_ms", now() - readyAt, "ms");
-          expect(await count(catchUpRoom!), "Bob's links of the room after the catch-up").to.equal(total);
-
-          // Every commit the server saw in this case: duplicates and retries show here.
-          put("server.commit_attempts", commits.since(caseStart, room.roomId).length, "count");
+            const seen = await count(bobRoom);
+            if (seen > 0 && Number.isNaN(firstSeen)) firstSeen = now();
+            return seen === n;
+          }, { timeoutMs, intervalMs: 100, label: `Bob holds all ${n} links` });
+          allSeen = now();
+          // A small room can be whole before the language answers its first call.
+          await pollUntil(() => smallCalls.length > 0, { timeoutMs, intervalMs: 100, label: "Bob's language answers a small call" }).catch((err) => {
+            throw new Error(`${err.message}; last error: ${lastCallError}`);
+          });
         } finally {
-          await stopNode(bob);
-          await stopNode(alice);
+          stopCalls = true;
         }
+        expect(key.at, "Bob holds the room key").to.not.equal(null);
+        put("join.key_ms", key.at! - joinStart, "ms");
+        put("join.first_query_ms", firstSeen - joinStart, "ms");
+        put("join.all_links_ms", allSeen - joinStart, "ms");
+        putCalls("join.small_call_latency_ms", smallCalls);
+
+        // 3. Small commits, Alice and Bob in turn, each seen by the other.
+        const seenAt = new Map<string, number>();
+        for (const p of [room.perspective, bobRoom]) {
+          p.on("link-added", ({ link }) => {
+            if (!seenAt.has(`${p.uuid} ${link.data.target}`)) seenAt.set(`${p.uuid} ${link.data.target}`, now());
+          });
+        }
+        // The listeners are registered on the executors before the first write.
+        await Promise.all([alice.user.perspective.all(), bob.user.perspective.all()]);
+        const latencies: number[] = [];
+        for (let i = 0; i < SMALL_COMMITS; i++) {
+          const [writer, reader] = i % 2 === 0 ? [room.perspective, bobRoom] : [bobRoom, room.perspective];
+          const [link] = links(`small-${i}`, 0, 1);
+          const sentAt = now();
+          await writer.add(link);
+          const seenKey = `${reader.uuid} ${link.target}`;
+          await pollUntil(() => seenAt.has(seenKey), { timeoutMs: signalTimeout(1, profile), intervalMs: 20, label: `small commit ${i} reaches the other side` });
+          latencies.push(seenAt.get(seenKey)! - sentAt);
+        }
+        putCalls("commit.latency_ms", latencies);
+
+        // 4. Bob offline while Alice commits n/4 links; time for Bob to catch up after his start.
+        const diff = Math.ceil(n / 4);
+        const total = n + SMALL_COMMITS + diff;
+        await restartNode(bob, async () => {
+          const diffAt = now();
+          await room.perspective.addLinks(links("offline", 0, diff));
+          await serverHolds(diffAt, room.roomId, total, signalTimeout(diff, profile), `the server holds Alice's ${diff}-link diff`);
+        });
+        const readyAt = now();
+        let catchUpRoom: PerspectiveProxy | null = null;
+        await pollUntil(async () => {
+          catchUpRoom ??= await bob.user.perspective.byUUID(joined.uuid);
+          if (catchUpRoom === null) return false;
+          return (await count(catchUpRoom)) >= total;
+        }, { timeoutMs: signalTimeout(diff, profile), intervalMs: 100, label: `Bob holds all ${total} links after his restart` });
+        put("catchup.all_links_ms", now() - readyAt, "ms");
+        expect(await count(catchUpRoom!), "Bob's links of the room after the catch-up").to.equal(total);
+
+        // Every commit the server saw in this case: duplicates and retries show here.
+        put("server.commit_attempts", commits.since(caseStart, room.roomId).length, "count");
       });
     }
   }
 
   for (const profile of PROFILES) {
-    it(`finds the largest commit over ${profile}`, async function () {
+    it(`finds the largest diff Bob receives over ${profile}`, async function () {
       this.timeout(RAMP.reduce((sum, s) => sum + 2 * signalTimeout(s, profile), 10 * 60_000));
-      let alice: Node | null = null;
-      try {
-        alice = await startNode(`alice-ramp-${profile}`);
-        let largest = 0;
-        let refused: { links: number; attempts: CommitAttempt[] } | null = null;
-        for (const size of RAMP) {
-          // A room per size, so a retry of a refused commit never counts for the next size.
-          const key = alice.lines.watch(KEY_RING_LINE);
-          const room = await publishRoom(alice, configFor(profile), `link-scale ramp ${profile} ${size}`, 0);
-          await pollUntil(() => key.at !== null, { timeoutMs: signalTimeout(0, profile), intervalMs: 100, label: "Alice mints the room key" });
-          const start = now();
-          await room.perspective.addLinks(links(`ramp-${size}`, 0, size));
-          // Accepted, or failed: a refusal (4xx), or the attempts of a retry loop.
-          await pollUntil(() => {
-            const attempts = commits.since(start, room.roomId);
-            return attempts.some((a) => a.status === 200) || attempts.length > RAMP_MAX_ATTEMPTS;
-          }, { timeoutMs: signalTimeout(size, profile), intervalMs: 100, label: `the server answers a commit of ${size} links` }).catch(() => {});
-          const attempts = commits.since(start, room.roomId);
-          console.log(`link-scale ramp ${profile}: ${size} links, ${attempts.length} attempt(s): ${attempts.map((a) => a.status ?? "no answer").join(", ")}`);
-          // Removing the room ends the language's retries of it.
-          await alice.user.perspective.remove(room.perspective.uuid);
-          // Taken at the first attempt; a 200 after a retry is a client that gave up while the
-          // server was still reading, so a duplicate commit, not a commit of this size.
-          if (attempts.length === 1 && attempts[0].status === 200) {
-            largest = size;
-            continue;
-          }
-          refused = { links: size, attempts };
-          break;
+      const alice = await startNode(`alice-ramp-${profile}`);
+      const bob = await startNode(`bob-ramp-${profile}`);
+      let largest = 0;
+      let failure: string | null = null;
+      for (const size of RAMP) {
+        // A room per size, so a retry of a refused commit never counts for the next size.
+        const key = alice.lines.watch(KEY_RING_LINE);
+        const room = await publishRoom(alice, configFor(profile), `link-scale ramp ${profile} ${size}`, 0);
+        await pollUntil(() => key.at !== null, { timeoutMs: signalTimeout(0, profile), intervalMs: 100, label: "Alice mints the room key" });
+        const joined = await bob.user.neighbourhood.joinFromUrl(room.url);
+        const bobRoom = (await bob.user.perspective.byUUID(joined.uuid))!;
+        expect(bobRoom, "Bob has the joined perspective").to.not.equal(null);
+        const start = now();
+        await room.perspective.addLinks(links(`ramp-${size}`, 0, size));
+        const attempts = () => commits.since(start, room.roomId);
+        const refusals = () => attempts().filter((a) => a.status !== null && a.status >= 400);
+        // Bob holds the whole diff, or the language is in a retry loop of refused commits.
+        let held = 0;
+        const timedOut = await pollUntil(async () => {
+          held = await count(bobRoom);
+          return held === size || refusals().length > RAMP_MAX_ATTEMPTS;
+        }, { timeoutMs: signalTimeout(size, profile), intervalMs: 100, label: `Bob holds the ${size}-link diff` }).then(() => null, (err: Error) => err.message);
+        const made = attempts();
+        const refused = refusals().length;
+        const statuses = made.map((a) => a.status ?? "no answer").join(", ") || "none";
+        console.log(`link-scale ramp ${profile}: ${size} links, Bob holds ${held}, commit attempts: ${statuses}`);
+        // Removing the room ends the language's retries of it.
+        await alice.user.perspective.remove(room.perspective.uuid);
+        await bob.user.perspective.remove(bobRoom.uuid);
+        if (held === size) {
+          largest = size;
+          continue;
         }
-        metrics.push({ metric: "link_scale.max_commit_links", value: largest, unit: "links", better: "higher", params: { profile } });
-        expect(largest, "the smallest ramp step is accepted").to.be.greaterThan(0);
-        if (refused && !refused.attempts.some((a) => a.status === 200)) {
-          expect(refused.attempts.length, `the language sends the commit of ${refused.links} links`).to.be.greaterThan(0);
-          expect(
-            refused.attempts.length,
-            `a commit of ${refused.links} links fails cleanly, not in a retry loop (statuses: ${refused.attempts.map((a) => a.status ?? "no answer").join(", ")})`,
-          ).to.be.at.most(RAMP_MAX_ATTEMPTS);
-        }
-      } finally {
-        await stopNode(alice);
+        // The ramp ends without failing only where the server refused the diff and the language
+        // gave up cleanly: a refusal, no retry loop, no commit left unanswered. A diff that just
+        // does not arrive in time fails the step.
+        const clean = refused > 0 && refused <= RAMP_MAX_ATTEMPTS && made.every((a) => a.status !== null);
+        if (!clean) failure = `the ${size}-link diff: Bob holds ${held}; commit attempts: ${statuses}${timedOut ? `; ${timedOut}` : ""}`;
+        break;
       }
+      // The history gets the number also when a step failed: the steps below it were held.
+      metrics.push({ metric: "link_scale.max_received_diff_links", value: largest, unit: "links", better: "higher", params: { profile } });
+      expect(failure, "each ramp step is held by Bob or cleanly refused by the server").to.equal(null);
+      expect(largest, "Bob holds the smallest ramp step").to.be.greaterThan(0);
     });
   }
 });

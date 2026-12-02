@@ -386,3 +386,27 @@ test("a commit body over the 10 MiB limit gets a readable 413 and changes nothin
     assert.equal(accepted.status, 200, "the same link in a body under the limit is taken");
   });
 });
+
+test("a valid commit body just under 10 MiB is taken", async () => {
+  await withServer(async (server) => {
+    const roomId = randomUUID();
+    const agent = await createTestAgent();
+    const token = await authenticateAgent(server.url, roomId, agent);
+    const limit = 10 * 1024 * 1024;
+
+    // One link whose target fills the body to 1 KiB under the limit; base64 makes the
+    // ciphertext 4/3 of the plaintext.
+    const bodyOf = async (targetBytes: number) => {
+      const link = await createSignedLink(agent, { source: "a", predicate: "rel", target: "x".repeat(targetBytes) });
+      return { link, bytes: Buffer.byteLength(JSON.stringify({ additions: [link], removals: [] })) };
+    };
+    const probe = await bodyOf(1024);
+    const { link, bytes } = await bodyOf(1024 + Math.floor(((limit - 1024 - probe.bytes) * 3) / 4));
+    assert.ok(bytes <= limit && bytes > limit - 2048, `the body is just under the limit (${bytes} bytes)`);
+
+    const accepted = await postJson(`${server.url}/rooms/${roomId}/commit`, { additions: [link], removals: [] }, token);
+    assert.equal(accepted.status, 200);
+    const sync = await getJson<{ diffs: PerspectiveDiff[] }>(`${server.url}/rooms/${roomId}/sync?since=0`, token);
+    assert.deepEqual(sync.body.diffs.flatMap((d) => d.additions.map((l) => l.link_hash)), [link.link_hash]);
+  });
+});

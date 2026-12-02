@@ -51,7 +51,7 @@
     { "job": "link-scale", "metric": "link_scale.*.p50", "min_delta": 500, "_metric": "One small call or commit. Over wan a round trip is 285 ms, so a few hundred ms is one more trip." },
     { "job": "link-scale", "metric": "link_scale.*.p95", "min_delta": 2000, "_min_delta": "One slow call out of tens: a small call that lands behind a render page waits for all of it." },
     { "job": "link-scale", "metric": "link_scale.server.commit_attempts", "factor": 1.3, "min_delta": 3, "_metric": "Every commit the link server saw in one case (publish, 20 small commits, the offline diff). Duplicates and retries raise it." },
-    { "job": "link-scale", "metric": "link_scale.max_commit_links", "factor": 1.5, "min_delta": 1, "floor": 2000, "_floor": "The largest single commit (links of about 1.5 kB on the wire) the server accepted, from the ramp's sizes. Below the ramp's first size is a room that cannot publish 2000 links at once." },
+    { "job": "link-scale", "metric": "link_scale.max_received_diff_links", "factor": 1.5, "min_delta": 1, "floor": 2000, "_floor": "The largest diff, added in one call, that the other member held whole within the deadline, from the ramp's sizes. Below the ramp's first size is a room that cannot take 2000 links at once." },
     { "job": "link-scale", "metric": "link_scale.bench.*_bytes", "factor": 1.1, "min_delta": 1024, "_metric": "The link server's large-room bench: the bytes are fixed by the data and the encoding, so a change is a change in the format." },
     { "job": "link-scale", "metric": "link_scale.bench.*_ms", "min_delta": 200, "_metric": "The bench's render and sync on loopback, no executor: CPU and SQLite only." }
   ]

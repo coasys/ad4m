@@ -67,13 +67,14 @@ trend page. The full contract is the header of `scripts/perf/perf.mjs`.
   - `link-scale`: two files.
     - The link server's bench (`link-server/bench/large-room.ts`, `LINKS` 30000) writes
       `$PERF_RESULTS_DIR/link-server-bench.json`: `link_scale.bench.{render,sync}.{total_ms,
-      total_bytes,max_page_ms,max_page_bytes}`, params `{links, encoding}`.
+      total_bytes,max_page_ms,max_page_bytes}`, params `{links, encoding, page}` (`page`: links per render page or diffs per sync page).
     - `tests/js/tests/link-scale.test.ts` writes `$PERF_RESULTS_DIR/link-scale.json`, per
       network profile and room size (params `{links, profile}`): `link_scale.publish.accepted_ms`,
-      `.join.{key_ms,first_query_ms,all_links_ms}`, `.join.small_call_ms.{p50,p95}` (the
-      language queue's wait during the render), `.commit.latency_ms.{p50,p95}`,
+      `.join.{key_ms,first_query_ms,all_links_ms}`, `.join.small_call_latency_ms.{p50,p95}`
+      (a small language call's end-to-end time during the render), `.commit.latency_ms.{p50,p95}`,
       `.catchup.all_links_ms`, `.server.commit_attempts`; and per profile
-      `link_scale.max_commit_links` (higher is better, params `{profile}`).
+      `link_scale.max_received_diff_links`, the largest diff the other executor holds whole in
+      time (higher is better, params `{profile}`).
 - A new nightly measurement writes a results JSON file (`{"metrics": [...]}`)
   into `$PERF_RESULTS_DIR`. Wrap the job's tests in `perf_setup` and
   `perf_finish` (`.circleci/config.yml`).

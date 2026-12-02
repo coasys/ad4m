@@ -1965,12 +1965,14 @@ jobs:
   # How the server link language and the link server hold up as a room grows
   # (tests/js/tests/link-scale.test.ts): two executors in multi-user mode, no Holochain, one
   # link server, over loopback and over the throttling proxy's `wan` profile. Per profile and
-  # room size (1000, 5000, 20000 links): publish, join (key, first query, all links, the
-  # language queue's wait), small commits, an offline catch-up; then a ramp of single commits
-  # for the largest the server takes (`max_commit_links`). First the link server's large-room
+  # room size (1000, 5000, 20000 links): publish, join (key, first query, all links, a small
+  # call's latency), small commits, an offline catch-up; then a ramp of diffs for the largest
+  # the other executor holds in time (`max_received_diff_links`; expects coasys/ad4m#2043's
+  # batched commits). First the link server's large-room
   # bench. Metrics carry `params: {links, profile}`; scripts/perf/check judges them by the
   # `link-scale` rules in scripts/perf/thresholds.json. The test fails only on a functional
-  # error (a link that never arrives, no key, a commit retried without end). Nightly only, in
+  # error (a link that never arrives, no key, a commit retried without end, a ramp step that
+  # hangs). Nightly only, in
   # `nightly-llm-e2e`, in a serial group of its own; it builds its own binaries.
   link-scale:
     machine: true
