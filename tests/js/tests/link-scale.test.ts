@@ -12,7 +12,8 @@
  *               link server holds all N (its database), in one commit or several.
  *   2 join      Bob joins. Time to Bob holding the room key, to his first query that finds a
  *               link, and to his holding all N; meanwhile Bob makes a small language call again
- *               and again (`otherAgents`), and its end-to-end time is `small_call_latency_ms`.
+ *               and again (`otherAgents`), and its end-to-end time is `small_call_latency_ms`
+ *               (calls started before Bob holds all N; left out when there is none).
  *   3 commits   20 one-link commits, Alice and Bob in turn: time until the other side sees each.
  *   4 catch-up  Bob stops; Alice commits N/4 links and the server holds them; Bob starts again.
  *               Time from his executor ready to his holding every link.
@@ -20,9 +21,9 @@
  * Then a breaking-point ramp per profile (LINK_SCALE_RAMP, default 2000,5000,10000,15000):
  * Alice adds ever larger diffs in one call, each to a room of its own that Bob has joined.
  * `max_received_diff_links` is the largest diff Bob holds whole within the deadline. The ramp
- * ends without failing only on a clean refusal: the server answers a commit with 4xx, the
- * language tries it at most `RAMP_MAX_ATTEMPTS` times, and no commit is left unanswered. A diff
- * that does not arrive in time fails the step. The ramp expects an executor that commits a large
+ * ends without failing only on a clean refusal: the server answers a commit with 4xx and none
+ * with 5xx, the language makes at most `RAMP_MAX_ATTEMPTS` commits of the diff, and no commit is
+ * left unanswered. A diff that does not arrive in time fails the step. The ramp expects an executor that commits a large
  * diff in batches; one that sends it in a single commit can fail the ramp on a large diff.
  *
  * The link server's request log counts every commit attempt; the executors log the language's
@@ -242,19 +243,29 @@ async function startNode(name: string): Promise<Node> {
   return Object.assign(started, { port, executor, token, user, lines });
 }
 
-/** Stop the node's executor and start it again on the same data; the user signs in again. */
-async function restartNode(node: Node, stop: () => Promise<void> = async () => {}): Promise<void> {
+/**
+ * Stop the node's executor and start it again on the same data; the user signs in again.
+ * Returns the time the new executor reported ready.
+ */
+async function restartNode(node: Node, stop: () => Promise<void> = async () => {}): Promise<number> {
   for (const client of node.clients.splice(0)) client.close();
   await gracefulShutdown(node.executor, `link-scale ${node.name}`, 60_000);
   await stop();
   // The same arguments, without the init that would wipe the data.
   node.executor = await spawnExecutor(node.executor.spawnargs.slice(1), node.port, { env: EXECUTOR_ENV });
+  const readyAt = now();
+  if (!running.has(node)) {
+    // The cleanup ran while the new executor started, so it stopped the old one only.
+    await gracefulShutdown(node.executor, `link-scale ${node.name}`, 60_000);
+    throw new Error(`link-scale ${node.name}: stopped during its restart`);
+  }
   node.lines = new LineWatch();
   node.lines.follow(node.executor);
   const admin = new Ad4mClient(baseUrl(node.port), ADMIN_CREDENTIAL);
   await admin.agent.unlock("passphrase", true);
   node.user = new Ad4mClient(baseUrl(node.port), node.token);
   node.clients.push(admin, node.user);
+  return readyAt;
 }
 
 async function stopNode(node: Started): Promise<void> {
@@ -367,7 +378,7 @@ describe("Link scale: the server link language over a growing room", function ()
         const neighbourhood = bobRoom.getNeighbourhoodProxy();
         let firstSeen = NaN;
         let allSeen = NaN;
-        const smallCalls: number[] = [];
+        const smallCalls: { start: number; ms: number }[] = [];
         let stopCalls = false;
         let lastCallError = "none";
         // A small language call, again and again, until Bob holds every link: its time is the
@@ -380,7 +391,7 @@ describe("Link scale: the server link language over a growing room", function ()
             const t0 = now();
             try {
               await neighbourhood.otherAgents();
-              smallCalls.push(now() - t0);
+              smallCalls.push({ start: t0, ms: now() - t0 });
             } catch (err) {
               // The link language is not installed yet.
               lastCallError = String(err);
@@ -406,7 +417,9 @@ describe("Link scale: the server link language over a growing room", function ()
         put("join.key_ms", key.at! - joinStart, "ms");
         put("join.first_query_ms", firstSeen - joinStart, "ms");
         put("join.all_links_ms", allSeen - joinStart, "ms");
-        putCalls("join.small_call_latency_ms", smallCalls);
+        // Only a call started before Bob held every link ran during the render.
+        const duringRender = smallCalls.filter((c) => c.start < allSeen).map((c) => c.ms);
+        if (duringRender.length > 0) putCalls("join.small_call_latency_ms", duringRender);
 
         // 3. Small commits, Alice and Bob in turn, each seen by the other.
         const seenAt = new Map<string, number>();
@@ -432,12 +445,11 @@ describe("Link scale: the server link language over a growing room", function ()
         // 4. Bob offline while Alice commits n/4 links; time for Bob to catch up after his start.
         const diff = Math.ceil(n / 4);
         const total = n + SMALL_COMMITS + diff;
-        await restartNode(bob, async () => {
+        const readyAt = await restartNode(bob, async () => {
           const diffAt = now();
           await room.perspective.addLinks(links("offline", 0, diff));
           await serverHolds(diffAt, room.roomId, total, signalTimeout(diff, profile), `the server holds Alice's ${diff}-link diff`);
         });
-        const readyAt = now();
         let catchUpRoom: PerspectiveProxy | null = null;
         await pollUntil(async () => {
           catchUpRoom ??= await bob.user.perspective.byUUID(joined.uuid);
@@ -478,21 +490,22 @@ describe("Link scale: the server link language over a growing room", function ()
           held = await count(bobRoom);
           return held === size || refusals().length > RAMP_MAX_ATTEMPTS;
         }, { timeoutMs: signalTimeout(size, profile), intervalMs: 100, label: `Bob holds the ${size}-link diff` }).then(() => null, (err: Error) => err.message);
+        // Removing the room ends the language's retries of it. The verdict reads the attempts
+        // after it, so it counts a retry that started during the removal.
+        await alice.user.perspective.remove(room.perspective.uuid);
+        await bob.user.perspective.remove(bobRoom.uuid);
         const made = attempts();
         const refused = refusals().length;
         const statuses = made.map((a) => a.status ?? "no answer").join(", ") || "none";
         console.log(`link-scale ramp ${profile}: ${size} links, Bob holds ${held}, commit attempts: ${statuses}`);
-        // Removing the room ends the language's retries of it.
-        await alice.user.perspective.remove(room.perspective.uuid);
-        await bob.user.perspective.remove(bobRoom.uuid);
         if (held === size) {
           largest = size;
           continue;
         }
         // The ramp ends without failing only where the server refused the diff and the language
-        // gave up cleanly: a refusal, no retry loop, no commit left unanswered. A diff that just
-        // does not arrive in time fails the step.
-        const clean = refused > 0 && refused <= RAMP_MAX_ATTEMPTS && made.every((a) => a.status !== null);
+        // gave up cleanly: a 4xx refusal, at most RAMP_MAX_ATTEMPTS commits, each answered and
+        // none with a server error (5xx). A diff that just does not arrive in time fails the step.
+        const clean = refused > 0 && made.length <= RAMP_MAX_ATTEMPTS && made.every((a) => a.status !== null && a.status < 500);
         if (!clean) failure = `the ${size}-link diff: Bob holds ${held}; commit attempts: ${statuses}${timedOut ? `; ${timedOut}` : ""}`;
         break;
       }

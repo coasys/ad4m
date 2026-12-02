@@ -71,7 +71,8 @@ trend page. The full contract is the header of `scripts/perf/perf.mjs`.
     - `tests/js/tests/link-scale.test.ts` writes `$PERF_RESULTS_DIR/link-scale.json`, per
       network profile and room size (params `{links, profile}`): `link_scale.publish.accepted_ms`,
       `.join.{key_ms,first_query_ms,all_links_ms}`, `.join.small_call_latency_ms.{p50,p95}`
-      (a small language call's end-to-end time during the render), `.commit.latency_ms.{p50,p95}`,
+      (a small language call's end-to-end time during the render; left out when no call
+      started before the render ended), `.commit.latency_ms.{p50,p95}`,
       `.catchup.all_links_ms`, `.server.commit_attempts`; and per profile
       `link_scale.max_received_diff_links`, the largest diff the other executor holds whole in
       time (higher is better, params `{profile}`).

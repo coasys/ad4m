@@ -1,8 +1,9 @@
 /**
  * Unit tests of the throttling TCP proxy (helpers/throttle-proxy.ts): it carries bytes intact
- * both ways, passes a clean close on after the data, resets the other side on a reset, and
- * reads profile lists. No timing assertions: the rate and the delay are checked by
- * throttle-proxy.timing.test.ts, which runs in the nightly link-scale job.
+ * both ways, passes a clean close on after the data, resets the other side on a reset, closes
+ * every socket before its close resolves, and reads profile lists. No timing assertions: the
+ * rate and the delay are checked by throttle-proxy.timing.test.ts, which runs in the nightly
+ * link-scale job.
  * `pnpm run test-perf-unit`.
  */
 
@@ -88,8 +89,16 @@ describe("throttle proxy", () => {
 
   it("stops reading the sender while the receiver does not read", async function () {
     this.timeout(30_000);
-    // A server that never reads: only the kernel buffers between the proxy and it take bytes.
-    server = await listen((socket) => socket.pause());
+    // A server that reads the first MiB, then stops: after that only the kernel buffers between
+    // the proxy and it take bytes.
+    const initial = 1024 * 1024;
+    let received = 0;
+    server = await listen((socket) =>
+      socket.on("data", (c: Buffer) => {
+        received += c.length;
+        if (received >= initial) socket.pause();
+      }),
+    );
     proxy = await startThrottleProxy({ host: "127.0.0.1", port: portOf(server) }, FAST);
     const total = 64 * 1024 * 1024;
     const client = net.connect({ port: proxy.port, host: "127.0.0.1" });
@@ -104,6 +113,8 @@ describe("throttle proxy", () => {
       last = proxy.stats.upBytes;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
+    // A proxy that forwards nothing would hold still too.
+    expect(received, "bytes the server read").to.be.at.least(initial);
     // Socket buffers on loopback hold a few MB at most; the rest must wait at the sender.
     expect(proxy.stats.upBytes).to.be.below(total / 4);
     client.destroy();
@@ -117,13 +128,47 @@ describe("throttle proxy", () => {
       const client = net.connect({ port: proxy.port, host: "127.0.0.1" });
       client.on("error", () => {});
       client.write(Buffer.alloc(100));
-      // The proxy has the bytes once it set a timer to deliver them.
-      while (clock.countTimers() === 0) await new Promise((resolve) => setImmediate(resolve));
+      // The proxy has the bytes once it set a timer to deliver them. The deadline is real time
+      // (performance is not faked) and ends before Mocha's timeout, so `finally` restores the clock.
+      const deadline = performance.now() + 10_000;
+      while (clock.countTimers() === 0) {
+        if (performance.now() > deadline) throw new Error("the proxy set no delivery timer within 10 s");
+        await new Promise((resolve) => setImmediate(resolve));
+      }
       await proxy.close();
       proxy = null;
       expect(clock.countTimers(), "timers left after close").to.equal(0);
     } finally {
       clock.restore();
+    }
+  });
+
+  it("closes an upstream socket that is still connecting before close resolves", async () => {
+    server = await listen(() => {});
+    proxy = await startThrottleProxy({ host: "127.0.0.1", port: portOf(server) }, FAST);
+    const connect = net.connect;
+    const stub = sinon.stub(net, "connect");
+    try {
+      // The proxy's connection handler calls connect; this test continues in the same turn of
+      // the event loop, before the upstream socket can connect.
+      const opened = new Promise<net.Socket>((resolve) => {
+        stub.callsFake(((options: net.NetConnectOpts) => {
+          const upstream = connect(options);
+          resolve(upstream);
+          return upstream;
+        }) as typeof net.connect);
+      });
+      const client = connect({ port: proxy.port, host: "127.0.0.1" });
+      client.on("error", () => {});
+      const socket = await opened;
+      expect(socket.connecting, "upstream still connecting").to.equal(true);
+      let closed = false;
+      socket.once("close", () => (closed = true));
+      await proxy.close();
+      proxy = null;
+      expect(closed, "upstream closed when close resolves").to.equal(true);
+    } finally {
+      stub.restore();
     }
   });
 

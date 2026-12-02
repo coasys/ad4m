@@ -131,7 +131,7 @@ the largest Bob holds whole within the deadline (`max_received_diff_links`).
   `link-server/dist` and its native modules (`pnpm --filter @coasys/link-server install`).
 - The test fails only on a functional error: a room key that never comes, a link that never
   arrives, a count off after the catch-up, a ramp step Bob does not hold in time (only a clean
-  refusal ends the ramp: a 4xx, at most 3 attempts, none left unanswered). A slow number is
+  refusal ends the ramp: a 4xx, no 5xx, at most 3 attempts, none left unanswered). A slow number is
   judged by `scripts/perf/check` (rules `link-scale` in `thresholds.json`).
 - Commits are read from the link server's request log (`POST /rooms/<id>/commit` and its
   status), so retries and duplicates show as `server.commit_attempts`. The room key is the

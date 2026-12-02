@@ -138,6 +138,8 @@ export async function startThrottleProxy(target: { host: string; port: number },
   const stats = { connections: 0, upBytes: 0, downBytes: 0 };
   /** Stops both pipes of a connection and resets its sockets. */
   const teardowns = new Set<() => void>();
+  /** Every socket not closed yet, both sides: `close()` waits for them. */
+  const sockets = new Set<net.Socket>();
   // Half-open on both sides: an end (FIN) travels through the delay like data, so a reply the
   // server sends just before it closes still arrives.
   const server = net.createServer({ allowHalfOpen: true }, (client) => {
@@ -151,14 +153,18 @@ export async function startThrottleProxy(target: { host: string; port: number },
       up.stop();
       down.stop();
       if (!client.destroyed) client.resetAndDestroy();
-      if (!upstream.destroyed) upstream.resetAndDestroy();
+      // A connecting socket would reset only once it connects: destroy it now.
+      if (upstream.connecting) upstream.destroy();
+      else if (!upstream.destroyed) upstream.resetAndDestroy();
     };
     teardowns.add(teardown);
     // An error on either side resets the other; a clean end is passed on by the pipes.
     client.on("error", teardown);
     upstream.on("error", teardown);
     for (const socket of [client, upstream]) {
+      sockets.add(socket);
       socket.on("close", (hadError) => {
+        sockets.delete(socket);
         if (client.destroyed && upstream.destroyed) teardowns.delete(teardown);
         if (hadError) teardown();
       });
@@ -174,11 +180,12 @@ export async function startThrottleProxy(target: { host: string; port: number },
     port,
     profile,
     stats,
-    close: () =>
-      new Promise<void>((resolve) => {
-        for (const teardown of teardowns) teardown();
-        teardowns.clear();
-        server.close(() => resolve());
-      }),
+    close: async () => {
+      // The server's close waits for the accepted sockets only, not for the upstream ones.
+      const closed = [...sockets].map((socket) => new Promise((resolve) => socket.once("close", resolve)));
+      for (const teardown of teardowns) teardown();
+      teardowns.clear();
+      await Promise.all([new Promise<void>((resolve) => server.close(() => resolve())), ...closed]);
+    },
   };
 }
