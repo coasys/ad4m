@@ -169,9 +169,11 @@ impl KeyBinding {
         }
     }
 
-    /// Records a valid verdict at `head_seq`, read at `at`.
+    /// Records a valid verdict at `head_seq`, read at `at`. Neither value moves
+    /// backwards: a check that finishes late must not replace a newer one, which
+    /// is also how the row stores them.
     pub fn checked(&self, head_seq: u64, at: u64) {
-        self.head_seq.store(head_seq, Ordering::SeqCst);
+        self.head_seq.fetch_max(head_seq, Ordering::SeqCst);
         self.checked_at.fetch_max(at, Ordering::SeqCst);
     }
 
@@ -1054,6 +1056,29 @@ mod tests {
             "did:key:z6Mk{name}{}",
             uuid::Uuid::new_v4().simple()
         ))
+    }
+
+    /// A check that finished late must not move the live head backwards. The row
+    /// keeps the greater seq (`renew_grant` / `note_key_check`); the binding does too.
+    #[test]
+    fn a_later_check_cannot_lower_the_live_head() {
+        let binding = KeyBinding::new(
+            "did:scid:coasys:1:s".into(),
+            "k".into(),
+            "d2".into(),
+            5,
+            100,
+        );
+        binding.checked(4, 90);
+        assert_eq!(binding.head_seq(), 5, "an older head replaced the live one");
+        assert_eq!(
+            binding.checked_at(),
+            100,
+            "an older check replaced the live time"
+        );
+        binding.checked(6, 110);
+        assert_eq!(binding.head_seq(), 6);
+        assert_eq!(binding.checked_at(), 110);
     }
 
     // A grant on the main agent names no DID, as minted and as read back after a restart: a

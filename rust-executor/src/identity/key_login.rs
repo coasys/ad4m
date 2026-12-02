@@ -442,7 +442,13 @@ fn check_audience(
 /// path, a query, credentials) is not an origin.
 pub fn normalise_origin(origin: &str) -> Result<String, String> {
     let not = |why: &str| format!("{origin} is not an http(s) origin: {why}");
-    let mut url = url::Url::parse(origin.trim()).map_err(|e| not(&e.to_string()))?;
+    let trimmed = origin.trim();
+    // The parser drops `.` and `..` before `path()` is read, so a path is refused
+    // on the supplied text.
+    if supplied_origin_has_path(trimmed) {
+        return Err(not("it has a path, a query or a fragment"));
+    }
+    let mut url = url::Url::parse(trimmed).map_err(|e| not(&e.to_string()))?;
     let scheme = match url.scheme() {
         "http" | "ws" => "http",
         "https" | "wss" => "https",
@@ -461,6 +467,31 @@ pub fn normalise_origin(origin: &str) -> Result<String, String> {
     url.set_scheme(scheme)
         .map_err(|_| not("the scheme cannot change"))?;
     Ok(url.origin().ascii_serialization())
+}
+
+/// `true` when the supplied `origin` has a path, query or fragment beyond an
+/// optional trailing `/`. An IPv6 host is the `[...]` part.
+fn supplied_origin_has_path(origin: &str) -> bool {
+    let Some((_, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    let after_host = if let Some(rest) = rest.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((_, after)) => after,
+            None => return false,
+        }
+    } else {
+        rest
+    };
+    if after_host.contains('?') || after_host.contains('#') {
+        return true;
+    }
+    let path = if let Some(stripped) = after_host.strip_prefix(':') {
+        stripped.find('/').map(|i| &stripped[i..]).unwrap_or("")
+    } else {
+        after_host.find('/').map(|i| &after_host[i..]).unwrap_or("")
+    };
+    !(path.is_empty() || path == "/")
 }
 
 /// Whether the normalised origin `origin` names this machine: `localhost` (or a name under
@@ -1276,6 +1307,31 @@ fn end_key_on_verdict(scid: &str, key: &str) -> usize {
     }
 }
 
+/// What the cached log says about one key at start. Unavailable is not a verdict.
+#[derive(Clone, Copy)]
+enum CachedVerdict {
+    Admits,
+    Refused,
+    Unavailable,
+}
+
+/// Grants of one key still undecided when the re-check's deadline drops the pass.
+/// Drop puts them back so the outage fallback still sees them.
+struct UndecidedGrants<'a> {
+    map: &'a mut BTreeMap<(String, String), Vec<Arc<LiveGrant>>>,
+    id: (String, String),
+    left: Vec<Arc<LiveGrant>>,
+}
+
+impl Drop for UndecidedGrants<'_> {
+    fn drop(&mut self) {
+        if !self.left.is_empty() {
+            self.map
+                .insert(self.id.clone(), std::mem::take(&mut self.left));
+        }
+    }
+}
+
 /// Reads the key of every live key-bound grant again from the store, whatever the cache's age
 /// (a cached read up to an interval old would let a revocation the cache missed stand for two
 /// intervals): a key no longer valid, or a bot's, ends its grants; a valid one records the
@@ -1287,6 +1343,10 @@ pub async fn recheck_key_grants(
     now: u64,
     attempts: &RecheckAttempts,
 ) -> usize {
+    // The grace is decided when the fallback runs. A stalled read makes that
+    // later than `now`, which is the pass's start. Tests pass `now` and do not
+    // advance time, so the two agree there.
+    let started = tokio::time::Instant::now();
     let mut by_key: BTreeMap<(String, String), Vec<Arc<LiveGrant>>> = BTreeMap::new();
     for grant in Grants::global().key_bound() {
         if let Some(binding) = &grant.key {
@@ -1346,8 +1406,17 @@ pub async fn recheck_key_grants(
             };
             match read {
                 Ok(found) if found.admits() => {
-                    let mut to_end = Vec::new();
-                    for grant in grants {
+                    // A deadline drops this future. Grants not yet decided go back
+                    // into `by_key` so the fallback still sees them; a grant already
+                    // found ineligible is ended before the next await.
+                    let mut pending = UndecidedGrants {
+                        map: &mut by_key,
+                        id: (scid.clone(), key.clone()),
+                        left: grants,
+                    };
+                    let mut i = 0;
+                    while i < pending.left.len() {
+                        let grant = pending.left[i].clone();
                         if let Some(binding) = &grant.key {
                             binding.checked(found.head_seq, now);
                             // The check is kept in the row too, so a restart reads when the key
@@ -1363,12 +1432,13 @@ pub async fn recheck_key_grants(
                         // The grant's agent must still speak for the identity, as
                         // `role_for` asked at the mint.
                         if !agent_speaks(service, &grant, &scid).await {
-                            to_end.push(grant);
+                            let grant = pending.left.remove(i);
+                            ended += end_on_verdict(vec![grant], &key);
+                        } else {
+                            i += 1;
                         }
                     }
-                    if !to_end.is_empty() {
-                        ended += end_on_verdict(to_end, &key);
-                    }
+                    pending.left.clear();
                 }
                 Ok(_) | Err(SessionKeyError::NotListed) => {
                     ended += end_key_on_verdict(&scid, &key);
@@ -1381,6 +1451,7 @@ pub async fn recheck_key_grants(
         }
     })
     .await;
+    let decided = now.saturating_add(started.elapsed().as_secs());
     for ((scid, key), grants) in by_key {
         // A read that did not answer in [`KEY_READ_TIMEOUT`], or that the pass did not
         // reach within it, counts as the outage it is: the grant's own last check
@@ -1410,7 +1481,7 @@ pub async fn recheck_key_grants(
                     let mut to_end = Vec::new();
                     for g in grants {
                         let past_grace = g.key.as_ref().is_some_and(|b| {
-                            now.saturating_sub(b.checked_at()) >= STORE_OUTAGE_GRACE
+                            decided.saturating_sub(b.checked_at()) >= STORE_OUTAGE_GRACE
                         });
                         if past_grace || !agent_speaks(service, &g, &scid).await {
                             to_end.push(g);
@@ -1432,25 +1503,41 @@ pub async fn recheck_key_grants(
 /// trusted seq, ends its grants here — the revocation the cache persisted ends its
 /// sessions even when the write that ended them never landed (a failed pending note and
 /// a failed revocation), and before the watcher's first pass could run.
+/// A cache that cannot judge is not a verdict: the grant stays while its last
+/// successful check is inside [`STORE_OUTAGE_GRACE`], the same bound the re-check uses.
 /// Returns how many active grants ended.
 pub async fn end_key_grants_revoked_in_cache(service: &IdentityService, grants: &Grants) -> usize {
-    let mut checked: HashMap<(String, String), bool> = HashMap::new();
+    let now = super::service::now();
+    let mut checked: HashMap<(String, String), CachedVerdict> = HashMap::new();
     let mut to_end: Vec<Arc<LiveGrant>> = Vec::new();
     for grant in grants.key_bound() {
         let Some(binding) = &grant.key else {
             continue;
         };
-        let admits = match checked.entry((binding.scid.clone(), binding.key.clone())) {
+        let verdict = match checked.entry((binding.scid.clone(), binding.key.clone())) {
             std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-            std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(
-                service
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let verdict = match service
                     .resolver
                     .cached_session_key(&binding.scid, &binding.key)
                     .await
-                    .is_ok_and(|found| found.admits()),
-            ),
+                {
+                    Ok(found) if found.admits() => CachedVerdict::Admits,
+                    Ok(_) | Err(SessionKeyError::NotListed) => CachedVerdict::Refused,
+                    Err(SessionKeyError::StoreUnavailable) => CachedVerdict::Unavailable,
+                };
+                *entry.insert(verdict)
+            }
         };
-        if !admits || !agent_speaks(service, &grant, &binding.scid).await {
+        let end = match verdict {
+            CachedVerdict::Refused => true,
+            CachedVerdict::Admits => !agent_speaks(service, &grant, &binding.scid).await,
+            CachedVerdict::Unavailable => {
+                now.saturating_sub(binding.checked_at()) >= STORE_OUTAGE_GRACE
+                    || !agent_speaks(service, &grant, &binding.scid).await
+            }
+        };
+        if end {
             to_end.push(grant);
         }
     }
@@ -3100,6 +3187,8 @@ mod tests {
             "ad4m.example.org",
             "ftp://ad4m.example.org",
             "https://ad4m.example.org/api/v1/ws",
+            "https://ad4m.example.org/settings/..",
+            "https://ad4m.example.org/.",
             "https://ad4m.example.org?x=1",
             "https://user:pw@ad4m.example.org",
             "",
@@ -3955,9 +4044,17 @@ mod tests {
         .unwrap();
         world.log.events.push(revoke_phone);
         accept_signed(&world.service.cache, &world.log.events).await;
-        // The store cannot confirm it: only the change the watcher buffered ends the
-        // session now (the re-check keeps the grant on its fresh check).
+        // The store cannot confirm it. Hold the re-check's read so that pass cannot
+        // reach the cached revocation before the assertion: only the change the
+        // watcher buffered ends the session.
         world.store.store_down.store(true, Ordering::SeqCst);
+        let stalled = Arc::new(tokio::sync::Notify::new());
+        world
+            .store
+            .stall_for
+            .lock()
+            .unwrap()
+            .insert(world.did.clone(), stalled);
         let service = Arc::new(world.service);
         let watch = tokio::spawn(run_key_session_watch(
             service.clone(),
@@ -3971,6 +4068,7 @@ mod tests {
             }
         }
         assert_eq!(session.check(), Err(AuthError::Revoked));
+        world.store.stall_for.lock().unwrap().clear();
         watch.abort();
         no_operator();
     }
@@ -4718,6 +4816,151 @@ mod tests {
         no_operator();
     }
 
+    // A cache that holds no log is not a verdict. A grant checked inside the outage
+    // grace stays; one whose check is already past the grace ends. A key the cached
+    // log refuses still ends (covered by the restart test above).
+    #[tokio::test]
+    async fn a_startup_pass_keeps_a_recent_grant_when_the_cache_cannot_judge() {
+        let world = world(236).await;
+        world.operate();
+        let recent = Grants::global()
+            .insert(
+                LiveGrant::for_test("startup-recent", AgentContext::main_agent(), now() + 3600)
+                    .operator_role()
+                    .bound_to(KeyBinding::new(
+                        "0-nolog".into(),
+                        "z6Mk0-nolog".into(),
+                        "d1".into(),
+                        0,
+                        now(),
+                    )),
+            )
+            .unwrap();
+        let stale = Grants::global()
+            .insert(
+                LiveGrant::for_test("startup-stale", AgentContext::main_agent(), now() + 3600)
+                    .operator_role()
+                    .bound_to(KeyBinding::new(
+                        "0-nolog".into(),
+                        "z6Mk0-nolog".into(),
+                        "d1".into(),
+                        0,
+                        now() - STORE_OUTAGE_GRACE - 5,
+                    )),
+            )
+            .unwrap();
+        end_key_grants_revoked_in_cache(&world.service, Grants::global()).await;
+        assert!(
+            !recent.is_ended(),
+            "an unreadable cache ended a grant still inside the outage grace"
+        );
+        assert!(
+            stale.is_ended(),
+            "a grant past the outage grace stayed open with no cached verdict"
+        );
+        end_leftover_key_grants();
+        no_operator();
+    }
+
+    // The outage grace is decided when the fallback runs, not when the pass started.
+    // A read that stalls past the grace ends the grant at that decision.
+    #[tokio::test(start_paused = true)]
+    async fn an_outage_grace_that_ends_during_a_stalled_read_ends_the_grant() {
+        use tokio::sync::Notify;
+        let mut world = world(237).await;
+        world.operate();
+        let result = world.login_as(&world.phone).await.unwrap();
+        let session = open(&result.token).unwrap();
+        let checked = session.key_binding().unwrap().checked_at();
+        let pass_now = checked + STORE_OUTAGE_GRACE - 30;
+        let stalled = Arc::new(Notify::new());
+        world
+            .store
+            .stall_for
+            .lock()
+            .unwrap()
+            .insert(world.did.clone(), stalled.clone());
+        let service = Arc::new(world.service);
+        let recheck = tokio::spawn(async move {
+            recheck_key_grants(&service, pass_now, &RecheckAttempts::default()).await
+        });
+        entered_store(&stalled).await;
+        tokio::time::advance(Duration::from_secs(90)).await;
+        recheck.await.unwrap();
+        assert_eq!(
+            session.check(),
+            Err(AuthError::Revoked),
+            "the grace expired while the read was stalled"
+        );
+        world.store.stall_for.lock().unwrap().clear();
+        end_leftover_key_grants();
+        no_operator();
+    }
+
+    // A grant already found ineligible is ended before the pass waits on the next
+    // grant of the same key. A deadline during that wait must not drop the decision.
+    #[tokio::test(start_paused = true)]
+    async fn an_ineligible_grant_ends_before_the_next_lookup_of_its_key() {
+        use tokio::sync::Notify;
+        let mut world = world(239).await;
+        world.operate();
+        let _bound = MainBound::to(&world.log.scid());
+        let binding = KeyBinding::new(world.did.clone(), world.phone.key(), "d2".into(), 1, now());
+        let silent = Grants::global()
+            .insert(
+                LiveGrant::for_test(
+                    "a-silent",
+                    AgentContext::managed("did:key:z6MkSilent239".into()),
+                    now() + 3600,
+                )
+                .bound_to(KeyBinding::new(
+                    binding.scid.clone(),
+                    binding.key.clone(),
+                    binding.key_id.clone(),
+                    binding.head_seq(),
+                    binding.checked_at(),
+                )),
+            )
+            .unwrap();
+        let main = did_for_context(&AgentContext::main_agent()).unwrap();
+        let agent_key = device_multikey(&main).unwrap();
+        add_key(
+            &mut world.log,
+            agent_key.to_string(),
+            enc_key_of(&agent_key).unwrap(),
+            KeyLife::Standing,
+        );
+        accept_signed(&world.service.cache, &world.log.events).await;
+        *world.store.events.lock().unwrap() = world.log.events.clone();
+        Grants::global()
+            .insert(
+                LiveGrant::for_test("b-paused", AgentContext::main_agent(), now() + 3600)
+                    .bound_to(binding),
+            )
+            .unwrap();
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *crate::identity::resolver::tests::PAUSE_CACHED_KEY
+            .lock()
+            .unwrap() = Some((agent_key.to_string(), entered.clone(), release.clone()));
+        let service = Arc::new(world.service);
+        let recheck = tokio::spawn(async move {
+            recheck_key_grants(&service, now(), &RecheckAttempts::default()).await
+        });
+        entered_store(&entered).await;
+        tokio::time::advance(KEY_RECHECK_INTERVAL + Duration::from_secs(1)).await;
+        recheck.await.unwrap();
+        assert!(
+            silent.is_ended(),
+            "the ineligible grant was still open after the pass deadline"
+        );
+        release.notify_one();
+        *crate::identity::resolver::tests::PAUSE_CACHED_KEY
+            .lock()
+            .unwrap() = None;
+        end_leftover_key_grants();
+        no_operator();
+    }
+
     // A key whose read came back revoked ends its grant when that result arrives, not
     // at the pass's deadline: another key's read stalled to the deadline holds nothing.
     #[tokio::test(start_paused = true)]
@@ -5287,7 +5530,7 @@ mod tests {
             let session = session.clone();
             async move { renew(&service, &session, proof, at).await }
         });
-        entered.notified().await;
+        entered_store(&entered).await;
         tokio::time::advance(Duration::from_secs(10)).await;
         release.notify_one();
         assert_eq!(
