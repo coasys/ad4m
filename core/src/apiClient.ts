@@ -229,7 +229,8 @@ export class ApiClient {
     getBaseUrl(): string { return this.baseUrl }
     getToken(): string | undefined { return this.token }
 
-    /** Use `token` from now on: a renewed key session's, say. A socket opened
+    /** Use `token` from now on: a renewed key session's, of the same principal
+     *  (see `Ad4mClient.setToken`). A socket opened
      *  with a different token is replaced — the session it carries is that
      *  token's principal's, so an anonymous or old-grant socket would stay what
      *  it is. Calls that went out on it settle there (a reply resolves by id
@@ -276,8 +277,8 @@ export class ApiClient {
             this._superseded.delete(ws)
             ws.close()
         }
-        // As after a lost socket: the replaced one's events are no longer heard, and the new
-        // token may be another principal, so what the mirror holds may be old.
+        // As after a lost socket: the replaced one's events are no longer heard, so what the
+        // mirror holds may be old.
         if (this._liveWs === ws) {
             this._liveWs = null
             this.mirror.markAllStale(false)

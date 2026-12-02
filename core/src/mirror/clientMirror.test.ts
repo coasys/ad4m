@@ -274,13 +274,11 @@ describe('values and events across a lost socket, a close and a cold start', () 
     it('a scalar read after setToken replaced the socket goes to the executor, not to the stored value', async () => {
         await ownDid()
         expect(asks('agent.status')).toBe(1)
-        // The new token may be another principal, and the replaced socket's events are no
-        // longer heard: the stored value may be old.
-        Sock.handle = (msg) => (msg.type === 'agent.status' ? status('did:test:other') : {})
+        // The replaced socket's events are no longer heard: the stored value may be old.
         ad4m.setToken('token-2')
         const read = ownDid()
         await settle()
-        expect(await read).toBe('did:test:other')
+        expect(await read).toBe('did:test:me')
         expect(asks('agent.status')).toBe(2)
     })
 

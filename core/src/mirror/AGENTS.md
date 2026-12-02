@@ -19,7 +19,8 @@ Each of these values has this one getter.
   is up) calls `invalidate`: the entry is stale and reloads at once only if it
   has subscribers. One rule for the absence of a socket: the loss of the socket
   that had opened (`ApiClient._onClose`), its replacement by `ApiClient.setToken`
-  (its events stop, and the new token may be another principal), a refused token (`ApiClient._failAuth`:
+  (its events stop; the token stays the same principal's, so the caches kept through a
+  loss stay too), a refused token (`ApiClient._failAuth`:
   close code 1008 or a 401, after which no reconnect comes) and `closeAll()`
   (`Mirror.reset`) mark every value stale and send **no request**
   (`markAllStale(false)`, `invalidate(false)`, `markStale(false)`). Every socket
