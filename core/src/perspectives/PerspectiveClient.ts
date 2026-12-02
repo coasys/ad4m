@@ -481,10 +481,12 @@ export class PerspectiveClient {
         ))
     }
 
-    /** Pending interpretation overlays (LLM suggestions awaiting human accept/reject). */
-    async interpretationOverlays(uuid: string): Promise<InterpretationOverlayInfo[]> {
+    /** Pending interpretation overlays (LLM suggestions awaiting human accept/reject).
+     *  With a `scope`, only the overlays on the records the links `<scope.id> <scope.predicate> ?`
+     *  point to; the executor filters, so the other overlays are never sent. */
+    async interpretationOverlays(uuid: string, scope?: RawScope): Promise<InterpretationOverlayInfo[]> {
         const overlays = await this.#apiClient.call(
-            'perspective.interpretationOverlays', { uuid },
+            'perspective.interpretationOverlays', { uuid, scope },
         )
         return overlays.map(({ base, kind, run, inferred }) => ({
             base, run, inferred, kind: kind === 'create' ? 'create' : 'update',

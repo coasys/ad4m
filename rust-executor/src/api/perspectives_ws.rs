@@ -1748,15 +1748,36 @@ async fn reject_interpretation_handler(
 }
 
 /// `perspective.interpretationOverlays` — pending overlay suggestions in the
-/// perspective (read-only), for a UI to surface human accept/reject.
+/// perspective (read-only), for a UI to surface human accept/reject. With a
+/// `scope` (`{ id, predicate }`), only the overlays on the records the links
+/// `<id> <predicate> ?` point to; without, every overlay. A scope of another
+/// shape, or with a predicate that is not an IRI, is a 400.
 async fn interpretation_overlays_handler(
     params: Value,
     _ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
     use crate::perspectives::interpretation::overlay::list_overlays;
+    use crate::perspectives::model_query::types::Scope;
 
+    let body: InterpretationOverlaysParams = serde_json::from_value(params.clone())
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    match &body.scope {
+        None => {}
+        Some(Scope::Raw { predicate, .. })
+            if crate::perspectives::model_query::utils::emittable_iri(predicate) => {}
+        Some(Scope::Raw { predicate, .. }) => {
+            return Err(WsRpcError::bad_request(format!(
+                "Invalid scope: predicate `{predicate}` is not a valid IRI"
+            )))
+        }
+        Some(_) => {
+            return Err(WsRpcError::bad_request(
+                "Invalid scope: interpretationOverlays takes a raw scope { id, predicate }",
+            ))
+        }
+    }
     let perspective = guarded_perspective(&params).await?;
-    let overlays = list_overlays(&perspective)
+    let overlays = list_overlays(&perspective, body.scope.as_ref())
         .await
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
     Ok(serde_json::to_value(overlays)?)
@@ -2167,7 +2188,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         reject_interpretation_handler,
     )
     .guard(update());
-    map.method::<PerspectiveUuidParams, Vec<OverlayView>>(
+    map.method::<InterpretationOverlaysParams, Vec<OverlayView>>(
         "perspective.interpretationOverlays",
         interpretation_overlays_handler,
     )
@@ -2570,6 +2591,18 @@ pub struct PerspectiveAddAutoProcessorParams {
 pub struct PerspectiveRemoveAutoProcessorParams {
     pub uuid: String,
     pub processor_id: String,
+}
+
+/// `scope` limits the list to the overlays on the targets of `<scope.id>
+/// <scope.predicate> ?`; omit it for every overlay of the perspective. Only the
+/// raw `{ id, predicate }` form is accepted.
+#[derive(Deserialize, TS)]
+#[ts(export)]
+pub struct InterpretationOverlaysParams {
+    pub uuid: String,
+    #[serde(default)]
+    #[ts(optional, type = "{ id: string; predicate: string }")]
+    pub scope: Option<crate::perspectives::model_query::types::Scope>,
 }
 
 /// `property` scopes the resolution to one predicate; omit it for the whole base.
