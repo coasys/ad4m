@@ -31,7 +31,7 @@
 //! step 1 reads is the value the record's hydrated row carries, whichever way
 //! its class answers, so the order is the one hydrating every row would give.
 //! Creation time (`timestamp`, `createdAt`, and the default order) is the
-//! earliest link hydration reads ([`SortKey::CreatedAt`]), not the conformance
+//! earliest link hydration reads (`sparql_builder::created_at_query`), not the conformance
 //! link a paged single-class read sorts on.
 //!
 //! Membership comes from step 1, as on a paged single-class read: under an
@@ -61,7 +61,7 @@ use super::query::{execute_model_query_inner, select_ids, walk_order, with_walk}
 use super::relations::{choose, SUBJECT_CLASSES_KEY, SUBJECT_CLASS_KEY};
 use super::types::{
     ModelQueryInput, ModelQueryResult, ModelShape, OrderDirection, ProjectionInput, Scope,
-    ShapeResolver, SortKey, WhereCondition,
+    ShapeResolver, WhereCondition,
 };
 use crate::perspectives::shacl_parser::class_name_of;
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
@@ -75,7 +75,7 @@ use std::sync::Arc;
 ///
 /// A one-element union is still a union: its rows carry `__subjectClass`, which
 /// a single-class query's rows do not.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum QueryClasses {
     One(String),
     Union(Vec<String>),
@@ -176,7 +176,7 @@ fn subject_classes_value(classified: Option<&Vec<String>>, chosen: &str) -> Valu
 /// Where a class's value for one order key comes from when the class's id
 /// phase answers it, so the record is not hydrated to be sorted.
 enum KeySource {
-    /// Creation time: `?_first_ts` of [`SortKey::CreatedAt`], the earliest
+    /// Creation time: `?_first_ts` of `sparql_builder::created_at_query`, the earliest
     /// link hydration reads, so the `timestamp` the class's rows carry.
     CreatedAt,
     /// A scalar property, as `?_sort_str`: the lexical value `parse_literal`
@@ -249,17 +249,17 @@ async fn members_from_ids(
         KeySource::Property(p) => Some(p),
         _ => None,
     });
-    let sort_key = match predicates.next() {
+    let property = match predicates.next() {
         Some(p) if predicates.all(|q| q == p) => {
             if sources.iter().any(|s| matches!(s, KeySource::CreatedAt)) {
                 return Ok(None);
             }
-            SortKey::Property(p.clone())
+            Some(p.as_str())
         }
         Some(_) => return Ok(None),
-        None => SortKey::CreatedAt,
+        None => None,
     };
-    let Some(rows) = select_ids(stop, store, shape, select, resolver, sort_key).await? else {
+    let Some(rows) = select_ids(stop, store, shape, select, resolver, property).await? else {
         return Ok(None);
     };
     Ok(Some(
@@ -334,6 +334,24 @@ fn refuse_unanswerable(classes: &[String], query: &ModelQueryInput) -> Result<()
 /// abstract class (#1435) checks these before it resolves its classes, so
 /// whether it is refused does not depend on what happens to be installed.
 pub(crate) fn refuse_union_reads(query: &ModelQueryInput) -> Result<(), Error> {
+    // The keyset is one class's `(first timestamp, id)` order in the store;
+    // the union sorts and pages its rows in the executor. An abstract class
+    // is read as a union of the classes it resolves to, so it is refused too.
+    if query.after.is_some() {
+        return Err(anyhow!(
+            "classNames / abstract class: `after` cursors are not supported over several \
+             classes. Page the union with `limit`/`offset`, or query one class at a time."
+        ));
+    }
+    // An `include` cursor is refused here too: the selection query clears
+    // `include`, and an empty page never reaches the per-class fetch that
+    // refuses it (query.rs), so whether it errored would depend on the rows.
+    if super::cursor::include_sends_cursor(query) {
+        return Err(anyhow!(
+            "classNames / abstract class: `after` cursors page a top-level query only. \
+             An `include` sub-query takes `limit`/`offset`."
+        ));
+    }
     // A per-anchor limit and a walk pick their rows inside the store, once per
     // class, so `limitPerAnchor: 5` would keep five per anchor *per class*.
     if let Some(Scope::Traverse {
@@ -488,6 +506,7 @@ pub async fn execute_union_query_with_views(
         return Ok(ModelQueryResult {
             instances: vec![],
             total_count,
+            next_cursor: None,
         });
     }
     // The requested classes whose step-1 query returned each record.
@@ -627,6 +646,7 @@ pub async fn execute_union_query_with_views(
             order: None,
             limit: None,
             offset: None,
+            after: None,
             count: None,
             ..query.clone()
         };
@@ -650,6 +670,7 @@ pub async fn execute_union_query_with_views(
     Ok(ModelQueryResult {
         instances: page.iter().filter_map(|m| hydrated.remove(&m.id)).collect(),
         total_count,
+        next_cursor: None,
     })
 }
 

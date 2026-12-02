@@ -16,10 +16,8 @@ export type { ApplyTemplateRequest } from "./ApplyTemplateRequest";
 export type { CommitBatchRequest } from "./CommitBatchRequest";
 export type { CreateExpressionRequest } from "./CreateExpressionRequest";
 export type { CreatePerspectiveRequest } from "./CreatePerspectiveRequest";
-export type { CreateSubjectRequest } from "./CreateSubjectRequest";
 export type { DiscardBatchRequest } from "./DiscardBatchRequest";
 export type { EmbedRequest } from "./EmbedRequest";
-export type { ExecuteCommandsRequest } from "./ExecuteCommandsRequest";
 export type { ExportRequest } from "./ExportRequest";
 export type { ExpressionManyRequest } from "./ExpressionManyRequest";
 export type { FriendSendMessageRequest } from "./FriendSendMessageRequest";
@@ -30,8 +28,10 @@ export type { GetSubjectDataRequest } from "./GetSubjectDataRequest";
 export type { HostRate } from "./HostRate";
 export type { ImportAgentRequest } from "./ImportAgentRequest";
 export type { ImportRequest } from "./ImportRequest";
+export type { InvalidReason } from "./InvalidReason";
 export type { JoinNeighbourhoodRequest } from "./JoinNeighbourhoodRequest";
 export type { LinkLanguageTemplatesRequest } from "./LinkLanguageTemplatesRequest";
+export type { LinkVerdict } from "./LinkVerdict";
 export type { LocalAiBackend } from "./LocalAiBackend";
 export type { LocalAiBasis } from "./LocalAiBasis";
 export type { LocalAiCpu } from "./LocalAiCpu";
@@ -79,17 +79,20 @@ export type { UpdateLinkRequest } from "./UpdateLinkRequest";
 export type { UpdatePerspectiveRequest } from "./UpdatePerspectiveRequest";
 export type { VerifySignatureRequest } from "./VerifySignatureRequest";
 export type { WriteSettingsRequest } from "./WriteSettingsRequest";
-// The run contract: the executor's log and its config file (runtime.logTail, runtime.config,
-// runtime.setConfig, config-changed).
+// The run contract: the executor's log and its config file (runtime.logTail, runtime.setLogFilter,
+// runtime.logFilter, runtime.config, runtime.setConfig, config-changed).
 export type { ConfigChanged } from "./ConfigChanged";
 export type { ConfigKeyInfo } from "./ConfigKeyInfo";
 export type { ConfigRefusal } from "./ConfigRefusal";
 export type { KeyClass } from "./KeyClass";
+export type { LogFilter } from "./LogFilter";
 export type { LogTail } from "./LogTail";
 export type { LogTailParams } from "./LogTailParams";
+export type { SetLogFilterParams } from "./SetLogFilterParams";
 export type { Pinned } from "./Pinned";
 export type { RefusalReason } from "./RefusalReason";
 export type { RuntimeConfig } from "./RuntimeConfig";
+export type { RuntimeImportPerspectiveResult } from "./RuntimeImportPerspectiveResult";
 export type { SetConfigParams } from "./SetConfigParams";
 export type { SetConfigResult } from "./SetConfigResult";
 export type { AiCapability } from "./AiCapability";
@@ -123,6 +126,7 @@ export type { DidResolutionMetadata } from "./DidResolutionMetadata";
 export type { DidResolutionResult } from "./DidResolutionResult";
 export type { DidVerificationMethod } from "./DidVerificationMethod";
 export type { ForkRecord } from "./ForkRecord";
+export type { FlowRefusal } from "./FlowRefusal";
 export type { IdentityForkEvent } from "./IdentityForkEvent";
 export type { IdentityLog } from "./IdentityLog";
 export type { IdentityStatus } from "./IdentityStatus";
@@ -154,19 +158,13 @@ export type { ShapeAction } from "./ShapeAction";
 export type { ShapeConformanceCondition } from "./ShapeConformanceCondition";
 export type { ShapeJson } from "./ShapeJson";
 export type { ShapeSummary } from "./ShapeSummary";
-// The validated instance writes (perspective.instance*): bodies, results, and the
-// error data of a refused write (RpcError.data).
-export type { InstanceCreate } from "./InstanceCreate";
-export type { InstanceUpdate } from "./InstanceUpdate";
-export type { InstanceRemove } from "./InstanceRemove";
-export type { InstanceAddToCollection } from "./InstanceAddToCollection";
-export type { InstanceRemoveFromCollection } from "./InstanceRemoveFromCollection";
-export type { InstanceCreated } from "./InstanceCreated";
-export type { InstanceUpdated } from "./InstanceUpdated";
-export type { InstanceRemoved } from "./InstanceRemoved";
-export type { CollectionItemAdded } from "./CollectionItemAdded";
-export type { CollectionItemRemoved } from "./CollectionItemRemoved";
-export type { CollectionItems } from "./CollectionItems";
+// The validated instance write (perspective.mutate): its params, ops and result, and
+// the error data of a refused write (RpcError.data).
+export type { PerspectiveMutateParams } from "./PerspectiveMutateParams";
+export type { PerspectiveMutateResult } from "./PerspectiveMutateResult";
+export type { MutateOp } from "./MutateOp";
+export type { ParentRef } from "./ParentRef";
+export type { Returns } from "./Returns";
 export type { InstanceError } from "./InstanceError";
 export type { ValidationError } from "./ValidationError";
 export type { ValidationProblem } from "./ValidationProblem";
