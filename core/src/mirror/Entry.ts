@@ -36,12 +36,16 @@ export function canonical(value: unknown): string {
             : v) ?? 'undefined'
 }
 
+/** How many times an `await` reads again after a change overtook its answer (see `Entry.then`). */
+export const OVERTAKEN_READS = 3
+
 /**
  * One data point the executor owns. The transitions follow the mirror's state diagram:
  * a read of an `unknown`, `stale` or `error` entry sends one request (`loading`); the answer
  * makes it `fresh`; a pushed value replaces it; an invalidation, a reconnect or a lag marker
  * makes it `stale`. An answer is kept only when nothing changed the entry since its request
- * went out, so one sent before a reconnect reaches its readers once and is dropped.
+ * went out; an `await` then waits for the entry's next value, up to {@link OVERTAKEN_READS}
+ * more reads (see `#settle`).
  * A failure is never kept. With a stored copy, the first read shows the copy to subscribers
  * as `stale` and then loads once; no read resolves with the copy. The other rules of a keyed
  * store (age, size limits) are not here: see `KeyedCache`.
@@ -107,7 +111,20 @@ export class Entry<T> implements Live<T> {
         onfulfilled?: ((value: T) => R1 | PromiseLike<R1>) | null,
         onrejected?: ((reason: any) => R2 | PromiseLike<R2>) | null,
     ): Promise<R1 | R2> {
-        return this.#read().then(onfulfilled, onrejected)
+        return this.#settle(0).then(onfulfilled, onrejected)
+    }
+
+    /**
+     * The value for an `await`: a value the entry holds. An answer a change overtook is not kept,
+     * so the reader waits for the next value (pushed, or read again), at most
+     * {@link OVERTAKEN_READS} more times; after that it gets the newest answer, still not kept,
+     * so an entry that changes faster than a round trip cannot hold its reader for ever.
+     */
+    #settle(round: number): Promise<T> {
+        return this.#read().then((value) => {
+            if (this.#state === 'fresh') return this.#value as T
+            return round < OVERTAKEN_READS ? this.#settle(round + 1) : value
+        })
     }
 
     #read(): Promise<T> {
@@ -154,6 +171,7 @@ export class Entry<T> implements Live<T> {
         try { loading = this.#load() } catch (e) { loading = Promise.reject(e) }
         const request = loading.then(
             (value) => {
+                // Overtaken by an event, a loss or a reset: the answer may be older than the change.
                 if (version !== this.#version) return value
                 this.#accept(value)
                 // The one held, which may be an equal object the entry had before.

@@ -672,10 +672,11 @@ describe('what drops a stored value', () => {
 
         answerNewer();
         expect(await newer).toEqual(['p1', 'p2']);
-        // The older request was answered from before the perspectives existed.
+        // The older request was answered from before the perspectives existed: not kept, and its
+        // reader gets the list the entry holds.
         perspectives = [];
         answerOlder();
-        expect(await older).toEqual([]);
+        expect(await older).toEqual(['p1', 'p2']);
         await turn();
         expect(kept(LIVE, '"p1"')).toHaveLength(1);
         expect(kept(LIVE, '"p2"')).toHaveLength(1);
