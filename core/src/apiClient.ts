@@ -276,6 +276,12 @@ export class ApiClient {
             this._superseded.delete(ws)
             ws.close()
         }
+        // As after a lost socket: the replaced one's events are no longer heard, and the new
+        // token may be another principal, so what the mirror holds may be old.
+        if (this._liveWs === ws) {
+            this._liveWs = null
+            this.mirror.markAllStale(false)
+        }
     }
 
     /** Perform an HTTP request, using an injected fetch implementation if provided. */
