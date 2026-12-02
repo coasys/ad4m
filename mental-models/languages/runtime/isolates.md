@@ -23,7 +23,7 @@ Sandbox (`JsCore::new_for_language`):
 |---|---|
 | agent | `agentDid`, `agentSigningKeyId`, `agentSign`, `agentSignStringHex`, `agentOpenSealed`, `agentCreateSignedExpression`, `agentGetAllLocalUserDids`, `agentCreateSignedExpressionForUser`, `agentDidForUser` |
 | Holochain | `holochainRegisterDnas`, `holochainAppInfo`, `holochainCall`, `holochainCallAsync` |
-| HTTP, hash | `httpFetch` (fails after 10 s without progress, URL secrets redacted in errors), `hash` |
+| HTTP, hash | `httpFetch` (fails after a 10 s stall, or past 10 s plus 64 KiB/s of the bytes moved; URL secrets redacted in errors), `hash` |
 | language context | `languageStorageDirectory`, `languageAddress`, `languageSettings` |
 | emit | `emitPerspectiveDiff`, `emitSyncStateChange`, `emitTelepresenceSignal`, `emitSignal` |
 | storage | `storageGet`, `storagePut`, `storageDelete`, `storageListKeys`; optional `readStorageFile`, `writeStorageFile` |

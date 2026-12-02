@@ -111,7 +111,8 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   stops at the last page. Without it a fresh member whose first render
   failed would never load the room (BUG-115). One exception: a store that
   does not hash to the room's revision renders again (below). The host's
-  `httpFetch` fails a call after 10 s without progress, and the language
+  `httpFetch` fails a call after a 10 s stall or past its budget (10 s plus
+  64 KiB/s of the bytes moved), and the language
   cannot raise it for `/render`.
 - **A link the key it names does not open costs that link only.** Its
   ciphertext or payload is malformed, and a key version is fixed by its

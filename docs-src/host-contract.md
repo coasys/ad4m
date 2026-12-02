@@ -78,7 +78,7 @@ Promise (backed by `#[op2(async)]` ops or by `fetch`).
 | **Utils / hash** | | |
 | `hash(data)` | SYNC | `UTILS.hash` |
 | **HTTP fetch** | | |
-| `httpFetch(url, method, headersJson, body, maxBytes?)` | ASYNC | `host.js` over `globalThis.fetch`; fails after 10 s without progress, 32 MiB reply cap |
+| `httpFetch(url, method, headersJson, body, maxBytes?)` | ASYNC | `host.js` over `globalThis.fetch`; fails after a 10 s stall or past 10 s + 64 KiB/s of the bytes moved, 32 MiB reply cap |
 | **File I/O extension** | | |
 | `readStorageFile(path)` | SYNC | `LANGUAGE_CONTROLLER.readStorageFile` |
 | `writeStorageFile(path, content)` | SYNC | `LANGUAGE_CONTROLLER.writeStorageFile` |
@@ -240,28 +240,30 @@ provide the platform builtins they use.
 
 Declared in `host.d.ts` under the label "Spec section 7.2b" (the
 interface spec does not number it yet). `host.js` runs it over
-`globalThis.fetch` (`host.js:219-271`):
+`globalThis.fetch` (`host.js:220-278`):
 
-- A stall timeout: the call fails when nothing moves for 10 s. The
-  wait for the response headers adds the upload of the body at 64 KiB/s
-  (fetch does not report upload progress); each chunk of the reply body
-  starts a new 10 s. A steady transfer may take longer than 10 s in
-  total. The timeout error names the URL and the wait that ran out.
+- Two time bounds; the first one reached fails the call. A stall: no
+  reply chunk for 10 s. A budget: 10 s plus the bytes moved (the request
+  body, then the reply so far) at 64 KiB/s. Fetch does not report upload
+  progress, so until the response headers only the budget applies. A
+  steady transfer may take longer than 10 s; a server that drips bytes
+  is cut off at its budget. The timeout error names the URL and the
+  bound that ran out.
 - The reply body is read as a stream and refused as soon as it passes
   32 MiB — or the caller's lower `maxBytes` — with an error whose
   `code` is `"too-large"`.
 - Returns `{ status, body }` for every completed HTTP response,
   whatever the status. Rejects on network failure, timeout, the size
   cap — and on request/argument errors: `method`, `headers` and `url`
-  are passed to `fetch` unvalidated (`host.js:231-234`), so a malformed
+  are passed to `fetch` unvalidated (`host.js:232-235`), so a malformed
   URL, an invalid method or header, or a forbidden combination fails
   before any network access. A lowercase `get` with a nonempty body
-  slips past the case-sensitive body guard (`:232`) and is rejected by
+  slips past the case-sensitive body guard (`:233`) and is rejected by
   `fetch` after method normalization. Timeout and other failures are
   plain `Error`s; only the size cap carries `code: "too-large"`. Error
   messages redact credentials and query strings.
 - `headersJson` is a JSON object string; malformed JSON is silently
-  treated as empty headers (`:221-229`), not rejected. `body` is a
+  treated as empty headers (`:222-230`), not rejected. `body` is a
   string sent only for non-GET/HEAD methods.
 
 **What the host must provide:** a standard `fetch` (Deno, browsers and

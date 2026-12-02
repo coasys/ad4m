@@ -393,22 +393,32 @@ async fn fetch_with_body(
     (out.expect("script ran"), started.elapsed())
 }
 
-/// The reply body arrives in `chunks` chunks of one byte, `gap` apart: a transfer longer
-/// than `HTTP_FETCH_TIMEOUT_MS` in total that never stalls that long.
-fn serve_trickle(chunks: usize, gap: Duration) -> String {
+/// The reply body arrives in `chunks` chunks of `chunk_bytes`, `gap` apart, after the
+/// headers. With `chunks` = 0 the server drips one byte per `gap` until the client goes.
+fn serve_trickle(chunks: usize, chunk_bytes: usize, gap: Duration) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let url = format!("http://{}/trickle", listener.local_addr().unwrap());
     std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept");
         let mut buf = [0u8; 4096];
         let _ = stream.read(&mut buf);
+        let (length, chunk) = if chunks == 0 {
+            (1 << 20, vec![b'x'; 1])
+        } else {
+            (chunks * chunk_bytes, vec![b'x'; chunk_bytes])
+        };
         let head =
-            format!("HTTP/1.1 200 OK\r\nContent-Length: {chunks}\r\nConnection: close\r\n\r\n");
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
         let _ = stream.write_all(head.as_bytes());
-        for _ in 0..chunks {
+        for _ in 0..length / chunk.len() {
             std::thread::sleep(gap);
-            let _ = stream.write_all(b"x");
-            let _ = stream.flush();
+            if stream
+                .write_all(&chunk)
+                .and_then(|_| stream.flush())
+                .is_err()
+            {
+                return;
+            }
         }
     });
     url
@@ -452,23 +462,41 @@ fn serve_slow_reader(bytes_per_s: usize) -> String {
     url
 }
 
-/// A reply whose body keeps arriving runs past `HTTP_FETCH_TIMEOUT_MS` in total: each
-/// chunk starts a new wait. Before, a fixed 10 s deadline failed it.
+/// A steady reply longer than `HTTP_FETCH_TIMEOUT_MS` in total succeeds: 16 chunks of
+/// 128 KiB, 1 s apart (2 MiB in 16 s, twice `HTTP_FETCH_MIN_BYTES_PER_S`). Before, a fixed
+/// 10 s deadline failed it.
 #[tokio::test]
 async fn http_fetch_waits_while_the_reply_body_keeps_arriving() {
     let (js, _dir) = language_isolate().await;
-    let url = serve_trickle(4, Duration::from_secs(4));
+    let url = serve_trickle(16, 128 * 1024, Duration::from_secs(1));
     let (result, elapsed) = fetch_with_body(&js, &url, "GET", "", Duration::from_secs(40)).await;
-    assert_eq!(result, "ok:200:4");
+    assert_eq!(result, format!("ok:200:{}", 16 * 128 * 1024));
     assert!(
         elapsed > Duration::from_secs(12),
         "the reply took {elapsed:?}"
     );
 }
 
-/// An upload that takes longer than `HTTP_FETCH_TIMEOUT_MS` succeeds: the wait for the
-/// response headers grows with the body, at `HTTP_FETCH_MIN_UPLOAD_BYTES_PER_S` (64 KiB/s).
-/// 1.5 MB read at 100 kB/s takes 15 s; the wait is 10 s + 23 s.
+/// A server that drips one byte every 2 s never stalls for `HTTP_FETCH_TIMEOUT_MS`, but it
+/// runs over the call's budget (10 s plus its bytes at 64 KiB/s) and is cut off there.
+#[tokio::test]
+async fn http_fetch_cuts_off_a_reply_that_drips() {
+    let (js, _dir) = language_isolate().await;
+    let url = serve_trickle(0, 1, Duration::from_secs(2));
+    let (result, elapsed) = fetch_with_body(&js, &url, "GET", "", SETTLE_BOUND).await;
+    assert!(
+        result.starts_with("err:") && result.contains("timed out") && result.contains("budget"),
+        "expected a timeout over the budget, got: {result}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "the drip held the call for {elapsed:?}"
+    );
+}
+
+/// An upload that takes longer than `HTTP_FETCH_TIMEOUT_MS` succeeds: the call's budget
+/// grows with the body, at `HTTP_FETCH_MIN_BYTES_PER_S` (64 KiB/s). 1.5 MB read at
+/// 100 kB/s takes 15 s; the budget is 10 s + 23 s.
 #[tokio::test]
 async fn http_fetch_waits_for_an_upload_longer_than_the_stall_timeout() {
     let (js, _dir) = language_isolate().await;
