@@ -384,6 +384,11 @@ pub struct InboxWrite {
     pub sealed: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind: Option<InboxBind>,
+    /// Seconds the message lives, at least 1: the store cuts a longer one to the message's
+    /// normal life (pre-join: the offer's `expires`; joined: 30 days), which it also is
+    /// without `ttl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<u64>,
 }
 
 /// The answer of an inbox write.
@@ -424,7 +429,7 @@ pub struct InboxMessage {
 }
 
 /// A pre-join read or acknowledgement: header `X-Coasys-Inbox` = base64url(JCS(PreInboxAuth)),
-/// signed by the device string's key under `coasys:inbox` over every field but `sig`.
+/// signed by the device string's key under `coasys:inbox-read` over every field but `sig`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreInboxAuth {
@@ -458,6 +463,9 @@ pub struct SealedRecord {
     pub version: u64,
     /// Key id or `"recovery"` → the record key sealed to that reader.
     pub wrapped: std::collections::BTreeMap<String, String>,
+    /// sha2-256 multihash of the record key, base58btc: a reader refuses a wrap that holds
+    /// another key.
+    pub key_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_key: Option<String>,
     /// The current master's attestation of `recovery_key`; present exactly when it is.
@@ -481,9 +489,10 @@ pub struct RecoveryAttestation {
 }
 
 /// The store's word that it accepted a record write: its head key (`store`, a `did:key`) over
-/// `{scid, version, envelope, seq, store}` (`coasys:record-receipt`), where `envelope` is the
-/// hash of the signed envelope and `seq` the log's head the write was checked against. A reader
-/// checks the record's writer at `seq`, so a record outlives its writer's revocation.
+/// `{scid, version, envelope, seq, time, store}` (`coasys:record-receipt`), where `envelope` is
+/// the hash of the signed envelope, `seq` the log's head the write was checked against and
+/// `time` the store's clock then. A reader checks the record's writer at `seq`, so a record
+/// outlives its writer's revocation unless the revoke's `since` is at or before `time`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordReceipt {
@@ -492,6 +501,8 @@ pub struct RecordReceipt {
     /// sha2-256 multihash of the signed envelope, base58btc.
     pub envelope: String,
     pub seq: u64,
+    /// When the store accepted the write, in seconds since the Unix epoch.
+    pub time: u64,
     /// did:key of the store.
     pub store: String,
     pub sig: String,

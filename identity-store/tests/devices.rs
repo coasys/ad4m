@@ -4,7 +4,9 @@
 mod common;
 
 use ad4m_hash_chain::{canonical_json, hash_bytes};
-use ad4m_identity_core::inbox::{check_payload, pre_address, Accept, InboxAddress, JOINED_TTL_S};
+use ad4m_identity_core::inbox::{
+    check_payload, pre_address, Accept, InboxAddress, InboxError, JOINED_TTL_S, MASTER_TTL_S,
+};
 use ad4m_identity_core::link::OfferKind;
 use ad4m_identity_core::record::{
     self, open_record, verify_receipt, RecordReceipt, RecoveryAttestation, SealedRecord, Writer,
@@ -18,7 +20,7 @@ use ed25519_dalek::SigningKey;
 use identity_store::Fault;
 use serde_json::{json, Value};
 
-use common::agent::{person_enc_secret, Device, Person, RECORD_DEVICE_NAME};
+use common::agent::{person_enc_secret, Device, Person, RECORD_DEVICE_NAME, UNOPENABLE_SEALED};
 use common::{Reply, TestStore, T0};
 
 // ----- helpers -----
@@ -193,14 +195,16 @@ async fn an_inbox_read_pages_by_a_rising_seq_within_a_byte_budget_and_the_reader
         ids.iter().collect::<Vec<_>>()
     );
     assert!(all.windows(2).all(|w| w[0].seq < w[1].seq));
-    let one = serde_json::to_vec(&all[0]).unwrap().len();
+    let one = serde_json::to_vec(&all[..1]).unwrap().len();
     for budget in [0, one, one + 1] {
         let page = t.store.inbox_page(&address, 0, budget).unwrap();
         assert_eq!(page.len(), 1, "budget {budget}");
     }
-    // Two messages fit when the budget is theirs, and not three.
-    let two = one + serde_json::to_vec(&all[1]).unwrap().len();
+    // The budget counts the page as it is served: two messages fit at its exact length, and
+    // only one at a byte less.
+    let two = serde_json::to_vec(&all[..2]).unwrap().len();
     assert_eq!(t.store.inbox_page(&address, 0, two).unwrap().len(), 2);
+    assert_eq!(t.store.inbox_page(&address, 0, two - 1).unwrap().len(), 1);
 
     // The reader continues from the last seq it has until a page is empty: every message once.
     let (mut after, mut seen) = (0, Vec::new());
@@ -321,8 +325,16 @@ async fn a_joined_write_needs_the_current_master_and_a_valid_device_key_without_
             .status,
         StatusCode::BAD_REQUEST
     );
+    // A text that decodes to no more than a seal's framing (48 bytes) holds no message.
+    let framing_only = "A".repeat(64);
+    for short in ["AAAA", framing_only.as_str()] {
+        let reply = master_put_joined(&t, &alice, "d1", short).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+        assert_eq!(reply.body["error"], "malformed");
+    }
+    assert_eq!(t.count("inbox"), 0);
     let path = format!("/v1/inbox/{}/d1", alice.scid());
-    let with_bind = json!({"sealed": "AAAA", "bind": {"scid": alice.scid(), "offerId": "x", "sign": "y", "r": "z"}});
+    let with_bind = json!({"sealed": UNOPENABLE_SEALED, "bind": {"scid": alice.scid(), "offerId": "x", "sign": "y", "r": "z"}});
     let master = alice.current_master();
     let reply = signed_body(
         &t,
@@ -337,10 +349,10 @@ async fn a_joined_write_needs_the_current_master_and_a_valid_device_key_without_
 
     // Sixteen messages fit; the seventeenth is 429.
     for _ in 0..16 {
-        let reply = master_put_joined(&t, &alice, "d1", "AAAA").await;
+        let reply = master_put_joined(&t, &alice, "d1", UNOPENABLE_SEALED).await;
         assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
     }
-    let reply = master_put_joined(&t, &alice, "d1", "AAAA").await;
+    let reply = master_put_joined(&t, &alice, "d1", UNOPENABLE_SEALED).await;
     assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(reply.body["scope"], "identity");
     assert!(reply.headers.contains_key("retry-after"));
@@ -418,8 +430,8 @@ async fn a_waiting_inbox_read_answers_within_one_second_of_a_write_to_its_addres
 async fn a_revoke_deletes_the_revoked_keys_inbox_in_its_transaction() {
     let t = TestStore::with_identity_burst(100);
     let (mut alice, phone) = alice_with_phone(&t).await;
-    master_put_joined(&t, &alice, "d2", "AAAA").await;
-    master_put_joined(&t, &alice, "d1", "BBBB").await;
+    master_put_joined(&t, &alice, "d2", UNOPENABLE_SEALED).await;
+    master_put_joined(&t, &alice, "d1", UNOPENABLE_SEALED).await;
     let post = json!({"body": {"kind": "send-master"}, "expires": T0 + 60});
     let path = format!("/v1/requests/{}", alice.scid());
     let reply = signed_body(&t, &alice, "POST", &path, &post, ("d2", &phone.key)).await;
@@ -905,6 +917,7 @@ async fn a_record_is_kept_with_rising_versions_and_read_by_the_identitys_keys() 
             &receipt,
             &alice.chain,
             &[t.store_key()],
+            1,
             entry,
             &secret,
         )
@@ -1018,7 +1031,7 @@ async fn a_stored_record_outlives_its_writers_revocation_or_rotation() {
         ("d2", phone.enc_secret()),
         ("recovery", recovery.clone()),
     ] {
-        let record = open_record(&sealed, &receipt, &alice.chain, &stores, entry, &secret);
+        let record = open_record(&sealed, &receipt, &alice.chain, &stores, 1, entry, &secret);
         assert_eq!(
             record.map(|r| r.devices["d1"].name.clone()),
             Ok(RECORD_DEVICE_NAME.to_string()),
@@ -1073,6 +1086,7 @@ async fn a_stored_record_outlives_its_writers_revocation_or_rotation() {
         &receipt,
         &alice.chain,
         &stores,
+        3,
         "d1",
         &person_enc_secret(&alice, 1),
     )
@@ -1570,16 +1584,22 @@ async fn the_identity_bucket_passes_ten_writes_then_one_a_minute_and_never_count
     t.publish(&alice).await;
     let path = format!("/v1/private/{}", alice.scid());
     let d1 = ("d1", &alice.device_key(1));
+    let master_key = alice.current_master();
+    let master_id = alice.master_id();
+    let master = (master_id.as_str(), &master_key);
     let write = |v: u64| serde_json::to_value(alice.sealed_record(v, None)).unwrap();
+    // Six writes of one key and four of another: ten of the identity.
     for v in 1..=10 {
+        let by = if v <= 6 { d1 } else { master };
         assert_eq!(
-            signed_body(&t, &alice, "PUT", &path, &write(v), d1)
+            signed_body(&t, &alice, "PUT", &path, &write(v), by)
                 .await
                 .status,
             StatusCode::OK
         );
     }
-    let reply = signed_body(&t, &alice, "PUT", &path, &write(11), d1).await;
+    // The master has room in its own share; the identity bucket is empty.
+    let reply = signed_body(&t, &alice, "PUT", &path, &write(11), master).await;
     assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(reply.body["scope"], "identity");
     assert_eq!(reply.headers["retry-after"], "60");
@@ -1599,13 +1619,13 @@ async fn the_identity_bucket_passes_ten_writes_then_one_a_minute_and_never_count
     // One write more a minute later; the bucket refills one at a time.
     t.set_now(T0 + 60);
     assert_eq!(
-        signed_body(&t, &alice, "PUT", &path, &write(11), d1)
+        signed_body(&t, &alice, "PUT", &path, &write(11), master)
             .await
             .status,
         StatusCode::OK
     );
     assert_eq!(
-        signed_body(&t, &alice, "PUT", &path, &write(12), d1)
+        signed_body(&t, &alice, "PUT", &path, &write(12), master)
             .await
             .status,
         StatusCode::TOO_MANY_REQUESTS
@@ -1630,10 +1650,53 @@ async fn the_identity_bucket_passes_ten_writes_then_one_a_minute_and_never_count
     );
 }
 
+/// One key's share is smaller than the identity bucket: a device that uses its share up does
+/// not stop the master's or another device's writes.
+#[tokio::test]
+async fn one_key_that_uses_up_its_share_leaves_the_others_their_writes() {
+    // Room to link the phone; the default sizes apply to the writes counted here.
+    let t = TestStore::new();
+    let mut alice = Person::new("alice");
+    t.publish(&alice).await;
+    let phone = Device::new("alice phone");
+    t.link(&mut alice, &phone, OfferKind::Device, None).await;
+    // The link spent the master's tokens: let both buckets fill again.
+    let start = T0 + 3600;
+    t.set_now(start);
+    let path = format!("/v1/private/{}", alice.scid());
+    let d1 = ("d1", &alice.device_key(1));
+    let write = |v: u64| serde_json::to_value(alice.sealed_record(v, None)).unwrap();
+    for v in 1..=6 {
+        let reply = signed_body(&t, &alice, "PUT", &path, &write(v), d1).await;
+        assert_eq!(reply.status, StatusCode::OK, "{v}: {}", reply.body);
+    }
+    let reply = signed_body(&t, &alice, "PUT", &path, &write(7), d1).await;
+    assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(reply.body["scope"], "identity");
+    assert_eq!(reply.headers["retry-after"], "120");
+    // Another device and the master still write, and the refusal took no identity token:
+    // four are left.
+    for v in 7..=8 {
+        let reply = signed_body(&t, &alice, "PUT", &path, &write(v), ("d2", &phone.key)).await;
+        assert_eq!(reply.status, StatusCode::OK, "{v}: {}", reply.body);
+    }
+    for _ in 0..2 {
+        let sealed = alice.seal_master("d1");
+        let reply = master_put_joined(&t, &alice, "d1", &sealed).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    }
+    // The key's share refills at half the identity's rate.
+    t.set_now(start + 120);
+    let reply = signed_body(&t, &alice, "PUT", &path, &write(9), d1).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let reply = signed_body(&t, &alice, "PUT", &path, &write(10), d1).await;
+    assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
 #[tokio::test]
 async fn the_bucket_size_and_refill_come_from_the_settings() {
     let t = TestStore::with_settings(identity_store::Settings {
-        identity_burst: 2,
+        identity_burst: 5,
         identity_refill_s: 10,
         ..identity_store::Settings::default()
     });
@@ -1641,8 +1704,12 @@ async fn the_bucket_size_and_refill_come_from_the_settings() {
     t.publish(&alice).await;
     let path = format!("/v1/private/{}", alice.scid());
     let d1 = ("d1", &alice.device_key(1));
+    let master_key = alice.current_master();
+    let master_id = alice.master_id();
+    let master = (master_id.as_str(), &master_key);
     let write = |v: u64| serde_json::to_value(alice.sealed_record(v, None)).unwrap();
-    for v in 1..=2 {
+    // A key's share of a bucket of 5 is 3, refilled every 20 s.
+    for v in 1..=3 {
         assert_eq!(
             signed_body(&t, &alice, "PUT", &path, &write(v), d1)
                 .await
@@ -1650,12 +1717,23 @@ async fn the_bucket_size_and_refill_come_from_the_settings() {
             StatusCode::OK
         );
     }
-    let reply = signed_body(&t, &alice, "PUT", &path, &write(3), d1).await;
+    let reply = signed_body(&t, &alice, "PUT", &path, &write(4), d1).await;
+    assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(reply.headers["retry-after"], "20");
+    for v in 4..=5 {
+        assert_eq!(
+            signed_body(&t, &alice, "PUT", &path, &write(v), master)
+                .await
+                .status,
+            StatusCode::OK
+        );
+    }
+    let reply = signed_body(&t, &alice, "PUT", &path, &write(6), master).await;
     assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(reply.headers["retry-after"], "10");
     t.set_now(T0 + 10);
     assert_eq!(
-        signed_body(&t, &alice, "PUT", &path, &write(3), d1)
+        signed_body(&t, &alice, "PUT", &path, &write(6), master)
             .await
             .status,
         StatusCode::OK
@@ -1674,8 +1752,10 @@ async fn a_refused_write_takes_no_token() {
         signed_body(&t, &alice, "PUT", &path, &v1, d1).await.status,
         StatusCode::OK
     );
+    // Another envelope at the stored version.
+    let other = serde_json::to_value(alice.sealed_record(1, None)).unwrap();
     for _ in 0..10 {
-        let reply = signed_body(&t, &alice, "PUT", &path, &v1, d1).await;
+        let reply = signed_body(&t, &alice, "PUT", &path, &other, d1).await;
         assert_eq!(reply.status, StatusCode::CONFLICT);
     }
     for v in 2..=5 {
@@ -1690,6 +1770,113 @@ async fn a_refused_write_takes_no_token() {
         .await;
         assert_eq!(reply.status, StatusCode::OK);
     }
+}
+
+/// A writer that lost the response sends the same envelope again: the store answers it with
+/// the receipt it stored, however the log has moved, and charges nothing.
+#[tokio::test]
+async fn a_retried_record_write_answers_the_stored_receipt() {
+    // One token per key: a charged retry would be a 429.
+    let t = TestStore::with_settings(identity_store::Settings {
+        identity_burst: 1,
+        ..identity_store::Settings::default()
+    });
+    let mut alice = Person::new("alice");
+    t.publish(&alice).await;
+    let path = format!("/v1/private/{}", alice.scid());
+    let d1_key = alice.device_key(1);
+    let d1 = ("d1", &d1_key);
+    let v1 = serde_json::to_value(alice.sealed_record(1, None)).unwrap();
+    let first = signed_body(&t, &alice, "PUT", &path, &v1, d1).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+
+    t.set_now(T0 + 30);
+    let rotate = alice.rotate(&[]);
+    let reply = t.append_push(&mut alice, rotate).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let retried = signed_body(&t, &alice, "PUT", &path, &v1, d1).await;
+    assert_eq!(retried.status, StatusCode::OK, "{}", retried.body);
+    assert_eq!(retried.body, first.body);
+    let stored = signed(&t, &alice, "GET", &path, d1).await;
+    assert_eq!(stored.body["receipt"], first.body["receipt"]);
+}
+
+/// The writer sets a shorter life than the 30 days; a longer one is cut to them.
+#[tokio::test]
+async fn an_inbox_message_lives_the_ttl_its_writer_set_up_to_30_days() {
+    let t = TestStore::with_identity_burst(100);
+    let mut alice = Person::new("alice");
+    t.publish(&alice).await;
+    let path = format!("/v1/inbox/{}/d1", alice.scid());
+    let master_key = alice.current_master();
+    let master_id = alice.master_id();
+    let master = (master_id.as_str(), &master_key);
+    for (ttl, life) in [
+        (60, 60),
+        (JOINED_TTL_S + 1, JOINED_TTL_S),
+        (u64::MAX >> 11, JOINED_TTL_S),
+    ] {
+        let write = json!({"sealed": UNOPENABLE_SEALED, "ttl": ttl});
+        let reply = signed_body(&t, &alice, "PUT", &path, &write, master).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{ttl}: {}", reply.body);
+        assert_eq!(reply.body["expires"], T0 + life, "{ttl}");
+    }
+    let write = json!({"sealed": UNOPENABLE_SEALED, "ttl": 0});
+    let reply = signed_body(&t, &alice, "PUT", &path, &write, master).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    assert_eq!(reply.body["error"], "malformed");
+
+    // A pre-join message lives no longer than its offer, and shorter when the writer says so.
+    let phone = Device::new("alice phone");
+    let (offer, _) = alice.offer(OfferKind::Device, Some(phone.sign_key()), None, T0 + 300);
+    assert_eq!(t.open_offer(&offer).await.status, StatusCode::CREATED);
+    let path = format!("/v1/inbox/pre/{}", phone.pre_address());
+    let bind = json!({"scid": alice.scid(), "offerId": offer.offer.offer_id,
+        "sign": phone.sign_key(), "r": phone.r()});
+    for (ttl, life) in [(60, 60), (3600, 300)] {
+        let write = json!({"sealed": UNOPENABLE_SEALED, "bind": bind, "ttl": ttl});
+        let reply = signed_body(&t, &alice, "PUT", &path, &write, master).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{ttl}: {}", reply.body);
+        assert_eq!(reply.body["expires"], T0 + life, "{ttl}");
+    }
+}
+
+/// The master key's way to a device: written for a day, read back, opened and checked.
+#[tokio::test]
+async fn a_master_message_goes_through_the_store_and_lasts_a_day() {
+    let t = TestStore::with_identity_burst(100);
+    let alice = Person::new("alice");
+    t.publish(&alice).await;
+    let path = format!("/v1/inbox/{}/d1", alice.scid());
+    let d1 = ("d1", &alice.device_key(1));
+    let master_key = alice.current_master();
+    let master_id = alice.master_id();
+    let write = json!({"sealed": alice.seal_master("d1"), "ttl": MASTER_TTL_S});
+    let reply = signed_body(&t, &alice, "PUT", &path, &write, (&master_id, &master_key)).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    assert_eq!(reply.body["expires"], T0 + MASTER_TTL_S);
+
+    t.set_now(T0 + MASTER_TTL_S - 1);
+    let list = signed(&t, &alice, "GET", &path, d1).await;
+    let sealed = list.body[0]["sealed"].as_str().unwrap().to_string();
+    let payload = ad4m_identity_core::inbox::open(
+        &person_enc_secret(&alice, 1),
+        &alice.joined("d1"),
+        &sealed,
+    )
+    .unwrap();
+    let me = &alice.chain.state().keys["d1"].sign;
+    assert_eq!(
+        check_payload(&payload, me, &alice.chain, t.now()),
+        Ok(Accept::KeepMaster { index: 0 })
+    );
+    // Past the day the store lists nothing, and a copy kept elsewhere is refused.
+    t.set_now(T0 + MASTER_TTL_S);
+    assert_eq!(signed(&t, &alice, "GET", &path, d1).await.body, json!([]));
+    assert_eq!(
+        check_payload(&payload, me, &alice.chain, T0 + MASTER_TTL_S + 1),
+        Err(InboxError::Expired)
+    );
 }
 
 /// Review coasys/ad4m#1632 (Data's red test): at bc18061d2 the next-version rule ran only when a

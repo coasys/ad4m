@@ -1676,17 +1676,12 @@ mod tests {
         let mut log = TestLog::new(seed);
         let phone = signing_key(seed.wrapping_add(1));
         let bot = signing_key(seed.wrapping_add(2));
-        let enc = |s: u8| ad4m_identity_core::encode_x25519_multikey(&[s; 32]);
-        add_key(
-            &mut log,
-            phone.key(),
-            enc(seed.wrapping_add(1)),
-            KeyLife::Standing,
-        );
+        let enc = |key: &SigningKey| crate::identity::device::enc_key_of(&key.key()).unwrap();
+        add_key(&mut log, phone.key(), enc(&phone), KeyLife::Standing);
         add_key(
             &mut log,
             bot.key(),
-            enc(seed.wrapping_add(2)),
+            enc(&bot),
             KeyLife::Bot(BotScope {
                 can: vec!["read".into()],
                 expires: 4_000_000_000,
@@ -1792,17 +1787,12 @@ mod tests {
         let mut log = TestLog::new(seed);
         let phone = signing_key(seed.wrapping_add(1));
         let bot = signing_key(seed.wrapping_add(2));
-        let enc = |s: u8| ad4m_identity_core::encode_x25519_multikey(&[s; 32]);
-        add_key(
-            &mut log,
-            phone.key(),
-            enc(seed.wrapping_add(1)),
-            KeyLife::Standing,
-        );
+        let enc = |key: &SigningKey| crate::identity::device::enc_key_of(&key.key()).unwrap();
+        add_key(&mut log, phone.key(), enc(&phone), KeyLife::Standing);
         add_key(
             &mut log,
             bot.key(),
-            enc(seed.wrapping_add(2)),
+            enc(&bot),
             KeyLife::Bot(BotScope {
                 can: vec!["read".into()],
                 expires: 4_000_000_000,
@@ -2435,7 +2425,7 @@ mod tests {
         add_key(
             &mut world.log,
             laptop.key(),
-            ad4m_identity_core::encode_x25519_multikey(&[153; 32]),
+            crate::identity::device::enc_key_of(&laptop.key()).unwrap(),
             KeyLife::Standing,
         );
         let scid = world.log.scid();

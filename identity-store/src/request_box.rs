@@ -50,6 +50,7 @@ impl Store {
         let now = self.now();
         // Checked against the log as this transaction sees it: no revoke commits in between.
         let verified = self.verify_request_in(&tx, incoming, Some(&did), Signer::AnyKey)?;
+        self.checked();
         let signed = decode_header(incoming.header.unwrap_or_default())?;
         let chain = &verified.chain;
         let state = chain.state();
@@ -100,7 +101,7 @@ impl Store {
             let retry = first.map(|e| from_sql(e).saturating_sub(now)).unwrap_or(60);
             return Err(ApiError::rate_limited("identity", retry.max(1)));
         }
-        limits::take_identity_write(&tx, &self.settings, scid, now)?;
+        limits::take_identity_write(&tx, &self.settings, scid, by, now)?;
         let id = db::new_id();
         tx.execute(
             "INSERT INTO requests (id, scid, by_key, kind, posted, signed, created, expires)

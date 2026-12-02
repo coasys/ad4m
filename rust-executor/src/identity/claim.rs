@@ -123,7 +123,7 @@ impl ClaimService<'_> {
         let claim = link::make_claim(
             &offer.scid,
             &offer.offer_id,
-            secret,
+            *secret,
             &signer,
             enc,
             custody_enc.is_some(),

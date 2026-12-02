@@ -2084,7 +2084,7 @@ pub(crate) mod tests {
         pub(crate) fn with_device(seed: u8, device: SigningKey) -> Self {
             let master = SigningKey::from_bytes(&[seed; 32]);
             let next = ad4m_identity_core::commitment(&master.key(), "salt");
-            let enc = ad4m_identity_core::encode_x25519_multikey(&[seed; 32]);
+            let enc = crate::identity::device::enc_key_of(&device.key()).unwrap();
             let mut incept = incept_human(
                 &master,
                 next,
@@ -2802,7 +2802,7 @@ pub(crate) mod tests {
             DeviceKey {
                 id: chain.state().next_device_id(),
                 sign: device.key(),
-                enc: ad4m_identity_core::encode_x25519_multikey(&seed),
+                enc: crate::identity::device::enc_key_of(&device.key()).unwrap(),
                 life: KeyLife::Standing,
             },
             "offer",

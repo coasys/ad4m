@@ -18,6 +18,7 @@ use ad4m_hash_chain::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use zeroize::Zeroizing;
 
 use crate::domain::{signing_bytes, verify_signed, DomainError};
 use crate::event::{BotScope, Event, KeyLife, Op, BOT_ACTIONS};
@@ -261,9 +262,16 @@ fn b58_exact(text: &str, len: usize, text_max: usize) -> Option<Vec<u8>> {
         .filter(|bytes| bytes.len() == len)
 }
 
-/// The secret `s` from its base58btc text, if it is 32 bytes.
-pub fn decode_secret(s: &str) -> Option<[u8; SECRET_LEN]> {
-    b58_exact(s, SECRET_LEN, SECRET_TEXT_MAX).and_then(|b| b.try_into().ok())
+/// The secret `s` from its base58btc text, if it is 32 bytes. Decoded straight into a buffer
+/// that is wiped when dropped: the same text form carries a master key in the inbox.
+pub fn decode_secret(s: &str) -> Option<Zeroizing<[u8; SECRET_LEN]>> {
+    if s.len() > SECRET_TEXT_MAX {
+        return None;
+    }
+    let mut secret = Zeroizing::new([0u8; SECRET_LEN]);
+    // `onto` a slice refuses a longer value; a shorter one gives a smaller count.
+    let len = bs58::decode(s).onto(&mut secret[..]).ok()?;
+    (len == SECRET_LEN).then_some(secret)
 }
 
 /// The offer commit: `multihash_b58(sha256("coasys:offer" ‖ s))`.

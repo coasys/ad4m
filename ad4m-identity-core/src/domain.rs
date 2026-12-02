@@ -95,6 +95,12 @@ pub const SIGNING_DOMAINS: &[Domain] = &[
         scheme: Scheme::DomainField,
     },
     Domain {
+        name: "coasys:inbox-read",
+        signs: "a pre-join inbox read, by the device string's key",
+        owner: "device linking",
+        scheme: Scheme::DomainField,
+    },
+    Domain {
         name: "coasys:private-record",
         signs: "private record envelopes, by a device key or the current master",
         owner: "device linking",
@@ -141,7 +147,8 @@ pub const SIGNING_DOMAINS: &[Domain] = &[
 /// The labels: strings that enter a hash or a key derivation. No key signs
 /// them as a domain. (`coasys:offer` is also used as a hash prefix and `coasys:inbox` as the
 /// device inbox's HPKE `info` label, but both are signing domains first, so they sit in
-/// [`SIGNING_DOMAINS`]. `coasys:record` is the `info` label of a private record's wrapped key.)
+/// [`SIGNING_DOMAINS`]. `coasys:record` is the `info` label of a private record's wrapped key,
+/// `coasys:inbox-address` marks the hash of a pre-join address.)
 pub const LABELS: &[&str] = &[
     "coasys:pow",
     "coasys:pair-id:1",
@@ -150,6 +157,7 @@ pub const LABELS: &[&str] = &[
     "coasys:wrap:1",
     "coasys:auth:1",
     "coasys:record",
+    "coasys:inbox-address",
 ];
 
 /// Why a domain cannot serve a signature.
@@ -197,6 +205,13 @@ pub fn signing_bytes<T: Serialize>(domain: &str, value: &T) -> Result<Vec<u8>, D
     let out = canonical_with_domain(domain, &mut value);
     wipe_value(&mut value);
     out
+}
+
+/// `JCS(value + {"domain": label})`, the bytes a hash takes under a label: the same form as
+/// [`signing_bytes`] for a string no key signs.
+pub(crate) fn labelled_bytes<T: Serialize>(label: &str, value: &T) -> Result<Vec<u8>, DomainError> {
+    let mut value = serde_json::to_value(value).map_err(|e| CanonError::Serde(e.to_string()))?;
+    canonical_with_domain(label, &mut value)
 }
 
 fn canonical_with_domain(domain: &str, value: &mut Value) -> Result<Vec<u8>, DomainError> {
