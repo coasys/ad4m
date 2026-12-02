@@ -51,6 +51,12 @@ import {
         return val;
     }
 
+    // The token of the call this code runs for (agent_extension.js): the ops that
+    // touch a language's cells act as the caller and use the caller's own cell
+    // (#1775). null outside a call: the ops refuse, as the AGENT ops do.
+    const callAgent = () =>
+        typeof globalThis.__ad4mCallAgent === "function" ? globalThis.__ad4mCallAgent() : null;
+
     globalThis.HOLOCHAIN_SERVICE = {
         startHolochainConductor: async (config) => {
             return start_holochain_conductor(config);
@@ -59,15 +65,15 @@ import {
             return log_dht_status();
         },
         installApp: async (install_app_payload) => {
-            return install_app(install_app_payload);
+            return install_app(install_app_payload, callAgent());
         },
         getAppInfo: async (app_id) => {
-            return get_app_info(app_id);
+            return get_app_info(app_id, callAgent());
         },
         callZomeFunction: async (app_id, cell_name, zome_name, fn_name, payload) => {
             // Convert any Uint8Array/Buffer in payload to __binary markers for Rust
             const convertedPayload = convertUint8Arrays(payload);
-            const response = await call_zome_function(app_id, cell_name, zome_name, fn_name, convertedPayload);
+            const response = await call_zome_function(app_id, cell_name, zome_name, fn_name, convertedPayload, callAgent());
             // Unwrap DecodedZomeCallResponse: { type: "Ok", value: ... }
             if (response.type === "Ok") {
                 // Convert __binary markers back to Uint8Array
@@ -98,7 +104,7 @@ import {
         getAgentKey: async () => {
             return get_agent_key()
         },
-        // Per-language agent key (issue #1099) — distinct languages get
+        // Per-language agent key (issue #1099): distinct languages get
         // distinct cells even when they bundle the same DNA + network seed.
         // No languageAddress argument: the op reads the real one from the
         // isolate's own state, since this global is reachable from any
