@@ -233,14 +233,15 @@ async function httpFetchImpl(url, method, headersJson, body, maxBytes) {
     if (body && body.length > 0 && init.method !== "GET" && init.method !== "HEAD") {
         init.body = body;
     }
-    // One timer for both bounds; `stalled` says which one it was set by.
-    var started = Date.now();
+    // One timer for both bounds; `stalled` says which one it was set by. A monotonic
+    // clock: a change of the system clock must not cut a call short or extend it.
+    var started = performance.now();
     var moved = init.body ? new TextEncoder().encode(init.body).byteLength : 0;
     var timer;
     var stalled = false;
     function wait(stallMs) {
         clearTimeout(timer);
-        var left = Math.max(0, started + budgetMs(moved) - Date.now());
+        var left = Math.max(0, started + budgetMs(moved) - performance.now());
         stalled = stallMs < left;
         timer = setTimeout(function () { abort.abort(); }, stalled ? stallMs : left);
     }
@@ -260,7 +261,7 @@ async function httpFetchImpl(url, method, headersJson, body, maxBytes) {
         if (abort.signal.aborted) {
             throw new Error(
                 "httpFetch " + init.method + " " + redactUrl(url) + " timed out after " +
-                (Date.now() - started) + " ms: " + (stalled
+                Math.round(performance.now() - started) + " ms: " + (stalled
                     ? "no progress for " + HTTP_FETCH_TIMEOUT_MS + " ms"
                     : "over its budget for " + moved + " bytes moved")
             );

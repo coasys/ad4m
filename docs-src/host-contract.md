@@ -240,7 +240,7 @@ provide the platform builtins they use.
 
 Declared in `host.d.ts` under the label "Spec section 7.2b" (the
 interface spec does not number it yet). `host.js` runs it over
-`globalThis.fetch` (`host.js:220-278`):
+`globalThis.fetch` (`host.js:220-279`):
 
 - Two time bounds; the first one reached fails the call. A stall: no
   reply chunk for 10 s. A budget: 10 s plus the bytes moved (the request

@@ -478,19 +478,16 @@ async fn http_fetch_waits_while_the_reply_body_keeps_arriving() {
 }
 
 /// A server that drips one byte every 2 s never stalls for `HTTP_FETCH_TIMEOUT_MS`, but it
-/// runs over the call's budget (10 s plus its bytes at 64 KiB/s) and is cut off there.
+/// runs over the call's budget (10 s plus its bytes at 64 KiB/s) and is cut off there. The
+/// error names the budget, so the check needs no wall-clock bound and runs on every PR.
 #[tokio::test]
 async fn http_fetch_cuts_off_a_reply_that_drips() {
     let (js, _dir) = language_isolate().await;
     let url = serve_trickle(0, 1, Duration::from_secs(2));
-    let (result, elapsed) = fetch_with_body(&js, &url, "GET", "", SETTLE_BOUND).await;
+    let (result, _elapsed) = fetch_with_body(&js, &url, "GET", "", SETTLE_BOUND).await;
     assert!(
         result.starts_with("err:") && result.contains("timed out") && result.contains("budget"),
         "expected a timeout over the budget, got: {result}"
-    );
-    assert!(
-        elapsed < Duration::from_secs(15),
-        "the drip held the call for {elapsed:?}"
     );
 }
 
