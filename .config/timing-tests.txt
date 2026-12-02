@@ -7,8 +7,8 @@
 # `cargo nextest run` still run them all.
 #
 # One full test path per line; `#` starts a comment. .circleci/scripts/timing-tests.sh
-# turns this list into the nextest filter of both jobs and the `--skip` arguments of the
-# serial `cargo test`. rust-tests runs `not (<filter>)`, so every test runs in one job.
+# turns this list into the nextest filter of both jobs. rust-tests runs `not (<filter>)`,
+# so every test runs in one job.
 
 # The indexed lookup is twice as fast as the scan, and ten times for a non-IRI base.
 perspectives::interpretation::overlay::accept::tests::list_overlays_300_overlays_same_result_and_faster

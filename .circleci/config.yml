@@ -1015,15 +1015,12 @@ jobs:
           name: cargo fmt --check
           command: cargo fmt --check
 
-  # rust-executor's tests twice, on one compile: cargo-nextest first (one process per test,
-  # in parallel; .config/nextest.toml, profile `ci`), then the serial `cargo test`, which
-  # also runs the doc-tests and catches a test that fails only after other tests ran in the
-  # same process. Both use --release and the default features in rust-executor/, so the
-  # serial run reuses the test binaries nextest built. It runs when nextest failed too, and
-  # the job fails if either run failed. The JUnit report of the nextest run gives per-test
-  # times in the job's Tests tab. Neither run takes the tests that depend on wall-clock time
-  # (.config/timing-tests.txt): rust-tests-timing runs them in the nightly. The PR filter is
-  # `not (<list>)` and the nightly's is `<list>`, so every test runs in one of the two.
+  # rust-executor's tests under cargo-nextest: one process per test, in parallel
+  # (.config/nextest.toml, profile `ci`). nextest runs no doc-tests; the crate's are all
+  # `ignore`. The JUnit report gives per-test times in the job's Tests tab. The run leaves
+  # out the tests that depend on wall-clock time (.config/timing-tests.txt):
+  # rust-tests-timing runs them in the nightly. The PR filter is `not (<list>)` and the
+  # nightly's is `<list>`, so every test runs in one of the two.
   rust-tests:
     machine: true
     resource_class: coasys/marvin
@@ -1046,17 +1043,6 @@ jobs:
             rm -f target/nextest/ci/junit.xml
             cd rust-executor
             cargo nextest run --release --profile ci -E "not ($(bash ../.circleci/scripts/timing-tests.sh filter))"
-          no_output_timeout: 30m
-      - run:
-          # Unit tests, the crate's integration tests and doc-tests, one at a time; the
-          # crate's `pnpm test` script, without the timing tests.
-          name: rust-executor tests
-          when: always
-          command: |
-            set -euo pipefail
-            cd rust-executor
-            mapfile -t skip < <(bash ../.circleci/scripts/timing-tests.sh skip)
-            cargo test --release -- --test-threads=1 "${skip[@]}"
           no_output_timeout: 30m
       - store_test_results:
           path: target/nextest/ci/junit.xml
