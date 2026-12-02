@@ -31,6 +31,9 @@ if [ -n "${FAKE_APT_ERROR:-}" ]; then echo "E: $FAKE_APT_ERROR"; exit 100; fi
 EOF
   chmod +x "$TMP/bin/"*
   export TMP PATH="$TMP/bin:$PATH" PLAYWRIGHT_BROWSERS_PATH="$TMP/browsers" APT_BUSY_WAIT_S=0
+  # On CircleCI a non-interactive bash sources $BASH_ENV, which sets PATH again and puts the
+  # real apt tools ahead of the fakes.
+  unset BASH_ENV
 }
 
 # Without BASH_ENV: CircleCI's puts the system's bin directories before the fakes again.

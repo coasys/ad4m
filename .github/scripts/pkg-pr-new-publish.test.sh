@@ -20,6 +20,9 @@ echo "published"
 EOS
 chmod +x "$TMP/bin/pnpm"
 export TMP PATH="$TMP/bin:$PATH" PKG_PR_NEW_WAIT_S=0
+# On CircleCI a non-interactive bash sources $BASH_ENV, which sets PATH again and puts the real
+# pnpm ahead of the fake one.
+unset BASH_ENV
 SERVICE_FAIL=$'Server error (500). Retrying in 1s (attempt 1/3)...\nPublishing failed (404): There is no workflow defined for AlpEYbXZku'
 
 run() { rm -f "$TMP/calls"; bash "$SCRIPT" 2>&1; }
