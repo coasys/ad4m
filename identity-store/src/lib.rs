@@ -62,11 +62,11 @@ pub struct Settings {
     /// `CORS_ORIGINS`: the origins allowed to call from a browser (the auth domain, the web app).
     pub cors_origins: Vec<String>,
     /// `IDENTITY_BURST`: writes per identity at once (offer opens, inbox writes, record writes,
-    /// request posts), the identity bucket's size (default 10). Each writing key's bucket
-    /// inside it holds 6/10 of that, at least 1 (`limits.rs`).
+    /// request posts), the identity bucket's size (default 10; 0 counts as 1). Each writing
+    /// key's bucket inside it holds 6/10 of that, at least 1 (`limits.rs`).
     pub identity_burst: u32,
     /// `IDENTITY_REFILL_S`: seconds per write the identity bucket refills (default 60); a
-    /// key's bucket takes twice as long.
+    /// key's bucket takes twice as long. 0 counts as 1.
     pub identity_refill_s: u64,
     /// `HELD_LOG_BYTES`: the most heap the logs held folded in memory take together, by
     /// `held::held_bytes_of` (default 256 MiB; `held.rs`). A log whose fold is larger is folded
