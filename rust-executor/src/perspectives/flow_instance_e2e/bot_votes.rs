@@ -23,7 +23,7 @@ fn publish_owner_with_bot(seed: u8) -> (TestLog, ed25519_dalek::SigningKey) {
     let bot_key = DeviceKey {
         id: chain.state().next_device_id(),
         sign: bot.key(),
-        enc: ad4m_identity_core::encode_x25519_multikey(&[seed.wrapping_add(1); 32]),
+        enc: crate::identity::device::enc_key_of(&bot.key()).unwrap(),
         life: KeyLife::Bot(BotScope {
             can: vec!["write".into()],
             expires: 4_000_000_000,
