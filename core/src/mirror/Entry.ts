@@ -39,7 +39,8 @@ export function canonical(value: unknown): string {
  * a read of an `unknown`, `stale` or `error` entry sends one request (`loading`); the answer
  * makes it `fresh`; a pushed value replaces it; an invalidation, a reconnect or a lag marker
  * makes it `stale`. An answer is kept only when nothing changed the entry since its request
- * went out, so one sent before a reconnect reaches its readers once and is dropped.
+ * went out; its readers then get the entry's next value, so no read resolves with a value
+ * older than a change the client has seen.
  * A failure is never kept. The rules of a keyed store (age, size limits, a persistent tier)
  * are not here: see `KeyedCache`.
  */
@@ -103,7 +104,9 @@ export class Entry<T> implements Live<T> {
         try { loading = this.#load() } catch (e) { loading = Promise.reject(e) }
         const request = loading.then(
             (value) => {
-                if (version !== this.#version) return value
+                // Overtaken by an event, a loss or a reset: the answer may be older than the change,
+                // so it is not kept, and the reader gets the entry's next value (pushed, or read again).
+                if (version !== this.#version) return this.#read()
                 this.#accept(value)
                 // The one held, which may be an equal object the entry had before.
                 return this.#value as T

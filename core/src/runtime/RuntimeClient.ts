@@ -21,8 +21,8 @@ export class RuntimeClient {
     /**
      * Whether this executor can relay media to remote participants: `public`, behind NAT
      * (`nat`) or `unknown`. Fixed for an executor process, so one value is kept per client
-     * and read again after a reconnect; an answer sent before a reconnect is used once and
-     * not kept. A failure (the SFU is not running yet) is not kept: the next read asks again.
+     * and read again after a reconnect; an answer sent before a reconnect is not kept, and
+     * the reader gets the value read after it. A failure (the SFU is not running yet) is not kept: the next read asks again.
      */
     sfuStatus(): Live<SfuStatus> {
         return sfuStatusEntry(this.#apiClient)

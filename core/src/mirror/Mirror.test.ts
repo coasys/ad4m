@@ -35,18 +35,18 @@ describe('Mirror entry transitions', () => {
         expect(await Promise.all(reads)).toEqual(['a', 'a', 'a'])
     })
 
-    it('loading -> stale: an answer sent before the invalidation is returned once and not kept', async () => {
+    it('loading -> stale: an answer sent before the invalidation is not kept, and the reader gets the next read', async () => {
         const { entry, load, asks } = setup<string>()
         const read = entry.then()
         entry.invalidate()
         expect(entry.getSnapshot().state).toBe('stale')
         asks[0].resolve('old')
-        expect(await read).toBe('old')
-        expect(entry.getSnapshot()).toMatchObject({ state: 'stale', value: undefined })
-        const next = entry.then()
+        await Promise.resolve()
         expect(load).toHaveBeenCalledTimes(2)
+        expect(entry.getSnapshot().value).toBeUndefined()
         asks[1].resolve('new')
-        expect(await next).toBe('new')
+        expect(await read).toBe('new')
+        expect(entry.getSnapshot()).toMatchObject({ state: 'fresh', value: 'new' })
     })
 
     it('fresh -> fresh: a value push replaces the value and notifies', async () => {
@@ -74,13 +74,14 @@ describe('Mirror entry transitions', () => {
         expect(entry.getSnapshot()).toBe(before)
     })
 
-    it('a push while loading makes it fresh, and the earlier answer is not kept over it', async () => {
-        const { entry, asks } = setup<string>()
+    it('a push while loading makes it fresh: the earlier answer is not kept over it, and the reader gets the pushed value', async () => {
+        const { entry, load, asks } = setup<string>()
         const read = entry.then()
         entry.push('pushed')
         asks[0].resolve('answer')
-        expect(await read).toBe('answer')
+        expect(await read).toBe('pushed')
         expect(entry.getSnapshot()).toMatchObject({ state: 'fresh', value: 'pushed' })
+        expect(load).toHaveBeenCalledTimes(1)
     })
 
     it('fresh -> stale: an invalidation push marks it stale; the next read sends one request', async () => {

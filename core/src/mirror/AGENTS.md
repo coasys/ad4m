@@ -44,8 +44,11 @@ Each of these values has this one getter.
   1008 close arrives, a client whose token was revoked still answers from its
   stored values.
 - An answer is kept only if nothing changed the entry since its request went
-  out: one sent before a reconnect reaches its readers once and is dropped. A
-  failure is never kept.
+  out (an event, an invalidation, a reconnect or a reset). An answer that is not
+  kept never reaches a reader: the reader gets the entry's next value, pushed or
+  read again, so no `await` resolves with a value older than a change the client
+  has seen. `PerspectiveProxies.then` therefore always gives the proxies of the
+  list the entry holds. A failure is never kept.
 - What keeps an entry fresh is written in its spec, not in a kind: the events
   it listens to (`on`) and its `load`. An `Entry` is keyed by its RPC name
   (`mirror.entry({ method, load, on })`: one entry per method per client); the
@@ -80,7 +83,7 @@ Each of these values has this one getter.
 - Profiles and expressions. The own agent (`agent.get`, read through
   `client.agent.me()`) is pushed: `agent-updated`
   for the own DID (while the own DID is not known yet, the event only makes the entry
-  stale: a read in flight is used once and not kept) and the result of `updatePublicPerspective` /
+  stale: a read in flight is not kept, and its reader gets the next read) and the result of `updatePublicPerspective` /
   `updateDirectMessageLanguage` (read-your-writes) replace it; a write's reply is dropped when
   an event or an invalidation changed the entry since the write went out. `agent-status-changed`
   with another `identity` makes the held agent stale, and an agent pushed when the entry is not
