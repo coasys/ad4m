@@ -192,6 +192,14 @@ impl Apps {
     }
 
     fn run(&mut self, op: &str, fields: Value) -> Value {
+        match self.try_run(op, fields) {
+            Ok(value) => value,
+            Err(error) => panic!("test_agent {op}: {error}"),
+        }
+    }
+
+    /// One op: its answer, or the error text the agent returned as JSON.
+    fn try_run(&mut self, op: &str, fields: Value) -> Result<Value, String> {
         let mut request = fields;
         request["op"] = json!(op);
         writeln!(self.stdin, "{request}").unwrap();
@@ -199,8 +207,10 @@ impl Apps {
         let mut line = String::new();
         self.stdout.read_line(&mut line).unwrap();
         let answer: Value = serde_json::from_str(&line).unwrap();
-        assert!(answer.get("error").is_none(), "test_agent {op}: {answer}");
-        answer["ok"].clone()
+        match answer.get("error") {
+            Some(error) => Err(error.as_str().unwrap_or_default().to_string()),
+            None => Ok(answer["ok"].clone()),
+        }
     }
 
     /// A signed request of `name` by `signer` for `method path` with `body` sent as its JCS,
@@ -272,6 +282,9 @@ struct Host {
     remotes: Rc<RefCell<Vec<(String, HttpReply)>>>,
     /// The `storeKeys` setting.
     keys: Rc<RefCell<Vec<String>>>,
+    /// Told once each real request has been written to the store, so a test that waits for a
+    /// long poll to be on its way needs no sleep.
+    sent: Rc<RefCell<Option<std::sync::mpsc::Sender<()>>>>,
 }
 
 fn fetch_blocking(
@@ -279,6 +292,7 @@ fn fetch_blocking(
     method: &str,
     headers_json: &str,
     body: &str,
+    sent: Option<&std::sync::mpsc::Sender<()>>,
 ) -> Result<HttpReply, String> {
     let rest = url.strip_prefix("http://").ok_or("http only")?;
     let split = rest.find('/').unwrap_or(rest.len());
@@ -308,6 +322,9 @@ fn fetch_blocking(
     stream
         .write_all(request.as_bytes())
         .map_err(|e| e.to_string())?;
+    if let Some(sent) = sent {
+        let _ = sent.send(());
+    }
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
     let text = String::from_utf8(raw).map_err(|e| e.to_string())?;
@@ -369,7 +386,11 @@ impl Http for Host {
             .map(|(_, reply)| reply.clone());
         let reply = match reply {
             Some(reply) => reply,
-            None => fetch_blocking(url, method, headers_json, body).map_err(HttpFailure::Failed)?,
+            None => {
+                let sent = self.sent.borrow();
+                fetch_blocking(url, method, headers_json, body, sent.as_ref())
+                    .map_err(HttpFailure::Failed)?
+            }
         };
         if reply.body.len() > max_bytes && !self.ignores_max.get() {
             return Err(HttpFailure::TooLarge);
@@ -1651,10 +1672,12 @@ fn the_joined_inbox_calls_answer_and_refuse_as_the_store_does() {
 
     // Only d2 lists and acknowledges its inbox.
     let req = apps.signed(&server, name, "nia phone", Some("d2"), "GET", &path, None);
-    let list = block_on(store.inbox_list(&joined(scid, "d2"), &InboxAuth::Request(req.clone()), 0))
-        .unwrap();
+    let list =
+        block_on(store.inbox_list(&joined(scid, "d2"), &InboxAuth::Request(req.clone()), 0, 0))
+            .unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].id, stored.id);
+    assert!(!host.last().url.contains("after="));
     assert_eq!(list[0].sealed, write.sealed);
     assert_eq!(
         host.last().headers[REQUEST_HEADER],
@@ -1665,6 +1688,7 @@ fn the_joined_inbox_calls_answer_and_refuse_as_the_store_does() {
         refusal(block_on(store.inbox_list(
             &joined(scid, "d2"),
             &InboxAuth::Request(req),
+            0,
             0
         ))),
         IdentityErrorCode::Forbidden {
@@ -1742,6 +1766,7 @@ fn the_pre_join_inbox_calls_carry_the_ticket_and_the_devices_own_read() {
         refusal(block_on(store.inbox_list(
             &address,
             &InboxAuth::Pre(elsewhere),
+            0,
             0
         ))),
         IdentityErrorCode::Forbidden {
@@ -1750,7 +1775,7 @@ fn the_pre_join_inbox_calls_carry_the_ticket_and_the_devices_own_read() {
     );
     let auth = read(&mut apps, "GET", &path);
     assert_eq!(auth.store, server.did());
-    let list = block_on(store.inbox_list(&address, &InboxAuth::Pre(auth.clone()), 0)).unwrap();
+    let list = block_on(store.inbox_list(&address, &InboxAuth::Pre(auth.clone()), 0, 0)).unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(
         list[0].writer,
@@ -1768,12 +1793,22 @@ fn the_pre_join_inbox_calls_carry_the_ticket_and_the_devices_own_read() {
         refusal(block_on(store.inbox_list(
             &address,
             &InboxAuth::Pre(auth),
+            0,
             0
         ))),
         IdentityErrorCode::Forbidden {
             reason: ForbiddenReason::Signer
         }
     );
+    // The cursor travels as `after`: past the last message the page is empty.
+    let again = read(&mut apps, "GET", &path);
+    let past =
+        block_on(store.inbox_list(&address, &InboxAuth::Pre(again), 0, list[0].seq)).unwrap();
+    assert!(past.is_empty());
+    assert!(host
+        .last()
+        .url
+        .ends_with(&format!("?after={}", list[0].seq)));
     let ack = format!("{path}/{}", stored.id);
     let auth = read(&mut apps, "DELETE", &ack);
     block_on(store.inbox_ack(&address, &stored.id, &InboxAuth::Pre(auth))).unwrap();
@@ -1795,6 +1830,23 @@ fn the_pre_join_inbox_calls_carry_the_ticket_and_the_devices_own_read() {
 }
 
 #[test]
+fn the_test_agent_answers_an_unknown_inbox_key_with_a_json_error() {
+    let server = StoreProcess::start();
+    let mut apps = Apps::start();
+    let (_host, store) = Host::on(&server.url);
+    let name = "una unknown";
+    person(&mut apps, &store, name);
+    let error = apps
+        .try_run("sealMaster", json!({ "name": name, "keyId": "d9" }))
+        .unwrap_err();
+    assert!(error.contains("no key d9"), "{error}");
+    // The agent is still answering after the error.
+    assert!(apps
+        .try_run("sealMaster", json!({ "name": name, "keyId": "d1" }))
+        .is_ok());
+}
+
+#[test]
 fn an_inbox_long_poll_answers_within_the_hosts_ten_seconds() {
     let server = StoreProcess::start();
     let mut apps = Apps::start();
@@ -1808,7 +1860,7 @@ fn an_inbox_long_poll_answers_within_the_hosts_ten_seconds() {
     let req = apps.signed(&server, name, "d1", Some("d1"), "GET", &path, None);
     let started = Instant::now();
     let list =
-        block_on(store.inbox_list(&joined(&scid, "d1"), &InboxAuth::Request(req), 8)).unwrap();
+        block_on(store.inbox_list(&joined(&scid, "d1"), &InboxAuth::Request(req), 8, 0)).unwrap();
     assert!(list.is_empty());
     let took = started.elapsed();
     assert!(
@@ -1820,12 +1872,18 @@ fn an_inbox_long_poll_answers_within_the_hosts_ten_seconds() {
     let req = apps.signed(&server, name, "d1", Some("d1"), "GET", &path, None);
     let url = server.url.clone();
     let address = joined(&scid, "d1");
+    let (sent, request_sent) = std::sync::mpsc::channel();
     let waiting = std::thread::spawn(move || {
-        let (_host, store) = Host::on(&url);
-        let list = block_on(store.inbox_list(&address, &InboxAuth::Request(req), 8)).unwrap();
+        let (host, store) = Host::on(&url);
+        host.sent.borrow_mut().replace(sent);
+        let list = block_on(store.inbox_list(&address, &InboxAuth::Request(req), 8, 0)).unwrap();
         (list, Instant::now())
     });
-    std::thread::sleep(Duration::from_millis(300));
+    // The write goes once the poll's request is on its way; whichever side the store sees
+    // first, the read answers with the message, and a wake is what is timed.
+    request_sent
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the long poll sent its request");
     let sealed = apps.run("sealMaster", json!({ "name": name, "keyId": "d1" }));
     let write = InboxWrite {
         sealed: sealed.as_str().unwrap().to_string(),
@@ -1833,8 +1891,8 @@ fn an_inbox_long_poll_answers_within_the_hosts_ten_seconds() {
     };
     let body = serde_json::to_value(&write).unwrap();
     let req = apps.signed(&server, name, "master", None, "PUT", &path, Some(&body));
-    block_on(store.inbox_put(&joined(&scid, "d1"), &write, &req)).unwrap();
     let written = Instant::now();
+    block_on(store.inbox_put(&joined(&scid, "d1"), &write, &req)).unwrap();
     let (list, at) = waiting.join().unwrap();
     assert_eq!(list.len(), 1);
     assert!(at.duration_since(written) < Duration::from_secs(1));
@@ -1893,7 +1951,8 @@ fn the_record_calls_keep_the_record_byte_for_byte_and_refuse_a_stale_version() {
     // A record changed after its writer signed it (another key set): the signature fails.
     let mut wrong = record.clone();
     wrong.version = 2;
-    wrong.wrapped.insert("d9".into(), "AAAA".into());
+    // A wrap of the right length for a key the log does not list.
+    wrong.wrapped.insert("d9".into(), "A".repeat(107));
     let body = serde_json::to_value(&wrong).unwrap();
     let req = apps.signed(&server, name, "d1", Some("d1"), "PUT", &path, Some(&body));
     assert_eq!(

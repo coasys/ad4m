@@ -41,6 +41,7 @@ export class Call {
   /**
    * `clients` names the participants beyond one per user: `user:client`, another
    * client of that user (a second tab, a phone), sending its own tone.
+   * `runsHolds` says whether `holds` waits out its period (helpers/sfu/e2e/sets.ts).
    */
   constructor(
     private world: World,
@@ -49,6 +50,7 @@ export class Call {
     private onStart: (participant: Participant) => void = () => {},
     private video: Size | null = CAMERA,
     clients: string[] = [],
+    private runsHolds: () => boolean = () => true,
   ) {
     // Every participant the call may ever hold gets its tone up front, so receivers can name them all.
     for (const [index, name] of [...Object.keys(world.users), ...clients].entries()) this.tones.set(name, toneFor(index));
@@ -150,8 +152,17 @@ export class Call {
     throw new Error(`${label}: not true within ${timeoutMs} ms — ${shown}`);
   }
 
-  /** `check` stays true for all of `durationMs`: the first problem fails it. */
+  /**
+   * `check` stays true for all of `durationMs`: the first problem fails it.
+   * Where holds do not run (the PR set), `check` must hold once, now.
+   */
   async holds(check: Check, durationMs: number, label: string): Promise<void> {
+    if (!this.runsHolds()) {
+      const problems = check(await this.snapshots(), true);
+      if (problems.length) throw new Error(`${label}: broke — ${problems.slice(0, 12).join("; ")}`);
+      console.log(`[${this.room}] hold of ${durationMs} ms skipped (${label}): checked once; the timing set runs it`);
+      return;
+    }
     const until = Date.now() + durationMs;
     while (Date.now() < until) {
       const problems = check(await this.snapshots(), true);
@@ -243,7 +254,11 @@ export class Call {
     });
   }
 
-  /** Everyone else sees `name`'s video arriving now, at `size`. */
+  /**
+   * Everyone else sees `name`'s video arriving now, at `size` or one of its
+   * simulcast layers (`size` halved or quartered): each receiver's bandwidth
+   * picks the layer, and e9 and e24 test that choice.
+   */
   seesFrom(name: string, size: Size): Check {
     return (snapshots) => {
       const problems: string[] = [];
@@ -251,8 +266,8 @@ export class Call {
         if (me === name) continue;
         const remote = snapshot.remotes[this.did(name)];
         if (!remote || remote.videoRecent === 0) problems.push(`${me} sees nothing from ${name}`);
-        else if (remote.width !== size.width || remote.height !== size.height) {
-          problems.push(`${me} sees ${name} at ${remote.width}x${remote.height}, expected ${size.width}x${size.height}`);
+        else if (![1, 2, 4].some((d) => remote.width === size.width / d && remote.height === size.height / d)) {
+          problems.push(`${me} sees ${name} at ${remote.width}x${remote.height}, expected ${size.width}x${size.height} or a layer of it`);
         }
       }
       return problems;

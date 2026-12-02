@@ -390,6 +390,8 @@ export type InboxWriter =
     | { kind: "master"; scid: string; keyId: string };
 
 export interface InboxMessage {
+    /** The store's order of arrival; pass the last one as `after` to read the next page. */
+    seq: number;
     id: string;
     sealed: string;
     writer: InboxWriter;
@@ -530,8 +532,12 @@ export interface IdentitySpec {
     offerState(did: string, offerId: string, key: string, waitSec?: number): Promise<OfferProgress>;
     /** PUT /v1/inbox/pre/{pre} (with bind) or /v1/inbox/{scid}/{keyId}, signed by the current master key */
     inboxPut(address: InboxAddress, write: InboxWrite, req: SignedRequest): Promise<InboxStored>;
-    /** GET of an inbox ?wait= (0–8 seconds): a pre-join read for {pre}, the device key's request for {scid, keyId} */
-    inboxList(address: InboxAddress, auth: SignedRequest | PreInboxAuth, waitSec?: number): Promise<InboxMessage[]>;
+    /**
+     * GET of an inbox ?wait= (0–8 seconds)&after=: a pre-join read for {pre}, the device key's
+     * request for {scid, keyId}. One page of the messages with `seq` above `after` (default 0);
+     * ask again with the last `seq` until a page is empty.
+     */
+    inboxList(address: InboxAddress, auth: SignedRequest | PreInboxAuth, waitSec?: number, after?: number): Promise<InboxMessage[]>;
     /** DELETE of message `id` of an inbox */
     inboxAck(address: InboxAddress, id: string, auth: SignedRequest | PreInboxAuth): Promise<void>;
     /** GET /v1/private/{scid}: the record with the store's receipt; null before the first write */

@@ -9,15 +9,19 @@
 //!
 //! Every call from a bot's session passes [`admit`] before its guard (`api/ws_handler.rs`):
 //!
-//! 1. [`reach`]: what the call does. Its own agent and session ([`Reach::Own`]) is always
-//!    allowed. Reading or writing one perspective, or joining one neighbourhood, is an action
-//!    in a space ([`Reach::Action`]). Every other method is outside every grant: `403 bot-grant`.
+//! 1. [`reach`]: what the call does. Its own agent and session ([`Reach::Own`]) is allowed
+//!    unless the grant is revoked. Reading or writing one perspective, or joining one
+//!    neighbourhood, is an action in a space ([`Reach::Action`]). Every other method is outside
+//!    every grant: `403 bot-grant`.
 //! 2. [`decide`]: the grant (revoked, paused, expired, the action, the space), then the log
 //!    (the key listed with the bot mark and valid, the action in its scope), then the reason
 //!    a write or a join must give (`meta.reason` of the request, `400 reason-required`).
 //!
-//! [`log`] keeps every write and join the bot made and every call refused, with the reason the
-//! bot gave; reads are not kept. The owner reads it with `bot.log`; a revoked bot's log stays.
+//! [`log`] keeps every write and join of the bot that this check let through, and every call it
+//! refused at dispatch or at `events.watch`, with the reason the bot gave. It keeps no allowed
+//! read or own-session call (nor a method guard's refusal of one), no refusal by
+//! `HandlerMap::admit` (MCP's pre-check) and no MCP refusal of a tool outside
+//! [`BOT_MCP_TOOLS`]. The owner reads it with `bot.log`; a revoked bot's log stays.
 
 pub mod log;
 pub mod service;
@@ -53,8 +57,8 @@ pub const BOT_UNBOUND: &str = "bot-unbound";
 pub const REASON_REQUIRED: &str = "reason-required";
 /// The activity log could not be written, so the call does not run (fail closed).
 pub const LOG_UNAVAILABLE: &str = "log-unavailable";
-/// Why a live query ends when its grant no longer admits the read it answers with
-/// (setGrant, pause, narrowing): the `reason` of its `subscription-ended`.
+/// The `reason` of the `subscription-ended` sent when `bot.setGrant` ends a bot's live
+/// queries. It does so on any change of the grant, a widening or a resume too.
 pub const NOT_AUTHORIZED: &str = "not-authorized";
 /// The longest reason kept, in characters.
 pub const REASON_MAX: usize = 280;
@@ -119,7 +123,8 @@ impl GrantState {
 /// What a call does, for a bot's grant.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reach {
-    /// The bot's own agent and session: always allowed, never logged.
+    /// The bot's own agent and session: allowed and not logged, unless the grant is revoked
+    /// (dispatch logs that refusal).
     Own,
     /// An action, in the space `space` (a perspective's UUID, or a neighbourhood URL to
     /// join); `None` for a read of public data that names no space (an expression).
@@ -538,7 +543,9 @@ pub async fn admit(
 /// perspective a watch names is a read in that space, decided like a call and logged when
 /// refused. A watch of every perspective (`null`) is refused: a grant names its spaces, and
 /// `link-added` of a space outside it is a read there. `events.unwatch` is always allowed.
-/// What this does not do: close a stream already open when the grant later changes.
+/// A later grant change is not checked here: [`delivery`] checks each later event (but
+/// `subscription-ended`) against the grant as it is then, and `bot.setGrant` ends the bot's
+/// live queries.
 pub async fn admit_watch(
     bot: &BotRow,
     method: &str,
@@ -610,7 +617,7 @@ async fn space_url_of(reach: &Reach) -> Option<String> {
             space: Some(Space::Perspective(uuid)),
             ..
         } => match crate::perspectives::get_perspective(uuid) {
-            Some(perspective) => perspective.persisted.lock().await.shared_url.clone(),
+            Some(perspective) => perspective.persisted.load().shared_url.clone(),
             None => None,
         },
         _ => None,
@@ -644,7 +651,11 @@ pub enum Delivery {
     /// Drop it, with the refusal's code: the bot may not read there now (paused, expired,
     /// narrowed, a key scope without `read`), but the grant and key may come back.
     Drop(&'static str),
-    /// End the stream: the bot is revoked, its key is revoked, or the registry is not loaded.
+    /// End the stream: the bot is revoked, its key is revoked (verdict `Revoked` or
+    /// `NotInLog`), or the registry is not loaded. An `Unlinked` key ends it at an event of a
+    /// perspective only: an event of no perspective is still sent, and the bot's sessions end
+    /// through `identity::key_login::end_revoked_bot`. At an event of a perspective the key is
+    /// read only when the grant admits the read.
     End,
 }
 

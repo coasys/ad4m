@@ -403,7 +403,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .guard(Guard::Operator);
     // Signs with the agent's own device key, and publishes what the custody service signed.
     // Both can bind the agent to an identity for good, so for the main agent only the
-    // operator (the custody service holds the admin credential): every app holds these
+    // operator: every app holds these
     // capabilities by default. A user acts for their own agent. `identity.postRequest` and
     // `identity.deleteRequest` below take the same guard: they speak for this device to the
     // identity's other devices.

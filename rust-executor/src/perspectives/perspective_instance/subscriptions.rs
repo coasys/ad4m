@@ -145,7 +145,7 @@ impl PerspectiveInstance {
         payload.insert("revision".into(), json!(revision));
         let main = || did_for_context(&AgentContext::main_agent()).ok();
         let subscriber = subscriber.or_else(main);
-        let audience = super::super::event_recipients(&*self.persisted.lock().await)
+        let audience = super::super::event_recipients(&self.persisted.snapshot())
             .into_iter()
             .filter(|owner| Some(owner) == subscriber.as_ref())
             .collect();
@@ -156,6 +156,17 @@ impl PerspectiveInstance {
         )
         .for_connection(connection_id);
         get_global_pubsub().await.publish_event(event);
+    }
+
+    /// The subscriber of each live subscription (a managed agent's DID; `None` for the main
+    /// agent), for the gauges of `GET /metrics`.
+    pub(crate) async fn subscription_subscribers(&self) -> Vec<Option<String>> {
+        self.subscribed_queries
+            .lock()
+            .await
+            .values()
+            .map(|q| q.subscriber.clone())
+            .collect()
     }
 
     /// End one subscription that `connection_id` opened. `false` when there
@@ -191,8 +202,9 @@ impl PerspectiveInstance {
 
     /// End every subscription `subscriber` (a managed agent's DID) opened on this
     /// perspective, telling each connection that held one with `subscription-ended`
-    /// (`reason`): its grant paused, narrowed or expired, so no query work keeps running
-    /// for it. Returns how many ended.
+    /// (`reason`). Called when `bot.setGrant` changes a bot's grant (any change, a widening
+    /// or a resume too) and when the key re-check finds its key expired. Returns how many
+    /// ended.
     pub(crate) async fn end_agent_subscriptions(&self, subscriber: &str, reason: &str) -> usize {
         self.end_subscriptions_where(|_, q| q.subscriber.as_deref() == Some(subscriber), reason)
             .await
@@ -462,11 +474,7 @@ pub(super) async fn run_rechecks<T: Send + 'static>(
             .acquire_owned()
             .await
             .expect("the re-check semaphore is never closed");
-        let runtime = runtime.clone();
-        running.spawn_blocking(move || {
-            let _permit = permit;
-            runtime.block_on(check)
-        });
+        running.spawn_blocking(blocking_check(runtime.clone(), permit, check));
     }
     while let Some(joined) = running.join_next().await {
         match joined {
@@ -475,6 +483,19 @@ pub(super) async fn run_rechecks<T: Send + 'static>(
         }
     }
     outputs
+}
+
+/// One check as the closure a blocking-pool thread runs: it drives `check` on
+/// `runtime` and holds `permit` until the check ends.
+pub(super) fn blocking_check<T: Send + 'static>(
+    runtime: tokio::runtime::Handle,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    check: BoxFuture<'static, T>,
+) -> impl FnOnce() -> T + Send + 'static {
+    move || {
+        let _permit = permit;
+        runtime.block_on(check)
+    }
 }
 
 #[cfg(test)]

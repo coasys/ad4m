@@ -10,6 +10,7 @@ REST/WS shim. Split plan: spec item 6.
 | `GET /api/v1/ws` | `ws_rpc.rs` | JSON-RPC-ish: `{type, id, ...params}` → `HandlerMap::dispatch`. Auth once at upgrade (`auth.rs`). Per-request cancel token (`request.cancel`). An `identity.publish` or `identity.cosignIncept` frame whose event names a member twice, or that repeats `params`, `events` or `event`, is refused from the frame's text (`identity_ws::duplicate_member_refusal`, 400 `invalid: DuplicateMember`): the params `Value` keeps only the last. The refusal comes after `HandlerMap::admit`, so a caller the guard refuses gets the access answer. **Also carries events** (`events_ws::build_event_stream`, filtered by `events.watch`) and the connection's live query updates; the only event socket |
 | `POST /api/v1/rpc` | `http_rpc.rs` | `{method, params}` → `{result}` or `{error: {code, message}}`. Runs only methods whose guard is `Open` through the same handler map, as an anonymous caller (never the loopback operator): any other method is 403 `forbidden`, an unknown one 404 `not-found`, a body that is not JSON 400, a body over 64 KiB 413. `code` is the method's own (`error.data.code`, e.g. `not-a-host` from `host.join`), else its status's name. No token or session is read; the global CORS layer (any origin) covers it, which is harmless since it reads no credentials and runs only what any anonymous socket may. Exists for server-side callers (the hosting index's health check) that cannot open a WebSocket |
 | `GET /health`, `POST /internal/shutdown` | `internal.rs` | `INTERNAL_API_TOKEN` |
+| `GET /metrics` | `metrics.rs` | Prometheus text of `crate::metrics::snapshot()`. Operator only (the `Guard::Operator` rule through the `RequestContext` extractor): 403 to every other caller, 401 for a token that opens no session. Users and perspectives are labels, so the output is personal data |
 | `/v1/*`, `/api/v1/openai/v1/*` | `openai_compat/router.rs` | chat/completions, embeddings, audio (`audio/transcriptions` passes through to the model's endpoint), realtime WS (`input_audio_buffer.commit` = one utterance) |
 
 ## Handler modules
@@ -20,8 +21,14 @@ handlers), `runtime`, `config` (`runtime.config`, `runtime.setConfig`), `users`,
 `key_login` (login with a device key and the calls of key sessions; the work is in
 `identity::key_login`), `storage` (`storage.unlock`, `storage.keys`, `runtime.storageStatus`,
 `storage.rotateSecret`, `storage.rotatePersonKey`, `storage.reencrypt`; the work is in
-`at_rest`), and `agent_session` (`perspective.runAgent`). Each exposes
-`register_ws_handlers(&mut HandlerMap)` called from `ws_handler::build_handler_map`.
+`at_rest`), `agent_session` (`perspective.runAgent`), and `perspective_instances` (`perspective.mutate`:
+an ordered list of validated instance writes over `perspectives/instances/`, the same
+functions as the MCP `instance_*` tools; a refused write is a `WsRpcError` with the
+`InstanceError` plus the failing op's `opIndex` as `data`: 422 for a shape violation, see the
+module doc; the guard is `perspective:UPDATE`, and a call with `returns: { kind: "rows" }` also needs
+`perspective:READ`, so a write-only caller is refused before anything is written).
+Each exposes `register_ws_handlers(&mut HandlerMap)`
+called from `ws_handler::build_handler_map`.
 
 Handler shape (`perspectives_ws.rs::add_link` is representative):
 
@@ -79,7 +86,8 @@ map.method::<AiIdParams, bool>("ai.removeTask", remove_task)
 (400) → for a session on a bot's agent, the bot's grant (`bots::admit`: 403 `bot-grant`,
 `bot-paused`, `not-in-can`, ...; see `src/bots/AGENTS.md`) → the guard's capability (403) →
 the guard's rule (403, or 404 for a resource) → the handler. `HandlerMap::admit` runs the
-steps before the handler alone; only `dispatch` writes the bot's activity log.
+steps before the handler alone and writes nothing to the bot's activity log; `dispatch`
+writes it, and so does `bots::admit_watch` (a refused `events.watch`).
 
 | Guard | Rule after the capability |
 |---|---|
@@ -145,11 +153,13 @@ implemented: its handler answers "Agent import not yet implemented". The guard t
 the local-only methods "local only". `runtime.setConfig` is not local only as a whole: it refuses each `machine` key to a caller
 off this machine (`config_rpc`). `identity.custodyStatus`, `identity.inboxSealed` (the
 joined inbox still sealed to the custody service's key), the custody key in
-`identity.claimOffer`, `identity.prepareDevice` and `identity.cosignIncept`, and, with the
+`identity.claimOffer` and `identity.prepareDevice` (when they carry a custody key), and, with the
 channel on, `identity.inboxAck` add the
 custody channel's own check (`identity::custody::admit`: the custody credential on a loopback
 listener of an executor started with `--custody-channel`); every other caller, the admin
-credential included, gets 403 `no-custody-channel`. The custody credential is its own
+credential included, gets 403 `no-custody-channel`. `identity.cosignIncept` does not refuse: it
+asks `admit` whether the caller is the custody service. For anyone else the listed `enc` must
+be the wallet's X25519 key, and another one answers 400 `wrong-enc`. The custody credential is its own
 principal (`Principal::Custody`), not an operator: `Session::open` refuses it off a loopback
 listener, it holds no capability, and dispatch (`admit_entry`) lets it reach only the methods
 in `identity::custody::CUSTODY_METHODS` (403 `not-a-custody-call` otherwise), acting as the
@@ -194,6 +204,14 @@ Notes on some methods:
 - `neighbourhood.*` methods that name a perspective (`publish` by `perspectiveUuid`, the others
   by `uuid`) use `Owns { Perspective }` on the neighbourhood capability: the perspective that
   holds a neighbourhood decides who may use it.
+- `sfu.callResume` answers `{ listed: true, offer?, roster: { revision, participants } }`
+  or `{ listed: false }`. `revision` is the same number the `sfu-room-roster` event
+  carries for that publish: one sequence for every roster this process publishes,
+  1 the first time, then one more every publish. A later room, and a room created
+  again, continues it. `sfu.callAnswerServerOffer` and `sfu.callResume` are 408 when
+  they have not finished within 5 s. The wait starts before the rooms lock, so a
+  join that holds the lock counts, and it covers the resume roster publish as well
+  as the command waiting for a slot in the bounded queue.
 
 Which guard each method has, generated from the handler map
 (`tests/handler_table_tests.rs::render_guard_table`). `the_guard_table_in_agents_md_is_current`
@@ -206,7 +224,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-292 methods: Cap 93, CapAnyPointer 3, Executor 48, Open 13, Operator 53, Owns 76, UserLoginOrOperator 1, UserOrOperator 5. Local only (the operator on this machine): 17.
+284 methods: Cap 95, CapAnyPointer 3, Executor 48, Open 13, Operator 55, Owns 64, UserLoginOrOperator 1, UserOrOperator 5. Local only (the operator on this machine): 17.
 
 | Method | Guard |
 |---|---|
@@ -258,7 +276,6 @@ the guard checked:
 | `ai.removeEndpoint` | `Executor(artificial intelligence:DELETE)` |
 | `ai.removeModel` | `Executor(artificial intelligence:DELETE)` |
 | `ai.removeTask` | `Owns(Task id, artificial intelligence:CREATE)` |
-| `ai.session` | `Owns(AiSession id, artificial intelligence:READ)` |
 | `ai.sessionCancel` | `Owns(AiSession sessionId, artificial intelligence:CREATE)` |
 | `ai.sessionCreate` | `Cap(artificial intelligence:CREATE)` |
 | `ai.sessionDelete` | `Owns(AiSession id, artificial intelligence:CREATE)` |
@@ -343,6 +360,7 @@ the guard checked:
 | `index.withdraw` | `Operator` |
 | `language.all` | `Cap(language:READ)` |
 | `language.applyTemplate` | `Cap(language:CREATE)` |
+| `language.applyTemplateLocal` | `Cap(language:CREATE)` |
 | `language.get` | `Cap(language:READ)` |
 | `language.meta` | `Cap(language:READ)` |
 | `language.publish` | `Executor(language:CREATE)` |
@@ -368,27 +386,19 @@ the guard checked:
 | `perspective.commitBatch` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.create` | `Cap(perspective:CREATE)` |
 | `perspective.createBatch` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.createSubject` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.discardBatch` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.disposeQuery` | `Owns(Perspective uuid, perspective:READ)` |
-| `perspective.disposeSparql` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.evaluateGetters` | `Owns(Perspective uuid, perspective:READ)` |
-| `perspective.executeCommands` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.flowFired` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.flowStates` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.flowValidOutputs` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.get` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
 | `perspective.getSubjectData` | `Owns(Perspective uuid, perspective:READ)` |
-| `perspective.instanceAddToCollection` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.instanceCreate` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.instanceRemove` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.instanceRemoveFromCollection` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.instanceUpdate` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.interpretationOverlays` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.linkMutations` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.mintFlowReceipt` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.modelQuery` | `Owns(Perspective uuid, perspective:READ)` |
-| `perspective.modelSubscribe` | `Owns(Perspective uuid, perspective:READ)` |
+| `perspective.mutate` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.proposeFlowTransition` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.publishSnapshot` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.queryLinks` | `Owns(Perspective uuid, perspective:READ)` |
@@ -401,7 +411,6 @@ the guard checked:
 | `perspective.removeAutoProcessor` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.removeLink` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.removeLinks` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.removeSubject` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.resyncSubscription` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.runAgent` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.runInterpretation` | `Owns(Perspective uuid, perspective:UPDATE)` |
@@ -409,11 +418,9 @@ the guard checked:
 | `perspective.shapes` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.snapshot` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
 | `perspective.subjectClassesOf` | `Owns(Perspective uuid, perspective:READ)` |
-| `perspective.subscribeQuery` | `Owns(Perspective uuid, perspective:READ)` |
-| `perspective.subscribeSparql` | `Owns(Perspective uuid, perspective:READ)` |
+| `perspective.subscribe` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.update` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.updateLink` | `Owns(Perspective uuid, perspective:UPDATE)` |
-| `perspective.updateSubject` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.verifyFlowReceipt` | `Owns(Perspective uuid, perspective:READ)` |
 | `runtime.addFriends` | `Executor(runtime.friends:CREATE)` |
 | `runtime.addHcAgentInfos` | `Executor(runtime.hc_agent_info:CREATE)` |
@@ -433,6 +440,7 @@ the guard checked:
 | `runtime.inbox` | `Cap(runtime.messages:READ)` |
 | `runtime.info` | `Open` |
 | `runtime.linkLanguageTemplates` | `Cap(runtime.known_link_languages:READ)` |
+| `runtime.logFilter` | `Operator` |
 | `runtime.logTail` | `Operator` |
 | `runtime.networkMetrics` | `Cap(runtime.hc_agent_info:READ)` |
 | `runtime.notifications` | `Cap(agent:UPDATE)` |
@@ -447,6 +455,7 @@ the guard checked:
 | `runtime.setConfig` | `Operator` |
 | `runtime.setFreeHostingEnabled` | `Executor(*:*)` |
 | `runtime.setHostRates` | `Operator` |
+| `runtime.setLogFilter` | `Operator` |
 | `runtime.setStatus` | `Cap(runtime.my_status:UPDATE)` |
 | `runtime.setUnytMembraneProof` | `Operator` |
 | `runtime.storageStatus` | `Open` |
@@ -465,6 +474,7 @@ the guard checked:
 | `sfu.callJoin` | `Cap(neighbourhood:UPDATE)` |
 | `sfu.callLeave` | `Cap(neighbourhood:UPDATE)` |
 | `sfu.callRestartIce` | `Cap(neighbourhood:UPDATE)` |
+| `sfu.callResume` | `Cap(neighbourhood:UPDATE)` |
 | `sfu.callSetQualityPreference` | `Cap(neighbourhood:UPDATE)` |
 | `sfu.cascadeStatus` | `Cap(neighbourhood:READ)` |
 | `sfu.ensureMembership` | `Operator` |
@@ -576,7 +586,9 @@ them against those two guards.
   once to each of `event_recipients`, each copy naming that DID as `recipient`
   (`perspectives::publish_telepresence_signal`, used by both link-language paths and by
   `send_signal` / `send_broadcast` for the executor's own agents: a neighbourhood's owners are
-  only this executor's agents). `notification-triggered` goes to the notification's `ownerDid`,
+  only this executor's agents). A broadcast reaches every owner, the sender's own agent too, main
+  or managed, so its other clients hear it (two devices of one agent in a mesh call); `loopback`
+  adds a second copy to every owner. `notification-triggered` goes to the notification's `ownerDid`,
   never to co-owners, and needs the query capability on its perspective (its `triggerMatch` is
   query results), not `runtime.notifications`' AGENT_UPDATE. `auto-processor-event` goes to the pass owner when it is one of
   `event_recipients`, else nobody (`auto_processor::events::pass_audience`);
@@ -658,8 +670,9 @@ them against those two guards.
   the auto-permit as its caller, so `agent.permitCapability`'s guard decides whether the caller
   may approve and its handler caps the approval at the caller's own capabilities.
   `capabilities::permit_capability` is the dev-mode auto-permit.
-- Live queries: `subscribeQuery` / `modelSubscribe` take the id the client minted
-  (`subscriptionId`, required: 1 to 64 characters of `[A-Za-z0-9-]`, else 400) and reply
+- Live queries: `perspective.subscribe { uuid, subscriptionId, model | sparql }` (exactly one of
+  `model` and `sparql`, else 400; `model` is `{ className | classNames, queryJson }`) takes the id
+  the client minted (`subscriptionId`, required: 1 to 64 characters of `[A-Za-z0-9-]`, else 400) and reply
   `{ subscriptionId, result, revision }` with it (revision 0, or later if a write landed while
   the first result was computed: the subscription is registered first). An id already
   registered on the perspective, by any connection, is refused with 409 and registers nothing
@@ -674,14 +687,14 @@ them against those two guards.
   bypass `events.watch`), and `ws_rpc::serve` ends them when the socket closes, and again as each
   call still in flight ends (a late subscribe). No keepalive; subscribing without a connection
   (REST) is a 400.
-- Opening a live query (the methods registered `.opens()`: `subscribeQuery` / `modelSubscribe`,
+- Opening a live query (the method registered `.opens()`: `subscribe`,
   generated into `OPENS_METHODS`) is the one kind of call that a socket close cancels (its
   `cancel_token` is a child of `Connection::closed`); every other call still finishes after the
   close. One connection runs at most `MAX_OPENING_LIVE_QUERIES` (8) of these opens at once, and
   the rest wait, cancellably. A subscribe cancelled before its reply unregisters its query again
   (`open_subscription`), and one whose open completed in the same poll as the cancel disposes it
   (`perspectives_ws::subscribed` checks the token). Cancelling cannot stop a SPARQL statement
-  that is already running: it stops at the next await, and the plain `subscribeQuery` first
+  that is already running: it stops at the next await, and a SPARQL `subscribe` first
   result has none (#1595). The SDK cancels an `OPENS_METHODS` call that timed out or was
   aborted, then disposes its id (`PerspectiveClient`): `request.cancel` is handled inline, before
   the dispose is dispatched, so whichever wins, nothing stays registered.
@@ -708,7 +721,9 @@ them against those two guards.
   (`rust-client`) and `RpcError.data` (`ad4m-identity-client`), the SDK as `RpcError.data`.
   Constructors `bad_request`,
   `unauthorized`, `forbidden`, `not_found`, `conflict`, `too_many_requests`,
-  `internal`, `not_implemented`. No `From` impls for domain errors yet.
+  `internal`, `not_implemented`; `.with_data(value)` adds structured detail, sent as
+  `error.data` (`to_wire`) and read by the SDK as `RpcError.data`. No `From` impls for domain
+  errors yet.
 
 ## openai_compat/
 

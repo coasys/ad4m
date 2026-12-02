@@ -173,13 +173,16 @@ pub trait IdentityCapability: Language {
         write: InboxWrite,
         req: SignedRequest,
     ) -> impl std::future::Future<Output = LanguageResult<InboxStored>>;
-    /// `GET` of an inbox `?wait=` (0–8 seconds), with a pre-join read for `{pre}` or a signed
-    /// request by the device key for `{scid, keyId}`.
+    /// `GET` of an inbox `?wait=` (0–8 seconds) `&after=`, with a pre-join read for `{pre}` or
+    /// a signed request by the device key for `{scid, keyId}`. One page of the messages whose
+    /// `seq` is above `after` (0 reads from the start), at most `MAX_INBOX_PAGE_BYTES`; the
+    /// reader asks again with the last `seq` until a page is empty.
     fn identity_inbox_list(
         &mut self,
         address: InboxAddress,
         auth: InboxAuth,
         wait_s: u8,
+        after: u64,
     ) -> impl std::future::Future<Output = LanguageResult<Vec<InboxMessage>>>;
     /// `DELETE` of message `id` of an inbox, authenticated as for a list.
     fn identity_inbox_ack(
@@ -316,4 +319,32 @@ pub trait LanguageSourceCapability: Language {
 /// declares `holochain_signal` in the `ad4m_language!` macro.
 pub trait HolochainSignalHandler: Language {
     fn handle_holochain_signal(&mut self, signal: serde_json::Value) -> LanguageResult<()>;
+}
+
+/// `mount` capability — the classes and records a language exposes in a
+/// mounted perspective (the Rust counterpart of the JS LDK's
+/// `defineLanguage({ mount })`).
+///
+/// `mount_shapes()` answers `{ version, shapes: [{ name, shape }] }`.
+/// With `#[derive(Ad4mModel)]` on the mounted classes it is typically
+/// one line — `MountShapes::from_classes` strips `node_shape_uri` and
+/// resolves the `{language}` placeholder in call-action sources and
+/// targets against this language's own address, exactly like the JS
+/// `mount.classes` form:
+///
+/// ```ignore
+/// fn mount_shapes(&mut self) -> LanguageResult<MountShapes> {
+///     Ok(MountShapes::from_classes("1", &[
+///         GoldenRecord::generate_shacl(),
+///     ]))
+/// }
+/// ```
+///
+/// `mount_snapshot()` is async because building the record list usually
+/// reaches the remote service through async host imports (`httpFetch`).
+pub trait MountCapability: Language {
+    fn mount_shapes(&mut self) -> LanguageResult<MountShapes>;
+    fn mount_snapshot(
+        &mut self,
+    ) -> impl std::future::Future<Output = LanguageResult<MountSnapshot>>;
 }
