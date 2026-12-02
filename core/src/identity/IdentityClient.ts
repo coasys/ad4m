@@ -208,14 +208,18 @@ export class IdentityClient {
         return this.#apiClient.call("identity.endPrepared", { device });
     }
 
-    /** Passes an inbox write the identity's current master key signed (`bind` for a pre-join address). */
+    /**
+     * Passes an inbox write the identity's current master key signed (`bind` for a pre-join
+     * address). `ttl` is the seconds the message lives: 24 hours (86400) for a master key.
+     */
     async inboxPut(
         address: InboxAddress,
         sealed: string,
         request: SignedRequest,
         bind?: InboxBind,
+        ttl?: number,
     ): Promise<InboxStored> {
-        return this.#apiClient.call("identity.inboxPut", { address, sealed, request, bind });
+        return this.#apiClient.call("identity.inboxPut", { address, sealed, request, bind, ttl });
     }
 
     /** This executor's waiting inbox messages, by id and times only. The operator on this machine only. */

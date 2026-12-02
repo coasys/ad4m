@@ -2498,6 +2498,7 @@ pub(crate) mod tests {
                 chain.id(),
                 &sealed,
                 chain.head().seq,
+                chrono::Utc::now().timestamp() as u64,
                 &self.key.0,
             )
             .unwrap();

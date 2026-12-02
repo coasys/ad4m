@@ -511,6 +511,11 @@ pub struct InboxPutParams {
     #[serde(default)]
     #[ts(optional)]
     pub bind: Option<InboxBind>,
+    /// Seconds the message lives (`InboxBody::ttl_s`: 24 hours for a master key); the store
+    /// caps it at the message's normal life, which it also is without `ttl`.
+    #[serde(default)]
+    #[ts(optional, type = "number")]
+    pub ttl: Option<u64>,
     pub request: SignedRequest,
 }
 
