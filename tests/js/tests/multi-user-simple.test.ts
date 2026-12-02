@@ -2159,8 +2159,19 @@ describe("Multi-User Simple integration tests", () => {
                 return members.every(([, , did], i) => members.every(([, , other]) => other === did || others[i].includes(other)));
             }, "every user sees the other three");
 
+            // A DID in `others()` that is no member names itself here: the executors'
+            // main agents are the first suspects (a node's main agent is the Holochain
+            // cell's agent, and the cell's DID links decide what the language reports).
+            const mainDids = {
+                node1Main: (await adminAd4mClient!.agent.me()).did,
+                node2Main: (await node2AdminClient!.agent.me()).did,
+            };
             members.forEach(([, , did], i) => {
-                expect([...others[i]].sort(), `others() of ${did}`).to.deep.equal(members.map(([, , d]) => d).filter(d => d !== did).sort());
+                const expected = members.map(([, , d]) => d).filter(d => d !== did).sort();
+                expect(
+                    [...others[i]].sort(),
+                    `others() of ${did}; members ${JSON.stringify(members.map(([, , d]) => d))}; main agents ${JSON.stringify(mainDids)}`,
+                ).to.deep.equal(expected);
             });
         });
 
