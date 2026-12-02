@@ -561,7 +561,10 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
   back to opening it).
 - **The joined inbox** of the main agent is read at start, at each `inbox::wake` (the wallet
   unlocked: `agent.generate`/`agent.unlock`; the main agent bound to an identity) and every
-  15 minutes (`run_pull`), and by `identity.inbox`; one read at a time (`Inbox::pulling`).
+  15 minutes (`run_pull`), and by `identity.inbox`; one read at a time (`Inbox::pulling`). A
+  read walks the store's pages (`IdentityBackend::inbox_list(.., after)`, each page a request
+  signed fresh, `after` the last `seq` seen) until a page is empty, at most
+  `INBOX_PAGES_PER_ROUND` pages; the next read starts from `after` 0 again.
   **With the custody channel** each message is listed by id and times, left in the store
   unopened, and announced once (`inbox-message {id}`, audience `Audience::LocalOperator`); the
   pull deletes nothing (only the custody service, which can open it, judges it). **Without it** (a server, a
@@ -579,7 +582,10 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
 - **`identity.prepareDevice`** makes the main key's device string (`sign`, `enc`, a fresh
   `r`, `exp` 5 minutes ahead, `identity.storeUrl`) and reads `Pre(a)` with pre-join reads
   (`sign_pre_auth` by the device key, for the first key of `identity.storeKeys`) until `exp`,
-  at most one read a second; a new call ends the last read. `claim_for_main` (the first-link
+  at most one round a second; a round walks the pages from `after` 0 (each read signed fresh;
+  only the first waits), takes the tickets of each page, and ends at a claim, an empty page or
+  `INBOX_PAGES_PER_ROUND` pages, so a page of kept tickets hides no usable one behind it and
+  the next round tries the kept ones again; a new call ends the last read. `claim_for_main` (the first-link
   rule) claims a ticket that passes `check_payload` (its signed offer checked against the
   identity's log, refreshed from the store). With `{enc}` (the custody service's own X25519
   key; the custody credential only, `custody::admit`, 403 otherwise; 400 for a key that is no
