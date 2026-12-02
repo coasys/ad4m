@@ -317,8 +317,9 @@ export class AgentClient {
    * local agent that speaks for the identity; it refuses with one reason: `challenge`,
    * `audience`, `no-public-origin`, `signature`, `key`, `not-known` or `store-unavailable`.
    * The statement's `audience` is the origin this client dialed (`https://host[:port]`): the
-   * executor accepts only its configured `public_origins`, or without them its own loopback
-   * origins, so a statement a relaying server obtained for its own origin is refused. The
+   * executor accepts only its configured `public_origins`. Without them, a loopback-only
+   * executor accepts its own loopback origins, and a listener the network reaches accepts no
+   * origin. So a statement a relaying server obtained for its own origin is refused. The
    * token lives one hour.
    */
   async loginWithKey(proof: SignedKeyStatement, app: AuthInfoWire): Promise<KeySessionResult> {
