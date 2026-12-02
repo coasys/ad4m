@@ -241,6 +241,7 @@ mod tests {
                 inbox: Default::default(),
                 audiences: Default::default(),
                 store_keys_source: crate::identity::StoreSource::Config,
+                main_identity: Default::default(),
             };
             World {
                 service,
