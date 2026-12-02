@@ -205,7 +205,7 @@ export class PerspectiveProxy {
         classes?: string[],
         options?: CallOptions & {
             existingScope?: RawScope,
-            mintScope?: RawScope,
+            mintScopes?: RawScope[],
             /** Report progress while the pass runs — see {@link RunInterpretationObserveOptions}. */
             observe?: RunInterpretationObserveOptions,
         },
@@ -214,14 +214,14 @@ export class PerspectiveProxy {
         // The scopes were already unreachable from here for that reason, and a fourth, fifth and
         // sixth positional parameter would have made `undefined, undefined, { … }` the normal way
         // to ask for the only one of them most callers want.
-        const { existingScope, mintScope, observe, ...callOptions } = options ?? {}
+        const { existingScope, mintScopes, observe, ...callOptions } = options ?? {}
         return await this.#client.runInterpretation(
             this.#handle.uuid,
             transcript,
             basePrefix,
             classes,
             existingScope,
-            mintScope,
+            mintScopes,
             observe,
             callOptions,
         )

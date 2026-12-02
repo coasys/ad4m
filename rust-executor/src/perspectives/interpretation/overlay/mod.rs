@@ -55,10 +55,38 @@ use write::write_overlay;
 
 use super::InterpretationOp;
 use crate::agent::AgentContext;
-use crate::perspectives::model_query::types::ModelShape;
+use crate::perspectives::model_query::types::{ModelShape, Scope};
 use crate::perspectives::perspective_instance::PerspectiveInstance;
-use crate::types::AITask;
+use crate::types::{AITask, Link};
 use std::collections::BTreeMap;
+
+/// The `(parent id, predicate)` of every mint scope. Only [`Scope::Raw`]
+/// carries an explicit predicate, so any other form is a configuration error
+/// that names its index in `scopes`, never a silent no-op.
+pub(crate) fn mint_scope_parents(scopes: &[Scope]) -> anyhow::Result<Vec<(String, String)>> {
+    scopes
+        .iter()
+        .enumerate()
+        .map(|(index, scope)| match scope {
+            Scope::Raw { id, predicate } => Ok((id.clone(), predicate.clone())),
+            Scope::Model { .. } => Err(anyhow::anyhow!(
+                "mintScopes[{index}] must be a `Raw` scope (id + predicate); \
+                 `Model` scopes carry no linking predicate"
+            )),
+            // A traversal describes how to *read* outward from anchors. Minting
+            // against it would have to pick one of them to hang the new link
+            // under, and nothing in the scope says which.
+            Scope::Traverse { .. } => Err(anyhow::anyhow!(
+                "mintScopes[{index}] must be a `Raw` scope (id + predicate); \
+                 `Traverse` scopes describe a read and name no single parent"
+            )),
+            Scope::Contained(_) => Err(anyhow::anyhow!(
+                "mintScopes[{index}] must be a `Raw` scope (id + predicate); \
+                 a containment scope `{{ id }}` names no predicate to write"
+            )),
+        })
+        .collect()
+}
 
 // ---- shared predicate vocabulary -------------------------------------------
 
@@ -139,6 +167,12 @@ pub(crate) async fn mint_and_commit_interpretation_run(
 /// overlays. The run node is minted when there is at least one overlay to
 /// anchor, **or** when an AutoProcessor cursor must be recorded (even if the
 /// LLM wrote nothing — those turns are still consumed).
+///
+/// For every `Create` op and every [`Scope::Raw`] in `mint_scopes`, the
+/// `scope.id --scope.predicate--> base` link joins the real ops' batch, so a
+/// record and its scope links commit together. An `Update` is a pre-existing
+/// base and gets none.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_with_overlay(
     perspective: &mut PerspectiveInstance,
     shapes: &[ModelShape],
@@ -149,7 +183,9 @@ pub(crate) async fn apply_with_overlay(
     context: &AgentContext,
     cursor: Option<&InterpretationRunCursor>,
     debug: Option<&crate::perspectives::interpretation::InterpretationDebug>,
+    mint_scopes: &[Scope],
 ) -> anyhow::Result<Vec<String>> {
+    let parents = mint_scope_parents(mint_scopes)?;
     if ops.is_empty() {
         if cursor.is_some() {
             let mut meta = InterpretationRunMeta::from_task(task, run_id, ran_at);
@@ -240,6 +276,22 @@ pub(crate) async fn apply_with_overlay(
             // scope for chunks 1+2 (scalar snapshot only). Pass through unchanged.
             other @ InterpretationOp::AddLinks { .. } => real_ops.push(other),
         }
+    }
+
+    // The scope links ride in the same batch as the bases they point at.
+    let created = crate::perspectives::flow_spawn::created_bases_of(&real_ops);
+    for (parent, predicate) in parents.into_iter().filter(|_| !created.is_empty()) {
+        real_ops.push(InterpretationOp::AddLinks {
+            source: parent.clone(),
+            links: created
+                .iter()
+                .map(|base| Link {
+                    source: parent.clone(),
+                    predicate: Some(predicate.clone()),
+                    target: base.clone(),
+                })
+                .collect(),
+        });
     }
 
     // Phase 2: apply the gated real ops (own batch, atomic).
@@ -416,6 +468,7 @@ mod tests {
             ctx,
             None,
             None,
+            &[],
         )
         .await
         .expect("apply_with_overlay")
