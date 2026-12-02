@@ -253,7 +253,7 @@ export class PerspectiveClient {
      *  the reason. The subscriptions are gone; {@link subscribe}
      *  opens a fresh one ({@link LiveQuery.resubscribe} does it for a live query). */
     onSubscriptionEnded(cb: (ended: SubscriptionEndedEvent) => void): () => void {
-        return this.#apiClient.on('subscription-ended', cb)
+        return this.#apiClient.mirror.onSubscriptionEnded(cb)
     }
 
     /** The current result and revision of a live query, after a revision gap. */
