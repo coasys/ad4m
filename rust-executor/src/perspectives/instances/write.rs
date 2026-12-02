@@ -402,6 +402,13 @@ pub(crate) async fn create_with(
                 .map_err(|e| failed(&class_name, WriteStep::CreateSubject, e))?;
         }
     }
+    // Admission before create_subject_raw: that step can expression_create, and
+    // discarding the batch does not remove the expression. Link-only creates
+    // (no call adder) stay batchable.
+    if !call_adders.is_empty() {
+        PerspectiveInstance::check_call_admission(params.batch_id.as_deref(), agent)
+            .map_err(|e| failed(&class_name, WriteStep::CreateSubject, e))?;
+    }
     let batch = params.batch_id;
     check_batch(perspective, batch.as_deref()).await?;
     match perspective

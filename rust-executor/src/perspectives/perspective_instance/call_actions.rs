@@ -466,7 +466,7 @@ impl PerspectiveInstance {
 
     /// Refuse a call-bearing write before resolving any link values: custom
     /// resolvers create expressions and cannot undo them when admission fails.
-    pub(super) fn check_call_admission(
+    pub(crate) fn check_call_admission(
         batch_id: Option<&str>,
         context: &AgentContext,
     ) -> Result<(), AnyError> {
@@ -636,6 +636,12 @@ impl PerspectiveInstance {
         }
         let (scheme, _) =
             LanguageController::parse_expr_url(&calls[0].source).map_err(|e| anyhow!("{e}"))?;
-        Ok(Some(format!("{scheme}://{address}")))
+        let url = format!("{scheme}://{address}");
+        if !crate::perspectives::model_query::is_safe_iri_target(&url) {
+            return Err(anyhow!(
+                "{where_}: create returned an address that is not a safe IRI; the record may exist, do not retry"
+            ));
+        }
+        Ok(Some(url))
     }
 }

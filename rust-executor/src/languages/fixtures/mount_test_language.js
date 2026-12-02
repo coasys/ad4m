@@ -38,7 +38,7 @@ export function interactions(address) {
         calls.push({ address, name: "create", params: p });
         if (p.fail) throw new Error("create: " + p.fail);
         counter += 1;
-        const id = "t" + counter;
+        const id = typeof p.unsafeAddress === "string" ? p.unsafeAddress : "t" + counter;
         const record = { title: p.title ?? null, done: p.done ?? false, tags: p.tags ?? [] };
         if (p.children !== undefined) record.children = p.children;
         records.set(id, record);
