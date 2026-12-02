@@ -2,7 +2,7 @@
  * Shared type definitions for the Ad4mModel system.
  *
  * Extracted into a standalone module so that utility files
- * (`query-utils.ts`, `decorators.ts`, etc.) can import types without
+ * (`decorators.ts`, `query-common.ts`, etc.) can import types without
  * creating circular runtime dependencies on `Ad4mModel.ts`.
  */
 
@@ -407,7 +407,7 @@ export type Query = {
    * `timestamp` / `createdAt` / `updatedAt`, either direction), a `limit`, and
    * no non-zero `offset`; the executor refuses it on any other query. Unlike
    * `offset`, a row added before the cursor does not shift the next page.
-   * Subscriptions refuse it; the builder's subscribe methods leave it out.
+   * The subscribe RPC rejects a cursor, so `Ad4mModel.query` and `queryOf` drop it before sending.
    */
   after?: string;
   /** Ask for `totalCount`. Without it the result has none and the executor runs no COUNT query. */
@@ -798,7 +798,7 @@ export type ResultsWithTotalCount<T> = { results: T[]; totalCount: number };
  * it to the next `page()` call. Its absence means this was the last page.
  */
 export type CursorPage<T> = { results: T[]; nextCursor?: string; pageSize: number };
-/** The result of `paginate()` and `paginateSubscribe()`, which always ask for the count. */
+/** The result of `paginate()`, which always asks for the count. */
 export type PaginationResult<T> = { results: T[]; totalCount: number; pageSize: number; pageNumber: number };
 
 // ---------------------------------------------------------------------------
@@ -832,10 +832,6 @@ export interface PropertyMetadata {
    *   - `<custom address>`  → expression on that custom language
    */
   resolveLanguage?: string;
-  /** Custom Prolog getter code */
-  prologGetter?: string;
-  /** Custom Prolog setter code */
-  prologSetter?: string;
   /** Custom getter code */
   getter?: string;
   /** Whether stored locally only */
@@ -860,6 +856,8 @@ export interface RelationMetadata {
   readOnly?: boolean;
   /** Whether stored locally only */
   local?: boolean;
+  /** 1 for `@HasOne` / `@BelongsToOne`: the relation holds one member and is written as one id. Unset for a collection. */
+  maxCount?: number;
   /** Link direction: 'forward' for HasMany/HasOne, 'reverse' for BelongsToMany/BelongsToOne */
   direction?: 'forward' | 'reverse';
   /**

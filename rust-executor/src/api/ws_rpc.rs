@@ -70,6 +70,13 @@ pub async fn ws_rpc(
     headers: axum::http::HeaderMap,
     connect: Option<PeerExtension>,
 ) -> impl IntoResponse {
+    let origin = crate::call_diag::model::bounded(
+        headers
+            .get("origin")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("-"),
+        512,
+    );
     let token = query.token.unwrap_or_default();
     let remote = match connect {
         Some(axum::extract::Extension(axum::extract::ConnectInfo(peer))) => {
@@ -79,7 +86,7 @@ pub async fn ws_rpc(
         None => "-".to_string(),
     };
     match connection_context(&token, &state.admin_credential, reach) {
-        Ok(ctx) => ws.on_upgrade(move |socket| handle_ws(socket, handler_map, ctx, remote)),
+        Ok(ctx) => ws.on_upgrade(move |socket| handle_ws(socket, handler_map, ctx, remote, origin)),
         Err(e) => {
             let code = e.close_code();
             ws.on_upgrade(move |socket| close_refused(socket, code, e.to_string()))
@@ -267,7 +274,8 @@ pub(crate) fn token_ended_frame() -> CloseFrame {
 
 /// How long a connection whose token stopped working still waits for the replies of calls
 /// in flight before it closes. The call that ended the session (`user.logout`) gets its
-/// reply this way.
+/// reply this way. A refused socket ([`close_refused`]) waits as long, at most, for the
+/// client's close.
 const REPLY_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Close code for a connection refused because the executor's wallet is locked (RFC 6455 "try
@@ -286,6 +294,18 @@ pub(crate) async fn close_refused(mut socket: WebSocket, code: u16, reason: Stri
         reason: close_reason(&reason).into(),
     };
     let _ = socket.send(Message::Close(Some(close))).await;
+    // A client writes as soon as the socket opens. Dropping the connection now would make
+    // those writes fail, and a client whose write fails aborts the socket (1006) without
+    // reading the close above. So the connection stays until the client's close, or
+    // `REPLY_GRACE` at most; what the client sent meanwhile is read and ignored.
+    let _ = tokio::time::timeout(REPLY_GRACE, async {
+        while let Some(Ok(message)) = socket.recv().await {
+            if matches!(message, Message::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await;
 }
 
 /// Closes a socket whose token stopped working while it was open.
@@ -314,11 +334,13 @@ async fn handle_ws(
     handler_map: Arc<HandlerMap>,
     ctx: Arc<RequestContext>,
     remote: String,
+    origin: String,
 ) {
     let opened = Instant::now();
     crate::call_diag!(
         log::Level::Debug,
         "ws.open",
+        "origin" => origin,
         "did" => caller_label(&ctx),
         "conn" => ctx.connection_id.clone().unwrap_or_default(),
         "ip" => remote,
@@ -331,7 +353,8 @@ async fn handle_ws(
     let (ws_sink, ws_stream) = socket.split();
     let (tx, rx) = mpsc::unbounded_channel::<String>();
 
-    let conn = Connection::new(handler_map, ctx.clone(), tx);
+    let mut conn = Connection::new(handler_map, ctx.clone(), tx);
+    conn.origin = origin;
     let stats = conn.stats.clone();
     // An anonymous socket (no token, for example on an executor that has an admin credential)
     // gets no events: a stream that never yields. The stream carries the updates of the live
@@ -638,6 +661,8 @@ type EventStream = std::pin::Pin<Box<dyn futures::Stream<Item = String> + Send>>
 
 /// Per-connection state: what the reader needs to answer a message.
 pub(crate) struct Connection {
+    /// Bounded Origin header: evidence, never authentication.
+    origin: String,
     handler_map: Arc<HandlerMap>,
     /// Carries the session that every request checks again.
     ctx: Arc<RequestContext>,
@@ -666,8 +691,7 @@ pub(crate) struct Connection {
     opening: Arc<tokio::sync::Semaphore>,
     /// Bounds how many query-running calls one connection evaluates at once (#1736):
     /// `perspective.querySparql`, `perspective.getLinks`, `perspective.modelQuery`,
-    /// `perspective.evaluateGetters`, `perspective.subscribeQuery` and
-    /// `perspective.modelSubscribe`. A call acquires one slot in
+    /// `perspective.evaluateGetters` and `perspective.subscribe`. A call acquires one slot in
     /// `sparql_store::query_gate`, which hangs the permit on the eval's stop:
     /// the slot frees only when the blocking evaluation has actually ended,
     /// not when the call's future ends.
@@ -698,6 +722,7 @@ impl Connection {
         let session_over = ctx.session.ended();
         let closed = session_over.child_token();
         Self {
+            origin: "-".into(),
             handler_map,
             ctx,
             session_over,
@@ -843,6 +868,7 @@ impl Connection {
         let refused = super::identity_ws::duplicate_member_refusal(&msg_type, text);
         let handler_map = self.handler_map.clone();
         let base_ctx = self.ctx.clone();
+        let origin = self.origin.clone();
         let inflight = self.inflight.clone();
         let session_over = self.session_over.clone();
         let tx = tx.clone();
@@ -890,7 +916,8 @@ impl Connection {
             // A socket that merely closed does not fire `drop_token`:
             // `ctx_token` still stops the call's eval, and the call ends
             // with it.
-            let response = tokio::select! {
+            let ((response, model_fields), phases) = crate::call_diag::timed(crate::call_diag::model::collect(async {
+                tokio::select! {
                 biased;
                 _ = drop_token.cancelled() => {
                     if session_over.is_cancelled() {
@@ -938,7 +965,8 @@ impl Connection {
                         Err(e) => json!({"id": id, "error": e.to_wire()}),
                     }
                 }
-            };
+                }
+            })).await;
             // Clean up the registry entry BEFORE sending the response —
             // otherwise a late `request.cancel` arriving between the send
             // and the remove would find the token, cancel it, and report
@@ -949,24 +977,57 @@ impl Connection {
             let response = response.to_string();
             let done = Instant::now();
             let total = done.saturating_duration_since(received);
-            if total > SLOW_RPC {
+            if let Some(reason) = rpc_trigger(total, response.len()) {
                 let (queued_ms, handler_ms, total_ms) =
                     rpc_timing(received, handler_started.get().copied(), done);
-                crate::call_diag!(
-                    log::Level::Warn,
-                    "rpc.slow",
-                    "method" => msg_type,
-                    "did" => caller_label(&base_ctx),
-                    "conn" => base_ctx.connection_id.clone().unwrap_or_default(),
-                    "queued_ms" => queued_ms,
-                    "handler_ms" => handler_ms,
-                    "total_ms" => total_ms,
-                    "response_bytes" => response.len(),
-                    "outcome" => outcome(&response),
-                );
+                let mut fields = vec![
+                    ("method", msg_type), ("did", caller_label(&base_ctx)),
+                    ("conn", base_ctx.connection_id.clone().unwrap_or_default()),
+                    ("origin", origin), ("reason", reason.to_string()),
+                    ("kind", if opens_live_query { "initial" } else { "response" }.into()),
+                    ("queued_ms", queued_ms.to_string()), ("handler_ms", handler_ms.to_string()),
+                    ("total_ms", total_ms.to_string()), ("response_bytes", response.len().to_string()),
+                    ("outcome", outcome(&response)),
+                ];
+                fields.extend(model_fields);
+                // Where the store's share went: the SPARQL queries the call awaited (the
+                // `query_timing` debug log has their text).
+                let sparql_n = phases.iter().filter(|(n, _)| *n == "sparql").count();
+                if sparql_n > 0 {
+                    fields.push(("sparql_ms", crate::call_diag::phase_ms(&phases, "sparql").to_string()));
+                    fields.push(("sparql_n", sparql_n.to_string()));
+                }
+                crate::call_diag::emit(log::Level::Warn, module_path!(), "rpc.slow", &fields);
             }
             let _ = tx.send(response);
         });
+    }
+}
+
+/// Strict thresholds: exactly 1 MB or 2 s alone do not trigger.
+fn rpc_trigger(total: Duration, bytes: usize) -> Option<&'static str> {
+    match (total > SLOW_RPC, bytes > 1_000_000) {
+        (true, true) => Some("slow,size"),
+        (true, false) => Some("slow"),
+        (false, true) => Some("size"),
+        (false, false) => None,
+    }
+}
+#[cfg(test)]
+mod size_trigger_tests {
+    use super::*;
+    #[test]
+    fn strict_size_and_latency_thresholds() {
+        assert_eq!(rpc_trigger(SLOW_RPC, 1_000_000), None);
+        assert_eq!(rpc_trigger(Duration::ZERO, 1_000_001), Some("size"));
+        assert_eq!(
+            rpc_trigger(SLOW_RPC + Duration::from_nanos(1), 0),
+            Some("slow")
+        );
+        assert_eq!(
+            rpc_trigger(SLOW_RPC + Duration::from_nanos(1), 1_000_001),
+            Some("slow,size")
+        );
     }
 }
 
@@ -1001,8 +1062,27 @@ where
 {
     let tx_events = conn.tx.clone();
     let event_session_over = conn.session_over.clone();
+    let event_ctx = conn.ctx.clone();
+    let event_origin = conn.origin.clone();
     let event_task = tokio::spawn(async move {
         while let Some(msg) = events.next().await {
+            if rpc_trigger(Duration::ZERO, msg.len()).is_some() {
+                // Inspect routing metadata only, never update payloads.
+                if let Ok(value) = serde_json::from_str::<Value>(&msg) {
+                    if value["type"] == "query-subscription-update" {
+                        crate::call_diag!(log::Level::Warn, "rpc.slow",
+                            "reason" => "size", "kind" => "update",
+                            "method" => "query-subscription-update",
+                            "did" => caller_label(&event_ctx),
+                            "conn" => event_ctx.connection_id.as_deref().unwrap_or_default(),
+                            "origin" => event_origin,
+                            "perspective" => crate::call_diag::model::bounded(value["uuid"].as_str().unwrap_or("-"), 128),
+                            "subscription" => crate::call_diag::model::bounded(value["subscriptionId"].as_str().unwrap_or("-"), 64),
+                            "response_bytes" => msg.len(),
+                        );
+                    }
+                }
+            }
             if tx_events.send(msg).is_err() {
                 return;
             }
@@ -1585,6 +1665,47 @@ mod socket_tests {
             assert!(
                 !close.reason.is_empty(),
                 "{name}: the close names the reason"
+            );
+        }
+    }
+
+    // A client writes its first frames as soon as the socket opens, before it reads the
+    // refusal. A server that dropped the connection right after its close frame made those
+    // writes fail (broken pipe, then a reset), and a client whose write fails aborts the
+    // socket (1006) without reading the close it already received: it never learned that its
+    // token was refused. The server keeps the connection until the client's close.
+    #[tokio::test]
+    async fn the_refusal_survives_frames_the_client_sends_before_it_reads_it() {
+        let addr = start_server().await;
+        for attempt in 0..3 {
+            let mut ws = connect(addr, "invalid-jwt").await;
+            // The server has sent its close by now.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            for id in ["1", "2"] {
+                let request = json!({"id": id, "type": "agent.status", "params": {}}).to_string();
+                ws.send(WsMessage::Text(request.into()))
+                    .await
+                    .unwrap_or_else(|e| panic!("{attempt}: write {id} failed: {e}"));
+                // Time for a reset to come back from a connection that is gone.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let close = loop {
+                match tokio::time::timeout(Duration::from_secs(10), ws.next())
+                    .await
+                    .expect("the socket stayed open")
+                {
+                    Some(Ok(WsMessage::Close(frame))) => break frame,
+                    Some(Ok(WsMessage::Text(text))) => panic!("{attempt}: got a reply: {text}"),
+                    Some(Ok(_)) => continue,
+                    other => panic!("{attempt}: no close frame: {other:?}"),
+                }
+            };
+            let close = close.unwrap_or_else(|| panic!("{attempt}: a close frame without a code"));
+            assert_eq!(u16::from(close.code), CLOSE_TOKEN_ENDED, "{attempt}");
+            assert!(
+                close.reason.contains("InvalidToken"),
+                "{attempt}: {}",
+                close.reason
             );
         }
     }

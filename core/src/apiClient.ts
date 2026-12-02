@@ -1,4 +1,6 @@
 import { callSafely } from './notifyListeners'
+import { Mirror } from './mirror/Mirror'
+import { agentStatusEntry } from './agent/statusEntry'
 import { LONG_METHODS, OPENS_METHODS, READ_METHODS } from './generated/api/RpcMethods'
 import type { RpcMethod, RpcMethods } from './generated/api/RpcMethods'
 import type { EventMap, EventName } from './generated/api/Events'
@@ -11,13 +13,14 @@ export interface WsEvent {
 
 /** Error thrown by ApiClient when an RPC call fails. */
 export class RpcError extends Error {
-    /** Error code (maps to HTTP status semantics: 400, 401, 403, 404, 422, 500). */
+    /** Error code (maps to HTTP status semantics: 400, 401, 403, 404, 409, 422, 500). */
     readonly status: number
     /** Raw error message from server. */
     readonly body: string
     /**
      * Structured detail the executor attached (`error.data`), when it did: e.g. the
-     * `InstanceError` of a refused `perspective.instance*` write.
+     * `InstanceError` of a refused `perspective.mutate` write, or the
+     * `FlowRefusal` (status 409) of a refused flow move.
      */
     readonly data?: unknown
 
@@ -194,6 +197,16 @@ export class ApiClient {
         this._fetchImpl = fetchImpl
     }
 
+    /**
+     * The values this client read from its executor, one entry per data point. A reconnect
+     * or a `lagged` marker (the executor dropped events for this socket) marks every entry
+     * stale. Two clients share nothing.
+     */
+    readonly mirror = new Mirror(() => {
+        // The path is part of the executor's address, as in the socket URL: two executors on one host differ by it.
+        try { const url = new URL(this.baseUrl); return url.origin + url.pathname.replace(/\/+$/, '') } catch { return this.baseUrl.replace(/\/+$/, '') }
+    }, (name, handler) => this._addHandler(name, handler), () => agentStatusEntry(this).getSnapshot().value?.did || null)
+
     getBaseUrl(): string { return this.baseUrl }
     getToken(): string | undefined { return this.token }
 
@@ -206,8 +219,8 @@ export class ApiClient {
 
     /** The connecting or open socket; null otherwise. */
     private _ws: WebSocket | null = null
-    /** Settles when `_ws` opens (resolve) or closes first (reject). */
-    private _wsOpen: Promise<void> | null = null
+    /** The socket that opened and has not been lost since: the one that keeps the mirror fresh. */
+    private _liveWs: WebSocket | null = null
     /** `on()` handlers by event type; a type with none has no entry. */
     private _handlers = new Map<string, Set<Registration>>()
     private _reconnectCallbacks = new Set<() => void>()
@@ -242,9 +255,6 @@ export class ApiClient {
     // What the executor has for the open socket, as sent; a new socket has `{}`.
     private _watching: string | null = '{}'
     private _watchScheduled = false
-    private _watchDone: Promise<void> = Promise.resolve()
-    // The last `events.watch` sent, settled once the executor replied.
-    private _watchSent: Promise<void> = Promise.resolve()
     private _watchRetries = 0
     private _watchRetryTimer: ReturnType<typeof setTimeout> | null = null
     private _networkCallbacks = new Set<() => void>()
@@ -264,8 +274,9 @@ export class ApiClient {
     }
 
     private _ensureWs(): void {
-        if (this._ws) return
+        // Before the socket is reused: a refusal's first notifications run while the refused socket is still open.
         if (this._authFailed !== null) throw new RpcError(401, this._authFailed)
+        if (this._ws) return
         this._listenForNetworkChanges()
         // A dial ends any wait for one: a call or subscriber that dials during the backoff
         // leaves no timer behind to swallow the retry after this socket's own drop.
@@ -273,25 +284,14 @@ export class ApiClient {
         const WsImpl = this._webSocketImpl ?? globalThis.WebSocket
         const ws = new WsImpl(this._getWsUrl())
         this._ws = ws
-        this._wsOpen = new Promise<void>((resolve, reject) => {
-            ws.onopen = () => {
-                resolve()
-                this._onOpen(ws)
+        ws.onopen = () => this._onOpen(ws)
+        ws.onclose = (event?: CloseEvent) => {
+            if (event?.code === CLOSE_AUTH_FAILED && this._ws === ws) {
+                this._failAuth(event.reason || 'Unauthorized access: the token expired or was revoked')
+            } else {
+                this._onClose(ws, event?.code === CLOSE_TRY_AGAIN_LATER ? event.reason : undefined)
             }
-            ws.onclose = (event?: CloseEvent) => {
-                // Classify the close for watchApplied() as for every other waiting call.
-                reject(event?.code === CLOSE_AUTH_FAILED
-                    ? new RpcError(401, event.reason || 'token expired or revoked')
-                    : closedError(event?.code === CLOSE_TRY_AGAIN_LATER ? event.reason : undefined))
-                if (event?.code === CLOSE_AUTH_FAILED && this._ws === ws) {
-                    this._failAuth(event.reason || 'Unauthorized access: the token expired or was revoked')
-                } else {
-                    this._onClose(ws, event?.code === CLOSE_TRY_AGAIN_LATER ? event.reason : undefined)
-                }
-            }
-        })
-        // Only watchApplied() awaits this; a close before open is not an error otherwise.
-        this._wsOpen.catch(() => {})
+        }
 
         ws.onmessage = (event) => {
             if (this._ws === ws) {
@@ -328,6 +328,8 @@ export class ApiClient {
             }
             // A dropped socket's events are not this client's any more: its successor watches again.
             if (parsed.type === 'pong' || this._ws !== ws) return
+            // The executor sends this on a socket that dropped events: pushes may be lost.
+            if (parsed.type === 'query-subscription-update' && parsed.lagged === true) this.mirror.markAllStale()
             const perspective = parsed.perspectiveUuid
             const regs = this._handlers.get(parsed.type as string)
             // Like DOM events: a handler added during dispatch waits for the
@@ -351,6 +353,7 @@ export class ApiClient {
     private _onOpen(ws: WebSocket): void {
         // A socket closed by _closeWs() must not take the calls queued for its successor.
         if (this._ws !== ws) return
+        this._liveWs = ws
         this._wsReconnectDelay = INITIAL_RECONNECT_DELAY_MS
         this._startPing(ws)
         // The watch goes out before the queued calls, so the events they cause reach listeners.
@@ -365,6 +368,8 @@ export class ApiClient {
             }
         }
         this._armPendingProbe()
+        // Whatever went stale without a socket (a loss, a refusal, a close) loads now, once.
+        this.mirror.reloadWatched()
         if (this._hasConnectedOnce) {
             for (const cb of this._reconnectCallbacks) {
                 try { cb() } catch (e) {
@@ -519,7 +524,15 @@ export class ApiClient {
         if (this._ws !== ws) return
         this._stopPing()
         this._ws = null
-        this._wsOpen = null
+        // Events from now until the next socket are lost: what the mirror holds may be old.
+        if (this._liveWs === ws) {
+            this._liveWs = null
+            // No socket to read from: the watched values reload when the next one opens.
+            const resets = this.mirror.resets
+            this.mirror.markAllStale(false)
+            // A subscriber told of the loss closed the client: that close ends this operation, no reconnect follows.
+            if (resets !== this.mirror.resets) return
+        }
         for (const pending of this._pendingCalls.values()) {
             if (!pending.sent && ++pending.failedConnects < MAX_CONNECT_ATTEMPTS) continue
             if (pending.sent && pending.retry) {
@@ -539,6 +552,8 @@ export class ApiClient {
         this._authFailed = reason
         const error = new RpcError(401, reason)
         for (const pending of this._pendingCalls.values()) pending.reject(error)
+        // No reconnect will mark the mirror stale: a read must reach the refusal, not a stored value.
+        this.mirror.refuse()
         this._closeWs()
         for (const cb of [...this._authFailedCallbacks]) callSafely(cb, 'Error in auth-failed callback:', reason)
     }
@@ -812,11 +827,24 @@ export class ApiClient {
     /**
      * Call `handler` with every `type` event the executor pushes, or only those
      * about `filter.perspective`. The client asks the executor for the events
-     * its handlers need (`events.watch`). Returns a function that removes this
-     * handler. Like `addEventListener`, registering the same handler for the
-     * same type and perspective again changes nothing.
+     * its handlers need (`events.watch`). The watch goes out ahead of any call
+     * this client sends after `on()`, on the same socket, and the executor
+     * applies it before it reads the next frame: an event a later call of this
+     * client causes reaches the handler. An event another client causes (a
+     * peer's signal) may come before the executor applied the watch, and is
+     * not sent; the caller needs its own barrier for those. Returns a function
+     * that removes this handler. Like `addEventListener`, registering the same
+     * handler for the same type and perspective again changes nothing.
      */
     on<K extends EventName>(type: K, handler: (event: EventMap[K]) => void, filter?: EventFilter): () => void {
+        const remove = this._addHandler(type, handler, filter)
+        // A client whose token was refused keeps the handler but opens no socket.
+        if (this._authFailed === null) this._ensureWs()
+        return remove
+    }
+
+    /** {@link on} without dialling: the mirror's handlers must be registered again after `closeAll()` with no socket left open. */
+    private _addHandler<K extends EventName>(type: K, handler: (event: EventMap[K]) => void, filter?: EventFilter): () => void {
         const perspective = filter?.perspective
         let regs = this._handlers.get(type)
         if (!regs) this._handlers.set(type, regs = new Set())
@@ -826,8 +854,6 @@ export class ApiClient {
             regs.add(reg)
             this._scheduleWatch()
         }
-        // A client whose token was refused keeps the handler but opens no socket.
-        if (this._authFailed === null) this._ensureWs()
 
         return () => {
             const regs = this._handlers.get(type)
@@ -839,19 +865,6 @@ export class ApiClient {
                 this._closeWs()
             }
         }
-    }
-
-    /**
-     * Resolves once the socket is open and the executor has applied this
-     * client's current `events.watch`. After it, every event the registered
-     * handlers need reaches them. Only events other peers cause (signals)
-     * need this: a call already sends the watch ahead of itself.
-     */
-    async watchApplied(): Promise<void> {
-        this._ensureWs()
-        if (this._ws!.readyState !== 1 /* OPEN */) await this._wsOpen
-        await this._watchDone
-        await this._watchSent
     }
 
     /** Event type → perspectives wanted (`null`: all), from every handler. */
@@ -873,16 +886,14 @@ export class ApiClient {
     private _scheduleWatch(): void {
         if (this._watchScheduled) return
         this._watchScheduled = true
-        this._watchDone = new Promise<void>(resolve => queueMicrotask(() => {
+        queueMicrotask(() => {
             this._watchScheduled = false
             this._flushWatch()
-            resolve()
-        }))
+        })
     }
 
     /** Send `events.watch` now if the socket is open and the executor lacks
-     *  the current interest; a socket still connecting gets it on open.
-     *  `_watchSent` settles with its reply. */
+     *  the current interest; a socket still connecting gets it on open. */
     private _flushWatch(): void {
         // With no handlers left this sends `{}`, so the executor stops sending events.
         if (this._ws?.readyState !== 1 /* OPEN */) return
@@ -890,13 +901,12 @@ export class ApiClient {
         const key = JSON.stringify(events)
         if (key === this._watching) return
         this._watching = key
-        const sent = this._request('events.watch', events).then(() => { this._watchRetries = 0 }, (e) => {
+        this._request('events.watch', events).then(() => { this._watchRetries = 0 }, (e) => {
             if (this._watching !== key) return
             this._watching = null
-            // A refused token (401) gets no next socket: watchApplied() must not resolve.
-            if (e instanceof RpcError && e.status === 401) throw e
-            // A closed socket (503) gets the watch again when the next one opens.
-            if (e instanceof RpcError && e.status === 503) return
+            // A refused token (401) gets no next socket; a closed socket (503) gets the
+            // watch again when the next one opens.
+            if (e instanceof RpcError && (e.status === 401 || e.status === 503)) return
             console.error('events.watch failed:', e)
             if (!this._watchRetryTimer && this._watchRetries++ < MAX_WATCH_RETRIES) {
                 this._watchRetryTimer = setTimeout(() => {
@@ -905,9 +915,6 @@ export class ApiClient {
                 }, WATCH_RETRY_DELAY_MS)
             }
         })
-        // Only watchApplied() awaits this; a refused watch is not an unhandled rejection otherwise.
-        sent.catch(() => {})
-        this._watchSent = sent
     }
 
     private _closeWs(): void {
@@ -919,7 +926,6 @@ export class ApiClient {
         this._cancelReconnect()
         const ws = this._ws
         this._ws = null
-        this._wsOpen = null
         ws?.close()
     }
 
@@ -1032,11 +1038,14 @@ export class ApiClient {
 
     /** Close the WebSocket and reject pending calls. */
     closeAll(): void {
+        this._handlers.clear()
+        // Before the pending calls are rejected: the reads and disposals this starts fail with them.
+        this.mirror.reset()
         for (const pending of this._pendingCalls.values()) {
             pending.reject(new RpcError(503, 'Client closed'))
         }
+        this._liveWs = null
         this._closeWs()
-        this._handlers.clear()
         this._reconnectCallbacks.clear()
         this._authFailedCallbacks.clear()
         this._networkCallbacks.clear()
