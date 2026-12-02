@@ -22,18 +22,22 @@
 //!
 //! **When it changes.**
 //! - A link is added or removed, or judged again: [`refresh`] recomputes the subjects of the
-//!   links, in the same transaction. A link whose predicate no rule names costs nothing.
+//!   links, in the same transaction. A link whose predicate no rule names costs nothing. A
+//!   link that only gives a creation time (an abstract class) costs one index read when it is
+//!   later than the creation time.
 //! - A shape is added or changed: the perspective gives the store new [`TypeRules`], and
 //!   [`rebuild`] computes every subject again.
 
 use super::{
-    annotation_values, status_str, target_to_storage_term, ONT_PROOF_VALID, ONT_STATUS,
-    RDF_REIFIES,
+    annotation_values, is_link_metadata, status_str, target_to_storage_term, ONT_PROOF_VALID,
+    ONT_STATUS, ONT_TIMESTAMP, RDF_REIFIES,
 };
+use crate::perspectives::scope_index::writer::{Apply, ViewState};
+use crate::perspectives::scope_index::{class_key, parse_timestamp, ClassId, ScopeIndex};
 use crate::types::LinkStatus;
 use anyhow::Error;
 use oxigraph::model::*;
-use oxigraph::store::Transaction;
+use oxigraph::store::{Store, Transaction};
 use std::collections::{BTreeSet, HashMap};
 
 /// Membership evidence from `Shared` links only.
@@ -43,14 +47,21 @@ pub const ALL_GRAPH: &str = "ad4m://derived/all";
 pub const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 pub const RDFS_SUBCLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
 
-/// What a subject must carry to be an instance of `class`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a subject must carry to be an instance of `class`, and which of its links give its
+/// creation time.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClassRule {
     pub class: String,
     /// `(predicate, target)` pairs: a flag matches one fixed pair.
     pub flags: Vec<(String, String)>,
     /// Predicates that must be present, with any target.
     pub required: Vec<String>,
+    /// The predicates of the links that hydration reads for an instance, sorted. The earliest
+    /// of these links is the creation time of the instance. A query over an abstract class
+    /// orders by it.
+    pub hydrated: Vec<String>,
+    /// The `local: true` predicates, sorted. Only `Local` links on them give a creation time.
+    pub local: Vec<String>,
 }
 
 /// The rules of one perspective: its concrete classes, and which concrete classes make a
@@ -71,6 +82,32 @@ impl TypeRules {
             out.extend(rule.required.iter().map(String::as_str));
         }
         out
+    }
+
+    /// Whether `class` is one of the concrete classes of an abstract class.
+    fn in_abstract(&self, class: &str) -> bool {
+        self.abstracts
+            .iter()
+            .any(|(_, concrete)| concrete.iter().any(|c| c == class))
+    }
+
+    /// Whether a link with `predicate` can change a member's key in an abstract class, which
+    /// orders by creation time.
+    fn orders(&self, predicate: &str) -> bool {
+        self.classes.iter().any(|rule| {
+            rule.hydrated.iter().any(|p| p == predicate) && self.in_abstract(&rule.class)
+        })
+    }
+
+    /// The abstract class whose concrete classes are exactly `classes`. Two abstract classes
+    /// with the same concrete classes have the same members with the same keys.
+    pub fn abstract_over(&self, classes: &BTreeSet<&str>) -> Option<&str> {
+        self.abstracts
+            .iter()
+            .find(|(_, concrete)| {
+                concrete.iter().map(String::as_str).collect::<BTreeSet<_>>() == *classes
+            })
+            .map(|(abstract_class, _)| abstract_class.as_str())
     }
 
     /// Whether a link with `predicate` can change a subject's classes.
@@ -109,15 +146,111 @@ impl TypeRules {
     }
 }
 
-/// The counting facts of `subject` on the predicates the rules read: for each predicate its
-/// targets, from all counting links and from the counting `Shared` ones.
+/// What the counting links of one subject say in one view: for each predicate its targets, and
+/// the earliest timestamp of the counting links (a string, as the store holds it, so the
+/// order is the order SPARQL gives).
+#[derive(Default)]
+struct Facts {
+    terms: HashMap<String, Vec<Term>>,
+    /// Earliest timestamp of the counting links of a predicate, any target.
+    first_by_predicate: HashMap<String, String>,
+    /// Earliest timestamp of the counting links of one `(predicate, target)` pair.
+    first_by_triple: HashMap<(String, Term), String>,
+}
+
+fn earlier(slot: &mut Option<String>, ts: &str) {
+    if slot.as_deref().is_none_or(|held| ts < held) {
+        *slot = Some(ts.to_string());
+    }
+}
+
+impl Facts {
+    fn add(&mut self, predicate: &str, object: &Term, ts: Option<&str>) {
+        self.terms
+            .entry(predicate.to_string())
+            .or_default()
+            .push(object.clone());
+        if let Some(ts) = ts {
+            let mut p = self.first_by_predicate.get(predicate).cloned();
+            earlier(&mut p, ts);
+            self.first_by_predicate
+                .insert(predicate.to_string(), p.unwrap_or_default());
+            let mut t = self
+                .first_by_triple
+                .get(&(predicate.to_string(), object.clone()))
+                .cloned();
+            earlier(&mut t, ts);
+            self.first_by_triple.insert(
+                (predicate.to_string(), object.clone()),
+                t.unwrap_or_default(),
+            );
+        }
+    }
+}
+
+/// The time that orders the members of a class: the earliest counting link of its probe, the
+/// first flag (that exact triple), else the first required predicate (any target). This is the
+/// probe the model query reads (`sparql_builder::build_timestamp_probe`).
+fn probe_time(rule: &ClassRule, facts: &Facts) -> Option<String> {
+    if let Some((p, v)) = rule.flags.first() {
+        facts
+            .first_by_triple
+            .get(&(p.clone(), target_to_storage_term(v)))
+            .cloned()
+    } else {
+        let p = rule.required.first()?;
+        facts.first_by_predicate.get(p).cloned()
+    }
+}
+
+/// One counting link of a triple.
+struct Reifier {
+    shared: bool,
+    local: bool,
+    ts: Option<String>,
+}
+
+/// The counting reifiers of `triple`.
+fn counting_reifiers(tx: &Transaction<'_>, triple: Triple) -> Result<Vec<Reifier>, Error> {
+    let mut out = Vec::new();
+    for reifier in tx.quads_for_pattern(
+        None,
+        Some(NamedNodeRef::new_unchecked(RDF_REIFIES)),
+        Some(Term::Triple(Box::new(triple)).as_ref()),
+        Some(GraphNameRef::DefaultGraph),
+    ) {
+        let NamedOrBlankNode::NamedNode(reifier) = reifier?.subject else {
+            continue;
+        };
+        if !annotation_values(tx, &reifier, ONT_PROOF_VALID)?
+            .iter()
+            .any(|v| v == "true")
+        {
+            continue;
+        }
+        let status = annotation_values(tx, &reifier, ONT_STATUS)?;
+        let has = |s: LinkStatus| status.iter().any(|v| v == status_str(&s));
+        let ts = annotation_values(tx, &reifier, ONT_TIMESTAMP)?
+            .into_iter()
+            .min();
+        out.push(Reifier {
+            shared: has(LinkStatus::Shared),
+            local: has(LinkStatus::Local),
+            ts,
+        });
+    }
+    Ok(out)
+}
+
+/// The counting facts of `subject` on the predicates the rules read, from all counting links and
+/// from the counting `Shared` ones.
 fn facts(
     tx: &Transaction<'_>,
     rules: &TypeRules,
     subject: &NamedNode,
-) -> Result<(HashMap<String, Vec<Term>>, HashMap<String, Vec<Term>>), Error> {
-    let mut all: HashMap<String, Vec<Term>> = HashMap::new();
-    let mut shared: HashMap<String, Vec<Term>> = HashMap::new();
+) -> Result<(Facts, Facts), Error> {
+    let mut all = Facts::default();
+    let mut shared = Facts::default();
     for predicate in rules.predicates() {
         let Ok(p) = NamedNode::new(predicate) else {
             continue;
@@ -130,33 +263,59 @@ fn facts(
         ) {
             let object = quad?.object;
             let triple = Triple::new(subject.clone(), p.clone(), object.clone());
-            let (mut counts, mut is_shared) = (false, false);
-            for reifier in tx.quads_for_pattern(
-                None,
-                Some(NamedNodeRef::new_unchecked(RDF_REIFIES)),
-                Some(Term::Triple(Box::new(triple)).as_ref()),
-                Some(GraphNameRef::DefaultGraph),
-            ) {
-                let NamedOrBlankNode::NamedNode(reifier) = reifier?.subject else {
-                    continue;
-                };
-                if !annotation_values(tx, &reifier, ONT_PROOF_VALID)?
+            let reifiers = counting_reifiers(tx, triple)?;
+            let min_of = |only_shared: bool| {
+                reifiers
                     .iter()
-                    .any(|v| v == "true")
-                {
-                    continue;
-                }
-                counts = true;
-                is_shared |= annotation_values(tx, &reifier, ONT_STATUS)?
-                    .iter()
-                    .any(|v| v == status_str(&LinkStatus::Shared));
+                    .filter(|r| r.shared || !only_shared)
+                    .filter_map(|r| r.ts.as_deref())
+                    .min()
+                    .map(str::to_string)
+            };
+            if !reifiers.is_empty() {
+                all.add(predicate, &object, min_of(false).as_deref());
             }
-            if counts {
-                all.entry(predicate.to_string()).or_default().push(object.clone());
+            if reifiers.iter().any(|r| r.shared) {
+                shared.add(predicate, &object, min_of(true).as_deref());
             }
-            if is_shared {
-                shared.entry(predicate.to_string()).or_default().push(object);
-            }
+        }
+    }
+    Ok((all, shared))
+}
+
+/// The `(parent, relation)` of every counting link `<parent> <relation> <member>`: from all
+/// counting links, and from the counting `Shared` ones.
+#[allow(clippy::type_complexity)]
+fn parents(
+    tx: &Transaction<'_>,
+    member: &NamedNode,
+) -> Result<(Vec<(String, String)>, Vec<(String, String)>), Error> {
+    let mut all = Vec::new();
+    let mut shared = Vec::new();
+    let object: Term = member.clone().into();
+    for quad in tx.quads_for_pattern(
+        None,
+        None,
+        Some(object.as_ref()),
+        Some(GraphNameRef::DefaultGraph),
+    ) {
+        let quad = quad?;
+        let NamedOrBlankNode::NamedNode(parent) = quad.subject.clone() else {
+            continue;
+        };
+        if is_link_metadata(quad.predicate.as_str()) {
+            continue;
+        }
+        let reifiers = counting_reifiers(
+            tx,
+            Triple::new(parent.clone(), quad.predicate.clone(), object.clone()),
+        )?;
+        let pair = (parent.into_string(), quad.predicate.into_string());
+        if reifiers.iter().any(|r| r.shared) {
+            shared.push(pair.clone());
+        }
+        if !reifiers.is_empty() {
+            all.push(pair);
         }
     }
     Ok((all, shared))
@@ -166,64 +325,214 @@ fn graph(name: &str) -> GraphNameRef<'_> {
     GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(name))
 }
 
-/// Compute the classes of `subject` again and write them in both graphs.
-fn refresh_one(
-    tx: &mut Transaction<'_>,
+/// The creation time of `subject` as an instance of `rule`: the earliest counting link on the
+/// predicates that hydration reads, in the view of all links and in the view of `Shared`
+/// links. This is `sparql_builder::created_at_query`.
+fn creation_times(
+    tx: &Transaction<'_>,
+    rule: &ClassRule,
+    subject: &NamedNode,
+) -> Result<(Option<String>, Option<String>), Error> {
+    let mut all: Option<String> = None;
+    let mut shared: Option<String> = None;
+    for predicate in &rule.hydrated {
+        let Ok(p) = NamedNode::new(predicate.as_str()) else {
+            continue;
+        };
+        let local_only = rule.local.contains(predicate);
+        for quad in tx.quads_for_pattern(
+            Some(subject.as_ref().into()),
+            Some(p.as_ref()),
+            None,
+            Some(GraphNameRef::DefaultGraph),
+        ) {
+            let triple = Triple::new(subject.clone(), p.clone(), quad?.object);
+            for reifier in counting_reifiers(tx, triple)? {
+                let Some(ts) = reifier.ts.as_deref() else {
+                    continue;
+                };
+                if local_only && !reifier.local {
+                    continue;
+                }
+                earlier(&mut all, ts);
+                if reifier.shared {
+                    earlier(&mut shared, ts);
+                }
+            }
+        }
+    }
+    Ok((all, shared))
+}
+
+/// The classes of a subject in one view with their times. For a concrete class, the probe
+/// time. For an abstract class, the creation time of its concrete classes the subject is in:
+/// `None` when they do not give one same time (then the key cannot be exact, because the
+/// query chooses which class it reads the record as).
+fn class_times(
+    rules: &TypeRules,
+    types: &BTreeSet<String>,
+    facts: &Facts,
+    created: &HashMap<&str, Option<String>>,
+) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    for class in types {
+        if let Some(rule) = rules.classes.iter().find(|r| r.class == *class) {
+            out.push((class.clone(), probe_time(rule, facts)));
+            continue;
+        }
+        let mut times = rules
+            .abstracts
+            .iter()
+            .filter(|(abstract_class, _)| abstract_class == class)
+            .flat_map(|(_, concrete)| concrete)
+            .filter(|c| types.contains(*c))
+            .map(|c| created.get(c.as_str()).cloned().flatten());
+        let first = times.next().flatten();
+        let same = times.all(|t| t == first);
+        out.push((class.clone(), first.filter(|_| same)));
+    }
+    out
+}
+
+/// Compute the classes of `subject` again, write them in both graphs (when `rewrite`), and give
+/// the scope index the state of the subject: its classes with their times and its parents.
+fn refresh_member(
+    aux: &mut Apply<'_, '_>,
     rules: &TypeRules,
     subject: &NamedNode,
+    rewrite: bool,
 ) -> Result<(), Error> {
     let rdf_type = NamedNodeRef::new_unchecked(RDF_TYPE);
-    for name in [SHARED_GRAPH, ALL_GRAPH] {
-        let stale: Vec<Quad> = tx
-            .quads_for_pattern(
-                Some(subject.as_ref().into()),
-                Some(rdf_type),
-                None,
-                Some(graph(name)),
-            )
-            .collect::<Result<_, _>>()?;
-        for quad in &stale {
-            tx.remove(quad);
+    let (all, shared, parents_all, parents_shared) = {
+        let tx = &*aux.tx();
+        let (all, shared) = facts(tx, rules, subject)?;
+        let (pa, ps) = parents(tx, subject)?;
+        (all, shared, pa, ps)
+    };
+    let types_all = rules.classify(&all.terms);
+    let types_shared = rules.classify(&shared.terms);
+    let mut created_all: HashMap<&str, Option<String>> = HashMap::new();
+    let mut created_shared: HashMap<&str, Option<String>> = HashMap::new();
+    for rule in &rules.classes {
+        if !types_all.contains(&rule.class) || !rules.in_abstract(&rule.class) {
+            continue;
+        }
+        let (a, s) = creation_times(aux.tx(), rule, subject)?;
+        created_all.insert(&rule.class, a);
+        created_shared.insert(&rule.class, s);
+    }
+    if rewrite {
+        let tx = aux.tx();
+        for name in [SHARED_GRAPH, ALL_GRAPH] {
+            let stale: Vec<Quad> = tx
+                .quads_for_pattern(
+                    Some(subject.as_ref().into()),
+                    Some(rdf_type),
+                    None,
+                    Some(graph(name)),
+                )
+                .collect::<Result<_, _>>()?;
+            for quad in &stale {
+                tx.remove(quad);
+            }
+        }
+        for (name, types) in [(ALL_GRAPH, &types_all), (SHARED_GRAPH, &types_shared)] {
+            for class in types {
+                tx.insert(QuadRef::new(
+                    subject.as_ref(),
+                    rdf_type,
+                    NamedNodeRef::new_unchecked(class),
+                    graph(name),
+                ));
+            }
         }
     }
-    let (all, shared) = facts(tx, rules, subject)?;
-    for (name, facts) in [(ALL_GRAPH, all), (SHARED_GRAPH, shared)] {
-        for class in rules.classify(&facts) {
-            tx.insert(QuadRef::new(
-                subject.as_ref(),
-                rdf_type,
-                NamedNodeRef::new_unchecked(&class),
-                graph(name),
-            ));
-        }
-    }
-    Ok(())
+    aux.set_member(
+        subject.as_str(),
+        &[
+            ViewState {
+                graph: ALL_GRAPH,
+                classes: class_times(rules, &types_all, &all, &created_all),
+                parents: parents_all,
+            },
+            ViewState {
+                graph: SHARED_GRAPH,
+                classes: class_times(rules, &types_shared, &shared, &created_shared),
+                parents: parents_shared,
+            },
+        ],
+    )
 }
 
-/// Recompute the classes of the sources of the changed links. Call it before the commit of the
-/// transaction that wrote or removed them. `changed` gives `(source, predicate)`.
+/// Recompute the classes of the sources of the changed links, and the scopes of their targets.
+/// Call it before the commit of the transaction that wrote or removed the links. `changed`
+/// gives `(source, predicate, target, timestamp)`.
 pub fn refresh<'a>(
-    tx: &mut Transaction<'_>,
+    aux: &mut Apply<'_, '_>,
     rules: &TypeRules,
-    changed: impl IntoIterator<Item = (&'a str, &'a str)>,
+    changed: impl IntoIterator<Item = (&'a str, &'a str, &'a str, &'a str)>,
 ) -> Result<(), Error> {
-    let subjects: BTreeSet<&str> = changed
-        .into_iter()
-        .filter(|(_, predicate)| rules.reads(predicate))
-        .map(|(source, _)| source)
+    if rules.classes.is_empty() {
+        return Ok(());
+    }
+    let mut sources: BTreeSet<String> = BTreeSet::new();
+    let mut members: BTreeSet<String> = BTreeSet::new();
+    // Sources whose links give a creation time and no class, with the earliest changed link.
+    let mut reordered: HashMap<&str, &str> = HashMap::new();
+    for (source, predicate, target, timestamp) in changed {
+        if rules.reads(predicate) {
+            sources.insert(source.to_string());
+            members.insert(source.to_string());
+        } else if rules.orders(predicate) {
+            let first = reordered.entry(source).or_insert(timestamp);
+            *first = (*first).min(timestamp);
+        }
+        if !is_link_metadata(predicate) {
+            if let Term::NamedNode(object) = target_to_storage_term(target) {
+                members.insert(object.into_string());
+            }
+        }
+    }
+    // A link later than every creation time a member has does not move its key, so a large
+    // collection is not read again for each link that goes into it.
+    let abstract_ids: Vec<ClassId> = rules
+        .abstracts
+        .iter()
+        .flat_map(|(abstract_class, _)| {
+            [ALL_GRAPH, SHARED_GRAPH].map(|name| ClassId::of(&class_key(name, abstract_class)))
+        })
         .collect();
-    for source in subjects {
-        if let Ok(subject) = NamedNode::new(source) {
-            refresh_one(tx, rules, &subject)?;
+    for (source, timestamp) in reordered {
+        let moves = match aux.latest_time(source, &abstract_ids)? {
+            None => false,
+            Some(None) => true,
+            Some(Some(latest)) => {
+                let (t_ms, canonical) = parse_timestamp(timestamp);
+                !canonical || t_ms <= latest
+            }
+        };
+        if moves {
+            members.insert(source.to_string());
+        }
+    }
+    for member in members {
+        let is_source = sources.contains(&member);
+        // A member that is no source of a class predicate keeps its classes: without entries
+        // it is not in a class.
+        if !is_source && !aux.has_entries(&member)? {
+            continue;
+        }
+        if let Ok(subject) = NamedNode::new(member.as_str()) {
+            refresh_member(aux, rules, &subject, is_source)?;
         }
     }
     Ok(())
 }
 
-/// Throw the derived graphs away and compute every subject again with `rules`. The
-/// `rdfs:subClassOf` statements of the abstract classes are written in both graphs. Returns how
-/// many `rdf:type` triples the shared-or-local graph holds.
-pub fn rebuild(tx: &mut Transaction<'_>, rules: &TypeRules) -> Result<usize, Error> {
+/// Throw the derived graphs and the scope index away and compute every subject again with
+/// `rules`. The `rdfs:subClassOf` statements of the abstract classes are written in both graphs.
+/// Returns how many `rdf:type` triples the shared-or-local graph holds.
+pub fn rebuild(tx: &mut Transaction<'_>, store: &Store, rules: &TypeRules) -> Result<usize, Error> {
     for name in [SHARED_GRAPH, ALL_GRAPH] {
         let old: Vec<Quad> = tx
             .quads_for_pattern(None, None, None, Some(graph(name)))
@@ -232,6 +541,8 @@ pub fn rebuild(tx: &mut Transaction<'_>, rules: &TypeRules) -> Result<usize, Err
             tx.remove(quad);
         }
     }
+    ScopeIndex::clear_tx(store, tx)?;
+    let mut aux = Apply::new(tx, store, true);
     // A subject of a class carries every predicate of the class, so one predicate per class
     // finds all candidates.
     let mut subjects: BTreeSet<NamedNode> = BTreeSet::new();
@@ -244,7 +555,7 @@ pub fn rebuild(tx: &mut Transaction<'_>, rules: &TypeRules) -> Result<usize, Err
         let Some(Ok(p)) = first.map(NamedNode::new) else {
             continue;
         };
-        for quad in tx.quads_for_pattern(
+        for quad in aux.tx().quads_for_pattern(
             None,
             Some(p.as_ref()),
             None,
@@ -256,8 +567,9 @@ pub fn rebuild(tx: &mut Transaction<'_>, rules: &TypeRules) -> Result<usize, Err
         }
     }
     for subject in &subjects {
-        refresh_one(tx, rules, subject)?;
+        refresh_member(&mut aux, rules, subject, true)?;
     }
+    let tx = aux.tx();
     let sub = NamedNodeRef::new_unchecked(RDFS_SUBCLASS_OF);
     for (abstract_class, concrete) in &rules.abstracts {
         let Ok(a) = NamedNode::new(abstract_class) else {
@@ -331,24 +643,30 @@ mod tests {
                     class: TEXT_BLOCK.into(),
                     flags: vec![(FLAG.into(), "t://text_block".into())],
                     required: vec![HAS_TEXT.into()],
+                    ..ClassRule::default()
                 },
                 ClassRule {
                     class: POST.into(),
-                    flags: vec![],
                     required: vec![HAS_TEXT.into()],
+                    ..ClassRule::default()
                 },
                 ClassRule {
                     class: IMAGE_POST.into(),
                     flags: vec![],
                     required: vec![HAS_TEXT.into(), HAS_IMAGE.into()],
+                    ..ClassRule::default()
                 },
                 ClassRule {
                     class: MESSAGE.into(),
                     flags: vec![],
                     required: vec!["t://body".into()],
+                    ..ClassRule::default()
                 },
             ],
-            abstracts: vec![("ad4m://TextContent".into(), vec![MESSAGE.into(), POST.into()])],
+            abstracts: vec![(
+                "ad4m://TextContent".into(),
+                vec![MESSAGE.into(), POST.into()],
+            )],
         }
     }
 
@@ -386,11 +704,23 @@ mod tests {
         let (store, signer) = store_with_rules();
         let s = "t://a";
         store
-            .add_link(&link(&signer, s, FLAG, "t://text_block", LinkStatus::Shared))
+            .add_link(&link(
+                &signer,
+                s,
+                FLAG,
+                "t://text_block",
+                LinkStatus::Shared,
+            ))
             .unwrap();
         assert!(all(&store, s).is_empty());
         store
-            .add_link(&link(&signer, s, HAS_TEXT, "literal://string:hi", LinkStatus::Shared))
+            .add_link(&link(
+                &signer,
+                s,
+                HAS_TEXT,
+                "literal://string:hi",
+                LinkStatus::Shared,
+            ))
             .unwrap();
         assert_eq!(all(&store, s), vec![TEXT_CONTENT, POST, TEXT_BLOCK]);
     }
@@ -401,7 +731,13 @@ mod tests {
         let (store, signer) = store_with_rules();
         let s = "t://a";
         let flag = link(&signer, s, FLAG, "t://text_block", LinkStatus::Shared);
-        let text = link(&signer, s, HAS_TEXT, "literal://string:hi", LinkStatus::Shared);
+        let text = link(
+            &signer,
+            s,
+            HAS_TEXT,
+            "literal://string:hi",
+            LinkStatus::Shared,
+        );
         store.add_link(&flag).unwrap();
         store.add_link(&text).unwrap();
         assert_eq!(all(&store, s), vec![TEXT_CONTENT, POST, TEXT_BLOCK]);
@@ -431,11 +767,15 @@ mod tests {
         let (store, signer) = store_with_rules();
         let s = "t://f";
         let real = link(&signer, s, FLAG, "t://other", LinkStatus::Shared);
+        store.add_link(&forged(&real, "t://text_block")).unwrap();
         store
-            .add_link(&forged(&real, "t://text_block"))
-            .unwrap();
-        store
-            .add_link(&link(&signer, s, HAS_TEXT, "literal://string:x", LinkStatus::Shared))
+            .add_link(&link(
+                &signer,
+                s,
+                HAS_TEXT,
+                "literal://string:x",
+                LinkStatus::Shared,
+            ))
             .unwrap();
         assert_eq!(all(&store, s), vec![TEXT_CONTENT, POST]);
         assert_eq!(types(&store, SHARED_GRAPH, s), vec![TEXT_CONTENT, POST]);
@@ -450,7 +790,13 @@ mod tests {
             .add_link(&link(&signer, s, FLAG, "t://text_block", LinkStatus::Local))
             .unwrap();
         store
-            .add_link(&link(&signer, s, HAS_TEXT, "literal://string:x", LinkStatus::Shared))
+            .add_link(&link(
+                &signer,
+                s,
+                HAS_TEXT,
+                "literal://string:x",
+                LinkStatus::Shared,
+            ))
             .unwrap();
         assert_eq!(all(&store, s), vec![TEXT_CONTENT, POST, TEXT_BLOCK]);
         assert_eq!(types(&store, SHARED_GRAPH, s), vec![TEXT_CONTENT, POST]);
@@ -464,7 +810,13 @@ mod tests {
         let signer = TestSigner::generate();
         let s = "t://s";
         store
-            .add_link(&link(&signer, s, HAS_TEXT, "literal://string:x", LinkStatus::Shared))
+            .add_link(&link(
+                &signer,
+                s,
+                HAS_TEXT,
+                "literal://string:x",
+                LinkStatus::Shared,
+            ))
             .unwrap();
         assert!(all(&store, s).is_empty(), "no rule yet");
         assert_eq!(store.set_type_rules(rules()).unwrap(), 2);
@@ -482,7 +834,13 @@ mod tests {
         let (store, signer) = store_with_rules();
         let s = "t://m";
         store
-            .add_link(&link(&signer, s, "t://body", "literal://string:x", LinkStatus::Shared))
+            .add_link(&link(
+                &signer,
+                s,
+                "t://body",
+                "literal://string:x",
+                LinkStatus::Shared,
+            ))
             .unwrap();
         assert_eq!(all(&store, s), vec!["ad4m://TextContent", MESSAGE]);
         let sub = store
@@ -503,7 +861,13 @@ mod tests {
         let (store, signer) = store_with_rules();
         let s = "t://a";
         store
-            .add_link(&link(&signer, s, HAS_TEXT, "literal://string:x", LinkStatus::Shared))
+            .add_link(&link(
+                &signer,
+                s,
+                HAS_TEXT,
+                "literal://string:x",
+                LinkStatus::Shared,
+            ))
             .unwrap();
         assert_eq!(all(&store, s), vec![TEXT_CONTENT, POST]);
         let links = store.get_all_links(&EvalStop::none()).unwrap();
@@ -518,7 +882,13 @@ mod tests {
     fn clear_removes_the_derived_triples() {
         let (store, signer) = store_with_rules();
         store
-            .add_link(&link(&signer, "t://a", HAS_TEXT, "literal://string:x", LinkStatus::Shared))
+            .add_link(&link(
+                &signer,
+                "t://a",
+                HAS_TEXT,
+                "literal://string:x",
+                LinkStatus::Shared,
+            ))
             .unwrap();
         store.clear().unwrap();
         assert!(all(&store, "t://a").is_empty());
@@ -529,9 +899,21 @@ mod tests {
     fn a_diff_reclassifies_in_one_write() {
         let (store, signer) = store_with_rules();
         let s = "t://d";
-        let old = link(&signer, s, HAS_TEXT, "literal://string:old", LinkStatus::Shared);
+        let old = link(
+            &signer,
+            s,
+            HAS_TEXT,
+            "literal://string:old",
+            LinkStatus::Shared,
+        );
         store.add_link(&old).unwrap();
-        let new = link(&signer, s, "t://body", "literal://string:new", LinkStatus::Shared);
+        let new = link(
+            &signer,
+            s,
+            "t://body",
+            "literal://string:new",
+            LinkStatus::Shared,
+        );
         store.apply_diff(&[old], &[new], true).unwrap();
         assert_eq!(all(&store, s), vec!["ad4m://TextContent", MESSAGE]);
     }
@@ -545,9 +927,27 @@ mod tests {
         let mut links = Vec::new();
         for i in 0..n {
             let s = format!("t://s{i}");
-            links.push(link(&signer, &s, FLAG, "t://text_block", LinkStatus::Shared));
-            links.push(link(&signer, &s, HAS_TEXT, "literal://string:x", LinkStatus::Shared));
-            links.push(link(&signer, &s, "t://other", "literal://string:y", LinkStatus::Shared));
+            links.push(link(
+                &signer,
+                &s,
+                FLAG,
+                "t://text_block",
+                LinkStatus::Shared,
+            ));
+            links.push(link(
+                &signer,
+                &s,
+                HAS_TEXT,
+                "literal://string:x",
+                LinkStatus::Shared,
+            ));
+            links.push(link(
+                &signer,
+                &s,
+                "t://other",
+                "literal://string:y",
+                LinkStatus::Shared,
+            ));
         }
         let timed = |with_rules: bool| {
             let store = SparqlStore::new(None).unwrap();
@@ -569,6 +969,9 @@ mod tests {
             indexed
         );
         assert_eq!(all(&store, "t://s0"), vec![TEXT_CONTENT, POST, TEXT_BLOCK]);
-        assert_eq!(all(&store, &format!("t://s{}", n - 1)), vec![TEXT_CONTENT, POST, TEXT_BLOCK]);
+        assert_eq!(
+            all(&store, &format!("t://s{}", n - 1)),
+            vec![TEXT_CONTENT, POST, TEXT_BLOCK]
+        );
     }
 }

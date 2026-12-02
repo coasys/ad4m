@@ -21,18 +21,19 @@ use crate::agent::AgentContext;
 use crate::perspectives::model_query::abstract_classes::{
     self, AbstractIndex, Resolution, ViewResolver,
 };
-use crate::perspectives::model_query::types::ShapeResolver;
 use crate::perspectives::model_query::builtin_classes::{
     builtin, CONTAINER_URI, MENTIONING_URI, TEXT_CONTENT_URI,
 };
-use crate::perspectives::sparql_store::type_index::{ClassRule, TypeRules};
-use crate::perspectives::subject_classes_of::{concrete_subject_classes, required_triples};
 use crate::perspectives::model_query::containment::{self, ContainmentEdges};
+use crate::perspectives::model_query::index_path::class_rule;
 use crate::perspectives::model_query::types::ModelShape;
+use crate::perspectives::model_query::types::ShapeResolver;
 use crate::perspectives::model_query::{ModelQueryInput, QueryClasses};
 use crate::perspectives::perspective_instance::SubjectClassOption;
 use crate::perspectives::shacl_parser::class_name_of;
+use crate::perspectives::sparql_store::type_index::TypeRules;
 use crate::perspectives::sparql_store::EvalStop;
+use crate::perspectives::subject_classes_of::concrete_subject_classes;
 use crate::perspectives::subject_classes_of::subject_class_iris_of;
 use serde_json::Value;
 
@@ -95,20 +96,9 @@ impl PerspectiveInstance {
             let Ok(shape) = resolver.get_shape(&class) else {
                 continue;
             };
-            let Some(triples) = required_triples(&shape) else {
+            let Some(rule) = class_rule(class, &shape) else {
                 continue;
             };
-            let mut rule = ClassRule {
-                class,
-                flags: Vec::new(),
-                required: Vec::new(),
-            };
-            for (predicate, value) in triples {
-                match value {
-                    Some(value) => rule.flags.push((predicate, value)),
-                    None => rule.required.push(predicate),
-                }
-            }
             rules.classes.push(rule);
         }
         // Container reads class-less holders too, so it stays out of the index.

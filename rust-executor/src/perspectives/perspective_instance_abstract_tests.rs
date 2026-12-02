@@ -512,6 +512,83 @@ async fn an_abstract_class_is_read_on_its_own() {
     assert!(err.unwrap_err().to_string().contains("`after`"));
 }
 
+/// The newest-first page of TextContent as the scope index gives it, and as the
+/// query answers it.
+async fn newest_text(p: &PerspectiveInstance) -> (Option<Vec<String>>, Vec<String>) {
+    use crate::perspectives::model_query::index_path::union_index_page;
+    use crate::perspectives::sparql_store::EvalStop;
+    let query = r#"{"order":{"timestamp":"DESC"},"limit":10}"#;
+    let resolution = p.resolve_abstract("TextContent").unwrap();
+    let shapes: Vec<_> = resolution
+        .classes
+        .iter()
+        .map(|c| resolution.views[c].clone())
+        .collect();
+    let indexed = union_index_page(
+        &EvalStop::none(),
+        &p.sparql_store,
+        &shapes,
+        &serde_json::from_str(query).unwrap(),
+    )
+    .unwrap()
+    .map(|page| page.ids);
+    let json = p
+        .model_query_classes(&one("TextContent"), query)
+        .await
+        .unwrap();
+    let answered = serde_json::from_str::<Value>(&json).unwrap()["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_string())
+        .collect();
+    (indexed, answered)
+}
+
+/// The scope index holds TextContent for the classes it reads now, and follows
+/// a shape that is installed or changed later.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_scope_index_follows_the_classes_text_content_reads() {
+    let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[
+        ("TextContent", TEXT_CONTENT_SDNA),
+        ("Message", MESSAGE_SDNA),
+    ])
+    .await;
+    let both = |ids: &[&str]| {
+        let ids: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+        (Some(ids.clone()), ids)
+    };
+    create(&mut p, &ctx, "Message", "ad4m://m1", json!({"body": "one"}))
+        .await
+        .unwrap();
+    assert_eq!(newest_text(&p).await, both(&["ad4m://m1"]));
+
+    // A class installed later is part of the index.
+    install(&mut p, &ctx, "Poll", POLL_SDNA).await;
+    create(
+        &mut p,
+        &ctx,
+        "Poll",
+        "ad4m://q1",
+        json!({"question": "two?"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(newest_text(&p).await, both(&["ad4m://q1", "ad4m://m1"]));
+
+    // A required property added to a shape removes the records without it,
+    // and its removal brings them back.
+    let needs_title = MESSAGE_SDNA.replacen(
+        r#""properties":["#,
+        r#""properties":[{"path":"ns://title","name":"title","min_count":1},"#,
+        1,
+    );
+    install(&mut p, &ctx, "Message", &needs_title).await;
+    assert_eq!(newest_text(&p).await, both(&["ad4m://q1"]));
+    install(&mut p, &ctx, "Message", MESSAGE_SDNA).await;
+    assert_eq!(newest_text(&p).await, both(&["ad4m://q1", "ad4m://m1"]));
+}
+
 /// The resolution is cached (the same `Arc`) until the installed shapes
 /// change: a class installed later is then included, one re-registered as
 /// abstract drops out, and a synced shape drops the cache too.
@@ -628,7 +705,11 @@ async fn a_subscription_follows_the_installed_shapes() {
 
     // Message's SHACL, alone: its predicates are no record's.
     install(&mut p, &ctx, "Message", MESSAGE_SDNA).await;
-    let shape = [("ns://MessageShape", "http://www.w3.org/ns/shacl#property", "ns://Message.body")];
+    let shape = [(
+        "ns://MessageShape",
+        "http://www.w3.org/ns/shacl#property",
+        "ns://Message.body",
+    )];
     let update = sub.pass(&p, &shape).await.expect("records already there");
     assert!(
         update.contains(early) && update.contains("\"text\""),
@@ -648,7 +729,11 @@ async fn a_subscription_follows_the_installed_shapes() {
 
     // The alias moves to `content`, which only the new view reads.
     install(&mut p, &ctx, "Message", MESSAGE_MOVED_SDNA).await;
-    let shape = [("ns://MessageShape", "http://www.w3.org/ns/shacl#property", "ns://Message.content")];
+    let shape = [(
+        "ns://MessageShape",
+        "http://www.w3.org/ns/shacl#property",
+        "ns://Message.content",
+    )];
     sub.pass(&p, &shape).await;
     let moved = vec![link(early, "ns://content", "literal:string:moved")];
     p.add_links(moved, LinkStatus::Shared, None, &ctx)
@@ -691,7 +776,11 @@ async fn a_failed_resolution_is_tried_again_on_the_next_pass() {
     // A class is installed and its re-resolution fails.
     install(&mut p, &ctx, "Message", MESSAGE_SDNA).await;
     fail_next_index(&p.uuid);
-    let shape = [("ns://MessageShape", "http://www.w3.org/ns/shacl#property", "ns://Message.body")];
+    let shape = [(
+        "ns://MessageShape",
+        "http://www.w3.org/ns/shacl#property",
+        "ns://Message.body",
+    )];
     sub.pass(&p, &shape).await;
     let body = json!({"body": "second"});
     create(&mut p, &ctx, "Message", "ad4m://message/1", body)

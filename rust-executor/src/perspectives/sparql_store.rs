@@ -1,7 +1,8 @@
 use super::write_log::{AddedLink, WriteDelta, WriteLog};
 
 pub(crate) mod type_index;
-use type_index::TypeRules;
+use super::scope_index::writer::{Apply, ScopeChange};
+use super::scope_index::{ClassId, ScopeIndex, ScopeReader};
 use crate::identity::verdict::{replaces, InvalidReason, LinkVerdict};
 use crate::languages::literal::RFC3986_COMPONENT_ENCODE;
 use crate::types::LinkStatus;
@@ -19,6 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use type_index::{ClassRule, TypeRules};
 
 /// `StopInfo::kind`: how the evaluation carrying the stop ended, for the error
 /// it reports. `0` while it may still run; written once, first writer wins.
@@ -443,11 +445,16 @@ const SYSTEM_PREFIX: &str = "ad4m://system/";
 /// Where the store keeps its own bookkeeping, apart from any link.
 const MIGRATION_SUBJECT: &str = "ad4m://system/migration";
 
-/// The `(source, predicate)` of each link, as the type index reads a change.
-fn link_keys(links: &[LinkExpression]) -> impl Iterator<Item = (&str, &str)> {
-    links
-        .iter()
-        .map(|l| (l.data.source.as_str(), l.data.predicate.as_deref().unwrap_or("")))
+/// `(source, predicate, target, timestamp)` of each link, as [`type_index::refresh`] reads it.
+fn link_keys(links: &[LinkExpression]) -> impl Iterator<Item = (&str, &str, &str, &str)> {
+    links.iter().map(|l| {
+        (
+            l.data.source.as_str(),
+            l.data.predicate.as_deref().unwrap_or(""),
+            l.data.target.as_str(),
+            l.timestamp.as_str(),
+        )
+    })
 }
 
 /// Whether a link with `predicate` would state one of the store's own facts:
@@ -1607,6 +1614,14 @@ pub struct SparqlStore {
     /// The rules of the type index ([`type_index`]). A write recomputes the classes of the
     /// subjects it touches with them. Empty until the perspective gives its shapes.
     type_rules: Arc<std::sync::RwLock<Arc<TypeRules>>>,
+    /// The scope index in the store's auxiliary space: the members of each class of the type
+    /// index in time order ([`ScopeIndex`]). Written in the transaction that writes the type
+    /// triples.
+    scope_index: Arc<ScopeIndex>,
+    /// Odd while new type rules are being installed (their index is committed, the rules are
+    /// not set yet), even otherwise. A reader of the index uses its value before and after its
+    /// reads: the same even value means no rule change ran in between.
+    type_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Counts this store as open (`ad4m_sparql_stores_open`) until its last clone drops.
     _open: Arc<crate::metrics::OpenStore>,
     /// The write generation: bumped after every committed write, shared
@@ -2421,10 +2436,13 @@ impl SparqlStore {
             }
             None => Store::new()?,
         };
+        let scope_index = Arc::new(ScopeIndex::open(&store)?);
         Ok(SparqlStore {
             store: Arc::new(store),
             writer: Arc::new(Mutex::new(())),
             type_rules: Arc::new(std::sync::RwLock::new(Arc::new(TypeRules::default()))),
+            scope_index,
+            type_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             _open: Arc::new(crate::metrics::OpenStore::open()),
             writes: Arc::new(tokio::sync::watch::Sender::new(0)),
             write_log: Arc::new(Mutex::new(WriteLog::default())),
@@ -2437,8 +2455,79 @@ impl SparqlStore {
         })
     }
 
+    /// Write the type triples and the scope index entries of `changed` links in `tx`, then
+    /// commit it. The caller holds the writer lock. After the commit, head removals go to the
+    /// compactor.
+    fn commit_refreshed<'a>(
+        &self,
+        mut tx: Transaction<'_>,
+        changed: impl IntoIterator<Item = (&'a str, &'a str, &'a str, &'a str)>,
+    ) -> Result<(), Error> {
+        let rules = self.type_rules();
+        let mut aux = Apply::new(&mut tx, &self.store, false);
+        type_index::refresh(&mut aux, &rules, changed)?;
+        let deltas = aux.into_deltas();
+        tx.commit()?;
+        if deltas.iter().any(|d| d.change == ScopeChange::Removed) {
+            self.scope_index.compactor.note(&self.store, &deltas);
+        }
+        Ok(())
+    }
+
+    /// The concrete rule of `class` in the type index.
+    pub(crate) fn type_rule(&self, class: &str) -> Option<ClassRule> {
+        self.type_rules()
+            .classes
+            .iter()
+            .find(|r| r.class == class)
+            .cloned()
+    }
+
+    /// The rule epoch: even when no rule change runs, and the same value before and after a
+    /// read when none ran in between.
+    pub(crate) fn scope_index_epoch(&self) -> Option<u64> {
+        let e = self.type_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        (e % 2 == 0).then_some(e)
+    }
+
+    /// A reader of the scope index.
+    pub fn scope_reader(&self) -> ScopeReader<'_> {
+        ScopeReader::new(&self.store)
+    }
+
+    /// Whether this is the first time `class` is seen with members whose time is not canonical.
+    pub(crate) fn scope_index_first_noncanonical(&self, class: ClassId) -> bool {
+        self.scope_index.first_noncanonical(class)
+    }
+
+    /// The Oxigraph store, for tests that read the auxiliary space.
+    #[cfg(test)]
+    pub(crate) fn raw_store(&self) -> &Store {
+        &self.store
+    }
+
+    /// The compactor of this store's scope index.
+    #[cfg(test)]
+    pub(crate) fn scope_compactor(&self) -> Arc<super::scope_index::compact::Compactor> {
+        self.scope_index.compactor.clone()
+    }
+
+    /// The write generation when no write is in flight, or `None` while one holds the writer
+    /// lock. A write is visible to readers once it commits and raises the generation only after
+    /// that, still under the lock: a generation read here counts every write a reader could
+    /// have seen.
+    pub(crate) fn settled_write_generation(&self) -> Result<Option<u64>, Error> {
+        match self.writer.try_lock() {
+            Ok(_writer) => Ok(Some(self.write_generation())),
+            Err(std::sync::TryLockError::WouldBlock) => Ok(None),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                Err(anyhow!("SPARQL store writer lock poisoned"))
+            }
+        }
+    }
+
     /// The rules the type index uses now.
-    fn type_rules(&self) -> Arc<TypeRules> {
+    pub(crate) fn type_rules(&self) -> Arc<TypeRules> {
         self.type_rules
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -2453,12 +2542,26 @@ impl SparqlStore {
             .writer
             .lock()
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
-        let mut tx = self.store.start_transaction()?;
-        let held = type_index::rebuild(&mut tx, &rules)?;
-        tx.commit()?;
-        *self.type_rules.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rules);
+        let held = self.set_type_rules_locked(rules)?;
         self.note_write(WriteDelta::Other);
         Ok(held)
+    }
+
+    /// [`Self::set_type_rules`] for a caller that holds the writer lock. It records no write:
+    /// the caller does.
+    fn set_type_rules_locked(&self, rules: TypeRules) -> Result<usize, Error> {
+        let mut tx = self.store.start_transaction()?;
+        // Odd: the index of the new rules is about to commit before the rules are set.
+        self.type_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let rebuilt = type_index::rebuild(&mut tx, &self.store, &rules)
+            .and_then(|held| tx.commit().map(|()| held).map_err(Error::from));
+        if rebuilt.is_ok() {
+            *self.type_rules.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rules);
+        }
+        self.type_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        rebuilt
     }
 
     /// The current write generation. Read it *before* a query whose result
@@ -2562,9 +2665,7 @@ impl SparqlStore {
         }
         let delta = added_delta(&tx, std::slice::from_ref(link))?;
         write_link_quads(&mut tx, link, status, own)?;
-        let rules = self.type_rules();
-        type_index::refresh(&mut tx, &rules, link_keys(std::slice::from_ref(link)))?;
-        tx.commit()?;
+        self.commit_refreshed(tx, link_keys(std::slice::from_ref(link)))?;
         self.note_write(delta);
         Ok(true)
     }
@@ -2665,9 +2766,11 @@ impl SparqlStore {
         if quads.is_empty() {
             return Err(anyhow!("link has no {predicate} annotation"));
         }
+        let mut tx = self.store.start_transaction()?;
         for quad in &quads {
-            self.store.remove(quad)?;
+            tx.remove(quad);
         }
+        self.commit_refreshed(tx, link_keys(std::slice::from_ref(link)))?;
         self.note_write(WriteDelta::Other);
         Ok(())
     }
@@ -2695,9 +2798,7 @@ impl SparqlStore {
             return Ok(false);
         }
         remove_link_quads(&mut tx, link)?;
-        let rules = self.type_rules();
-        type_index::refresh(&mut tx, &rules, link_keys(std::slice::from_ref(link)))?;
-        tx.commit()?;
+        self.commit_refreshed(tx, link_keys(std::slice::from_ref(link)))?;
         self.note_write(WriteDelta::Other);
         Ok(true)
     }
@@ -2749,13 +2850,7 @@ impl SparqlStore {
             };
             write_link_quads(&mut tx, link, status, own)?;
         }
-        let rules = self.type_rules();
-        type_index::refresh(
-            &mut tx,
-            &rules,
-            link_keys(removals).chain(link_keys(additions)),
-        )?;
-        tx.commit()?;
+        self.commit_refreshed(tx, link_keys(removals).chain(link_keys(additions)))?;
         self.note_write(delta);
         Ok(())
     }
@@ -3738,8 +3833,17 @@ impl SparqlStore {
             .writer
             .lock()
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+        let cleared = self.clear_links_locked();
+        let indexed = self.clear_index_locked();
+        self.note_write(WriteDelta::Other);
+        cleared?;
+        indexed
+    }
+
+    /// The links and the classes derived from them go; the write generation is newer after
+    /// this, so a reader that saw the index between the two steps of a clear is caught.
+    fn clear_links_locked(&self) -> Result<(), Error> {
         let cleared = self.store.clear_graph(GraphNameRef::DefaultGraph);
-        // The classes are derived from the links: no link, no class.
         let derived = [type_index::SHARED_GRAPH, type_index::ALL_GRAPH]
             .iter()
             .try_for_each(|g| {
@@ -3748,8 +3852,29 @@ impl SparqlStore {
             });
         self.note_write(WriteDelta::Other);
         cleared?;
-        derived?;
+        Ok(derived?)
+    }
+
+    fn clear_index_locked(&self) -> Result<(), Error> {
+        let mut tx = self.store.start_transaction()?;
+        ScopeIndex::clear_tx(&self.store, &mut tx)?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// [`Self::clear`] up to the write it records, with the index not yet emptied: a clear
+    /// paused there. [`Self::finish_clear`] ends it.
+    #[cfg(test)]
+    pub(crate) fn begin_clear_for_test(&self) -> Result<(), Error> {
+        let _writer = self.writer.lock().unwrap();
+        self.clear_links_locked()
+    }
+
+    /// The rest of a clear [`Self::begin_clear_for_test`] began.
+    #[cfg(test)]
+    pub(crate) fn finish_clear(&self) -> Result<(), Error> {
+        let _writer = self.writer.lock().unwrap();
+        self.clear_index_locked()
     }
 
     /// Flush pending writes to disk.
@@ -3865,7 +3990,10 @@ impl SparqlStore {
         if stats.imported > 0 {
             // The load wrote no diff: the generation moves here, under the writer lock, so a
             // reader keyed on it (the auto-processor's transcript rows) reads the new links.
+            // It also wrote no type triple and no index entry: derive them all again.
+            let rebuilt = self.set_type_rules_locked((*self.type_rules()).clone());
             self.note_write(WriteDelta::Other);
+            rebuilt?;
         }
         Ok(stats)
     }
@@ -4081,7 +4209,10 @@ impl SparqlStore {
             write_link_quads_proof(&mut tx, link, status, true, false)?;
         }
         tx.commit()?;
+        // The removed links may have been evidence of a class: derive the classes again.
+        let rebuilt = self.set_type_rules_locked((*self.type_rules()).clone());
         self.note_write(WriteDelta::Other);
+        rebuilt?;
         Ok(metadata_links.len())
     }
 
@@ -4135,7 +4266,7 @@ impl SparqlStore {
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
         let mut tx = self.store.start_transaction()?;
         write_link_quads(&mut tx, link, link.status.as_ref().unwrap(), true)?;
-        tx.commit()?;
+        self.commit_refreshed(tx, link_keys(std::slice::from_ref(link)))?;
         self.note_write(WriteDelta::Other);
         Ok(())
     }
@@ -8755,6 +8886,28 @@ mod tests {
         let now = svc.write_generation();
         assert_eq!(svc.import_links_file(empty.path()).unwrap().imported, 0);
         assert_eq!(svc.write_generation(), now);
+    }
+
+    /// An import writes no diff: the type index and the ordered member index are derived
+    /// again after the load.
+    #[test]
+    fn an_import_puts_its_members_in_the_index() {
+        use crate::perspectives::scope_index::test_support::{
+            flag_link, message_rules, TestClass, MESSAGE, T0,
+        };
+        let signer = TestSigner::generate();
+        // A signer no log lists, so the import judges the link as counting.
+        crate::identity::cache::global_key_map().note_no_log(&signer.multikey());
+        let svc = new_service();
+        svc.set_type_rules(message_rules()).unwrap();
+        let file = export_file(vec![(
+            flag_link(&signer, "ad4m://m", T0),
+            LinkStatus::Shared,
+        )
+            .into()]);
+        assert_eq!(svc.import_links_file(file.path()).unwrap().imported, 1);
+        let members = TestClass::all(MESSAGE).class_scope();
+        assert_eq!(svc.scope_reader().count(&members).unwrap(), 1);
     }
 
     /// A fact a stored tombstone ends, twice in the file, refuses the file as a
