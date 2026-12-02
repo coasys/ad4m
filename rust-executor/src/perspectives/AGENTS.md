@@ -41,7 +41,7 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   `publish_to_owners`, the main agent if unowned) → commit to
   link language if `LinkStatus::Shared`. Use the same sequence; a helper `apply_diff` is planned.
 - SHACL triples are the source of truth for shapes. A class is its target class IRI; the name
-  index is two links on it: `rdf://type ad4m://SubjectClass` and `ad4m://shape <shape URI>`.
+  index is two links on it: `http://www.w3.org/1999/02/22-rdf-syntax-ns#type ad4m://SubjectClass` and `ad4m://shape <shape URI>`.
   Links from older versions (`ad4m://has_subject_class`, `ad4m://sdna`, `ad4m://has_shacl`,
   `ad4m://shacl_shape_uri`) are not read and not written. `shape_cache` is keyed by the key
   the caller passed (a target class IRI or a name); it and the registry are cleared whole

@@ -637,7 +637,7 @@ mod tests {
             vec![relation_with_datatype(
                 "sources",
                 "ad4m://interp/sources",
-                "xsd://string",
+                "http://www.w3.org/2001/XMLSchema#string",
             )],
         );
         let inst = inst_links(
@@ -738,7 +738,7 @@ mod tests {
             vec![relation_with_datatype(
                 "sources",
                 "ad4m://interp/sources",
-                "xsd://string",
+                "http://www.w3.org/2001/XMLSchema#string",
             )],
         );
         let inst = inst_links_at(
@@ -912,7 +912,7 @@ mod tests {
             vec![relation_with_datatype(
                 "targets",
                 "ns://ref",
-                "xsd://string",
+                "http://www.w3.org/2001/XMLSchema#string",
             )],
         );
         let inst = inst_links(

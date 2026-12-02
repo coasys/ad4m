@@ -73,7 +73,7 @@ pub fn scalar_relation(name: &str, predicate: &str) -> ShapeProperty {
 /// Helper: build a ShapeProperty for a literal-valued collection relation
 /// (declares `sh:datatype`, so `literal:<type>:<value>` wire form is
 /// decoded on hydration — the `@HasMany({ datatype: "xsd:string" })`
-/// case in TypeScript). Use `xsd://string` for the common
+/// case in TypeScript). Use `http://www.w3.org/2001/XMLSchema#string` for the common
 /// `HasMany<string>` scenario.
 pub fn relation_with_datatype(name: &str, predicate: &str, datatype: &str) -> ShapeProperty {
     let mut p = relation(name, predicate);

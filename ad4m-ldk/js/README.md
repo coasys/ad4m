@@ -137,7 +137,7 @@ import { Model, Flag, Optional } from "@coasys/ad4m/model";
     destructorActions: { interaction: "delete" },
 })
 class Thing {
-    @Flag({ through: "rdf://type", value: "things://Thing" })
+    @Flag({ through: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", value: "things://Thing" })
     type!: string;
 
     @Optional({ through: "things://title", setter: { interaction: "update" } })

@@ -89,7 +89,7 @@ fn world(extracted: bool) -> SparqlStore {
         "we://models/EdgeRoute",
     ] {
         store
-            .add_link(&make_link(uri, "rdf://type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://SubjectClass", "1"))
             .unwrap();
     }
     for (s, p, t) in [
@@ -295,7 +295,7 @@ fn status_world() -> SparqlStore {
         .map(|c| {
             shared(
                 &format!("we://models/{c}"),
-                "rdf://type",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
                 "ad4m://SubjectClass",
             )
         })

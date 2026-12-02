@@ -628,7 +628,7 @@ async fn a_subscription_follows_the_installed_shapes() {
 
     // Message's SHACL, alone: its predicates are no record's.
     install(&mut p, &ctx, "Message", MESSAGE_SDNA).await;
-    let shape = [("ns://MessageShape", "sh://property", "ns://Message.body")];
+    let shape = [("ns://MessageShape", "http://www.w3.org/ns/shacl#property", "ns://Message.body")];
     let update = sub.pass(&p, &shape).await.expect("records already there");
     assert!(
         update.contains(early) && update.contains("\"text\""),
@@ -648,7 +648,7 @@ async fn a_subscription_follows_the_installed_shapes() {
 
     // The alias moves to `content`, which only the new view reads.
     install(&mut p, &ctx, "Message", MESSAGE_MOVED_SDNA).await;
-    let shape = [("ns://MessageShape", "sh://property", "ns://Message.content")];
+    let shape = [("ns://MessageShape", "http://www.w3.org/ns/shacl#property", "ns://Message.content")];
     sub.pass(&p, &shape).await;
     let moved = vec![link(early, "ns://content", "literal:string:moved")];
     p.add_links(moved, LinkStatus::Shared, None, &ctx)
@@ -691,7 +691,7 @@ async fn a_failed_resolution_is_tried_again_on_the_next_pass() {
     // A class is installed and its re-resolution fails.
     install(&mut p, &ctx, "Message", MESSAGE_SDNA).await;
     fail_next_index(&p.uuid);
-    let shape = [("ns://MessageShape", "sh://property", "ns://Message.body")];
+    let shape = [("ns://MessageShape", "http://www.w3.org/ns/shacl#property", "ns://Message.body")];
     sub.pass(&p, &shape).await;
     let body = json!({"body": "second"});
     create(&mut p, &ctx, "Message", "ad4m://message/1", body)

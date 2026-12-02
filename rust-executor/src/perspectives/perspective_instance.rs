@@ -333,19 +333,19 @@ mod touches_shape_tests {
     fn class_marker_rdf_type_triggers_invalidation() {
         assert!(diff_touches_shape(&diff(vec![link(
             "ad4m://InterpretationRun",
-            "rdf://type",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
             "ad4m://SubjectClass",
         )])));
     }
 
     #[test]
     fn generic_rdf_type_on_application_data_does_not_invalidate() {
-        // A normal application instance's rdf://type link (e.g. a Flux
+        // A normal application instance's http://www.w3.org/1999/02/22-rdf-syntax-ns#type link (e.g. a Flux
         // message declaring its class) MUST NOT flush the cache — every
         // message send would churn it.
         assert!(!diff_touches_shape(&diff(vec![link(
             "flux://message/abc",
-            "rdf://type",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
             "ns://Message",
         )])));
     }
@@ -353,10 +353,10 @@ mod touches_shape_tests {
     #[test]
     fn sh_vocabulary_triggers_invalidation() {
         for predicate in [
-            "sh://property",
-            "sh://path",
-            "sh://datatype",
-            "sh://minCount",
+            "http://www.w3.org/ns/shacl#property",
+            "http://www.w3.org/ns/shacl#path",
+            "http://www.w3.org/ns/shacl#datatype",
+            "http://www.w3.org/ns/shacl#minCount",
         ] {
             assert!(
                 diff_touches_shape(&diff(vec![link(
@@ -5790,7 +5790,7 @@ impl PerspectiveInstance {
     }
 
     /// The shape node of `class_name`'s property `property`: the one its
-    /// shape lists under `sh://property` with that name.
+    /// shape lists under `http://www.w3.org/ns/shacl#property` with that name.
     fn property_node(&self, class_name: &str, property: &str) -> Result<Option<String>, AnyError> {
         let Some(class) = find_class(&self.sparql_store, class_name)? else {
             return Ok(None);
@@ -5800,7 +5800,7 @@ impl PerspectiveInstance {
             .query_links(
                 &EvalStop::none(),
                 Some(&class.shape_uri),
-                Some("sh://property"),
+                Some("http://www.w3.org/ns/shacl#property"),
                 None,
                 None,
                 None,
@@ -6300,7 +6300,7 @@ impl PerspectiveInstance {
     /// `null` and `""` clear the property instead: a `removeLink` with target
     /// `*` per predicate the setter writes, which removes every stored link
     /// there and prunes what the batch staged for it. A required property
-    /// (`sh://minCount` >= 1) refuses.
+    /// (`http://www.w3.org/ns/shacl#minCount` >= 1) refuses.
     async fn setter_commands(
         &self,
         class_name: &str,
@@ -8128,7 +8128,7 @@ mod tests {
         let shacl = r#"{
             "target_class": "we://Collection",
             "properties": [
-                { "path": "we://name", "name": "name", "datatype": "xsd://string",
+                { "path": "we://name", "name": "name", "datatype": "http://www.w3.org/2001/XMLSchema#string",
                   "min_count": 1, "max_count": 1, "resolve_language": "literal" },
                 { "path": "we://children", "name": "children", "ordering": "linkedList" },
                 { "path": "we://tags", "name": "tags" }
@@ -9762,12 +9762,12 @@ mod tests {
 
     /// A minimal class for the verdict tests: a constructor and one scalar
     /// property (`title`) declared `local: true` with a setter — so every
-    /// kind of definition link exists to corrupt: `rdf://type`, `ad4m://shape`,
-    /// `sh://path`, `ad4m://setter`, `ad4m://constructor`, `ad4m://local`.
+    /// kind of definition link exists to corrupt: `http://www.w3.org/1999/02/22-rdf-syntax-ns#type`, `ad4m://shape`,
+    /// `http://www.w3.org/ns/shacl#path`, `ad4m://setter`, `ad4m://constructor`, `ad4m://local`.
     const VERDICT_SDNA: &str = r#"{
       "target_class": "ns://Verdicted",
       "constructor_actions": [
-        {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Verdicted"}
+        {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Verdicted"}
       ],
       "properties": [
         {"path":"ns://title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,"local":true,
@@ -9804,7 +9804,7 @@ mod tests {
 
     /// A class's schema reads only the links that count — the same
     /// `proof.valid == Some(true)` cut a model query makes on the reifier.
-    /// A `rdf://type` or `ad4m://shape` link that does not count registers
+    /// A `http://www.w3.org/1999/02/22-rdf-syntax-ns#type` or `ad4m://shape` link that does not count registers
     /// nothing: `get_shape` answers `MissingShape` and the class listing
     /// does not name it, exactly as if the definition had never arrived.
     #[tokio::test]
@@ -9815,7 +9815,7 @@ mod tests {
             &perspective,
             "Typed",
             VERDICT_SDNA,
-            &[("ns://Typed", "rdf://type")],
+            &[("ns://Typed", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type")],
             &signer,
         );
         store_shacl_links(
@@ -9864,7 +9864,7 @@ mod tests {
             &perspective,
             "Typed",
             VERDICT_SDNA,
-            &[("ns://Typed", "rdf://type")],
+            &[("ns://Typed", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type")],
             &signer,
         );
         store_shacl_links(
@@ -9887,7 +9887,7 @@ mod tests {
         assert_eq!(names, ["Counted"]);
     }
 
-    /// `sh://path` is a required join in the shape read: the property drops
+    /// `http://www.w3.org/ns/shacl#path` is a required join in the shape read: the property drops
     /// out of the shape when the only link asserting it does not count. The
     /// OPTIONAL fields are cut the same way — an `ad4m://local` that does
     /// not count leaves the property Shared.
@@ -9899,7 +9899,7 @@ mod tests {
             &perspective,
             "Pathed",
             VERDICT_SDNA,
-            &[("Pathed.title", "sh://path")],
+            &[("Pathed.title", "http://www.w3.org/ns/shacl#path")],
             &signer,
         );
         store_shacl_links(
@@ -9916,7 +9916,7 @@ mod tests {
             .expect("the rest of the shape counts, so it loads");
         assert!(
             !pathed.properties.iter().any(|p| p.name == "title"),
-            "a property whose only sh://path does not count is no property: {:?}",
+            "a property whose only http://www.w3.org/ns/shacl#path does not count is no property: {:?}",
             pathed
                 .properties
                 .iter()
@@ -11325,7 +11325,7 @@ mod tests {
                     "path": "t://tag",
                     "name": "tags",
                     "collection": true,
-                    "datatype": "xsd://string",
+                    "datatype": "http://www.w3.org/2001/XMLSchema#string",
                     "min_count": 0,
                     "writable": true,
                     "setter": [{"action": "addLink", "source": "this", "predicate": "t://tag", "target": "value"}]
@@ -11443,13 +11443,13 @@ mod tests {
         let shacl = r#"{
             "target_class": "t://Cache",
             "constructor_actions": [
-                {"action": "addLink", "source": "this", "predicate": "rdf://type", "target": "t://Cache"},
+                {"action": "addLink", "source": "this", "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": "t://Cache"},
                 {"action": "addLink", "source": "this", "predicate": "t://state", "target": "literal:string:init"}
             ],
             "destructor_actions": [],
             "properties": [
                 {
-                    "path": "t://state", "name": "state", "datatype": "xsd://string",
+                    "path": "t://state", "name": "state", "datatype": "http://www.w3.org/2001/XMLSchema#string",
                     "min_count": 1, "max_count": 1, "writable": true, "local": true,
                     "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "t://state", "target": "value"}]
                 },
@@ -11458,7 +11458,7 @@ mod tests {
                     "setter": [{"action": "addLink", "source": "this", "predicate": "t://mark", "target": "value"}]
                 },
                 {
-                    "path": "t://title", "name": "title", "datatype": "xsd://string",
+                    "path": "t://title", "name": "title", "datatype": "http://www.w3.org/2001/XMLSchema#string",
                     "max_count": 1, "writable": true,
                     "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "t://title", "target": "value"}]
                 }
@@ -11515,7 +11515,7 @@ mod tests {
             "a property that declares no `local` must stay shared",
         );
         assert_eq!(
-            status_of(&perspective, "t://cache/1", "rdf://type").await,
+            status_of(&perspective, "t://cache/1", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type").await,
             vec![LinkStatus::Shared],
             "a class marker on no local property's predicate must stay shared",
         );
@@ -11591,13 +11591,13 @@ mod tests {
         let shacl = r#"{
             "target_class": "t://Flow",
             "constructor_actions": [
-                {"action": "addLink", "source": "this", "predicate": "rdf://type", "target": "t://Flow"},
+                {"action": "addLink", "source": "this", "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": "t://Flow"},
                 {"action": "addLink", "source": "this", "predicate": "t://current_state", "target": "literal:string:init"}
             ],
             "destructor_actions": [],
             "properties": [
                 {
-                    "path": "t://current_state", "name": "currentState", "datatype": "xsd://string",
+                    "path": "t://current_state", "name": "currentState", "datatype": "http://www.w3.org/2001/XMLSchema#string",
                     "min_count": 1, "max_count": 1, "writable": true,
                     "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "t://current_state", "target": "value", "local": true}]
                 }
@@ -11860,7 +11860,7 @@ mod tests {
             r#"{{
                 "target_class": "{ns}{class}",
                 "properties": [
-                    {{ "path": "{ns}name", "name": "name", "datatype": "xsd://string", "min_count": 1, "max_count": 1, "resolve_language": "literal" }}
+                    {{ "path": "{ns}name", "name": "name", "datatype": "http://www.w3.org/2001/XMLSchema#string", "min_count": 1, "max_count": 1, "resolve_language": "literal" }}
                 ]
             }}"#,
             ns = namespace,
@@ -12334,8 +12334,8 @@ mod tests {
         let changed = r#"{
             "target_class": "ns://Recipe",
             "properties": [
-                { "path": "ns://name", "name": "name", "datatype": "xsd://string", "min_count": 1, "max_count": 1, "resolve_language": "literal" },
-                { "path": "ns://serves", "name": "serves", "datatype": "xsd://integer", "max_count": 1 }
+                { "path": "ns://name", "name": "name", "datatype": "http://www.w3.org/2001/XMLSchema#string", "min_count": 1, "max_count": 1, "resolve_language": "literal" },
+                { "path": "ns://serves", "name": "serves", "datatype": "http://www.w3.org/2001/XMLSchema#integer", "max_count": 1 }
             ]
         }"#;
         let result = perspective
@@ -12364,7 +12364,7 @@ mod tests {
                 r#"{{
                     "target_class": "ns://Post",
                     "properties": [
-                        {{ "path": "ns://title", "name": "title", "datatype": "xsd://string" }},
+                        {{ "path": "ns://title", "name": "title", "datatype": "http://www.w3.org/2001/XMLSchema#string" }},
                         {{ "path": "ns://writer", "name": "writer", {datatype}
                            "relation_kind": "hasOne", "class": "ns://AuthorShape",
                            "target_class_name": "Author" }}
@@ -12404,7 +12404,7 @@ mod tests {
 
         // Re-registering the existing class with both options.
         let err = perspective
-            .register_shape_json(&post_shacl(Some("xsd://string")), &ctx)
+            .register_shape_json(&post_shacl(Some("http://www.w3.org/2001/XMLSchema#string")), &ctx)
             .await
             .expect_err("both datatype and class must be refused");
         assert!(err.to_string().contains("datatype"), "{err}");
@@ -12420,7 +12420,7 @@ mod tests {
         // a valid entry comes first: nothing of either may be written.
         perspective
             .register_shape_json(
-                &post_shacl(Some("xsd://string")).replace("ns://Post", "ns://Draft"),
+                &post_shacl(Some("http://www.w3.org/2001/XMLSchema#string")).replace("ns://Post", "ns://Draft"),
                 &ctx,
             )
             .await
@@ -12430,7 +12430,7 @@ mod tests {
             .register_shapes(
                 [
                     post_shacl(None).replace("ns://Post", "ns://Note"),
-                    post_shacl(Some("xsd://string")),
+                    post_shacl(Some("http://www.w3.org/2001/XMLSchema#string")),
                 ]
                 .iter()
                 .map(|json| serde_json::from_str(json).expect("shape JSON"))
@@ -12565,7 +12565,7 @@ mod tests {
                 {
                     "path": "blog://title",
                     "name": "title",
-                    "datatype": "xsd://string",
+                    "datatype": "http://www.w3.org/2001/XMLSchema#string",
                     "max_count": 1,
                     "writable": true,
                     "resolve_language": "literal",
@@ -12648,7 +12648,7 @@ mod tests {
                 {
                     "path": "blog://title",
                     "name": "title",
-                    "datatype": "xsd://string",
+                    "datatype": "http://www.w3.org/2001/XMLSchema#string",
                     "max_count": 1,
                     "resolve_language": "literal"
                 },

@@ -1,4 +1,7 @@
 use super::write_log::{AddedLink, WriteDelta, WriteLog};
+
+pub(crate) mod type_index;
+use type_index::TypeRules;
 use crate::identity::verdict::{replaces, InvalidReason, LinkVerdict};
 use crate::languages::literal::RFC3986_COMPONENT_ENCODE;
 use crate::types::LinkStatus;
@@ -439,6 +442,13 @@ const ONT_PREFIX: &str = "ad4m://ontology/";
 const SYSTEM_PREFIX: &str = "ad4m://system/";
 /// Where the store keeps its own bookkeeping, apart from any link.
 const MIGRATION_SUBJECT: &str = "ad4m://system/migration";
+
+/// The `(source, predicate)` of each link, as the type index reads a change.
+fn link_keys(links: &[LinkExpression]) -> impl Iterator<Item = (&str, &str)> {
+    links
+        .iter()
+        .map(|l| (l.data.source.as_str(), l.data.predicate.as_deref().unwrap_or("")))
+}
 
 /// Whether a link with `predicate` would state one of the store's own facts:
 /// an `rdf:reifies`, a fact about a link in the [`ONT_PREFIX`] vocabulary, or
@@ -1594,6 +1604,9 @@ pub struct SparqlStore {
     store: Arc<Store>,
     /// Serializes link mutations and clear across every clone of this store.
     writer: Arc<Mutex<()>>,
+    /// The rules of the type index ([`type_index`]). A write recomputes the classes of the
+    /// subjects it touches with them. Empty until the perspective gives its shapes.
+    type_rules: Arc<std::sync::RwLock<Arc<TypeRules>>>,
     /// Counts this store as open (`ad4m_sparql_stores_open`) until its last clone drops.
     _open: Arc<crate::metrics::OpenStore>,
     /// The write generation: bumped after every committed write, shared
@@ -2411,6 +2424,7 @@ impl SparqlStore {
         Ok(SparqlStore {
             store: Arc::new(store),
             writer: Arc::new(Mutex::new(())),
+            type_rules: Arc::new(std::sync::RwLock::new(Arc::new(TypeRules::default()))),
             _open: Arc::new(crate::metrics::OpenStore::open()),
             writes: Arc::new(tokio::sync::watch::Sender::new(0)),
             write_log: Arc::new(Mutex::new(WriteLog::default())),
@@ -2421,6 +2435,30 @@ impl SparqlStore {
             #[cfg(test)]
             link_scans: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
+    }
+
+    /// The rules the type index uses now.
+    fn type_rules(&self) -> Arc<TypeRules> {
+        self.type_rules
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Give the type index new rules (a shape was added or changed) and compute the classes of
+    /// every subject again, in one transaction. Returns how many `rdf:type` triples the index
+    /// holds afterwards.
+    pub fn set_type_rules(&self, rules: TypeRules) -> Result<usize, Error> {
+        let _writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+        let mut tx = self.store.start_transaction()?;
+        let held = type_index::rebuild(&mut tx, &rules)?;
+        tx.commit()?;
+        *self.type_rules.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rules);
+        self.note_write(WriteDelta::Other);
+        Ok(held)
     }
 
     /// The current write generation. Read it *before* a query whose result
@@ -2524,6 +2562,8 @@ impl SparqlStore {
         }
         let delta = added_delta(&tx, std::slice::from_ref(link))?;
         write_link_quads(&mut tx, link, status, own)?;
+        let rules = self.type_rules();
+        type_index::refresh(&mut tx, &rules, link_keys(std::slice::from_ref(link)))?;
         tx.commit()?;
         self.note_write(delta);
         Ok(true)
@@ -2655,6 +2695,8 @@ impl SparqlStore {
             return Ok(false);
         }
         remove_link_quads(&mut tx, link)?;
+        let rules = self.type_rules();
+        type_index::refresh(&mut tx, &rules, link_keys(std::slice::from_ref(link)))?;
         tx.commit()?;
         self.note_write(WriteDelta::Other);
         Ok(true)
@@ -2707,6 +2749,12 @@ impl SparqlStore {
             };
             write_link_quads(&mut tx, link, status, own)?;
         }
+        let rules = self.type_rules();
+        type_index::refresh(
+            &mut tx,
+            &rules,
+            link_keys(removals).chain(link_keys(additions)),
+        )?;
         tx.commit()?;
         self.note_write(delta);
         Ok(())
@@ -3691,8 +3739,16 @@ impl SparqlStore {
             .lock()
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
         let cleared = self.store.clear_graph(GraphNameRef::DefaultGraph);
+        // The classes are derived from the links: no link, no class.
+        let derived = [type_index::SHARED_GRAPH, type_index::ALL_GRAPH]
+            .iter()
+            .try_for_each(|g| {
+                self.store
+                    .clear_graph(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(g)))
+            });
         self.note_write(WriteDelta::Other);
         cleared?;
+        derived?;
         Ok(())
     }
 

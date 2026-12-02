@@ -27,7 +27,7 @@ constructor_actions?: Array<ShapeAction>,
  */
 destructor_actions?: Array<ShapeAction>, 
 /**
- * Parent shape URIs (model inheritance). Emitted as one `sh://node`
+ * Parent shape URIs (model inheritance). Emitted as one `http://www.w3.org/ns/shacl#node`
  * link per parent on the shape node.
  */
 parent_shapes?: Array<string>, 

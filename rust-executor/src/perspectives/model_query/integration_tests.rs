@@ -5854,7 +5854,7 @@ async fn test_subject_classes_of_batch() {
         ("ns://models/Untagged", "ns://models/UntaggedShape"),
     ] {
         store
-            .add_link(&make_link(uri, "rdf://type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://SubjectClass", "1"))
             .unwrap();
         store
             .add_link(&make_link(uri, "ad4m://shape", shape_uri, "1"))
@@ -5953,7 +5953,7 @@ async fn test_subject_classes_of_mixed_absolute_and_unusable_uris() {
     store
         .add_link(&make_link(
             "ns://models/TextBlock",
-            "rdf://type",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
             "ad4m://SubjectClass",
             "1",
         ))
@@ -6018,7 +6018,7 @@ async fn test_subject_classes_of_skips_class_with_unusable_predicate() {
     let store = SparqlStore::new(None).unwrap();
     for uri in ["ns://models/Broken", "ns://models/TextBlock"] {
         store
-            .add_link(&make_link(uri, "rdf://type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://SubjectClass", "1"))
             .unwrap();
     }
 
@@ -6077,7 +6077,7 @@ async fn test_subject_classes_of_requires_every_triple_not_just_a_flag() {
     store
         .add_link(&make_link(
             "ns://models/TextBlock",
-            "rdf://type",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
             "ad4m://SubjectClass",
             "1",
         ))
@@ -6124,7 +6124,7 @@ async fn test_subject_classes_of_returns_every_class_most_specific_first() {
     let store = SparqlStore::new(None).unwrap();
     for uri in ["ns://models/Post", "ns://models/ImagePost"] {
         store
-            .add_link(&make_link(uri, "rdf://type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://SubjectClass", "1"))
             .unwrap();
     }
 
@@ -6906,7 +6906,7 @@ async fn test_polymorphic_include_hydrates_each_child_as_its_own_class() {
         "we://models/ImageBlock",
     ] {
         store
-            .add_link(&make_link(uri, "rdf://type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://SubjectClass", "1"))
             .unwrap();
     }
 
@@ -7043,7 +7043,7 @@ async fn test_polymorphic_include_hydrates_the_most_derived_class() {
         "we://models/TextBlock",
     ] {
         store
-            .add_link(&make_link(uri, "rdf://type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://SubjectClass", "1"))
             .unwrap();
     }
 
@@ -7170,7 +7170,7 @@ async fn test_polymorphic_include_returns_one_member_per_link_for_a_multi_class_
         "we://models/TextBlock",
     ] {
         store
-            .add_link(&make_link(uri, "rdf://type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://SubjectClass", "1"))
             .unwrap();
     }
 
@@ -7291,7 +7291,7 @@ async fn test_limit_on_a_polymorphic_include_is_rejected() {
 
     for uri in ["we://models/Collection", "we://models/TextBlock"] {
         store
-            .add_link(&make_link(uri, "rdf://type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://SubjectClass", "1"))
             .unwrap();
     }
 
@@ -7367,7 +7367,7 @@ async fn test_polymorphic_include_prefers_a_class_the_caller_named() {
         "we://models/ImagePost",
     ] {
         store
-            .add_link(&make_link(uri, "rdf://type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://SubjectClass", "1"))
             .unwrap();
     }
 
@@ -7482,7 +7482,7 @@ async fn test_preferring_classes_does_not_drop_the_ones_not_named() {
 
     for uri in ["we://models/Feed", "we://models/Post", "we://models/Recipe"] {
         store
-            .add_link(&make_link(uri, "rdf://type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://SubjectClass", "1"))
             .unwrap();
     }
 
@@ -7598,7 +7598,7 @@ async fn test_limit_on_a_polymorphic_include_is_rejected_even_with_no_targets() 
     store
         .add_link(&make_link(
             "we://models/Collection",
-            "rdf://type",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
             "ad4m://SubjectClass",
             "1",
         ))
@@ -7695,7 +7695,7 @@ async fn test_polymorphic_reverse_include_hydrates_each_source_as_its_own_class(
         "we://models/Board",
     ] {
         store
-            .add_link(&make_link(uri, "rdf://type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://SubjectClass", "1"))
             .unwrap();
     }
 
@@ -9921,7 +9921,7 @@ async fn placement_fixture() -> (SparqlStore, StaticShapeResolver, std::sync::Ar
         "we://models/NoteBlock",
     ] {
         store
-            .add_link(&make_link(uri, "rdf://type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://SubjectClass", "1"))
             .unwrap();
     }
     for (p, target, ts) in [

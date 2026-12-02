@@ -8,7 +8,7 @@
     {
       "path": "we://flag",
       "name": "flag",
-      "datatype": "xsd://string",
+      "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "min_count": 1,
       "max_count": 1,
       "has_value": "we://collection_block",
@@ -17,7 +17,7 @@
     {
       "path": "we://kind",
       "name": "kind",
-      "datatype": "xsd://string",
+      "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
       "writable": true,
       "setter": [
@@ -32,7 +32,7 @@
     {
       "path": "we://mode",
       "name": "mode",
-      "datatype": "xsd://string",
+      "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
       "writable": true,
       "setter": [
@@ -47,7 +47,7 @@
     {
       "path": "we://title",
       "name": "title",
-      "datatype": "xsd://string",
+      "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
       "writable": true,
       "setter": [
@@ -62,7 +62,7 @@
     {
       "path": "we://description",
       "name": "description",
-      "datatype": "xsd://string",
+      "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
       "writable": true,
       "setter": [
@@ -77,7 +77,7 @@
     {
       "path": "we://slug",
       "name": "slug",
-      "datatype": "xsd://string",
+      "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
       "writable": true,
       "setter": [
@@ -107,7 +107,7 @@
     {
       "path": "we://text_content",
       "name": "textContent",
-      "datatype": "xsd://string",
+      "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
       "writable": true,
       "setter": [
@@ -122,7 +122,7 @@
     {
       "path": "we://version",
       "name": "version",
-      "datatype": "xsd://decimal",
+      "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
       "max_count": 1,
       "writable": true,
       "setter": [
@@ -137,7 +137,7 @@
     {
       "path": "we://source_ref",
       "name": "sourceRef",
-      "datatype": "xsd://string",
+      "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
       "writable": true,
       "setter": [
@@ -152,7 +152,7 @@
     {
       "path": "we://source_name",
       "name": "sourceName",
-      "datatype": "xsd://string",
+      "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
       "writable": true,
       "setter": [
@@ -167,7 +167,7 @@
     {
       "path": "we://auto_extract",
       "name": "autoExtract",
-      "datatype": "xsd://string",
+      "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
       "writable": true,
       "setter": [
@@ -182,7 +182,7 @@
     {
       "path": "we://extraction_targets",
       "name": "extractionTargets",
-      "datatype": "xsd://string",
+      "datatype": "http://www.w3.org/2001/XMLSchema#string",
       "max_count": 1,
       "writable": true,
       "setter": [

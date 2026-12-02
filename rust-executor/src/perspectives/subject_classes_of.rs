@@ -52,7 +52,7 @@ use super::sparql_store::{EvalStop, SparqlStore};
 /// Every subject class registered in this perspective.
 ///
 /// The SHACL writer records each one as
-/// `<namespace://ClassName> rdf://type <ad4m://SubjectClass>`, so the class
+/// `<namespace://ClassName> http://www.w3.org/1999/02/22-rdf-syntax-ns#type <ad4m://SubjectClass>`, so the class
 /// names are the local parts of those subjects.
 ///
 /// The registration triple joins a *counting* reifier, as every schema read
@@ -61,13 +61,13 @@ pub fn all_subject_class_names(stop: &EvalStop, store: &SparqlStore) -> Result<V
     let query = format!(
         r#"
         SELECT ?targetClass WHERE {{
-            ?targetClass <rdf://type> <ad4m://SubjectClass> .{type_guard}
+            ?targetClass <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <ad4m://SubjectClass> .{type_guard}
         }}
     "#,
         type_guard = LinkGuard::default().join(
             "?_ga_type",
             "?targetClass",
-            "<rdf://type>",
+            "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>",
             "<ad4m://SubjectClass>"
         ),
     );
@@ -108,7 +108,7 @@ pub fn concrete_subject_classes(
     let query = format!(
         r#"
         SELECT ?targetClass WHERE {{
-            ?targetClass <rdf://type> <ad4m://SubjectClass> .{type_guard}
+            ?targetClass <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <ad4m://SubjectClass> .{type_guard}
             MINUS {{
                 ?targetClass <ad4m://shape> ?shape .{shape_guard}
                 ?shape <{ABSTRACT_PREDICATE}> ?marker .{marker_guard}
@@ -118,7 +118,7 @@ pub fn concrete_subject_classes(
         type_guard = guard.join(
             "?_gc_type",
             "?targetClass",
-            "<rdf://type>",
+            "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>",
             "<ad4m://SubjectClass>"
         ),
         shape_guard = guard.join("?_gc_shape", "?targetClass", "<ad4m://shape>", "?shape"),
@@ -167,7 +167,7 @@ pub(crate) fn local_name(uri: &str) -> String {
 /// SPARQL rejects the whole query. A class carrying one is therefore dropped
 /// entirely rather than tested with the offending property quietly removed,
 /// which would only make the class easier to match than its definition says.
-fn required_triples(shape: &ModelShape) -> Option<Vec<(String, Option<String>)>> {
+pub(crate) fn required_triples(shape: &ModelShape) -> Option<Vec<(String, Option<String>)>> {
     let mut triples = Vec::new();
     for p in &shape.properties {
         if p.is_flag {

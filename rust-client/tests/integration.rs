@@ -87,7 +87,7 @@ async fn wait_until(secs: u64, what: &str, mut cond: impl FnMut() -> bool) {
 }
 
 /// The test class: one required single-valued `title`, one optional
-/// `xsd://boolean` `done`, one `hasMany` collection `tags` — the smallest
+/// `http://www.w3.org/2001/XMLSchema#boolean` `done`, one `hasMany` collection `tags` — the smallest
 /// shape `perspective.registerShapes` accepts that can prove a collection edit
 /// rides the collection RPCs, modelled on the hardwired
 /// `flow_instance.json`.
@@ -98,7 +98,7 @@ const NOTE_SDNA: &str = r#"{
   ],
   "properties": [
     {"path": "ad4m://note/title", "name": "title", "identity": true, "min_count": 1, "max_count": 1, "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "ad4m://note/title", "target": "value"}]},
-    {"path": "ad4m://note/done", "name": "done", "datatype": "xsd://boolean", "min_count": 0, "max_count": 1, "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "ad4m://note/done", "target": "value"}]},
+    {"path": "ad4m://note/done", "name": "done", "datatype": "http://www.w3.org/2001/XMLSchema#boolean", "min_count": 0, "max_count": 1, "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "ad4m://note/done", "target": "value"}]},
     {"path": "ad4m://note/tag", "name": "tags", "node_kind": "IRI", "relation_kind": "hasMany", "collection": true}
   ]
 }"#;
@@ -187,7 +187,7 @@ async fn model_batch_subscription_reconnect_and_flow() {
         .unwrap();
     let got = model.get(&created, None).await.unwrap().unwrap();
     assert_eq!(got["title"], json!("first"));
-    // Declared `xsd://boolean`: a stored `false` hydrates as a bool, not "false".
+    // Declared `http://www.w3.org/2001/XMLSchema#boolean`: a stored `false` hydrates as a bool, not "false".
     assert_eq!(got["done"], json!(false));
     assert!(got["done"].is_boolean());
     let all = model.find_all(&ModelQuery::default()).await.unwrap();

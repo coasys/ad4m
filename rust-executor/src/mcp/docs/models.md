@@ -136,7 +136,7 @@ agents never see it, and it is not recoverable from the network:
   {
     "path": "flow://current_state",
     "name": "currentState",
-    "datatype": "xsd://string",
+    "datatype": "http://www.w3.org/2001/XMLSchema#string",
     "max_count": 1,
     "writable": true,
     "local": true,
@@ -180,10 +180,10 @@ add_model(perspective_id, class_name="User", shacl_json='{
   "target_class": "ns://User",
   "interpretation_hint": "A person or agent who writes posts.",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://User"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://User"}
   ],
   "properties": [
-    {"path":"ns://user_name","name":"name","datatype":"xsd://string",
+    {"path":"ns://user_name","name":"name","datatype":"http://www.w3.org/2001/XMLSchema#string",
      "min_count":1,"max_count":1,"identity":true,
      "interpretation_hint":"The name this person is known by.",
      "setter":[{"action":"setSingleTarget","source":"this",
@@ -197,21 +197,21 @@ add_model(perspective_id, class_name="Post", shacl_json='{
   "target_class": "ns://Post",
   "interpretation_hint": "One published article in this space.",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Post"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Post"}
   ],
   "properties": [
-    {"path":"ns://post_title","name":"title","datatype":"xsd://string",
+    {"path":"ns://post_title","name":"title","datatype":"http://www.w3.org/2001/XMLSchema#string",
      "min_count":1,"max_count":1,"identity":true,
      "setter":[{"action":"setSingleTarget","source":"this",
                 "predicate":"ns://post_title","target":"value"}]},
-    {"path":"ns://post_body","name":"body","datatype":"xsd://string","max_count":1,
+    {"path":"ns://post_body","name":"body","datatype":"http://www.w3.org/2001/XMLSchema#string","max_count":1,
      "setter":[{"action":"setSingleTarget","source":"this",
                 "predicate":"ns://post_body","target":"value"}]},
     {"path":"ns://post_author","name":"writer","node_kind":"IRI",
      "relation_kind":"hasOne","target_class_name":"User","max_count":1,
      "setter":[{"action":"setSingleTarget","source":"this",
                 "predicate":"ns://post_author","target":"value"}]},
-    {"path":"ns://post_tag","name":"tags","datatype":"xsd://string","collection":true,
+    {"path":"ns://post_tag","name":"tags","datatype":"http://www.w3.org/2001/XMLSchema#string","collection":true,
      "adder":[{"action":"addLink","source":"this",
                "predicate":"ns://post_tag","target":"value"}],
      "remover":[{"action":"removeLink","source":"this",

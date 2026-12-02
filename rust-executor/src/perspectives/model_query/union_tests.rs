@@ -27,7 +27,7 @@ fn add(store: &SparqlStore, source: &str, predicate: &str, target: &str, ts: &st
 fn task_and_note() -> (SparqlStore, StaticShapeResolver) {
     let store = SparqlStore::new(None).unwrap();
     for uri in ["app://models/Task", "app://models/Note"] {
-        add(&store, uri, "rdf://type", "ad4m://SubjectClass", "1");
+        add(&store, uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://SubjectClass", "1");
     }
     let resolver = StaticShapeResolver::new();
     resolver.register(
@@ -573,7 +573,7 @@ fn rank_of(i: usize) -> Option<usize> {
 fn posts_and_clips(n: usize, files: &FileLanguage) -> (SparqlStore, StaticShapeResolver) {
     let store = SparqlStore::new(None).unwrap();
     for uri in ["app://models/Post", "app://models/Clip"] {
-        add(&store, uri, "rdf://type", "ad4m://SubjectClass", "1");
+        add(&store, uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://SubjectClass", "1");
     }
     for i in 0..n {
         let (id, ts) = (item(i), format!("{}", 1_700_000_000_000u64 + i as u64));

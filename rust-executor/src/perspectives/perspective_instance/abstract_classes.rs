@@ -21,7 +21,12 @@ use crate::agent::AgentContext;
 use crate::perspectives::model_query::abstract_classes::{
     self, AbstractIndex, Resolution, ViewResolver,
 };
-use crate::perspectives::model_query::builtin_classes::{builtin, CONTAINER_URI};
+use crate::perspectives::model_query::types::ShapeResolver;
+use crate::perspectives::model_query::builtin_classes::{
+    builtin, CONTAINER_URI, MENTIONING_URI, TEXT_CONTENT_URI,
+};
+use crate::perspectives::sparql_store::type_index::{ClassRule, TypeRules};
+use crate::perspectives::subject_classes_of::{concrete_subject_classes, required_triples};
 use crate::perspectives::model_query::containment::{self, ContainmentEdges};
 use crate::perspectives::model_query::types::ModelShape;
 use crate::perspectives::model_query::{ModelQueryInput, QueryClasses};
@@ -72,6 +77,55 @@ impl PerspectiveInstance {
     pub(in crate::perspectives) fn clear_shape_cache(&self) {
         self.shape_cache.write().unwrap().clear();
         self.forget_derived_shapes();
+        self.refresh_type_index();
+    }
+
+    /// Give the store's type index the rules of the installed shapes, so it classifies every
+    /// subject again. A failure leaves the old rules, and is logged.
+    pub(in crate::perspectives) fn refresh_type_index(&self) {
+        if let Err(e) = self.try_refresh_type_index() {
+            log::warn!("type index: not refreshed: {e}");
+        }
+    }
+
+    fn try_refresh_type_index(&self) -> Result<(), AnyError> {
+        let resolver = self.shape_resolver();
+        let mut rules = TypeRules::default();
+        for class in concrete_subject_classes(&EvalStop::none(), &self.sparql_store)? {
+            let Ok(shape) = resolver.get_shape(&class) else {
+                continue;
+            };
+            let Some(triples) = required_triples(&shape) else {
+                continue;
+            };
+            let mut rule = ClassRule {
+                class,
+                flags: Vec::new(),
+                required: Vec::new(),
+            };
+            for (predicate, value) in triples {
+                match value {
+                    Some(value) => rule.flags.push((predicate, value)),
+                    None => rule.required.push(predicate),
+                }
+            }
+            rules.classes.push(rule);
+        }
+        // Container reads class-less holders too, so it stays out of the index.
+        let mut abstract_classes: Vec<String> = self
+            .abstract_index()?
+            .abstract_class_iris()
+            .map(str::to_string)
+            .collect();
+        abstract_classes.extend([TEXT_CONTENT_URI.to_string(), MENTIONING_URI.to_string()]);
+        for abstract_class in abstract_classes {
+            let resolution = self.resolve_abstract(&abstract_class)?;
+            rules
+                .abstracts
+                .push((abstract_class, resolution.classes.clone()));
+        }
+        self.sparql_store.set_type_rules(rules)?;
+        Ok(())
     }
 
     /// The installed shapes changed (added, refreshed or synced in): which

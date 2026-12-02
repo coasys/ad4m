@@ -120,7 +120,7 @@ const CHANNEL_SHACL = JSON.stringify({
     ],
     constructor_actions: [
         { action: "addLink", source: "this", predicate: "flux://entry_type", target: "flux://has_channel", local: false },
-        { action: "addLink", source: "this", predicate: "rdf://type", target: "flux://Channel", local: false }
+        { action: "addLink", source: "this", predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: "flux://Channel", local: false }
     ],
     destructor_actions: []
 });
@@ -145,7 +145,7 @@ const MESSAGE_SHACL = JSON.stringify({
     ],
     constructor_actions: [
         { action: "addLink", source: "this", predicate: "flux://entry_type", target: "flux://has_message", local: false },
-        { action: "addLink", source: "this", predicate: "rdf://type", target: "flux://Message", local: false }
+        { action: "addLink", source: "this", predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: "flux://Message", local: false }
     ],
     destructor_actions: []
 });
@@ -870,7 +870,7 @@ describe("MCP HTTP Flux Chat Integration Test", function() {
                     }
                 ],
                 constructor_actions: [
-                    { action: "addLink", source: "this", predicate: "rdf://type", target: "ad4m://Task", local: false }
+                    { action: "addLink", source: "this", predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: "ad4m://Task", local: false }
                 ],
                 destructor_actions: []
             });
@@ -1012,7 +1012,7 @@ describe("MCP HTTP Flux Chat Integration Test", function() {
             }, mcpSessionId);
             console.log("instance_query (Task, parent) result:", JSON.stringify(result));
             expect(result.instances).to.be.an('array');
-            // Only the 2 tasks should match (they have rdf://type -> ad4m://Task)
+            // Only the 2 tasks should match (they have http://www.w3.org/1999/02/22-rdf-syntax-ns#type -> ad4m://Task)
             expect(result.count).to.equal(2);
             var ids = result.instances.map((t: any) => t.id);
             expect(ids).to.include(task1Addr);
