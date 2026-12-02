@@ -2570,8 +2570,7 @@ describe("ad4mPlugin", () => {
 
       // A TextBlock (not a Message) lands under the call: it wakes.
       live.deliver({ instances: [{ id: "we://call/1", children: ["we://text-block/1"] }], totalCount: 1 });
-      await new Promise((r) => setTimeout(r, 50));
-      expect(wakes).toHaveLength(1);
+      await vi.waitFor(() => expect(wakes).toHaveLength(1));
       expect(wakes[0].instances[0].children).toEqual(["we://text-block/1"]);
     } finally {
       manager.disposeAll();
@@ -4119,8 +4118,7 @@ describe("WakerSubscriptionManager", () => {
 
     // Deliver a real result — should fire
     mock.deliver(named('channel-1'));
-    await new Promise(r => setTimeout(r, 50));
-    expect(wakeCount).toBe(1);
+    await vi.waitFor(() => expect(wakeCount).toBe(1));
     // Seen messages should contain the message address
     expect(persisted.seen["test-false"]).toContain("channel-1");
 
@@ -4155,8 +4153,7 @@ describe("WakerSubscriptionManager", () => {
 
     // Deliver a new message — should wake
     mock.deliver(named('channel-1', 'channel-2'));
-    await new Promise(r => setTimeout(r, 50));
-    expect(wakeCount).toBe(1);
+    await vi.waitFor(() => expect(wakeCount).toBe(1));
 
     manager.disposeAll();
   });
@@ -4189,8 +4186,7 @@ describe("WakerSubscriptionManager", () => {
 
     // Real result should still work after all the junk
     mock.deliver([{ target: "msg-1" }]);
-    await new Promise(r => setTimeout(r, 50));
-    expect(wakeCount).toBe(1);
+    await vi.waitFor(() => expect(wakeCount).toBe(1));
 
     manager.disposeAll();
   });
@@ -4234,7 +4230,7 @@ describe("WakerSubscriptionManager", () => {
 
     // Mention rows name the mentioned record by `id`.
     mock.deliver(named('msg-1', 'msg-2'));
-    await new Promise(r => setTimeout(r, 50));
+    await vi.waitFor(() => expect(capturedMentions).toHaveLength(2));
 
     // Per message: one step in for its parents, one bounded walk for what is above them.
     expect(mockPerspectiveClient.modelQuery).toHaveBeenCalledTimes(4);
@@ -4277,9 +4273,7 @@ describe("WakerSubscriptionManager", () => {
     });
 
     mock.deliver(named('msg-1'));
-    await new Promise(r => setTimeout(r, 50));
-
-    expect(capturedMentions).toHaveLength(1);
+    await vi.waitFor(() => expect(capturedMentions).toHaveLength(1));
     expect(capturedMentions![0].address).toBe("msg-1");
     expect(capturedMentions![0].parents).toEqual([]);
 
@@ -4314,10 +4308,9 @@ describe("WakerSubscriptionManager", () => {
     });
 
     mock.deliver(named('msg-1'));
-    await new Promise(r => setTimeout(r, 50));
 
     // Should still wake with empty parents for the message
-    expect(wakeCount).toBe(1);
+    await vi.waitFor(() => expect(wakeCount).toBe(1));
     expect(capturedMentions).toHaveLength(1);
     expect(capturedMentions![0].address).toBe("msg-1");
     expect(capturedMentions![0].parents).toEqual([]);

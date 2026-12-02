@@ -329,10 +329,12 @@ impl Session {
                 return std::future::pending().await;
             };
             loop {
+                // The clock first: a renewal that commits after it moves the expiry the next
+                // line reads, so the clock never passes an expiry the grant no longer has.
+                let now = super::grants::now();
                 let expired = grant
                     .expires_at()
                     .saturating_add(TOKEN_EXPIRY_LEEWAY_SECONDS + 1);
-                let now = super::grants::now();
                 if now >= expired {
                     return;
                 }
@@ -499,6 +501,9 @@ impl Session {
             Audience::Operator => self.is_operator(),
             Audience::LocalOperator => self.is_operator_on_this_machine(),
             Audience::Dids(dids) => self.acts_as_did().is_some_and(|did| dids.contains(&did)),
+            Audience::DidsAndOperator(dids) => {
+                self.is_operator() || self.acts_as_did().is_some_and(|did| dids.contains(&did))
+            }
         };
         in_audience && self.may(&event.capability)
     }

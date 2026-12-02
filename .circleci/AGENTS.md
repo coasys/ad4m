@@ -26,6 +26,26 @@ The CI step "Test paths-changed.sh and dev-red.sh" runs both scripts' tests;
 the first also checks that every skip-list entry matches a tracked file and none
 matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
 
+## Runner hosts: disk and agent failures
+
+- Every job starts with `fix_workdir`, which first runs `free_disk` (before checkout: a
+  full disk makes checkout and the `.git` repair fail with `HEAD.lock` errors). It logs `df -h`
+  and fails at once with `free_disk: ERROR: only N GB free` when the workdir's or the home
+  disk is below `CI_MIN_FREE_GB` (15; `feed-scale` sets 40). Below the limit it first removes
+  only what this CI made: stale `~/.cache/ad4m-ci/*/artifacts`, `*/unpacked` and
+  `feed-scale/tmp` (not when a running executor names it or it changed in the last 60 min),
+  then this runner's own `target/`. `scripts/ci-free-disk.test.sh` tests it. The runner's
+  owner must still clear the rest of a full disk (other services' data, logs, other runners'
+  work folders) and should run a scheduled prune with a size limit per cache, and an alert.
+- `Checkout code` can fail with `circleci-agent: text file busy`: the runner agent updates
+  itself while another job on the host starts the binary. `checkout` is a CircleCI built-in
+  and cannot be retried in the config. Re-run the job from failed. The runner's owner fixes
+  it: one agent install directory per runner instance, or the agent version pinned and
+  updated while the runners are idle.
+- The PR pipeline has no serial groups, so two pipelines can run the same job on one host
+  at once (two PRs, or a PR and a dev push). Suites that bind fixed ports clash then; the
+  nightly jobs have serial groups for this reason.
+
 ## PR pipeline (`build-and-test`)
 
 - "Build bootstrap languages" fails after 15 min without output. A normal run takes
@@ -34,10 +54,10 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
 - `publish-executor` (light pool, after `build`) publishes the stashed executor at
   `https://executor.ad4m.dev/<commit>/manifest.json`. No job requires it.
 - `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,
-  profile `ci`), then the serial `cargo test --release -- --test-threads=1`, on the
-  same compile. The serial run runs when nextest failed too; the job fails if either
-  failed. Both leave out the timing tests on `.config/timing-tests.txt`, which run
-  only in the nightly `rust-tests-timing`.
+  profile `ci`), one process per test. It leaves out the timing tests on
+  `.config/timing-tests.txt`, which run only in the nightly `rust-tests-timing`.
+  nextest runs no doc-tests; the crate's doc-tests are all `ignore`, so a runnable one
+  needs a CI step of its own.
 - The timed parts of tests run only in the nightly, with their production values. A
   part is timed when it holds a fixed wall-clock period past a time bound, or
   asserts on elapsed time, a ratio or a rate over a fixed window. A wait for a state
@@ -45,7 +65,7 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   test of their own or in the same scenario without its holds. There is one list per
   runner:
   - Rust: `.config/timing-tests.txt`. `scripts/timing-tests.sh` turns it into
-    nextest's `-E` filter and the serial run's `--skip` args. `rust-tests` runs
+    nextest's `-E` filter. `rust-tests` runs
     `not (<filter>)` and the nightly `<filter>`, so every test runs in one of the two;
     a stale name selects nothing, and a renamed test runs in `rust-tests`.
   - sfu-e2e: two lists in `tests/js/helpers/sfu/e2e/sets.ts`, chosen with
@@ -61,6 +81,13 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
 ## Nightly (`nightly-llm-e2e` workflow)
 
 A pipeline with `run-nightly-llm: true` runs only this workflow, on `coasys/marvin`.
+The GitHub workflow `.github/workflows/nightly-trigger.yml` starts it every night at
+03:06 UTC (CircleCI's pipeline-run API, `dev`). It needs the secret `CIRCLECI_TOKEN` and the
+variable `CIRCLECI_NIGHTLY_DEFINITION_ID`; without one the run fails and names it. CircleCI's
+Project Triggers are not in the repository and not in the API: they stopped firing on
+29 Nov 2026 with no sign. A second trigger on a night is harmless (serial groups, and the
+skip-if-already-passed checks). Delete any trigger that sets `run-dev-2-hourly`: CircleCI
+refuses a pipeline with a parameter that no longer exists.
 Each job has its own serial group, except `llm-e2e` and `coasys-spaces`, which
 share `nightly-llm`. The jobs: `llm-e2e`,
 `integration-tests-sfu`, `integration-tests-sfu-browsers` (see below),

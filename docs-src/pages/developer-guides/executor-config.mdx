@@ -231,7 +231,8 @@ chooses. A value that is not an origin (a path, a query, no host) stops the
 start with an error that names `public_origins`.
 
 `user.sessionChallenge` counts open challenges by the address the caller
-connects from: at most 100 per address. The executor does not read forwarding
+connects from: at most 100 per address. An IPv6 address counts by its /64
+prefix, so all addresses in one /64 share that budget. The executor does not read forwarding
 headers for this. Behind a reverse proxy every caller connects from the proxy,
 so all of them share the proxy's budget. Callers without connect info share one
 budget too. Rate-limit `user.sessionChallenge` at the proxy. A key session's

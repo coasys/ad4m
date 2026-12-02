@@ -382,6 +382,7 @@ pub(crate) mod tests {
                 audiences: Default::default(),
                 connect: Default::default(),
                 store_keys_source: crate::identity::StoreSource::Config,
+                main_identity: Default::default(),
             });
             db(|db| db.set_agent_identity(&agent_did, &log.scid(), now())).unwrap();
             Bound {

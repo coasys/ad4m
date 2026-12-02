@@ -1863,7 +1863,8 @@ struct Opened(InboxPayload);
 impl Drop for Opened {
     fn drop(&mut self) {
         match &mut self.0.body {
-            InboxBody::Master { secret, .. } => secret.zeroize(),
+            // A `MasterSecret` wipes itself when it drops.
+            InboxBody::Master { .. } => {}
             InboxBody::OfferTicket(ticket) => ticket.s.zeroize(),
         }
     }

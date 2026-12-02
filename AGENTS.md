@@ -18,7 +18,7 @@ before you work there.
 | `ad4m-identity-client/` | The master-key side of `did:scid:coasys:1` for apps: `Vault` (`MemoryVault` behind `test-vault`), `MasterSigner`, `ViaExecutor` (the executor's `identity.*` calls over any `ExecutorRpc`; feature `ws` for `ad4m-client`), flows `create`, `link`, `revoke`, `rotate`, `restore` (from the 12 words), master-key custody and the request box. Builds for wasm32. See `ad4m-identity-client/AGENTS.md` | Rust |
 | `ad4m-keyring/` | Symmetric keys for data at rest and room keys: `SecretKey` (zeroed before it is freed), `VersionedKey` (versions only grow, old ones readable until retired), `wrap`/`unwrap` under another key with a `WrapContext` as associated data (XChaCha20-Poly1305, random nonce), `hkdf_subkey`, and the room-key X25519 seal, byte for byte the server link language's `sealToDid` (shared vectors in `vectors/room-key-seal.json`). No executor dependency; builds for wasm32. See `ad4m-keyring/AGENTS.md` | Rust |
 | `identity-store/` | The shared store of key logs: `identity-store` binary (axum, SQLite on `ad4m-hash-chain`'s `SqliteChainStore`), signed heads, the key index, signed requests, agent records, offers and claims (an `add` spends a claim: the claim check), the device inbox, the private details record and the request box (ciphertext only). Its log and head reads are the public did:scid host profile (any origin, cached). Reached by executors only through the agent language. See `identity-store/AGENTS.md` | Rust |
-| `core/` | TypeScript SDK (`@coasys/ad4m`): `Ad4mClient`, types, model/SHACL decorators, generated RPC contracts (`src/generated/api/RpcMethods.ts`) | TS |
+| `core/` | TypeScript SDK (`@coasys/ad4m`): `Ad4mClient`, types, model/SHACL decorators, generated RPC contracts (`src/generated/api/RpcMethods.ts`). Its client data mirror: `core/src/mirror/AGENTS.md` | TS |
 | `connect-lib/` | `@coasys/connect`: the app's side of Coasys Connect on the web. `getAd4mConnect` opens the Connect frame on the auth domain, checks its answer (origin, `state`), redeems the one-time code with a PKCE verifier (`user.redeemCode`), keeps the token in memory, renews through the frame. Replaces `@coasys/ad4m-connect`. See `connect-lib/AGENTS.md` | TS |
 | `identity-wasm/` | `@coasys/identity-wasm`: `ad4m-identity-core`'s `wasm` exports built for `web` (ES module, `init()`, types) for the Connect frame: key log replay, the new device's link steps, the private record, the bytes to sign. It never holds an Ed25519 key. Build: `pnpm --filter @coasys/identity-wasm build` (needs the locked wasm-bindgen CLI). See `identity-wasm/AGENTS.md` | Rust/TS |
 | `bootstrap-languages/` | The system Languages (agent, perspective-diff-sync, etc.) bundled into the executor. See `bootstrap-languages/AGENTS.md` | TS/Rust |
@@ -30,7 +30,7 @@ before you work there.
 | `tests/js/` | Integration test suites run against a built `ad4m-executor` binary. See `tests/js/AGENTS.md` | TS |
 | `test-runner/` | Language test harness | TS |
 | `docs-src/` | Docs site sources + language interface specs (`language-interface-spec.md`, `host-contract.md`) | MD |
-| `mental-models/` | The mental models of this code base: a tree of short pages, one concept each. See `mental-models/README.md` | MD |
+| `mental-models/` | The mental models of this code base: a tree of short pages, one concept each, from ADAM down to links into the code. See `mental-models/README.md` | MD |
 | `planning/` | Dated design + refactoring specs. Current: `rust-executor-refactoring-spec-2026-09-04.md` | MD |
 
 There is no `executor/` package any more: ignore references to it in older docs.
@@ -136,7 +136,9 @@ There is no `executor/` package any more: ignore references to it in older docs.
   rules of `core/src/neighbourhood/` it pins: `tests/js/helpers/sfu/AGENTS.md`
 - CI, nightly `nightly-llm-e2e`, runner failures, K2 bootstrap-srv install: `.circleci/AGENTS.md`
 - Nightly performance history: `scripts/perf/AGENTS.md`
+- The SDK's client data mirror (entries, keyed caches, live queries, reconnect rules): `core/src/mirror/AGENTS.md`
 - Lib-test prerequisites, `CARGO_TARGET_DIR`: `rust-executor/AGENTS.md`
+- Runner disk check, the nightly trigger, `text file busy`: `.circleci/AGENTS.md`
 - Holochain DHT, `GetStrategy`, K2 spaces: `rust-executor/src/holochain_service/AGENTS.md`
 - `@coasys/ad4m-ldk` path in `esbuild.ts`: `bootstrap-languages/AGENTS.md`
 - Link languages (`link-server/`, `bootstrap-languages/server-link-language/`): their own `AGENTS.md`
