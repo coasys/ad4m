@@ -1257,12 +1257,15 @@ impl RecheckAttempts {
     }
 }
 
-/// Revokes `grants`, ended on a verdict of `key` (or its outage-grace expiry).
-/// Returns how many were active.
-fn end_on_verdict(grants: Vec<Arc<LiveGrant>>, key: &str) -> usize {
-    let active = grants.iter().filter(|g| !g.is_ended()).count();
-    match Grants::global().revoke(&grants) {
-        Ok(()) => {
+/// Ends the grants of `grants` that `ends` selects, ended on a verdict of `key` (or its
+/// outage-grace expiry). Returns how many were active.
+fn end_on_verdict(
+    grants: &[Arc<LiveGrant>],
+    key: &str,
+    ends: impl Fn(&LiveGrant) -> bool,
+) -> usize {
+    match Grants::global().end_if(grants, ends) {
+        Ok(active) => {
             log::info!("identity: ended {active} key session(s) of did:key:{key} on the re-check");
             active
         }
@@ -1416,7 +1419,7 @@ pub async fn recheck_key_grants(
                         // `role_for` asked at the mint.
                         if !agent_speaks(service, &grant, &scid).await {
                             let grant = pending.left.remove(i);
-                            ended += end_on_verdict(vec![grant], &key);
+                            ended += end_on_verdict(&[grant], &key, |_| true);
                         } else {
                             i += 1;
                         }
@@ -1438,52 +1441,46 @@ pub async fn recheck_key_grants(
         // A read that did not answer in [`KEY_READ_TIMEOUT`], or that the pass did not
         // reach within it, counts as the outage it is: the grant's own last check
         // decides, bounded by [`STORE_OUTAGE_GRACE`].
-        let to_end: Vec<Arc<LiveGrant>> =
-            match service.resolver.cached_session_key(&scid, &key).await {
-                // A cached negative verdict is as definitive as a read's: every grant of
-                // the key ends, not only the ones this pass listed.
-                Ok(cached) if !cached.admits() => {
-                    ended += end_key_on_verdict(&scid, &key);
-                    continue;
-                }
-                Err(SessionKeyError::NotListed) => {
-                    ended += end_key_on_verdict(&scid, &key);
-                    continue;
-                }
-                // The cached verdict first: a revocation it already holds ends the
-                // grant now, as does a trusted log that does not list the key at
-                // all (a reset or repair moved the cache onto a branch without
-                // it) — the `NotListed` verdict the live read and `agent_speaks`
-                // end grants on too. A valid one is no fresh check — the outage
-                // grace still runs from the grant's own last check, for a key the
-                // log lists whose read only failed. A cache that cannot judge —
-                // unreadable, or holding no log of the identity at all — is no
-                // verdict either: the same grace holds it.
-                Ok(_) | Err(SessionKeyError::StoreUnavailable) => {
-                    let mut judged = Vec::with_capacity(grants.len());
-                    for g in grants {
-                        let speaks = agent_speaks(service, &g, &scid).await;
-                        judged.push((g, speaks));
+        match service.resolver.cached_session_key(&scid, &key).await {
+            // A cached negative verdict is as definitive as a read's: every grant of
+            // the key ends, not only the ones this pass listed.
+            Ok(cached) if !cached.admits() => {
+                ended += end_key_on_verdict(&scid, &key);
+                continue;
+            }
+            Err(SessionKeyError::NotListed) => {
+                ended += end_key_on_verdict(&scid, &key);
+                continue;
+            }
+            // The cached verdict first: a revocation it already holds ends the
+            // grant now, as does a trusted log that does not list the key at
+            // all (a reset or repair moved the cache onto a branch without
+            // it) — the `NotListed` verdict the live read and `agent_speaks`
+            // end grants on too. A valid one is no fresh check — the outage
+            // grace still runs from the grant's own last check, for a key the
+            // log lists whose read only failed. A cache that cannot judge —
+            // unreadable, or holding no log of the identity at all — is no
+            // verdict either: the same grace holds it.
+            Ok(_) | Err(SessionKeyError::StoreUnavailable) => {
+                let mut silent = Vec::new();
+                for g in &grants {
+                    if !agent_speaks(service, g, &scid).await {
+                        silent.push(g.id.clone());
                     }
-                    // The grace is judged after the last wait, on each grant's check as it
-                    // stands then and with no wait before the end: a renewal that checked
-                    // the key during the waits keeps its grant, and a grace that ran out
-                    // during them ends it.
-                    let decided = now.saturating_add(started.elapsed().as_secs());
-                    judged
-                        .into_iter()
-                        .filter(|(g, speaks)| {
-                            !speaks
-                                || g.key.as_ref().is_some_and(|b| {
-                                    decided.saturating_sub(b.checked_at()) >= STORE_OUTAGE_GRACE
-                                })
-                        })
-                        .map(|(g, _)| g)
-                        .collect()
                 }
-            };
-        if !to_end.is_empty() {
-            ended += end_on_verdict(to_end, &key);
+                // The grace is judged after the last wait, on each grant's check as it
+                // stands then, and in the same step as the end (`Grants::end_if`): a
+                // renewal that checked the key during the waits keeps its grant, a
+                // grace that ran out during them ends it, and a renewal racing the
+                // end is refused.
+                let decided = now.saturating_add(started.elapsed().as_secs());
+                ended += end_on_verdict(&grants, &key, |g| {
+                    silent.contains(&g.id)
+                        || g.key.as_ref().is_some_and(|b| {
+                            decided.saturating_sub(b.checked_at()) >= STORE_OUTAGE_GRACE
+                        })
+                });
+            }
         }
     }
     ended
@@ -4988,6 +4985,43 @@ mod tests {
         release.notify_one();
         recheck.await.unwrap();
         assert!(!grant.is_ended(), "a live renewal had checked the key");
+        end_leftover_key_grants();
+        no_operator();
+    }
+
+    // A renewal on another thread between the grace decision and the end must not leave a
+    // renewed token for an ended grant: the decision and the end hold the lock the renewal
+    // publishes under, so the renewal is refused or the decision sees it.
+    #[tokio::test(start_paused = true)]
+    async fn a_renewal_racing_the_outage_end_is_refused_not_published_on_an_ended_grant() {
+        let mut world = world(242).await;
+        world.operate();
+        let (_bound, grant, entered, release) =
+            grant_the_fallback_waits_on(&mut world, now() - STORE_OUTAGE_GRACE - 10).await;
+        let renewal = Arc::new(std::sync::Mutex::new(None));
+        *grants::BEFORE_GRANT_END.lock().unwrap() = Some(Box::new({
+            let (grant, renewal) = (grant.clone(), renewal.clone());
+            move || {
+                let id = grant.id.clone();
+                let result =
+                    std::thread::spawn(move || Grants::global().renew(&id, now() + 7200, 1, now()))
+                        .join()
+                        .unwrap();
+                *renewal.lock().unwrap() = Some(result.map(|_| ()));
+            }
+        }));
+        let service = Arc::new(world.service);
+        let recheck = tokio::spawn(async move {
+            recheck_key_grants(&service, now(), &RecheckAttempts::default()).await
+        });
+        entered_store(&entered).await;
+        release.notify_one();
+        recheck.await.unwrap();
+        let renewal = renewal.lock().unwrap().take().expect("the hook ran");
+        assert!(
+            renewal.is_err() && grant.is_ended(),
+            "a renewal that raced the end was published on an ended grant: {renewal:?}"
+        );
         end_leftover_key_grants();
         no_operator();
     }

@@ -448,6 +448,11 @@ const PENDING_DELETE: &str = "delete";
 #[cfg(test)]
 pub(crate) static BEFORE_KEY_SELECTION: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
 
+/// Test seam: runs once in [`Grants::end_pending`], before the grants end, so a test can run
+/// a renewal at that point.
+#[cfg(test)]
+pub(crate) static BEFORE_GRANT_END: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
 /// The executor's grants in memory, by token id. Ended grants stay until a restart (or their
 /// expiry), so the app list shows them as revoked.
 #[derive(Default)]
@@ -566,6 +571,10 @@ impl Grants {
     /// `Store` when the grant's own write did not land; the op is then owed, noted
     /// and retried.
     fn end_pending(&self, grants: &[Arc<LiveGrant>], op: PendingWrite) -> Result<(), GrantError> {
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_GRANT_END.lock().unwrap().take() {
+            hook();
+        }
         // (i) the grants end in memory before any persistence attempt or retry:
         // their tokens stop and their sockets close at once, whatever the store does.
         for grant in grants {
@@ -694,6 +703,27 @@ impl Grants {
         self.revoke(&grants).map(|_| active)
     }
 
+    /// Ends the grants of `grants` that `ends` selects, then writes their end as `revoke`
+    /// does. `ends` is judged, and the grants cancelled, under the lock [`Grants::renew`]
+    /// publishes under: a renewal never publishes a token for a grant this ended on the
+    /// check the renewal replaced. Returns how many were active.
+    pub fn end_if(
+        &self,
+        grants: &[Arc<LiveGrant>],
+        ends: impl Fn(&LiveGrant) -> bool,
+    ) -> Result<usize, GrantError> {
+        let ended = {
+            let _live = write(&self.live);
+            let chosen: Vec<Arc<LiveGrant>> = grants.iter().filter(|g| ends(g)).cloned().collect();
+            let active = chosen.iter().filter(|g| !g.is_ended()).count();
+            for grant in &chosen {
+                grant.ended.cancel();
+            }
+            (chosen, active)
+        };
+        self.persist_ended(ended)
+    }
+
     /// The active, unexpired grants bound to a device key: what the re-check of keys reads.
     pub fn key_bound(&self) -> Vec<Arc<LiveGrant>> {
         read(&self.live)
@@ -721,6 +751,10 @@ impl Grants {
             .map_err(|e| GrantError::Store(e.to_string()))?;
         // A grant that ended between the lookup and the write takes no rows: its token is
         // gone, so answering it renewed would hand out one that cannot work.
+        // The end check and the publish run under the lock `end_if` decides and ends under:
+        // a grant ended on its old check is refused here, and a renewal published first is
+        // seen by that decision.
+        let _live = write(&self.live);
         if changed == 0 || grant.is_ended() {
             return Err(GrantError::NotFound);
         }
@@ -826,7 +860,7 @@ impl Grants {
     }
 
     /// One pending op: the note, the write, the note's clear. A failed clear queues the op
-    /// again, since an overlapping pass may have unqueued it already.
+    /// again, since an overlapping pass may have unqueued it already, and starts the retry.
     fn drive_one(&self, id: &str, op: PendingWrite) -> Result<(), String> {
         let db = crate::db_backend::db_backend();
         if let Err(e) = db.note_pending_grant_writes(&[id.to_string()], op.name()) {
@@ -850,6 +884,8 @@ impl Grants {
             Err(e) => {
                 log::error!("grants: clearing the pending write of {id} failed: {e}");
                 self.mark_pending(std::iter::once((id.to_string(), op)));
+                // The retry loop may have ended on the queue this op left.
+                self.kick_if_pending();
             }
         }
         Ok(())
@@ -1677,6 +1713,42 @@ mod tests {
         grants.retry_pending();
         assert!(grants.pending_is_empty());
         assert!(db.pending_grant_writes().unwrap().is_empty());
+    }
+
+    /// A failed clear queues the op again while no retry loop runs (another pass emptied
+    /// the queue and the loop ended): the requeue starts a loop, so the note does not wait
+    /// for the next grants call.
+    #[tokio::test]
+    async fn a_failed_note_clear_schedules_a_retry() {
+        let _seam = crate::test_utils::OPERATOR_RECORD.lock().await;
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
+        crate::test_utils::ensure_test_db();
+        let grants = Grants::global();
+        let grant = grants
+            .insert(LiveGrant::new(
+                TokenId(uuid::Uuid::new_v4().to_string()),
+                "req".into(),
+                AgentContext::main_agent(),
+                String::new(),
+                auth("gone", vec![]),
+                now() + 3600,
+                now(),
+            ))
+            .unwrap();
+        grants.retry_pending();
+        // No loop runs; an earlier test's loop died with its runtime.
+        grants.retry_scheduled.store(false, Ordering::SeqCst);
+        crate::db::grants::FAIL_NEXT_GRANT_CLEAR.store(true, Ordering::SeqCst);
+        grants.drive_one(&grant.id.0, PendingWrite::Revoke).unwrap();
+        assert!(!grants.pending_is_empty(), "the op is queued again");
+        assert!(
+            grants.retry_scheduled.load(Ordering::SeqCst),
+            "the requeue started a retry loop"
+        );
+        grants.retry_pending();
+        assert!(grants.pending_is_empty());
+        grants.retry_scheduled.store(false, Ordering::SeqCst);
     }
 
     /// The retry writes the durable note again too: when the note insert and the grant's
