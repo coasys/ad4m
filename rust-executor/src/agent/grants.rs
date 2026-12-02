@@ -612,7 +612,7 @@ impl Grants {
             if let Some(hook) = BEFORE_KEY_SELECTION.lock().unwrap().take() {
                 hook();
             }
-            self.end_unexpired_where(|g| {
+            self.end_where(|g| {
                 g.key
                     .as_ref()
                     .is_some_and(|k| k.scid == scid && k.key == key)
@@ -631,7 +631,7 @@ impl Grants {
         before: Option<u64>,
     ) -> Result<usize, GrantError> {
         let ended = PendingRequests::global().drop_identity(scid, keep, before, || {
-            self.end_unexpired_where(|g| {
+            self.end_where(|g| {
                 g.key.as_ref().is_some_and(|k| k.scid == scid)
                     && Some(&g.id) != keep
                     && before.is_none_or(|before| g.created_at < before)
@@ -649,7 +649,7 @@ impl Grants {
         before: Option<u64>,
     ) -> Result<usize, GrantError> {
         let ended = PendingRequests::global().drop_agent(agent, keep, before, || {
-            self.end_unexpired_where(|g| {
+            self.end_where(|g| {
                 g.agent == *agent
                     && g.role == GrantRole::Agent
                     && Some(&g.id) != keep
@@ -659,29 +659,30 @@ impl Grants {
         self.persist_ended(ended)
     }
 
-    /// Selects the unexpired grants that `matches`, ended ones included (a failed write left
-    /// them active in the database), and ends them in memory. Returns them with how many
-    /// were active. No store write: the callers run this under the pending-request lock
+    /// Selects the grants that `matches`, ended and expired ones included (a failed write left
+    /// an ended one active in the database; a renewal may have written a later expiry it has
+    /// not published yet), and ends them in memory. Returns them with how many were active.
+    /// No store write: the callers run this under the pending-request lock
     /// ([`PendingRequests::drop_key`]), so a redemption cannot publish a grant between the
     /// selection and the end.
-    fn end_unexpired_where(
-        &self,
-        matches: impl Fn(&LiveGrant) -> bool,
-    ) -> (Vec<Arc<LiveGrant>>, usize) {
+    fn end_where(&self, matches: impl Fn(&LiveGrant) -> bool) -> (Vec<Arc<LiveGrant>>, usize) {
         let now = now();
         let grants: Vec<Arc<LiveGrant>> = read(&self.live)
             .values()
-            .filter(|g| !g.is_expired_at(now) && matches(g))
+            .filter(|g| matches(g))
             .cloned()
             .collect();
-        let active = grants.iter().filter(|g| !g.is_ended()).count();
+        let active = grants
+            .iter()
+            .filter(|g| !g.is_ended() && !g.is_expired_at(now))
+            .count();
         for grant in &grants {
             grant.ended.cancel();
         }
         (grants, active)
     }
 
-    /// Writes the end of the grants [`Grants::end_unexpired_where`] selected. Returns how
+    /// Writes the end of the grants [`Grants::end_where`] selected. Returns how
     /// many were active.
     fn persist_ended(
         &self,
@@ -1350,6 +1351,40 @@ mod tests {
         crate::db_backend::db_backend()
             .revoke_grants(std::slice::from_ref(&grant.id.0))
             .unwrap();
+        assert_eq!(
+            Grants::global()
+                .renew(&grant.id, now() + 7200, 1, now())
+                .unwrap_err(),
+            GrantError::NotFound
+        );
+    }
+
+    // A renewal writes the later expiry before it publishes it. A key revocation that runs
+    // between the two, after the old expiry passed, must still end the grant: else the
+    // renewal publishes the later expiry and the token acts again after the revocation.
+    #[test]
+    fn a_key_revocation_ends_a_grant_whose_renewal_is_not_yet_published() {
+        let _seam = setup();
+        let scid = format!("did:scid:coasys:1:Qm{}", uuid::Uuid::new_v4().simple());
+        let (_, grant) = mint_key_grant(
+            KeyGrant::Agent {
+                agent: AgentContext::main_agent(),
+                caps: vec![],
+            },
+            auth("renew-revoke", vec![]),
+            KeyBinding::new(scid.clone(), "z6MkRenew".into(), "d2".into(), 1, now()),
+            3600,
+        )
+        .unwrap();
+        // The old expiry has passed in memory; the renewal's row write has landed.
+        grant
+            .expires_at
+            .store(now() - TOKEN_EXPIRY_LEEWAY_SECONDS - 10, Ordering::SeqCst);
+        crate::db_backend::db_backend()
+            .renew_grant(&grant.id.0, now() + 7200, 1, now())
+            .unwrap();
+        Grants::global().revoke_key(&scid, "z6MkRenew").unwrap();
+        assert!(grant.is_ended(), "the revocation ends it");
         assert_eq!(
             Grants::global()
                 .renew(&grant.id, now() + 7200, 1, now())

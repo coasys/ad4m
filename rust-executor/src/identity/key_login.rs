@@ -443,10 +443,10 @@ fn check_audience(
 pub fn normalise_origin(origin: &str) -> Result<String, String> {
     let not = |why: &str| format!("{origin} is not an http(s) origin: {why}");
     let trimmed = origin.trim();
-    // The parser drops `.` and `..` before `path()` is read, so a path is refused
-    // on the supplied text.
+    // The parser drops `.` and `..`, so a path, a query or a fragment is refused on the
+    // supplied text.
     if supplied_origin_has_path(trimmed) {
-        return Err(not("it has a path, a query or a fragment"));
+        return Err(not("it is not scheme://host[:port]"));
     }
     let mut url = url::Url::parse(trimmed).map_err(|e| not(&e.to_string()))?;
     let scheme = match url.scheme() {
@@ -460,38 +460,21 @@ pub fn normalise_origin(origin: &str) -> Result<String, String> {
     if !url.username().is_empty() || url.password().is_some() {
         return Err(not("it carries credentials"));
     }
-    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
-        return Err(not("it has a path, a query or a fragment"));
-    }
     // A default port of the old scheme is already gone; `ws` and `http` share theirs.
     url.set_scheme(scheme)
         .map_err(|_| not("the scheme cannot change"))?;
     Ok(url.origin().ascii_serialization())
 }
 
-/// `true` when the supplied `origin` has a path, query or fragment beyond an
-/// optional trailing `/`. An IPv6 host is the `[...]` part.
+/// `true` unless the supplied `origin` is `scheme://authority` with at most a trailing `/`.
+/// The parser also takes a special scheme without `//` and `\` as a separator, and drops dot
+/// segments, so only the supplied text shows a path.
 fn supplied_origin_has_path(origin: &str) -> bool {
     let Some((_, rest)) = origin.split_once("://") else {
-        return false;
-    };
-    let after_host = if let Some(rest) = rest.strip_prefix('[') {
-        match rest.split_once(']') {
-            Some((_, after)) => after,
-            None => return false,
-        }
-    } else {
-        rest
-    };
-    if after_host.contains('?') || after_host.contains('#') {
         return true;
-    }
-    let path = if let Some(stripped) = after_host.strip_prefix(':') {
-        stripped.find('/').map(|i| &stripped[i..]).unwrap_or("")
-    } else {
-        after_host.find('/').map(|i| &after_host[i..]).unwrap_or("")
     };
-    !(path.is_empty() || path == "/")
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    authority.contains(['/', '\\', '?', '#'])
 }
 
 /// Whether the normalised origin `origin` names this machine: `localhost` (or a name under
@@ -3189,6 +3172,10 @@ mod tests {
             "https://ad4m.example.org/api/v1/ws",
             "https://ad4m.example.org/settings/..",
             "https://ad4m.example.org/.",
+            // The parser takes a special scheme without `//` and `\` as a separator.
+            "https:ad4m.example.org/settings/..",
+            "https://ad4m.example.org\\settings\\..",
+            "https://ad4m.example.org\\",
             "https://ad4m.example.org?x=1",
             "https://user:pw@ad4m.example.org",
             "",
