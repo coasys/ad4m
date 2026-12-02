@@ -203,6 +203,9 @@ struct TestExecutor {
     /// `identity.record` answers this stored record instead of the store's (a store that
     /// serves back an older version).
     serve_record: RefCell<Option<Value>>,
+    /// `identity.log` answers only this many events (a stale copy: a valid prefix of the log),
+    /// while the store's key index answers as it stands.
+    serve_log_prefix: Cell<Option<usize>>,
     /// The next `identity.recordPut` answers a stale version, as when another writer was first.
     stale_record_put: Cell<bool>,
     /// `identity.recordPut` calls that reached the store.
@@ -233,6 +236,7 @@ impl TestExecutor {
             refuse_record_put: Cell::new(false),
             refuse_record_puts: Cell::new(0),
             serve_record: RefCell::new(None),
+            serve_log_prefix: Cell::new(None),
             stale_record_put: Cell::new(false),
             record_puts: Cell::new(0),
             tamper_claim: Cell::new(None),
@@ -571,7 +575,10 @@ impl TestExecutor {
             "identity.log" => {
                 let did = p["did"].as_str().unwrap();
                 let scid = ad4m_identity_core::scid_of(did).unwrap();
-                let page = self.log(scid).await?;
+                let mut page = self.log(scid).await?;
+                if let Some(len) = self.serve_log_prefix.get() {
+                    page["events"].as_array_mut().unwrap().truncate(len);
+                }
                 Ok(json!({
                     "did": did, "events": page["events"], "head": page["head"], "fork": null,
                 }))
@@ -4286,6 +4293,61 @@ fn since_after_writes() -> u64 {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+}
+
+/// A store serves a valid prefix of the log, ending two rotations back, to a computer that has
+/// no memory of it. The key index still lists the next master, so no second rotation is signed
+/// at the taken position: not by a restore, and not by a rotation from the words.
+#[tokio::test]
+async fn a_restore_refuses_a_log_that_ends_before_a_master_the_key_index_lists() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let new = custody(&store, 4);
+    let vault = MemoryVault::new();
+    let new_vault = MemoryVault::new();
+    let did = create(&a, &vault, 66).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    let words = words::from_entropy(&[66; 16]);
+    for _ in 0..2 {
+        rotate(&a, &vault, &did, &words, &[], &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+    }
+    let log = a.events(&did).await.unwrap();
+    let publishes = a.fake().publishes.get();
+
+    new.fake().serve_log_prefix.set(Some(1));
+    let mut flow = RestoreFlow::start(&new, &new_vault, words.phrase(), &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    let lock_out = ["d1".to_string()];
+    let refused = flow
+        .finish(&lock_out, None, entry("New laptop", DeviceKind::DesktopApp))
+        .await;
+    assert!(
+        matches!(refused, Err(ClientError::LogBehind { index: 1 })),
+        "{refused:?}"
+    );
+    assert_eq!(new.fake().publishes.get(), 0, "nothing signed was sent");
+    assert_eq!(new_vault.staged_index(&scid).unwrap(), None);
+
+    a.fake().serve_log_prefix.set(Some(1));
+    let refused = rotate(&a, &vault, &did, &words, &[], &SystemClock, &OsRandom).await;
+    assert!(
+        matches!(refused, Err(ClientError::LogBehind { index: 1 })),
+        "{refused:?}"
+    );
+    assert_eq!(a.fake().publishes.get(), publishes);
+    a.fake().serve_log_prefix.set(None);
+    assert_eq!(a.events(&did).await.unwrap(), log);
+
+    // The same flow goes through once the whole log is served.
+    new.fake().serve_log_prefix.set(None);
+    let restored = flow
+        .finish(&lock_out, None, entry("New laptop", DeviceKind::DesktopApp))
+        .await
+        .unwrap();
+    assert_eq!(restored.index, 3);
 }
 
 /// The lock-out's `since` covers a record the locked-out device wrote: the lock-out and the

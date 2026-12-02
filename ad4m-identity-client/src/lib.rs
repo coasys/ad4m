@@ -201,6 +201,11 @@ pub enum ClientError {
     /// head).
     #[error("the log kept changing under the rotation; try again")]
     LogBusy,
+    /// Nothing signed: the log read ends before master #`index`, which the store's key index
+    /// lists for the identity, so a rotation built on it would take a position the log already
+    /// holds. Try again when the whole log is served.
+    #[error("the log read is behind: the key index already lists master #{index}")]
+    LogBehind { index: u32 },
     /// This device holds the only usable copy of the master key: no other device valid at the
     /// head that the log lets keep it holds it (per the record). Removing it would leave only the 12 words.
     #[error("this device holds the only copy of the master key")]

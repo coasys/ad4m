@@ -5,6 +5,10 @@
 //! 1. The words derive master *n*+1 at `m/7133'/0'/(n+1)'`, its salt, and the commitment to
 //!    master *n*+2 the new `next` holds. *n* is the current master's index, and the words must
 //!    derive the current master ([`ClientError::NotTheseWords`] otherwise).
+//!    Before a build is signed, the store's key index is asked for master *n*+1: when it lists
+//!    that key for the identity, the log read ends before a rotation already made, and nothing
+//!    is signed ([`ClientError::LogBehind`]). A store that withholds it from the index too is
+//!    not caught here.
 //! 2. **Custody before publish**: the vault stages master *n*+1 ([`Vault::stage_master`]); a
 //!    vault that refuses leaves nothing public. The event is published through the executor. **A `409`** (another event landed on the
 //!    head first) reads the log again and builds the rotation again on the new head, at most
@@ -246,6 +250,14 @@ async fn publish_staged<R: ExecutorRpc>(
         tries += 1;
         let index = current_index(&chain, seed)? + 1;
         let signer = master_of(seed, index)?;
+        // A served prefix of the log would have this rotation signed at a position a rotation
+        // already took: a second event by the same master there is a fork. The words need no
+        // memory of the log, so the key index is asked: it lists every master a rotation named,
+        // one index after the other, so master *n*+1 shows a log any number of rotations short.
+        let listed = executor.key_owner(&signer.key()).await?;
+        if listed.is_some_and(|owner| owner.did == did) {
+            return Err(ClientError::LogBehind { index });
+        }
         let salt = bs58::encode(words::salt(seed, index)).into_string();
         let (next, _) = words::next_commitment(seed, index + 1)?;
         let state = chain.state();

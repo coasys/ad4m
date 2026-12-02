@@ -1023,6 +1023,12 @@ current master key:
   refused long ago). A rotation whose own promotion finds the key already promoted by such a
   refresh keeps it all the same. Promotion goes by master index only: the words derive the
   key at each index, and the staged key is not checked against the commitment in the log.
+- *Signs no rotation on a short log.* A rotation from the words (a restore on a new device
+  has no memory of the log) first asks the key index for the master it is about to name,
+  *n*+1. When the index already lists it for the identity, the log served ends before a
+  rotation already made: the app signs nothing, since its event would be a second one by
+  master *n* at a taken position, a fork. This catches a stale log, not a host that
+  withholds the rotation from its key index too.
 - *Finishes a restore without the words again.* A restore whose rotation landed but whose
   enrolment (the vault's promotion, the link of this device) failed reports the rotation as
   standing with the failure; the restore finishes from the master key it already holds, without a second
