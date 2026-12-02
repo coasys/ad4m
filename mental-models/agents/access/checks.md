@@ -18,6 +18,7 @@ An **access check** applies a session's grant to one call: a capability check pl
 | `CapAnyPointer(cap)` | none, but `cap` needs to match on one pointer only; the handler narrows its answer to the pointers the session may read (`perspective.all`) |
 | `Executor(cap)` | the operator or a grant on the main agent, else 403 (calls on the executor itself) |
 | `UserOrOperator(cap)` | the operator or a session on a managed agent; a grant on the main agent gets 403 (`identity.cosignIncept`, `identity.publish`) |
+| `UserLoginOrOperator(cap)` | the operator or a managed agent's login session; every other grant gets 403 (`identity.unlinkSelf`) |
 | `Owns { cap, id, owner }` | the resource that `id` names exists and the session's agent owns it (`guards::owns`), else 404; the operator reaches all |
 
 `Owner` kinds: `Perspective` (its `owners`; none: the main agent), `Task` (`tasks.agent_did`; none: the main agent), `Grant` (`agent.revokeToken`, `agent.removeApp`), `Request` (a pending capability request, `agent.permitCapability`), `AiSession` (its `owner_did`; none: the main agent). A method flagged `.or_null()` (`perspective.get`, `perspective.snapshot`) answers `null` in place of 404.
