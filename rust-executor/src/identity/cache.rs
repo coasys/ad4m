@@ -572,7 +572,50 @@ struct Gate {
     begun: AtomicU64,
     /// The number (counted in `begun`) of the last fetch that succeeded.
     succeeded: AtomicU64,
+    /// When (Unix seconds) that fetch's store read succeeded: the time a reuse of its result
+    /// counts as read, not the time the reuser got the chains lock.
+    succeeded_at: AtomicU64,
 }
+
+/// A caller's hold on one identity's fetch gate ([`KelCache::fetching`]). Its
+/// drop — the fetch answered, or the caller's future was cancelled — removes
+/// the map's entry, but only while the map still holds this very handle and no
+/// other caller does ([`Arc::strong_count`] `== 2`: the map's and the handle the
+/// drop took out of this guard): a stale generation's drop removes no newer
+/// caller's entry. The drop takes the handle before it counts and lets it go
+/// while the map's mutex is still held, so two guards dropped at once can never
+/// both count their own holds: the second one's check sees the first one's
+/// handle already gone.
+struct FetchGate<'a> {
+    fetching: &'a StdMutex<HashMap<String, Arc<Gate>>>,
+    scid: String,
+    gate: Option<Arc<Gate>>,
+}
+
+impl Drop for FetchGate<'_> {
+    fn drop(&mut self) {
+        let mut fetching = self
+            .fetching
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(gate) = self.gate.take() else {
+            return;
+        };
+        if fetching
+            .get(&self.scid)
+            .is_some_and(|held| Arc::ptr_eq(held, &gate))
+            && Arc::strong_count(&gate) == 2
+        {
+            fetching.remove(&self.scid);
+        }
+    }
+}
+
+/// Test seam: [`KelCache::fetch`] stores the time of the store's answer in `at` and notifies
+/// right after it takes that time, for the log `id`.
+#[cfg(test)]
+static ANSWERED_AT: StdMutex<Option<(String, Arc<AtomicU64>, Arc<tokio::sync::Notify>)>> =
+    StdMutex::new(None);
 
 /// The verified key logs, by SCID.
 pub struct KelCache {
@@ -580,11 +623,21 @@ pub struct KelCache {
     /// `identity_heads`: the last signed head accepted per log.
     meta: StdMutex<Connection>,
     chains: Mutex<HashMap<String, KelChain>>,
-    /// One fetch per identity at a time, so concurrent callers share store round trips.
-    fetching: Mutex<HashMap<String, Arc<Gate>>>,
+    /// One fetch per identity at a time, so concurrent callers share store round
+    /// trips. Each caller holds the gate through a guard ([`FetchGate`]) whose
+    /// drop removes the entry once no other caller holds the handle — a refresh
+    /// cancelled mid-fetch leaves no gate a later refresh would find stale, and
+    /// the map holds exactly the identities with a fetch in flight.
+    fetching: StdMutex<HashMap<String, Arc<Gate>>>,
     /// When each log last refreshed from the configured store (unix seconds), in memory only:
-    /// after a restart every log counts as stale ([`KelCache::refreshed_within`]).
+    /// after a restart every log counts as stale ([`KelCache::refreshed_within`]). A failed
+    /// refresh notes one too, so a link's read keeps its backoff; a session admission counts
+    /// only `read_ok`.
     refreshed: StdMutex<HashMap<String, u64>>,
+    /// When the store last answered each log's read (unix seconds), in memory only: what a
+    /// session admission's freshness counts ([`KelCache::read_ok_within`]). A failed refresh
+    /// never notes one, so an outage cannot age-stamp a stale head as fresh.
+    read_ok: StdMutex<HashMap<String, u64>>,
     /// The logs the configured store answers behind the cache ([`CacheError::Behind`]), in
     /// memory only, until a refresh succeeds ([`KelCache::store_behind`]).
     behind: StdMutex<HashMap<String, StoreBehind>>,
@@ -828,8 +881,9 @@ impl KelCache {
             store,
             meta: StdMutex::new(meta),
             chains: Mutex::new(HashMap::new()),
-            fetching: Mutex::new(HashMap::new()),
+            fetching: StdMutex::new(HashMap::new()),
             refreshed: StdMutex::new(HashMap::new()),
+            read_ok: StdMutex::new(HashMap::new()),
             behind: StdMutex::new(HashMap::new()),
             store_keys,
             on_fork: None,
@@ -1141,6 +1195,10 @@ impl KelCache {
     /// to its person reads the log only up to this seq. Events past it (from a foreign `src`,
     /// or not yet under a store head) are for resolution display only.
     pub async fn trusted(&self, scid: &str) -> Result<Option<(KelChain, u64)>, CacheError> {
+        #[cfg(test)]
+        if tests::FAIL_TRUSTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(CacheError::Storage("the read was made to fail".into()));
+        }
         let Some(head) = self.accepted_head(scid)? else {
             return Ok(None);
         };
@@ -1222,6 +1280,9 @@ impl KelCache {
         chains.remove(scid);
         if let Ok(mut refreshed) = self.refreshed.lock() {
             refreshed.remove(scid);
+        }
+        if let Ok(mut read_ok) = self.read_ok.lock() {
+            read_ok.remove(scid);
         }
         self.note_behind(scid, None);
         self.key_map.forget(scid);
@@ -1467,6 +1528,25 @@ impl KelCache {
         Ok(Some(ours))
     }
 
+    /// The gate one caller's [`KelCache::refresh`] runs under: the map's entry
+    /// for `scid` or a new one, handed back in a guard whose drop removes it
+    /// once no other caller holds the handle.
+    fn fetch_gate(&self, scid: &str) -> FetchGate<'_> {
+        let mut fetching = self
+            .fetching
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let gate = fetching
+            .entry(scid.to_string())
+            .or_insert_with(|| Arc::new(Gate::default()))
+            .clone();
+        FetchGate {
+            fetching: &self.fetching,
+            scid: scid.to_string(),
+            gate: Some(gate),
+        }
+    }
+
     /// Refreshes `did`'s log from the agent language: reads the pages from the cached head on
     /// (the head's own event included, so a different event there shows as a fork) and accepts
     /// them with [`KelCache::accept`]. One fetch per identity at a time; a caller that waited
@@ -1480,46 +1560,54 @@ impl KelCache {
         did: &str,
     ) -> Result<KelChain, CacheError> {
         let scid = scid_from(did).to_string();
-        let gate = {
-            let mut fetching = self.fetching.lock().await;
-            fetching
-                .entry(scid.clone())
-                .or_insert_with(|| Arc::new(Gate::default()))
-                .clone()
-        };
+        let one_fetch = self.fetch_gate(&scid);
+        let gate = one_fetch.gate.as_ref().unwrap();
         let asked = gate.begun.load(Ordering::SeqCst);
+        // The chain and the time the store answered the read that produced it: a fetch and a
+        // reuse of it both take that time, never one taken after a wait on the chains lock.
         let result = {
             let _one_fetch = gate.one_fetch.lock().await;
             let reused = if gate.succeeded.load(Ordering::SeqCst) > asked {
-                self.chain(&scid).await.ok().flatten()
+                let at = gate.succeeded_at.load(Ordering::SeqCst);
+                self.chain(&scid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|chain| (chain, at))
             } else {
                 None
             };
             match reused {
-                Some(chain) => Ok(chain),
+                Some(found) => Ok(found),
                 None => {
                     let number = gate.begun.fetch_add(1, Ordering::SeqCst) + 1;
-                    let fetched = self.fetch(backend, &scid).await;
-                    if fetched.is_ok() {
+                    self.fetch(backend, &scid).await.map(|(chain, at)| {
+                        gate.succeeded_at.store(at, Ordering::SeqCst);
                         gate.succeeded.store(number, Ordering::SeqCst);
-                    }
-                    fetched
+                        (chain, at)
+                    })
                 }
             }
         };
-        match &result {
-            Ok(_) => {
-                self.note_refreshed(&scid, now());
+        let result = match result {
+            Ok((chain, at)) => {
+                self.note_refreshed(&scid, at);
+                self.note_read(&scid, at);
                 self.note_behind(&scid, None);
+                Ok(chain)
             }
-            Err(CacheError::Behind { store, .. }) => self.note_behind(&scid, Some(*store)),
-            Err(_) => {}
-        }
-        let mut fetching = self.fetching.lock().await;
-        // The map's handle and ours: nobody else waits on this gate.
-        if Arc::strong_count(&gate) <= 2 {
-            fetching.remove(&scid);
-        }
+            // A head the store signed below the cache's is no read of the cached head:
+            // it does not mark it fresh (no `note_read`), so a session is not admitted
+            // on a head the store has not confirmed. The cached log stays the newer one.
+            Err(e) => {
+                if let CacheError::Behind { store, .. } = &e {
+                    self.note_behind(&scid, Some(*store));
+                }
+                Err(e)
+            }
+        };
+        // `one_fetch`'s drop removes the map's entry once no other caller waits
+        // on the gate — the same cleanup a cancelled refresh's drop runs.
         result
     }
 
@@ -1539,6 +1627,41 @@ impl KelCache {
             }
             refreshed.insert(scid.to_string(), at);
         }
+    }
+
+    /// Marks `scid`'s log as answered by the store at `at`: a refresh that folded. A
+    /// head the store signed behind the cache's is no read of the cached head — it
+    /// is noted `Behind`, never here. Sessions count these, never a failed attempt.
+    pub(crate) fn note_read(&self, scid: &str, at: u64) {
+        if let Ok(mut read_ok) = self.read_ok.lock() {
+            if read_ok.len() >= REFRESHED_BOUND && !read_ok.contains_key(scid) {
+                let oldest = read_ok
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(scid, _)| scid.clone());
+                if let Some(oldest) = oldest {
+                    read_ok.remove(&oldest);
+                }
+            }
+            read_ok.insert(scid.to_string(), at);
+        }
+    }
+
+    /// Whether the store answered `scid`'s log within `window` seconds before `now` (in this
+    /// run of the executor). Session admission uses this, never
+    /// [`KelCache::refreshed_within`]: a failed refresh marks an attempt, not a read.
+    pub fn read_ok_within(&self, scid: &str, now: u64, window: u64) -> bool {
+        self.read_ok_at(scid)
+            .is_some_and(|at| now.saturating_sub(at) < window)
+    }
+
+    /// When (Unix seconds) the store last answered `scid`'s log in this run of the executor:
+    /// the time of the last successful check, which a verdict read from the cache carries.
+    pub fn read_ok_at(&self, scid: &str) -> Option<u64> {
+        self.read_ok
+            .lock()
+            .ok()
+            .and_then(|read_ok| read_ok.get(scid).copied())
     }
 
     /// Whether `scid`'s log refreshed from the configured store within `window` seconds before
@@ -1611,17 +1734,28 @@ impl KelCache {
         Ok(events)
     }
 
-    /// The pages of [`KelCache::refresh`], under the identity's gate.
+    /// The pages of [`KelCache::refresh`], under the identity's gate. Answers the chain and
+    /// the time the store answered the page whose head it accepted: taken before the waits on
+    /// the chains lock that follow, so a wait there cannot make the read look newer.
     async fn fetch(
         &self,
         backend: &dyn IdentityBackend,
         scid: &str,
-    ) -> Result<KelChain, CacheError> {
+    ) -> Result<(KelChain, u64), CacheError> {
         let did = ad4m_identity_core::did_of(scid);
         for _ in 0..MAX_PAGES {
             let cached = self.chain(scid).await?;
             let from = cached.as_ref().map_or(0, |c| c.head().seq);
-            let Some(page) = backend.log(&did, from).await? else {
+            let page = backend.log(&did, from).await?;
+            let mut answered = now();
+            #[cfg(test)]
+            if let Some((id, at, notify)) = ANSWERED_AT.lock().unwrap().as_ref() {
+                if id == scid {
+                    at.store(answered, Ordering::SeqCst);
+                    notify.notify_one();
+                }
+            }
+            let Some(page) = page else {
                 return match cached {
                     // The store answers no log of one it signed a head of: it is behind (a
                     // store restored from a backup older than the log). No event names a rival,
@@ -1650,13 +1784,15 @@ impl KelCache {
                 // recorded as a fork wherever it sits.
                 Err(CacheError::Conflict(_)) if page.head.seq < from => {
                     let events = Self::store_events_to(backend, &did, page.head.seq).await?;
+                    answered = now();
                     self.accept(scid, &page.head, &events).await?
                 }
                 other => other?,
             };
             match reached {
                 Some(head) if head.seq >= page.head.seq => {
-                    return self.chain(scid).await?.ok_or(CacheError::NotFound);
+                    let chain = self.chain(scid).await?.ok_or(CacheError::NotFound)?;
+                    return Ok((chain, answered));
                 }
                 // A page holds at most PAGE events: read on from where it ended.
                 Some(head) if head.seq > from || cached.is_none() => continue,
@@ -1895,6 +2031,9 @@ pub(crate) mod tests {
         in_memory(vec![store_key().multikey()])
     }
 
+    /// Test seam: the next `trusted` fails as a cache whose storage cannot be read.
+    pub(crate) static FAIL_TRUSTED: AtomicBool = AtomicBool::new(false);
+
     /// Takes `events` (a log from seq 0) into `cache` as the configured store would answer
     /// them: with a head signed by [`store_key`] at their last event, so that event is the log's
     /// trusted seq. The events may continue what the cache holds.
@@ -1972,6 +2111,9 @@ pub(crate) mod tests {
         pub key_owner_override: StdMutex<Option<String>>,
         /// When set, the first `log` call notifies `.0`, then waits for `.1`.
         pub pause_store: StdMutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+        /// A `log` call for one of these DIDs notifies the paired `Notify` once and never
+        /// answers: a store that stalls for that log only.
+        pub stall_for: StdMutex<HashMap<String, Arc<Notify>>>,
         /// A `log` call fails as unavailable.
         pub store_down: AtomicBool,
         /// A `key_owner` call fails as unavailable.
@@ -2000,6 +2142,7 @@ pub(crate) mod tests {
                 log_calls: AtomicUsize::new(0),
                 key_owner_override: StdMutex::new(None),
                 pause_store: StdMutex::new(None),
+                stall_for: StdMutex::new(HashMap::new()),
                 store_down: AtomicBool::new(false),
                 key_index_down: AtomicBool::new(false),
                 key_index_down_for: StdMutex::new(HashSet::new()),
@@ -2047,6 +2190,11 @@ pub(crate) mod tests {
     impl IdentityBackend for FakeStore {
         async fn log(&self, _did: &str, from: u64) -> Result<Option<LogPage>, IdentityError> {
             self.log_calls.fetch_add(1, Ordering::SeqCst);
+            let stalled = self.stall_for.lock().unwrap().get(_did).cloned();
+            if let Some(entered) = stalled {
+                entered.notify_one();
+                std::future::pending::<()>().await;
+            }
             let pause = self.pause_store.lock().unwrap().take();
             if let Some((entered, release)) = pause {
                 entered.notify_one();
@@ -2937,7 +3085,9 @@ pub(crate) mod tests {
             tokio::spawn(async move { cache.refresh(store.as_ref(), &did).await.map(|c| c.head()) })
         };
         let mut tasks = vec![refresh()];
-        entered.notified().await;
+        tokio::time::timeout(std::time::Duration::from_secs(60), entered.notified())
+            .await
+            .expect("the read reached the paused store");
         for _ in 0..19 {
             tasks.push(refresh());
         }
@@ -2945,7 +3095,7 @@ pub(crate) mod tests {
         while cache
             .fetching
             .lock()
-            .await
+            .unwrap()
             .get(&log.scid())
             .map(Arc::strong_count)
             != Some(21)
@@ -2961,7 +3111,7 @@ pub(crate) mod tests {
         assert_eq!(cache.stored_events(&log.scid(), 0).await.unwrap().len(), 1);
         assert!(cache.forks(&log.scid()).await.unwrap().is_empty());
         assert!(
-            cache.fetching.lock().await.is_empty(),
+            cache.fetching.lock().unwrap().is_empty(),
             "the last fetch drops the gate"
         );
     }
@@ -2978,7 +3128,106 @@ pub(crate) mod tests {
                 Err(CacheError::NotFound)
             ));
         }
-        assert!(cache.fetching.lock().await.is_empty());
+        assert!(cache.fetching.lock().unwrap().is_empty());
+    }
+
+    /// A refresh that reuses a fetch another caller's store read made counts the log as read
+    /// at that read's time, not at the time it got the chains lock.
+    #[tokio::test]
+    async fn a_reused_fetch_stamps_the_time_of_its_store_read() {
+        let log = TestLog::new(1);
+        let store = FakeStore::new(log.events.clone());
+        let cache = in_memory(vec![store.key.multikey()]);
+        cache.refresh(&store, &log.scid()).await.unwrap();
+        let calls = store.log_calls.load(Ordering::SeqCst);
+        let scid = scid_from(&log.scid()).to_string();
+        // A fetch that began after this caller asked succeeded at second 100.
+        let held = cache.fetch_gate(&scid);
+        let gate = held.gate.as_ref().unwrap();
+        gate.succeeded.store(1, Ordering::SeqCst);
+        gate.succeeded_at.store(100, Ordering::SeqCst);
+        cache.refresh(&store, &log.scid()).await.unwrap();
+        assert_eq!(
+            store.log_calls.load(Ordering::SeqCst),
+            calls,
+            "the result was reused, not read again"
+        );
+        assert_eq!(cache.read_ok_at(&scid), Some(100));
+    }
+
+    /// A fresh fetch whose accept waits on the chains lock after the store answered stamps the
+    /// time of the answer, not the time it got the lock: a wait there cannot make the read
+    /// look newer. The test releases the lock only after the clock passed the answer's second.
+    #[tokio::test]
+    async fn a_fetch_that_waits_for_the_chains_lock_stamps_the_stores_answer() {
+        let log = TestLog::new(1);
+        let store = Arc::new(FakeStore::new(log.events.clone()));
+        let cache = Arc::new(in_memory(vec![store.key.multikey()]));
+        let scid = scid_from(&log.scid()).to_string();
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *store.pause_store.lock().unwrap() = Some((entered.clone(), release.clone()));
+        let (answered_at, answered) = (Arc::new(AtomicU64::new(0)), Arc::new(Notify::new()));
+        *ANSWERED_AT.lock().unwrap() = Some((scid.clone(), answered_at.clone(), answered.clone()));
+        let refreshing = tokio::spawn({
+            let (cache, store, did) = (cache.clone(), store.clone(), log.scid());
+            async move { cache.refresh(store.as_ref(), &did).await }
+        });
+        entered.notified().await;
+        let held = cache.chains.lock().await;
+        release.notify_one();
+        // The fetch took the answer's time; its accept now waits on the lock.
+        answered.notified().await;
+        *ANSWERED_AT.lock().unwrap() = None;
+        let at = answered_at.load(Ordering::SeqCst);
+        while now() <= at {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(held);
+        refreshing.await.unwrap().unwrap();
+        assert_eq!(
+            cache.read_ok_at(&scid),
+            Some(at),
+            "the read is stamped when the store answered, not after the lock wait"
+        );
+    }
+
+    /// A refresh dropped mid-fetch — the caller's timeout cancelled it, as a
+    /// renewal's read bound does — leaves no gate behind: the next refresh of the
+    /// same identity reads the store again, not a stale gate, and the map holds
+    /// no entry for it once it is done.
+    #[tokio::test]
+    async fn a_refresh_dropped_mid_fetch_leaves_no_gate() {
+        let log = TestLog::new(1);
+        let store = Arc::new(FakeStore::new(log.events.clone()));
+        let cache = Arc::new(in_memory(vec![store.key.multikey()]));
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *store.pause_store.lock().unwrap() = Some((entered.clone(), release.clone()));
+        let first = tokio::spawn({
+            let (cache, store, did) = (cache.clone(), store.clone(), log.scid());
+            async move { cache.refresh(store.as_ref(), &did).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(60), entered.notified())
+            .await
+            .expect("the read reached the paused store");
+        first.abort();
+        assert!(first.await.is_err(), "the caller went away");
+        release.notify_one();
+        assert!(
+            cache.fetching.lock().unwrap().is_empty(),
+            "a dropped fetch leaves no gate in fetching"
+        );
+        let chain = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            cache.refresh(store.as_ref(), &log.scid()),
+        )
+        .await
+        .expect("a later refresh reads again")
+        .unwrap();
+        assert_eq!(chain.head(), log.chain().head());
+        assert!(
+            cache.fetching.lock().unwrap().is_empty(),
+            "the map holds no entry for it afterwards"
+        );
     }
 
     /// The trusted seq is the accepted, store-signed head's: events from `ingest` (any source)
