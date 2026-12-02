@@ -896,8 +896,10 @@ a new string ends the read of the last one.
   credential as the first line of its stdin at start, and the executor keeps it in memory
   only: never in its environment or on its command line, which other processes of the user
   can read (`/proc/<pid>/environ`), as can the admin credential, which reads host files. An
-  executor with `AD4M_CUSTODY_CREDENTIAL` or `AD4M_CUSTODY_CREDENTIAL_FILE` set refuses to start. The admin credential, an app,
-  a network listener, a device-key login and an operator without a credential are refused (403
+  executor with `AD4M_CUSTODY_CREDENTIAL` or `AD4M_CUSTODY_CREDENTIAL_FILE` set refuses to
+  start, and so does one given a custody credential shorter than 32 bytes. A network listener
+  answers the custody credential as any wrong token. The admin credential, an app,
+  a device-key login and an operator without a credential are refused (403
   `no-custody-channel`). The executor never opens a master key sealed to the custody service's
   key, so a master key a holder sends after the join is never in the executor's memory. A
   desktop linked before its log listed the custody service's key cannot open what was sealed
@@ -944,12 +946,15 @@ a new string ends the read of the last one.
   the refresh of an identity it already speaks for, bind as before.
 - The executor never opens the private record. It passes the record and request-box calls
   with a store request the caller signed with the master key, or signs one with its own key
-  (always for a post). The desktop's custody service opens the record key of its device's
+  (always for a post). These calls speak for the device, so for the main agent only the
+  operator and the custody service may make them, never an app; a managed user makes them
+  for their own agent. The desktop's custody service opens the record key of its device's
   entry of `wrapped` with its own X25519 key when the log lists that key for the device. Where
   the log lists the executor's own `enc` key (a device that may not keep the master key), the
   operator there may have the executor open the record key of its own entry of `wrapped`
-  (`identity.unwrapRecordKey`, local only). The app decrypts the record with that key after it verified the envelope's signature and the
-  recovery key's attestation against the log. That app's writes are its device's: it seals
+  (`identity.unwrapRecordKey`, local only). The app decrypts the record with that key after
+  it verified the envelope's signature and the recovery key's attestation against the log.
+  That app's writes are its device's: it seals
   the envelope naming the device key as `signer` with an empty `sig`, and the executor signs
   it with the device key before the put (it refuses an unsigned envelope naming any other
   key). A device write copies the recovery key and its attestation that still count, unchanged.

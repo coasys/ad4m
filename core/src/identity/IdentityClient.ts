@@ -254,6 +254,8 @@ export class IdentityClient {
      * in `recordPut`, `requests` and `deleteRequest`, `request` is a store request the
      * identity's master key signed (a custody service, a restoring app); without one the
      * executor signs with this agent's device key. A post is signed by the device key only.
+     * All five calls: for the main agent only the operator or the custody service, never an
+     * app (403); a managed user's session for its own agent.
      */
     async record(request?: SignedRequest): Promise<StoredRecord | null> {
         return this.#apiClient.call("identity.record", { request });
