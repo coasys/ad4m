@@ -19,7 +19,7 @@ The **request box** holds short requests between the devices of a person's ident
 
 3. The store takes a post as the canonical JSON of `{body, expires}`. A request lives at most 7 days. An identity holds at most 16 open requests, and one key at most 4. A new `send-master` replaces the older one of the same key. A revoked key's requests are deleted with its revocation.
 4. A reader checks that the named key posted the request (`verify_posted`): the signed store request covers the body, and the key is valid where it signed and at the head.
-5. `identity.requests` and `identity.deleteRequest` carry the signed request that the caller passes, else one that the agent's device key signs. The device key always signs `identity.postRequest`.
+5. `identity.requests` and `identity.deleteRequest` carry the signed request that the caller passes, else one that the agent's device key signs. The device key always signs `identity.postRequest`. On the main agent only the operator and the custody service may call these, never an app.
 
 </details>
 

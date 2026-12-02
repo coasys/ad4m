@@ -17,7 +17,7 @@ An **access check** applies a session's grant to one call: a capability check pl
 | `Cap(cap)` | none: any session that holds `cap`; the handler acts as `ctx.acts_as()` |
 | `CapAnyPointer(cap)` | none, but `cap` needs to match on one pointer only; the handler narrows its answer to the pointers the session may read (`perspective.all`) |
 | `Executor(cap)` | the operator or a grant on the main agent, else 403 (calls on the executor itself) |
-| `UserOrOperator(cap)` | the operator or a session on a managed agent; a grant on the main agent gets 403 (`identity.cosignIncept`, `identity.publish`, `identity.postRequest`, `identity.deleteRequest`) |
+| `UserOrOperator(cap)` | the operator or a session on a managed agent; a grant on the main agent gets 403 (`identity.cosignIncept`, `identity.publish`, `identity.record`, `identity.recordPut`, `identity.requests`, `identity.postRequest`, `identity.deleteRequest`) |
 | `UserLoginOrOperator(cap)` | the operator or a managed agent's login session; every other grant gets 403 (`identity.unlinkSelf`) |
 | `Owns { cap, id, owner }` | the resource that `id` names exists and the session's agent owns it (`guards::owns`), else 404; the operator reaches all |
 

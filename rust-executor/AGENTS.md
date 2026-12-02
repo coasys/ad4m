@@ -75,7 +75,8 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 - **The run contract** (`exit.rs`), for a supervisor (the desktop app, systemd, a host). Exit
   codes: 0 stopped (`runtime.quit`, SIGTERM, SIGINT, stdin closed with `--watch-stdin true`),
   75 `runtime.restart`, 78 a refused config (the CLI's resolve, the admin-credential check,
-  `--custody-channel` with multi-user mode, without a custody credential on stdin's first line,
+  `--custody-channel` with multi-user mode, without a custody credential of at least 32 bytes
+  on stdin's first line,
   or with `AD4M_CUSTODY_CREDENTIAL` set), 79 another
   executor holds
   `<app_data_path>/executor.lock`, 80 the API port does not bind; any other code is a crash.
@@ -264,7 +265,7 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   (`identity/custody.rs`): only the custody credential (a session with
   `Principal::Custody`) on a loopback listener opens it, never the admin credential,
   which an app's window may hold. The custody credential is no operator: off a loopback
-  listener `Session::open` refuses it, and it reaches only `custody::CUSTODY_METHODS`. With the
+  listener `Session::open` answers it as any wrong token, and it reaches only `custody::CUSTODY_METHODS`. With the
   channel on, `identity.inboxAck` is the custody service's alone too. The credential arrives as the first line of stdin
   (`config::read_custody_credential`, read by `ad4m-executor run` before anything else reads
   stdin; `--watch-stdin` then reads on from the same buffered `Stdin`), never from the

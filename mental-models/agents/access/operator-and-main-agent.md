@@ -22,7 +22,7 @@ Who may make which calls:
 | Calls | Allowed for |
 |---|---|
 | calls that change the executor itself (lock, unlock, trusted agents, languages): `Guard::Executor` | the operator, or an app grant on the main agent |
-| calls that act for the caller's own agent, closed to apps on the main agent (`identity.cosignIncept`, `identity.publish`, `identity.postRequest`, `identity.deleteRequest`): `Guard::UserOrOperator` | the operator, or a session on a managed agent |
+| calls that act for the caller's own agent, closed to apps on the main agent (`identity.cosignIncept`, `identity.publish`, `identity.record`, `identity.recordPut`, `identity.requests`, `identity.postRequest`, `identity.deleteRequest`): `Guard::UserOrOperator` | the operator, or a session on a managed agent |
 | multi-user mode, free access, credits, host rates, notification grants, data import, config, logs, restarts, local AI, opening links, Unyt, joining or resetting an identity, `sfu.ensureMembership`: `Guard::Operator` | the operator alone |
 | `.local_only()` methods: `agent.unlock`, `runtime.quit`, `runtime.restart`, `identity.rekey`, `identity.acceptJoin`, `identity.cancelJoin`, `identity.prepareDevice`, `identity.endPrepared`, `identity.inbox`, `identity.inboxAck`, `agent.signSessionStatement` | the operator on a loopback listener only, never from a key login |
 

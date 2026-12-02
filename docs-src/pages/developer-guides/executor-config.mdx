@@ -320,7 +320,8 @@ A supervisor (the desktop app, systemd, a host) reads the exit code:
   sealed to that key, and `identity.inboxSealed` hands it the message still
   sealed: the executor never opens a master key. The custody credential is a second
   secret, given only to the custody service. It is not an operator: on a
-  network listener it opens no session at all, and on a loopback listener it
+  network listener it opens no session at all (it is answered as any wrong
+  token), and on a loopback listener it
   reaches only the identity calls the custody service makes (no
   `runtime.setConfig`, `agent.lock` or `identity.rekey`: 403
   `not-a-custody-call`). The supervisor writes it as the
@@ -329,15 +330,17 @@ A supervisor (the desktop app, systemd, a host) reads the exit code:
   that line before anything else, keeps the value in memory only, and wipes
   it when it is dropped. Then the supervisor keeps the pipe open and writes
   nothing more (with `--watch-stdin true` the executor stops when it
-  closes; without it, closing does nothing). Generate a new credential at
-  each start.
+  closes; without it, closing does nothing). Generate a new random credential
+  of at least 32 bytes at each start (a UUID, or 32 random bytes in
+  base64url).
 
   Not the environment and not a flag: a process's environment is a file
   others can read (`/proc/<pid>/environ` on Linux; same-user processes on
   macOS too), so is its command line, and the admin credential, which an
   app's window may hold, reads host files. `AD4M_CUSTODY_CREDENTIAL` or
   `AD4M_CUSTODY_CREDENTIAL_FILE` set stops `run` with 78, as does stdin
-  ending before the line, an empty line, or the admin credential's value;
+  ending before the line, an empty line, a line shorter than 32 bytes, or the
+  admin credential's value;
   so does `--localhost false` with no TLS, because the custody credential
   opens a session on a loopback listener only (configure TLS: it keeps a
   separate cleartext loopback listener).

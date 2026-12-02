@@ -22,7 +22,7 @@ reader ◄── record and receipt ── identity store: check, keep, sign a r
 5. The recovery key derives from the 12 words. It counts only with an attestation by the current master key. A device write must keep the recovery key that counts, and carries none when none counts. Only a master write installs, replaces or drops it. After a `rotate`, it counts again when the new master key attests it.
 6. The store signs a **record receipt** with its head key: the version, the envelope hash, the log seq of the write and the store time. A reader checks the receipt, then the writer at that seq (`open_record`). So the record stays readable after its writer is revoked or the master key rotates, unless the `since` of the revocation is at or before the store time. A reader also refuses a version lower than the highest one it has read.
 7. A signed request of a device key without the bot mark, or of the current master key, reads and writes the record.
-8. `identity.record` and `identity.recordPut` pass through the agent language, with the signed request that the caller passes, else one that the agent's device key signs. The executor does not open a record.
+8. `identity.record` and `identity.recordPut` pass through the agent language, with the signed request that the caller passes, else one that the agent's device key signs. The executor does not open a record. On the main agent only the operator and the custody service may call them, never an app.
 
 </details>
 
