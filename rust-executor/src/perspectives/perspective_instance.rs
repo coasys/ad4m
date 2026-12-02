@@ -139,7 +139,9 @@ mod import_tests;
 #[path = "perspective_instance_telepresence_tests.rs"]
 mod telepresence_tests;
 
-static MAX_COMMIT_BYTES: usize = 3_000_000; //3MiB
+/// The most one commit carries, serialized: about 3 s of upload at 0.36 MB/s, so a failed
+/// commit loses little and the language's queue frees soon.
+static MAX_COMMIT_BYTES: usize = 1_000_000;
 static MAX_PENDING_DIFFS_COUNT: usize = 150;
 static MAX_PENDING_SECONDS: u64 = 3;
 static IMMEDIATE_COMMITS_COUNT: usize = 20;
@@ -1553,6 +1555,27 @@ impl PerspectiveInstance {
                 // rest. It holds this lock across its read and commit, and never
                 // waits on this loop.
                 let _sharing = self.share_links_mutex.lock().await;
+                // One queued diff above the cap goes a batch at a time: the row keeps
+                // only what is not committed yet, so a failure costs one batch and a
+                // committed batch is never sent again.
+                if let [id] = pending_ids[..] {
+                    if let Some((batch, rest)) =
+                        crate::db::split_off_commit_batch(&pending_diffs, MAX_COMMIT_BYTES)?
+                    {
+                        let links = batch.additions.len() + batch.removals.len();
+                        link_language.commit(batch).await.map_err(|e| {
+                            e.context(format!("a batch of {} links of pending diff {}", links, id))
+                        })?;
+                        crate::db_backend::db_backend().replace_pending_diff(&uuid, id, &rest)?;
+                        log::debug!(
+                            "✅ 💾 committed {} links of pending diff {}, {} left",
+                            links,
+                            id,
+                            rest.additions.len() + rest.removals.len()
+                        );
+                        return Ok(());
+                    }
+                }
                 log::debug!("💾 committing {} pending diffs...", pending_ids.len());
                 let committed_ids = match link_language.commit(pending_diffs.clone()).await {
                     // Spec §5.2 splits perspective-commit (write) from

@@ -72,6 +72,37 @@ export interface PerspectiveDiff {
   removals: LinkExpression[];
 }
 
+/**
+ * One commit's links in one ciphertext: AES-256-GCM, under room key version
+ * `key_version`, of the compressed JSON `{additions, removals}` of signed
+ * LinkExpressions. Base64. The server never opens it.
+ */
+export interface EncryptedBatch {
+  ciphertext: string;
+  nonce: string;
+  key_version: number;
+}
+
+/**
+ * A commit in the batch format: the batch, and the `link_hash` of every link
+ * it adds and removes in the clear, so the server keeps the OR-Set and the
+ * revision without opening the batch. As stored and sent on, `added` and
+ * `removed` name only the links the commit changed; a member takes from the
+ * batch only the links they name.
+ */
+export interface BatchCommit {
+  batch: EncryptedBatch;
+  added: string[];
+  removed: string[];
+}
+
+/** A commit as the diff log holds it: per-link (the format of rooms made before batches) or a batch. */
+export type CommitEntry = PerspectiveDiff | BatchCommit;
+
+export function isBatchCommit(entry: CommitEntry): entry is BatchCommit {
+  return "batch" in entry;
+}
+
 export interface OnlineAgent {
   did: string;
   status?: unknown;
@@ -79,7 +110,7 @@ export interface OnlineAgent {
 
 /** Server -> client WebSocket push messages. */
 export type ServerWsMessage =
-  | { type: "diff"; payload: PerspectiveDiff; revision: string; sequence: number }
+  | { type: "diff"; payload: CommitEntry; revision: string; sequence: number }
   | { type: "telepresence-signal"; fromDid: string; payload: unknown }
   | { type: "telepresence-broadcast"; fromDid: string; payload: unknown }
   | { type: "online-agents"; agents: OnlineAgent[] }

@@ -165,7 +165,7 @@ async function setupKeyRing(): Promise<void> {
     }
     // Links that arrived before this key are held, not lost: open them now.
     try {
-        syncModule.retryHeld();
+        await syncModule.retryHeld();
     } catch (err) {
         console.error("[server-link-language] opening held links failed:", err);
     }
@@ -301,9 +301,11 @@ const language = defineLanguage({
             invalidateToken: () => auth.invalidateSession(),
             handlers: {
                 onDiff(msg) {
-                    // A link no key opens yet is held, and the next catch-up
+                    // A batch no key opens yet is held, and the next catch-up
                     // re-reads the key ring for it.
-                    syncModule.applyInboundWireDiff(msg.payload, msg.sequence, msg.revision);
+                    syncModule.applyInboundCommit(msg.payload, msg.sequence, msg.revision).catch((err) => {
+                        console.error("[server-link-language] applying a pushed diff failed:", err);
+                    });
                 },
                 onTelepresenceSignal(msg) {
                     // Directed at us specifically — this connection is
