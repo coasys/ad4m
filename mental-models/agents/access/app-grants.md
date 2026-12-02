@@ -31,7 +31,7 @@ app (anonymous)                executor                                approver 
 2. The approver grants no more than it holds (`caps_within`). At redemption, a grant on a managed agent is capped again at that user's capabilities (`grant_caps_for`).
 3. A request waits 10 minutes for the main agent and 24 hours for a managed agent, counted again from the approval. A restart forgets it. The executor holds at most 1024 requests, and 64 per agent; past that a new request evicts an older unapproved one, or is refused when there is none to evict. An email that no user has is taken all the same: its approval request reaches nobody, and its code mints nothing.
 4. A mint that fails (locked wallet, database) leaves the request approved, and the same code redeems later.
-5. When a key-bound session approves, the app's grant is bound to the same key. The code redeems only while the approving grant is active. The app's grant ends when the key stops being valid, or at `user.endAllSessions`.
+5. When a key-bound session approves, the app's grant is bound to the same key. The code redeems only while the approving grant is active. The app's grant ends when the key stops being valid. `user.endAllSessions` ends it when the call selects it: a grant made at or after `before` stays, and `keep_current` keeps the caller's own grant.
 
 JWT claims (`Claims`), signed HS256 with the wallet's JWT signing key (`signing_key_name()`): `iss` (the signing key's DID), `aud` (app name), `iat`, `exp`, `nonce` (a UUID: the token id, which names the grant) and `sub` (a managed agent's DID; none for the main agent). The token carries no capabilities: the grant holds them.
 
