@@ -1,4 +1,5 @@
 import { Mirror } from './Mirror'
+import { OVERTAKEN_READS } from './Entry'
 
 /** A load the test answers by hand. */
 function loader<T>() {
@@ -41,7 +42,7 @@ describe('Mirror entry transitions', () => {
         entry.invalidate()
         expect(entry.getSnapshot().state).toBe('stale')
         asks[0].resolve('old')
-        await Promise.resolve()
+        await new Promise((r) => setImmediate(r))
         expect(load).toHaveBeenCalledTimes(2)
         expect(entry.getSnapshot().value).toBeUndefined()
         asks[1].resolve('new')
@@ -72,6 +73,20 @@ describe('Mirror entry transitions', () => {
         entry.push({ b: 2, a: 1 })
         expect(listener).not.toHaveBeenCalled()
         expect(entry.getSnapshot()).toBe(before)
+    })
+
+    it('an await on an entry overtaken during every read settles after OVERTAKEN_READS more reads, with the newest answer, not kept', async () => {
+        const { entry, load, asks } = setup<string>()
+        const read = entry.then()
+        for (let i = 0; i <= OVERTAKEN_READS; i++) {
+            expect(load).toHaveBeenCalledTimes(i + 1)
+            entry.invalidate()
+            asks[i].resolve(`answer ${i}`)
+            await new Promise((r) => setImmediate(r))
+        }
+        expect(await read).toBe(`answer ${OVERTAKEN_READS}`)
+        expect(load).toHaveBeenCalledTimes(OVERTAKEN_READS + 1)
+        expect(entry.getSnapshot()).toMatchObject({ state: 'stale', value: undefined })
     })
 
     it('a push while loading makes it fresh: the earlier answer is not kept over it, and the reader gets the pushed value', async () => {

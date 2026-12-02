@@ -61,8 +61,11 @@ export class PerspectiveProxies<P extends { updateHandle(handle: PerspectiveHand
         onfulfilled?: ((value: P[]) => R1 | PromiseLike<R1>) | null,
         onrejected?: ((reason: any) => R2 | PromiseLike<R2>) | null,
     ): Promise<R1 | R2> {
-        // The entry resolves only with a value it holds, which `#follow` has made proxies of.
-        return this.#entry.then(() => this.#list!).then(onfulfilled, onrejected)
+        return this.#entry
+            // An answer the entry did not keep (overtaken on every read, see `Entry.then`) changes no
+            // proxy: it may be older than what they show.
+            .then((handles) => handles === this.#handles ? this.#list! : handles.map((h) => this.#byUUID.get(h.uuid) ?? this.proxy(h)))
+            .then(onfulfilled, onrejected)
     }
 
     /** The proxy of the handle's perspective: the one held, brought up to this handle, else a new one. */
