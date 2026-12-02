@@ -55,7 +55,10 @@ fn round_trip_preserves_basic_property() {
         .expect("name property");
     assert!(name.is_required, "name should be required");
     assert!(!name.is_collection, "name should be scalar");
-    assert_eq!(name.datatype.as_deref(), Some("http://www.w3.org/2001/XMLSchema#string"));
+    assert_eq!(
+        name.datatype.as_deref(),
+        Some("http://www.w3.org/2001/XMLSchema#string")
+    );
     assert_eq!(name.resolve_language.as_deref(), Some("literal"));
 }
 

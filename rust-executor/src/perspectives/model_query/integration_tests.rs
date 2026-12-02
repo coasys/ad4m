@@ -4452,7 +4452,11 @@ async fn test_order_by_date_property_sorts_by_instant_not_text() {
     ];
     let mut as_text: Vec<&str> = dates.iter().map(|(_, d)| *d).collect();
     as_text.sort();
-    assert_eq!(as_text, [dates[0].1, dates[1].1, dates[2].1], "text order is a, b, c");
+    assert_eq!(
+        as_text,
+        [dates[0].1, dates[1].1, dates[2].1],
+        "text order is a, b, c"
+    );
     for (id, date) in dates {
         let item = format!("test://dated-{id}");
         store
@@ -5899,7 +5903,7 @@ async fn test_duplicate_literal_property_values_keep_instances_distinct() {
 /// classes alike.
 #[tokio::test]
 async fn test_subject_classes_of_batch() {
-    use crate::perspectives::subject_classes_of::subject_classes_of;
+    use crate::perspectives::subject_classes_of::subject_classes_of_with_pending;
 
     let store = SparqlStore::new(None).unwrap();
 
@@ -5912,7 +5916,12 @@ async fn test_subject_classes_of_batch() {
         ("ns://models/Untagged", "ns://models/UntaggedShape"),
     ] {
         store
-            .add_link(&make_link(uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(
+                uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+                "1",
+            ))
             .unwrap();
         store
             .add_link(&make_link(uri, "ad4m://shape", shape_uri, "1"))
@@ -5977,11 +5986,12 @@ async fn test_subject_classes_of_batch() {
         "ns://c".to_string(),
         "ns://nothing".to_string(),
     ];
-    let result = subject_classes_of(
+    let result = subject_classes_of_with_pending(
         &crate::perspectives::sparql_store::EvalStop::none(),
         &store,
         &resolver,
         &uris,
+        &[],
     )
     .unwrap();
 
@@ -6005,7 +6015,7 @@ async fn test_subject_classes_of_batch() {
 /// batch's query and every well-formed URI alongside it.
 #[tokio::test]
 async fn test_subject_classes_of_mixed_absolute_and_unusable_uris() {
-    use crate::perspectives::subject_classes_of::subject_classes_of;
+    use crate::perspectives::subject_classes_of::subject_classes_of_with_pending;
 
     let store = SparqlStore::new(None).unwrap();
     store
@@ -6043,11 +6053,12 @@ async fn test_subject_classes_of_mixed_absolute_and_unusable_uris() {
         ":leading-colon".to_string(),
         "ns://b".to_string(),
     ];
-    let result = subject_classes_of(
+    let result = subject_classes_of_with_pending(
         &crate::perspectives::sparql_store::EvalStop::none(),
         &store,
         &resolver,
         &uris,
+        &[],
     )
     .expect("the batch still resolves");
 
@@ -6071,12 +6082,17 @@ async fn test_subject_classes_of_mixed_absolute_and_unusable_uris() {
 /// instances of that class.
 #[tokio::test]
 async fn test_subject_classes_of_skips_class_with_unusable_predicate() {
-    use crate::perspectives::subject_classes_of::subject_classes_of;
+    use crate::perspectives::subject_classes_of::subject_classes_of_with_pending;
 
     let store = SparqlStore::new(None).unwrap();
     for uri in ["ns://models/Broken", "ns://models/TextBlock"] {
         store
-            .add_link(&make_link(uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(
+                uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+                "1",
+            ))
             .unwrap();
     }
 
@@ -6109,11 +6125,12 @@ async fn test_subject_classes_of_skips_class_with_unusable_predicate() {
         .add_link(&make_link("ns://a", "title", "literal:string:hi", "2"))
         .unwrap();
 
-    let result = subject_classes_of(
+    let result = subject_classes_of_with_pending(
         &crate::perspectives::sparql_store::EvalStop::none(),
         &store,
         &resolver,
         &["ns://a".to_string()],
+        &[],
     )
     .expect("the batch resolves");
 
@@ -6129,7 +6146,7 @@ async fn test_subject_classes_of_skips_class_with_unusable_predicate() {
 /// asks and therefore what this has to agree with.
 #[tokio::test]
 async fn test_subject_classes_of_requires_every_triple_not_just_a_flag() {
-    use crate::perspectives::subject_classes_of::subject_classes_of;
+    use crate::perspectives::subject_classes_of::subject_classes_of_with_pending;
 
     let store = SparqlStore::new(None).unwrap();
     store
@@ -6159,11 +6176,12 @@ async fn test_subject_classes_of_requires_every_triple_not_just_a_flag() {
         .add_link(&make_link("ns://a", "ns://flag", "ns://text_block", "2"))
         .unwrap();
 
-    let result = subject_classes_of(
+    let result = subject_classes_of_with_pending(
         &crate::perspectives::sparql_store::EvalStop::none(),
         &store,
         &resolver,
         &["ns://a".to_string()],
+        &[],
     )
     .unwrap();
 
@@ -6177,12 +6195,17 @@ async fn test_subject_classes_of_requires_every_triple_not_just_a_flag() {
 /// is returned — ordered most specific first, but none of them dropped.
 #[tokio::test]
 async fn test_subject_classes_of_returns_every_class_most_specific_first() {
-    use crate::perspectives::subject_classes_of::subject_classes_of;
+    use crate::perspectives::subject_classes_of::subject_classes_of_with_pending;
 
     let store = SparqlStore::new(None).unwrap();
     for uri in ["ns://models/Post", "ns://models/ImagePost"] {
         store
-            .add_link(&make_link(uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(
+                uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+                "1",
+            ))
             .unwrap();
     }
 
@@ -6222,11 +6245,12 @@ async fn test_subject_classes_of_returns_every_class_most_specific_first() {
         .add_link(&make_link("ns://a", "ns://text", "literal:string:hi", "2"))
         .unwrap();
 
-    let result = subject_classes_of(
+    let result = subject_classes_of_with_pending(
         &crate::perspectives::sparql_store::EvalStop::none(),
         &store,
         &resolver,
         &["ns://a".to_string()],
+        &[],
     )
     .unwrap();
 
@@ -6243,12 +6267,14 @@ async fn test_subject_classes_of_returns_every_class_most_specific_first() {
     );
 }
 
-/// The type index gives the same answer as `subject_classes_of` for the two cases pinned above:
+/// The type index gives the same answer as the structural rule for the two cases pinned above:
 /// a flag without its required text is no instance, and an ImagePost is also a Post.
 #[tokio::test]
-async fn test_type_index_agrees_with_subject_classes_of() {
+async fn test_type_index_agrees_with_the_structural_rule() {
     use crate::perspectives::sparql_store::type_index::{types_of, TypeRules, ALL_GRAPH};
-    use crate::perspectives::subject_classes_of::{class_rules, subject_class_iris_of};
+    use crate::perspectives::subject_classes_of::{
+        class_rules, subject_class_iris_of_with_pending,
+    };
 
     let store = SparqlStore::new(None).unwrap();
     let resolver = StaticShapeResolver::new();
@@ -6302,7 +6328,7 @@ async fn test_type_index_agrees_with_subject_classes_of() {
     store
         .set_type_rules(TypeRules {
             classes: class_rules(&resolver, classes),
-            abstracts: vec![],
+            ..TypeRules::default()
         })
         .unwrap();
 
@@ -6319,11 +6345,12 @@ async fn test_type_index_agrees_with_subject_classes_of() {
     store
         .add_link(&make_link("ns://a", "ns://text", "literal:string:hi", "2"))
         .unwrap();
-    let mut structural = subject_class_iris_of(
+    let mut structural = subject_class_iris_of_with_pending(
         &crate::perspectives::sparql_store::EvalStop::none(),
         &store,
         &resolver,
         &["ns://a".to_string()],
+        &[],
     )
     .unwrap()
     .remove("ns://a")
@@ -6331,7 +6358,11 @@ async fn test_type_index_agrees_with_subject_classes_of() {
     structural.sort();
     assert_eq!(
         structural,
-        ["ns://models/ImagePost", "ns://models/Post", "ns://models/TextBlock"]
+        [
+            "ns://models/ImagePost",
+            "ns://models/Post",
+            "ns://models/TextBlock"
+        ]
     );
     assert_eq!(types_of(&store, ALL_GRAPH, "ns://a"), structural);
 }
@@ -7057,7 +7088,12 @@ async fn test_polymorphic_include_hydrates_each_child_as_its_own_class() {
         "we://models/ImageBlock",
     ] {
         store
-            .add_link(&make_link(uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(
+                uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+                "1",
+            ))
             .unwrap();
     }
 
@@ -7194,7 +7230,12 @@ async fn test_polymorphic_include_hydrates_the_most_derived_class() {
         "we://models/TextBlock",
     ] {
         store
-            .add_link(&make_link(uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(
+                uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+                "1",
+            ))
             .unwrap();
     }
 
@@ -7321,7 +7362,12 @@ async fn test_polymorphic_include_returns_one_member_per_link_for_a_multi_class_
         "we://models/TextBlock",
     ] {
         store
-            .add_link(&make_link(uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(
+                uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+                "1",
+            ))
             .unwrap();
     }
 
@@ -7442,7 +7488,12 @@ async fn test_limit_on_a_polymorphic_include_is_rejected() {
 
     for uri in ["we://models/Collection", "we://models/TextBlock"] {
         store
-            .add_link(&make_link(uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(
+                uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+                "1",
+            ))
             .unwrap();
     }
 
@@ -7518,7 +7569,12 @@ async fn test_polymorphic_include_prefers_a_class_the_caller_named() {
         "we://models/ImagePost",
     ] {
         store
-            .add_link(&make_link(uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(
+                uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+                "1",
+            ))
             .unwrap();
     }
 
@@ -7633,7 +7689,12 @@ async fn test_preferring_classes_does_not_drop_the_ones_not_named() {
 
     for uri in ["we://models/Feed", "we://models/Post", "we://models/Recipe"] {
         store
-            .add_link(&make_link(uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(
+                uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+                "1",
+            ))
             .unwrap();
     }
 
@@ -7846,7 +7907,12 @@ async fn test_polymorphic_reverse_include_hydrates_each_source_as_its_own_class(
         "we://models/Board",
     ] {
         store
-            .add_link(&make_link(uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(
+                uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+                "1",
+            ))
             .unwrap();
     }
 
@@ -10072,7 +10138,12 @@ async fn placement_fixture() -> (SparqlStore, StaticShapeResolver, std::sync::Ar
         "we://models/NoteBlock",
     ] {
         store
-            .add_link(&make_link(uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://SubjectClass", "1"))
+            .add_link(&make_link(
+                uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+                "1",
+            ))
             .unwrap();
     }
     for (p, target, ts) in [

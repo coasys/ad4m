@@ -363,7 +363,10 @@ pub fn parse_flows_from_bag(links: &[Link]) -> HashMap<String, SHACLFlow> {
 
     let flow_uris: Vec<String> = links
         .iter()
-        .filter(|l| l.predicate.as_deref() == Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type") && l.target == "ad4m://Flow")
+        .filter(|l| {
+            l.predicate.as_deref() == Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type")
+                && l.target == "ad4m://Flow"
+        })
         .map(|l| l.source.clone())
         .filter(|s| !s.is_empty())
         .collect();
@@ -1022,7 +1025,11 @@ mod tests {
     fn parse_flows_from_bag_no_flow_type_links_returns_empty() {
         // Bag with random unrelated links but no `http://www.w3.org/1999/02/22-rdf-syntax-ns#type → ad4m://Flow`.
         let bag = vec![
-            mk_link("ad4m://task/foo", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://Task"),
+            mk_link(
+                "ad4m://task/foo",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Task",
+            ),
             mk_link(
                 "ad4m://task/foo",
                 "ad4m://title",
@@ -1071,13 +1078,21 @@ mod tests {
         // being discovered.
         let mut bag = ready_done_flow_links("TODO", "todo://");
         bag.extend(vec![
-            mk_link("ad4m://task/foo", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://Task"),
+            mk_link(
+                "ad4m://task/foo",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Task",
+            ),
             mk_link(
                 "ad4m://task/foo",
                 "ad4m://title",
                 "literal:string:Something",
             ),
-            mk_link("ad4m://proposal/bar", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://Proposal"),
+            mk_link(
+                "ad4m://proposal/bar",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Proposal",
+            ),
         ]);
         let flows = parse_flows_from_bag(&bag);
         assert_eq!(flows.len(), 1);
@@ -1090,7 +1105,11 @@ mod tests {
         // "Flow" — parse_flow_from_links returns Err, loader must skip
         // it rather than propagate.
         let mut bag = ready_done_flow_links("TODO", "todo://");
-        bag.push(mk_link("malformed://Broken", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://Flow"));
+        bag.push(mk_link(
+            "malformed://Broken",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "ad4m://Flow",
+        ));
         let flows = parse_flows_from_bag(&bag);
         assert_eq!(flows.len(), 1, "well-formed flow still discovered");
         assert!(flows.contains_key("todo://TODOFlow"));
@@ -1101,7 +1120,11 @@ mod tests {
         // A `http://www.w3.org/1999/02/22-rdf-syntax-ns#type → ad4m://Flow` link with an empty source has no
         // flow URI to hang gathering off — must not be enumerated.
         let mut bag = ready_done_flow_links("TODO", "todo://");
-        bag.push(mk_link("", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://Flow"));
+        bag.push(mk_link(
+            "",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "ad4m://Flow",
+        ));
         let flows = parse_flows_from_bag(&bag);
         assert_eq!(flows.len(), 1);
         assert!(flows.contains_key("todo://TODOFlow"));

@@ -316,7 +316,11 @@ impl ShaclFlow {
             format!("literal:string:{}", urlencoding::encode(&v.to_string()))
         };
 
-        push(&flow_uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://Flow".to_string());
+        push(
+            &flow_uri,
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "ad4m://Flow".to_string(),
+        );
         push(&flow_uri, "ad4m://flowName", lit(&self.name)?);
         if let Some(h) = self
             .interpretation_hint
@@ -356,7 +360,11 @@ impl ShaclFlow {
         for state in &self.states {
             let state_uri = self.state_uri(&state.name);
             push(&flow_uri, "ad4m://hasState", state_uri.clone());
-            push(&state_uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://FlowState".to_string());
+            push(
+                &state_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://FlowState".to_string(),
+            );
             push(&state_uri, "ad4m://stateName", lit(&state.name)?);
             push(
                 &state_uri,
@@ -500,7 +508,9 @@ const DEFINITION_TYPES: &[&str] = &["ad4m://Flow", "ad4m://FlowState", "ad4m://F
 /// (`http://www.w3.org/1999/02/22-rdf-syntax-ns#type app://Auditable`) of the flow, a state or a transition.
 fn is_definition_link(link: &LinkExpression, predicates: &[&str]) -> bool {
     match link.data.predicate.as_deref() {
-        Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type") => DEFINITION_TYPES.contains(&link.data.target.as_str()),
+        Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type") => {
+            DEFINITION_TYPES.contains(&link.data.target.as_str())
+        }
         Some(p) => predicates.contains(&p),
         None => false,
     }
@@ -1536,10 +1546,18 @@ mod tests {
         let mut store = LinkStore::default();
         store.seed("ad4m://self", "ad4m://has_flow", &name_lit);
         store.seed(&name_lit, "ad4m://flow_uri", "old://FFlow");
-        store.seed("old://FFlow", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://Flow");
+        store.seed(
+            "old://FFlow",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "ad4m://Flow",
+        );
         store.seed(&name_lit, "ad4m://sdna", "literal:string:");
         store.seed("new://FFlow", "ad4m://hasState", "new://F.S1");
-        store.seed("new://F.S1", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://FlowState");
+        store.seed(
+            "new://F.S1",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "ad4m://FlowState",
+        );
         store.seed("new://F.S1", "ad4m://stateName", &enc_str("S1"));
         store.seed("new://F.S1", "ad4m://stateValue", "literal:number:1");
         store.seed("new://F.S1", "ad4m://consensusRule", &enc_str("{\"n\":2}"));
@@ -1756,8 +1774,16 @@ mod tests {
         }
 
         assert_eq!(add(&api, &server, &mut store, &flow).await, 1);
-        store.seed(&flow.flow_uri(), "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "app://Auditable");
-        store.seed(&flow.state_uri("S1"), "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "app://Milestone");
+        store.seed(
+            &flow.flow_uri(),
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "app://Auditable",
+        );
+        store.seed(
+            &flow.state_uri("S1"),
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "app://Milestone",
+        );
         assert_eq!(
             add(&api, &server, &mut store, &flow).await,
             0,

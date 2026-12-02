@@ -804,7 +804,13 @@ mod mutate_rules {
         )
         .await
         .unwrap_or_else(|e| panic!("{:?}", e.error));
-        assert!(stored_targets(&p, "ns://n1", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type").await.is_empty());
+        assert!(stored_targets(
+            &p,
+            "ns://n1",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+        )
+        .await
+        .is_empty());
         assert_eq!(
             stored_targets(&p, "ns://n1", "ns://note_title").await.len(),
             1
@@ -1445,9 +1451,13 @@ mod caller_batch {
             .expect("op 1 fails");
         assert_eq!(failed.op_index, Some(1), "{:?}", failed.error);
         assert!(
-            stored_targets(&p, "ns://kept", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type")
-                .await
-                .is_empty(),
+            stored_targets(
+                &p,
+                "ns://kept",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+            )
+            .await
+            .is_empty(),
             "op 0 of the failed call was published by the commit"
         );
     }
@@ -1487,7 +1497,9 @@ mod caller_batch {
         );
         for id in ["ns://kept", "ns://second"] {
             assert!(
-                stored_targets(&p, id, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type").await.is_empty(),
+                stored_targets(&p, id, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type")
+                    .await
+                    .is_empty(),
                 "{id}"
             );
         }
@@ -1527,9 +1539,13 @@ mod caller_batch {
             vec!["ns://o"],
             "the restore overwrote the raw add"
         );
-        assert!(stored_targets(&p, "ns://kept", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type")
-            .await
-            .is_empty());
+        assert!(stored_targets(
+            &p,
+            "ns://kept",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+        )
+        .await
+        .is_empty());
     }
 
     /// A successful call merges into what the batch holds now: a raw add staged meanwhile stays.
@@ -1579,9 +1595,13 @@ mod caller_batch {
         p.commit_batch(batch, &ctx).await.expect("commit");
         // The raw add stays staged; the refused call wrote nothing.
         assert_eq!(stored_targets(&p, "ns://raw", "ns://p").await.len(), 1);
-        assert!(stored_targets(&p, "ns://kept", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type")
-            .await
-            .is_empty());
+        assert!(stored_targets(
+            &p,
+            "ns://kept",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+        )
+        .await
+        .is_empty());
     }
 
     /// Two calls into one batch replace the same single-valued property: the one that merges
@@ -1674,7 +1694,13 @@ mod caller_batch {
             p.open_batch_count().await
         );
         p.commit_batch(batch, &ctx).await.expect("commit");
-        assert!(stored_targets(&p, "ns://a", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type").await.is_empty());
+        assert!(stored_targets(
+            &p,
+            "ns://a",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+        )
+        .await
+        .is_empty());
     }
 
     /// Cancel a one-op call at the step that ends its batch, while that step waits for the
@@ -2071,7 +2097,10 @@ mod review_round_4 {
         );
         // The refused call left neither the parent nor the child behind.
         for id in ["ns://p", "ns://c"] {
-            for predicate in ["http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ns://note_title"] {
+            for predicate in [
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ns://note_title",
+            ] {
                 assert!(
                     stored_targets(&p, id, predicate).await.is_empty(),
                     "{id} {predicate}"

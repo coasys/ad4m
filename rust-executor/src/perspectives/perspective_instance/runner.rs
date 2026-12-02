@@ -310,7 +310,11 @@ mod tests {
 
     fn write_todo(p: &PerspectiveInstance, n: usize) {
         for link in [
-            signed(&format!("test://t{n}"), "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "test://Todo"),
+            signed(
+                &format!("test://t{n}"),
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "test://Todo",
+            ),
             signed(
                 &format!("test://t{n}"),
                 "test://title",
@@ -464,7 +468,10 @@ mod tests {
 
     fn write_ranked(p: &PerspectiveInstance, n: usize, title: &str, rank: &str) {
         for (predicate, target) in [
-            ("http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "test://Todo".to_string()),
+            (
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "test://Todo".to_string(),
+            ),
             ("test://title", format!("literal://string:{title}")),
             ("test://rank", format!("literal://string:{rank}")),
         ] {
@@ -583,7 +590,11 @@ mod tests {
     #[tokio::test]
     async fn a_peer_diff_advances_the_write_generation() {
         let p = perspective().await;
-        let link = signed("test://peer", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "test://Todo");
+        let link = signed(
+            "test://peer",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "test://Todo",
+        );
         let present = |p: &PerspectiveInstance| {
             p.sparql_store
                 .get_link(

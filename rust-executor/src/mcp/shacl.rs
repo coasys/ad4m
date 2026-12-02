@@ -104,7 +104,8 @@ impl ShaclProperty {
     /// Human-readable type description for tool documentation
     pub fn type_description(&self) -> String {
         let base = if let Some(ref dt) = self.datatype {
-            dt.replace("http://www.w3.org/2001/XMLSchema#", "").replace("xsd:", "")
+            dt.replace("http://www.w3.org/2001/XMLSchema#", "")
+                .replace("xsd:", "")
         } else if let Some(ref nk) = self.node_kind {
             if nk.contains("IRI") {
                 "URI reference".to_string()

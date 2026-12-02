@@ -49,10 +49,7 @@ mod tests {
 
     #[test]
     fn roots_and_predicates_are_values_lists() {
-        let q = construct_roots(
-            &["ns://a".into(), "ns://b".into()],
-            &["ns://p".into()],
-        );
+        let q = construct_roots(&["ns://a".into(), "ns://b".into()], &["ns://p".into()]);
         assert_eq!(
             q,
             "CONSTRUCT { ?s ?p ?o } WHERE { VALUES ?s { <ns://a> <ns://b> } \

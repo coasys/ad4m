@@ -449,10 +449,11 @@ export type Query = {
    * and `includeUnverified: true`).
    *
    * Scope: this restricts the links that hydrate an instance and the links
-   * that *select* it (`where`, the class's flags, `count`/`totalCount`, `$`
-   * projections, `parent` scopes and the order behind `limit`/`offset`). So an
-   * instance is returned under `'local'` only when it is flagged in a Local
-   * link, and under `'shared'` only when it is flagged in a Shared one.
+   * that select it by value (`where`, `count`/`totalCount`, `$` projections,
+   * `parent` scopes and the order behind `limit`/`offset`). Class membership
+   * is read from the executor's type index, not from links of the read: under
+   * `'shared'` an instance must be a member through Shared links only; under
+   * `'local'` and with no status it is a member through Shared or Local links.
    */
   linkStatus?: LinkStatus;
   /**
@@ -470,11 +471,12 @@ export type Query = {
    *
    * Included relations inherit the setting unless their sub-query sets its own.
    *
-   * The same applies to the rows under `__links` and to what *selects* an
-   * instance: `where` (including a per-link `author`), the class's flags,
+   * The same applies to the rows under `__links` and to what selects an
+   * instance by value: `where` (including a per-link `author`),
    * `count`/`totalCount`, the order behind `limit`/`offset`, `parent` scopes
-   * and `$` projections, `transitive` ones included. With `true`, selection
-   * reads unverified links too.
+   * and `$` projections, `transitive` ones included. With `true`, these read
+   * unverified links too. It does not change class membership: an instance is
+   * a member of a class only through links with a valid signature.
    */
   includeUnverified?: boolean;
   /**

@@ -614,7 +614,11 @@ mod tests {
     fn application_data_is_not_a_touch() {
         let diff = DecoratedPerspectiveDiff::from_additions(vec![
             link("flux://message/1", "flux://body", "literal:string:hi"),
-            link("ns://task/1", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ns://Task"),
+            link(
+                "ns://task/1",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ns://Task",
+            ),
             // A legacy cache or mark link: nothing reads it any more.
             link(
                 "ad4m://flow/instance/i",
@@ -705,7 +709,11 @@ mod tests {
     #[test]
     fn generic_class_links_are_not_a_definition_change() {
         let diff = DecoratedPerspectiveDiff::from_additions(vec![
-            link("ns://Flow", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://Flow"),
+            link(
+                "ns://Flow",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
             link("ns://Flow", "ad4m://context", "literal:string:x"),
         ]);
         assert!(FlowTouch::of_diff(&diff).is_empty());

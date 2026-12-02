@@ -158,10 +158,16 @@ fn props(pairs: &[(&str, Value)]) -> Map<String, Value> {
 #[test]
 fn friendly_type_maps_xsd_datatypes() {
     assert_eq!(friendly_type(None), "string");
-    assert_eq!(friendly_type(Some("http://www.w3.org/2001/XMLSchema#string")), "string");
+    assert_eq!(
+        friendly_type(Some("http://www.w3.org/2001/XMLSchema#string")),
+        "string"
+    );
     assert_eq!(friendly_type(Some("xsd:string")), "string");
     assert_eq!(friendly_type(Some("xsd:boolean")), "boolean");
-    assert_eq!(friendly_type(Some("http://www.w3.org/2001/XMLSchema#integer")), "integer");
+    assert_eq!(
+        friendly_type(Some("http://www.w3.org/2001/XMLSchema#integer")),
+        "integer"
+    );
     assert_eq!(friendly_type(Some("xsd:int")), "integer");
     assert_eq!(friendly_type(Some("xsd:decimal")), "number");
     assert_eq!(friendly_type(Some("xsd:double")), "number");
@@ -4875,6 +4881,8 @@ fn store_shacl_links(
         perspective.sparql_store.add_link(&le).unwrap();
         written.push(le);
     }
+    // The links went past the perspective, so tell it the installed shapes changed.
+    perspective.clear_shape_cache();
     written
 }
 
@@ -4890,7 +4898,10 @@ async fn instance_add_to_collection_does_not_use_a_path_that_does_not_count() {
         &perspective,
         "VerdictedChannel",
         VERDICT_CHANNEL_SDNA,
-        &[("VerdictedChannel.messages", "http://www.w3.org/ns/shacl#path")],
+        &[(
+            "VerdictedChannel.messages",
+            "http://www.w3.org/ns/shacl#path",
+        )],
     );
     store_shacl_links(
         &perspective,
@@ -5737,7 +5748,10 @@ async fn a_legacy_spelled_instance_is_updated_and_removed_where_it_is_stored() {
             .expect("fixture perspective");
         for (predicate, target) in [
             ("flux://entry_type", "flux://has_channel"),
-            ("http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "flux://Channel"),
+            (
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "flux://Channel",
+            ),
             ("flux://channel_name", "literal:string:Old"),
         ] {
             perspective
@@ -5911,8 +5925,14 @@ async fn a_generated_write_on_a_shared_name_is_refused_naming_both_iris() {
     // Nothing was written: no instance typed against either class, no title.
     let perspective = crate::perspectives::get_perspective(&uuid).expect("perspective");
     for (predicate, target) in [
-        ("http://www.w3.org/1999/02/22-rdf-syntax-ns#type", Some("a://Task")),
-        ("http://www.w3.org/1999/02/22-rdf-syntax-ns#type", Some("b://Task")),
+        (
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            Some("a://Task"),
+        ),
+        (
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            Some("b://Task"),
+        ),
         ("a://task_title", None),
     ] {
         let links = perspective

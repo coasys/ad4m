@@ -452,7 +452,10 @@ pub(crate) fn load_shape(store: &SparqlStore, class_name: &str) -> Result<ModelS
 /// required; `ad4m://local` is read by [`local_sparql`] under its own rule.
 const PROPERTY_FIELDS: &[(&str, &str)] = &[
     ("http://www.w3.org/ns/shacl#path", "path"),
-    ("http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "propType"),
+    (
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+        "propType",
+    ),
     ("ad4m://interpretation_hint", "interpretationHint"),
     ("ad4m://identity", "identity"),
     ("http://www.w3.org/ns/shacl#datatype", "datatype"),
@@ -497,7 +500,12 @@ fn props_sparql(shape_uri: &str, guard: &LinkGuard) -> String {
             ?propUri ?p ?o .{field_guard}
         }}
         "#,
-        prop_guard = guard.join("?_gr_prop", &shape, "<http://www.w3.org/ns/shacl#property>", "?propUri"),
+        prop_guard = guard.join(
+            "?_gr_prop",
+            &shape,
+            "<http://www.w3.org/ns/shacl#property>",
+            "?propUri"
+        ),
         field_guard = guard.join("?_gr_field", "?propUri", "?p", "?o"),
     )
 }
@@ -517,7 +525,12 @@ fn local_sparql(shape_uri: &str, guard: &LinkGuard) -> String {
             ?propUri <ad4m://local> ?local .{local_join}
         }}
         "#,
-        prop_guard = guard.join("?_gr_prop", &shape, "<http://www.w3.org/ns/shacl#property>", "?propUri"),
+        prop_guard = guard.join(
+            "?_gr_prop",
+            &shape,
+            "<http://www.w3.org/ns/shacl#property>",
+            "?propUri"
+        ),
         local_join = shown_link_join("?_gr_local", "?propUri", "<ad4m://local>", "?local"),
     )
 }
@@ -1143,12 +1156,32 @@ mod tests {
         use crate::types::{Link, LinkExpression, LinkStatus};
         let store = SparqlStore::new(None).unwrap();
         let mut links = vec![
-            ("todo://Task", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://SubjectClass"),
+            (
+                "todo://Task",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+            ),
             ("todo://Task", "ad4m://shape", "todo://TaskShape"),
-            ("todo://TaskShape", "http://www.w3.org/ns/shacl#property", "todo://Task.status"),
-            ("todo://Task.status", "http://www.w3.org/ns/shacl#path", "todo://status"),
-            ("todo://Task.status", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "http://www.w3.org/ns/shacl#PropertyShape"),
-            ("todo://Task.status", "http://www.w3.org/ns/shacl#datatype", "http://www.w3.org/2001/XMLSchema#string"),
+            (
+                "todo://TaskShape",
+                "http://www.w3.org/ns/shacl#property",
+                "todo://Task.status",
+            ),
+            (
+                "todo://Task.status",
+                "http://www.w3.org/ns/shacl#path",
+                "todo://status",
+            ),
+            (
+                "todo://Task.status",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "http://www.w3.org/ns/shacl#PropertyShape",
+            ),
+            (
+                "todo://Task.status",
+                "http://www.w3.org/ns/shacl#datatype",
+                "http://www.w3.org/2001/XMLSchema#string",
+            ),
         ];
         links.extend_from_slice(extra);
         let signer = TestSigner::generate();
@@ -1187,7 +1220,11 @@ mod tests {
         ]))
         .unwrap();
         let in_target = format!("literal:string:{payload}");
-        let store = store_with_status_prop(&[("todo://Task.status", "http://www.w3.org/ns/shacl#in", &in_target)]);
+        let store = store_with_status_prop(&[(
+            "todo://Task.status",
+            "http://www.w3.org/ns/shacl#in",
+            &in_target,
+        )]);
         let shape = load_shape(&store, "Task").unwrap();
         assert_eq!(
             json!(status_prop(&shape).in_values.as_ref()),
@@ -1199,8 +1236,11 @@ mod tests {
     /// `Some([])`, not collapse into `None` (which would mean unconstrained).
     #[test]
     fn empty_in_list_stays_an_empty_constraint() {
-        let store =
-            store_with_status_prop(&[("todo://Task.status", "http://www.w3.org/ns/shacl#in", "literal:string:[]")]);
+        let store = store_with_status_prop(&[(
+            "todo://Task.status",
+            "http://www.w3.org/ns/shacl#in",
+            "literal:string:[]",
+        )]);
         let shape = load_shape(&store, "Task").unwrap();
         assert_eq!(
             status_prop(&shape).in_values,

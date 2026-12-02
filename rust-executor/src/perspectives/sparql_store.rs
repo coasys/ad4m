@@ -1,7 +1,6 @@
 use super::write_log::{AddedLink, WriteDelta, WriteLog};
 
 pub(crate) mod type_index;
-use type_index::TypeRules;
 use crate::identity::verdict::{replaces, InvalidReason, LinkVerdict};
 use crate::languages::literal::RFC3986_COMPONENT_ENCODE;
 use crate::types::LinkStatus;
@@ -19,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use type_index::TypeRules;
 
 /// `StopInfo::kind`: how the evaluation carrying the stop ended, for the error
 /// it reports. `0` while it may still run; written once, first writer wins.
@@ -445,9 +445,12 @@ const MIGRATION_SUBJECT: &str = "ad4m://system/migration";
 
 /// The `(source, predicate)` of each link, as the type index reads a change.
 fn link_keys(links: &[LinkExpression]) -> impl Iterator<Item = (&str, &str)> {
-    links
-        .iter()
-        .map(|l| (l.data.source.as_str(), l.data.predicate.as_deref().unwrap_or("")))
+    links.iter().map(|l| {
+        (
+            l.data.source.as_str(),
+            l.data.predicate.as_deref().unwrap_or(""),
+        )
+    })
 }
 
 /// Whether a link with `predicate` would state one of the store's own facts:
@@ -2367,7 +2370,7 @@ impl SparqlStore {
     }
 
     /// The rules the type index uses now.
-    fn type_rules(&self) -> Arc<TypeRules> {
+    pub(crate) fn type_rules(&self) -> Arc<TypeRules> {
         self.type_rules
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -9232,7 +9235,8 @@ mod expression_data_tests {
     fn a_signed_expression_gives_only_its_data_not_the_author() {
         // A mention query that matches on the data never wakes on the author DID
         // that sits beside the content (the self-wake path).
-        let envelope = r#"{"author":"did:key:zAgentDID","timestamp":"t","data":"weekly harvest report"}"#;
+        let envelope =
+            r#"{"author":"did:key:zAgentDID","timestamp":"t","data":"weekly harvest report"}"#;
         let term = Literal::new_typed_literal(envelope, NamedNode::new_unchecked(RDF_JSON));
         let out = data_of(term.into());
         assert_eq!(out, "weekly harvest report");
@@ -9248,7 +9252,10 @@ mod expression_data_tests {
             NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#integer"),
         );
         assert_eq!(data_of(n.into()), "42");
-        assert_eq!(data_of(Literal::new_simple_literal("hello world").into()), "hello world");
+        assert_eq!(
+            data_of(Literal::new_simple_literal("hello world").into()),
+            "hello world"
+        );
     }
 
     /// Each wire form is stored as the matching standard datatype and reads back as it was.
@@ -9271,7 +9278,10 @@ mod expression_data_tests {
             "literal:number:3.5",
             "literal:json:%7B%22a%22%3A1%7D",
         ] {
-            assert_eq!(storage_term_to_target_string(&target_to_storage_term(target)), target);
+            assert_eq!(
+                storage_term_to_target_string(&target_to_storage_term(target)),
+                target
+            );
         }
     }
 

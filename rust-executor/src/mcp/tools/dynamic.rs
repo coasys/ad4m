@@ -859,7 +859,9 @@ impl Ad4mMcpHandler {
                 let is_collection = match perspective
                     .get_links(&LinkQuery {
                         source: Some(prop_uri.clone()),
-                        predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string()),
+                        predicate: Some(
+                            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string(),
+                        ),
                         target: Some("ad4m://CollectionShape".to_string()),
                         ..Default::default()
                     })

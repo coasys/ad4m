@@ -628,7 +628,11 @@ async fn a_subscription_follows_the_installed_shapes() {
 
     // Message's SHACL, alone: its predicates are no record's.
     install(&mut p, &ctx, "Message", MESSAGE_SDNA).await;
-    let shape = [("ns://MessageShape", "http://www.w3.org/ns/shacl#property", "ns://Message.body")];
+    let shape = [(
+        "ns://MessageShape",
+        "http://www.w3.org/ns/shacl#property",
+        "ns://Message.body",
+    )];
     let update = sub.pass(&p, &shape).await.expect("records already there");
     assert!(
         update.contains(early) && update.contains("\"text\""),
@@ -648,7 +652,11 @@ async fn a_subscription_follows_the_installed_shapes() {
 
     // The alias moves to `content`, which only the new view reads.
     install(&mut p, &ctx, "Message", MESSAGE_MOVED_SDNA).await;
-    let shape = [("ns://MessageShape", "http://www.w3.org/ns/shacl#property", "ns://Message.content")];
+    let shape = [(
+        "ns://MessageShape",
+        "http://www.w3.org/ns/shacl#property",
+        "ns://Message.content",
+    )];
     sub.pass(&p, &shape).await;
     let moved = vec![link(early, "ns://content", "literal:string:moved")];
     p.add_links(moved, LinkStatus::Shared, None, &ctx)
@@ -691,7 +699,11 @@ async fn a_failed_resolution_is_tried_again_on_the_next_pass() {
     // A class is installed and its re-resolution fails.
     install(&mut p, &ctx, "Message", MESSAGE_SDNA).await;
     fail_next_index(&p.uuid);
-    let shape = [("ns://MessageShape", "http://www.w3.org/ns/shacl#property", "ns://Message.body")];
+    let shape = [(
+        "ns://MessageShape",
+        "http://www.w3.org/ns/shacl#property",
+        "ns://Message.body",
+    )];
     sub.pass(&p, &shape).await;
     let body = json!({"body": "second"});
     create(&mut p, &ctx, "Message", "ad4m://message/1", body)
@@ -1289,11 +1301,28 @@ async fn registering_a_shape_again_reclassifies_the_index() {
     use crate::perspectives::sparql_store::type_index::ALL_GRAPH;
     let (mut p, _shapes, ctx) =
         setup_perspective_no_llm(&[("TextContent", TEXT_CONTENT_SDNA), ("Chat", CHAT_SDNA)]).await;
-    put(&p, "ad4m://c1", "ns://type", "ns://chat", LinkStatus::Shared, false);
-    put(&p, "ad4m://m1", "ns://entry_type", "ns://message", LinkStatus::Shared, false);
+    put(
+        &p,
+        "ad4m://c1",
+        "ns://type",
+        "ns://chat",
+        LinkStatus::Shared,
+        false,
+    );
+    put(
+        &p,
+        "ad4m://m1",
+        "ns://entry_type",
+        "ns://message",
+        LinkStatus::Shared,
+        false,
+    );
     let chat = ["ad4m://TextContent", "ns://Chat", "ns://TextContent"];
     assert_eq!(index(&p, ALL_GRAPH, "ad4m://c1"), chat);
-    assert!(index(&p, ALL_GRAPH, "ad4m://m1").is_empty(), "no Message class yet");
+    assert!(
+        index(&p, ALL_GRAPH, "ad4m://m1").is_empty(),
+        "no Message class yet"
+    );
 
     // A new class takes the subjects that already carry its flag.
     install(&mut p, &ctx, "Message", MESSAGE_SDNA).await;
@@ -1305,7 +1334,11 @@ async fn registering_a_shape_again_reclassifies_the_index() {
     // Chat becomes abstract: it is no concrete class, and TextContent no longer reads it.
     let abstract_chat = CHAT_SDNA.replacen("{\n", "{\"abstract\":true,\n", 1);
     install(&mut p, &ctx, "Chat", &abstract_chat).await;
-    assert!(index(&p, ALL_GRAPH, "ad4m://c1").is_empty(), "{:?}", index(&p, ALL_GRAPH, "ad4m://c1"));
+    assert!(
+        index(&p, ALL_GRAPH, "ad4m://c1").is_empty(),
+        "{:?}",
+        index(&p, ALL_GRAPH, "ad4m://c1")
+    );
 
     // Concrete again: the members come back.
     install(&mut p, &ctx, "Chat", CHAT_SDNA).await;
@@ -1326,9 +1359,30 @@ async fn registering_a_shape_again_reclassifies_the_index() {
 async fn an_invalid_or_local_flag_does_not_classify_in_the_shared_graph() {
     use crate::perspectives::sparql_store::type_index::{ALL_GRAPH, SHARED_GRAPH};
     let (p, _shapes, _ctx) = setup_perspective_no_llm(&[("Chat", CHAT_SDNA)]).await;
-    put(&p, "ad4m://forged", "ns://type", "ns://chat", LinkStatus::Shared, true);
-    put(&p, "ad4m://local", "ns://type", "ns://chat", LinkStatus::Local, false);
-    put(&p, "ad4m://shared", "ns://type", "ns://chat", LinkStatus::Shared, false);
+    put(
+        &p,
+        "ad4m://forged",
+        "ns://type",
+        "ns://chat",
+        LinkStatus::Shared,
+        true,
+    );
+    put(
+        &p,
+        "ad4m://local",
+        "ns://type",
+        "ns://chat",
+        LinkStatus::Local,
+        false,
+    );
+    put(
+        &p,
+        "ad4m://shared",
+        "ns://type",
+        "ns://chat",
+        LinkStatus::Shared,
+        false,
+    );
     for graph in [ALL_GRAPH, SHARED_GRAPH] {
         assert!(index(&p, graph, "ad4m://forged").is_empty(), "{graph}");
     }
@@ -1345,13 +1399,23 @@ async fn an_invalid_or_local_flag_does_not_classify_in_the_shared_graph() {
 async fn containment_and_classless_members_stay_outside_the_index() {
     use crate::perspectives::sparql_store::type_index::{ALL_GRAPH, SHARED_GRAPH};
     let (p, _shapes, _ctx) = setup_perspective_no_llm(&[("Chat", CHAT_SDNA)]).await;
-    put(&p, "ad4m://parent", "ad4m://has_child", "ad4m://child", LinkStatus::Shared, false);
+    put(
+        &p,
+        "ad4m://parent",
+        "ad4m://has_child",
+        "ad4m://child",
+        LinkStatus::Shared,
+        false,
+    );
     for graph in [ALL_GRAPH, SHARED_GRAPH] {
         for s in ["ad4m://parent", "ad4m://child"] {
             assert!(index(&p, graph, s).is_empty(), "{graph} {s}");
         }
     }
-    let rows = p.model_query_classes(&one("ad4m://Container"), ALL).await.unwrap();
+    let rows = p
+        .model_query_classes(&one("ad4m://Container"), ALL)
+        .await
+        .unwrap();
     let rows: Value = serde_json::from_str(&rows).unwrap();
     let ids: Vec<&str> = rows["instances"]
         .as_array()
@@ -1370,10 +1434,29 @@ async fn a_class_read_under_a_parent_is_plain_sparql_over_the_type_index() {
     use crate::perspectives::sparql_store::type_index::SHARED_GRAPH;
     let (p, _shapes, _ctx) = setup_perspective_no_llm(&[("Chat", CHAT_SDNA)]).await;
     for c in ["c1", "c2", "c3", "c4"] {
-        put(&p, &format!("ns://{c}"), "ns://type", "ns://chat", LinkStatus::Shared, false);
+        put(
+            &p,
+            &format!("ns://{c}"),
+            "ns://type",
+            "ns://chat",
+            LinkStatus::Shared,
+            false,
+        );
     }
-    for (a, b) in [("root", "c1"), ("c1", "c2"), ("c2", "c3"), ("root", "plain")] {
-        put(&p, &format!("ns://{a}"), "ns://reply", &format!("ns://{b}"), LinkStatus::Shared, false);
+    for (a, b) in [
+        ("root", "c1"),
+        ("c1", "c2"),
+        ("c2", "c3"),
+        ("root", "plain"),
+    ] {
+        put(
+            &p,
+            &format!("ns://{a}"),
+            "ns://reply",
+            &format!("ns://{b}"),
+            LinkStatus::Shared,
+            false,
+        );
     }
 
     let sparql = format!(
@@ -1382,10 +1465,14 @@ async fn a_class_read_under_a_parent_is_plain_sparql_over_the_type_index() {
     );
     let rows = p
         .sparql_store
-        .query_arbitrary(&crate::perspectives::sparql_store::EvalStop::none(), &sparql)
+        .query_arbitrary(
+            &crate::perspectives::sparql_store::EvalStop::none(),
+            &sparql,
+        )
         .unwrap();
     let rows: Value = serde_json::from_str(&rows).unwrap();
-    let plain: Vec<String> = rows.as_array()
+    let plain: Vec<String> = rows
+        .as_array()
         .unwrap_or_else(|| panic!("{rows}"))
         .iter()
         .map(|b| b["s"].as_str().unwrap().to_string())
@@ -1414,7 +1501,14 @@ async fn a_construct_over_a_page_of_roots_returns_what_hydration_returns() {
     for i in 0..200 {
         let s = format!("ns://chat{i:03}");
         put(&p, &s, "ns://type", "ns://chat", LinkStatus::Shared, false);
-        put(&p, &s, "ns://message", &format!("ns://m{i:03}"), LinkStatus::Shared, false);
+        put(
+            &p,
+            &s,
+            "ns://message",
+            &format!("ns://m{i:03}"),
+            LinkStatus::Shared,
+            false,
+        );
     }
     let roots: Vec<String> = (0..20).map(|i| format!("ns://chat{i:03}")).collect();
 
@@ -1433,7 +1527,12 @@ async fn a_construct_over_a_page_of_roots_returns_what_hydration_returns() {
         .unwrap_or_else(|| panic!("{rows}"))
         .iter()
         .map(|r| {
-            let strip = |k: &str| r[k].as_str().unwrap().trim_matches(|c| c == '<' || c == '>').to_string();
+            let strip = |k: &str| {
+                r[k].as_str()
+                    .unwrap()
+                    .trim_matches(|c| c == '<' || c == '>')
+                    .to_string()
+            };
             (strip("subject"), strip("object"))
         })
         .collect();
@@ -1450,6 +1549,10 @@ async fn a_construct_over_a_page_of_roots_returns_what_hydration_returns() {
         .unwrap();
     let hydration = t.elapsed();
     let hydrated: Value = serde_json::from_str(&hydrated).unwrap();
-    assert_eq!(hydrated["instances"].as_array().unwrap().len(), 20, "{hydrated}");
+    assert_eq!(
+        hydrated["instances"].as_array().unwrap().len(),
+        20,
+        "{hydrated}"
+    );
     println!("20 roots: construct {construct:?}, hydration {hydration:?}");
 }

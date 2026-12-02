@@ -37,7 +37,10 @@ struct GoldenRecord<T> {
         remover = call("remove_member", params = "{\"soft\":true}"),
     )]
     members: Vec<String>,
-    #[ad4m_property(through = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", flag = "mountgold://Record")]
+    #[ad4m_property(
+        through = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+        flag = "mountgold://Record"
+    )]
     r#type: String,
     #[ad4m_property(through = "mountgold://title", setter = call("update"))]
     title: String,

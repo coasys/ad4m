@@ -2319,12 +2319,17 @@ const PROPERTY_NODE_PREDICATES: [&str; 30] = [
 /// the same nodes (annotations other apps put there).
 pub fn is_own_link(node: ShapeNode, predicate: &str, target: &str) -> bool {
     match (node, predicate) {
-        (ShapeNode::Class, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type") => target == SUBJECT_CLASS,
+        (ShapeNode::Class, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type") => {
+            target == SUBJECT_CLASS
+        }
         (ShapeNode::Class, p) => p == SHAPE_PREDICATE,
-        (ShapeNode::Shape, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type") => target == "http://www.w3.org/ns/shacl#NodeShape",
+        (ShapeNode::Shape, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type") => {
+            target == "http://www.w3.org/ns/shacl#NodeShape"
+        }
         (ShapeNode::Shape, p) => SHAPE_NODE_PREDICATES.contains(&p),
         (ShapeNode::Property, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type") => {
-            target == "http://www.w3.org/ns/shacl#PropertyShape" || target == "ad4m://CollectionShape"
+            target == "http://www.w3.org/ns/shacl#PropertyShape"
+                || target == "ad4m://CollectionShape"
         }
         (ShapeNode::Property, p) => PROPERTY_NODE_PREDICATES.contains(&p),
     }
@@ -2442,13 +2447,18 @@ pub fn shape_from_links(target_class: &str, links: &[Link]) -> Option<SHACLShape
                 identity: flag(&node, "ad4m://identity").filter(|v| *v),
                 ordering: text(&node, "ad4m://ordering"),
                 datatype: first(&node, "http://www.w3.org/ns/shacl#datatype"),
-                min_count: text(&node, "http://www.w3.org/ns/shacl#minCount").and_then(|v| v.parse().ok()),
-                max_count: text(&node, "http://www.w3.org/ns/shacl#maxCount").and_then(|v| v.parse().ok()),
+                min_count: text(&node, "http://www.w3.org/ns/shacl#minCount")
+                    .and_then(|v| v.parse().ok()),
+                max_count: text(&node, "http://www.w3.org/ns/shacl#maxCount")
+                    .and_then(|v| v.parse().ok()),
                 writable: flag(&node, "ad4m://writable"),
                 local: flag(&node, "ad4m://local"),
                 resolve_language: text(&node, "ad4m://resolveLanguage"),
-                node_kind: first(&node, "http://www.w3.org/ns/shacl#nodeKind")
-                    .map(|k| k.strip_prefix("http://www.w3.org/ns/shacl#").map(str::to_string).unwrap_or(k)),
+                node_kind: first(&node, "http://www.w3.org/ns/shacl#nodeKind").map(|k| {
+                    k.strip_prefix("http://www.w3.org/ns/shacl#")
+                        .map(str::to_string)
+                        .unwrap_or(k)
+                }),
                 collection: all(&node, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type")
                     .iter()
                     .any(|t| t == "ad4m://CollectionShape")
@@ -2470,8 +2480,10 @@ pub fn shape_from_links(target_class: &str, links: &[Link]) -> Option<SHACLShape
                 transform: json(text(&node, "ad4m://transform")),
                 in_values: json(text(&node, "http://www.w3.org/ns/shacl#in")),
                 pattern: text(&node, "http://www.w3.org/ns/shacl#pattern"),
-                min_inclusive: text(&node, "http://www.w3.org/ns/shacl#minInclusive").and_then(|v| v.parse().ok()),
-                max_inclusive: text(&node, "http://www.w3.org/ns/shacl#maxInclusive").and_then(|v| v.parse().ok()),
+                min_inclusive: text(&node, "http://www.w3.org/ns/shacl#minInclusive")
+                    .and_then(|v| v.parse().ok()),
+                max_inclusive: text(&node, "http://www.w3.org/ns/shacl#maxInclusive")
+                    .and_then(|v| v.parse().ok()),
                 alias: json(text(&node, ALIAS_PREDICATE)),
             })
         })
@@ -2814,8 +2826,16 @@ mod tests {
             })
         };
         assert!(has("zoo://Dog", "ad4m://shape", "shapes://DogShape"));
-        assert!(has("shapes://DogShape", "http://www.w3.org/ns/shacl#targetClass", "zoo://Dog"));
-        assert!(has("shapes://DogShape", "http://www.w3.org/ns/shacl#property", "zoo://Dog.name"));
+        assert!(has(
+            "shapes://DogShape",
+            "http://www.w3.org/ns/shacl#targetClass",
+            "zoo://Dog"
+        ));
+        assert!(has(
+            "shapes://DogShape",
+            "http://www.w3.org/ns/shacl#property",
+            "zoo://Dog.name"
+        ));
         assert!(!links.iter().any(|l| l.source == "zoo://DogShape"));
     }
 
@@ -2995,7 +3015,11 @@ mod tests {
             "app://label",
             "literal:string:x"
         ));
-        assert!(!is_own_link(ShapeNode::Class, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "app://Other"));
+        assert!(!is_own_link(
+            ShapeNode::Class,
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "app://Other"
+        ));
     }
 
     #[test]
@@ -3058,10 +3082,8 @@ mod tests {
         assert!(!links.iter().any(|l| l.source == "ad4m://self"));
         assert!(links.iter().any(|l| l.source == "recipe://RecipeShape"
             && l.predicate == Some("http://www.w3.org/ns/shacl#targetClass".to_string())));
-        assert!(links
-            .iter()
-            .any(|l| l.source == "recipe://Recipe.name"
-                && l.predicate == Some("http://www.w3.org/ns/shacl#path".to_string())));
+        assert!(links.iter().any(|l| l.source == "recipe://Recipe.name"
+            && l.predicate == Some("http://www.w3.org/ns/shacl#path".to_string())));
     }
 
     #[test]
@@ -3228,7 +3250,8 @@ mod tests {
         // Check for flow type link
         assert!(
             links.iter().any(|l| l.source == "todo://TODOFlow"
-                && l.predicate == Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string())
+                && l.predicate
+                    == Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string())
                 && l.target == "ad4m://Flow"),
             "Missing flow type link"
         );
@@ -3610,7 +3633,11 @@ mod tests {
             r#"{"n": 2, "fromRole": {"className": "coasys://Role", "didProperty": "member"}}"#;
 
         let links = vec![
-            mk_link(flow_uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://Flow"),
+            mk_link(
+                flow_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
             mk_link(flow_uri, "ad4m://flowName", &lit_str("Deliberation")),
             mk_link(
                 flow_uri,
@@ -3643,7 +3670,11 @@ mod tests {
                 &format!("literal:string:{}", urlencoding::encode(consensus_json)),
             ),
             mk_link(flow_uri, "ad4m://hasState", overlap_uri),
-            mk_link(overlap_uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://FlowState"),
+            mk_link(
+                overlap_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://FlowState",
+            ),
             mk_link(overlap_uri, "ad4m://stateName", &lit_str("Overlap")),
             mk_link(overlap_uri, "ad4m://stateValue", &lit_num(0.5)),
             mk_link(
@@ -3656,7 +3687,11 @@ mod tests {
                 }),
             ),
             mk_link(flow_uri, "ad4m://hasState", state_uri),
-            mk_link(state_uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://FlowState"),
+            mk_link(
+                state_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://FlowState",
+            ),
             mk_link(state_uri, "ad4m://stateName", &lit_str("Resolution")),
             mk_link(state_uri, "ad4m://stateValue", &lit_num(1.0)),
             mk_link(
@@ -3692,7 +3727,11 @@ mod tests {
                 }),
             ),
             mk_link(flow_uri, "ad4m://hasTransition", transition_uri),
-            mk_link(transition_uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://FlowTransition"),
+            mk_link(
+                transition_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://FlowTransition",
+            ),
             mk_link(transition_uri, "ad4m://actionName", &lit_str("Resolve")),
             mk_link(transition_uri, "ad4m://fromState", overlap_uri),
             mk_link(transition_uri, "ad4m://toState", state_uri),
@@ -3872,10 +3911,18 @@ mod tests {
         let state_uri = "test://Bad.S1";
         let bad_requires = r#"[{"count": {"min": 1}}]"#; // missing className
         let links = vec![
-            mk_link(flow_uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://Flow"),
+            mk_link(
+                flow_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
             mk_link(flow_uri, "ad4m://flowName", &lit_str("Bad")),
             mk_link(flow_uri, "ad4m://hasState", state_uri),
-            mk_link(state_uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://FlowState"),
+            mk_link(
+                state_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://FlowState",
+            ),
             mk_link(state_uri, "ad4m://stateName", &lit_str("S1")),
             mk_link(state_uri, "ad4m://stateValue", &lit_num(0.0)),
             mk_link(
@@ -3925,10 +3972,18 @@ mod tests {
         let flow_uri = "test://GatedFlow";
         let state_uri = "test://Gated.approved";
         let links = vec![
-            mk_link(flow_uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://Flow"),
+            mk_link(
+                flow_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
             mk_link(flow_uri, "ad4m://flowName", &lit_str("Gated")),
             mk_link(flow_uri, "ad4m://hasState", state_uri),
-            mk_link(state_uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://FlowState"),
+            mk_link(
+                state_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://FlowState",
+            ),
             mk_link(state_uri, "ad4m://stateName", &lit_str("approved")),
             mk_link(state_uri, "ad4m://stateValue", &lit_num(1.0)),
             mk_link(
@@ -3967,7 +4022,11 @@ mod tests {
 
         let flow_uri = "test://LooseFlow";
         let links = vec![
-            mk_link(flow_uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://Flow"),
+            mk_link(
+                flow_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
             mk_link(flow_uri, "ad4m://flowName", &lit_str("Loose")),
             mk_link(
                 flow_uri,
@@ -3998,10 +4057,18 @@ mod tests {
         let flow_uri = "test://PlainFlow";
         let state_uri = "test://Plain.done";
         let links = vec![
-            mk_link(flow_uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://Flow"),
+            mk_link(
+                flow_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
             mk_link(flow_uri, "ad4m://flowName", &lit_str("Plain")),
             mk_link(flow_uri, "ad4m://hasState", state_uri),
-            mk_link(state_uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://FlowState"),
+            mk_link(
+                state_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://FlowState",
+            ),
             mk_link(state_uri, "ad4m://stateName", &lit_str("done")),
             mk_link(state_uri, "ad4m://stateValue", &lit_num(1.0)),
         ];
@@ -4031,7 +4098,11 @@ mod tests {
         let good_rule = r#"{"n":5,"fromRole":{"className":"Reviewer","didProperty":"$did"}}"#;
         let flow_uri = "test://GoodFlow";
         let links = vec![
-            mk_link(flow_uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://Flow"),
+            mk_link(
+                flow_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
             mk_link(flow_uri, "ad4m://flowName", &lit_str("Good")),
             mk_link(
                 flow_uri,
@@ -4078,7 +4149,11 @@ mod tests {
     /// order is the defect.
     fn contested_flow_links(rules: &[&str]) -> Vec<Link> {
         let mut links = vec![
-            mk_link(CONTESTED_URI, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://Flow"),
+            mk_link(
+                CONTESTED_URI,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
             mk_link(CONTESTED_URI, "ad4m://flowName", &lit_str("Contested")),
         ];
         for r in rules {
@@ -4216,7 +4291,11 @@ mod tests {
 
         let build = |rules: &[&str]| {
             let mut links = vec![
-                mk_link(flow_uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://Flow"),
+                mk_link(
+                    flow_uri,
+                    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                    "ad4m://Flow",
+                ),
                 mk_link(flow_uri, "ad4m://flowName", &lit_str("StateContested")),
                 // A readable, WEAKER flow-level rule to fall back to, so
                 // this test can tell a refusal from a fall-through.
@@ -4226,7 +4305,11 @@ mod tests {
                     &format!("literal:string:{}", urlencoding::encode(INJECTED_RULE)),
                 ),
                 mk_link(flow_uri, "ad4m://hasState", state_uri),
-                mk_link(state_uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://FlowState"),
+                mk_link(
+                    state_uri,
+                    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                    "ad4m://FlowState",
+                ),
                 mk_link(state_uri, "ad4m://stateName", &lit_str("approved")),
                 mk_link(state_uri, "ad4m://stateValue", &lit_num(1.0)),
             ];
@@ -4454,12 +4537,20 @@ mod tests {
     /// supplies.
     fn shadowed_flow_links(states: &[StateSpec]) -> Vec<Link> {
         let mut links = vec![
-            mk_link(SHADOW_FLOW_URI, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://Flow"),
+            mk_link(
+                SHADOW_FLOW_URI,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
             mk_link(SHADOW_FLOW_URI, "ad4m://flowName", &lit_str("Shadowed")),
         ];
         for s in states {
             links.push(mk_link(SHADOW_FLOW_URI, "ad4m://hasState", s.uri));
-            links.push(mk_link(s.uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://FlowState"));
+            links.push(mk_link(
+                s.uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://FlowState",
+            ));
             // An empty name models a state whose `stateName` link is absent
             // — no link at all, not a link carrying `""`.
             if !s.name.is_empty() {
@@ -4870,7 +4961,11 @@ mod tests {
     fn parse_flow_from_links_treats_absent_input_types_as_empty() {
         let flow_uri = "test://EmptyFlow";
         let links = vec![
-            mk_link(flow_uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://Flow"),
+            mk_link(
+                flow_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
             mk_link(flow_uri, "ad4m://flowName", &lit_str("Empty")),
         ];
         let flow = parse_flow_from_links(&links, flow_uri).expect("reader");
@@ -4888,7 +4983,11 @@ mod tests {
         // whichever state happened to be discovered first.
         let flow_uri = "order://OrderFlow";
         let mut links = vec![
-            mk_link(flow_uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://Flow"),
+            mk_link(
+                flow_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
             mk_link(flow_uri, "ad4m://flowName", &lit_str("Order")),
             mk_link(flow_uri, "ad4m://namespace", &lit_str("order://")),
         ];
@@ -4931,7 +5030,11 @@ mod tests {
         fn flow_with_states_in_order(order: &[(&str, f64)]) -> SHACLFlow {
             let flow_uri = "tie://TieFlow";
             let mut links = vec![
-                mk_link(flow_uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://Flow"),
+                mk_link(
+                    flow_uri,
+                    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                    "ad4m://Flow",
+                ),
                 mk_link(flow_uri, "ad4m://flowName", &lit_str("Tie")),
                 mk_link(flow_uri, "ad4m://namespace", &lit_str("tie://")),
             ];
@@ -4981,7 +5084,11 @@ mod tests {
         // value is undecodable has no claim to being first.
         let flow_uri = "nan://NanFlow";
         let mut links = vec![
-            mk_link(flow_uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://Flow"),
+            mk_link(
+                flow_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
             mk_link(flow_uri, "ad4m://flowName", &lit_str("Nan")),
             mk_link(flow_uri, "ad4m://namespace", &lit_str("nan://")),
         ];
@@ -5166,7 +5273,11 @@ mod tests {
             for rev in [false, true] {
                 let flow_uri = "xrt://XFlow";
                 let mut links = vec![
-                    mk_link(flow_uri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "ad4m://Flow"),
+                    mk_link(
+                        flow_uri,
+                        "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                        "ad4m://Flow",
+                    ),
                     mk_link(flow_uri, "ad4m://flowName", &lit_str("X")),
                     mk_link(flow_uri, "ad4m://namespace", &lit_str("xrt://")),
                 ];

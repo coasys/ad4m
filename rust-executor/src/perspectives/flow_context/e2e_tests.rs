@@ -374,7 +374,14 @@ async fn load_shacl_flows_ignores_links_that_do_not_count() {
     }
 
     store_flow(&perspective, "Delivery", "delivery://", &[], &signer).await;
-    store_flow(&perspective, "Other", "other://", &["http://www.w3.org/1999/02/22-rdf-syntax-ns#type"], &signer).await;
+    store_flow(
+        &perspective,
+        "Other",
+        "other://",
+        &["http://www.w3.org/1999/02/22-rdf-syntax-ns#type"],
+        &signer,
+    )
+    .await;
 
     let flows = load_shacl_flows(&EvalStop::none(), &perspective)
         .await

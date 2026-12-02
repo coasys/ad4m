@@ -27,8 +27,7 @@
 //!   [`rebuild`] computes every subject again.
 
 use super::{
-    annotation_values, status_str, target_to_storage_term, ONT_PROOF_VALID, ONT_STATUS,
-    RDF_REIFIES,
+    annotation_values, status_str, target_to_storage_term, ONT_PROOF_VALID, ONT_STATUS, RDF_REIFIES,
 };
 use crate::types::LinkStatus;
 use anyhow::Error;
@@ -60,6 +59,10 @@ pub struct TypeRules {
     pub classes: Vec<ClassRule>,
     /// `(abstract class, concrete classes that conform to it)`.
     pub abstracts: Vec<(String, Vec<String>)>,
+    /// Set only on a bare fixture store (`model_query::test_helpers::ensure_type_rules`), whose
+    /// links carry placeholder proofs: whether an unverified link is evidence there.
+    #[cfg(test)]
+    pub fixture: Option<bool>,
 }
 
 impl TypeRules {
@@ -119,9 +122,7 @@ fn facts(
     let mut all: HashMap<String, Vec<Term>> = HashMap::new();
     let mut shared: HashMap<String, Vec<Term>> = HashMap::new();
     for predicate in rules.predicates() {
-        let Ok(p) = NamedNode::new(predicate) else {
-            continue;
-        };
+        let p = NamedNode::new_unchecked(predicate);
         for quad in tx.quads_for_pattern(
             Some(subject.as_ref().into()),
             Some(p.as_ref()),
@@ -140,10 +141,12 @@ fn facts(
                 let NamedOrBlankNode::NamedNode(reifier) = reifier?.subject else {
                     continue;
                 };
-                if !annotation_values(tx, &reifier, ONT_PROOF_VALID)?
+                let verified = annotation_values(tx, &reifier, ONT_PROOF_VALID)?
                     .iter()
-                    .any(|v| v == "true")
-                {
+                    .any(|v| v == "true");
+                #[cfg(test)]
+                let verified = verified || rules.fixture == Some(true);
+                if !verified {
                     continue;
                 }
                 counts = true;
@@ -152,10 +155,15 @@ fn facts(
                     .any(|v| v == status_str(&LinkStatus::Shared));
             }
             if counts {
-                all.entry(predicate.to_string()).or_default().push(object.clone());
+                all.entry(predicate.to_string())
+                    .or_default()
+                    .push(object.clone());
             }
             if is_shared {
-                shared.entry(predicate.to_string()).or_default().push(object);
+                shared
+                    .entry(predicate.to_string())
+                    .or_default()
+                    .push(object);
             }
         }
     }
@@ -212,10 +220,10 @@ pub fn refresh<'a>(
         .filter(|(_, predicate)| rules.reads(predicate))
         .map(|(source, _)| source)
         .collect();
+    // `new_unchecked` as the store writes links: a legacy-spelled id (`literal://string:x`)
+    // does not parse as an IRI and is a subject all the same.
     for source in subjects {
-        if let Ok(subject) = NamedNode::new(source) {
-            refresh_one(tx, rules, &subject)?;
-        }
+        refresh_one(tx, rules, &NamedNode::new_unchecked(source))?;
     }
     Ok(())
 }
@@ -241,7 +249,7 @@ pub fn rebuild(tx: &mut Transaction<'_>, rules: &TypeRules) -> Result<usize, Err
             .first()
             .map(|(p, _)| p.as_str())
             .or_else(|| rule.required.first().map(String::as_str));
-        let Some(Ok(p)) = first.map(NamedNode::new) else {
+        let Some(p) = first.map(NamedNode::new_unchecked) else {
             continue;
         };
         for quad in tx.quads_for_pattern(
@@ -278,8 +286,8 @@ pub fn rebuild(tx: &mut Transaction<'_>, rules: &TypeRules) -> Result<usize, Err
         .count())
 }
 
-/// The classes `subject` has in the named derived graph, sorted. For tests that pin the index.
-#[cfg(test)]
+/// The classes `subject` has in the named derived graph, sorted: the concrete classes and the
+/// abstract ones.
 pub(crate) fn types_of(store: &super::SparqlStore, graph_name: &str, subject: &str) -> Vec<String> {
     let mut out: Vec<String> = store
         .store
@@ -289,13 +297,25 @@ pub(crate) fn types_of(store: &super::SparqlStore, graph_name: &str, subject: &s
             None,
             Some(graph(graph_name)),
         )
-        .map(|q| match q.unwrap().object {
-            Term::NamedNode(n) => n.into_string(),
-            other => other.to_string(),
+        .filter_map(|q| match q.ok()?.object {
+            Term::NamedNode(n) => Some(n.into_string()),
+            _ => None,
         })
         .collect();
     out.sort();
     out
+}
+
+/// [`types_of`] without the abstract classes: the classes an instance is, not what it has.
+pub(crate) fn concrete_types_of(
+    store: &super::SparqlStore,
+    graph_name: &str,
+    subject: &str,
+) -> Vec<String> {
+    let rules = store.type_rules();
+    let mut classes = types_of(store, graph_name, subject);
+    classes.retain(|c| rules.classes.iter().any(|rule| &rule.class == c));
+    classes
 }
 
 #[cfg(test)]
@@ -368,7 +388,11 @@ mod tests {
                     required: vec!["t://body".into()],
                 },
             ],
-            abstracts: vec![("ad4m://TextContent".into(), vec![MESSAGE.into(), POST.into()])],
+            abstracts: vec![(
+                "ad4m://TextContent".into(),
+                vec![MESSAGE.into(), POST.into()],
+            )],
+            ..TypeRules::default()
         }
     }
 
@@ -392,11 +416,23 @@ mod tests {
         let (store, signer) = store_with_rules();
         let s = "t://a";
         store
-            .add_link(&link(&signer, s, FLAG, "t://text_block", LinkStatus::Shared))
+            .add_link(&link(
+                &signer,
+                s,
+                FLAG,
+                "t://text_block",
+                LinkStatus::Shared,
+            ))
             .unwrap();
         assert!(all(&store, s).is_empty());
         store
-            .add_link(&link(&signer, s, HAS_TEXT, "literal://string:hi", LinkStatus::Shared))
+            .add_link(&link(
+                &signer,
+                s,
+                HAS_TEXT,
+                "literal:string:hi",
+                LinkStatus::Shared,
+            ))
             .unwrap();
         assert_eq!(all(&store, s), vec![TEXT_CONTENT, POST, TEXT_BLOCK]);
     }
@@ -407,7 +443,13 @@ mod tests {
         let (store, signer) = store_with_rules();
         let s = "t://a";
         let flag = link(&signer, s, FLAG, "t://text_block", LinkStatus::Shared);
-        let text = link(&signer, s, HAS_TEXT, "literal://string:hi", LinkStatus::Shared);
+        let text = link(
+            &signer,
+            s,
+            HAS_TEXT,
+            "literal:string:hi",
+            LinkStatus::Shared,
+        );
         store.add_link(&flag).unwrap();
         store.add_link(&text).unwrap();
         assert_eq!(all(&store, s), vec![TEXT_CONTENT, POST, TEXT_BLOCK]);
@@ -423,7 +465,7 @@ mod tests {
     fn a_subject_has_every_class_it_conforms_to() {
         let (store, signer) = store_with_rules();
         let s = "t://img";
-        for (p, o) in [(HAS_TEXT, "literal://string:x"), (HAS_IMAGE, "t://i.png")] {
+        for (p, o) in [(HAS_TEXT, "literal:string:x"), (HAS_IMAGE, "t://i.png")] {
             store
                 .add_link(&link(&signer, s, p, o, LinkStatus::Shared))
                 .unwrap();
@@ -437,11 +479,15 @@ mod tests {
         let (store, signer) = store_with_rules();
         let s = "t://f";
         let real = link(&signer, s, FLAG, "t://other", LinkStatus::Shared);
+        store.add_link(&forged(&real, "t://text_block")).unwrap();
         store
-            .add_link(&forged(&real, "t://text_block"))
-            .unwrap();
-        store
-            .add_link(&link(&signer, s, HAS_TEXT, "literal://string:x", LinkStatus::Shared))
+            .add_link(&link(
+                &signer,
+                s,
+                HAS_TEXT,
+                "literal:string:x",
+                LinkStatus::Shared,
+            ))
             .unwrap();
         assert_eq!(all(&store, s), vec![TEXT_CONTENT, POST]);
         assert_eq!(types(&store, SHARED_GRAPH, s), vec![TEXT_CONTENT, POST]);
@@ -456,7 +502,13 @@ mod tests {
             .add_link(&link(&signer, s, FLAG, "t://text_block", LinkStatus::Local))
             .unwrap();
         store
-            .add_link(&link(&signer, s, HAS_TEXT, "literal://string:x", LinkStatus::Shared))
+            .add_link(&link(
+                &signer,
+                s,
+                HAS_TEXT,
+                "literal:string:x",
+                LinkStatus::Shared,
+            ))
             .unwrap();
         assert_eq!(all(&store, s), vec![TEXT_CONTENT, POST, TEXT_BLOCK]);
         assert_eq!(types(&store, SHARED_GRAPH, s), vec![TEXT_CONTENT, POST]);
@@ -470,7 +522,13 @@ mod tests {
         let signer = TestSigner::generate();
         let s = "t://s";
         store
-            .add_link(&link(&signer, s, HAS_TEXT, "literal://string:x", LinkStatus::Shared))
+            .add_link(&link(
+                &signer,
+                s,
+                HAS_TEXT,
+                "literal:string:x",
+                LinkStatus::Shared,
+            ))
             .unwrap();
         assert!(all(&store, s).is_empty(), "no rule yet");
         assert_eq!(store.set_type_rules(rules()).unwrap(), 2);
@@ -488,7 +546,13 @@ mod tests {
         let (store, signer) = store_with_rules();
         let s = "t://m";
         store
-            .add_link(&link(&signer, s, "t://body", "literal://string:x", LinkStatus::Shared))
+            .add_link(&link(
+                &signer,
+                s,
+                "t://body",
+                "literal:string:x",
+                LinkStatus::Shared,
+            ))
             .unwrap();
         assert_eq!(all(&store, s), vec!["ad4m://TextContent", MESSAGE]);
         let sub = store
@@ -509,7 +573,13 @@ mod tests {
         let (store, signer) = store_with_rules();
         let s = "t://a";
         store
-            .add_link(&link(&signer, s, HAS_TEXT, "literal://string:x", LinkStatus::Shared))
+            .add_link(&link(
+                &signer,
+                s,
+                HAS_TEXT,
+                "literal:string:x",
+                LinkStatus::Shared,
+            ))
             .unwrap();
         assert_eq!(all(&store, s), vec![TEXT_CONTENT, POST]);
         let links = store.get_all_links(&EvalStop::none()).unwrap();
@@ -524,7 +594,13 @@ mod tests {
     fn clear_removes_the_derived_triples() {
         let (store, signer) = store_with_rules();
         store
-            .add_link(&link(&signer, "t://a", HAS_TEXT, "literal://string:x", LinkStatus::Shared))
+            .add_link(&link(
+                &signer,
+                "t://a",
+                HAS_TEXT,
+                "literal:string:x",
+                LinkStatus::Shared,
+            ))
             .unwrap();
         store.clear().unwrap();
         assert!(all(&store, "t://a").is_empty());
@@ -535,9 +611,21 @@ mod tests {
     fn a_diff_reclassifies_in_one_write() {
         let (store, signer) = store_with_rules();
         let s = "t://d";
-        let old = link(&signer, s, HAS_TEXT, "literal://string:old", LinkStatus::Shared);
+        let old = link(
+            &signer,
+            s,
+            HAS_TEXT,
+            "literal:string:old",
+            LinkStatus::Shared,
+        );
         store.add_link(&old).unwrap();
-        let new = link(&signer, s, "t://body", "literal://string:new", LinkStatus::Shared);
+        let new = link(
+            &signer,
+            s,
+            "t://body",
+            "literal:string:new",
+            LinkStatus::Shared,
+        );
         store.apply_diff(&[old], &[new], true).unwrap();
         assert_eq!(all(&store, s), vec!["ad4m://TextContent", MESSAGE]);
     }
@@ -551,9 +639,27 @@ mod tests {
         let mut links = Vec::new();
         for i in 0..n {
             let s = format!("t://s{i}");
-            links.push(link(&signer, &s, FLAG, "t://text_block", LinkStatus::Shared));
-            links.push(link(&signer, &s, HAS_TEXT, "literal://string:x", LinkStatus::Shared));
-            links.push(link(&signer, &s, "t://other", "literal://string:y", LinkStatus::Shared));
+            links.push(link(
+                &signer,
+                &s,
+                FLAG,
+                "t://text_block",
+                LinkStatus::Shared,
+            ));
+            links.push(link(
+                &signer,
+                &s,
+                HAS_TEXT,
+                "literal:string:x",
+                LinkStatus::Shared,
+            ));
+            links.push(link(
+                &signer,
+                &s,
+                "t://other",
+                "literal:string:y",
+                LinkStatus::Shared,
+            ));
         }
         let timed = |with_rules: bool| {
             let store = SparqlStore::new(None).unwrap();
@@ -575,6 +681,9 @@ mod tests {
             indexed
         );
         assert_eq!(all(&store, "t://s0"), vec![TEXT_CONTENT, POST, TEXT_BLOCK]);
-        assert_eq!(all(&store, &format!("t://s{}", n - 1)), vec![TEXT_CONTENT, POST, TEXT_BLOCK]);
+        assert_eq!(
+            all(&store, &format!("t://s{}", n - 1)),
+            vec![TEXT_CONTENT, POST, TEXT_BLOCK]
+        );
     }
 }

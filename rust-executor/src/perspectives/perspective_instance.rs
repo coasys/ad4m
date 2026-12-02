@@ -3716,11 +3716,15 @@ impl PerspectiveInstance {
     /// the classification makes ends when the call's gate fires.
     pub fn subject_classes_of_stopped(
         &self,
-        stop: &EvalStop,
+        _stop: &EvalStop,
         uris: &[String],
     ) -> Result<std::collections::HashMap<String, Vec<String>>, AnyError> {
         let resolver = self.shape_resolver();
-        super::subject_classes_of::subject_classes_of(stop, &self.sparql_store, &resolver, uris)
+        Ok(super::subject_classes_of::indexed_subject_classes_of(
+            &self.sparql_store,
+            &resolver,
+            uris,
+        ))
     }
 
     /// Cancellation-aware async variant of [`Self::sparql_query`].
@@ -9815,7 +9819,10 @@ mod tests {
             &perspective,
             "Typed",
             VERDICT_SDNA,
-            &[("ns://Typed", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type")],
+            &[(
+                "ns://Typed",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            )],
             &signer,
         );
         store_shacl_links(
@@ -9864,7 +9871,10 @@ mod tests {
             &perspective,
             "Typed",
             VERDICT_SDNA,
-            &[("ns://Typed", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type")],
+            &[(
+                "ns://Typed",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            )],
             &signer,
         );
         store_shacl_links(
@@ -11515,7 +11525,12 @@ mod tests {
             "a property that declares no `local` must stay shared",
         );
         assert_eq!(
-            status_of(&perspective, "t://cache/1", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type").await,
+            status_of(
+                &perspective,
+                "t://cache/1",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+            )
+            .await,
             vec![LinkStatus::Shared],
             "a class marker on no local property's predicate must stay shared",
         );
@@ -12404,7 +12419,10 @@ mod tests {
 
         // Re-registering the existing class with both options.
         let err = perspective
-            .register_shape_json(&post_shacl(Some("http://www.w3.org/2001/XMLSchema#string")), &ctx)
+            .register_shape_json(
+                &post_shacl(Some("http://www.w3.org/2001/XMLSchema#string")),
+                &ctx,
+            )
             .await
             .expect_err("both datatype and class must be refused");
         assert!(err.to_string().contains("datatype"), "{err}");
@@ -12420,7 +12438,8 @@ mod tests {
         // a valid entry comes first: nothing of either may be written.
         perspective
             .register_shape_json(
-                &post_shacl(Some("http://www.w3.org/2001/XMLSchema#string")).replace("ns://Post", "ns://Draft"),
+                &post_shacl(Some("http://www.w3.org/2001/XMLSchema#string"))
+                    .replace("ns://Post", "ns://Draft"),
                 &ctx,
             )
             .await

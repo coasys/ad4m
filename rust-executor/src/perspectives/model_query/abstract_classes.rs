@@ -94,7 +94,12 @@ impl AbstractIndex {
                 "<ad4m://SubjectClass>"
             ),
             shape_once = guard.join_once("?_ga_shape", "?targetClass", "<ad4m://shape>", "?shape"),
-            prop_once = guard.join_once("?_ga_prop", "?shape", "<http://www.w3.org/ns/shacl#property>", "?prop"),
+            prop_once = guard.join_once(
+                "?_ga_prop",
+                "?shape",
+                "<http://www.w3.org/ns/shacl#property>",
+                "?prop"
+            ),
             alias_once = guard.join_once(
                 "?_ga_alias",
                 "?prop",
