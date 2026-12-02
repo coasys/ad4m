@@ -245,13 +245,13 @@ export class ApiClient {
      *  and the applied watch, the same gap a reconnect has: a superseded
      *  socket's events are not dispatched, since past the new watch an event
      *  would reach both sockets and deliver twice. A client whose old token the
-     *  executor refused connects again for its event handlers. */
+     *  executor refused connects again for its event handlers and pending calls. */
     setToken(token: string): void {
         const changed = token !== this.token
         this.token = token
         if (this._authFailed !== null) {
             this._authFailed = null
-            if (this._handlers.size > 0) this._ensureWs()
+            if (this._handlers.size > 0 || this._pendingCalls.size > 0) this._ensureWs()
             return
         }
         if (!changed) return
