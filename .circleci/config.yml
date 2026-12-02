@@ -761,6 +761,11 @@ jobs:
           name: Test feed-scale.sh
           command: bash scripts/feed-scale.test.sh
       - run:
+          # Fake WS-RPC, stdlib only, no network; well under a second. The template choice,
+          # the copy of invalid links and the catch-up pass of a rerun.
+          name: Test republish-space
+          command: python3 scripts/republish-space.test.py
+      - run:
           # Fake sudo and apt, no root, no network; about a second. The browser libraries'
           # install waits while another job on the runner host holds apt's lock.
           name: Test install-browser-deps.sh

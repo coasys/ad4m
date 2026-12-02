@@ -23,11 +23,15 @@ neighbourhood. The move has three steps:
 `scripts/republish-space` does steps 1 and 2 for a neighbourhood on the server
 link language. After step 2, the script reads the old neighbourhood one more
 time. It adds to the copy each link with the link status `Shared` that the
-copy does not have. This catch-up pass occurs one time only. Thus tell the
-members to stop writing to the old neighbourhood when they get the new URL.
+copy does not have. This is the catch-up pass. Each later run of the script
+for the same neighbourhood does the catch-up pass again. Thus the members stop
+writing to the old neighbourhood at a time that you tell them. After that
+time, you run the script one more time. Then you send the new URL. Refer to
+"Move one neighbourhood".
 
 The script needs Python 3 and the Python package `websockets`. To install the
-package, run `pip3 install websockets`.
+package, run `pip3 install websockets`. To test the script without an
+executor, run `python3 scripts/republish-space.test.py`. CI runs this test.
 
 ## When to move neighbourhoods
 
@@ -73,13 +77,13 @@ example is a move to the p-diff-sync DNA that has `proof.anchor`.
 | Links with the link status `Shared` | The script copies each link expression with its author, timestamp and proof. Members see the same authors. As the operator, the script copies through `runtime.exportData` and `runtime.importData`. As a managed agent, it copies through `perspective.queryLinks` and `perspective.addLinkExpression`. Both paths keep the signed link expression. `runtime.importData` skips a link whose predicate is in the metadata vocabulary of the store (`rdf:reifies`, `ad4m://ontology/…`, `ad4m://system/…`). The script shows the number of skipped links and does not count them as copied. |
 | Link verdicts | Each executor judges each copied link again when it stores the link in the new perspective. Thus a link verdict can be different from the link verdict in the old perspective. A link of a key that is revoked when the executor stores the copy can get the link verdict `flagged`, also if the old perspective shows `valid`. A `revoke` with a `since` time flags each link that the executor first receives at or after `since`. The executor receives each copied link again. A link can be `cantCheck` until the executor reads the key log of the signer. |
 | Links with the link status `Local` | The script copies the local links of the owner's perspective. They keep the link status `Local`, so they do not go to the new link-server room. The local links of other members stay in the old perspective on their executors. The script does not move them, and the new URL does not give them. |
-| Links with the link verdict `invalid` | Both paths copy them: `runtime.exportData` reads all stored links, and the script reads with `perspective.queryLinks` and `includeUnverified: true`. The executor judges them again when it stores the copy. The verification in step 5 does not expect them, because `perspective.snapshot` does not show them. |
+| Links with the link verdict `invalid` | Both paths copy them: `runtime.exportData` reads all stored links, and the script reads with `perspective.queryLinks` and `includeUnverified: true`. The executor judges them again when it stores the copy. The verification in step 7 of "Move one neighbourhood" does not expect them, because `perspective.snapshot` does not show them. |
 | Link-server room and room key | The new link-server room has a new `UID` and a new room key. The agent that runs the script authenticates first, so it becomes the admin of the new link-server room. The admitted DIDs and the room keys of the old link-server room do not move. |
 | Members | Each member joins the new URL. On a link server with an allowlist, the link-server operator must admit each member to the new link-server room first. A member who does not join stays in the old link-server room. |
 | Neighbourhood meta | The new neighbourhood expression has the meta of the old one. |
 | Executor data of the old perspective | Settings and mounts of the old perspective stay with the old perspective. Each member sets them again on the new perspective. |
 | WE space record | The `we://url` link names the old neighbourhood address (the old URL without `neighbourhood://`). The script shows each link that names the old neighbourhood address. |
-| Old link-server room and old perspective | The script does not change them. The catch-up pass after the publish copies the links with the link status `Shared` that the old perspective has at that time. Links that members add there after the catch-up pass do not go to the new neighbourhood. |
+| Old link-server room and old perspective | The script does not change them. Each catch-up pass copies the links with the link status `Shared` that the old perspective of the owner has at that time. Links that members add there after the last catch-up pass do not go to the new neighbourhood. Thus the old neighbourhood is read-only after the stop time. |
 
 ## Release order
 
@@ -113,7 +117,11 @@ not own.
 
 In these steps, `<credential file>` is a file that holds the admin credential.
 
-1. Make a list of the neighbourhoods on the server link language:
+1. Tell the members about the move. Give them a stop time. After the stop
+   time, the members must not write to the old neighbourhood. A link that a
+   member writes after the stop time does not go to the new neighbourhood.
+
+2. Make a list of the neighbourhoods on the server link language:
 
    ```bash
    scripts/republish-space --list --auth-file <credential file>
@@ -124,7 +132,7 @@ In these steps, `<credential file>` is a file that holds the admin credential.
    shows the old source language address. A neighbourhood on the new bundle
    shows the new source language address.
 
-2. Do a dry run. The dry run reads the neighbourhood, selects the new source
+3. Do a dry run. The dry run reads the neighbourhood, selects the new source
    language and then stops. It changes nothing.
 
    ```bash
@@ -148,7 +156,7 @@ In these steps, `<credential file>` is a file that holds the admin credential.
      `--template`;
    - a neighbourhood that another agent owns.
 
-3. Run the script again without `--dry-run`.
+4. Run the script again without `--dry-run`.
 
    As the operator, `--export-file` sets the file that the executor writes
    the export to. This path is on the host of the executor. The default is
@@ -163,32 +171,39 @@ In these steps, `<credential file>` is a file that holds the admin credential.
    - the number of links that go to the new link-server room;
    - the links that name the old neighbourhood address.
 
-   If you run the script again, it shows the same line and changes nothing.
-
    If the script stops before it publishes, an unpublished perspective stays.
    Its name is `<name> (republished from <uuid>)`. Remove this perspective
    with `perspective.remove`, then run the script again.
 
-4. On a link server with an allowlist, admit the verification agent of step 5.
+5. After the stop time, run the script again without `--dry-run`. Before you
+   do this, make sure that the old perspective of the owner has the last
+   links of the members. For example, compare the number of links with the
+   link status `Shared` on the executor of the owner and on the executor of
+   each member. The script finds the copy of step 4 and makes no second copy.
+   It does the catch-up pass again and shows the number of links that it
+   added. Then it shows the same line as in step 4. A run with `--dry-run`
+   does not do the catch-up pass.
+
+6. On a link server with an allowlist, admit the verification agent of step 7.
    The link-server operator admits its DID to the new link-server room. To do
    this, use the operator page or `POST /api/rooms/<new UID>/acl`. Refer to
    "Approving DIDs" in `link-server/README.md`.
 
-5. Make sure that a second agent gets the links. Run the script again with
+7. Make sure that a second agent gets the links. Run the script again with
    `--verify-url` and `--verify-auth-file` for an agent on a different
-   executor. The script finds the copy of step 3 and makes no second copy. It
-   makes this agent join the new URL. Then it waits until the agent has each
-   link of the copy with the link status `Shared`, with the same author,
-   timestamp and link. If a link is missing after `--verify-timeout` seconds,
-   the script stops with an error. On a link server with no allowlist, you can
-   also give these options in step 3.
+   executor. The script finds the copy of step 4 and does the catch-up pass
+   again. It makes this agent join the new URL. Then it waits until the agent
+   has each link of the copy with the link status `Shared`, with the same
+   author, timestamp and link. If a link is missing after `--verify-timeout`
+   seconds, the script stops with an error. On a link server with no
+   allowlist, you can also give these options in step 5.
 
-6. On a link server with an allowlist, admit the members. The admitted DIDs of
+8. On a link server with an allowlist, admit the members. The admitted DIDs of
    the old link-server room are the list of members. The link-server operator
-   admits each DID to the new link-server room, as in step 4.
+   admits each DID to the new link-server room, as in step 6.
 
-7. Send the new URL to the members. Tell them to stop writing to the old
-   neighbourhood.
+9. Send the new URL to the members. The old neighbourhood stays read-only.
+   Tell the members not to write to it.
 
 ### Steps for a WE member
 
@@ -237,13 +252,17 @@ scripts/republish-space --list --mine "${auth[@]}" | awk -v t="$old" '$3 == t { 
   done
 ```
 
-1. Run the loop with `--dry-run`.
-2. Read the result of each dry run.
-3. Run the loop again without `--dry-run`.
-4. Send `migrations.txt` to the person who tells the members.
+1. Tell the members of each neighbourhood the stop time, as in step 1 of
+   "Move one neighbourhood".
+2. Run the loop with `--dry-run`.
+3. Read the result of each dry run.
+4. Run the loop again without `--dry-run`.
+5. After the stop time, run the loop again without `--dry-run`. For a moved
+   neighbourhood, the script does the catch-up pass and shows the same line
+   again.
+6. Send `migrations.txt` to the person who tells the members.
 
-You can run the loop again with no risk. For a moved neighbourhood, the script
-shows the same line again.
+You can run the loop again with no risk.
 
 On a headless executor or on staging, run the loop on the host of the
 executor. Use the admin credential and give `--url` with the RPC port of the
@@ -266,32 +285,47 @@ room stays on the link server until the link-server operator deletes it.
 ## Example
 
 This test ran on one link server with `--auto-admit` and two executors in
-multi-user mode. Alice owns a neighbourhood on executor 1. It has 301 links:
-150 links by Alice, 150 links by Bob, and one WE space record. Bob is on
-executor 2. Both executors know the old and the new source language.
-
-The output below comes from an earlier version of the script. The current
-script also shows a `catch-up` line, copies through `perspective.queryLinks`
-and shows the copied links as `<copied> of <read> links read`.
+multi-user mode. Alice owns a neighbourhood on executor 1. It has 301 links
+with the link status `Shared`: 150 links by Alice, 150 links by Bob, and one
+link with the link verdict `invalid`. Bob and Carol are on executor 2. Both
+executors know the old and the new source language.
 
 ```text
-$ republish-space <alice's uuid> --login alice@example.com \
+$ republish-space <alice's uuid> --auth-file alice.jwt
+  added 301/301
+copied      301 of 301 links read, via perspective.queryLinks + perspective.addLinkExpression (not the operator) (0.1s)
+published   neighbourhood://QmzSYwdcWPw2…, link language QmzSYwdcuNsU…, perspective dff2513f-…
+catch-up    0 shared links of the source added after the first read
+            301 links in the copy: 300 shared links go to the new room, 0 local links stay on this executor (3.5s)
+neighbourhood://QmzSYwdjDdsW… neighbourhood://QmzSYwdcWPw2…
+
+(Alice adds one link to the old neighbourhood.)
+
+$ republish-space <alice's uuid> --auth-file alice.jwt
+already republished as perspective dff2513f-…
+  added 1/1
+catch-up    1 shared links of the source added
+neighbourhood://QmzSYwdjDdsW… neighbourhood://QmzSYwdcWPw2…
+
+$ republish-space <alice's uuid> --auth-file alice.jwt \
     --verify-url ws://127.0.0.1:15430/api/v1/ws --verify-auth-file carol.jwt
-  copied      301 links read, 301 in the copy, via perspective.snapshot + perspective.addLinkExpression (0.2s)
-  published   neighbourhood://QmzSYwdbjD9L…, …
-              301 shared links go to the new room; 0 local links stay on this executor (0.2s)
-              1 links name the old address QmzSYwdj5rTB…, e.g. [{'predicate': 'we://url', …}]
-  verify      joiner … holds 301 links, 301/301 shared links with the same author, timestamp and link, after 1.1s
-neighbourhood://QmzSYwdj5rTB… neighbourhood://QmzSYwdbjD9L…
+already republished as perspective dff2513f-…
+catch-up    0 shared links of the source added
+verify      joiner … holds 301 links, 301/301 shared links with the same author, timestamp and link, after 2.6s; authors [<alice>, <bob>]
+neighbourhood://QmzSYwdjDdsW… neighbourhood://QmzSYwdcWPw2…
+
+$ republish-space <uuid of the copy> --auth-file alice.jwt --dry-run
+Refusing: the source already uses the new template QmzSYwdnAcbE…
 ```
 
 Results:
 
 | Check | Result |
 |---|---|
-| Time of the run | 1.4 s |
-| Second run | Same line, no change, 0.1 s |
-| Bob joins the new URL on executor 2 | Bob has the same 301 links: 150 by Bob, 151 by Alice |
-| Old perspective | Same 301 links and same URL |
-| Copy | Same links with the same signatures |
+| Time of the first run | 3.6 s |
+| Run after the new link | The catch-up pass adds the new link. The next run adds 0 links. |
+| Carol joins the new URL on executor 2 | Carol has the 301 links that are not `invalid`: 150 by Bob, 151 by Alice |
+| Old perspective | Same links and same URL |
+| Copy | The first run copies the 301 links with the same signatures. The `invalid` link keeps the link status `Shared` and the link verdict `invalid`. |
+| The copy as the source | The script refuses it |
 | Operator: a neighbourhood of the main agent with 301 links | `runtime.importData` gives `imported 301, covered 0, skipped 0` in 0.1 s. A second agent has all 301 links after 1.0 s. |

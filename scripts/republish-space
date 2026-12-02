@@ -39,8 +39,10 @@ A run does this:
      invalid, same author, timestamp and link.
 
 The source is only read. stdout gets one line, "<old url> <new url>"; progress goes to
-stderr. A second run finds the published copy by name, prints the same line and, with
---verify-url, runs step 5 on it; an unpublished copy left by a broken run is refused.
+stderr. A second run finds the published copy by name, runs the catch-up pass of step 4
+again (not with --dry-run), prints the same line and, with --verify-url, runs step 5 on
+it; an unpublished copy left by a broken run is refused. So the owner runs it once more
+after the members have stopped writing to the old neighbourhood.
 Credentials come from a file or the terminal, so no secret appears in argv or in the
 shell history.
 """
@@ -291,11 +293,13 @@ async def run(args):
 
         existing = [q for q in await rpc("perspective.all") if q.get("name") == name]
         if existing and existing[0].get("sharedUrl"):
-            new_url = existing[0]["sharedUrl"]
-            log(f"already republished as perspective {existing[0]['uuid']}")
+            new_uuid, new_url = existing[0]["uuid"], existing[0]["sharedUrl"]
+            log(f"already republished as perspective {new_uuid}")
+            if not args.dry_run:
+                log(f"catch-up    {await catch_up(rpc, args.uuid, new_uuid)} shared links of the source added")
             print(f"{old_url} {new_url}")
             if args.verify_url:
-                await verify(args, new_url, shown_shared(await links_of(rpc, existing[0]["uuid"])))
+                await verify(args, new_url, shown_shared(await links_of(rpc, new_uuid)))
             return
         if existing:
             sys.exit(f"Refusing: perspective {existing[0]['uuid']} ({name!r}) is an unpublished copy from an "
