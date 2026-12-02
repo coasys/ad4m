@@ -1473,8 +1473,10 @@ pub async fn recheck_key_grants(
                 // renewal that checked the key during the waits keeps its grant, a
                 // grace that ran out during them ends it, and a renewal racing the
                 // end is refused.
-                let decided = now.saturating_add(started.elapsed().as_secs());
+                // The time is read inside the predicate, under the lock, so a wait for the
+                // lock counts too.
                 ended += end_on_verdict(&grants, &key, |g| {
+                    let decided = now.saturating_add(started.elapsed().as_secs());
                     silent.contains(&g.id)
                         || g.key.as_ref().is_some_and(|b| {
                             decided.saturating_sub(b.checked_at()) >= STORE_OUTAGE_GRACE
