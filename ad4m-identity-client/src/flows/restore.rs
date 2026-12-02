@@ -341,6 +341,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             if !lock.revoke.key_ids.is_empty() {
                 head = publish_pending(
                     self.executor,
+                    self.vault,
                     &self.did,
                     &self.seed,
                     &lock.revoke,

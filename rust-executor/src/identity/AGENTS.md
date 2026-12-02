@@ -230,11 +230,10 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   the main agent only the operator (the admin credential; the custody credential reaches them
   through `CUSTODY_METHODS`, acting as the main agent), never an
   app token on the main agent; a user's session (or an app the user approved) for its own
-  managed agent. `postRequest` and `deleteRequest` take the same guard: a post, and a
-  deletion without a given request, are signed by the agent's device key alone, so they speak
-  for this device to the identity's other devices. `recordPut` keeps `Cap(agent:UPDATE)`: the
-  record's envelope is signed by a key of the identity, which the device's request only
-  carries. `unlinkSelf` ends the device key for good, so its guard is
+  managed agent. `record`, `recordPut`, `requests`, `postRequest` and `deleteRequest` take
+  the same guard: a post, and any of the others without a given request, are signed by the
+  agent's device key alone, so they speak for this device to the identity's other devices
+  (and read its request box and sealed record). `unlinkSelf` ends the device key for good, so its guard is
   `Guard::UserLoginOrOperator`: the operator, or a user's login on a managed agent
   (`LiveGrant::is_login`: a password login, whose `request_id` is its own id, or a key
   session, whose key binding is not delegated), never an app the user approved, though it

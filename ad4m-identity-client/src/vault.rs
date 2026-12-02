@@ -291,6 +291,11 @@ pub trait Vault: Send + Sync {
     /// Forgets the versions of `scid`'s record seen so far: a caller that means to read an
     /// older version on purpose resets the mark first.
     fn record_seen_reset(&self, scid: &str) -> Result<(), VaultError>;
+    /// Notes `seq` as a head of `scid`'s key log the master key was used at and answers the
+    /// highest one noted before it (`None` before the first use). An executor can serve an older
+    /// log that is still valid, with a since-revoked device in it, so a flow refuses to use the
+    /// master key on a log whose head is under the answer (`crate::request`).
+    fn head_used(&self, scid: &str, seq: u64) -> Result<Option<u64>, VaultError>;
 }
 
 /// Who staged a master key ([`Vault::stage_master`]): an opaque token a rotating flow draws at
@@ -394,6 +399,7 @@ mod memory {
         pushes: Mutex<Vec<PendingPush>>,
         unlocks: Mutex<Vec<MasterUse>>,
         record_seen: Mutex<HashMap<String, u64>>,
+        head_used: Mutex<HashMap<String, u64>>,
     }
 
     impl MemoryVault {
@@ -421,6 +427,18 @@ mod memory {
 
     fn poisoned<T>(_: T) -> VaultError {
         VaultError::Unavailable("the memory vault's lock is poisoned".into())
+    }
+
+    /// Raises `scid`'s mark in `marks` to `value` and answers the mark before it.
+    fn raise(
+        marks: &Mutex<HashMap<String, u64>>,
+        scid: &str,
+        value: u64,
+    ) -> Result<Option<u64>, VaultError> {
+        let mut marks = marks.lock().map_err(poisoned)?;
+        let before = marks.get(scid).copied();
+        marks.insert(scid.to_string(), before.unwrap_or(0).max(value));
+        Ok(before)
     }
 
     impl Vault for MemoryVault {
@@ -598,16 +616,16 @@ mod memory {
         }
 
         fn record_seen(&self, scid: &str, version: u64) -> Result<Option<u64>, VaultError> {
-            let mut seen = self.record_seen.lock().map_err(poisoned)?;
-            let before = seen.get(scid).copied();
-            let high = before.map_or(version, |h| h.max(version));
-            seen.insert(scid.to_string(), high);
-            Ok(before)
+            raise(&self.record_seen, scid, version)
         }
 
         fn record_seen_reset(&self, scid: &str) -> Result<(), VaultError> {
             self.record_seen.lock().map_err(poisoned)?.remove(scid);
             Ok(())
+        }
+
+        fn head_used(&self, scid: &str, seq: u64) -> Result<Option<u64>, VaultError> {
+            raise(&self.head_used, scid, seq)
         }
     }
 

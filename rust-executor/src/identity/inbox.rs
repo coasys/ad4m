@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 use ad4m_identity_core::did_of;
 use ad4m_identity_core::inbox::{
     check_payload, pre_address, sign_pre_auth, Accept, InboxAddress as SealedAt, InboxBody,
-    InboxPayload,
+    InboxError, InboxPayload,
 };
 use ad4m_identity_core::link::{self, DeviceString};
 use ad4m_ldk::identity::{InboxAddress, InboxAuth, InboxMessage, InboxWrite};
@@ -561,8 +561,8 @@ impl IdentityService {
 
     /// One message of a pre-join inbox: a valid ticket is claimed for the main agent, and the
     /// claim sends `link-ticket`. True once a claim passed. Every message it acts on, or that is for
-    /// no one here, is acknowledged; one whose identity's log cannot be read now waits for
-    /// the next round.
+    /// no one here, is acknowledged; one whose identity's log cannot be read now, or
+    /// that was signed past the head of that log, waits for the next round.
     async fn take_ticket(
         &self,
         read: &PreRead,
@@ -630,6 +630,16 @@ impl IdentityService {
         let mut ticket = match check_payload(&opened.0, &read.sign, &chain, now()) {
             Ok(Accept::ClaimOffer(ticket)) => ticket,
             Ok(_) => return false,
+            // The ticket was signed after the log copy at hand ends: it waits like one whose
+            // log cannot be read.
+            Err(e @ InboxError::Behind(_)) => {
+                log::info!(
+                    "identity: pre-join message {} waits for a newer log of {} ({e})",
+                    message.id,
+                    did_of(&scid)
+                );
+                return false;
+            }
             Err(e) => {
                 log::warn!(
                     "identity: pre-join message {} is refused ({})",
@@ -1387,6 +1397,32 @@ mod tests {
         assert_eq!(announced.len(), 1);
         let event: LinkTicketEvent = serde_json::from_value(announced[0].payload.clone()).unwrap();
         assert_eq!(event.offer_id, offer_id);
+        ends(&service);
+    }
+
+    /// A ticket signed past the end of the log the store serves waits in the inbox: that log
+    /// copy cannot judge it. The round that reads the signed position claims it.
+    #[tokio::test]
+    async fn a_ticket_signed_past_the_served_log_is_kept() {
+        let mut log = TestLog::new(94);
+        let (service, store) = holder_store(&log);
+        let _record = OperatorRecord::set(&did_of(&log.scid()));
+        log.revoke_d1();
+        let prepared = prepare_device(&service, None).await.unwrap();
+        let device = DeviceString::parse(&prepared.device).unwrap();
+        let offer_id = push_ticket(&log, &store, &device);
+
+        // Two looks at the log: the first one left the ticket for the next round.
+        until("a second look", || {
+            store.log_calls.load(Ordering::SeqCst) >= 2 || !store.acks.lock().unwrap().is_empty()
+        })
+        .await;
+        assert!(store.acks.lock().unwrap().is_empty());
+        assert!(store.claims.lock().unwrap().is_empty());
+
+        store.events.lock().unwrap().push(log.events[1].clone());
+        until("the claim", || !store.claims.lock().unwrap().is_empty()).await;
+        assert_eq!(store.claims.lock().unwrap()[0].0, offer_id);
         ends(&service);
     }
 

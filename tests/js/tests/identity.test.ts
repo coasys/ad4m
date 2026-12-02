@@ -861,7 +861,7 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
 describe("Identity: the device inbox, a ticket in the pre-join inbox and a master key for the custody service", function () {
     this.timeout(600_000);
     const CREDENTIAL = "desktop-admin-credential";
-    const CUSTODY = "custody-service-credential";
+    const CUSTODY = "custody-service-credential-0123456789";
 
     let store: IdentityStore;
     let holder: Holder;

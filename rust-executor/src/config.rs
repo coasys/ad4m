@@ -551,7 +551,8 @@ pub fn refuse_custody_channel_with_multi_user(
 
 /// The custody channel opens only with its own credential, and that credential is not the
 /// admin credential: whoever holds the admin credential (an app's window among them) must not
-/// take a master key. The CLI (exit 78) and `run` call it.
+/// take a master key. It has at least [`CUSTODY_CREDENTIAL_MIN_BYTES`] bytes, so it is not
+/// guessed. [`read_custody_credential`] (the CLI, exit 78) and `run` call it.
 pub fn refuse_custody_channel_without_its_credential(
     custody_channel: bool,
     custody_credential: &Option<Secret>,
@@ -568,6 +569,9 @@ pub fn refuse_custody_channel_without_its_credential(
         .is_some_and(|admin| admin.expose_for_compare(custody.expose()))
     {
         return Err(CUSTODY_CREDENTIAL_IS_ADMIN_CREDENTIAL_ERROR.to_string());
+    }
+    if custody.expose().len() < CUSTODY_CREDENTIAL_MIN_BYTES {
+        return Err(CUSTODY_CREDENTIAL_TOO_SHORT_ERROR.to_string());
     }
     Ok(())
 }
@@ -604,8 +608,9 @@ pub const CUSTODY_CHANNEL_WITHOUT_LOOPBACK_ERROR: &str =
 /// pipe's contents are gone once read.
 ///
 /// Refused (the CLI exits 78): `input` ends before a line ends, an empty or whitespace-only
-/// line, a line that is not UTF-8, and the admin credential's value. The value is never in the
-/// error. The read buffer is wiped.
+/// line, a line that is not UTF-8, the admin credential's value and a value shorter than
+/// [`CUSTODY_CREDENTIAL_MIN_BYTES`]. The value is never in the error. The read buffer is
+/// wiped.
 pub fn read_custody_credential(
     input: &mut impl std::io::BufRead,
     admin_credential: &Option<Secret>,
@@ -627,13 +632,9 @@ pub fn read_custody_credential(
     if value.trim().is_empty() {
         return Err(CUSTODY_CHANNEL_WITHOUT_CREDENTIAL_ERROR.to_string());
     }
-    if admin_credential
-        .as_ref()
-        .is_some_and(|admin| admin.expose_for_compare(value))
-    {
-        return Err(CUSTODY_CREDENTIAL_IS_ADMIN_CREDENTIAL_ERROR.to_string());
-    }
-    Ok(Secret::new(value))
+    let custody = Secret::new(value);
+    refuse_custody_channel_without_its_credential(true, &Some(custody.clone()), admin_credential)?;
+    Ok(custody)
 }
 
 /// Why an executor refuses the custody channel without a custody credential.
@@ -646,6 +647,15 @@ pub const CUSTODY_CHANNEL_WITHOUT_CREDENTIAL_ERROR: &str =
 pub const CUSTODY_CREDENTIAL_IS_ADMIN_CREDENTIAL_ERROR: &str =
     "Refusing the custody channel: the custody credential on stdin is the admin credential. \
      The custody channel needs a credential of its own, which only the custody service holds.";
+
+/// The shortest custody credential, in bytes. A UUID (36 characters, what the desktop app
+/// makes) and 32 random bytes in base64url (43) both pass.
+pub const CUSTODY_CREDENTIAL_MIN_BYTES: usize = 32;
+
+/// Why an executor refuses a short custody credential.
+pub const CUSTODY_CREDENTIAL_TOO_SHORT_ERROR: &str =
+    "Refusing the custody channel: the custody credential on stdin is shorter than 32 bytes. \
+     Make a new random one at each start: a UUID, or 32 random bytes in base64url.";
 
 /// Why an executor refuses to start with a custody credential in its environment.
 pub fn custody_credential_in_environment_error(variable: &str) -> String {
@@ -973,6 +983,9 @@ mod tests {
         assert!(refuse_custody_channel_with_multi_user(false, false).is_ok());
     }
 
+    /// A custody credential of the shape the desktop app makes (a UUID).
+    const CUSTODY: &str = "8d0f5b52-3f6a-4c1e-9a47-2b7c1e0d9f34";
+
     /// The custody channel needs its own credential, not the admin credential; without the
     /// channel neither matters.
     #[test]
@@ -993,15 +1006,11 @@ mod tests {
                 .unwrap_err(),
             CUSTODY_CREDENTIAL_IS_ADMIN_CREDENTIAL_ERROR
         );
-        assert!(refuse_custody_channel_without_its_credential(
-            true,
-            &secret("custody"),
-            &secret("admin")
-        )
-        .is_ok());
+        let custody = secret(CUSTODY);
         assert!(
-            refuse_custody_channel_without_its_credential(true, &secret("custody"), &None).is_ok()
+            refuse_custody_channel_without_its_credential(true, &custody, &secret("admin")).is_ok()
         );
+        assert!(refuse_custody_channel_without_its_credential(true, &custody, &None).is_ok());
         assert!(refuse_custody_channel_without_its_credential(false, &None, &None).is_ok());
         assert!(CUSTODY_CHANNEL_WITHOUT_CREDENTIAL_ERROR.contains("first line of stdin"));
     }
@@ -1034,21 +1043,21 @@ mod tests {
     fn the_custody_credential_is_the_first_line_of_stdin() {
         use std::io::Read;
         let admin = Some(Secret::from("admin"));
-        let mut input = std::io::Cursor::new(b"custody\nthe watcher's\n".to_vec());
+        let mut input = std::io::Cursor::new(format!("{CUSTODY}\nthe watcher's\n").into_bytes());
         let custody = read_custody_credential(&mut input, &admin).unwrap();
-        assert!(custody.expose_for_compare("custody"));
+        assert!(custody.expose_for_compare(CUSTODY));
         let mut rest = String::new();
         input.read_to_string(&mut rest).unwrap();
         assert_eq!(rest, "the watcher's\n");
 
-        let mut crlf = std::io::Cursor::new(b"custody\r\n".to_vec());
+        let mut crlf = std::io::Cursor::new(format!("{CUSTODY}\r\n").into_bytes());
         assert!(read_custody_credential(&mut crlf, &admin)
             .unwrap()
-            .expose_for_compare("custody"));
+            .expose_for_compare(CUSTODY));
 
         for refused in [
             &b""[..],
-            b"custody",
+            CUSTODY.as_bytes(),
             b"\n",
             b"\r\n",
             b"  \t\n",
@@ -1069,15 +1078,41 @@ mod tests {
         assert!(!error.contains("admin\n"));
     }
 
+    /// A credential short enough to guess stops the start, from stdin and from a config an
+    /// embedder passes to `run`. The shortest that passes, a UUID and 32 random bytes in
+    /// base64url all start.
+    #[test]
+    fn a_short_custody_credential_is_refused_at_start() {
+        let read = |value: &str| {
+            read_custody_credential(&mut std::io::Cursor::new(format!("{value}\n")), &None)
+        };
+        for short in ["x", &"x".repeat(CUSTODY_CREDENTIAL_MIN_BYTES - 1)] {
+            let error = read(short).err().expect("refused");
+            assert_eq!(error, CUSTODY_CREDENTIAL_TOO_SHORT_ERROR, "{short}");
+            assert_eq!(
+                refuse_custody_channel_without_its_credential(true, &Some(short.into()), &None)
+                    .unwrap_err(),
+                CUSTODY_CREDENTIAL_TOO_SHORT_ERROR
+            );
+        }
+        for long_enough in [
+            "x".repeat(CUSTODY_CREDENTIAL_MIN_BYTES),
+            uuid::Uuid::new_v4().to_string(),
+            "A".repeat(43),
+        ] {
+            assert!(read(&long_enough).is_ok(), "{long_enough}");
+        }
+    }
+
     /// A pipe, as a supervisor gives stdin: the line is read once it is written, before the
     /// pipe closes, and a buffered reader leaves what follows for the watcher.
     #[test]
     fn the_custody_line_and_the_watcher_share_one_buffered_pipe() {
         let (reader, mut writer) = std::io::pipe().expect("a pipe");
-        std::io::Write::write_all(&mut writer, b"custody\nmore").unwrap();
+        std::io::Write::write_all(&mut writer, format!("{CUSTODY}\nmore").as_bytes()).unwrap();
         let mut reader = std::io::BufReader::new(reader);
         let custody = read_custody_credential(&mut reader, &None).unwrap();
-        assert!(custody.expose_for_compare("custody"));
+        assert!(custody.expose_for_compare(CUSTODY));
         let (closed_tx, closed_rx) = std::sync::mpsc::channel();
         let watcher = crate::exit::stop_when_closed(reader, move || closed_tx.send(()).unwrap());
         assert!(closed_rx

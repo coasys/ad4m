@@ -35,8 +35,8 @@ use serde_json::json;
 use crate::executor::{ExecutorRpc, ViaExecutor};
 use crate::record::{self, Change};
 use crate::request::{
-    b58_random, body_bytes, chain_of, log_of, master_at_head, master_request, scid_of, store_of,
-    MasterPosition,
+    b58_random, body_bytes, check_used, master_at_head, master_log_of, master_request, scid_of,
+    store_of, MasterPosition,
 };
 use crate::secret::Secret;
 use crate::vault::{MasterUse, Unlocked, Vault};
@@ -112,7 +112,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
         random: &'a dyn Random,
     ) -> Result<LinkFlow<'a, R>, ClientError> {
         let scid = scid_of(did)?;
-        let chain = chain_of(executor, did).await?;
+        let (_, chain) = master_log_of(executor, vault, did).await?;
         let store = store_of(executor, did).await?;
         // The unlock and the offer start at the same time, so the unlock lasts exactly to the
         // end of the store's confirm grace ([`MasterUse::ttl_s`]).
@@ -141,6 +141,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
                 "the store answered another offer id".into(),
             ));
         }
+        vault.head_used(&scid, chain.head().seq)?;
         let offer_string = OfferString {
             store: store_url.to_string(),
             scid,
@@ -207,7 +208,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
     /// Puts the ticket into the pre-join inbox of `device`.
     async fn put_ticket(&self, device: &DeviceString) -> Result<(), ClientError> {
         let now = self.clock.now();
-        let chain = chain_of(self.executor, &self.did).await?;
+        let (_, chain) = master_log_of(self.executor, self.vault, &self.did).await?;
         let signer = self.unlocked.signer(now)?;
         let by = master_at_head(&chain, signer)?;
         let pre = pre_address(&device.sign, &device.r)?;
@@ -302,7 +303,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
     /// superseded) or expires. A claim whose co-signature does not cover the view the store
     /// answered (another `encKey` or `canKeepMaster`) is `ClientError::Link(LinkError::CoSig)`.
     pub async fn wait_for_claim(&self) -> Result<Claimed, ClientError> {
-        let chain = chain_of(self.executor, &self.did).await?;
+        let (_, chain) = master_log_of(self.executor, self.vault, &self.did).await?;
         // The store's wait answers at a change or at its timeout, so the first look takes the
         // state as it is and later ones wait for the claim.
         let mut wait = 0;
@@ -398,18 +399,23 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
                         && *co_sig == claimed.claim.co_sig
                         && add.iter().any(|k| k.sign == claimed.device_key))
             });
+        let chain = fold(&events)?;
+        // This log was read under the flow's unlock: checked before the master key signs.
+        check_used(self.vault, &self.offer.scid, &chain)?;
         let (head, events, chain) = if landed {
             let head = log.head.ok_or_else(|| {
                 ClientError::Protocol("the executor accepted no head for the log".into())
             })?;
-            let chain = fold(&events)?;
             (head, events, chain)
         } else {
-            let chain = fold(&events)?;
             let signer = self.unlocked.signer(self.clock.now())?;
             let event = add_claimed(&chain, signer, &self.offer, &claimed.claim)?;
             let head = self.executor.publish(std::slice::from_ref(&event)).await?;
-            let (events, chain) = log_of(self.executor, &self.did).await?;
+            // The `add` is in the log: no older log is good for the master key again. The seq
+            // is this log's next one, not the executor's answer.
+            self.vault
+                .head_used(&self.offer.scid, chain.head().seq + 1)?;
+            let (events, chain) = master_log_of(self.executor, self.vault, &self.did).await?;
             (head, events, chain)
         };
         let key_id = chain
