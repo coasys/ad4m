@@ -137,6 +137,8 @@ async fn sealed_isolate(
         r#"import { storagePut, readStorageFile, writeStorageFile } from "ad4m:host";
            globalThis.__host = { storagePut, readStorageFile, writeStorageFile };"#
             .to_string(),
+        0,
+        crate::agent::AgentContext::main_agent(),
     )
     .await
     .expect("load test bundle");
