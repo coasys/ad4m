@@ -73,6 +73,11 @@ const PRE_WAIT_S: u8 = 8;
 /// loop.
 const PRE_MIN_ROUND: Duration = Duration::from_secs(1);
 
+/// The most pages one round of an inbox read walks (each from the `seq` of the last message
+/// of the page before). The store answers a page of at most its byte cap; a round that stops
+/// at this bound starts again from the first message in the next one.
+const INBOX_PAGES_PER_ROUND: usize = 8;
+
 /// What the executor holds of its inbox: never a body.
 #[derive(Default)]
 pub struct Inbox {
@@ -136,7 +141,8 @@ struct Opened(InboxPayload);
 impl Drop for Opened {
     fn drop(&mut self) {
         match &mut self.0.body {
-            InboxBody::Master { secret, .. } => secret.zeroize(),
+            // A `MasterSecret` wipes itself when it drops.
+            InboxBody::Master { .. } => {}
             InboxBody::OfferTicket(ticket) => ticket.s.zeroize(),
         }
     }
@@ -188,11 +194,21 @@ impl IdentityService {
         position: &DevicePosition,
     ) -> Result<Vec<InboxMessage>, WsRpcError> {
         let (address, path) = joined(position);
-        let auth = InboxAuth::Request(position.request("GET", &path, b"")?);
-        self.backend
-            .inbox_list(&address, &auth, 0)
-            .await
-            .map_err(backend_error)
+        let mut messages: Vec<InboxMessage> = vec![];
+        let mut after = 0;
+        for _ in 0..INBOX_PAGES_PER_ROUND {
+            // Each page is a request of its own, signed fresh.
+            let auth = InboxAuth::Request(position.request("GET", &path, b"")?);
+            let page = self
+                .backend
+                .inbox_list(&address, &auth, 0, after)
+                .await
+                .map_err(backend_error)?;
+            let Some(last) = page.last() else { break };
+            after = last.seq;
+            messages.extend(page);
+        }
+        Ok(messages)
     }
 
     /// Deletes joined message `id` at the store and forgets it. One that is gone already
@@ -469,21 +485,28 @@ async fn read_pre_inbox(
     };
     while now() < read.expires && !done.is_cancelled() {
         let started = Instant::now();
-        let listed = match read.auth("GET", &read.path()) {
-            Ok(auth) => tokio::select! {
-                _ = done.cancelled() => break,
-                listed = service.backend.inbox_list(&address, &auth, PRE_WAIT_S) => {
-                    listed.map_err(|e| e.to_string())
-                }
-            },
-            Err(e) => Err(e),
-        };
-        let messages = listed.unwrap_or_else(|e| {
-            log::debug!("identity: reading the pre-join inbox failed: {e}");
-            vec![]
-        });
         let mut claimed = false;
-        {
+        // A round walks the pages from the first: a message kept for the next round (a log not
+        // readable now, a claim the store refused for now) must not hide the ones behind it.
+        let mut after = 0;
+        for page_no in 0..INBOX_PAGES_PER_ROUND {
+            // Only the first page waits for a message; each read is signed fresh.
+            let wait = if page_no == 0 { PRE_WAIT_S } else { 0 };
+            let listed = match read.auth("GET", &read.path()) {
+                Ok(auth) => tokio::select! {
+                    _ = done.cancelled() => break,
+                    listed = service.backend.inbox_list(&address, &auth, wait, after) => {
+                        listed.map_err(|e| e.to_string())
+                    }
+                },
+                Err(e) => Err(e),
+            };
+            let messages = listed.unwrap_or_else(|e| {
+                log::debug!("identity: reading the pre-join inbox failed: {e}");
+                vec![]
+            });
+            let Some(last) = messages.last() else { break };
+            after = last.seq;
             // `identity.endPrepared` cancels `done`, then waits for this turn: a round that
             // began before it ends first, and one after it takes no ticket.
             let _turn = prepared.turn.lock().await;
@@ -497,6 +520,9 @@ async fn read_pre_inbox(
                 if claimed {
                     break;
                 }
+            }
+            if claimed || done.is_cancelled() {
+                break;
             }
         }
         if claimed {
@@ -640,6 +666,7 @@ impl IdentityService {
                 publish(
                     Topic::LinkTicket,
                     LinkTicketEvent {
+                        device: prepared.device.clone(),
                         did,
                         offer_id: claim.offer_id,
                         match_code: claim.match_code,
@@ -654,6 +681,11 @@ impl IdentityService {
                     ticket.offer_id,
                     e.message
                 );
+                // A rate limit or a store that is down may pass: the ticket stays for the next
+                // round. The other refusals (first-link, cancelled, 400, 403, 410) never will.
+                if e.code == 429 || e.code >= 500 {
+                    return false;
+                }
                 false
             }
         };
@@ -799,7 +831,7 @@ mod tests {
         InboxBody::Master {
             did: did_of(&log.scid()),
             index,
-            secret: bs58::encode(secret).into_string(),
+            secret: bs58::encode(secret).into_string().into(),
         }
     }
 
@@ -1121,6 +1153,11 @@ mod tests {
     /// The holder's side after scanning `device`: an offer bound to its key, sealed in a
     /// ticket into its pre-join inbox. Answers the offer id.
     fn push_ticket(log: &TestLog, store: &FakeStore, device: &DeviceString) -> String {
+        push_ticket_as(log, store, device, "t1")
+    }
+
+    /// [`push_ticket`] as message `id`.
+    fn push_ticket_as(log: &TestLog, store: &FakeStore, device: &DeviceString, id: &str) -> String {
         let s = [5u8; 32];
         let offer_id = bs58::encode(rand::random::<[u8; 16]>()).into_string();
         let offer = Offer {
@@ -1148,7 +1185,7 @@ mod tests {
             &SealedAt::Pre(address.clone()),
             ticket,
         );
-        store.deliver(InboxAddress::Pre { pre: address }, "t1", text);
+        store.deliver(InboxAddress::Pre { pre: address }, id, text);
         offer_id
     }
 
@@ -1316,6 +1353,98 @@ mod tests {
         ends(&service);
     }
 
+    /// A claim that fails for a reason that may pass (the store is down or rate-limits) leaves
+    /// the ticket in the inbox: the next round claims it. A permanent refusal deletes it.
+    #[tokio::test]
+    async fn a_ticket_whose_claim_failed_for_a_retryable_reason_is_kept() {
+        let log = TestLog::new(92);
+        let (service, store) = holder_store(&log);
+        let _record = OperatorRecord::set(&did_of(&log.scid()));
+        store
+            .claim_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut events = crate::pubsub::get_global_pubsub().await.subscribe_events();
+        let prepared = prepare_device(&service, None).await.unwrap();
+        let device = DeviceString::parse(&prepared.device).unwrap();
+        let offer_id = push_ticket(&log, &store, &device);
+
+        // Two attempts: the failed one left the ticket for the next round.
+        until("the retry", || store.claims.lock().unwrap().len() >= 2).await;
+        assert!(store.acks.lock().unwrap().is_empty());
+        assert_eq!(store.inbox.lock().unwrap().len(), 1, "the ticket waits");
+        assert!(inbox_events(&mut events).is_empty());
+
+        store
+            .claim_down
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        until("the acknowledgement", || {
+            !store.acks.lock().unwrap().is_empty()
+        })
+        .await;
+        let announced = inbox_events(&mut events);
+        assert_eq!(announced.len(), 1);
+        let event: LinkTicketEvent = serde_json::from_value(announced[0].payload.clone()).unwrap();
+        assert_eq!(event.offer_id, offer_id);
+        ends(&service);
+    }
+
+    /// The store answers pages: a first page of tickets kept for a retry (their claims fail for
+    /// now) must not hide the usable ticket on the next page. The round walks on from the last
+    /// `seq` and claims it, and ends there.
+    #[tokio::test]
+    async fn a_usable_ticket_behind_a_page_of_kept_ones_is_claimed_in_the_same_round() {
+        let log = TestLog::new(93);
+        let (service, store) = holder_store(&log);
+        let _record = OperatorRecord::set(&did_of(&log.scid()));
+        *store.inbox_page_limit.lock().unwrap() = Some(2);
+        let prepared = prepare_device(&service, None).await.unwrap();
+        let device = DeviceString::parse(&prepared.device).unwrap();
+        for id in ["t1", "t2"] {
+            let kept = push_ticket_as(&log, &store, &device, id);
+            store.claim_down_for.lock().unwrap().insert(kept);
+        }
+        let usable = push_ticket_as(&log, &store, &device, "t3");
+
+        until("the acknowledgement", || {
+            !store.acks.lock().unwrap().is_empty()
+        })
+        .await;
+        assert_eq!(store.acks.lock().unwrap().as_slice(), ["t3"]);
+        let claims = store.claims.lock().unwrap();
+        assert_eq!(claims.len(), 3, "the kept ones were tried, then the usable");
+        assert_eq!(claims[2].0, usable);
+        // The first page from 0, the second from the last seq of the first; the claim ended the
+        // round.
+        assert_eq!(store.inbox_afters.lock().unwrap().as_slice(), [0, 2]);
+        ends(&service);
+    }
+
+    /// A round that read every page (the last one empty) starts the next from the first
+    /// message, so the tickets it kept are tried again.
+    #[tokio::test]
+    async fn the_next_round_reads_again_from_the_first_message() {
+        let log = TestLog::new(94);
+        let (service, store) = holder_store(&log);
+        let _record = OperatorRecord::set(&did_of(&log.scid()));
+        *store.inbox_page_limit.lock().unwrap() = Some(1);
+        store
+            .claim_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let prepared = prepare_device(&service, None).await.unwrap();
+        let device = DeviceString::parse(&prepared.device).unwrap();
+        push_ticket_as(&log, &store, &device, "t1");
+        push_ticket_as(&log, &store, &device, "t2");
+
+        until("the second round", || {
+            store.claims.lock().unwrap().len() >= 4
+        })
+        .await;
+        let afters = store.inbox_afters.lock().unwrap().clone();
+        assert_eq!(afters[..4], [0, 1, 2, 0], "{afters:?}");
+        assert!(store.acks.lock().unwrap().is_empty());
+        ends(&service);
+    }
+
     /// "Show my code" on a desktop app's executor at its first run (`--custody-channel`, no
     /// operator record, the main agent of no identity): the ticket is claimed, not refused
     /// `no-operator`, and the claim records no operator: until the main agent joins, "Show my
@@ -1389,8 +1518,15 @@ mod tests {
         push_ticket(&TestLog::new(91), &store, &device);
 
         tokio::time::sleep(Duration::from_millis(2500)).await;
-        let reads = store.inbox_auths.lock().unwrap().len();
-        assert!((1..=4).contains(&reads), "{reads} reads in 2.5 s");
+        // A round is a read from the first message, then one past the last (empty).
+        let rounds = store
+            .inbox_afters
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|after| **after == 0)
+            .count();
+        assert!((1..=4).contains(&rounds), "{rounds} rounds in 2.5 s");
         assert_eq!(store.inbox.lock().unwrap().len(), 1, "the ticket waits");
         ends(&service);
     }

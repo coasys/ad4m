@@ -49,6 +49,10 @@ pub struct LogPage {
 pub const LOG_PAGE_EVENTS: u32 = 256;
 /// The largest request body a store takes, so the largest one event can be.
 pub const MAX_STORE_BODY: usize = 64 * 1024;
+/// The most serialized message bytes one inbox page carries (a page always holds at least one
+/// message). It is far under the reply limit of a language, so any number of writers leaves
+/// every message readable.
+pub const MAX_INBOX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 /// The largest log page a client reads: a full page of the largest events, plus one body's
 /// room for the head, `appendedAt` and the JSON around them.
 pub const MAX_LOG_PAGE_BYTES: usize = (LOG_PAGE_EVENTS as usize + 1) * MAX_STORE_BODY;
@@ -428,6 +432,9 @@ pub enum InboxWriter {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InboxMessage {
+    /// The store's order of arrival at the address: it only grows, and a reader passes the
+    /// last one it has as `after` to get the next page.
+    pub seq: u64,
     /// 16 bytes, base58btc, set by the store.
     pub id: String,
     pub sealed: String,

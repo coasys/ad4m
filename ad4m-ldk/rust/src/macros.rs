@@ -229,7 +229,7 @@ macro_rules! __ad4m_cap {
         $crate::__ad4m_async_shim!($lang, IdentityCapability, "identityInboxPut",
             __ad4m_identity_inbox_put, identity_inbox_put, (), [address: $crate::identity::InboxAddress, write: $crate::identity::InboxWrite, req: $crate::identity::SignedRequest]);
         $crate::__ad4m_async_shim!($lang, IdentityCapability, "identityInboxList",
-            __ad4m_identity_inbox_list, identity_inbox_list, (), [address: $crate::identity::InboxAddress, auth: $crate::identity::InboxAuth], default [wait_s: u8]);
+            __ad4m_identity_inbox_list, identity_inbox_list, (), [address: $crate::identity::InboxAddress, auth: $crate::identity::InboxAuth], default [wait_s: u8, after: u64]);
         $crate::__ad4m_async_shim!($lang, IdentityCapability, "identityInboxAck",
             __ad4m_identity_inbox_ack, identity_inbox_ack, (), [address: $crate::identity::InboxAddress, id: String, auth: $crate::identity::InboxAuth]);
         $crate::__ad4m_async_shim!($lang, IdentityCapability, "identityGetRecord",
@@ -342,6 +342,22 @@ macro_rules! __ad4m_cap {
             let mut guard = m.lock("languageGetSource").await?;
             Ok(<$lang as $crate::traits::LanguageSourceCapability>::language_get_source(&mut *guard, address).await?)
         }
+    };
+
+    (mount, $lang:ty) => {
+        // `mountShapes` is sync: building the shape envelope is pure
+        // JSON work plus `language_address()`, a sync host import.
+        #[::wasm_bindgen::prelude::wasm_bindgen(js_name = "mountShapes")]
+        pub fn __ad4m_mount_shapes() -> ::std::result::Result<::wasm_bindgen::JsValue, ::wasm_bindgen::JsValue> {
+            let s = __ad4m_with("mountShapes", |l| <$lang as $crate::traits::MountCapability>::mount_shapes(l))??;
+            Ok($crate::__serde::to_js(&s).map_err($crate::errors::LanguageError::from)?)
+        }
+
+        // `mountSnapshot` is async — the record list usually comes from
+        // async host imports, so the shim holds the slot lock across the
+        // await like the other async shims.
+        $crate::__ad4m_async_shim!($lang, MountCapability, "mountSnapshot",
+            __ad4m_mount_snapshot, mount_snapshot, (), []);
     };
 
     (telepresence, $lang:ty) => {

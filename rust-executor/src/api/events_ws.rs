@@ -7,9 +7,9 @@
 //! Typed [`Event`](crate::events::Event)s from `PubSub::publish_event` reach a
 //! socket when `Session::may_receive` (the audience and the event's capability) and
 //! `event_interest::wants` (what the socket asked for with `events.watch`; nothing until it
-//! does, live query updates aside) hold, as [`wire_message`]. A live query update also names
-//! the RPC connection that opened the query (`Event::connection`) and reaches that
-//! connection's socket only. Nothing here takes a lock or parses a payload.
+//! does, live query updates and `subscription-ended` aside) hold, as [`wire_message`]. Those
+//! two also name the RPC connection that opened the query (`Event::connection`) and reach
+//! that connection's socket only. Nothing here takes a lock or parses a payload.
 //!
 //! ## Event types
 //!
@@ -38,6 +38,7 @@
 //! | `ai-endpoint-status`          | (inline)      | the main agent's DID   | An AI endpoint's health or capabilities changed |
 //! | `ai-local-progress`           | (inline)      | the operator           | `ai.localInstall` progress: bytes per item, phase |
 //! | `query-subscription-update`   | (inline)      | the subscriber among the owners, on its own connection (passes `events.watch`) | Live query delta update, or `{ lagged: true }` |
+//! | `subscription-ended`          | (inline)      | the subscriber, on its own connection (passes `events.watch`) | The executor ended live queries: `{subscriptionIds, perspectiveUuid, reason}` |
 //! | `auto-processor-event`        | (inline)      | the pass owner, if it reads the perspective | Auto-processor pass step signal |
 //! | `auto-processor-neighbourhood-state` | (inline) | owners                | Coarse-grained neighbourhood view of "someone is auto-processing" |
 //! | `sfu-call-renegotiation-offer` | (inline)     | `targetDid`            | SFU server-pushed SDP offer          |
@@ -293,7 +294,8 @@ pub(crate) const QUERY_UPDATES_LAGGED: &str =
     r#"{"type":"query-subscription-update","lagged":true}"#;
 
 /// Whether `event` may go to the socket of RPC connection `connection_id`: an event for no
-/// connection goes to every socket, a live query update only to its own connection's.
+/// connection goes to every socket, one for a connection (a live query update,
+/// `subscription-ended`) only to that connection's.
 fn for_connection(event: &Event, connection_id: Option<&str>) -> bool {
     match &event.connection {
         None => true,
@@ -1989,7 +1991,7 @@ mod audience_matrix_tests {
                 )
                 .await;
             // A write holds the handle from here until every stream has its updates.
-            writes.push(instance.persisted.lock().await);
+            writes.push(instance.persisted.hold_writer().await);
         }
         // The updates go out from a task; the fence goes after them.
         let mut updates = 0;
@@ -2487,6 +2489,7 @@ mod event_spec_tests {
                 serde_json::to_value(crate::sfu::SfuCallRenegotiationOffer {
                     target_did: "did:a".into(),
                     participant_id: "P1".into(),
+                    offer_id: "o1".into(),
                     neighbourhood_url: "n".into(),
                     room_name: "r".into(),
                     sdp_offer: "{}".into(),
@@ -2519,6 +2522,7 @@ mod event_spec_tests {
                 serde_json::to_value(crate::sfu::SfuRoomRoster {
                     neighbourhood_url: "n".into(),
                     room_name: "r".into(),
+                    revision: 1,
                     participants: vec![crate::sfu::SfuRosterParticipant {
                         agent_did: "did:a".into(),
                         participant_id: "P1".into(),
@@ -2553,6 +2557,7 @@ mod event_spec_tests {
             (
                 Topic::LinkTicket,
                 serde_json::to_value(crate::identity::types::LinkTicketEvent {
+                    device: "coasys:device:1:abc".into(),
                     did: "did:scid:coasys:1:Qm".into(),
                     offer_id: "o".into(),
                     match_code: "ABC DEF".into(),

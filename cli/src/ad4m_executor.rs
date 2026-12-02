@@ -133,7 +133,7 @@ enum Domain {
     /// Join an identity: claim an offer link (or offer string) its app opened, show the match
     /// code, and wait until the app confirms. Needs the operator's admin credential
     /// (`--admin-credential` or AD4M_ADMIN_CREDENTIAL) and an operator recorded with
-    /// `init --operator`.
+    /// `init --operator` (a `--custody-channel` executor at its first run needs none).
     Claim {
         /// The offer link (`https://coasys.id/o#coasys:offer:1:…`) or the offer string.
         offer: String,
@@ -154,7 +154,8 @@ enum Domain {
     /// with no address an app can reach). The executor reads its pre-join inbox for 5 minutes;
     /// once it claimed the offer the app sent, this prints the identity and the match code, and waits
     /// until the app confirms. Runs only on the executor's own machine, with the admin
-    /// credential (as `rekey`), and needs an operator recorded with `init --operator`.
+    /// credential (as `rekey`), and needs an operator recorded with `init --operator` (a
+    /// `--custody-channel` executor at its first run needs none).
     LinkCode,
     /// Inspect the settings `run` would start with
     Config {

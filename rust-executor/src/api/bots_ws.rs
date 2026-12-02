@@ -47,10 +47,11 @@ async fn log(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcErro
 
 /// The `bot.*` methods and their guards.
 pub fn register_ws_handlers(map: &mut HandlerMap) {
-    // Makes a managed agent and claims the owner's bot offer with its key. The bots act for
-    // the person this executor speaks for, so they are the person's (`agent:UPDATE`, as
-    // `identity.openOffer`), never a sign-up's: `user.create`'s capability is the anonymous
-    // caller's too.
+    // Makes a managed agent and claims a bot offer with its key. A bot acts for a person, so
+    // this takes `agent:UPDATE` (as `identity.openOffer`), never a sign-up's capability:
+    // `user.create`'s is the anonymous caller's too. It does not check whose offer it is. For
+    // an app on the main agent, `bot.list` and the calls on one bot cover only the bots that
+    // the main agent's identity owns.
     map.method::<CreateBotParams, CreatedBot>("bot.createAgent", create_agent)
         .long()
         .guard(Guard::Executor(AGENT_UPDATE_CAPABILITY.clone()));

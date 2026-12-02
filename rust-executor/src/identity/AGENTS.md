@@ -194,7 +194,7 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   (`join_status` on `spent`, `bind_agent_if_listed` with `Binding::FirstRun`) and that
   identity get recorded as operator (`OperatorSetBy::FirstRun`). The binding and the record
   are one transaction (`set_agent_identity_and_first_run_operator`, which also requires
-  `accepted`): a process that stops between them leaves neither, and the next `joinStatus`
+  `accepted` and refuses an operator record of another identity, binding included): a process that stops between them leaves neither, and the next `joinStatus`
   writes both. That is why `identity.joinStatus` is a write, not a `.read()`. So a claim that
   never completes (the wrong code scanned, the holder said No, nobody accepted) leaves the
   desktop free to claim again, for the same or another identity. From then on the rule
@@ -401,8 +401,11 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   count offline, and a link already counted. Every write of a link that arrives already
   signed is judged as a peer's is — `addLinkExpression`, `import_perspective`, the
   rusqlite migration and the boot rebuild, a link language's diff, a re-check — whichever
-  key signed it: the same key, copied and revoked, may have signed it elsewhere. A restart
-  confirms nothing until each log is read again. `ADMIT_FRESHNESS` is
+  key signed it: the same key, copied and revoked, may have signed it elsewhere. The bulk
+  import (`runtime.importData`) is offline and prepares no signers, so it judges with
+  `check_signed_import`: an unanchored link from a signer the key map has not been asked
+  about is `cantCheck`, not `valid`, and the 60 s re-check (`Recheck::CantCheck`) fetches
+  the log and judges it. A restart confirms nothing until each log is read again. `ADMIT_FRESHNESS` is
   the exposure after a revocation: for up to 60 s after the store holds a `revoke`, this
   executor may still count new links by the revoked key. A link admitted in that window
   stays counted (stored `valid`, so the re-check keeps it): without the store's append
@@ -567,8 +570,8 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
 
 - A message is sealed to the device's `enc` key in the log. On a server that is the X25519
   form of its wallet key: only `WalletBackend::open_sealed` opens it (the secret and its X25519
-  form stay in that call), and every opened payload (`Opened`) wipes its secret (an offer's
-  `s`) on drop. On a desktop (the custody channel) it is the custody service's own X25519
+  form stay in that call), and every opened payload (`Opened`) wipes its secret on drop (a
+  `MasterSecret` wipes itself; `Opened` zeroes an offer's `s`). On a desktop (the custody channel) it is the custody service's own X25519
   key, which the executor never holds: it opens no joined message there. A pre-join message
   is always sealed to the wallet's key (the device string's `enc`); a master key found there
   is opened, wiped and dropped. A locked wallet opens nothing and deletes nothing. The custody
@@ -579,7 +582,10 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
   back to opening it).
 - **The joined inbox** of the main agent is read at start, at each `inbox::wake` (the wallet
   unlocked: `agent.generate`/`agent.unlock`; the main agent bound to an identity) and every
-  15 minutes (`run_pull`), and by `identity.inbox`; one read at a time (`Inbox::pulling`).
+  15 minutes (`run_pull`), and by `identity.inbox`; one read at a time (`Inbox::pulling`). A
+  read walks the store's pages (`IdentityBackend::inbox_list(.., after)`, each page a request
+  signed fresh, `after` the last `seq` seen) until a page is empty, at most
+  `INBOX_PAGES_PER_ROUND` pages; the next read starts from `after` 0 again.
   **With the custody channel** each message is listed by id and times, left in the store
   unopened, and announced once (`inbox-message {id}`, audience `Audience::LocalOperator`); the
   pull deletes nothing (only the custody service, which can open it, judges it). **Without it** (a server, a
@@ -597,7 +603,10 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
 - **`identity.prepareDevice`** makes the main key's device string (`sign`, `enc`, a fresh
   `r`, `exp` 5 minutes ahead, `identity.storeUrl`) and reads `Pre(a)` with pre-join reads
   (`sign_pre_auth` by the device key, for the first key of `identity.storeKeys`) until `exp`,
-  at most one read a second; a new call ends the last read. `claim_for_main` (the first-link
+  at most one round a second; a round walks the pages from `after` 0 (each read signed fresh;
+  only the first waits), takes the tickets of each page, and ends at a claim, an empty page or
+  `INBOX_PAGES_PER_ROUND` pages, so a page of kept tickets hides no usable one behind it and
+  the next round tries the kept ones again; a new call ends the last read. `claim_for_main` (the first-link
   rule) claims a ticket that passes `check_payload` (its signed offer checked against the
   identity's log, refreshed from the store). With `{enc}` (the custody service's own X25519
   key; the custody credential only, `custody::admit`, 403 otherwise; 400 for a key that is no
@@ -606,9 +615,11 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
   `canKeepMaster` without `enc` is 400 `no-custody-enc`, `enc` without `canKeepMaster` 400,
   either from another caller 403. `identity.cosignIncept` co-signs an incept listing another
   X25519 key than the wallet's only for the custody credential (the custody service's key);
-  any other caller gets 400 `wrong-enc`. A claim sends `link-ticket {did, offerId, matchCode, needsAccept}` to the operator on this
-  machine, a refused one sends nothing; the message is deleted either way. A ticket whose log
-  cannot be read now waits for the next round; a store that is behind (`Behind`, `Conflict`)
+  any other caller gets 400 `wrong-enc`. A claim sends `link-ticket {device, did, offerId, matchCode, needsAccept}` (`device`: the
+  device string whose inbox held the ticket, so a `link-code` command acts only on its own) to the operator on this
+  machine, a refused one sends nothing; the message is deleted either way, except when the claim
+  failed with 429 or a 5xx (the store is down or rate-limits): that ticket waits for the next
+  round, like one whose log cannot be read now; a store that is behind (`Behind`, `Conflict`)
   is no such case: the cached log at its trusted seq checks the ticket. A master key in a pre-join inbox is dropped
   with an error in the log.
 - **`identity.endPrepared {device}`** (Operator, `.local_only()`, a custody call) ends one

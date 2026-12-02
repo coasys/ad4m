@@ -169,7 +169,7 @@ impl Topic {
             // `hosting.info`; the main agent's copy needs RUNTIME_USER_MANAGEMENT_READ instead
             // (`Event::hosting_user_info`).
             Topic::HostingUserInfoChanged => caps::RUNTIME_HOSTING_READ_CAPABILITY.clone(),
-            // `perspective.get`, `perspective.queryLinks`, `perspective.subscribeQuery`.
+            // `perspective.get`, `perspective.queryLinks`, `perspective.subscribe`.
             Topic::PerspectiveAdded
             | Topic::PerspectiveRemoved
             | Topic::PerspectiveUpdated
@@ -287,9 +287,10 @@ pub struct Event {
     /// The socket message without `type`.
     pub payload: Value,
     /// The RPC connection (`RequestContext::connection_id`) the event is for, or `None`
-    /// for every socket. Only a live query update sets it ([`Event::for_connection`]): it
-    /// goes to the socket of the connection that opened the query, and to no other, even a
-    /// socket of the same agent. The key is not part of the wire message.
+    /// for every socket. Only a live query update and `subscription-ended` set it
+    /// ([`Event::for_connection`]): they go to the socket of the connection that opened the
+    /// query, and to no other, even a socket of the same agent. The key is not part of the
+    /// wire message.
     pub connection: Option<String>,
 }
 
@@ -548,6 +549,7 @@ mod tests {
             Event::sfu_renegotiation_offer(&SfuCallRenegotiationOffer {
                 target_did: "did:alice".into(),
                 participant_id: "P1".into(),
+                offer_id: "o1".into(),
                 neighbourhood_url: "n".into(),
                 room_name: "r".into(),
                 sdp_offer: "{}".into(),
@@ -563,6 +565,7 @@ mod tests {
                 &SfuRoomRoster {
                     neighbourhood_url: "n".into(),
                     room_name: "r".into(),
+                    revision: 1,
                     participants: vec![
                         SfuRosterParticipant {
                             agent_did: "did:alice".into(),

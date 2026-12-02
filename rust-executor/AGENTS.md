@@ -1,11 +1,8 @@
 # rust-executor — agent guide
 
-Crate `ad4m-executor` (lib `rust_executor`). The AD4M runtime. Refactoring plan and
-conventions: `../planning/rust-executor-refactoring-spec-2026-09-04.md`. Read the
-"Conventions" section there before adding files.
-
-`CLAUDE.md` next to this file is a Claude Code entrypoint (`@AGENTS.md`). Edit this
-file; keep `CLAUDE.md` as `@AGENTS.md`.
+Crate `ad4m-executor` (lib `rust_executor`). The AD4M runtime. The "spec item" notes in
+the `AGENTS.md` files under `src/` refer to the refactoring spec
+(`planning/rust-executor-refactoring-spec-2026-09-04.md`) in open PR #970, which has not reached `dev`.
 
 ## Build and test
 
@@ -21,12 +18,18 @@ cargo test --release -- --test-threads=1 <name>   # one test
 cd .. && pnpm run test-main                        # JS integration suites against built binary; pkill -9 ad4m-executor first
 ```
 
-`--release` and `--test-threads=1` are required (see `.claude/skills/rust-executor-testing.md`).
+`--release` and `--test-threads=1` are required: the tests share global singletons, and some
+are time-sensitive and expect a release build.
 
 **Where a create or join spends its time:** `grep 'timing:'` in the executor log. Each line is
 `timing: <step> [address] <ms>ms` (`logging::span`), logged when the step ends. `applyTemplate`,
 `publish` and `join` are the totals of the three calls; `applyTemplate.*`, `publish.*`,
 `installLanguage.*`, `loadLanguage.*` and `holochain.*` are their steps.
+
+**Where a call spends its time:** `grep '\[call-diag\]'` (`call_diag.rs`): socket open and close,
+late pongs, RPCs over 2 s, broadcasts over 1 s, language queues every 30 s. `runtime.setLogFilter`
+raises a module's level for a while without a restart (`log_filter.rs`, `LOGGING.md`).
+
 Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call real LLMs.
 
 ## Module map (what lives where)
@@ -54,6 +57,7 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 | `bots/` | Bots: managed agents whose key the owner's log marks as a bot's, the owner's grant (spaces, actions, pause, revoke) checked before the guard of every call a bot makes, the activity log with each write's reason, `bot.*` | `src/bots/AGENTS.md` |
 | `db.rs`, `db/` | All SQLite access (`rusqlite`): `impl Ad4mDb` in `db.rs` plus child modules in `db/`. Executor code reaches it through `db_backend::db_backend()`, never `Ad4mDb` directly. Perspective **links** are not here (they are in `perspectives/sparql_store.rs`); `db` holds handles, diffs, agent data, AI models/tasks, users, billing, notifications. | `src/db/AGENTS.md` |
 | `db_backend.rs` | `DbBackend`: the executor's database, one domain method per `Ad4mDb` method that executor code calls (`ad4m_db_methods!`), plus key-value methods for the shared records. `LocalDb` runs on SQLite; `SharedDb` (`config.db_backend == "shared"`) serves the key-value methods from the platform Worker over HTTP and every domain method from SQLite | `src/db/AGENTS.md` |
+| `metrics.rs` | Resource counters for `GET /metrics` (`api/metrics.rs`): `PerspectiveCounters` on each `PerspectiveInstance` (`metrics` field), `LanguageCallStats` on each `LanguageRuntimeHandle`, `UserCounters` per acting DID, two executor-wide gauges. Hot paths only add to atomics; a client query counts from `query_gate` until its `EvalStop` drops; link writes count in `write_link_diff`, for the caller of the RPC request (`metrics::as_caller` in `HandlerMap::dispatch`); gauges owned elsewhere (subscriptions, owners, store bytes) are read at scrape time | — |
 | `pubsub.rs` | Global broadcast bus: one channel of typed events (`events.rs`: `Topic`, `Audience`, `Event`) for every event (live query updates too, as `Event::for_connection`); feeds `api/events_ws.rs` | `src/api/AGENTS.md` |
 | `types/` | `core.rs` = domain types (Link, Expression, Perspective…), `domain.rs` = wire/input types; some duplicates, see spec item 5 | — |
 | `runtime_service/`, `entanglement_service/`, `neighbourhoods.rs`, `billing.rs`, `email_service.rs`, `user_management.rs`, `unyt_service.rs`, `wallet.rs`, `perspective_snapshot.rs`, `logging.rs` | Smaller services; `unyt_service.rs` = Unyt/mHOT currency DNA + payments | — |
@@ -139,7 +143,13 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 - **JS ↔ Rust bridge**: `#[op2]` extensions in `js_core/*_extension.rs`, `holochain_service/`,
   `runtime_service/`; JS side in the sibling `.js` file and `js_core/host.js`. Every Language
   runtime gets every one of these extensions, so third-party language code reaches every op: an op
-  that signs must sign as `get_runtime_agent_context()`, never as the main agent directly. The one
+  that signs must take the call's agent token (`#[cppgc] call: Option<&CallAgent>`, passed by
+  `caller()` in `agent_extension.js`) and sign as `agent_of(call)?`, never as the main agent
+  directly: calls into one language overlap, so the agent travels with the call, not the thread
+  (`js_core/agent_extension.rs`, "The agent a call acts as"). No token means no agent: the op
+  refuses. Host code that enters language JS goes through the token machinery
+  (`__ad4mRunCall` via `LanguageRuntime::execute_as_host` for scripts, `__ad4mEnterCallAgent`
+  via `JsCore::load_module_from_source` for the bundle's `mod_evaluate`), never a bare `execute`. The one
   other kind of JS runtime is a tool bundle's (`tool_bundles/sandbox.rs`), and it gets none of
   them: only its own `tool_bundle_host` extension. Never register a `js_core` extension there.
   Languages are called by building JS source strings and evaluating them (`languages/mod.rs`).
@@ -170,8 +180,9 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   `test_utils::granted_token(auth)`; a token signed without a grant is refused.
 - **Key sessions** (`identity/key_login.rs`, `grants::mint_key_grant`): a login signed by a
   person's device key (`user.sessionChallenge`, `user.loginWithKey`; the statement names the
-  origin it was signed for, accepted only from `public_origins` or, without it, this executor's
-  own loopback origins: `src/identity/AGENTS.md`) mints a grant bound to that
+  origin it was signed for, accepted only from `public_origins` or, without them on a
+  loopback-only listener, this executor's own loopback origins; a network listener with
+  `public_origins` unset accepts no audience: `src/identity/AGENTS.md`) mints a grant bound to that
   key (`KeyBinding`: the `did:scid`, the multikey, its key id; columns `scid`, `signing_key`,
   `key_id`, `head_seq`, `checked_at`) for one hour. Its role (`GrantRole`, column `role`) is
   `Operator` for the operator record's identity (`Session::open` opens `Principal::Operator`,
@@ -180,8 +191,14 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   so open sockets stay open. `Grants::revoke_key` ends a key's grants on the key-log cache's
   `VerdictChange` and on the 5-minute re-check, which reads the store whatever the cache's
   age, so a revocation the change missed ends its sessions within 5 minutes (it also ends
-  grants whose key could not be read for an hour). `user.logout` ends any grant; `user.endAllSessions` every grant of the
-  caller's identity (and of a managed agent). A grant `agent.generateJwt` mints on an approval a
+  grants whose key could not be read for an hour). A definitive invalid verdict of the re-check (the
+  store's, or the cache's) goes through `revoke_key` too, so a grant made while the read was
+  pending ends with it; outage grace and the selected-agent check end grants one by one.
+  `checked_at` is the time recorded for the last successful read. Login stamps the admission
+  verdict's `SessionKey::checked_at` (taken before the waits on the chains lock). A live
+  renewal and a periodic re-check record the caller's `now`. A renewal the cache admits keeps
+  the grant's existing `checked_at`. A renewal on the cached log checks the grace again at the commit,
+  after its last wait (the agent's lookup included). `user.logout` ends any grant. `user.endAllSessions` from a key session ends that identity's key sessions and needs no capability; ending a managed agent's password logins and approved apps needs `agent/UPDATE`. A grant `agent.generateJwt` mints on an approval a
   key-bound session made inherits that session's binding, delegated (`KeyBinding::delegated`,
   column `delegated`): `revoke_key` and `revoke_identity` reach it, but it is no key session —
   `Session::key_binding()`, `user.renewSession`, `end_all_sessions` and the renewal-challenge
@@ -189,8 +206,9 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   it carries the approving session's binding and grant id (`pending::Approval`): `revoke_key`,
   `revoke_identity` and `revoke_agent_except` first drop the approvals they would end
   (`PendingRequests::drop_*`, same selection as the grants, `keep`/`before` on the approval's
-  time), under the lock a redemption mints under; `generate_capability_token` also refuses an
-  approval whose session's grant no longer holds. Operator approvals carry no binding and stay.
+  time), and select and end the grants (in memory) under the lock an approval and a redemption
+  take, so a redemption lands before the selection (its grant is in it) or finds the approver ended; `generate_capability_token` also refuses an
+  approval whose session's grant no longer holds. An approval from a session with no key binding (the admin credential) carries none and stays. An approval from a key-bound session, a key-login operator included, carries that binding and drops with the grant.
 - **Managed agents' wallet keys** are named by the DID (`KEY_NAME_MAIN` for the main agent):
   `AgentService::create_managed_agent_key` creates one under its DID,
   `AgentService::wallet_key_for_did` finds it (cached). A shared wallet cannot name keys, so there
@@ -299,11 +317,35 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   told); the private record
   and the request box pass through `identity/record.rs`.
 
+- **The SFU media loop has no tick** (`sfu/server.rs`, `SfuServer::event_loop`). A packet,
+  a command, a due timer or written media drives only the peers it touches: the loop keeps a
+  `to_poll` set, and polls each peer in it until str0m returns `Output::Timeout`
+  (recorded in `PeerTimers`). A packet finds its peer through `PeerRoutes`, a
+  `(local, remote)` address map that is only a hint: the peer it names must still `accepts`
+  the packet, else the peers are searched. The loop sleeps until the earliest of the peers'
+  str0m timeouts, `LayerSelector::next_wake`, and `SfuPeer::next_sweep_at` (offer resend,
+  establishment window, disconnect grace); with none it waits for a packet or a command.
+  New code that gives a peer's `Rtc` an input outside those paths must add the peer to
+  `to_poll`. A wake for another peer does not poll it: its output waits for its own next
+  input or recorded timeout, and with neither it waits forever. A new time-based sweep over
+  peers needs its deadline in `next_sweep_at`.
+
 ## Do / don't
 
 - Don't add to `perspective_instance.rs`, `db.rs`, `languages/mod.rs`, `ai_service/mod.rs`: they are
   being split (spec items 3, 4, 9). Put new code in a new file with its own `impl` block.
 - New directory ⇒ add an `AGENTS.md` (≤ 40 lines: purpose, files, entry points, invariants,
-  "do not") and a sibling `CLAUDE.md` containing only `@AGENTS.md`.
+  "do not"). No `CLAUDE.md` (see the root `AGENTS.md`).
 - Mechanical moves and behaviour changes in separate commits.
-- Stale docs in this dir: `LOGGING.md` is current. Anything named `PHASE1_*` is obsolete.
+
+## Lib-test prerequisites and target dirs
+
+- On a fresh checkout, lib tests do not compile until two build outputs exist,
+  in this order. First run `pnpm build-dapp` at the repo root: it produces
+  `rust-executor/dapp/dist`, which `dapp_server.rs` embeds with `include_dir!`.
+  Then run `rust-executor/scripts/build-deno-snapshot.sh` (the same as
+  `pnpm build` here): it compiles the executor lib, so it needs `dapp/dist`.
+- A gate uses its own `CARGO_TARGET_DIR` per worktree. A shared one can run a
+  stale test binary.
+- `bootstrap-languages` builds ignore `CARGO_TARGET_DIR`. Run them with
+  `env -u CARGO_TARGET_DIR`.

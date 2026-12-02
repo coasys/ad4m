@@ -67,7 +67,7 @@ assume they are there; prefer the static tools below.
 | `instance_create(perspective_id, class_name, properties, base_uri?, parent?)` | Create an instance; `parent` also puts it under that node (e.g. a Message into a Channel), the way the node holds children. Returns its `base_uri` |
 | `instance_query(perspective_id, class_name, filter?, parent?, limit?, offset?)` | List instances with property values; `filter` is a where clause, `parent` scopes to what one node contains |
 | `instance_get(perspective_id, class_name, base_uri)` | One instance, fully resolved |
-| `instance_update(perspective_id, class_name, base_uri, properties)` | Set single-valued properties |
+| `instance_update(perspective_id, class_name, base_uri, properties)` | Set properties; an array on a collection replaces its members |
 | `instance_add_to_collection(perspective_id, class_name, base_uri, collection, item_uri)` | Add an item to a collection property |
 | `instance_remove_from_collection(perspective_id, class_name, base_uri, collection, item_uri)` | Remove an item from a collection property (the item itself stays) |
 | `instance_remove(perspective_id, class_name, base_uri)` | Delete an instance and every link touching it |
@@ -154,9 +154,11 @@ wins over the default.
 
 `auth_status()` reports on the session every other tool uses: the token in
 your `Authorization` header, or the one `generate_jwt` / `login_email` /
-`verify_email_code` stored. `authenticated: true` means a tool call would
-pass; the answer also names the `principal` (`operator`, `app` or `user`),
-the `did` you act as and your `capabilities`. A token that stopped working
+`verify_email_code` stored. `authenticated: true` means the session works
+(each tool still checks its own call, and a bot may call only some tools,
+within its bot grant); the answer also names the `principal` (`operator`,
+`app`, `user` or `custody`), the `did` you act as and your `capabilities`.
+A token that stopped working
 (revoked, expired, logged out) answers `authenticated: false` with the
 reason in `error`. It and the other auth tools need no authentication
 themselves.

@@ -22,8 +22,8 @@ use crate::{Random, RandomRng};
 pub const UNLOCK_TTL_S: u64 = 300;
 
 /// Why the surface asks for the unlock; shown in the OS prompt where the OS allows it. The
-/// flows unlock for a link, a revocation, an unlink and sending the master key to a device that
-/// keeps it (`create` stores master #0 without an unlock).
+/// flows unlock for a link, a revocation, an unlink, sending the master key to a device that
+/// keeps it and signing the private record (`create` stores master #0 without an unlock).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MasterUse {
     Link,
@@ -39,8 +39,8 @@ impl MasterUse {
     /// How long an unlock for this use lasts. A link signs its `add` up to the end of the
     /// store's confirm grace: the offer lives [`OFFER_TTL_S`](ad4m_identity_core::link::OFFER_TTL_S)
     /// from the unlock and the store takes the `add` [`CONFIRM_GRACE_S`](ad4m_identity_core::link::CONFIRM_GRACE_S)
-    /// longer. A revocation, an unlink and a push of the master key (one seal, one inbox put,
-    /// the record) last [`UNLOCK_TTL_S`].
+    /// longer. A revocation, an unlink, a push of the master key (one seal, one inbox put,
+    /// the record) and a record signature last [`UNLOCK_TTL_S`].
     pub fn ttl_s(self) -> u64 {
         match self {
             MasterUse::Link => {
@@ -193,7 +193,7 @@ impl Unlocked {
 /// lock, since one process holds it.
 ///
 /// **The custody note** ([`Vault::custody_note`], [`CustodyNote`]): one small, non-secret value
-/// per identity *and per device key* — the key id of the executor the app speaks through, the
+/// per identity *and per device key* — the key id of the device key the app speaks with, the
 /// same key the record's device entry is keyed by. The key is shared by every app on the
 /// computer; the note is not: app A's release and app B's take on the same vault are two device
 /// entries in the record and two notes here, so neither overwrites the other. Apps that speak
@@ -676,12 +676,10 @@ impl MasterSigner for KeySigner {
         let body = InboxBody::Master {
             did: did.to_string(),
             index: self.index,
-            secret: bs58::encode(secret.as_ref()).into_string(),
+            secret: bs58::encode(secret.as_ref()).into_string().into(),
         };
-        let mut payload = sign_payload(to.to_string(), body, sent_at, by, self)?;
-        let sealed = seal(to_enc, address, &payload, &mut RandomRng(random));
-        payload.body.wipe();
-        sealed
+        let payload = sign_payload(to.to_string(), body, sent_at, by, self)?;
+        seal(to_enc, address, &payload, &mut RandomRng(random))
     }
 }
 
