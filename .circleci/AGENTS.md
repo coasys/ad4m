@@ -54,10 +54,10 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
 - `publish-executor` (light pool, after `build`) publishes the stashed executor at
   `https://executor.ad4m.dev/<commit>/manifest.json`. No job requires it.
 - `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,
-  profile `ci`), then the serial `cargo test --release -- --test-threads=1`, on the
-  same compile. The serial run runs when nextest failed too; the job fails if either
-  failed. Both leave out the timing tests on `.config/timing-tests.txt`, which run
-  only in the nightly `rust-tests-timing`.
+  profile `ci`), one process per test. It leaves out the timing tests on
+  `.config/timing-tests.txt`, which run only in the nightly `rust-tests-timing`.
+  nextest runs no doc-tests; the crate's doc-tests are all `ignore`, so a runnable one
+  needs a CI step of its own.
 - The timed parts of tests run only in the nightly, with their production values. A
   part is timed when it holds a fixed wall-clock period past a time bound, or
   asserts on elapsed time, a ratio or a rate over a fixed window. A wait for a state
@@ -65,7 +65,7 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   test of their own or in the same scenario without its holds. There is one list per
   runner:
   - Rust: `.config/timing-tests.txt`. `scripts/timing-tests.sh` turns it into
-    nextest's `-E` filter and the serial run's `--skip` args. `rust-tests` runs
+    nextest's `-E` filter. `rust-tests` runs
     `not (<filter>)` and the nightly `<filter>`, so every test runs in one of the two;
     a stale name selects nothing, and a renamed test runs in `rust-tests`.
   - sfu-e2e: two lists in `tests/js/helpers/sfu/e2e/sets.ts`, chosen with
