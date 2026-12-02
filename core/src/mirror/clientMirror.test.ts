@@ -130,7 +130,7 @@ describe('the caller DID and the SFU status, per client', () => {
         expect(asks('sfu.status')).toBe(2)
     })
 
-    it('an answer sent before a reconnect is used once and not kept', async () => {
+    it('an answer sent before a reconnect is not kept: the reader gets the value read after it', async () => {
         let held: ((v: unknown) => void) | null = null
         Sock.handle = (msg) => {
             if (msg.type === 'sfu.status') return new Promise((resolve) => { held = resolve })
@@ -141,9 +141,10 @@ describe('the caller DID and the SFU status, per client', () => {
         await reconnect() // the read is sent again on the new socket
         await settle()
         expect(asks('sfu.status')).toBe(2)
-        held!(SFU)
-        expect(await first).toEqual(SFU)
         Sock.handle = () => ({ ...SFU, detail: 'newer' })
+        held!(SFU)
+        expect((await first).detail).toBe('newer')
+        expect(asks('sfu.status')).toBe(3)
         expect((await ad4m.runtime.sfuStatus()).detail).toBe('newer')
         expect(asks('sfu.status')).toBe(3)
     })
@@ -232,12 +233,15 @@ describe('values and events across a lost socket, a close and a cold start', () 
         // the own DID is not known yet: the event cannot be matched to the own agent
         lastSock().reply({ type: 'agent-updated', agent: profile('did:test:me', 'lang://new') })
         answers[0](profile('did:test:me', 'lang://old'))
-        expect((await first).directMessageLanguage).toBe('lang://old') // used once
-        Sock.handle = (msg) => (msg.type === 'agent.get' ? profile('did:test:me', 'lang://new') : {})
+        await settle()
+        expect(answers.length).toBe(2) // not kept: asks again
+        answers[1](profile('did:test:me', 'lang://new'))
+        expect((await first).directMessageLanguage).toBe('lang://new')
         expect((await ad4m.agent.me()).directMessageLanguage).toBe('lang://new')
+        expect(answers.length).toBe(2)
     })
 
-    it('an identity change that arrives before the first agent.get answer keeps that answer from being kept', async () => {
+    it('an identity change that arrives before the first agent.get answer keeps that answer from being kept and from reaching the reader', async () => {
         const answers: ((v: unknown) => void)[] = []
         Sock.handle = (msg) => {
             if (msg.type === 'agent.get') return new Promise((resolve) => { answers.push(resolve) })
@@ -249,12 +253,12 @@ describe('values and events across a lost socket, a close and a cold start', () 
         // the identity was revoked while the first read was on its way
         lastSock().reply({ type: 'agent-status-changed', agent: status('did:test:me') })
         answers[0]({ ...profile('did:test:me', null), identity: 'did:scid:coasys:1:old' })
-        expect((await first).identity).toBe('did:scid:coasys:1:old') // used once
-        const second = ad4m.agent.me().then()
         await settle()
         expect(answers.length).toBe(2) // not kept: asks again
         answers[1](profile('did:test:me', null))
-        expect((await second).identity).toBeUndefined()
+        expect((await first).identity).toBeUndefined()
+        expect((await ad4m.agent.me()).identity).toBeUndefined()
+        expect(answers.length).toBe(2)
     })
 
     it('a scalar read after the socket dropped goes to the executor, not to the stored value', async () => {

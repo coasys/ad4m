@@ -293,25 +293,47 @@ describe('perspective.all, one proxy per uuid', () => {
         expect(list[0].name).toBe('a')
     })
 
-    it('an answer overtaken by an event reaches its reader and leaves the proxies as the list has them', async () => {
+    it('an answer an event overtook is not kept: the await reads again and gives that answer', async () => {
         const [a] = await proxies()
         Sock.instances[0].drop()
         await jest.advanceTimersByTimeAsync(500)
         const before = Sock.handle
-        const answers: (() => void)[] = []
+        const answers: ((list: Msg[]) => void)[] = []
         Sock.handle = (msg, sock) => msg.type === 'perspective.all'
-            ? new Promise((resolve) => { answers.push(() => resolve([handle('a', 'old')])) })
+            ? new Promise((resolve) => { answers.push(resolve) })
             : before(msg, sock)
         const overtaken = proxies()
         await settle()
-        // The list is not fresh, so this event drops the answer on its way; byUUID then gives the newer handle.
+        // The list is not fresh, so this event drops the answer on its way: it may be older than the event.
         Sock.instances[1].reply({ type: 'perspective-updated', perspectiveUuid: 'a', perspective: handle('a', 'new') })
-        Sock.handle = (msg, sock) => msg.type === 'perspective.get' ? handle('a', 'new') : before(msg, sock)
-        await ad4m.perspective.byUUID('a')
-        answers[0]()
+        answers[0]([handle('a', 'old')])
+        await settle()
+        expect(answers).toHaveLength(2)
+        answers[1]([handle('a', 'newest')])
         expect((await overtaken)[0]).toBe(a)
-        expect(a.name).toBe('new')
-        expect(ad4m.perspective.all().getSnapshot().state).not.toBe('fresh')
+        expect(a.name).toBe('newest')
+        expect(ad4m.perspective.all().getSnapshot().state).toBe('fresh')
+    })
+
+    it('a list read after a publish shows the shared URL, also when an event arrives during the read', async () => {
+        const [a] = await proxies()
+        const before = Sock.handle
+        const shared = { ...handle('a'), sharedUrl: 'neighbourhood://a', state: 'NEIGHBOURHOOD_CREATION_INITIATED' }
+        let answer!: () => void
+        Sock.handle = (msg, sock) => {
+            if (msg.type === 'neighbourhood.publish') return 'neighbourhood://a'
+            if (msg.type === 'perspective.all') return new Promise((resolve) => { answer = () => resolve([shared, handle('b')]) })
+            return before(msg, sock)
+        }
+        await ad4m.neighbourhood.publishFromPerspective('a', 'lang://link', new Perspective([]))
+        const read = proxies()
+        await settle()
+        // The publish moves the link language on: the executor sends a state change while the list is read.
+        emit({ type: 'perspective-updated', perspectiveUuid: 'a', perspective: { ...shared, state: 'LINK_LANGUAGE_INSTALLED_BUT_NOT_SYNCED' } })
+        answer()
+        await settle()
+        answer()
+        expect((await read).find((p) => p.sharedUrl === 'neighbourhood://a')).toBe(a)
     })
 })
 

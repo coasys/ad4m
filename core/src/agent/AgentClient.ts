@@ -99,7 +99,7 @@ export class AgentClient {
       load: async () => toAgent(await this.#apiClient.call('agent.get', {})) as Agent,
       on: {
         // The identity the device key speaks for is in the status too: when it moved (a revocation), the held one is old.
-        // With none held, a first read may be on its way: invalidating drops that answer (used once, not kept).
+        // With none held, a first read may be on its way: invalidating drops that answer, and its reader gets the next read.
         'agent-status-changed': (event, entry) => {
           const held = entry.getSnapshot().value;
           if (!held || (held.identity ?? null) !== (event.agent.identity ?? null)) entry.invalidate();
@@ -107,7 +107,7 @@ export class AgentClient {
         'agent-updated': (event, entry) => {
           const own = this.#ownDid();
           // Cold: the event cannot be matched to the own agent yet. Whatever the entry
-          // read meanwhile may be older than it, so that answer is used once and not kept.
+          // read meanwhile may be older than it, so that answer is not kept: its reader gets the next read.
           if (!own) entry.invalidate();
           else {
             const agent = Agent.fromWire(event.agent);

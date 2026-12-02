@@ -13,7 +13,7 @@ Each `ApiClient` owns one `Mirror`: the values the SDK reads from its executor (
 3. The loss of the socket, a refused token and `closeAll()` mark every value stale and send no request. Expressions are the exception: they are kept through a socket loss and `closeAll()` and expire by age (`EXPRESSION_TTL_MS`), an `interact` or a refused token. Other agents' profiles also expire by age (`REMOTE_AGENT_TTL_MS`). Each socket open then reads every watched value that is stale or failed once (`Mirror.reloadWatched`).
 4. `mirror.live` keeps one executor subscription per perspective, RPC and params. Each caller gets its own `LiveQuery` view. The subscription stays open 30 s (`DEFAULT_KEEP_ALIVE_MS`) after its last view closes.
 5. `PerspectiveClient.modelQuery` and `querySparql` answer from an open live subscription with the same key. After an own write (`Mirror.wrote`) they ask the executor until an update arrives.
-6. The getter of a mirrored value (for example `agent.me`, `perspective.all`) returns a `Live` view: awaited, it gives the value; subscribed, every change. `perspective.all` gives one `PerspectiveProxy` per perspective, updated in place.
+6. The getter of a mirrored value (for example `agent.me`, `perspective.all`) returns a `Live` view: awaited, it gives the value; subscribed, every change. An answer that an event, an invalidation or a reconnect overtook is not kept, and an await waits for the next value (pushed, or read again), up to three more reads; an entry overtaken on every one of them gives its newest answer, so the await always settles. `perspective.all` gives one `PerspectiveProxy` per perspective, updated in place.
 7. The hooks in `ad4m-hooks` subscribe to the mirror's `Live` views and keep no state of their own.
 
 </details>
