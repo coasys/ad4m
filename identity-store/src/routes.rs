@@ -329,13 +329,7 @@ async fn cancel_offer(
     uri: Uri,
     headers: HeaderMap,
 ) -> Answer {
-    let did = ad4m_identity_core::did_of(&scid);
-    store.verify_request(
-        &incoming(&headers, &method, &uri, &[]),
-        Some(&did),
-        Signer::Master,
-    )?;
-    store.cancel_offer(&scid, &offer_id)?;
+    store.cancel_offer(&scid, &offer_id, &incoming(&headers, &method, &uri, &[]))?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

@@ -439,6 +439,7 @@ path makes these calls.
 | `identityDeleteRequest(did, id, req)` | `string`, `string`, `SignedRequest` | `Promise<void>` | `DELETE /v1/requests/{scid}/{id}` |
 
 An `InboxAddress` is `{pre}` (a device's pre-join address, before it joins) or `{scid, keyId}`.
+A write may carry `ttl`, seconds the message lives (the store cuts a longer one to its limit).
 A pre-join write carries `bind` `{scid, offerId, sign, r}`; a pre-join read authenticates with
 a `PreInboxAuth`, which names the store it is for (`store`, as a `SignedRequest` does) and
 travels in the `X-Coasys-Inbox` header (base64url of its JCS), and a

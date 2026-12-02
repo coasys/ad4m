@@ -511,6 +511,11 @@ pub struct InboxPutParams {
     #[serde(default)]
     #[ts(optional)]
     pub bind: Option<InboxBind>,
+    /// Seconds the message lives (`InboxBody::ttl_s`: 24 hours for a master key); the store
+    /// caps it at the message's normal life, which it also is without `ttl`.
+    #[serde(default)]
+    #[ts(optional, type = "number")]
+    pub ttl: Option<u64>,
     pub request: SignedRequest,
 }
 
@@ -569,6 +574,9 @@ pub struct SealedRecord {
     pub version: u64,
     /// Key id or `"recovery"` → the record key sealed to that reader.
     pub wrapped: std::collections::BTreeMap<String, String>,
+    /// sha2-256 multihash of the record key, base58btc: a reader refuses a wrap that holds
+    /// another key.
+    pub key_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub recovery_key: Option<String>,
@@ -615,9 +623,10 @@ pub struct RecordPutParams {
 }
 
 /// The store's word that it accepted a record write: its head key (`store`, a did:key) over
-/// `{scid, version, envelope, seq, store}` (domain `coasys:record-receipt`). `envelope` is the
-/// sha2-256 multihash of the signed envelope (with `sig`), `seq` the log's head the write was
-/// checked against: a reader checks the record's writer at `seq`
+/// `{scid, version, envelope, seq, time, store}` (domain `coasys:record-receipt`). `envelope` is
+/// the sha2-256 multihash of the signed envelope (with `sig`), `seq` the log's head the write was
+/// checked against and `time` the store's clock then: a reader checks the record's writer at
+/// `seq`, and refuses one revoked with `since` at or before `time`
 /// (`ad4m_identity_core::record::open_record`). The executor passes it unchanged.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -629,6 +638,9 @@ pub struct RecordReceipt {
     pub envelope: String,
     #[ts(type = "number")]
     pub seq: u64,
+    /// The store's clock when it accepted the write, unix seconds.
+    #[ts(type = "number")]
+    pub time: u64,
     /// did:key of the store.
     pub store: String,
     /// The store's signature, base58btc (`z…`).

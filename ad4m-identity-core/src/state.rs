@@ -3,13 +3,13 @@
 
 use ad4m_hash_chain::{Hash, Multikey};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::event::{BotScope, Kind};
 use crate::KeyId;
 
 /// The replayed state of one log.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyState {
     pub did: String,
@@ -21,6 +21,10 @@ pub struct KeyState {
     pub next: Option<Hash>,
     /// Every device key ever added, bot keys included.
     pub keys: BTreeMap<KeyId, KeyRecord>,
+    /// The `enc` of every key in `keys`, so rule K9 looks a new one up without a scan. Not part
+    /// of the serialized state, which `keys` already holds.
+    #[serde(skip)]
+    pub encs: HashSet<Multikey>,
     pub ended: bool,
 }
 

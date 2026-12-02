@@ -10,7 +10,12 @@ export type SealedRecord = { version: number,
 /**
  * Key id or `"recovery"` → the record key sealed to that reader.
  */
-wrapped: { [key in string]: string }, recoveryKey?: string, 
+wrapped: { [key in string]: string }, 
+/**
+ * sha2-256 multihash of the record key, base58btc: a reader refuses a wrap that holds
+ * another key.
+ */
+keyHash: string, recoveryKey?: string, 
 /**
  * The current master's attestation of `recovery_key`; present exactly when it is.
  */

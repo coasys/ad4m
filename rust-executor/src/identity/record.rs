@@ -372,6 +372,7 @@ pub(crate) mod tests {
         let wire_record = serde_json::json!({
             "version": 1,
             "wrapped": {"d2": "AAAA", "recovery": "RRRR"},
+            "keyHash": "QmKey",
             "recoveryKey": "z6LSRec",
             "recoveryAttestation": {"keyId": "m0", "sig": "zAtt"},
             "nonce": "zN",
@@ -433,6 +434,7 @@ pub(crate) mod tests {
         let sealed = crate::identity::types::SealedRecord {
             version: 1,
             wrapped: [("d1".to_string(), "AAAA".to_string())].into(),
+            key_hash: "QmKey".into(),
             recovery_key: None,
             recovery_attestation: None,
             nonce: "zN".into(),
@@ -626,12 +628,13 @@ pub(crate) mod tests {
             &world.log.scid(),
             &sealed,
             chain.head().seq,
+            chrono::Utc::now().timestamp() as u64,
             &world.store.key.0,
         )
         .unwrap();
         let stores = [world.store.key.multikey()];
         assert_eq!(
-            decrypt_record(&sealed, &receipt, &chain, &stores, &bytes),
+            decrypt_record(&sealed, &receipt, &chain, &stores, 1, &bytes),
             Ok(record)
         );
         assert!(!format!("{key:?}").contains(&key.key));

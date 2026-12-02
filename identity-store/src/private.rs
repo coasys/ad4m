@@ -6,21 +6,26 @@
 //! without the bot mark, plus `"recovery"` exactly when `recoveryKey` is set), that its
 //! version is the stored one plus one, an absent record counting as version 0 so the first
 //! write is version 1 (`409 {version}` otherwise; a jump would let one write take the version
-//! to 2^53 − 1 and end every later write). A `recoveryKey` needs the current master's
-//! attestation (`400 attestation`), and a device-signed write copies the stored, still attested
-//! recovery key with its attestation unchanged, or carries none when there is none
-//! (`400 recovery-key`); only a master-signed write installs, replaces or drops it. After a rotation the old master's attestation no longer counts: the store
+//! to 2^53 − 1 and end every later write). A `PUT` of the envelope the store already holds (a
+//! retry after a lost response) is answered `200` with the stored receipt. A `recoveryKey`
+//! needs the current master's attestation (`400 attestation`), and a device-signed write
+//! copies the stored, still attested recovery key with its attestation unchanged, or carries
+//! none when there is none (`400 recovery-key`); only a master-signed write installs, replaces
+//! or drops it. After a rotation the old master's attestation no longer counts: the store
 //! refuses a write that carries it, and a device writer drops the key until the new master
 //! attests again.
 //!
 //! An accepted write gets the store's receipt (`record::RecordReceipt`, domain
-//! `coasys:record-receipt`, by the head key): `{scid, version, envelope, seq, store}`, where
-//! `envelope` is the hash of the signed envelope and `seq` the log's head the write was checked
-//! against. The store keeps it beside the record and answers it with the write and with every
-//! read (`{record, receipt}`), so a reader checks the writer at `seq` (`record::open_record`)
-//! and a record stays readable after its writer is revoked or its master rotated.
+//! `coasys:record-receipt`, by the head key): `{scid, version, envelope, seq, time, store}`,
+//! where `envelope` is the hash of the signed envelope, `seq` the log's head the write was
+//! checked against and `time` the store's clock then. The store keeps it beside the record and
+//! answers it with the write and with every read (`{record, receipt}`), so a reader checks the
+//! writer at `seq` (`record::open_record`) and a record stays readable after its writer is
+//! revoked (with no `since` at or before `time`) or its master rotated.
 
-use ad4m_identity_core::record::{check_sealed, recovery_of, SealedRecord, Writer};
+use ad4m_identity_core::record::{
+    check_sealed, envelope_hash, recovery_of, RecordReceipt, SealedRecord, Writer,
+};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 
@@ -63,7 +68,8 @@ impl Store {
     }
 
     /// `PUT /v1/private/{scid}`: stores `record` when it passes the checks above, with the
-    /// store's receipt for it at the head it was checked against. Answers `{version, receipt}`.
+    /// store's receipt for it at the head it was checked against. Answers `{version, receipt}`,
+    /// also for the stored envelope sent again.
     pub fn put_record(
         &self,
         scid: &str,
@@ -79,19 +85,30 @@ impl Store {
         // The request is checked against the log as this transaction sees it, so no revoke or
         // rotate commits between the check and the write.
         let verified = self.verify_request_in(&tx, incoming, Some(&did), Signer::AnyKey)?;
+        self.checked();
         let chain = &verified.chain;
-        let writer =
-            check_sealed(record, chain).map_err(|e| ApiError::invalid(e.name(), e.to_string()))?;
-        let stored: Option<(i64, String)> = tx
+        let stored: Option<(i64, String, String)> = tx
             .query_row(
-                "SELECT version, sealed FROM records WHERE scid = ?1",
+                "SELECT version, sealed, receipt FROM records WHERE scid = ?1",
                 params![scid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
+        // The envelope the store holds, sent again (its writer lost the response): the write was
+        // accepted, so the answer is the same and costs no token.
+        if let Some((_, _, text)) = &stored {
+            let receipt: RecordReceipt = serde_json::from_str(text)
+                .map_err(|e| ApiError::internal(format!("stored receipt: {e}")))?;
+            if envelope_hash(scid, record).ok().as_ref() == Some(&receipt.envelope) {
+                tx.commit()?;
+                return Ok(json!({ "version": record.version, "receipt": receipt }));
+            }
+        }
+        let writer =
+            check_sealed(record, chain).map_err(|e| ApiError::invalid(e.name(), e.to_string()))?;
         // An absent record is version 0, so the first write is version 1: a first write at
         // 2^53 − 1 would leave no version for any later write.
-        let version = stored.as_ref().map_or(0, |(v, _)| from_sql(*v));
+        let version = stored.as_ref().map_or(0, |(v, _, _)| from_sql(*v));
         if record.version != version.saturating_add(1) {
             return Err(ApiError::conflict_with(
                 "version",
@@ -105,7 +122,7 @@ impl Store {
         // attestation.
         if let Writer::Device(_) = writer {
             let kept = match stored {
-                Some((_, text)) => {
+                Some((_, text, _)) => {
                     let before: SealedRecord = serde_json::from_str(&text)
                         .map_err(|e| ApiError::internal(format!("stored record: {e}")))?;
                     recovery_of(&before, chain)
@@ -124,11 +141,11 @@ impl Store {
                 ));
             }
         }
-        limits::take_identity_write(&tx, &self.settings, scid, now)?;
+        limits::take_identity_write(&tx, &self.settings, scid, &verified.key_id, now)?;
         // The seq the write was checked against: the transaction holds the log there.
         let receipt = self
             .key
-            .sign_receipt(scid, record, chain.head().seq)
+            .sign_receipt(scid, record, chain.head().seq, now)
             .map_err(|e| ApiError::invalid(e.name(), e.to_string()))?;
         let text = serde_json::to_string(record).map_err(|e| ApiError::internal(e.to_string()))?;
         let receipt_text =

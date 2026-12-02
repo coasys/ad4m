@@ -7,4 +7,9 @@ import type { SignedRequest } from "./SignedRequest";
  * `identity.inboxPut` params: a sealed message and the master-signed request of the write
  * (with `bind` for a pre-join address).
  */
-export type InboxPutParams = { address: InboxAddress, sealed: string, bind?: InboxBind, request: SignedRequest, };
+export type InboxPutParams = { address: InboxAddress, sealed: string, bind?: InboxBind, 
+/**
+ * Seconds the message lives (`InboxBody::ttl_s`: 24 hours for a master key); the store
+ * caps it at the message's normal life, which it also is without `ttl`.
+ */
+ttl?: number, request: SignedRequest, };

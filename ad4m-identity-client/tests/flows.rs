@@ -612,7 +612,7 @@ impl TestExecutor {
                 let claim = link::make_claim(
                     &offer.scid,
                     &offer.offer_id,
-                    s,
+                    *s,
                     &self.device,
                     enc,
                     can_keep_master,
@@ -697,8 +697,10 @@ impl TestExecutor {
                     ),
                 };
                 let mut write = json!({ "sealed": p["sealed"] });
-                if !p["bind"].is_null() {
-                    write["bind"] = p["bind"].clone();
+                for field in ["bind", "ttl"] {
+                    if !p[field].is_null() {
+                        write[field] = p[field].clone();
+                    }
                 }
                 let request: SignedRequest = serde_json::from_value(p["request"].clone()).unwrap();
                 let (code, body) = self
@@ -2112,6 +2114,20 @@ async fn a_holder_scans_a_device_string_and_gives_the_master_key_to_the_desktop(
     assert_eq!(
         opened.record.devices["d2"].holds_master,
         HoldsMaster::Offered
+    );
+
+    // The push carries its TTL: the store drops the key after 24 hours, not after the 30
+    // days of a message without one.
+    let waiting = desk
+        .rpc()
+        .call("identity.inboxSealed", json!({}))
+        .await
+        .unwrap();
+    let waiting = waiting.as_array().unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(
+        waiting[0]["expires"].as_u64().unwrap() - waiting[0]["storedAt"].as_u64().unwrap(),
+        ad4m_identity_core::inbox::MASTER_TTL_S
     );
 
     // The desktop's custody service, after its own unlock.
