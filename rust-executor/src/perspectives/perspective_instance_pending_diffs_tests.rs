@@ -623,6 +623,48 @@ async fn a_failed_write_after_an_accepted_slice_parks_nothing() {
     assert_eq!(fake.held_targets(), expected);
 }
 
+/// A row selected alone that fails twice while the language accepts the next
+/// row is parked before the next row leaves the queue. When the park fails, the
+/// next row stays queued and goes again after the older row: the older row's
+/// removal of a link does not undo the next row's addition of it.
+#[tokio::test(start_paused = true)]
+async fn a_failed_park_keeps_the_accepted_next_row_queued() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    let older = PerspectiveDiff {
+        removals: vec![link("did:key:alice", "x")],
+        ..padded("old", "pad", MAX_COMMIT_BYTES * 9 / 10)
+    };
+    let next = padded("x", "next-pad", MAX_COMMIT_BYTES / 5);
+    enqueue(&perspective, &older);
+    enqueue(&perspective, &next);
+    let (_, ids) =
+        Ad4mDb::with_global_instance(|db| db.get_pending_diffs(&perspective.uuid, None)).unwrap();
+    // Both sends of the older row fail; the language accepts the next row.
+    fake.fail_next.store(2, Ordering::SeqCst);
+    let sql = |sql: &str| Ad4mDb::with_global_instance(|db| db.execute_batch(sql)).unwrap();
+    sql(
+        "CREATE TEMP TRIGGER fail_park BEFORE UPDATE OF is_pending ON perspective_diff \
+         BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END;",
+    );
+
+    assert!(perspective.commit_pending_diffs().await.is_err());
+    assert_eq!(fake.attempts(), 3);
+    let next_row =
+        Ad4mDb::with_global_instance(|db| db.get_pending_diffs_among(&perspective.uuid, &ids[1..]))
+            .unwrap();
+    assert_eq!(next_row, next, "the next row is still queued, unchanged");
+    sql("DROP TRIGGER temp.fail_park;");
+    while pending(&perspective) > 0 {
+        perspective.commit_pending_diffs().await.unwrap();
+    }
+
+    assert!(
+        fake.held_targets().contains(&"x".to_string()),
+        "the next row's addition stands"
+    );
+}
+
 /// One queued diff above `MAX_COMMIT_BYTES` (a share of thousands of links)
 /// goes in commits of at most the cap, removals first, then additions, each
 /// link once. A batch that fails is the only one sent again: the batches
