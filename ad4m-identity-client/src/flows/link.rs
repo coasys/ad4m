@@ -28,19 +28,19 @@ use ad4m_identity_core::link::{
     self, ClaimView, DeviceString, Offer, OfferKind, OfferString, SignedOffer,
 };
 use ad4m_identity_core::record::{DeviceEntry, HoldsMaster, PrivateRecord};
-use ad4m_identity_core::{Event, KelChain, KeyId, Op};
+use ad4m_identity_core::{KelChain, KeyId, Op};
 use ad4m_ldk::identity::{InboxBind, InboxWrite, OfferState, SignedHead, SignedRequest};
 use serde_json::json;
 
 use crate::executor::{ExecutorRpc, ViaExecutor};
 use crate::record::{self, Change};
 use crate::request::{
-    b58_random, body_bytes, check_used, master_at_head, master_log_of, master_request, scid_of,
-    store_of, MasterPosition,
+    b58_random, body_bytes, check_used, master_at_head, master_log_of, master_request,
+    publish_by_master, scid_of, store_of, MasterPosition,
 };
 use crate::secret::Secret;
 use crate::vault::{MasterUse, Unlocked, Vault};
-use crate::{fold, ClientError, Clock, Random, RandomRng};
+use crate::{ClientError, Clock, Random, RandomRng};
 
 /// Why a confirm pushed no master key: the device's record entry was not written.
 const ENTRY_NOT_WRITTEN: &str =
@@ -141,7 +141,6 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
                 "the store answered another offer id".into(),
             ));
         }
-        vault.head_used(&scid, chain.head().seq)?;
         let offer_string = OfferString {
             store: store_url.to_string(),
             scid,
@@ -303,7 +302,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
     /// superseded) or expires. A claim whose co-signature does not cover the view the store
     /// answered (another `encKey` or `canKeepMaster`) is `ClientError::Link(LinkError::CoSig)`.
     pub async fn wait_for_claim(&self) -> Result<Claimed, ClientError> {
-        let (_, chain) = master_log_of(self.executor, self.vault, &self.did).await?;
+        let (_, mut chain) = master_log_of(self.executor, self.vault, &self.did).await?;
         // The store's wait answers at a change or at its timeout, so the first look takes the
         // state as it is and later ones wait for the claim.
         let mut wait = 0;
@@ -311,6 +310,10 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
             // Past the offer's expiry the offer ended, whatever the unlock says.
             if self.clock.now() >= self.offer.expires {
                 return Err(ClientError::OfferEnded("expired".into()));
+            }
+            // Another flow may have used the master key at a later head during the wait.
+            if check_used(self.vault, &self.offer.scid, &chain, false).is_err() {
+                chain = master_log_of(self.executor, self.vault, &self.did).await?.1;
             }
             let request = self.list_request(&chain)?;
             let listings = self.executor.offers(&request, wait).await?;
@@ -364,8 +367,9 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
     /// The flow stays: after a failed publish it can confirm again while the claim is
     /// `claimed`. The push and the record write run only after the publish succeeded, so a
     /// failed confirm did neither. When the store took the add but its answer (or the log read
-    /// after it) was lost, the offer is `spent` and the confirm failed before both: confirming
-    /// again finds, in the refreshed log, the `add` of this offer with this claim's device key
+    /// after it) was lost, or the publish never reached it (the next read of the log for the
+    /// master key publishes the kept `add` again, `request::master_log_of`), confirming again
+    /// finds, in the refreshed log, the `add` of this offer with this claim's device key
     /// and co-signature, publishes nothing, and runs the push and the record write once, under
     /// the flow's one unlock (a push past [`MasterUse::Link`]'s ttl is refused as expired).
     /// Once a confirm ran those steps, or when the log's add is another key's or another
@@ -380,15 +384,8 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
         if keep_master && !self.may_keep(claimed) {
             return Err(ClientError::NotAKeeper(claimed.device_key.clone()));
         }
-        let log = self.executor.log(&self.did, 0, true).await?;
-        let events = log
-            .events
-            .iter()
-            .map(Event::from_json)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| {
-                ClientError::Protocol(format!("the log holds an unparsable event: {e}"))
-            })?;
+        // This log is read under the flow's unlock: checked before the master key signs.
+        let (events, chain) = master_log_of(self.executor, self.vault, &self.did).await?;
         // The store took this claim's add before, but its answer (or the read after it) was
         // lost, so this flow never ran the steps after it: they run now, with no publish. Any
         // other add (another key, another offer) leaves the publish to the store's refusal.
@@ -399,10 +396,8 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
                         && *co_sig == claimed.claim.co_sig
                         && add.iter().any(|k| k.sign == claimed.device_key))
             });
-        let chain = fold(&events)?;
-        // This log was read under the flow's unlock: checked before the master key signs.
-        check_used(self.vault, &self.offer.scid, &chain)?;
         let (head, events, chain) = if landed {
+            let log = self.executor.log(&self.did, 0, false).await?;
             let head = log.head.ok_or_else(|| {
                 ClientError::Protocol("the executor accepted no head for the log".into())
             })?;
@@ -410,11 +405,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
         } else {
             let signer = self.unlocked.signer(self.clock.now())?;
             let event = add_claimed(&chain, signer, &self.offer, &claimed.claim)?;
-            let head = self.executor.publish(std::slice::from_ref(&event)).await?;
-            // The `add` is in the log: no older log is good for the master key again. The seq
-            // is this log's next one, not the executor's answer.
-            self.vault
-                .head_used(&self.offer.scid, chain.head().seq + 1)?;
+            let head = publish_by_master(self.executor, self.vault, &event).await?;
             let (events, chain) = master_log_of(self.executor, self.vault, &self.did).await?;
             (head, events, chain)
         };

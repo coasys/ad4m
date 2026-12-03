@@ -11,8 +11,9 @@
 //! writer got there first (the store answers a stale version) or the log's readers changed
 //! under the write, it reads and merges again.
 //!
-//! **A refused writer.** The newest version no longer opens when its writer is refused (a
-//! revoke with a `since` at or before the store's receipt time). [`read`] refuses it. [`write`]
+//! **A distrusted writer.** The newest version no longer opens when a revoke of its writer
+//! names a `since` at or before the store's receipt time (K17,
+//! [`RecordError::Distrusted`]; any other refusal stays an error). [`read`] refuses it. [`write`]
 //! still writes over it, or no later write would pass: the store keeps only the newest version
 //! and this client keeps no content, so the next version is built on an empty record that lists
 //! this device alone, with a generic entry ([`generic_entry`]) and the recovery key that counts.
@@ -52,7 +53,8 @@ use ad4m_ldk::identity::SignedRequest;
 
 use crate::executor::{ExecutorRpc, RpcError, ViaExecutor};
 use crate::request::{
-    body_bytes, chain_of, check_used, master_at_head, master_request, store_of, MasterPosition,
+    body_bytes, chain_of, check_used, master_at_head, master_log_of, master_request, store_of,
+    MasterPosition,
 };
 use crate::vault::{MasterSigner, Vault};
 use crate::{ClientError, Clock, Random, RandomRng};
@@ -132,10 +134,10 @@ enum Newest {
     /// Nothing written yet.
     Missing,
     Opened(Opened),
-    /// Its writer `writer` is refused, so nothing in it is used: only its version, which the
-    /// next write follows, and the recovery key that counts, which that write must keep.
-    /// `stale`: it names a recovery key that does not count.
-    Refused {
+    /// A revoke's `since` covers the write of its writer `writer` (K17), so nothing in it is
+    /// used: only its version, which the next write follows, and the recovery key that counts,
+    /// which that write must keep. `stale`: it names a recovery key that does not count.
+    Distrusted {
         writer: KeyId,
         version: u64,
         recovery: Option<Recovery>,
@@ -144,12 +146,12 @@ enum Newest {
 }
 
 impl Newest {
-    /// The record a read answers: a refused writer's is [`RecordError::Signer`].
+    /// The record a read answers: a distrusted writer's is [`RecordError::Distrusted`].
     fn readable(self) -> Result<Option<Opened>, ClientError> {
         match self {
             Newest::Missing => Ok(None),
             Newest::Opened(opened) => Ok(Some(opened)),
-            Newest::Refused { writer, .. } => Err(RecordError::Signer(writer).into()),
+            Newest::Distrusted { writer, .. } => Err(RecordError::Distrusted(writer).into()),
         }
     }
 }
@@ -232,8 +234,8 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
 }
 
 /// The record of `did`, the executor's identity, opened through the executor's entry; `None`
-/// before the first write. A newest version whose writer is refused is
-/// [`RecordError::Signer`].
+/// before the first write. A newest version of a distrusted writer is
+/// [`RecordError::Distrusted`].
 pub async fn read<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -283,24 +285,26 @@ async fn read_at<R: ExecutorRpc>(
     };
     let sealed = &stored.record;
     let stores = trusted_stores(store_of(executor, did).await?);
-    // Checked before this device's wrap is touched: what a refused writer sealed there need
+    // Checked before this device's wrap is touched: what a distrusted writer sealed there need
     // not open.
-    if let Some(refused) = refused_writer(sealed, &stored.receipt, chain, &stores, seen)? {
-        return Ok(refused);
+    if let Some(distrusted) = distrusted_writer(sealed, &stored.receipt, chain, &stores, seen)? {
+        return Ok(distrusted);
     }
     let record = open_as_device(executor, did, sealed, &stored.receipt, chain, seen).await?;
     opened_of(vault, chain, sealed, record).map(Newest::Opened)
 }
 
-/// [`Newest::Refused`] when the receipt of `sealed` verifies and its writer is refused.
-fn refused_writer(
+/// [`Newest::Distrusted`] when the receipt of `sealed` verifies and a revoke's `since` covers
+/// its writer's write.
+fn distrusted_writer(
     sealed: &SealedRecord,
     receipt: &RecordReceipt,
     chain: &KelChain,
     stores: &[Multikey],
     seen: u64,
 ) -> Result<Option<Newest>, ClientError> {
-    let Err(RecordError::Signer(writer)) = verify_receipt(sealed, receipt, chain, stores) else {
+    let Err(RecordError::Distrusted(writer)) = verify_receipt(sealed, receipt, chain, stores)
+    else {
         return Ok(None);
     };
     // The high-water holds for a version nothing is read from, too.
@@ -311,7 +315,7 @@ fn refused_writer(
         });
     }
     let recovery = recovery_of(sealed, chain);
-    Ok(Some(Newest::Refused {
+    Ok(Some(Newest::Distrusted {
         writer,
         version: sealed.version,
         stale: sealed.recovery_key.is_some() && recovery.is_none(),
@@ -395,8 +399,8 @@ async fn master_record_request<R: ExecutorRpc>(
 /// The record of `did` as `reader` opens it, at `chain`'s head; `None` before the first write.
 /// As [`Reader::Recovery`] the read itself is a store request `master` signs
 /// (`identity.record` with `request`), and the `"recovery"` entry opens it — a device the log
-/// does not list yet reads the record all the same. A newest version whose writer is refused is
-/// [`RecordError::Signer`].
+/// does not list yet reads the record all the same. A newest version of a distrusted writer is
+/// [`RecordError::Distrusted`].
 pub async fn read_as<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -410,7 +414,7 @@ pub async fn read_as<R: ExecutorRpc>(
         .readable()
 }
 
-/// [`read_as`], with a refused writer's version as what it is, for a write to follow.
+/// [`read_as`], with a distrusted writer's version as what it is, for a write to follow.
 async fn newest<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -428,7 +432,7 @@ async fn newest<R: ExecutorRpc>(
         return read_at(executor, vault, did, chain).await;
     };
     // The read is a store request the master key signs.
-    check_used(vault, chain.id(), chain)?;
+    check_used(vault, chain.id(), chain, false)?;
     let request =
         master_record_request(executor, did, chain, *master, "GET", b"", *clock, random).await?;
     // Read before the fetch, as in `read_at`.
@@ -442,8 +446,8 @@ async fn newest<R: ExecutorRpc>(
     };
     let sealed = &stored.record;
     let stores = trusted_stores(store_of(executor, did).await?);
-    if let Some(refused) = refused_writer(sealed, &stored.receipt, chain, &stores, seen)? {
-        return Ok(refused);
+    if let Some(distrusted) = distrusted_writer(sealed, &stored.receipt, chain, &stores, seen)? {
+        return Ok(distrusted);
     }
     let record = if sealed.wrapped.contains_key(RECOVERY_ENTRY) {
         open_record(
@@ -582,11 +586,11 @@ async fn write_checked<R: ExecutorRpc>(
     random: &dyn Random,
 ) -> Result<u64, ClientError> {
     for _ in 0..MAX_WRITES {
-        let chain = chain_of(executor, did).await?;
-        if !matches!(reader, Reader::Executor) {
+        let chain = match reader {
+            Reader::Executor => chain_of(executor, did).await?,
             // The master key signs this write.
-            check_used(vault, chain.id(), &chain)?;
-        }
+            _ => master_log_of(executor, vault, did).await?.1,
+        };
         // The record the next version builds on (`None` before the first write).
         let (version, base, carried, stored_key) =
             match newest(executor, vault, did, &chain, reader, random).await? {
@@ -596,13 +600,13 @@ async fn write_checked<R: ExecutorRpc>(
                     opened.recovery,
                     opened.recovery_key,
                 ),
-                Newest::Refused {
+                Newest::Distrusted {
                     version,
                     recovery,
                     stale,
                     ..
                 } => {
-                    // A stale pair's key is only the refused writer's word: it is never
+                    // A stale pair's key is only the distrusted writer's word: it is never
                     // attested, so only the caller's own (the words') may replace it.
                     if stale && (matches!(reader, Reader::Executor) || recovery_key.is_none()) {
                         return Err(ClientError::RecoveryNeedsReattest);
@@ -698,9 +702,6 @@ async fn write_checked<R: ExecutorRpc>(
                 // A version this client wrote is one it read, for the high-water: a store
                 // serving back an older one trips on it too.
                 vault.record_seen(chain.id(), version)?;
-                if !matches!(reader, Reader::Executor) {
-                    vault.head_used(chain.id(), chain.head().seq)?;
-                }
                 return Ok(version);
             }
             Err(e) if moved(&e) => continue,

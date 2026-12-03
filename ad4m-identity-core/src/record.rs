@@ -336,9 +336,13 @@ pub enum RecordError {
     #[error("the record is not wrapped to exactly the log's device keys: {0}")]
     Wrapped(String),
     #[error(
-        "{0} is neither a device key without the bot mark nor the master key, valid at the seq that counts (the head for a write, the receipt's seq for a read), or a revoke's since covers the receipt's time"
+        "{0} is neither a device key without the bot mark nor the master key, valid at the seq that counts (the head for a write, the receipt's seq for a read)"
     )]
     Signer(String),
+    /// The writer was valid at the receipt's seq, and a later revoke's `since` covers the
+    /// receipt's time (spec rule K17).
+    #[error("a revoke of {0} names a since at or before the time the store took its write")]
+    Distrusted(KeyId),
     #[error("the store's receipt does not hold: {0}")]
     Receipt(String),
     #[error("version {version} is older than version {min}, which was already read")]
@@ -362,7 +366,7 @@ impl RecordError {
             RecordError::Open => "open",
             RecordError::NoEntry(_) => "not-found",
             RecordError::Wrapped(_) => "wrapped",
-            RecordError::Signer(_) => "signer",
+            RecordError::Signer(_) | RecordError::Distrusted(_) => "signer",
             RecordError::Signature => "signature",
             RecordError::Attestation(_) => "attestation",
             RecordError::Receipt(_) => "receipt",
@@ -498,7 +502,7 @@ pub fn envelope_hash(
 /// log has reached; and the envelope's `signer` was a device key without the bot mark or the
 /// master key valid at that seq, and signed it. A key revoked or replaced after the seq still
 /// counts for this record; one revoked at or before it does not, nor one whose revoke names a
-/// `since` at or before the receipt's `time` (spec rule K17).
+/// `since` at or before the receipt's `time` (spec rule K17, [`RecordError::Distrusted`]).
 pub fn verify_receipt(
     sealed: &SealedRecord,
     receipt: &RecordReceipt,
@@ -547,7 +551,7 @@ pub fn verify_receipt(
     if let Writer::Device(id) = &writer {
         let since = chain.state().keys.get(id).and_then(|r| r.revoked_since);
         if since.is_some_and(|since| since / 1000 <= receipt.time) {
-            return Err(RecordError::Signer(id.clone()));
+            return Err(RecordError::Distrusted(id.clone()));
         }
     }
     Ok(writer)

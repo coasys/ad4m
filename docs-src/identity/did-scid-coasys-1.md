@@ -842,13 +842,13 @@ older version with its valid receipt, so that high-water mark is the reader's ow
 client keeps the highest version it has read per identity and passes it to every open
 (`open_record`'s `min_version`), which refuses a lower one; the core functions keep none.
 
-When the newest version's writer is refused (a `since` at or before its receipt's `time`), no
+When a `since` refuses the newest version's writer (one at or before its receipt's `time`), no
 reader uses it. A writer still writes the version after it: the host keeps only the newest
 version and takes only that one plus one, so the record would take no write again. The writer
 builds that version on content it trusts and takes nothing from the refused one. A writer that
 keeps no record content starts from an empty record that lists its own device, and carries the
 recovery key and attestation that count (a device-signed write must copy them). When the refused
-version's recovery pair is also stale after a rotation, only the refused writer vouches for its
+version's recovery pair is also stale after a rotation, only the distrusted writer vouches for its
 key: no writer attests it, and the writer follows that version only with a master-signed write
 that brings the recovery key from the words.
 
@@ -982,9 +982,34 @@ current master key:
 
 - *Uses the master key only on a log that is not behind.* The log it reads comes from an
   executor that may be a host's, which can serve an older, valid prefix in which a key revoked
-  since still stands. The app keeps, per identity, the highest log head seq it used the master
-  key at (raised past it by an event of its own that it published), and does not use the key on
-  a log whose head is below that. An app that has not used the key has no such mark, and a
+  since still stands, and, holding a device key, can add an event of its own after that prefix
+  (that key's `unlink` of itself) so that it is as long as the log with the revoke. The app
+  keeps, per identity, a mark: the seq and event hash of the highest log head it was served or
+  published for a use of the master key. It does not use the key on a log whose head is below
+  the mark's seq, or whose event at that seq has another hash. Before it publishes an event the
+  master key signed, it keeps that event, which counts the same way until a served log holds it
+  at its seq: an answer that is lost does not lower the mark. A served log that ends under the
+  kept event's seq gets it published again first. The kept event cannot land when the executor
+  refuses that publish for good, or when the served log holds another event at its seq (a
+  device's `unlink` of itself, or another holder of the master key, was first; the event hash
+  leaves out the proof, so a device's `unlink` of itself is the same event as a kept `unlink`
+  of its key, which then counts as shown). Then a kept event with nothing left to do is
+  forgotten: an `add` (it ends no key), a `revoke` whose every key the served log already
+  revokes (the log takes one `revoke` per key, so the kept one could never land, and its
+  `since` goes with it), and an `unlink` whose key is no longer valid at the served head. A
+  key's `unlink` of itself does not make a kept `revoke` of it done: a `revoke` also ends what
+  the key signed after `since`. Any other kept `revoke` or `unlink` may be replaced only by one
+  the master key signs on the served head that ends every key it has left to end (a key the log
+  already revokes is not named again); until then the key stays unused on that log. The mark
+  has no such exit. A `rotate` is kept and marked in the same way, although the words sign it.
+  A kept `rotate` is forgotten when the served log already rotated to its master, is published
+  again only while the app still holds or stages that master, and else may be replaced only by
+  another `rotate`. A `revoke` signed with a master key from the words is kept and marked too,
+  so a later use of the app's kept key refuses a log without it. A broken app store never stops the app from ending a key: a `revoke` or
+  `unlink` is signed and published also when the app cannot keep the event, raise the mark or
+  read either, since whatever head it is built on it only ends keys. Everything that hands out
+  trust (an offer and its ticket, list requests, an `add`, the master key to a device) is
+  refused then. An app that has not used the key has no such mark, and a
   revocation made elsewhere is unknown to it until it is served. A revocation that races a push
   cannot be closed beyond the `since` rule (K17).
 - *Links with the holder scanning.* It reads a device string, refuses one past its `exp` or
@@ -1031,6 +1056,10 @@ current master key:
 - *Lists itself at creation.* The record's first version, written right after the `incept`
   lands, lists the creating device as `d1` with `holdsMaster: true` and `masterIndex` 0, so it
   counts as a copy and a rotation on another device sends it the new master key.
+- *Chooses who gets a rotated master on a log read last.* After a rotation the app writes the
+  record, then reads the log again and sends master *n*+1 only to the holders that stand at
+  that head: a key ended during the write gets nothing. Each push checks the mark again before
+  it seals.
 - *Keeps a rotated master key before the rotation is public.* A rotation (from the 12 words,
   in a restore too) stages master *n*+1 in the vault before it publishes the `rotate`: staged,
   the key is durable but signs nothing, and the vault's kept key is still master *n*. A vault

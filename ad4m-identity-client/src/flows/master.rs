@@ -59,8 +59,8 @@ use ad4m_ldk::identity::InboxWrite;
 use crate::executor::{ExecutorRpc, RpcError, ViaExecutor};
 use crate::record::{self, Change, Reader};
 use crate::request::{
-    body_bytes, chain_of, log_of, master_at_head, master_log_of, master_request, scid_of, store_of,
-    MasterPosition,
+    body_bytes, chain_of, check_used, log_of, master_at_head, master_log_of, master_request,
+    scid_of, store_of, MasterPosition,
 };
 use crate::vault::{Forgot, KeySigner, MasterSigner, MasterUse, PendingPush, Stored, Vault};
 use crate::{ClientError, Clock, Random};
@@ -107,9 +107,14 @@ pub struct Taken {
     pub record_pending: bool,
 }
 
-/// A refusal that a later try may pass: the store or the executor unreachable or busy.
+/// A refusal that a later try may pass: the store or the executor unreachable or busy, or a
+/// served log without what the master key was used at or signed (`request::check_used`).
 pub(crate) fn transient(e: &ClientError) -> bool {
     matches!(e, ClientError::Rpc(RpcError { code, .. }) if *code >= 500 || *code == 429)
+        || matches!(
+            e,
+            ClientError::ServedLog { .. } | ClientError::ForkedLog { .. }
+        )
 }
 
 /// The device key `key_id` of `chain` that may be sent the master key: valid at the head,
@@ -157,6 +162,8 @@ pub(crate) async fn push<R: ExecutorRpc>(
     let put = async {
         let by = master_at_head(chain, signer)?;
         let store = store_of(executor, did).await?;
+        // Another flow may have used the master key at a later head since `chain` was read.
+        check_used(vault, &scid, chain, false)?;
         let address = InboxAddress::Joined {
             scid: scid.clone(),
             key_id: key_id.to_string(),
@@ -179,9 +186,6 @@ pub(crate) async fn push<R: ExecutorRpc>(
         Ok::<_, ClientError>(stored.id)
     };
     let sent = put.await;
-    if sent.is_ok() {
-        vault.head_used(&scid, chain.head().seq)?;
-    }
     if !matches!(&sent, Err(e) if transient(e)) {
         vault.push_done(&pending)?;
     }

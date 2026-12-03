@@ -288,6 +288,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             &self.did,
             &self.seed,
             lock_out,
+            lock_out,
             self.random,
         )
         .await?;

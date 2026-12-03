@@ -31,8 +31,8 @@ use crate::flows::master::{self, Sent};
 use crate::flows::revoke::{finish_revoke, revoke_and_rotate, revoke_with, PendingRevoke, Revoked};
 use crate::flows::rotate::{master_of, Rotated};
 use crate::request::{
-    body_bytes, chain_of, master_at_head, master_log_of, master_request, scid_of, store_of,
-    MasterPosition,
+    body_bytes, chain_of, master_at_head, master_log_ending, master_log_of, master_request,
+    scid_of, store_of, MasterPosition,
 };
 use crate::vault::{MasterSigner, MasterUse, Vault};
 use crate::{ClientError, Clock, Random};
@@ -132,7 +132,15 @@ pub async fn answer<R: ExecutorRpc>(
     random: &dyn Random,
 ) -> Result<Answered, ClientError> {
     let scid = scid_of(did)?;
-    let (events, chain) = master_log_of(executor, vault, did).await?;
+    let ends: &[_] = match &request.body {
+        DeviceRequestBody::ConfirmRevoke {
+            key_ids,
+            rotate: false,
+            ..
+        } => key_ids,
+        _ => &[],
+    };
+    let (events, chain) = master_log_ending(executor, vault, did, ends).await?;
     check_poster(request, did, &chain)?;
     check_current(request, &chain, clock.now())?;
     match &request.body {
@@ -161,7 +169,8 @@ pub async fn answer<R: ExecutorRpc>(
             let signer = unlocked.signer(clock.now())?;
             let revoked =
                 revoke_with(executor, vault, did, &chain, signer, key_ids, None, random).await?;
-            let (_, chain) = master_log_of(executor, vault, did).await?;
+            // Still the path that ends keys: a broken vault must not fail a revoke that landed.
+            let (_, chain) = master_log_ending(executor, vault, did, key_ids).await?;
             delete(executor, &chain, did, signer, &request.id, clock, random).await?;
             Ok(Answered::Revoked(revoked))
         }
