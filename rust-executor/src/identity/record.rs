@@ -748,6 +748,13 @@ pub(crate) mod tests {
 
         let position = world.service.bound_position(&world.agent).await.unwrap();
 
+        assert!(
+            crate::identity::cache::tests::ADVANCE_AFTER_HEAD_READ
+                .lock()
+                .unwrap()
+                .is_none(),
+            "the head read took the newer head"
+        );
         assert_eq!(position.head.seq, head.seq);
     }
 }

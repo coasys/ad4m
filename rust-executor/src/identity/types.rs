@@ -358,7 +358,11 @@ pub struct AcceptJoinParams {
 }
 
 /// `identity.acceptJoin`: the claim is accepted; the next `identity.joinStatus` that reads
-/// `spent` binds the main agent and records the operator.
+/// `spent` binds the main agent and records the operator. One claim is accepted at a time:
+/// 409 `another-accepted` (the message names its offer) while an accepted claim's offer has
+/// not ended at the store, also when the store cannot answer; `identity.cancelJoin` of that
+/// claim lifts it. 409 `already-joined` when the main agent speaks for another identity than
+/// the accepted claim's, through a held claim of the same read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct JoinAccepted {

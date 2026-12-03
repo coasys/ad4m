@@ -961,7 +961,12 @@ ends the read. A claim held for accept (below) does not end it.
   the person's own, the read goes on after a held claim, with at most 3 of its claims held at
   once: each is announced with its own match code, and further tickets wait at the host until
   a held claim is cancelled or its offer ends unspent. `acceptJoin` ends the read and cancels
-  every other held claim the executor's reads made. `identity.cancelJoin {offerId}` → `{cancelled: true}` cancels any claim:
+  every other held claim the executor's reads made. One claim is accepted at a time:
+  `acceptJoin` answers 409 `another-accepted`, naming the offer, while an accepted claim's
+  offer is not `expired`, `cancelled`, `superseded`, `contested` or gone at the store (also
+  when the store cannot answer), until `cancelJoin` cancels that claim. A held claim whose
+  identity the main agent joined already cannot be cancelled: when that identity is not the
+  accepted claim's, `acceptJoin` answers 409 `already-joined`. `identity.cancelJoin {offerId}` → `{cancelled: true}` cancels any claim:
   it never binds, even if the holder confirms later, `joinStatus` answers `cancelled`, and a
   later accept is refused (409 `cancelled`). Both calls are the operator's on this machine
   (Operator, local only: an app, a network listener and a device-key login get 403), the

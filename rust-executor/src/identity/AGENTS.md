@@ -190,7 +190,9 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   (nothing bound, nothing recorded) while it is claimed or spent and not accepted.
   `identity.acceptJoin` (`ClaimService::accept_join`; Operator, `.local_only()`, the custody
   credential too) sets `accepted`, before or after `spent`, and ends the pre-join reads,
-  cancelling their other held claims (`end_reads_for_accept`); only then does the main agent join
+  cancelling their other held claims (`end_reads_for_accept`). One claim is accepted at a
+  time: 409 `another-accepted` while a join row reads `accepted` and its offer has not ended
+  (`offer_ended`; a store that cannot answer ends nothing). Only once accepted does the main agent join
   (`join_status` on `spent`, `bind_agent_if_listed` with `Binding::FirstRun`) and that
   identity get recorded as operator (`OperatorSetBy::FirstRun`). The binding and the record
   are one transaction (`set_agent_identity_and_first_run_operator`, which also requires
@@ -612,7 +614,9 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
   token, waits for its `turn`, and cancels each other claim of the reads that still waits for
   an accept, in a task of its own. Accepts take turns (`accept_turn`, held through that task),
   so a second claim of a read finds itself `cancelled`. A cancel that fails does not stop the
-  pass; the call answers the error, and the same accept again finishes it. `claim_for_main_with_r` (the first-link
+  pass; the call answers the error, and the same accept again finishes it. The claim left
+  uncancelled cannot be accepted beside the winner: the rule is read from the join rows
+  (`another-accepted`), so it holds after a restart. `claim_for_main_with_r` (the first-link
   rule) claims a ticket that passes `check_payload` (its signed offer checked against the
   identity's log, refreshed from the store). With `{enc}` (the custody service's own X25519
   key; the custody credential only, `custody::admit`, 403 otherwise; 400 for a key that is no

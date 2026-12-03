@@ -13,7 +13,8 @@
 //! (`identity.acceptJoin`, local only). While held, `join_status` binds nothing and answers
 //! `awaiting-accept`, even once the offer is spent: whoever sees the device string and delivers
 //! a ticket first does not take the desktop. Accepting one ends the pre-join read and cancels
-//! the other held claims it made. Once accepted, the identity the main agent joins
+//! the other held claims it made; one claim is accepted at a time (`another-accepted`).
+//! Once accepted, the identity the main agent joins
 //! (`join_status` binds it once the holder's add lists the key) becomes the operator
 //! (`OperatorSetBy::FirstRun`). Until then the desktop may claim again, for any identity.
 //! A claim that sets no operator record needs no accept. Any claim not yet bound may be
@@ -288,14 +289,47 @@ impl ClaimService<'_> {
         })
     }
 
+    /// Whether the offer of a claim ended at the store, so the claim can never bind. A store
+    /// that cannot answer now ends nothing.
+    pub(super) async fn offer_ended(&self, did: &str, offer_id: &str, key: &str) -> bool {
+        match self
+            .identity
+            .backend
+            .offer_state(did, offer_id, key, 0)
+            .await
+        {
+            Ok(progress) => matches!(
+                progress.state.as_str(),
+                "expired" | "cancelled" | "superseded" | "contested"
+            ),
+            Err(e) => matches!(e, super::backend::IdentityError::NotFound),
+        }
+    }
+
+    /// The offer of an accepted claim that may still bind.
+    async fn accepted_that_may_bind(
+        &self,
+        agent: &AgentContext,
+    ) -> Result<Option<String>, WsRpcError> {
+        let (_, key) = device_key(agent).map_err(WsRpcError::internal)?;
+        for (offer_id, scid) in db(|db| db.accepted_joins())? {
+            if !self.offer_ended(&did_of(&scid), &offer_id, &key).await {
+                return Ok(Some(offer_id));
+            }
+        }
+        Ok(None)
+    }
+
     /// `identity.acceptJoin`: the person at this computer accepts a held first-run claim, so
     /// the next `join_status` that reads `spent` binds the main agent and records the operator.
     /// Before or after the offer is spent; again once accepted changes nothing but finishes a
     /// cancel of the others that failed. `not-found` for no
     /// claim of the main agent, or one that needs no accept; `cancelled` once cancelled.
     /// Accepting ends the pre-join read and cancels the other held claims it made
-    /// (`IdentityService::end_reads_for_accept`), so of two claims of one read only one is
-    /// accepted.
+    /// (`IdentityService::end_reads_for_accept`). Only one claim is accepted at a time:
+    /// `another-accepted` while the join rows hold an accepted claim whose offer has not ended
+    /// at the store (also when the store cannot answer). `identity.cancelJoin` of that claim
+    /// frees the place.
     pub async fn accept_join(
         &self,
         agent: &AgentContext,
@@ -320,6 +354,16 @@ impl ClaimService<'_> {
         if !Self::held(&join)? {
             return Err(WsRpcError::not_found(
                 "not-found: no claim of this offer awaits accept",
+            ));
+        }
+        // Read from the join rows, so the rule holds when a cancel failed and after a restart.
+        if let Some(other) = self.accepted_that_may_bind(agent).await? {
+            return Err(error(
+                409,
+                format!(
+                    "another-accepted: the claim of offer {other} is accepted; \
+                     identity.cancelJoin it to accept this one"
+                ),
             ));
         }
         // A cancel is final: when one lands between the read and this write, nothing changes.

@@ -661,17 +661,10 @@ impl IdentityService {
             if !waits {
                 continue;
             }
-            let state = self
-                .backend
-                .offer_state(&claim.did, &claim.offer_id, &key, 0)
+            let ended = self
+                .claims()
+                .offer_ended(&claim.did, &claim.offer_id, &key)
                 .await;
-            let ended = match state {
-                Ok(progress) => matches!(
-                    progress.state.as_str(),
-                    "expired" | "cancelled" | "superseded" | "contested"
-                ),
-                Err(e) => matches!(e, super::backend::IdentityError::NotFound),
-            };
             if !ended {
                 held.push(claim);
             }
@@ -797,9 +790,8 @@ impl IdentityService {
         let taken = match claimed {
             Ok(claim) => {
                 log::info!(
-                    "identity: claimed offer {} of {did} from the pre-join inbox. Match code: {}",
-                    claim.offer_id,
-                    claim.match_code
+                    "identity: claimed offer {} of {did} from the pre-join inbox",
+                    claim.offer_id
                 );
                 let taken = if claim.needs_accept {
                     Taken::Held(HeldClaim {
@@ -908,6 +900,9 @@ async fn drop_other_claims(
     _turn: OwnedMutexGuard<()>,
 ) -> Result<(), WsRpcError> {
     let (agent_did, _) = device_key(&AgentContext::main_agent()).map_err(WsRpcError::internal)?;
+    let winner = db(|db| db.join(&accepted))?
+        .map(|join| join.scid)
+        .ok_or_else(|| WsRpcError::internal("an accepted claim has no row"))?;
     let mut failed = None;
     for read in reads {
         drop(read.turn.lock().await);
@@ -916,7 +911,7 @@ async fn drop_other_claims(
             if offer_id == accepted {
                 continue;
             }
-            if let Err(e) = drop_if_held(&offer_id, &agent_did) {
+            if let Err(e) = drop_if_held(&offer_id, &winner, &agent_did) {
                 log::warn!(
                     "identity: the claim of offer {offer_id} could not be dropped: {}",
                     e.message
@@ -928,16 +923,32 @@ async fn drop_other_claims(
     failed.map_or(Ok(()), Err)
 }
 
-/// Cancels the claim of `offer_id` if it waits for an accept.
-fn drop_if_held(offer_id: &str, agent_did: &str) -> Result<(), WsRpcError> {
+/// Cancels the claim of `offer_id` if it waits for an accept. One whose identity the main
+/// agent joined already cannot be cancelled: nothing to do when that is `winner`, the accepted
+/// claim's identity, else `already-joined`, as the accepted claim cannot bind.
+fn drop_if_held(offer_id: &str, winner: &str, agent_did: &str) -> Result<(), WsRpcError> {
     let Some(join) = db(|db| db.join(offer_id))? else {
         return Ok(());
     };
-    if ClaimService::held(&join)? {
-        db(|db| db.cancel_join(offer_id, agent_did))?;
-        log::info!(
+    if !ClaimService::held(&join)? {
+        return Ok(());
+    }
+    match db(|db| db.cancel_join(offer_id, agent_did))? {
+        JoinCancel::Cancelled => log::info!(
             "identity: the held claim of offer {offer_id} is dropped: another one is accepted"
-        );
+        ),
+        JoinCancel::NoClaim => {}
+        JoinCancel::AlreadyJoined if join.scid == winner => {}
+        JoinCancel::AlreadyJoined => {
+            return Err(error(
+                409,
+                format!(
+                    "already-joined: the main agent speaks for {} already, not for the \
+                     identity of the accepted claim",
+                    did_of(&join.scid)
+                ),
+            ))
+        }
     }
     Ok(())
 }
@@ -2165,8 +2176,8 @@ mod tests {
         ends(&service);
     }
 
-    /// A claim that cannot be cancelled at an accept does not keep the others held, and the
-    /// same accept again cancels it.
+    /// A claim that cannot be cancelled at an accept does not keep the others held; it cannot
+    /// be accepted beside the winner, and the same accept again cancels it.
     #[tokio::test]
     async fn a_failed_cancel_at_accept_is_reported_and_finished_by_the_next_accept() {
         use crate::db::JoinAccept;
@@ -2181,9 +2192,116 @@ mod tests {
         assert_eq!(accept_of(&held[0]), Some(JoinAccept::Awaiting));
         assert_eq!(accept_of(&held[1]), Some(JoinAccept::Cancelled));
 
+        let refused = claims.accept_join(&main, &held[0]).await.unwrap_err();
+        assert_eq!(refused.code, 409, "{refused:?}");
+        assert!(
+            refused.message.starts_with("another-accepted") && refused.message.contains(&held[2]),
+            "{refused:?}"
+        );
+        assert_eq!(accept_of(&held[0]), Some(JoinAccept::Awaiting));
+
         claims.accept_join(&main, &held[2]).await.unwrap();
         assert_eq!(accept_of(&held[0]), Some(JoinAccept::Cancelled));
         assert_eq!(accept_of(&held[2]), Some(JoinAccept::Accepted));
+        ends(&service);
+    }
+
+    /// The winner is kept in the join rows, so it holds after a restart, for a claim of any
+    /// read, until it can no longer bind: its offer ended at the store, or it is cancelled here.
+    #[tokio::test]
+    async fn an_accepted_claim_refuses_another_until_it_can_no_longer_bind() {
+        use crate::db::JoinAccept;
+        for end in [
+            "expired",
+            "cancelled",
+            "superseded",
+            "contested",
+            "cancelJoin",
+        ] {
+            let log = TestLog::new(108);
+            let (service, store) = holder_store(&log);
+            let _first_run = FirstRun::new();
+            let (claims, main) = (service.claims(), AgentContext::main_agent());
+            let first = held_claims(&log, &service, &store, 1).await.remove(0);
+            claims.accept_join(&main, &first).await.unwrap();
+            let second = held_claims(&log, &service, &store, 1).await.remove(0);
+            // As after a restart: nothing in memory says which reads made the claims.
+            ends(&service);
+
+            for live in ["claimed", "spent"] {
+                store
+                    .offer_states
+                    .lock()
+                    .unwrap()
+                    .insert(first.clone(), live.to_string());
+                let refused = claims.accept_join(&main, &second).await.unwrap_err();
+                assert!(
+                    refused.message.starts_with("another-accepted"),
+                    "{live}: {refused:?}"
+                );
+                assert_eq!(accept_of(&second), Some(JoinAccept::Awaiting));
+            }
+
+            if end == "cancelJoin" {
+                claims.cancel_join(&main, &first).unwrap();
+            } else {
+                store
+                    .offer_states
+                    .lock()
+                    .unwrap()
+                    .insert(first.clone(), end.to_string());
+            }
+            claims
+                .accept_join(&main, &second)
+                .await
+                .unwrap_or_else(|e| panic!("after {end}: {}", e.message));
+            assert_eq!(accept_of(&second), Some(JoinAccept::Accepted));
+        }
+    }
+
+    /// A held claim whose identity the main agent joined already cannot be cancelled. That is
+    /// no failure when the accepted claim is of the same identity; of another one, the accept
+    /// says so: the accepted claim cannot bind.
+    #[tokio::test]
+    async fn an_accept_reports_a_sibling_of_another_identity_that_already_joined() {
+        use crate::db::{JoinAccept, JoinRow};
+        let log = TestLog::new(109);
+        let (service, store) = holder_store(&log);
+        let _first_run = FirstRun::new();
+        let (claims, main) = (service.claims(), AgentContext::main_agent());
+
+        let held = held_claims(&log, &service, &store, 2).await;
+        {
+            let _joined = Joined::to(&log.scid());
+            claims.accept_join(&main, &held[0]).await.unwrap();
+        }
+        assert_eq!(accept_of(&held[1]), Some(JoinAccept::Awaiting));
+        claims.cancel_join(&main, &held[0]).unwrap();
+
+        let winner = held_claims(&log, &service, &store, 1).await.remove(0);
+        let sibling = format!("{winner}-other");
+        Ad4mDb::with_global_instance(|db| {
+            db.add_join(&JoinRow {
+                offer_id: sibling.clone(),
+                scid: "QmOther".into(),
+                claimed_at: now(),
+                accept: JoinAccept::Awaiting,
+            })
+        })
+        .unwrap();
+        service
+            .inbox
+            .prepared()
+            .last()
+            .unwrap()
+            .offers()
+            .push(sibling.clone());
+        let _joined = Joined::to("QmOther");
+
+        let refused = claims.accept_join(&main, &winner).await.unwrap_err();
+        assert_eq!(refused.code, 409, "{refused:?}");
+        assert!(refused.message.starts_with("already-joined"), "{refused:?}");
+        assert_eq!(accept_of(&sibling), Some(JoinAccept::Awaiting));
         ends(&service);
     }
 
