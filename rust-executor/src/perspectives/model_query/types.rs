@@ -6,6 +6,7 @@
 //! [`ShapeProperty`], [`ShapeRelation`]) and the query execution plan
 //! ([`InstanceQueryPlan`]).
 
+use crate::types::prefixes;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -294,6 +295,7 @@ pub enum Scope {
     },
     Raw {
         id: String,
+        #[serde(deserialize_with = "prefixes::deserialize_term")]
         predicate: String,
     },
     /// Bounded traversal from one or more anchors — see [`Traverse`](Scope::Traverse).
@@ -327,7 +329,7 @@ pub enum Scope {
         /// record reaches whatever holds it. A containment walk's
         /// intermediate nodes are any container, not instances of the queried
         /// class; only the rows are.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "prefixes::deserialize_optional_term")]
         predicate: Option<String>,
         /// Follow the predicate as far as it goes, rather than one step.
         ///
@@ -602,7 +604,7 @@ pub struct ModelQueryInput {
     /// [`super::links`]. Reaches predicates the shape does not declare
     /// (annotation links such as revocation tombstones), and dates and
     /// attributes each link separately rather than the instance as a whole.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "prefixes::deserialize_optional_terms")]
     pub links: Option<Vec<String>>,
     /// The `(anchor, node)` pairs a transitive [`Scope::Traverse`] reaches
     /// over links the query's `linkStatus` / `includeUnverified` admit, one

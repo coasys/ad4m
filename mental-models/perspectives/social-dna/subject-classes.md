@@ -6,6 +6,8 @@ A **subject class** is a named SHACL node shape stored in a perspective. It list
 
 The store keeps a **type index**: for each counting subject, one `rdf:type <class>` triple per class it conforms to, abstract classes included (from the same alias resolution). Conformance stays the truth; the index only answers it. The store writes the index in the write transaction, in the named graphs `ad4m://derived/shared` (`Shared` links) and `ad4m://derived/all` (`Shared` and `Local`). It reads only links with a valid proof. These triples are never links: they are not signed, synced or exported. A shape change recomputes them. Containment and governance do not read the index.
 
+In the same transaction the store keeps the members of each class in time order, also under each parent, in the [ordered index](../querying/derived-data/ordered-index.md). A class list sorts on the time of the flag (or first required) link of the member. An abstract class list sorts on its creation time.
+
 **Parent:** [Social DNA](README.md)
 
 <details><summary>How it works</summary>

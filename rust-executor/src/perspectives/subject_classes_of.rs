@@ -40,6 +40,7 @@ use deno_core::anyhow::Error;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
+use super::model_query::sparql_builder::instance_link_predicates;
 use super::model_query::types::{ModelShape, ShapeProperty, ShapeResolver};
 use super::model_query::utils::looks_like_absolute_iri;
 use super::shacl_parser::{class_name_of, ABSTRACT_PREDICATE};
@@ -111,32 +112,49 @@ pub fn concrete_subject_classes(
     Ok(classes)
 }
 
-/// The type-index rule of each class in `classes`: its flags and required predicates, read
-/// with [`membership_triples`]. A class the resolver does not know gets no rule.
+/// The type-index rule of each class in `classes` ([`class_rule`]). A class the resolver does not
+/// know gets no rule.
 pub(crate) fn class_rules(
     resolver: &dyn ShapeResolver,
     classes: impl IntoIterator<Item = String>,
 ) -> Vec<ClassRule> {
-    let mut rules = Vec::new();
-    for class in classes {
-        let Ok(shape) = resolver.get_shape(&class) else {
-            continue;
-        };
-        let mut rule = ClassRule {
-            class,
-            flags: Vec::new(),
-            required: Vec::new(),
-            single: single_valued(&shape),
-        };
-        for (predicate, value) in membership_triples(&shape) {
-            match value {
-                Some(value) => rule.flags.push((predicate, value)),
-                None => rule.required.push(predicate),
-            }
+    classes
+        .into_iter()
+        .filter_map(|class| {
+            let shape = resolver.get_shape(&class).ok()?;
+            Some(class_rule(class, &shape))
+        })
+        .collect()
+}
+
+/// The type-index rule of `class` with the shape `shape`: its flags and required predicates (read
+/// with [`membership_triples`]), its single-valued properties, and the links that give a record
+/// its creation time.
+pub(crate) fn class_rule(class: String, shape: &ModelShape) -> ClassRule {
+    let mut rule = ClassRule {
+        class,
+        single: single_valued(shape),
+        hydrated: instance_link_predicates(shape)
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        local: shape
+            .properties
+            .iter()
+            .filter(|p| p.local && !p.predicate.is_empty())
+            .map(|p| p.predicate.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+        ..ClassRule::default()
+    };
+    for (predicate, value) in membership_triples(shape) {
+        match value {
+            Some(value) => rule.flags.push((predicate, value)),
+            None => rule.required.push(predicate),
         }
-        rules.push(rule);
     }
-    rules
+    rule
 }
 
 /// The properties of `shape` that hold one value: not a flag, not a collection, written on

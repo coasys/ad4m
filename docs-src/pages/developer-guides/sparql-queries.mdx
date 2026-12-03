@@ -50,6 +50,8 @@ const results = await perspective.querySparql(`
 `);
 ```
 
+These prefixes are declared in each query: `rdf:`, `rdfs:`, `sh:`, `xsd:`, `prov:`, `ldp:` and `ad4m:` (`ad4m://ontology/`). You can use them without a `PREFIX` line. See [Short Forms for IRIs](../perspectives#short-forms-for-iris).
+
 ## Basic Queries
 
 The pattern `?s ?p ?o` also matches the reifier facts. Name a predicate to read data links only.
@@ -225,6 +227,32 @@ const page1 = await perspective.querySparql(`
 
 // Second page: the same query with OFFSET 20
 ```
+
+### Pages That the Index Answers
+
+The executor keeps lists in time order and uses them for the queries below. The result is the same as a normal run. The time to get the newest page does not grow with the size of the list. It grows with the `OFFSET`, because the query runs on each candidate that it skips.
+
+```sparql
+# The newest links of one source and one predicate. Other patterns, OPTIONAL and FILTER can follow.
+SELECT ?message ?t WHERE {
+  ?r rdf:reifies <<( <channel://1> <app://message> ?message )>> ; ad4m:timestamp ?t .
+}
+ORDER BY DESC(?t) LIMIT 20
+
+# The newest instances of a class (add `<parent> <predicate> ?m .` for one parent).
+# <app://Message/type> is the predicate of the first flag of the class (without a flag: of the first required property).
+SELECT ?m (MIN(?t) AS ?created) WHERE {
+  GRAPH <ad4m://derived/all> { ?m a <app://Message> }
+  ?m <app://Message/type> ?flag .
+  ?r rdf:reifies <<( ?m <app://Message/type> ?flag )>> ; ad4m:timestamp ?t .
+}
+GROUP BY ?m ORDER BY DESC(?created) LIMIT 20
+
+# The number of instances of a class.
+SELECT (COUNT(DISTINCT ?m) AS ?n) WHERE { GRAPH <ad4m://derived/all> { ?m a <app://Message> } }
+```
+
+The index is used for an `OFFSET` of 1000 or less. When a filter removes most rows, the executor can run the query without the index after it scanned the candidates. That query is then as slow as it is without the index. On a perspective with two or more owners, all queries run without the index.
 
 ### The First Rows of Each Parent
 

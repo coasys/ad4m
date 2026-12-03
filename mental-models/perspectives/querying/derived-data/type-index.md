@@ -4,7 +4,7 @@ The **type index** holds one derived `rdf:type` triple for each instance of a su
 
 **Why:** Membership follows from the links: a base is an instance when it has the flags and the required properties of the class. One stored triple replaces a join over the shape in each query. Stored types that an app declares itself are not used, so a class definition stays the one rule.
 
-**Parent:** [Querying](README.md)
+**Parent:** [Derived data](README.md)
 
 <details><summary>How it works</summary>
 
@@ -19,15 +19,17 @@ The **type index** holds one derived `rdf:type` triple for each instance of a su
 
 The triples are not links: they are not signed, synced, exported or read by link queries.
 
+The [ordered index](ordered-index.md) keeps the members of each class in time order, from the same refresh.
+
 A class with no flag value and no required property has no rule. A model query for such a class tests the links when it runs.
 
 </details>
 
 <details><summary>Where in the code</summary>
 
-- [perspectives/sparql_store/type_index.rs](../../../rust-executor/src/perspectives/sparql_store/type_index.rs): `TypeRules`, `refresh`, `rebuild`, `types_of`.
-- [perspectives/subject_classes_of.rs](../../../rust-executor/src/perspectives/subject_classes_of.rs): `membership_triples`, `class_rules`, `indexed_subject_classes_of`.
-- [perspectives/perspective_instance/abstract_classes.rs](../../../rust-executor/src/perspectives/perspective_instance/abstract_classes.rs): `clear_shape_cache`, which refreshes the rules.
-- [model_query/sparql_builder.rs](../../../rust-executor/src/perspectives/model_query/sparql_builder.rs): `class_member`, `unindexed_member`.
+- [perspectives/sparql_store/type_index.rs](../../../../rust-executor/src/perspectives/sparql_store/type_index.rs): `TypeRules`, `refresh`, `rebuild`, `types_of`.
+- [perspectives/subject_classes_of.rs](../../../../rust-executor/src/perspectives/subject_classes_of.rs): `membership_triples`, `class_rules`, `indexed_subject_classes_of`.
+- [perspectives/perspective_instance/abstract_classes.rs](../../../../rust-executor/src/perspectives/perspective_instance/abstract_classes.rs): `clear_shape_cache`, which refreshes the rules.
+- [model_query/sparql_builder.rs](../../../../rust-executor/src/perspectives/model_query/sparql_builder.rs): `class_member`, `unindexed_member`.
 
 </details>

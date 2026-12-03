@@ -1,3 +1,4 @@
+use crate::types::prefixes;
 use crate::types::Link;
 use anyhow::Error;
 use serde::{Deserialize, Serialize};
@@ -803,7 +804,7 @@ pub fn parse_flow_to_links(flow_json: &str, flow_name: &str) -> Result<Vec<Link>
         }
     }
 
-    Ok(links)
+    Ok(links.into_iter().map(prefixes::expand_link).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -2137,7 +2138,9 @@ pub fn shape_links(mut shape: SHACLShape, class_name: &str) -> Result<Vec<Link>,
         }
     }
 
-    Ok(links)
+    // The stored form: a write expands these terms (see `types::prefixes`), so the links a
+    // registration compares with the store must be expanded too.
+    Ok(links.into_iter().map(prefixes::expand_link).collect())
 }
 /// Extract namespace from URI (e.g., "recipe://Recipe" -> "recipe://")
 /// Matches TypeScript SHACLShape.ts extractNamespace() behavior

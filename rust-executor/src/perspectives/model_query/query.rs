@@ -14,6 +14,7 @@ use super::getters::evaluate_getters;
 use super::hydration::{
     filter_properties, group_results_by_source, hydrate_instances, ALWAYS_KEPT,
 };
+use super::index_path;
 use super::link_author::refuse_unanswerable_link_author;
 use super::links::{attach_links, resolve_link_keys};
 use super::projection::resolve_projections;
@@ -636,6 +637,53 @@ pub(super) async fn execute_model_query_inner(
         None => Vec::new(),
     };
 
+    // A query with `where` can take its candidates from the scope index (see `index_path`).
+    if depth == 0
+        && all_where_pushable(query_input, shape, Some(resolver))
+        && order_fully_pushable(query_input, shape, resolver)
+        && per_anchor_limit(query_input).is_none()
+        && level_limits(query_input).is_none()
+    {
+        // `index_page` declines an order that is not a time.
+        let filtered = index_path::filtered_read(
+            query_input,
+            |unfiltered| {
+                index_path::index_page(
+                    stop,
+                    store,
+                    shape,
+                    unfiltered,
+                    &SparqlPagination {
+                        sort_key: SortKey::Timestamp,
+                        direction: unfiltered
+                            .order
+                            .as_ref()
+                            .and_then(|o| o.first())
+                            .map_or(OrderDirection::ASC, |(_, d)| *d),
+                        offset: unfiltered.offset,
+                        limit: unfiltered.limit,
+                        keyset: None,
+                        per_anchor: None,
+                    },
+                )
+            },
+            |restricted| async move {
+                Box::pin(execute_model_query_inner(
+                    stop,
+                    store,
+                    shape,
+                    &restricted,
+                    resolver,
+                    0,
+                ))
+                .await
+            },
+        );
+        if let Some(result) = filtered.await? {
+            return Ok(result);
+        }
+    }
+
     // Fast path: COUNT-only
     //
     // A walk cannot take it. The COUNT query is built from the scope as written, and the scope says
@@ -885,6 +933,8 @@ pub(super) async fn execute_model_query_inner(
     // Captures the source IRI order returned by the phase-1 pagination subquery
     // so we can restore it after hydration (which uses BTreeMap, alphabetical order).
     let mut pagination_source_order: Option<Vec<String>> = None;
+    // The scope's size when the scope index gave the page (see `index_path`).
+    let mut index_total: Option<usize> = None;
     // Cursor mode: size of the id page and its last `(first timestamp, id)`.
     let mut page_tail: Option<(usize, Option<(String, String)>)> = None;
 
@@ -919,21 +969,41 @@ pub(super) async fn execute_model_query_inner(
                     .await?
                 }
                 _ => {
-                    let page_json = store.query_async(stop, &pagination_subquery).await?;
-                    let page_results: Vec<Value> = serde_json::from_str(&page_json)?;
-                    if keyset.is_some() {
-                        let last = page_results.last().and_then(|r| {
-                            Some((
-                                r["_first_ts"].as_str()?.to_string(),
-                                r["source"].as_str()?.to_string(),
-                            ))
-                        });
-                        page_tail = Some((page_results.len(), last));
+                    // The scope index gives the page when the store applies the
+                    // window and the query is one it answers exactly; otherwise
+                    // the SPARQL id phase does. The index does not page by a
+                    // cursor, so a cursor query always takes the id phase.
+                    let indexed = match &sparql_pagination {
+                        Some(pg)
+                            if window_pushed
+                                && anchor_limit.is_none()
+                                && walk.is_none()
+                                && keyset.is_none() =>
+                        {
+                            index_path::index_page(stop, store, shape, query_input, pg)?
+                        }
+                        _ => None,
+                    };
+                    if let Some(page) = indexed {
+                        index_total = page.total;
+                        page.ids
+                    } else {
+                        let page_json = store.query_async(stop, &pagination_subquery).await?;
+                        let page_results: Vec<Value> = serde_json::from_str(&page_json)?;
+                        if keyset.is_some() {
+                            let last = page_results.last().and_then(|r| {
+                                Some((
+                                    r["_first_ts"].as_str()?.to_string(),
+                                    r["source"].as_str()?.to_string(),
+                                ))
+                            });
+                            page_tail = Some((page_results.len(), last));
+                        }
+                        page_results
+                            .iter()
+                            .filter_map(|r| r["source"].as_str().map(|s| s.to_string()))
+                            .collect()
                     }
-                    page_results
-                        .iter()
-                        .filter_map(|r| r["source"].as_str().map(|s| s.to_string()))
-                        .collect()
                 }
             };
 
@@ -1072,6 +1142,8 @@ pub(super) async fn execute_model_query_inner(
     } else if walk.is_some() {
         Some(instances.len())
     } else if let Some(total) = page_total {
+        Some(total)
+    } else if let Some(total) = index_total {
         Some(total)
     } else if sparql_pagination.is_some() {
         if let Some(count_sparql) = build_count_sparql(shape, query_input, Some(resolver)) {

@@ -4,7 +4,7 @@ The **current-value graphs** hold one triple for each single-valued property of 
 
 **Why:** Two replicas can each write a value, so the link set can hold two values for a property that a class declares single-valued. The rule that selects one is in the executor, not in each query.
 
-**Parent:** [Querying](README.md)
+**Parent:** [Derived data](README.md)
 
 <details><summary>How it works</summary>
 
@@ -30,9 +30,9 @@ The graphs are not in the default graph. The triples are not links: they are not
 
 <details><summary>Where in the code</summary>
 
-- [perspectives/sparql_store/current.rs](../../../rust-executor/src/perspectives/sparql_store/current.rs): `supersedes`, `SingleProperty`, `write`.
-- [perspectives/sparql_store/type_index.rs](../../../rust-executor/src/perspectives/sparql_store/type_index.rs): `refresh`, `rebuild`.
-- [perspectives/subject_classes_of.rs](../../../rust-executor/src/perspectives/subject_classes_of.rs): `single_valued`.
-- [model_query/hydration.rs](../../../rust-executor/src/perspectives/model_query/hydration.rs): the same rule over link rows.
+- [perspectives/sparql_store/current.rs](../../../../rust-executor/src/perspectives/sparql_store/current.rs): `supersedes`, `SingleProperty`, `write`.
+- [perspectives/sparql_store/type_index.rs](../../../../rust-executor/src/perspectives/sparql_store/type_index.rs): `refresh`, `rebuild`.
+- [perspectives/subject_classes_of.rs](../../../../rust-executor/src/perspectives/subject_classes_of.rs): `single_valued`.
+- [model_query/hydration.rs](../../../../rust-executor/src/perspectives/model_query/hydration.rs): the same rule over link rows.
 
 </details>

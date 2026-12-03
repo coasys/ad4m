@@ -365,20 +365,10 @@ pub(crate) fn ensure_type_rules(
         seen.push(target);
     }
     for root in roots {
-        let triples = crate::perspectives::subject_classes_of::membership_triples(root);
-        let mut rule = crate::perspectives::sparql_store::type_index::ClassRule {
-            class: root.target_class.clone(),
-            flags: Vec::new(),
-            required: Vec::new(),
-            single: crate::perspectives::subject_classes_of::single_valued(root),
-        };
-        for (predicate, value) in triples {
-            match value {
-                Some(value) => rule.flags.push((predicate, value)),
-                None => rule.required.push(predicate),
-            }
-        }
-        add(vec![rule]);
+        add(vec![crate::perspectives::subject_classes_of::class_rule(
+            root.target_class.clone(),
+            root,
+        )]);
     }
     if rules != *current {
         store.set_type_rules(rules).expect("type rules");

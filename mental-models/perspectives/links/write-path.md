@@ -11,7 +11,7 @@ Every link write, local or arriving from a neighbourhood, runs the same steps in
 Local write (`add_link` → `add_link_expression`):
 
 1. For a managed agent, check compute credits (see [Billing and hosting](../../agents/executor/services/billing-and-hosting.md)).
-2. `Link::validate`, then sign as the caller's `AgentContext`.
+2. Expand the [prefix table](link-expressions.md) terms, `Link::validate`, then sign as the caller's `AgentContext`.
 3. `check_consensus_rule_links`: refuse a flow consensus rule this executor could not read back.
 4. With a `batch_id`: append to the batch's `PerspectiveDiff` in `batch_store` and return.
 5. `persist_link_diff` → `SparqlStore` (removals first, then additions). `retraction_effects` applies `ad4m://retracted` tombstones in every store write: it removes the link a tombstone names and does not write an addition a stored tombstone names. A write that touches a shape's own links drops the shape cache and registry in the same step, before it returns (`clear_shape_cache`).

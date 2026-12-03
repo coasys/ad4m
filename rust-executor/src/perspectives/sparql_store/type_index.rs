@@ -25,20 +25,25 @@
 //!
 //! **When it changes.**
 //! - A link is added or removed, or judged again: [`refresh`] recomputes the subjects of the
-//!   links, in the same transaction. A link whose predicate no rule names costs nothing.
+//!   links, in the same transaction. A link whose predicate no rule names costs nothing. A
+//!   link that only gives a creation time (an abstract class) costs one index read when it is
+//!   later than the creation time.
 //! - A shape is added or changed: the perspective gives the store new [`TypeRules`], and
 //!   [`rebuild`] computes every subject again.
 
 use super::current::{self, SingleProperty};
-use super::datasets::tx_link_quads;
+use super::datasets::{index_all_reifiers, tx_link_quads};
+use super::facts::{timestamp_literal, timestamp_text};
 use super::{
-    annotation_values, status_str, target_to_storage_term, ONT_PROOF_VALID, ONT_STATUS,
-    ONT_TIMESTAMP, RDF_REIFIES,
+    annotation_values, is_link_metadata, status_str, target_to_storage_term, ONT_PROOF_VALID,
+    ONT_STATUS, ONT_TIMESTAMP, RDF_REIFIES,
 };
+use crate::perspectives::scope_index::writer::{Apply, ViewState};
+use crate::perspectives::scope_index::{class_key, parse_timestamp, ClassId, ScopeIndex};
 use crate::types::LinkStatus;
 use anyhow::Error;
 use oxigraph::model::*;
-use oxigraph::store::Transaction;
+use oxigraph::store::{Store, Transaction};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Membership evidence from `Shared` links only.
@@ -48,8 +53,9 @@ pub const ALL_GRAPH: &str = "ad4m://derived/all";
 pub const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 pub const RDFS_SUBCLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
 
-/// What a subject must carry to be an instance of `class`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a subject must carry to be an instance of `class`, and which of its links give its
+/// creation time.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClassRule {
     pub class: String,
     /// `(predicate, target)` pairs: a flag matches one fixed pair.
@@ -58,6 +64,12 @@ pub struct ClassRule {
     pub required: Vec<String>,
     /// The single-valued properties: a member gets a current value for each.
     pub single: Vec<SingleProperty>,
+    /// The predicates of the links that hydration reads for an instance, sorted. The earliest
+    /// of these links is the creation time of the instance. A query over an abstract class
+    /// orders by it.
+    pub hydrated: Vec<String>,
+    /// The `local: true` predicates, sorted. Only `Local` links on them give a creation time.
+    pub local: Vec<String>,
 }
 
 /// The rules of one perspective: its concrete classes, and which concrete classes make a
@@ -82,6 +94,32 @@ impl TypeRules {
             out.extend(rule.required.iter().map(String::as_str));
         }
         out
+    }
+
+    /// Whether `class` is one of the concrete classes of an abstract class.
+    fn in_abstract(&self, class: &str) -> bool {
+        self.abstracts
+            .iter()
+            .any(|(_, concrete)| concrete.iter().any(|c| c == class))
+    }
+
+    /// Whether a link with `predicate` can change a member's key in an abstract class, which
+    /// orders by creation time.
+    fn orders(&self, predicate: &str) -> bool {
+        self.classes.iter().any(|rule| {
+            rule.hydrated.iter().any(|p| p == predicate) && self.in_abstract(&rule.class)
+        })
+    }
+
+    /// The abstract class whose concrete classes are exactly `classes`. Two abstract classes
+    /// with the same concrete classes have the same members with the same keys.
+    pub fn abstract_over(&self, classes: &BTreeSet<&str>) -> Option<&str> {
+        self.abstracts
+            .iter()
+            .find(|(_, concrete)| {
+                concrete.iter().map(String::as_str).collect::<BTreeSet<_>>() == *classes
+            })
+            .map(|(abstract_class, _)| abstract_class.as_str())
     }
 
     /// Whether a link with `predicate` can change a subject's classes or current values.
@@ -138,79 +176,182 @@ impl TypeRules {
     }
 }
 
-/// One counting reifier of a subject and a predicate.
+/// One counting reifier of a link.
 pub(super) struct Evidence {
     pub(super) target: Term,
+    /// The time in the usual text of a link time ([`super::facts`]), so the order of the texts
+    /// is the order of the instants. Empty when the reifier holds none.
     pub(super) timestamp: String,
     pub(super) shared: bool,
     pub(super) local: bool,
 }
 
+/// The counting reifiers of `triple`.
+fn triple_evidence(
+    tx: &Transaction<'_>,
+    #[allow(unused_variables)] rules: &TypeRules,
+    triple: Triple,
+) -> Result<Vec<Evidence>, Error> {
+    let target = triple.object.clone();
+    let mut out = Vec::new();
+    for reifier in tx_link_quads(
+        tx,
+        None,
+        Some(NamedNodeRef::new_unchecked(RDF_REIFIES)),
+        Some(Term::Triple(Box::new(triple)).as_ref()),
+    )? {
+        let NamedOrBlankNode::NamedNode(reifier) = reifier.subject else {
+            continue;
+        };
+        let verified = annotation_values(tx, &reifier, ONT_PROOF_VALID)?
+            .iter()
+            .any(|v| v == "true");
+        #[cfg(test)]
+        let verified = verified || rules.fixture == Some(true);
+        if !verified {
+            continue;
+        }
+        let status = annotation_values(tx, &reifier, ONT_STATUS)?;
+        let has = |wanted: LinkStatus| status.iter().any(|v| v == status_str(&wanted));
+        out.push(Evidence {
+            target: target.clone(),
+            timestamp: annotation_values(tx, &reifier, ONT_TIMESTAMP)?
+                .into_iter()
+                .max()
+                .unwrap_or_default(),
+            shared: has(LinkStatus::Shared),
+            local: has(LinkStatus::Local),
+        });
+    }
+    Ok(out)
+}
+
 /// The counting reifiers of `subject` and `predicate`.
 fn evidence(
     tx: &Transaction<'_>,
-    #[allow(unused_variables)] rules: &TypeRules,
+    rules: &TypeRules,
     subject: &NamedNode,
     predicate: &str,
 ) -> Result<Vec<Evidence>, Error> {
     let p = NamedNode::new_unchecked(predicate);
     let mut out = Vec::new();
     for quad in tx_link_quads(tx, Some(subject.as_ref().into()), Some(p.as_ref()), None)? {
-        let target = quad.object;
-        let triple = Triple::new(subject.clone(), p.clone(), target.clone());
-        for reifier in tx_link_quads(
-            tx,
-            None,
-            Some(NamedNodeRef::new_unchecked(RDF_REIFIES)),
-            Some(Term::Triple(Box::new(triple)).as_ref()),
-        )? {
-            let NamedOrBlankNode::NamedNode(reifier) = reifier.subject else {
-                continue;
-            };
-            let verified = annotation_values(tx, &reifier, ONT_PROOF_VALID)?
-                .iter()
-                .any(|v| v == "true");
-            #[cfg(test)]
-            let verified = verified || rules.fixture == Some(true);
-            if !verified {
-                continue;
-            }
-            let status = annotation_values(tx, &reifier, ONT_STATUS)?;
-            let has = |wanted: LinkStatus| status.iter().any(|v| v == status_str(&wanted));
-            out.push(Evidence {
-                target: target.clone(),
-                timestamp: annotation_values(tx, &reifier, ONT_TIMESTAMP)?
-                    .into_iter()
-                    .max()
-                    .unwrap_or_default(),
-                shared: has(LinkStatus::Shared),
-                local: has(LinkStatus::Local),
-            });
-        }
+        let triple = Triple::new(subject.clone(), p.clone(), quad.object);
+        out.extend(triple_evidence(tx, rules, triple)?);
     }
     Ok(out)
 }
 
-/// The counting facts of `subject` on the predicates the rules read: for each predicate its
-/// targets, from all counting links and from the counting `Shared` ones.
+/// What the counting links of one subject say in one view: for each predicate its targets, and
+/// the earliest timestamp of the counting links.
+#[derive(Default)]
+struct Facts {
+    terms: HashMap<String, Vec<Term>>,
+    /// Earliest timestamp of the counting links of a predicate, any target.
+    first_by_predicate: HashMap<String, String>,
+    /// Earliest timestamp of the counting links of one `(predicate, target)` pair.
+    first_by_triple: HashMap<(String, Term), String>,
+}
+
+fn earlier(slot: &mut Option<String>, ts: &str) {
+    if slot.as_deref().is_none_or(|held| ts < held) {
+        *slot = Some(ts.to_string());
+    }
+}
+
+/// Keep the earliest time of `key`.
+fn keep_earliest<K: std::hash::Hash + Eq>(map: &mut HashMap<K, String>, key: K, ts: &str) {
+    let held = map.entry(key).or_insert_with(|| ts.to_string());
+    if ts < held.as_str() {
+        *held = ts.to_string();
+    }
+}
+
+impl Facts {
+    fn add(&mut self, predicate: &str, link: &Evidence) {
+        self.terms
+            .entry(predicate.to_string())
+            .or_default()
+            .push(link.target.clone());
+        if !link.timestamp.is_empty() {
+            keep_earliest(
+                &mut self.first_by_predicate,
+                predicate.to_string(),
+                &link.timestamp,
+            );
+            keep_earliest(
+                &mut self.first_by_triple,
+                (predicate.to_string(), link.target.clone()),
+                &link.timestamp,
+            );
+        }
+    }
+}
+
+/// The time that orders the members of a class: the earliest counting link of its probe, the
+/// first flag (that exact triple), else the first required predicate (any target). This is the
+/// probe the model query reads (`sparql_builder::build_timestamp_probe`).
+fn probe_time(rule: &ClassRule, facts: &Facts) -> Option<String> {
+    if let Some((p, v)) = rule.flags.first() {
+        facts
+            .first_by_triple
+            .get(&(p.clone(), target_to_storage_term(v)))
+            .cloned()
+    } else {
+        let p = rule.required.first()?;
+        facts.first_by_predicate.get(p).cloned()
+    }
+}
+
+/// The counting facts of `subject` on the predicates the rules read, from all counting links and
+/// from the counting `Shared` ones.
 fn facts(
     tx: &Transaction<'_>,
     rules: &TypeRules,
     subject: &NamedNode,
-) -> Result<(HashMap<String, Vec<Term>>, HashMap<String, Vec<Term>>), Error> {
-    let mut all: HashMap<String, Vec<Term>> = HashMap::new();
-    let mut shared: HashMap<String, Vec<Term>> = HashMap::new();
+) -> Result<(Facts, Facts), Error> {
+    let mut all = Facts::default();
+    let mut shared = Facts::default();
     for predicate in rules.predicates() {
         for link in evidence(tx, rules, subject, predicate)? {
             if link.shared {
-                shared
-                    .entry(predicate.to_string())
-                    .or_default()
-                    .push(link.target.clone());
+                shared.add(predicate, &link);
             }
-            all.entry(predicate.to_string())
-                .or_default()
-                .push(link.target);
+            all.add(predicate, &link);
+        }
+    }
+    Ok((all, shared))
+}
+
+/// The `(parent, relation)` of every counting link `<parent> <relation> <member>`: from all
+/// counting links, and from the counting `Shared` ones.
+#[allow(clippy::type_complexity)]
+fn parents(
+    tx: &Transaction<'_>,
+    rules: &TypeRules,
+    member: &NamedNode,
+) -> Result<(Vec<(String, String)>, Vec<(String, String)>), Error> {
+    let mut all = Vec::new();
+    let mut shared = Vec::new();
+    let object: Term = member.clone().into();
+    for quad in tx_link_quads(tx, None, None, Some(object.as_ref()))? {
+        let NamedOrBlankNode::NamedNode(parent) = quad.subject.clone() else {
+            continue;
+        };
+        if is_link_metadata(quad.predicate.as_str()) {
+            continue;
+        }
+        let links = triple_evidence(
+            tx,
+            rules,
+            Triple::new(parent.clone(), quad.predicate.clone(), object.clone()),
+        )?;
+        let pair = (parent.into_string(), quad.predicate.into_string());
+        if links.iter().any(|r| r.shared) {
+            shared.push(pair.clone());
+        }
+        if !links.is_empty() {
+            all.push(pair);
         }
     }
     Ok((all, shared))
@@ -220,78 +361,215 @@ fn graph(name: &str) -> GraphNameRef<'_> {
     GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(name))
 }
 
-/// Compute the classes and the current values of `subject` again and write them in the
-/// derived graphs.
-fn refresh_one(
-    tx: &mut Transaction<'_>,
+/// The creation time of `subject` as an instance of `rule`: the earliest counting link on the
+/// predicates that hydration reads, in the view of all links and in the view of `Shared`
+/// links. This is `sparql_builder::created_at_query`.
+fn creation_times(
+    tx: &Transaction<'_>,
+    rules: &TypeRules,
+    rule: &ClassRule,
+    subject: &NamedNode,
+) -> Result<(Option<String>, Option<String>), Error> {
+    let mut all: Option<String> = None;
+    let mut shared: Option<String> = None;
+    for predicate in &rule.hydrated {
+        let local_only = rule.local.contains(predicate);
+        for link in evidence(tx, rules, subject, predicate)? {
+            if link.timestamp.is_empty() || (local_only && !link.local) {
+                continue;
+            }
+            earlier(&mut all, &link.timestamp);
+            if link.shared {
+                earlier(&mut shared, &link.timestamp);
+            }
+        }
+    }
+    Ok((all, shared))
+}
+
+/// The classes of a subject in one view with their times. For a concrete class, the probe
+/// time. For an abstract class, the creation time of its concrete classes the subject is in:
+/// `None` when they do not give one same time (then the key cannot be exact, because the
+/// query chooses which class it reads the record as).
+fn class_times(
+    rules: &TypeRules,
+    types: &BTreeSet<String>,
+    facts: &Facts,
+    created: &HashMap<&str, Option<String>>,
+) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    for class in types {
+        if let Some(rule) = rules.classes.iter().find(|r| r.class == *class) {
+            out.push((class.clone(), probe_time(rule, facts)));
+            continue;
+        }
+        let mut times = rules
+            .abstracts
+            .iter()
+            .filter(|(abstract_class, _)| abstract_class == class)
+            .flat_map(|(_, concrete)| concrete)
+            .filter(|c| types.contains(*c))
+            .map(|c| created.get(c.as_str()).cloned().flatten());
+        let first = times.next().flatten();
+        let same = times.all(|t| t == first);
+        out.push((class.clone(), first.filter(|_| same)));
+    }
+    out
+}
+
+/// Compute the classes of `subject` again. When `rewrite`, write them and the current values in
+/// the derived graphs. Give the scope index the state of the subject: its classes with their
+/// times and its parents.
+fn refresh_member(
+    aux: &mut Apply<'_, '_>,
     rules: &TypeRules,
     subject: &NamedNode,
+    rewrite: bool,
 ) -> Result<(), Error> {
     let rdf_type = NamedNodeRef::new_unchecked(RDF_TYPE);
-    for (name, predicate) in [
-        (SHARED_GRAPH, Some(rdf_type)),
-        (ALL_GRAPH, Some(rdf_type)),
-        (current::SHARED_GRAPH, None),
-        (current::ALL_GRAPH, None),
-    ] {
-        let stale: Vec<Quad> = tx
-            .quads_for_pattern(
-                Some(subject.as_ref().into()),
-                predicate,
-                None,
-                Some(graph(name)),
-            )
-            .collect::<Result<_, _>>()?;
-        for quad in &stale {
-            tx.remove(quad);
+    let (all, shared, parents_all, parents_shared) = {
+        let tx = &*aux.tx();
+        let (all, shared) = facts(tx, rules, subject)?;
+        let (pa, ps) = parents(tx, rules, subject)?;
+        (all, shared, pa, ps)
+    };
+    let types_all = rules.classify(&all.terms);
+    let types_shared = rules.classify(&shared.terms);
+    let mut created_all: HashMap<&str, Option<String>> = HashMap::new();
+    let mut created_shared: HashMap<&str, Option<String>> = HashMap::new();
+    for rule in &rules.classes {
+        if !types_all.contains(&rule.class) || !rules.in_abstract(&rule.class) {
+            continue;
+        }
+        let (a, s) = creation_times(aux.tx(), rules, rule, subject)?;
+        created_all.insert(&rule.class, a);
+        created_shared.insert(&rule.class, s);
+    }
+    if rewrite {
+        let tx = aux.tx();
+        for (name, predicate) in [
+            (SHARED_GRAPH, Some(rdf_type)),
+            (ALL_GRAPH, Some(rdf_type)),
+            (current::SHARED_GRAPH, None),
+            (current::ALL_GRAPH, None),
+        ] {
+            let stale: Vec<Quad> = tx
+                .quads_for_pattern(
+                    Some(subject.as_ref().into()),
+                    predicate,
+                    None,
+                    Some(graph(name)),
+                )
+                .collect::<Result<_, _>>()?;
+            for quad in &stale {
+                tx.remove(quad);
+            }
+        }
+        for (types_graph, values_graph, types) in [
+            (ALL_GRAPH, current::ALL_GRAPH, &types_all),
+            (SHARED_GRAPH, current::SHARED_GRAPH, &types_shared),
+        ] {
+            for class in types {
+                tx.insert(QuadRef::new(
+                    subject.as_ref(),
+                    rdf_type,
+                    NamedNodeRef::new_unchecked(class),
+                    graph(types_graph),
+                ));
+            }
+            for property in rules.singles(types) {
+                let values = evidence(tx, rules, subject, &property.predicate)?;
+                current::write(tx, values_graph, subject, &property, &values);
+            }
         }
     }
-    let (all, shared) = facts(tx, rules, subject)?;
-    for (types_graph, values_graph, facts) in [
-        (ALL_GRAPH, current::ALL_GRAPH, all),
-        (SHARED_GRAPH, current::SHARED_GRAPH, shared),
-    ] {
-        let types = rules.classify(&facts);
-        for class in &types {
-            tx.insert(QuadRef::new(
-                subject.as_ref(),
-                rdf_type,
-                NamedNodeRef::new_unchecked(class),
-                graph(types_graph),
-            ));
-        }
-        for property in rules.singles(&types) {
-            let evidence = evidence(tx, rules, subject, &property.predicate)?;
-            current::write(tx, values_graph, subject, &property, &evidence);
-        }
-    }
-    Ok(())
+    aux.set_member(
+        subject.as_str(),
+        &[
+            ViewState {
+                graph: ALL_GRAPH,
+                classes: class_times(rules, &types_all, &all, &created_all),
+                parents: parents_all,
+            },
+            ViewState {
+                graph: SHARED_GRAPH,
+                classes: class_times(rules, &types_shared, &shared, &created_shared),
+                parents: parents_shared,
+            },
+        ],
+    )
 }
 
-/// Recompute the classes of the sources of the changed links. Call it before the commit of the
-/// transaction that wrote or removed them. `changed` gives `(source, predicate)`.
+/// Recompute the classes of the sources of the changed links, and the scopes of their targets.
+/// Call it before the commit of the transaction that wrote or removed the links. `changed`
+/// gives `(source, predicate, target, timestamp)`.
 pub fn refresh<'a>(
-    tx: &mut Transaction<'_>,
+    aux: &mut Apply<'_, '_>,
     rules: &TypeRules,
-    changed: impl IntoIterator<Item = (&'a str, &'a str)>,
+    changed: impl IntoIterator<Item = (&'a str, &'a str, &'a str, &'a str)>,
 ) -> Result<(), Error> {
-    let subjects: BTreeSet<&str> = changed
-        .into_iter()
-        .filter(|(_, predicate)| rules.reads(predicate))
-        .map(|(source, _)| source)
+    if rules.classes.is_empty() {
+        return Ok(());
+    }
+    let mut sources: BTreeSet<String> = BTreeSet::new();
+    let mut members: BTreeSet<String> = BTreeSet::new();
+    // Sources whose links give a creation time and no class, with the earliest changed link.
+    let mut reordered: HashMap<&str, String> = HashMap::new();
+    for (source, predicate, target, timestamp) in changed {
+        if rules.reads(predicate) {
+            sources.insert(source.to_string());
+            members.insert(source.to_string());
+        } else if rules.orders(predicate) {
+            // The text the store gives back for the instant, so the texts sort as the instants.
+            let stored = timestamp_text(&timestamp_literal(timestamp));
+            keep_earliest(&mut reordered, source, &stored);
+        }
+        if !is_link_metadata(predicate) {
+            if let Term::NamedNode(object) = target_to_storage_term(target) {
+                members.insert(object.into_string());
+            }
+        }
+    }
+    // A link later than every creation time a member has does not move its key, so a large
+    // collection is not read again for each link that goes into it.
+    let abstract_ids: Vec<ClassId> = rules
+        .abstracts
+        .iter()
+        .flat_map(|(abstract_class, _)| {
+            [ALL_GRAPH, SHARED_GRAPH].map(|name| ClassId::of(&class_key(name, abstract_class)))
+        })
         .collect();
-    // `new_unchecked` as the store writes links: a legacy-spelled id (`literal://string:x`)
-    // does not parse as an IRI and is a subject all the same.
-    for source in subjects {
-        refresh_one(tx, rules, &NamedNode::new_unchecked(source))?;
+    for (source, timestamp) in reordered {
+        let moves = match aux.latest_time(source, &abstract_ids)? {
+            None => false,
+            Some(None) => true,
+            Some(Some(latest)) => {
+                let (t_ms, canonical) = parse_timestamp(&timestamp);
+                !canonical || t_ms <= latest
+            }
+        };
+        if moves {
+            members.insert(source.to_string());
+        }
+    }
+    for member in members {
+        let is_source = sources.contains(&member);
+        // A member that is no source of a class predicate keeps its classes: without entries
+        // it is not in a class.
+        if !is_source && !aux.has_entries(&member)? {
+            continue;
+        }
+        // `new_unchecked` as the store writes links: a legacy-spelled id (`literal://string:x`)
+        // does not parse as an IRI and is a subject all the same.
+        refresh_member(aux, rules, &NamedNode::new_unchecked(member), is_source)?;
     }
     Ok(())
 }
 
-/// Throw the derived graphs away and compute every subject again with `rules`. The
-/// `rdfs:subClassOf` statements of the abstract classes are written in both graphs. Returns how
-/// many `rdf:type` triples the shared-or-local graph holds.
-pub fn rebuild(tx: &mut Transaction<'_>, rules: &TypeRules) -> Result<usize, Error> {
+/// Throw the derived graphs and the scope index away and compute every subject again with
+/// `rules`, and every link scope again. The `rdfs:subClassOf` statements of the abstract classes are written in both graphs.
+/// Returns how many `rdf:type` triples the shared-or-local graph holds.
+pub fn rebuild(tx: &mut Transaction<'_>, store: &Store, rules: &TypeRules) -> Result<usize, Error> {
     for name in [
         SHARED_GRAPH,
         ALL_GRAPH,
@@ -305,6 +583,10 @@ pub fn rebuild(tx: &mut Transaction<'_>, rules: &TypeRules) -> Result<usize, Err
             tx.remove(quad);
         }
     }
+    ScopeIndex::clear_tx(store, tx)?;
+    // The link scopes do not depend on the rules, but the clear removes them.
+    index_all_reifiers(tx)?;
+    let mut aux = Apply::new(tx, store, true);
     // A subject of a class carries every predicate of the class, so one predicate per class
     // finds all candidates.
     let mut subjects: BTreeSet<NamedNode> = BTreeSet::new();
@@ -317,15 +599,16 @@ pub fn rebuild(tx: &mut Transaction<'_>, rules: &TypeRules) -> Result<usize, Err
         let Some(p) = first.map(NamedNode::new_unchecked) else {
             continue;
         };
-        for quad in tx_link_quads(tx, None, Some(p.as_ref()), None)? {
+        for quad in tx_link_quads(aux.tx(), None, Some(p.as_ref()), None)? {
             if let NamedOrBlankNode::NamedNode(s) = quad.subject {
                 subjects.insert(s);
             }
         }
     }
     for subject in &subjects {
-        refresh_one(tx, rules, subject)?;
+        refresh_member(&mut aux, rules, subject, true)?;
     }
+    let tx = aux.tx();
     let sub = NamedNodeRef::new_unchecked(RDFS_SUBCLASS_OF);
     for (abstract_class, concrete) in &rules.abstracts {
         let Ok(a) = NamedNode::new(abstract_class) else {
@@ -431,25 +714,24 @@ mod tests {
                     class: TEXT_BLOCK.into(),
                     flags: vec![(FLAG.into(), "t://text_block".into())],
                     required: vec![HAS_TEXT.into()],
-                    single: vec![],
+                    ..ClassRule::default()
                 },
                 ClassRule {
                     class: POST.into(),
-                    flags: vec![],
                     required: vec![HAS_TEXT.into()],
-                    single: vec![],
+                    ..ClassRule::default()
                 },
                 ClassRule {
                     class: IMAGE_POST.into(),
                     flags: vec![],
                     required: vec![HAS_TEXT.into(), HAS_IMAGE.into()],
-                    single: vec![],
+                    ..ClassRule::default()
                 },
                 ClassRule {
                     class: MESSAGE.into(),
                     flags: vec![],
                     required: vec!["t://body".into()],
-                    single: vec![],
+                    ..ClassRule::default()
                 },
             ],
             abstracts: vec![(

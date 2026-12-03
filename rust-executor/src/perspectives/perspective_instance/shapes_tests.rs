@@ -8,6 +8,11 @@ use crate::perspectives::perspective_instance::SubjectClassOption;
 use crate::types::{LinkExpression, PerspectiveDiff};
 use std::collections::BTreeSet;
 
+/// The datatypes of a title as the store holds them: [`NOTE`] writes them in
+/// the short form, and the shape writer expands the prefix.
+const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
+const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
+
 /// A note with a title and a body.
 const NOTE: &str = r#"{
   "target_class":"ns://Note",
@@ -175,7 +180,7 @@ async fn refresh_keeps_foreign_annotations() {
             &perspective,
             &title,
             "http://www.w3.org/ns/shacl#datatype",
-            "xsd:string"
+            XSD_STRING
         ),
         0
     );
@@ -184,7 +189,7 @@ async fn refresh_keeps_foreign_annotations() {
             &perspective,
             &title,
             "http://www.w3.org/ns/shacl#datatype",
-            "xsd:integer"
+            XSD_INTEGER
         ),
         1
     );
@@ -487,7 +492,7 @@ async fn concurrent_duplicate_triple_counts_as_unchanged() {
         Link {
             source: title.clone(),
             predicate: Some("http://www.w3.org/ns/shacl#datatype".into()),
-            target: "xsd:string".into(),
+            target: XSD_STRING.into(),
         },
     ];
     for link in &copies {
@@ -523,7 +528,7 @@ async fn concurrent_duplicate_triple_counts_as_unchanged() {
             &perspective,
             &title,
             "http://www.w3.org/ns/shacl#datatype",
-            "xsd:string"
+            XSD_STRING
         ),
         0
     );

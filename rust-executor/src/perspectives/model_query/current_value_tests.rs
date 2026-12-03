@@ -208,6 +208,28 @@ async fn the_current_value_graphs_hold_what_hydration_reads() {
     assert!(!drafts(current::SHARED_GRAPH), "a local property");
 }
 
+/// The values are derived from the links: a wipe takes them with the links.
+#[test]
+fn clear_removes_the_current_values() {
+    let (store, _) = registered();
+    for link in [
+        link("ns://s/1", KIND, "ns://task", 1, false),
+        link("ns://s/1", TITLE, "literal:string:t", 2, false),
+    ] {
+        store.add_link(&link).unwrap();
+    }
+    for graph in [current::ALL_GRAPH, current::SHARED_GRAPH] {
+        assert!(!derived(&store, graph).is_empty(), "before the wipe");
+    }
+    store.clear().unwrap();
+    for graph in [current::ALL_GRAPH, current::SHARED_GRAPH] {
+        assert!(
+            derived(&store, graph).is_empty(),
+            "<{graph}> after the wipe"
+        );
+    }
+}
+
 #[test]
 fn a_query_names_the_current_graph_and_a_co_owner_reads_shared_values_only() {
     let (store, _) = registered();

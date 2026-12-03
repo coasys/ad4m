@@ -14,14 +14,16 @@ A **SPARQL query** (`perspective.querySparql`) runs a caller's read-only SPARQL 
 4. `query_client` sets the dataset of the query (below) and returns the executor's own JSON shape, not the W3C SPARQL JSON results format: `SELECT` rows as an array of JSON objects keyed by variable name, `ASK` as a boolean, and graph results as subject/predicate/object rows. Unlike the internal `query`, it does not re-encode `?target` / `?t` bindings as `literal:` strings.
 5. ADAM's SPARQL extensions are the functions of the namespace `ad4m://fn/`: `<ad4m://fn/expression_data>(?x)` gives the `data` of a signed expression (an `rdf:JSON` literal) and the lexical form of any other literal, `<ad4m://fn/strip_html>(?x)` removes HTML tags. Both have no SPARQL standard form. All other reads are standard SPARQL 1.2: the rows of each parent (the first five replies of each post) are a `LATERAL` subquery with a `LIMIT`, and a link target is stored as a typed RDF literal (`xsd:string`, `xsd:integer`, `xsd:decimal`, `xsd:double`, `xsd:boolean`, `rdf:JSON`), so a query compares and sorts it.
 
+A query can use the names of the [prefix table](../links/link-expressions.md) without a `PREFIX` line. The [ordered index](derived-data/ordered-index.md) answers the newest page of a class or of the links of one source and predicate, and their counts.
+
 **The dataset.** ADAM's read rules are in the dataset, so a query needs no guard patterns:
 
 | Graph | Holds | In the default graph |
 |---|---|---|
 | `ad4m://graph/shared` | admitted (`valid`) `Shared` links | yes |
 | `ad4m://graph/local` | admitted `Local` links | yes |
-| `ad4m://derived/shared`, `ad4m://derived/all` | the [type index](type-index.md) | no |
-| `ad4m://derived/current-shared`, `ad4m://derived/current` | the [current values](current-values.md) | no |
+| `ad4m://derived/shared`, `ad4m://derived/all` | the [type index](derived-data/type-index.md) | no |
+| `ad4m://derived/current-shared`, `ad4m://derived/current` | the [current values](derived-data/current-values.md) | no |
 
 - A link whose verdict is not `valid` is in no graph a caller can name. `FROM`, `FROM NAMED` and `GRAPH` can only narrow the dataset.
 - A property path such as `+` walks admitted links only, so a walk needs no guard on each step.

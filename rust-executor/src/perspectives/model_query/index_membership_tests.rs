@@ -9,9 +9,9 @@
 use super::sparql_builder::ids_query;
 use super::test_helpers::{flag, prop, shape, signed_link, StaticShapeResolver};
 use super::types::{ModelQueryInput, ModelShape};
-use crate::perspectives::sparql_store::type_index::{ClassRule, TypeRules};
+use crate::perspectives::sparql_store::type_index::TypeRules;
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
-use crate::perspectives::subject_classes_of::{class_rules, required_triples, single_valued};
+use crate::perspectives::subject_classes_of::{class_rule, class_rules, required_triples};
 use crate::types::{LinkExpression, LinkStatus};
 use std::collections::BTreeSet;
 
@@ -82,19 +82,9 @@ fn shapes(strict: bool) -> Vec<ModelShape> {
 fn rules_of(shapes: &[ModelShape]) -> TypeRules {
     let mut rules = TypeRules::default();
     for shape in shapes {
-        let mut rule = ClassRule {
-            class: shape.target_class.clone(),
-            flags: vec![],
-            required: vec![],
-            single: single_valued(shape),
-        };
-        for (predicate, value) in required_triples(shape).unwrap() {
-            match value {
-                Some(value) => rule.flags.push((predicate, value)),
-                None => rule.required.push(predicate),
-            }
-        }
-        rules.classes.push(rule);
+        rules
+            .classes
+            .push(class_rule(shape.target_class.clone(), shape));
     }
     // An abstract class: what has text, whichever concrete class it is.
     rules.abstracts.push((

@@ -18,11 +18,12 @@
 
 use crate::perspectives::sparql_store::datasets::{LOCAL_LINKS, SHARED_LINKS};
 use crate::perspectives::sparql_store::is_link_metadata;
+use crate::types::prefixes;
 use spargebra::algebra::{
     AggregateExpression, Expression, GraphPattern, OrderExpression, PropertyPathExpression,
 };
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
-use spargebra::{Query, SparqlParser};
+use spargebra::Query;
 use std::collections::HashSet;
 
 const RDF_REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
@@ -38,7 +39,9 @@ pub(super) fn read_predicates(query: &str) -> HashSet<String> {
 
 /// `None`: every write can change the result.
 fn parsed_reads(query: &str) -> Option<HashSet<String>> {
-    let parser = SparqlParser::new().with_base_iri(PLACEHOLDER_BASE).ok()?;
+    let parser = prefixes::sparql_parser()
+        .with_base_iri(PLACEHOLDER_BASE)
+        .ok()?;
     let (dataset, pattern) = match parser.parse_query(query).ok()? {
         Query::Select {
             dataset, pattern, ..

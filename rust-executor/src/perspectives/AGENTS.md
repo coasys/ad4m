@@ -12,7 +12,9 @@ or writes the graph. Split plan: spec items 3, 7, 8.
 | `perspective_instance.rs` (7.6k) | **The** instance: link CRUD + batches, neighbourhood sync/commit loops, SDNA/SHACL registration, subject create/update/read, `execute_commands`, query subscriptions, notifications, telepresence signals, Prolog facade, auto-processor tick. One `impl`; being split into `perspective_instance/` |
 | `sparql_store.rs` | Per-perspective oxigraph store. Links stored as reified triples. `add_link/remove_link`, `query_links`, `query_client` (read-only SPARQL from clients), custom SPARQL fns (`expression_data`, `strip_html`), named-graph → reifier migration. `sparql_store/datasets.rs` puts each link in the graph its verdict and status select and sets the dataset a query reads (`View`) |
 | `write_log.rs` | The store's log of recent writes by generation: the links each one only added, or `Other` (`SparqlStore::additions_since`) |
-| `model_query/` | Typed queries over SHACL shapes: `shape.rs` loads `ModelShape` from SHACL triples → `sparql_builder.rs` → `SparqlStore` → `hydration.rs` → `filtering.rs` → `getters.rs`/`relations.rs`/`projection.rs`. Entry: `execute_model_query` (`query.rs`). `mod.rs` has the pipeline diagram |
+| `model_query/` | Typed queries over SHACL shapes: `shape.rs` loads `ModelShape` from SHACL triples → `sparql_builder.rs` → `SparqlStore` → `hydration.rs` → `filtering.rs` → `getters.rs`/`relations.rs`/`projection.rs`. Entry: `execute_model_query` (`query.rs`). `mod.rs` has the pipeline diagram. `index_path.rs` gives the id phase from `scope_index/` when the query is one the index answers exactly (its module docs list the conditions); `index_path_tests.rs` checks it equals the SPARQL path on random queries |
+| `scope_index/` | Ordered member lists per class and per `(parent, relation)`, and link lists per `(links graph, source, predicate)` (`links.rs`, `S`/`T` keys, written by `datasets::place`; `compact.rs` does not track them), in the store's auxiliary key space, written in the same transaction as the quads. A list belongs to a view of the type index (`ad4m://derived/shared` or `ad4m://derived/all`) and a class from that view: its key is `class_key(view, class)`. `mod.rs`: keys (`E`/`M`/`C`/`F`/`V`), `ScopeReader`. `writer.rs`: `Apply`, which `type_index::refresh` calls for each member the write touched. `compact.rs`: head-removal tracking. A class has a list when the type rules hold it; the rules come from the shapes (`try_refresh_type_index`). `index_path::index_serves` accepts a shape only when its conformance is the rule's triples. `page.rs`: what both readers of the lists share (`Guard`, ties). The readers are `model_query/index_path.rs` (model queries; with a `where`, `filtered_read` takes candidates and the usual read filters them) and `sparql_store/ordered.rs` (client SPARQL; its module docs list the shapes) |
+| `types/prefixes.rs` | (in `src/types/`) The prefix table. Write entry points expand link terms before they sign; every SPARQL parser and evaluator declares the prefixes. Use `prefixes::sparql_parser()`, not `SparqlParser::new()` |
 | `shacl_parser.rs` | Writer side: a class's links (`shape_links`; `parse_shacl_to_links` from JSON), which links on a class node are its own (`is_own_link`), links → shape (`shape_from_links`), `canonical_json`; flow JSON ↔ links (`parse_flow_to_links`, `parse_flow_from_links`). Types `SHACLShape`, `SHACLFlow`, `AD4MAction` |
 | `perspective_instance/shapes.rs` | Class registration: `register_shapes` (all-unchanged fast path over the cached registry link sets, otherwise a diff under `sdna_change_mutex`) and `shapes` / `class_names` over the cached registry |
 | `instances/` | Validated instance writes (create, update, remove, collection items) against a class's SHACL shape: the shared core of the MCP `instance_*` tools and the `perspective.mutate` RPC method. See `instances/AGENTS.md` |
@@ -214,6 +216,20 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   `sparql_store_fd_tests.rs` (Linux, `/proc/self/fd`) pins the option through the OPTIONS
   file, measures a typical store against the budget, and checks the release on drop. Never open a second `SparqlStore` on a path that
   is already open: RocksDB's LOCK refuses it, and `PerspectiveInstance::new` panics.
+- **Scope index writes.** Every store write path ends in `SparqlStore::commit_refreshed`, under
+  the writer lock: it refreshes the type index of each member the write touched, and the scope
+  index with it, in the transaction of the quads. `E`/`M`/`F` keys are put only when absent
+  and removed only with `aux_single_delete`; `C`/`V` keys only with `aux_delete` (a single
+  delete over a key put twice leaves the older value). Membership is the type index's: a member
+  of a view has its `rdf:type` triple there. A member's key is its earliest counting link time
+  on the probe of the class (`type_index::probe_time`). In an abstract class the key is the
+  creation time (`type_index::creation_times`: earliest counting hydrated link), as a union
+  query sorts on it. Thus a write of a hydrated predicate of a class in an abstract can move
+  the key. A member with two creation times (two concrete classes) is noncanonical. New type rules, the file import and the
+  purge of metadata links compute every member again in one transaction (`type_index::rebuild`).
+  A read of the index checks the write generation and the rule epoch before and after it, and
+  goes to SPARQL when either moved. A store this executor opened has the auxiliary column
+  family: an executor without it cannot open the store.
 
 ## Do / don't
 

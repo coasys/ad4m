@@ -66,7 +66,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Consensus rule** (`ConsensusRule` in `shacl_parser.rs`, `ConsensusRule.from_role`): The number of different DIDs that must sign a transition proposal before the transition settles. An optional role is a model query that each voter must match at the time of the vote. Example: "The consensus rule needs two DIDs with the role `reviewer`." [Flows](perspectives/social-dna/flows/README.md)
 
-**Current value** (`current.rs`, `supersedes`, `ad4m://derived/current`, `ad4m://derived/current-shared`): The one value of a single-valued property that the executor selects from the links: the latest timestamp, then the greater target. Example: "The query reads the current value of the title." [Current values](perspectives/querying/current-values.md)
+**Current value** (`current.rs`, `supersedes`, `ad4m://derived/current`, `ad4m://derived/current-shared`): The one value of a single-valued property that the executor selects from the links: the latest timestamp, then the greater target. Example: "The query reads the current value of the title." [Current values](perspectives/querying/derived-data/current-values.md)
 
 **Device key** (an agent's `did:key` in a `did:scid` key log, `record_agent_if_listed`): An agent key that the person's key log lists as one of its devices; the agent then speaks for the person. The executor holds device keys only, never the master keys. Example: "The phone's agent is a device key of the person's identity." [Person identity](agents/identity/person-identity.md)
 
@@ -192,6 +192,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Operator record** (`record_operator_at_init`, `operator_record`, `first_link_check`): The `did:scid` that `ad4m-executor init --operator` records as the operator's identity. The main agent's first link to an identity must go to it. Example: "The main agent can join only the identity the operator record names." [Person identity](agents/identity/person-identity.md)
 
+**Ordered index** (`scope_index/`, `ordered.rs`): The lists in time order that the executor keeps for the instances of each subject class, also under each parent, and for the admitted links of each source and predicate. Example: "The ordered index gives the newest page." [Ordered index](perspectives/querying/derived-data/ordered-index.md)
+
 **Owner** (`PerspectiveHandle.owners`, `is_owned_by`): An agent whose DID is in the `owners` list of a perspective, which lets the agent reach that perspective. Agents of one executor that join the same neighbourhood share one perspective as its owners. Example: "Alice and Bob are owners of the shared perspective on this executor." [Access checks](agents/access/checks.md)
 
 **Oxigraph store** (`SparqlStore` in `perspectives/sparql_store.rs`, `make_reifier_iri`): The store that holds all links of one perspective, on RocksDB. For each link, a reifier holds the author, timestamp, proof, verdict and link status. Example: "The Oxigraph store keeps the link's proof on its reifier." [Oxigraph store](perspectives/links/oxigraph-store.md) — not: SPARQL store
@@ -207,6 +209,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **Perspective diff sync** (`bootstrap-languages/p-diff-sync/`): The Holochain link language that syncs perspective diffs as a revision graph. Only its scribe makes merge commits. Short form: p-diff-sync. Example: "p-diff-sync syncs the neighbourhood over Holochain." [Perspective diff sync](languages/link-languages/perspective-diff-sync.md)
 
 **Perspective state** (`PerspectiveState`): The stage that a perspective has reached with its neighbourhood: `Private`, `NeighbourhoodCreationInitiated`, `NeighbourhoodJoinInitiated`, `LinkLanguageFailedToInstall`, `LinkLanguageInstalledButNotSynced` or `Synced`. It is not the link language sync status, which is one input to it. Example: "The perspective state is `Synced` after each good `sync()`." [Neighbourhood sync](perspectives/neighbourhoods/sync.md)
+
+**Prefix table** (`types/prefixes.rs`, `PREFIXES`): The fixed short forms (`rdf:`, `rdfs:`, `sh:`, `xsd:`, `prov:`, `ldp:`, `ad4m:`) that the executor expands to full IRIs. Example: "The prefix table expands `rdf:type` before the link is signed." [Links](perspectives/links/link-expressions.md)
 
 **Principal** (`Principal` in `agent/session.rs`, `anonymous_capabilities`): The kind of caller behind a session: operator, agent or anonymous. An anonymous caller can only request a capability and, in multi-user mode, sign up or log in. Example: "The principal of this session is an agent." [Sessions](agents/access/sessions.md)
 
@@ -254,7 +258,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Trusted seq** (`KelCache::trusted`): The seq of the last key-log head that one of `identity.storeKeys` signed and the executor accepted. The executor checks device keys against the log up to this seq, not against a newer event it has not accepted. Example: "The new device key signs only after the trusted seq reaches its event." [Person identity](agents/identity/person-identity.md)
 
-**Type index** (`type_index.rs`, `ad4m://derived/shared`, `ad4m://derived/all`): The derived `rdf:type` triples that the executor keeps for the instances of subject classes. Example: "The model query reads membership from the type index." [Type index](perspectives/querying/type-index.md)
+**Type index** (`type_index.rs`, `ad4m://derived/shared`, `ad4m://derived/all`): The derived `rdf:type` triples that the executor keeps for the instances of subject classes. Example: "The model query reads membership from the type index." [Type index](perspectives/querying/derived-data/type-index.md)
 
 **TypeScript SDK** (`@coasys/ad4m`, `core/`, `Ad4mClient`, `ApiClient`): The TypeScript client of the RPC API, with the shared types and the model class decorators. Example: "The app uses `Ad4mClient` from the TypeScript SDK." [TypeScript SDK](agents/interfaces/typescript-sdk/README.md)
 

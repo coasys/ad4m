@@ -3,9 +3,13 @@ use super::write_log::{AddedLink, WriteDelta, WriteLog};
 pub(crate) mod current;
 pub(crate) mod datasets;
 mod facts;
+pub(crate) mod ordered;
 pub(crate) mod type_index;
+use super::scope_index::writer::{Apply, ScopeChange};
+use super::scope_index::{ClassId, ScopeIndex, ScopeReader};
 use crate::identity::verdict::{replaces, InvalidReason, LinkVerdict};
 use crate::languages::literal::RFC3986_COMPONENT_ENCODE;
+use crate::types::prefixes;
 use crate::types::LinkStatus;
 use crate::types::{
     DecoratedExpressionProof, DecoratedLinkExpression, ExpressionProof, Link, LinkExpression,
@@ -14,7 +18,7 @@ use anyhow::{anyhow, Error};
 use chrono::DateTime as ChronoDateTime;
 use datasets::{is_link_quad, store_link_quads, tx_link_quads, LinkGraph, View, ViewerDataset};
 use oxigraph::model::*;
-use oxigraph::sparql::{QueryResults, SparqlEvaluator};
+use oxigraph::sparql::{QueryResults, QuerySolutionIter, SparqlEvaluator};
 use oxigraph::store::{Store, StoreOptions, Transaction};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -22,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use type_index::TypeRules;
+use type_index::{ClassRule, TypeRules};
 
 pub(crate) use facts::timestamp_literal;
 use facts::{fact_term, fact_text, signed_timestamp_annotation};
@@ -455,12 +459,14 @@ const SYSTEM_PREFIX: &str = "ad4m://system/";
 /// Where the store keeps its own bookkeeping, apart from any link.
 const MIGRATION_SUBJECT: &str = "ad4m://system/migration";
 
-/// The `(source, predicate)` of each link, as the type index reads a change.
-fn link_keys(links: &[LinkExpression]) -> impl Iterator<Item = (&str, &str)> {
+/// `(source, predicate, target, timestamp)` of each link, as [`type_index::refresh`] reads it.
+fn link_keys(links: &[LinkExpression]) -> impl Iterator<Item = (&str, &str, &str, &str)> {
     links.iter().map(|l| {
         (
             l.data.source.as_str(),
             l.data.predicate.as_deref().unwrap_or(""),
+            l.data.target.as_str(),
+            l.timestamp.as_str(),
         )
     })
 }
@@ -502,6 +508,60 @@ const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 const XSD_DECIMAL: &str = "http://www.w3.org/2001/XMLSchema#decimal";
 const XSD_BOOLEAN: &str = "http://www.w3.org/2001/XMLSchema#boolean";
 const XSD_DOUBLE: &str = "http://www.w3.org/2001/XMLSchema#double";
+
+/// One JSON object for each solution. With `hydrate_target_vars`, a literal bound to `target`
+/// or `t` reads as the link target that stores it.
+fn solution_rows(
+    stop: &EvalStop,
+    hydrate_target_vars: bool,
+    solutions: QuerySolutionIter<'_>,
+) -> Result<Vec<Value>, Error> {
+    let vars: Vec<String> = solutions
+        .variables()
+        .iter()
+        .map(|v| v.as_str().to_string())
+        .collect();
+    let mut rows = Vec::new();
+    for solution in solutions {
+        let solution =
+            solution.map_err(|e| stop.stopped_err("query").unwrap_or_else(|| anyhow!(e)))?;
+        let mut row = serde_json::Map::new();
+        for var in &vars {
+            if let Some(term) = solution.get(var.as_str()) {
+                // Variables named `target` (or `t`) are special:
+                // hydration / relation collection / projection
+                // code consumes them as wire-format `literal:*:`
+                // URLs.  Round-tripping typed literals back
+                // through [`storage_term_to_target_string`]
+                // keeps the JSON shape the SDK expects (an
+                // `xsd:integer 5` becomes `literal:number:5` and
+                // hydrates to a JSON `5`, not the string `"5"`).
+                // All other variables emit the lexical form so
+                // SPARQL `FILTER(STR(?x) = ...)` and `COUNT`
+                // consumers continue to see the raw value. Only
+                // applied for internal callers — see
+                // `query_arbitrary` for external/untrusted queries.
+                let is_target_var = hydrate_target_vars && (var == "target" || var == "t");
+                let val = match term {
+                    Term::NamedNode(n) => Value::String(n.as_str().to_string()),
+                    Term::Literal(l) => {
+                        if is_target_var {
+                            Value::String(storage_term_to_target_string(term))
+                        } else {
+                            // A time reads as links write it ([`facts`]).
+                            Value::String(facts::timestamp_text(l))
+                        }
+                    }
+                    Term::BlankNode(b) => Value::String(format!("_:{}", b.as_str())),
+                    Term::Triple(_) => Value::Null,
+                };
+                row.insert(var.clone(), val);
+            }
+        }
+        rows.push(Value::Object(row));
+    }
+    Ok(rows)
+}
 
 /// Convert a wire-format link target string to the oxigraph [`Term`] that
 /// represents it in storage.
@@ -826,12 +886,14 @@ fn strip_html_fn(args: &[Term]) -> Option<Term> {
 /// Only SELECT, ASK, CONSTRUCT, and DESCRIBE queries are accepted.
 /// UPDATE operations (INSERT, DELETE, DROP, etc.) will fail to parse as a Query.
 pub fn validate_readonly_query(query: &str) -> Result<(), Error> {
-    let _ = SparqlEvaluator::new().parse_query(query).map_err(|e| {
-        anyhow!(
+    let _ = prefixes::with_prefixes(SparqlEvaluator::new())
+        .parse_query(query)
+        .map_err(|e| {
+            anyhow!(
             "Query is not valid read-only SPARQL (only SELECT/ASK/CONSTRUCT/DESCRIBE allowed): {}",
             e
         )
-    })?;
+        })?;
     Ok(())
 }
 
@@ -1086,14 +1148,17 @@ fn is_stored_local(tx: &Transaction<'_>, link: &LinkExpression) -> Result<bool, 
 /// ([`datasets::place`]).
 fn remove_link_quads(tx: &mut Transaction<'_>, link: &LinkExpression) -> Result<(), Error> {
     let reifier_iri = make_reifier_iri(link);
+    let (source, predicate, target) = make_direct_triple(link);
+    let triple = Triple::new(source, predicate, target);
+    // Before the facts go: the link index reads the time of the reifier.
+    datasets::index_reifier(tx, &triple, &reifier_iri, None)?;
     // The facts of the reifier. A link whose source is this reifier is a link of its own.
     for quad in tx_link_quads(tx, Some(reifier_iri.as_ref().into()), None, None)? {
         if is_link_metadata(quad.predicate.as_str()) {
             tx.remove(&quad);
         }
     }
-    let (source, predicate, target) = make_direct_triple(link);
-    datasets::place(tx, &Triple::new(source, predicate, target))
+    datasets::place(tx, &triple)
 }
 
 /// The storage footprint of a link write: the quads it stores, and the
@@ -1522,6 +1587,14 @@ pub struct SparqlStore {
     /// The rules of the type index ([`type_index`]). A write recomputes the classes of the
     /// subjects it touches with them. Empty until the perspective gives its shapes.
     type_rules: Arc<std::sync::RwLock<Arc<TypeRules>>>,
+    /// The scope index in the store's auxiliary space: the members of each class of the type
+    /// index in time order ([`ScopeIndex`]). Written in the transaction that writes the type
+    /// triples.
+    scope_index: Arc<ScopeIndex>,
+    /// Odd while new type rules are being installed (their index is committed, the rules are
+    /// not set yet), even otherwise. A reader of the index uses its value before and after its
+    /// reads: the same even value means no rule change ran in between.
+    type_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Counts this store as open (`ad4m_sparql_stores_open`) until its last clone drops.
     _open: Arc<crate::metrics::OpenStore>,
     /// The write generation: bumped after every committed write, shared
@@ -2365,10 +2438,13 @@ impl SparqlStore {
             }
             None => Store::new()?,
         };
+        let scope_index = Arc::new(ScopeIndex::open(&store)?);
         Ok(SparqlStore {
             store: Arc::new(store),
             writer: Arc::new(Mutex::new(())),
             type_rules: Arc::new(std::sync::RwLock::new(Arc::new(TypeRules::default()))),
+            scope_index,
+            type_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             _open: Arc::new(crate::metrics::OpenStore::open()),
             view: View::default(),
             writes: Arc::new(tokio::sync::watch::Sender::new(0)),
@@ -2380,6 +2456,77 @@ impl SparqlStore {
             #[cfg(test)]
             link_scans: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
+    }
+
+    /// Write the type triples and the scope index entries of `changed` links in `tx`, then
+    /// commit it. The caller holds the writer lock. After the commit, head removals go to the
+    /// compactor.
+    fn commit_refreshed<'a>(
+        &self,
+        mut tx: Transaction<'_>,
+        changed: impl IntoIterator<Item = (&'a str, &'a str, &'a str, &'a str)>,
+    ) -> Result<(), Error> {
+        let rules = self.type_rules();
+        let mut aux = Apply::new(&mut tx, &self.store, false);
+        type_index::refresh(&mut aux, &rules, changed)?;
+        let deltas = aux.into_deltas();
+        tx.commit()?;
+        if deltas.iter().any(|d| d.change == ScopeChange::Removed) {
+            self.scope_index.compactor.note(&self.store, &deltas);
+        }
+        Ok(())
+    }
+
+    /// The concrete rule of `class` in the type index.
+    pub(crate) fn type_rule(&self, class: &str) -> Option<ClassRule> {
+        self.type_rules()
+            .classes
+            .iter()
+            .find(|r| r.class == class)
+            .cloned()
+    }
+
+    /// The rule epoch: even when no rule change runs, and the same value before and after a
+    /// read when none ran in between.
+    pub(crate) fn scope_index_epoch(&self) -> Option<u64> {
+        let e = self.type_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        (e % 2 == 0).then_some(e)
+    }
+
+    /// A reader of the scope index.
+    pub fn scope_reader(&self) -> ScopeReader<'_> {
+        ScopeReader::new(&self.store)
+    }
+
+    /// Whether this is the first time `class` is seen with members whose time is not canonical.
+    pub(crate) fn scope_index_first_noncanonical(&self, class: ClassId) -> bool {
+        self.scope_index.first_noncanonical(class)
+    }
+
+    /// The Oxigraph store, for tests that read the auxiliary space.
+    #[cfg(test)]
+    pub(crate) fn raw_store(&self) -> &Store {
+        &self.store
+    }
+
+    /// The compactor of this store's scope index.
+    #[cfg(test)]
+    pub(crate) fn scope_compactor(&self) -> Arc<super::scope_index::compact::Compactor> {
+        self.scope_index.compactor.clone()
+    }
+
+    /// The write generation when no write is in flight, or `None` while one holds the writer
+    /// lock. A write is visible to readers once it commits and raises the generation only after
+    /// that, still under the lock: a generation read here counts every write a reader could
+    /// have seen.
+    pub(crate) fn settled_write_generation(&self) -> Result<Option<u64>, Error> {
+        match self.writer.try_lock() {
+            Ok(_writer) => Ok(Some(self.write_generation())),
+            Err(std::sync::TryLockError::WouldBlock) => Ok(None),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                Err(anyhow!("SPARQL store writer lock poisoned"))
+            }
+        }
     }
 
     /// The rules the type index uses now.
@@ -2398,12 +2545,26 @@ impl SparqlStore {
             .writer
             .lock()
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
-        let mut tx = self.store.start_transaction()?;
-        let held = type_index::rebuild(&mut tx, &rules)?;
-        tx.commit()?;
-        *self.type_rules.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rules);
+        let held = self.set_type_rules_locked(rules)?;
         self.note_write(WriteDelta::Other);
         Ok(held)
+    }
+
+    /// [`Self::set_type_rules`] for a caller that holds the writer lock. It records no write:
+    /// the caller does.
+    fn set_type_rules_locked(&self, rules: TypeRules) -> Result<usize, Error> {
+        let mut tx = self.store.start_transaction()?;
+        // Odd: the index of the new rules is about to commit before the rules are set.
+        self.type_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let rebuilt = type_index::rebuild(&mut tx, &self.store, &rules)
+            .and_then(|held| tx.commit().map(|()| held).map_err(Error::from));
+        if rebuilt.is_ok() {
+            *self.type_rules.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rules);
+        }
+        self.type_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        rebuilt
     }
 
     /// The current write generation. Read it *before* a query whose result
@@ -2512,9 +2673,7 @@ impl SparqlStore {
         }
         let delta = added_delta(&tx, std::slice::from_ref(link))?;
         write_link_quads(&mut tx, link, status, own)?;
-        let rules = self.type_rules();
-        type_index::refresh(&mut tx, &rules, link_keys(std::slice::from_ref(link)))?;
-        tx.commit()?;
+        self.commit_refreshed(tx, link_keys(std::slice::from_ref(link)))?;
         self.note_write(delta);
         Ok(true)
     }
@@ -2618,7 +2777,7 @@ impl SparqlStore {
         }
         let (source, predicate, target) = make_direct_triple(link);
         datasets::place(&mut tx, &Triple::new(source, predicate, target))?;
-        tx.commit()?;
+        self.commit_refreshed(tx, link_keys(std::slice::from_ref(link)))?;
         self.note_write(WriteDelta::Other);
         Ok(())
     }
@@ -2646,9 +2805,7 @@ impl SparqlStore {
             return Ok(false);
         }
         remove_link_quads(&mut tx, link)?;
-        let rules = self.type_rules();
-        type_index::refresh(&mut tx, &rules, link_keys(std::slice::from_ref(link)))?;
-        tx.commit()?;
+        self.commit_refreshed(tx, link_keys(std::slice::from_ref(link)))?;
         self.note_write(WriteDelta::Other);
         Ok(true)
     }
@@ -2700,13 +2857,7 @@ impl SparqlStore {
             };
             write_link_quads(&mut tx, link, status, own)?;
         }
-        let rules = self.type_rules();
-        type_index::refresh(
-            &mut tx,
-            &rules,
-            link_keys(removals).chain(link_keys(additions)),
-        )?;
-        tx.commit()?;
+        self.commit_refreshed(tx, link_keys(removals).chain(link_keys(additions)))?;
         self.note_write(delta);
         Ok(())
     }
@@ -3376,7 +3527,7 @@ impl SparqlStore {
     }
 
     fn sparql_evaluator(&self, stop: &EvalStop) -> SparqlEvaluator {
-        SparqlEvaluator::new()
+        prefixes::with_prefixes(SparqlEvaluator::new())
             .with_cancellation_token(stop.token.clone())
             .with_custom_function(
                 NamedNode::new_unchecked("ad4m://fn/strip_html"),
@@ -3513,15 +3664,36 @@ impl SparqlStore {
         #[cfg(test)]
         let _eval_count = eval_count::one();
 
-        let mut prepared = self
-            .sparql_evaluator(stop)
-            .parse_query(query_string)
-            .map_err(|e| anyhow!("Failed to parse SPARQL query: {}", e))?;
         let failed = |e: String| {
             let truncated = &query_string[..query_string.floor_char_boundary(500)];
             stop.stopped_err("query")
                 .unwrap_or_else(|| anyhow!("SPARQL query failed: {}\nQuery: {}", e, truncated))
         };
+        // The ordered index answers some pages and counts. It holds what the store's own
+        // dataset views show, not what one co-owner sees.
+        if viewer.is_none() {
+            let evaluate = |query: spargebra::Query| {
+                let mut prepared = self.sparql_evaluator(stop).for_query(query);
+                self.view.apply(prepared.dataset_mut());
+                match prepared
+                    .on_store(&self.store)
+                    .execute()
+                    .map_err(|e| failed(e.to_string()))?
+                {
+                    QueryResults::Solutions(solutions) => {
+                        solution_rows(stop, hydrate_target_vars, solutions)
+                    }
+                    _ => Err(anyhow!("the ordered index reads SELECT queries only")),
+                }
+            };
+            if let Some(rows) = ordered::answer(self, self.view, query_string, evaluate)? {
+                return self.rows_text(query_string, rows);
+            }
+        }
+        let mut prepared = self
+            .sparql_evaluator(stop)
+            .parse_query(query_string)
+            .map_err(|e| anyhow!("Failed to parse SPARQL query: {}", e))?;
         match viewer {
             None => {
                 self.view.apply(prepared.dataset_mut());
@@ -3544,6 +3716,20 @@ impl SparqlStore {
         }
     }
 
+    /// The JSON text of the rows of `query_string`.
+    fn rows_text(
+        &self,
+        #[cfg_attr(not(test), allow(unused_variables))] query_string: &str,
+        rows: Vec<Value>,
+    ) -> Result<String, Error> {
+        #[cfg(test)]
+        self.query_rows
+            .lock()
+            .map_err(|_| anyhow!("SPARQL store query log lock poisoned"))?
+            .push((query_string.to_string(), rows.len()));
+        Ok(serde_json::to_string(&rows)?)
+    }
+
     /// The results of `query_string` as the JSON text the callers read.
     fn render_results(
         &self,
@@ -3553,59 +3739,10 @@ impl SparqlStore {
         results: QueryResults<'_>,
     ) -> Result<String, Error> {
         match results {
-            QueryResults::Solutions(solutions) => {
-                let vars: Vec<String> = solutions
-                    .variables()
-                    .iter()
-                    .map(|v| v.as_str().to_string())
-                    .collect();
-                let mut rows = Vec::new();
-                for solution in solutions {
-                    let solution = solution
-                        .map_err(|e| stop.stopped_err("query").unwrap_or_else(|| anyhow!(e)))?;
-                    let mut row = serde_json::Map::new();
-                    for var in &vars {
-                        if let Some(term) = solution.get(var.as_str()) {
-                            // Variables named `target` (or `t`) are special:
-                            // hydration / relation collection / projection
-                            // code consumes them as wire-format `literal:*:`
-                            // URLs.  Round-tripping typed literals back
-                            // through [`storage_term_to_target_string`]
-                            // keeps the JSON shape the SDK expects (an
-                            // `xsd:integer 5` becomes `literal:number:5` and
-                            // hydrates to a JSON `5`, not the string `"5"`).
-                            // All other variables emit the lexical form so
-                            // SPARQL `FILTER(STR(?x) = ...)` and `COUNT`
-                            // consumers continue to see the raw value. Only
-                            // applied for internal callers — see
-                            // `query_arbitrary` for external/untrusted queries.
-                            let is_target_var =
-                                hydrate_target_vars && (var == "target" || var == "t");
-                            let val = match term {
-                                Term::NamedNode(n) => Value::String(n.as_str().to_string()),
-                                Term::Literal(l) => {
-                                    if is_target_var {
-                                        Value::String(storage_term_to_target_string(term))
-                                    } else {
-                                        // A time reads as links write it ([`facts`]).
-                                        Value::String(facts::timestamp_text(l))
-                                    }
-                                }
-                                Term::BlankNode(b) => Value::String(format!("_:{}", b.as_str())),
-                                Term::Triple(_) => Value::Null,
-                            };
-                            row.insert(var.clone(), val);
-                        }
-                    }
-                    rows.push(Value::Object(row));
-                }
-                #[cfg(test)]
-                self.query_rows
-                    .lock()
-                    .map_err(|_| anyhow!("SPARQL store query log lock poisoned"))?
-                    .push((query_string.to_string(), rows.len()));
-                Ok(serde_json::to_string(&rows)?)
-            }
+            QueryResults::Solutions(solutions) => self.rows_text(
+                query_string,
+                solution_rows(stop, hydrate_target_vars, solutions)?,
+            ),
             QueryResults::Boolean(b) => Ok(serde_json::to_string(&b)?),
             QueryResults::Graph(triples) => {
                 let mut rows: Vec<serde_json::Map<String, Value>> = Vec::new();
@@ -3700,6 +3837,17 @@ impl SparqlStore {
             .writer
             .lock()
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+        let cleared = self.clear_links_locked();
+        let indexed = self.clear_index_locked();
+        self.note_write(WriteDelta::Other);
+        cleared?;
+        indexed
+    }
+
+    /// The links and the classes and current values derived from them go; the write generation
+    /// is newer after this, so a reader that saw the index between the two steps of a clear is
+    /// caught.
+    fn clear_links_locked(&self) -> Result<(), Error> {
         // The store's default graph holds only bookkeeping.
         let cleared = self
             .store
@@ -3709,17 +3857,43 @@ impl SparqlStore {
                     .iter()
                     .try_for_each(|g| self.store.clear_graph(g.graph_ref()))
             });
-        // The classes are derived from the links: no link, no class.
-        let derived = [type_index::SHARED_GRAPH, type_index::ALL_GRAPH]
-            .iter()
-            .try_for_each(|g| {
-                self.store
-                    .clear_graph(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(g)))
-            });
+        // The classes and current values are derived from the links: no link, none of them.
+        let derived = [
+            type_index::SHARED_GRAPH,
+            type_index::ALL_GRAPH,
+            current::SHARED_GRAPH,
+            current::ALL_GRAPH,
+        ]
+        .iter()
+        .try_for_each(|g| {
+            self.store
+                .clear_graph(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(g)))
+        });
         self.note_write(WriteDelta::Other);
         cleared?;
-        derived?;
+        Ok(derived?)
+    }
+
+    fn clear_index_locked(&self) -> Result<(), Error> {
+        let mut tx = self.store.start_transaction()?;
+        ScopeIndex::clear_tx(&self.store, &mut tx)?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// [`Self::clear`] up to the write it records, with the index not yet emptied: a clear
+    /// paused there. [`Self::finish_clear`] ends it.
+    #[cfg(test)]
+    pub(crate) fn begin_clear_for_test(&self) -> Result<(), Error> {
+        let _writer = self.writer.lock().unwrap();
+        self.clear_links_locked()
+    }
+
+    /// The rest of a clear [`Self::begin_clear_for_test`] began.
+    #[cfg(test)]
+    pub(crate) fn finish_clear(&self) -> Result<(), Error> {
+        let _writer = self.writer.lock().unwrap();
+        self.clear_index_locked()
     }
 
     /// Flush pending writes to disk.
@@ -3835,7 +4009,10 @@ impl SparqlStore {
         if stats.imported > 0 {
             // The load wrote no diff: the generation moves here, under the writer lock, so a
             // reader keyed on it (the auto-processor's transcript rows) reads the new links.
+            // It also wrote no type triple and no index entry: derive them all again.
+            let rebuilt = self.set_type_rules_locked((*self.type_rules()).clone());
             self.note_write(WriteDelta::Other);
+            rebuilt?;
         }
         Ok(stats)
     }
@@ -4058,7 +4235,10 @@ impl SparqlStore {
             write_link_quads_proof(&mut tx, link, status, true, false)?;
         }
         tx.commit()?;
+        // The removed links may have been evidence of a class: derive the classes again.
+        let rebuilt = self.set_type_rules_locked((*self.type_rules()).clone());
         self.note_write(WriteDelta::Other);
+        rebuilt?;
         Ok(metadata_links.len())
     }
 
@@ -4112,7 +4292,7 @@ impl SparqlStore {
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
         let mut tx = self.store.start_transaction()?;
         write_link_quads(&mut tx, link, link.status.as_ref().unwrap(), true)?;
-        tx.commit()?;
+        self.commit_refreshed(tx, link_keys(std::slice::from_ref(link)))?;
         self.note_write(WriteDelta::Other);
         Ok(())
     }
@@ -8716,6 +8896,28 @@ mod tests {
         let now = svc.write_generation();
         assert_eq!(svc.import_links_file(empty.path()).unwrap().imported, 0);
         assert_eq!(svc.write_generation(), now);
+    }
+
+    /// An import writes no diff: the type index and the ordered member index are derived
+    /// again after the load.
+    #[test]
+    fn an_import_puts_its_members_in_the_index() {
+        use crate::perspectives::scope_index::test_support::{
+            flag_link, message_rules, TestClass, MESSAGE, T0,
+        };
+        let signer = TestSigner::generate();
+        // A signer no log lists, so the import judges the link as counting.
+        crate::identity::cache::global_key_map().note_no_log(&signer.multikey());
+        let svc = new_service();
+        svc.set_type_rules(message_rules()).unwrap();
+        let file = export_file(vec![(
+            flag_link(&signer, "ad4m://m", T0),
+            LinkStatus::Shared,
+        )
+            .into()]);
+        assert_eq!(svc.import_links_file(file.path()).unwrap().imported, 1);
+        let members = TestClass::all(MESSAGE).class_scope();
+        assert_eq!(svc.scope_reader().count(&members).unwrap(), 1);
     }
 
     /// A fact a stored tombstone ends, twice in the file, refuses the file as a

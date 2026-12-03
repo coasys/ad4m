@@ -21,8 +21,9 @@
 
 use super::{
     annotation_values, current, fact_text, is_link_metadata, status_str, type_index, ONT_AUTHOR,
-    ONT_PROOF_VALID, ONT_STATUS, RDF_REIFIES,
+    ONT_PROOF_VALID, ONT_STATUS, ONT_TIMESTAMP, RDF_REIFIES,
 };
+use crate::perspectives::scope_index::links;
 use crate::types::LinkStatus;
 use anyhow::Error;
 use oxigraph::model::*;
@@ -142,6 +143,7 @@ pub(super) fn place(tx: &mut Transaction<'_>, triple: &Triple) -> Result<(), Err
             continue;
         };
         let target = graph_of(tx, reifier)?;
+        index_reifier(tx, triple, reifier, Some(target))?;
         best = Some(best.map_or(target, |b| b.min(target)));
         // The facts of the reifier move with it. A link whose source is this reifier is a
         // link of its own: its predicate is not link metadata.
@@ -174,6 +176,50 @@ pub(super) fn place(tx: &mut Transaction<'_>, triple: &Triple) -> Result<(), Err
         } else {
             tx.remove(direct);
         }
+    }
+    Ok(())
+}
+
+/// Put `reifier`, of the link triple `triple`, in the link scope of the graph it is in
+/// ([`links`]). `None`: the reifier goes, so it has no entry. Call it while `tx` holds the
+/// time of the reifier.
+pub(super) fn index_reifier(
+    tx: &mut Transaction<'_>,
+    triple: &Triple,
+    reifier: &NamedNode,
+    graph: Option<LinkGraph>,
+) -> Result<(), Error> {
+    let NamedOrBlankNode::NamedNode(source) = &triple.subject else {
+        return Ok(());
+    };
+    let local = match graph {
+        Some(LinkGraph::Shared) => Some(false),
+        Some(LinkGraph::Local) => Some(true),
+        Some(LinkGraph::Unadmitted) | None => None,
+    };
+    for timestamp in annotation_values(tx, reifier, ONT_TIMESTAMP)? {
+        links::set(
+            tx,
+            source.as_str(),
+            triple.predicate.as_str(),
+            reifier.as_str(),
+            &timestamp,
+            local,
+        )?;
+    }
+    Ok(())
+}
+
+/// [`index_reifier`] for every reifier `tx` holds: the build of the link scopes.
+pub(super) fn index_all_reifiers(tx: &mut Transaction<'_>) -> Result<(), Error> {
+    let reifies = NamedNodeRef::new_unchecked(RDF_REIFIES);
+    for quad in tx_link_quads(tx, None, Some(reifies), None)? {
+        let (NamedOrBlankNode::NamedNode(reifier), Term::Triple(triple)) =
+            (&quad.subject, &quad.object)
+        else {
+            continue;
+        };
+        index_reifier(tx, triple, reifier, LinkGraph::from_graph(&quad.graph_name))?;
     }
     Ok(())
 }

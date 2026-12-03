@@ -10,6 +10,12 @@
 //! per-class pipeline and the polymorphic-include policy rather than a second
 //! copy of either:
 //!
+//! A page in creation-time order of an abstract class takes its ids from the
+//! scope index ([`super::index_path::union_index_page`]). Then these steps read
+//! those records only. A page with `where` takes candidates from the index in
+//! the same way ([`super::index_path::filtered_read`]). All other queries read
+//! each member of the union:
+//!
 //! ```text
 //!  classes ──▶ 1. per class: select_ids (scope + where, no paging): each id
 //!                      │      and its sort value, nothing hydrated; a class
@@ -56,6 +62,7 @@
 //!   by target class IRI), as polymorphic members do.
 
 use super::filtering::{compare_values, extract_sort_value};
+use super::index_path::{filtered_read, union_index_page};
 use super::projection::resolve_projections;
 use super::query::{execute_model_query_inner, select_ids, walk_order, with_walk};
 use super::relations::{choose, SUBJECT_CLASSES_KEY, SUBJECT_CLASS_KEY};
@@ -412,6 +419,11 @@ pub async fn execute_union_query(
 /// instead of its shape: a query over an abstract class (#1435), whose rows
 /// carry the abstract class's names. Records an `include` reaches are read
 /// through `resolver`, as their own class.
+///
+/// A page in creation-time order takes its ids from the scope index when the
+/// index holds these classes as one abstract class
+/// ([`super::index_path::union_index_page`]); then [`read_union`] reads those
+/// records only.
 pub async fn execute_union_query_with_views(
     stop: &EvalStop,
     store: &SparqlStore,
@@ -421,6 +433,64 @@ pub async fn execute_union_query_with_views(
     views: &HashMap<String, Arc<ModelShape>>,
 ) -> Result<ModelQueryResult, Error> {
     refuse_unanswerable(classes, query)?;
+    let shapes = classes
+        .iter()
+        .map(|class| match views.get(class) {
+            Some(view) => Ok(view.clone()),
+            None => resolver.get_shape(class),
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let Some(page) = union_index_page(stop, store, &shapes, query)? else {
+        // A query with `where` can take its candidates from the index.
+        let filtered = filtered_read(
+            query,
+            |unfiltered| union_index_page(stop, store, &shapes, unfiltered),
+            |restricted| async move {
+                read_union(stop, store, classes, &restricted, resolver, views).await
+            },
+        )
+        .await?;
+        return match filtered {
+            Some(result) => Ok(result),
+            None => read_union(stop, store, classes, query, resolver, views).await,
+        };
+    };
+    let total_count = page.total.filter(|_| query.count == Some(true));
+    if page.ids.is_empty() {
+        return Ok(ModelQueryResult {
+            instances: vec![],
+            total_count,
+            next_cursor: None,
+        });
+    }
+    // The scope answered the parent, and the ids are the page.
+    let page_query = ModelQueryInput {
+        parent: None,
+        where_clause: Some(BTreeMap::from([(
+            "id".to_string(),
+            WhereCondition::StringArray(page.ids),
+        )])),
+        limit: None,
+        offset: None,
+        count: None,
+        ..query.clone()
+    };
+    let result = read_union(stop, store, classes, &page_query, resolver, views).await?;
+    Ok(ModelQueryResult {
+        total_count,
+        ..result
+    })
+}
+
+/// The union read from SPARQL: every member in scope, then the page.
+async fn read_union(
+    stop: &EvalStop,
+    store: &SparqlStore,
+    classes: &[String],
+    query: &ModelQueryInput,
+    resolver: &dyn ShapeResolver,
+    views: &HashMap<String, Arc<ModelShape>>,
+) -> Result<ModelQueryResult, Error> {
     // The walk and the classification read the dataset of this query's guard.
     let store = &store.viewing(LinkGuard::of(query).view());
     let type_graph = LinkGuard::of(query).type_graph();

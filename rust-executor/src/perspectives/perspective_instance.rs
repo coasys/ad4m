@@ -29,6 +29,7 @@ use crate::prolog_service::{
 use crate::prolog_service::{PrologMode, PROLOG_MODE};
 use crate::pubsub::get_global_pubsub;
 use crate::runtime_service::notification_access::notifications_to_fire;
+use crate::types::prefixes;
 use crate::types::*;
 use crate::types::{
     DecoratedPerspectiveDiff, LinkMutations, LinkQuery, LinkStatus, OnlineAgent,
@@ -120,6 +121,10 @@ mod abstract_tests;
 #[cfg(test)]
 #[path = "perspective_instance_join_tests.rs"]
 mod join_tests;
+
+#[cfg(test)]
+#[path = "perspective_instance_prefix_tests.rs"]
+mod prefix_tests;
 
 #[cfg(test)]
 #[path = "perspective_instance_broadcast_diag_tests.rs"]
@@ -2065,6 +2070,7 @@ impl PerspectiveInstance {
         if let Some(agent_did) = context.managed_did() {
             crate::billing::check_compute_credits(agent_did)?;
         }
+        let link = prefixes::expand_link(link);
         link.validate()?;
         let link_expr: LinkExpression = create_signed_link(link.normalize(), context)?.into();
         let result = self
@@ -2331,6 +2337,7 @@ impl PerspectiveInstance {
         if let Some(agent_did) = context.managed_did() {
             crate::billing::check_compute_credits(agent_did)?;
         }
+        let links: Vec<Link> = links.into_iter().map(prefixes::expand_link).collect();
         for link in &links {
             link.validate()?;
         }
@@ -2430,7 +2437,11 @@ impl PerspectiveInstance {
                 crate::billing::check_compute_credits(agent_did)?;
             }
         }
-        let addition_links: Vec<Link> = mutations.additions.into_iter().map(Link::from).collect();
+        let addition_links: Vec<Link> = mutations
+            .additions
+            .into_iter()
+            .map(|input| prefixes::expand_link(Link::from(input)))
+            .collect();
         for link in &addition_links {
             link.validate()?;
         }
@@ -2597,6 +2608,7 @@ impl PerspectiveInstance {
         // The old link is a removal.
         refuse_monotonic_removal(&link, &link_status)?;
 
+        let new_link = prefixes::expand_link(new_link);
         check_consensus_rule_links([&new_link])?;
         let new_link_expression =
             LinkExpression::from(create_signed_link(new_link.normalize(), context)?);
@@ -2912,6 +2924,12 @@ impl PerspectiveInstance {
     ) -> Result<Vec<DecoratedLinkExpression>, AnyError> {
         let mut reverse = false;
         let mut query = q.clone();
+        // A query names links by the same short forms as a write.
+        for term in [&mut query.source, &mut query.predicate, &mut query.target] {
+            if let Some(term) = term {
+                *term = prefixes::expand(term).into_owned();
+            }
+        }
 
         if let Some(until_date) = query.until_date.as_ref() {
             if let Some(from_date) = query.from_date.as_ref() {
