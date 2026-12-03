@@ -1,11 +1,13 @@
-// The `ad4m:host` module a local language bundle links against in the web
-// executor. `tests/web-executor/server-link-bundle.mjs` resolves `ad4m:host`
-// to this file at bundle time and defines `__AD4M_HOST_KEY__` as the
-// bundle's per-language host key, so every language the page loads gets its
-// own host (`local-language.ts` registers it under the key before the bundle
-// imports). A bundle never sees another language's host. This file is a
-// bundle input only: imported directly it throws, `__AD4M_HOST_KEY__` being
-// defined nowhere.
+// The `ad4m:host` module a language bundle links against in the web
+// executor. Two ways in, one module each: a page-built bundle resolves
+// `ad4m:host` to this file at bundle time and defines `__AD4M_HOST_KEY__`
+// as its host key (`tests/web-executor/server-link-bundle.mjs`); a bundle
+// fetched for install-by-address keeps `ad4m:host` as a bare specifier,
+// which the install loader rewrites to this file's URL with the language's
+// address in `?key=` — the query makes every address's shim its own module
+// (`local-language.ts` registers the host under the key before the bundle
+// imports). A bundle never sees another language's host. Imported with
+// neither a define nor a key it throws.
 //
 // What delegates to the Wasm core's exports (`web-executor/src/lib.rs`,
 // `rust_executor::web::languages`) is the part of `ad4m:host` the bundle's
@@ -15,9 +17,12 @@
 // The names are all of `ad4m-ldk/js/src/imports.ts`'s re-exports: a bundle
 // links at build time, and a name absent here fails the build, not the call.
 
-// The bundle builder's `define` rewrites this identifier into the host key's
-// string literal (esbuild replaces identifiers, not string contents).
-const HOST_KEY = __AD4M_HOST_KEY__
+// The bundle builder's `define` rewrites this identifier into the host
+// key's string literal (esbuild replaces identifiers, not string
+// contents); a fetched bundle's shim reads its key out of its own URL.
+const HOST_KEY = typeof __AD4M_HOST_KEY__ !== 'undefined'
+    ? __AD4M_HOST_KEY__
+    : new URL(import.meta.url).searchParams.get('key')
 
 const hosts = () => (globalThis.__ad4mHosts ??= new Map())
 
@@ -39,7 +44,7 @@ export const agentSigningKeyId = () => host().agentSigningKeyId()
 export const agentSign = notAvailable('agentSign (raw-payload signing)')
 export const agentSignStringHex = (payload) => host().agentSignStringHex(payload)
 export const agentOpenSealed = (sealed) => host().agentOpenSealed(sealed)
-export const agentCreateSignedExpression = notAvailable('agentCreateSignedExpression')
+export const agentCreateSignedExpression = (data) => host().agentCreateSignedExpression(data)
 export const agentGetAllLocalUserDids = notAvailable('agentGetAllLocalUserDids (managed agents)')
 export const agentCreateSignedExpressionForUser = notAvailable('agentCreateSignedExpressionForUser (managed agents)')
 export const agentDidForUser = notAvailable('agentDidForUser (managed agents)')
@@ -74,6 +79,8 @@ export const storagePut = (key, value) => host().storagePut(key, value)
 export const storageDelete = (key) => host().storageDelete(key)
 export const storageListKeys = (prefix) => host().storageListKeys(prefix)
 
-// Storage File I/O (spec 7.6): the optional extension is not installed.
-export const readStorageFile = notAvailable('the Storage File I/O extension')
-export const writeStorageFile = notAvailable('the Storage File I/O extension')
+// Storage File I/O (spec 7.6): shared-file stores read and write through
+// the host's backend (Node's fs under the test harness; no backend on a
+// host that does not provide one — `host()` throws the same way).
+export const readStorageFile = (path) => host().readStorageFile(path)
+export const writeStorageFile = (path, data) => host().writeStorageFile(path, data)

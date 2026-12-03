@@ -18,6 +18,14 @@ pub mod perspective_instances_ws;
 pub mod perspectives_ws;
 pub mod ws_handler;
 
+// `language.*` gets only the install-by-address read (`language.get`); the
+// native file's other methods have no web path this slice.
+#[path = "languages_ws_wasm.rs"]
+pub mod languages_ws;
+// `neighbourhood.*` is the native file: join, publish and the telepresence
+// handlers all run on the channel-backed languages.
+pub mod neighbourhoods_ws;
+
 /// Handler modules outside ring 2: each registers no method on wasm32.
 macro_rules! no_handlers {
     ($($module:ident),* $(,)?) => {
@@ -36,8 +44,6 @@ no_handlers!(
     config_ws,
     expressions_ws,
     hosting_ws,
-    languages_ws,
-    neighbourhoods_ws,
     runtime_ws,
     sfu_ws,
     users_ws,

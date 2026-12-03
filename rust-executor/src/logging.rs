@@ -52,10 +52,10 @@ impl LogLevel {
 /// Times one step: logs `timing: <label> <ms>ms` at info when dropped, also
 /// when the step returns early with an error. `drop(span)` ends a step that
 /// is not the rest of its scope.
-pub struct Span(String, std::time::Instant);
+pub struct Span(String, crate::rt::time::Instant);
 
 pub fn span(label: impl Into<String>) -> Span {
-    Span(label.into(), std::time::Instant::now())
+    Span(label.into(), crate::rt::time::Instant::now())
 }
 
 impl Drop for Span {

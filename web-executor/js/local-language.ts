@@ -55,18 +55,40 @@ const spentKeys = new Set<string>()
 // The `ad4m:host` implementation one loaded bundle delegates to. The agent,
 // hashing and emit functions are the synchronous Wasm exports; fetch goes to
 // the platform's; storage is an in-memory map per language (gone on unload,
-// as native's per-language KV is gone when the executor's store is).
-function makeHost(core: WebExecutorCore, address: string) {
+// as native's per-language KV is gone when the executor's store is). The
+// shared-store extension's file calls are synchronous in the host contract
+// (`host.d.ts`: `readStorageFile` answers a string, not a promise), so they
+// read and write real files only where a synchronous fs exists — Node's
+// builtin under the test harness; `process` absent on any other platform
+// throws the same not-available error, and the store language runs on its
+// KV mode when its settings name no `storagePath`.
+const nodeFs = (): typeof import('node:fs') => {
+    const fs = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } })
+        .process?.getBuiltinModule?.('node:fs') as typeof import('node:fs') | undefined
+    if (!fs) {
+        throw new Error(
+            '[ad4m:host] the Storage File I/O extension is not available in the web executor',
+        )
+    }
+    return fs
+}
+
+function makeHost(core: WebExecutorCore, address: string, settingsJson = '{}') {
     const storage = new Map<string, string>()
     return {
         agentDid: () => core.host_agent_did(),
         agentSigningKeyId: () => core.host_agent_signing_key_id(),
         agentSignStringHex: (payload: string) => core.host_agent_sign_string_hex(payload),
+        agentCreateSignedExpression: (data: unknown) =>
+            JSON.parse(core.host_agent_create_signed_expression(JSON.stringify(data))),
         agentOpenSealed: (sealed: unknown) =>
             core.host_agent_open_sealed(JSON.stringify(sealed)),
         hash: (data: string) => core.host_hash(data),
         languageAddress: () => address,
-        languageSettings: () => ({}),
+        languageSettings: () => settingsJson,
+        readStorageFile: (path: string) => nodeFs().readFileSync(path, 'utf8'),
+        writeStorageFile: (path: string, data: string) =>
+            void nodeFs().writeFileSync(path, data),
         async httpFetch(
             url: string,
             method: string,
@@ -146,6 +168,58 @@ export async function loadLocalLanguage(
         return { address: spec.address, unload }
     } catch (error) {
         hosts().delete(key)
+        throw error
+    }
+}
+
+// The `ad4m:host` specifier a fetched bundle asks for. Kept bare by the
+// install path's bundles, so it is the one marker the rewrite looks for.
+const HOST_SPECIFIER = /(['"`])ad4m:host\1/g
+
+/**
+ * Loads a bundle the install path fetched and verified. The core calls this
+ * through `register_language_loader` only after the address's hash — and, for
+ * a user-named address, the meta's proof and author — checked, so what runs
+ * here is already trusted to be the language `address` names. The bundle
+ * imports `ad4m:host` as a bare specifier; the rewrite points it at
+ * `ad4m-host-shim.mjs?key=<address>` — the query keys the host lookup and
+ * makes each address's shim its own cached module. `settingsJson` is the
+ * install meta's settings, `"{}"` when it names none.
+ */
+export async function loadFetchedLanguage(
+    core: WebExecutorCore,
+    languageHost: LanguageHost,
+    address: string,
+    source: string,
+    settingsJson: string,
+): Promise<void> {
+    if (hosts().has(address)) {
+        throw new Error(`a language is already loaded under "${address}"`)
+    }
+    if (spentKeys.has(address)) {
+        throw new Error(
+            `a language under "${address}" was loaded once in this Worker; ` +
+                `a reload would reuse its cached module — reload the Worker instead`,
+        )
+    }
+    const shimUrl = new URL('./ad4m-host-shim.mjs', import.meta.url)
+    shimUrl.searchParams.set('key', address)
+    const rewritten = source.replace(HOST_SPECIFIER, JSON.stringify(shimUrl.href))
+    hosts().set(address, makeHost(core, address, settingsJson))
+    try {
+        const module = (await import(
+            `data:text/javascript;charset=utf-8,${encodeURIComponent(rewritten)}`
+        )) as LanguageModule & HostedLanguage
+        spentKeys.add(address)
+        languageHost.register(address, module)
+        try {
+            await module.init?.()
+        } catch (error) {
+            languageHost.unregister(address)
+            throw error
+        }
+    } catch (error) {
+        hosts().delete(address)
         throw error
     }
 }

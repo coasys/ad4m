@@ -10,7 +10,7 @@
 
 import { closeReason, CLOSE_DEAD, type FromWorker, type ToWorker } from './protocol.ts'
 import { createLanguageHost, testLanguageFixture, TEST_FIXTURE_LANGUAGE } from './language-host.ts'
-import { localLanguageCalls } from './local-language.ts'
+import { localLanguageCalls, loadFetchedLanguage } from './local-language.ts'
 
 /** The wasm-bindgen exports of the `web-executor` crate this file uses. */
 export interface WebExecutorCore {
@@ -21,12 +21,16 @@ export interface WebExecutorCore {
   register_language_host(
     call: (language: string, exportName: string, argsJson: string) => Promise<string>,
   ): void
-  registerLanguage(address: string, exports: string[]): void
+  register_language_loader(
+    call: (address: string, source: string, settingsJson: string) => Promise<unknown>,
+  ): void
+  registerLanguage(address: string, exports: string[], name?: string): void
   isLanguageRegistered(address: string): boolean
   unregisterLanguage(address: string): void
   host_agent_did(): string
   host_agent_signing_key_id(): string
   host_agent_sign_string_hex(payload: string): string
+  host_agent_create_signed_expression(dataJson: string): string
   host_agent_open_sealed(sealedJson: string): string
   host_hash(data: string): string
   language_emit_perspective_diff(language: string, diffJson: string): void
@@ -149,6 +153,12 @@ export function serveCore(core: WebExecutorCore, port: Port): ServedCore {
         const languageHost = createLanguageHost(core)
         core.register_language_host((language, exportName, argsJson) =>
           languageHost.call(language, exportName, argsJson),
+        )
+        // The install loader: the core calls it for a bundle that already
+        // verified (hash, and for a user-named address the meta's proof and
+        // author). local-language.ts imports it beside the host.
+        core.register_language_loader((address, source, settingsJson) =>
+          loadFetchedLanguage(core, languageHost, address, source, settingsJson),
         )
         // The worker ops the page calls (`localLanguage.load`, `linkLanguage.attach`):
         // local-language.ts answers them through the language host and the core.
