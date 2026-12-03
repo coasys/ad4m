@@ -381,6 +381,7 @@ describe("Link scale: the server link language over a growing room", function ()
         const smallCalls: { start: number; ms: number }[] = [];
         let stopCalls = false;
         let lastCallError = "none";
+        let bound: NodeJS.Timeout | undefined;
         // A small language call, again and again, until Bob holds every link: its time is the
         // whole call (RPC, the language's queue behind the render, GET /peers). Each is a GET
         // /peers on Bob's token, so they start SMALL_CALL_SPACING_MS apart: back to back they use
@@ -414,12 +415,16 @@ describe("Link scale: the server link language over a growing room", function ()
           stopCalls = true;
           await Promise.race([
             calls,
-            sleep(timeoutMs).then(() => {
-              throw new Error(`the small call in flight when Bob held every link did not answer in ${timeoutMs} ms`);
+            new Promise<never>((_, reject) => {
+              bound = setTimeout(
+                () => reject(new Error(`the small call in flight when Bob held every link did not answer in ${timeoutMs} ms`)),
+                timeoutMs,
+              );
             }),
           ]);
         } finally {
           stopCalls = true;
+          clearTimeout(bound);
         }
         expect(key.at, "Bob holds the room key").to.not.equal(null);
         put("join.key_ms", key.at! - joinStart, "ms");
