@@ -14,8 +14,8 @@
  *               link, and to his holding all N; meanwhile Bob makes a small language call again
  *               and again (`otherAgents`), and its end-to-end time is `small_call_latency_ms`
  *               (calls started before a count that still found links missing; left out when
- *               there is none). A call that fails or does not answer in time after Bob holds
- *               all N fails the case.
+ *               there is none). A call that does not answer in time, or that fails after Bob
+ *               holds all N, fails the case.
  *   3 commits   20 one-link commits, Alice and Bob in turn: time until the other side sees each.
  *   4 catch-up  Bob stops; Alice commits N/4 links and the server holds them; Bob starts again.
  *               Time from his executor ready to his holding every link.
@@ -417,17 +417,19 @@ describe("Link scale: the server link language over a growing room", function ()
           while (!stopCalls) {
             const t0 = now();
             let bound: NodeJS.Timeout | undefined;
+            const late = new Error(`a small call did not answer in ${timeoutMs} ms`);
             try {
               await Promise.race([
                 neighbourhood.otherAgents(),
                 new Promise<never>((_, reject) => {
-                  bound = setTimeout(() => reject(new Error(`a small call did not answer in ${timeoutMs} ms`)), timeoutMs);
+                  bound = setTimeout(() => reject(late), timeoutMs);
                 }),
               ]);
               smallCalls.push({ start: t0, ms: now() - t0 });
             } catch (err) {
-              // Once Bob holds every link the language is installed: a failed call fails the case.
-              if (!Number.isNaN(allSeen)) throw err;
+              // A call past its bound always fails the case. Once Bob holds every link the
+              // language is installed, so any failed call does.
+              if (err === late || !Number.isNaN(allSeen)) throw err;
               // Before, the link language may not be installed yet.
               lastCallError = String(err);
             } finally {
