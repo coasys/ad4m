@@ -862,7 +862,7 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
 describe("Identity: the device inbox, a ticket in the pre-join inbox and a master key for the custody service", function () {
     this.timeout(600_000);
     const CREDENTIAL = "desktop-admin-credential";
-    const CUSTODY = "custody-service-credential";
+    const CUSTODY = "custody-service-credential-0123456789";
 
     let store: IdentityStore;
     let holder: Holder;
@@ -1207,7 +1207,7 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
 describe("Identity: a bot acts for its owner in the spaces of its grant, gives its reasons, and stops when revoked", function () {
     this.timeout(600_000);
     const CREDENTIAL = "bots-admin-credential";
-    const CUSTODY = "bots-custody-credential";
+    const CUSTODY = "bots-custody-service-credential-0123456789";
     const DIFF_SYNC = () => fs.readFileSync(path.join(__dirname, "..", "scripts", "perspective-diff-sync-hash"), "utf8").trim();
 
     let store: IdentityStore;

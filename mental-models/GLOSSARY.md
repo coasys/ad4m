@@ -298,7 +298,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **User token** (`generate_user_jwt`): A JWT that the executor issues at a password or email-code login, with the DID of a managed agent as its `sub`. Its grant holds the default user capabilities. Example: "`user.login` returns the user token." [Managed agents](agents/executor/managed-agents.md) — not: user JWT, login JWT
 
-**Vault** (`Vault`): The place where a holder keeps its master keys, its retry list of master-key sends and the highest private record version that it read. For each person identity it keeps at most one kept key and one staged key, a vault id and custody notes. Example: "The device stores the master key in its vault." [Master key](agents/identity/person-identity/master-key/README.md)
+**Vault** (`Vault`): The place where a holder keeps its master keys, its retry list of master-key sends, the highest private record version that it read and the highest log head at which it used a master key. For each person identity it keeps at most one kept key and one staged key, a vault id and custody notes. Example: "The device stores the master key in its vault." [Master key](agents/identity/person-identity/master-key/README.md)
 
 **Vault id** (`VaultId`, `Vault::vault_id`): The random value that names one physical vault for one person identity. A private record entry that holds the master key names it, so copies are counted by vault. Example: "Two apps on one vault have the same vault id." [Copies](agents/identity/person-identity/master-key/copies.md)
 

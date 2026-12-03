@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_ad4m-executor");
 const ADMIN: &str = "run-contract-admin-credential";
-const CUSTODY: &str = "run-contract-custody-credential";
+const CUSTODY: &str = "run-contract-custody-credential-0123456789";
 /// How long an executor may take to answer `/health`.
 const READY: Duration = Duration::from_secs(120);
 /// How long a stop, or a refused start, may take to exit.
@@ -765,13 +765,19 @@ fn the_custody_credential_in_the_environment_is_refused_with_78() {
 }
 
 /// Every first line that is not a custody credential of its own is refused with 78: stdin closed
-/// at start, stdin closed before a line, an empty line, a whitespace line, the admin credential.
+/// at start, stdin closed before a line, an empty line, a whitespace line, the admin credential,
+/// a line too short to be a random secret.
 #[test]
 fn a_custody_channel_without_a_good_first_line_is_refused_with_78() {
     let _serial = serial();
     let folder = DataFolder::new();
     let admin_line = format!("{ADMIN}\n");
-    let cases: [(&str, Option<&[u8]>, &str); 5] = [
+    let cases: [(&str, Option<&[u8]>, &str); 6] = [
+        (
+            "short-line.log",
+            Some(b"short-credential\n"),
+            "shorter than 32 bytes",
+        ),
         ("closed.log", None, "first line of stdin"),
         ("no-newline-eof.log", Some(b""), "first line of stdin"),
         ("empty-line.log", Some(b"\n"), "first line of stdin"),

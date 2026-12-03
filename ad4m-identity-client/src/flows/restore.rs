@@ -14,7 +14,9 @@
 //!    devices still valid at the head (a device already unlinked ended earlier), so the log
 //!    itself shows them ended at the rotation and never sent *n*+1
 //!    ([`super::rotate`], with its rebuild after a `409`); the vault stages *n*+1 before the
-//!    publish (a vault that refuses leaves nothing public) and promotes it after. Then an
+//!    publish (a vault that refuses leaves nothing public) and promotes it after. A new device
+//!    has no memory of the log, so a log read that ends before a master the key index lists is
+//!    refused unsigned ([`ClientError::LogBehind`]; `finish` may be called again). Then an
 //!    explicit `revoke` of all the ticked devices, signed by *n*+1, with the person's `since`
 //!    (ms; the time from which a lost device is no longer trusted). Rotating first recovers an
 //!    identity a rival event froze (the store then accepts only a `rotate`); the lock-out is a
@@ -344,6 +346,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             if !lock.revoke.key_ids.is_empty() {
                 head = publish_pending(
                     self.executor,
+                    self.vault,
                     &self.did,
                     &self.seed,
                     &lock.revoke,

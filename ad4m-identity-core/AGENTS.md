@@ -55,7 +55,8 @@ request box), is informative.
   of a pre-join address.
 - **A message dies by its kind.** `check_payload` refuses a payload whose `sentAt` plus
   `InboxBody::ttl_s` is before `now` (`InboxError::Expired`); a sender writes it to the store
-  with the same `ttl`.
+  with the same `ttl`. One signed past the head of the receiver's log is `InboxError::Behind`:
+  not judged yet, so a receiver keeps it and reads the log again.
 - **A record is wrapped to `record::readers`**: every device key valid at the head without the
   bot mark, plus `"recovery"` exactly when `recoveryKey` is set; a fresh record key and nonce
   every version. The store checks the set with `record::check_sealed`.

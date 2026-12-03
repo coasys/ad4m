@@ -140,8 +140,9 @@ pub(crate) struct Taken {
 /// The oldest current master key among `messages` (the joined inbox of device `me`, a signing
 /// multikey, of `chain`'s identity), opened with `enc` and checked by `check_payload` at `now`.
 /// Each message that does not open (`Sealed`), is stale, or fails the check goes into `drop`.
-/// `Unavailable` stops the search: the messages stay. An offer ticket stays too: it is not a
-/// master key, and the device claims it elsewhere.
+/// One signed past the head of `chain` ([`InboxError::Behind`]) stays: this log copy is behind,
+/// and a later read judges it. `Unavailable` stops the search: the messages stay. An offer
+/// ticket stays too: it is not a master key, and the device claims it elsewhere.
 pub(crate) fn take_from(
     enc: &dyn EncKey,
     messages: &[SealedInboxMessage],
@@ -185,7 +186,7 @@ pub(crate) fn take_from(
                     None => drop.push(message.id.clone()),
                 }
             }
-            Ok(Accept::ClaimOffer(_)) => {}
+            Ok(Accept::ClaimOffer(_)) | Err(InboxError::Behind(_)) => {}
             Ok(Accept::Stale) | Err(_) => {
                 drop.push(message.id.clone());
             }
