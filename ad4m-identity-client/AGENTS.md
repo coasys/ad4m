@@ -166,6 +166,10 @@ master key for the person.
   read answers it, a rotation pushes nothing from it, and no write goes over it. A writer that
   put it there stops this app until a `since` refuses that writer (a distrusted record is
   written over without its facts).
+- **The fact counter has an end.** `n` is signed in canonical JSON, so it stops at 2^53 − 1
+  (`record::next_fact_n`). A write whose next fact would pass it is
+  `RecordError::HolderFactExhausted`: the executor is asked to sign nothing, nothing is put and
+  the vault's marks do not move.
 - **Custody before the push.** A push is on the vault's retry list before the inbox write and
   forgotten once the store takes it, or refuses it for good (any 4xx but 429), or its device
   key leaves the log; it stays while the served log is refused (below the mark, or another branch); `retry_pushes` runs at each start and unlock.

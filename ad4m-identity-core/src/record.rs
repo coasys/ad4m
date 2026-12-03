@@ -438,6 +438,19 @@ impl HolderFact {
     }
 }
 
+/// The counter of the next holder fact of device `key_id`, one above `highest`, the highest `n`
+/// the signer knows of it. [`RecordError::HolderFactExhausted`] when that passes
+/// [`ad4m_hash_chain::MAX_SAFE_INTEGER`], the largest integer the signed bytes hold: a fact
+/// above it has none, so no reader counts it ([`own_fact`]).
+pub fn next_fact_n(key_id: &str, highest: u64) -> Result<u64, RecordError> {
+    highest
+        .checked_add(1)
+        .filter(|&n| n <= ad4m_hash_chain::MAX_SAFE_INTEGER)
+        .ok_or_else(|| RecordError::HolderFactExhausted {
+            key_id: key_id.to_string(),
+        })
+}
+
 /// The fact in the `entry` of device `key_id` that this device signed: it names this identity
 /// and this key id, and its signature is that of the device key, valid at `chain`'s head and
 /// without the bot mark. A fact another key signed, or none, is no word of the device.
@@ -584,6 +597,11 @@ pub enum RecordError {
     /// An entry carries a verified holder fact its device has since replaced.
     #[error("the holder fact {n} of {key_id} is older than fact {min}, which was already seen")]
     StaleHolderFact { key_id: KeyId, n: u64, min: u64 },
+    /// A device's facts reached the highest counter ([`next_fact_n`]): none can follow.
+    #[error(
+        "the holder fact counter of {key_id} is at its highest value: no later fact can be signed"
+    )]
+    HolderFactExhausted { key_id: KeyId },
     #[error("the record's signature does not verify")]
     Signature,
     #[error("the recovery key is not attested by the current master: {0}")]
@@ -612,6 +630,7 @@ impl RecordError {
             RecordError::Backdated { .. } => "backdated",
             RecordError::StaleAttestation { .. } => "stale-attestation",
             RecordError::StaleHolderFact { .. } => "stale-holder-fact",
+            RecordError::HolderFactExhausted { .. } => "holder-fact-exhausted",
             RecordError::TooLarge { .. } => "too-large",
         }
     }

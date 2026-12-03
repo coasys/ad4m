@@ -105,7 +105,9 @@ request box), is informative.
   own device key signed, naming this identity and key id, that key valid at the head and without
   the bot mark, and `held_master` the index such a fact says the device keeps. `n` orders one
   device's facts: the signer takes it above the entry's fact and the writer's mark, and a reader
-  that saw it refuses a lower one (`Seen`, above).
+  that saw it refuses a lower one (`Seen`, above). `next_fact_n` is the one rule for the next
+  `n`: past `MAX_SAFE_INTEGER` it is `HolderFactExhausted`, and a fact with such an `n` has no
+  signing bytes, so it does not count.
 - An internally tagged unit variant ignores extra fields under `deny_unknown_fields`; a kind
   with no fields is an empty struct variant (`DeviceRequestBody::SendMaster {}`).
 - The executor and the store enable `build`, never `words`: no node can make the words. Only

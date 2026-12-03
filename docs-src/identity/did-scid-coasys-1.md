@@ -912,7 +912,9 @@ in the device's entry of the record version the write builds on and the writer's
 device. The executor signs it in. A reader that saw a fact refuses a record with an older one of
 the same device. A reader with no mark for a device has only the fact it reads. Two facts with the
 same `n` are not ordered. A writer can also drop a fact: the entry then counts as no copy and
-raises no mark.
+raises no mark. `n` is at most 2^53 − 1 (section 2): a fact with a larger one has no signing
+bytes, so it does not count and raises no mark. A writer whose next `n` would pass that bound
+asks for no signature and writes nothing.
 
 A pending revocation's `reason` is `left-host` or
 `account-deleted`. A device entry's `operator` is absent, `null` or a bare `did:scid`, never a

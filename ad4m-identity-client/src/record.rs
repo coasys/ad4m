@@ -59,9 +59,10 @@
 //! re-attests the recovery key with the new master.
 
 use ad4m_identity_core::record::{
-    attest_recovery_key, decrypt_record, open_record, own_fact, recovery_of, seal_record,
-    seal_unsigned, verify_receipt, DeviceEntry, DeviceKind, HoldsMaster, PendingRevocation,
-    PrivateRecord, RecordError, RecordReceipt, Recovery, SealedRecord, Seen, RECOVERY_ENTRY,
+    attest_recovery_key, decrypt_record, next_fact_n, open_record, own_fact, recovery_of,
+    seal_record, seal_unsigned, verify_receipt, DeviceEntry, DeviceKind, HoldsMaster,
+    PendingRevocation, PrivateRecord, RecordError, RecordReceipt, Recovery, SealedRecord, Seen,
+    RECOVERY_ENTRY,
 };
 use ad4m_identity_core::{KelChain, KeyId, Multikey, X25519Secret};
 use ad4m_ldk::identity::SignedRequest;
@@ -272,7 +273,8 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
 /// executor's device key about its own entry: `n` is one above the higher of the entry's fact
 /// and the vault's mark for this device, so a reader that saw an older fact takes this one and
 /// refuses the older ones from then on. [`ClientError::NotListed`] when `record` does not list
-/// the device.
+/// the device; [`RecordError::HolderFactExhausted`], before the executor is asked to sign, when
+/// no higher `n` exists.
 async fn sign_facts<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -292,9 +294,8 @@ async fn sign_facts<R: ExecutorRpc>(
         };
         let in_record = own_fact(chain, &key_id, entry).map_or(0, |fact| fact.n);
         let seen = vault.record_seen(chain.id())?;
-        let n = in_record
-            .max(seen.holder_facts.get(&key_id).copied().unwrap_or(0))
-            .saturating_add(1);
+        let highest = in_record.max(seen.holder_facts.get(&key_id).copied().unwrap_or(0));
+        let n = next_fact_n(&key_id, highest)?;
         if let Some(fact) = executor.sign_holder_fact(*kept, n).await? {
             entry.holder_fact = Some(fact);
         }
