@@ -1354,8 +1354,16 @@ fn build_link() -> Value {
             "scid": scid,
             "offerId": link_offer_id(),
             "deviceKey": mk(&dev(2)),
-            "input": String::from_utf8(match_input(&scid, &link_offer_id(), &mk(&dev(2)))).unwrap(),
-            "code": match_code(&scid, &link_offer_id(), &mk(&dev(2))),
+            "input": String::from_utf8(match_input(&scid, &link_offer_id(), &mk(&dev(2)), None)).unwrap(),
+            "code": match_code(&scid, &link_offer_id(), &mk(&dev(2)), None),
+        },
+        "matchDeviceString": {
+            "scid": scid,
+            "offerId": link_offer_id(),
+            "deviceKey": mk(&dev(2)),
+            "r": device_r(),
+            "input": String::from_utf8(match_input(&scid, &link_offer_id(), &mk(&dev(2)), Some(&device_r()))).unwrap(),
+            "code": match_code(&scid, &link_offer_id(), &mk(&dev(2)), Some(&device_r())),
         },
         "addClaimed": json(&add),
         "botOffer": bot_offer,
@@ -1403,10 +1411,23 @@ fn check_link(file: &Value) {
         m["deviceKey"].as_str().unwrap(),
     );
     assert_eq!(
-        match_input(scid, offer_id, key),
+        match_input(scid, offer_id, key, None),
         m["input"].as_str().unwrap().as_bytes()
     );
-    assert_eq!(match_code(scid, offer_id, key), m["code"].as_str().unwrap());
+    assert_eq!(
+        match_code(scid, offer_id, key, None),
+        m["code"].as_str().unwrap()
+    );
+    let m = &file["matchDeviceString"];
+    let r = m["r"].as_str().unwrap();
+    assert_eq!(
+        match_input(scid, offer_id, key, Some(r)),
+        m["input"].as_str().unwrap().as_bytes()
+    );
+    assert_eq!(
+        match_code(scid, offer_id, key, Some(r)),
+        m["code"].as_str().unwrap()
+    );
 
     for (offer_key, add_key) in [("signedOffer", "addClaimed"), ("botOffer", "botAddClaimed")] {
         let offer: SignedOffer = serde_json::from_value(file[offer_key].clone()).unwrap();
@@ -1636,6 +1657,7 @@ fn build_devices() -> Value {
     let sealed = seal(
         &x25519_multikey_of(&enc_secret(1)),
         &address,
+        None,
         &payload,
         &mut TestRng::new("inbox seal"),
     )
@@ -1680,7 +1702,7 @@ fn build_devices() -> Value {
         expires: LINK_NOW + REQUEST_TTL_S,
     };
     json!({
-        "description": "The device inbox, the private record and the request box. HPKE base mode (RFC 9180): DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD; sealed = base64url(enc || ciphertext). An inbox seal's info is \"coasys:inbox\" || 0x00 || address (\"pre:<a>\" or \"<scid>/<keyId>\"); a record key's is \"coasys:record\" || 0x00 || scid. The record's aad is JCS({scid, version, recoveryKey, keyHash}), keyHash the sha2-256 multihash of the record key; its recoveryKey carries recoveryAttestation {keyId, sig}, the current master m0 over signing_bytes(\"coasys:recovery-key\", {scid, recoveryKey, keyId}); its envelope is signed by d1 over signing_bytes(\"coasys:private-record\", {scid, version, wrapped, keyHash, recoveryKey, recoveryAttestation, nonce, ciphertext, signer}); the store's receipt for it is its head key over signing_bytes(\"coasys:record-receipt\", {scid, version, envelope, seq, time, store}), envelope the sha2-256 multihash of JCS(the signed envelope with scid and sig), seq the head and time the store's clock (seconds) when it accepted the write. A pre-join address is base58btc(sha256(hashInput)); a pre-join read is signed over signing_bytes(\"coasys:inbox-read\", the read without sig). The RNG is one byte stream: the blocks sha256(seed || u64be(i)), i from 0, joined end to end, with the named seed; a draw takes the next bytes where the last one stopped, not at a block start. Each HPKE seal draws 32 bytes that are the ikm of DeriveKeyPair (RFC 9180), and the ephemeral key is the pair that derives, not the draw itself. The inbox seal draws once. The record seal draws the 32-byte record key, then the 24-byte nonce, then 32 bytes for the wrap of each reader in the order of the wrapped keys sorted as strings: d1, d2, recovery. The X25519 secrets are sha256(\"enc secret d<n>\") and sha256(\"recovery secret\").",
+        "description": "The device inbox, the private record and the request box. HPKE base mode (RFC 9180): DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD; sealed = base64url(enc || ciphertext). An inbox seal's info is \"coasys:inbox\" || 0x00 || \"<scid>/<keyId>\" for a joined address, and \"coasys:inbox\" || 0x00 || \"pre:<a>\" || 0x00 || r for a pre-join address (r, the device string's secret, is never sent to the store); a record key's is \"coasys:record\" || 0x00 || scid. The record's aad is JCS({scid, version, recoveryKey, keyHash}), keyHash the sha2-256 multihash of the record key; its recoveryKey carries recoveryAttestation {keyId, sig}, the current master m0 over signing_bytes(\"coasys:recovery-key\", {scid, recoveryKey, keyId}); its envelope is signed by d1 over signing_bytes(\"coasys:private-record\", {scid, version, wrapped, keyHash, recoveryKey, recoveryAttestation, nonce, ciphertext, signer}); the store's receipt for it is its head key over signing_bytes(\"coasys:record-receipt\", {scid, version, envelope, seq, time, store}), envelope the sha2-256 multihash of JCS(the signed envelope with scid and sig), seq the head and time the store's clock (seconds) when it accepted the write. A pre-join address is base58btc(sha256(hashInput)); a pre-join read carries no r and is signed over signing_bytes(\"coasys:inbox-read\", the read without sig). The RNG is one byte stream: the blocks sha256(seed || u64be(i)), i from 0, joined end to end, with the named seed; a draw takes the next bytes where the last one stopped, not at a block start. Each HPKE seal draws 32 bytes that are the ikm of DeriveKeyPair (RFC 9180), and the ephemeral key is the pair that derives, not the draw itself. The inbox seal draws once. The record seal draws the 32-byte record key, then the 24-byte nonce, then 32 bytes for the wrap of each reader in the order of the wrapped keys sorted as strings: d1, d2, recovery. The X25519 secrets are sha256(\"enc secret d<n>\") and sha256(\"recovery secret\").",
         "log": log.json(),
         "now": LINK_NOW,
         "preAddress": {
@@ -1697,9 +1719,14 @@ fn build_devices() -> Value {
             "recipientSecret": hex(&enc_secret(1).to_bytes()),
             "to": x25519_multikey_of(&enc_secret(1)),
             "address": address.text(),
-            "info": hex(&seal_info(&address)),
+            "info": hex(&seal_info(&address, None).unwrap()),
             "rngSeed": "inbox seal",
             "sealed": sealed,
+        },
+        "preSeal": {
+            "address": InboxAddress::Pre(pre.clone()).text(),
+            "r": r,
+            "info": hex(&seal_info(&InboxAddress::Pre(pre.clone()), Some(&r)).unwrap()),
         },
         "preAuth": {
             "value": auth,
@@ -1777,16 +1804,37 @@ fn check_devices(file: &Value) {
         key_id: "d1".into(),
     };
     assert_eq!(address.text(), s["address"]);
-    assert_eq!(hex(&seal_info(&address)), s["info"]);
+    assert_eq!(hex(&seal_info(&address, None).unwrap()), s["info"]);
     let sealed = s["sealed"].as_str().unwrap();
-    assert_eq!(open(&secret, &address, sealed).unwrap(), payload);
+    assert_eq!(open(&secret, &address, None, sealed).unwrap(), payload);
     let mut rng = TestRng::new(s["rngSeed"].as_str().unwrap());
     assert_eq!(
-        seal(s["to"].as_str().unwrap(), &address, &payload, &mut rng).unwrap(),
+        seal(
+            s["to"].as_str().unwrap(),
+            &address,
+            None,
+            &payload,
+            &mut rng
+        )
+        .unwrap(),
         sealed
     );
 
+    let ps = &file["preSeal"];
+    let pre_at = InboxAddress::Pre(pre["address"].as_str().unwrap().to_string());
+    assert_eq!(pre_at.text(), ps["address"]);
+    let mut info = b"coasys:inbox\0".to_vec();
+    info.extend_from_slice(pre_at.text().as_bytes());
+    info.push(0);
+    info.extend_from_slice(ps["r"].as_str().unwrap().as_bytes());
+    assert_eq!(hex(&info), ps["info"]);
+    assert_eq!(
+        hex(&seal_info(&pre_at, Some(ps["r"].as_str().unwrap())).unwrap()),
+        ps["info"]
+    );
+
     let auth: PreInboxAuth = serde_json::from_value(file["preAuth"]["value"].clone()).unwrap();
+    assert!(file["preAuth"]["value"].get("r").is_none());
     assert_eq!(
         pre_auth_signing_bytes(&auth).unwrap(),
         file["preAuth"]["signingBytes"].as_str().unwrap().as_bytes()

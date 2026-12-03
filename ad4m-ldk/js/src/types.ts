@@ -355,10 +355,8 @@ export type InboxAddress = { pre: string } | { scid: string; keyId: string };
 export interface InboxBind {
     scid: string;
     offerId: string;
-    /** The device string's signing key, the offer's bound key. */
+    /** The device string's signing key, the offer's bound key. No `r`: it enters the seal, never the store. */
     sign: string;
-    /** The device string's `r`. */
-    r: string;
 }
 
 /** The body of an inbox write; only a pre-join write carries `bind`. */
@@ -394,10 +392,10 @@ export interface InboxMessage {
  * A pre-join read or acknowledgement (header `X-Coasys-Inbox`), signed by the device
  * string's key under `coasys:inbox-read` over every field but `sig`.
  */
+/** A pre-join read; it carries no `r`, and the store serves only the messages bound to `sign`. */
 export interface PreInboxAuth {
     address: string;
     sign: string;
-    r: string;
     /** did:key of the store the read is for, as a `SignedRequest`'s `store`: a store refuses a read for another (`403 store`). */
     store: string;
     method: string;

@@ -386,7 +386,7 @@ impl MasterSigner for KeySigner {
             secret: bs58::encode(secret.as_ref()).into_string().into(),
         };
         let payload = sign_payload(to.to_string(), body, sent_at, by, self)?;
-        seal(to_enc, address, &payload, &mut RandomRng(random))
+        seal(to_enc, address, None, &payload, &mut RandomRng(random))
     }
 }
 

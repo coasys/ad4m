@@ -91,6 +91,10 @@ pub struct LinkFlow<'a, R: ExecutorRpc> {
     signed: SignedOffer,
     offer_string: OfferString,
     _secret: Secret<[u8; 32]>,
+    /// The scanned device string's `r` ([`LinkFlow::scan`]): the match code covers it, so a
+    /// ticket sender without the QR code cannot grind the code the device shows. `None` on
+    /// the offer-string path.
+    device_r: Option<String>,
     /// `confirm` got past the add and ran the steps after it (the push, the record write).
     followed_up: Cell<bool>,
 }
@@ -159,6 +163,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
             signed,
             offer_string,
             _secret: secret,
+            device_r: None,
             followed_up: Cell::new(false),
         })
     }
@@ -189,7 +194,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
                 device.store
             )));
         }
-        let flow = Self::open(
+        let mut flow = Self::open(
             executor,
             vault,
             did,
@@ -200,6 +205,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
             random,
         )
         .await?;
+        flow.device_r = Some(device.r.clone());
         flow.put_ticket(device).await?;
         Ok(flow)
     }
@@ -215,7 +221,15 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
         let ticket = InboxBody::OfferTicket(Box::new(self.ticket()));
         let ttl = Some(ticket.ttl_s());
         let mut payload = sign_payload(device.sign.clone(), ticket, now, by.clone(), signer)?;
-        let sealed = seal(&device.enc, &address, &payload, &mut RandomRng(self.random));
+        // The seal covers the device string's `r`, which the holder has from the QR code and
+        // the store never sees: only a holder that scanned makes a ticket that opens.
+        let sealed = seal(
+            &device.enc,
+            &address,
+            Some(&device.r),
+            &payload,
+            &mut RandomRng(self.random),
+        );
         if let InboxBody::OfferTicket(ticket) = &mut payload.body {
             zeroize::Zeroize::zeroize(&mut ticket.s);
         }
@@ -223,7 +237,6 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
             scid: self.offer.scid.clone(),
             offer_id: self.offer.offer_id.clone(),
             sign: device.sign.clone(),
-            r: device.r.clone(),
         };
         let write = InboxWrite {
             sealed: sealed?,
@@ -330,10 +343,14 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
                     // and `canKeepMaster` too) before the master can sign it into the log.
                     link::verify_claim_view(&self.offer, &view)?;
                     return Ok(Claimed {
+                        // On the device-string path the code covers the scanned string's
+                        // `r`; on the offer-string path the device scanned this offer, so its
+                        // id was fixed before the device key was known, and `r` is `None`.
                         match_code: link::match_code(
                             &self.offer.scid,
                             &self.offer.offer_id,
                             &view.device_key,
+                            self.device_r.as_deref(),
                         ),
                         device_key: view.device_key.clone(),
                         hint: view.hint.clone(),

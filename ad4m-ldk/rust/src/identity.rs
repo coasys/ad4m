@@ -364,17 +364,17 @@ pub enum InboxAddress {
     Joined { scid: String, key_id: String },
 }
 
-/// The bound offer a pre-join write is for: only the holder that scanned the device string
-/// (it knows `r`) and holds the master key that opened the offer can write.
+/// The bound offer a pre-join write is for: only the holder of the master key that opened an
+/// offer bound to the device string's key writes. It carries no `r`: `r` is the secret the
+/// device string shares with the holder that scanned it, and it enters the seal, never the
+/// store.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InboxBind {
     pub scid: String,
     pub offer_id: String,
     /// The device string's signing key, the offer's bound key.
     pub sign: String,
-    /// The device string's `r`.
-    pub r: String,
 }
 
 /// `PUT /v1/inbox/pre/{address}` (with `bind`) and `PUT /v1/inbox/{scid}/{keyId}` (without).
@@ -431,12 +431,12 @@ pub struct InboxMessage {
 
 /// A pre-join read or acknowledgement: header `X-Coasys-Inbox` = base64url(JCS(PreInboxAuth)),
 /// signed by the device string's key under `coasys:inbox-read` over every field but `sig`.
+/// It carries no `r`; the store serves the reader only the messages bound to its `sign`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreInboxAuth {
     pub address: String,
     pub sign: String,
-    pub r: String,
     /// did:key of the store the read is for, as a [`SignedRequest`]'s `store`: a store refuses
     /// a read for another (`403 store`).
     pub store: String,
