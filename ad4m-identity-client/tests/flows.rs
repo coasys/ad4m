@@ -157,8 +157,6 @@ struct TestExecutor {
     device: SigningKey,
     identity: RefCell<Option<String>>,
     joins: RefCell<Vec<(String, String)>>,
-    /// The `r` of the device string this executor showed: its claim's match code covers it.
-    shown_r: RefCell<Option<String>>,
     /// `identity.publish` calls that reached the store.
     publishes: Cell<usize>,
     /// The next `identity.publish` commits, then its answer is lost (a transport failure).
@@ -187,6 +185,8 @@ struct TestExecutor {
     other_offer_id: Cell<bool>,
     /// Each call that reached this executor: its method, params and answer, as JSON text.
     seen: RefCell<Vec<String>>,
+    /// `identity.openOffer` calls.
+    opened: Cell<usize>,
 }
 
 impl TestExecutor {
@@ -196,7 +196,6 @@ impl TestExecutor {
             device: SigningKey::from_bytes(&[seed; 32]),
             identity: RefCell::new(None),
             joins: RefCell::new(Vec::new()),
-            shown_r: RefCell::new(None),
             publishes: Cell::new(0),
             lose_publish_answer: Cell::new(false),
             refuse_publish: Cell::new(false),
@@ -210,7 +209,19 @@ impl TestExecutor {
             swap_incept: Cell::new(false),
             other_offer_id: Cell::new(false),
             seen: RefCell::new(Vec::new()),
+            opened: Cell::new(0),
         }
+    }
+
+    /// Logs one call that reached this executor.
+    fn note(&self, method: &str, params: &str, answer: &Result<Value, RpcError>) {
+        let shown = match answer {
+            Ok(value) => value.to_string(),
+            Err(e) => e.to_string(),
+        };
+        self.seen
+            .borrow_mut()
+            .push(format!("{method} {params} {shown}"));
     }
 
     /// The methods of the calls that reached this executor.
@@ -247,6 +258,54 @@ impl TestExecutor {
             return Err(Self::refused(code, &page));
         }
         Ok(page)
+    }
+
+    /// Claims `offer` with the device key. `r` is set for the ticket of a device string this
+    /// executor showed, whose match code covers it; a claim of an offer string passes `None`.
+    /// With `custody_enc` the claim carries that key and says the device may keep the master
+    /// key; without, it carries the wallet enc key and says not.
+    async fn claim_offer(
+        &self,
+        offer: OfferString,
+        hint: Option<&str>,
+        r: Option<&str>,
+        custody_enc: Option<&str>,
+    ) -> Result<Value, RpcError> {
+        let s = link::decode_secret(&offer.s).unwrap();
+        let claim = link::make_claim(
+            &offer.scid,
+            &offer.offer_id,
+            *s,
+            &self.device,
+            custody_enc.map_or_else(|| self.device_enc(), str::to_string),
+            custody_enc.is_some(),
+            hint.map(str::to_string),
+        )
+        .unwrap();
+        let (code, body) = self
+            .store
+            .send(
+                "POST",
+                &format!("/v1/offers/{}/{}/claim", offer.scid, offer.offer_id),
+                Some(&serde_json::to_value(&claim).unwrap()),
+                None,
+            )
+            .await;
+        if code != 201 && code != 200 {
+            return Err(Self::refused(code, &body));
+        }
+        self.joins
+            .borrow_mut()
+            .push((offer.offer_id.clone(), offer.scid.clone()));
+        Ok(json!({
+            "did": did_of(&offer.scid),
+            "offerId": offer.offer_id,
+            "matchCode": link::match_code(&offer.scid, &offer.offer_id, &self.device_key(), r),
+            "kind": body["kind"],
+            "expires": body["expires"],
+            // An executor with an operator record: its claims need no accept.
+            "needsAccept": false,
+        }))
     }
 
     /// Records the identity when its log lists this executor's key.
@@ -384,18 +443,18 @@ impl TestExecutor {
         let Accept::ClaimOffer(ticket) = accept else {
             panic!("expected a ticket to claim");
         };
-        let mut params = json!({
+        let params = json!({
             "offer": ticket.offer_string().encode(),
             "canKeepMaster": enc.is_some(),
+            "enc": enc,
         });
-        if let Some(enc) = enc {
-            params["enc"] = json!(enc);
-        }
-        // As the executor's pre-join read: a ticket of the device-string path shows the match
-        // code that covers the string's `r`.
-        *self.shown_r.borrow_mut() = Some(r.to_string());
-        let claimed = self.call("identity.claimOffer", params).await?;
-        Ok(claimed)
+        // As the executor's pre-join read, not an RPC: a claim of the device-string path shows
+        // the match code that covers the string's `r`. It is logged as the claim it is.
+        let claimed = self
+            .claim_offer(ticket.offer_string(), None, Some(r), enc)
+            .await;
+        self.note("identity.claimOffer", &params.to_string(), &claimed);
+        claimed
     }
 }
 
@@ -404,13 +463,7 @@ impl ExecutorRpc for TestExecutor {
     async fn call(&self, method: &str, p: Value) -> Result<Value, RpcError> {
         let params = p.to_string();
         let answer = self.answer(method, p).await;
-        let shown = match &answer {
-            Ok(value) => value.to_string(),
-            Err(e) => e.to_string(),
-        };
-        self.seen
-            .borrow_mut()
-            .push(format!("{method} {params} {shown}"));
+        self.note(method, &params, &answer);
         answer
     }
 }
@@ -558,6 +611,7 @@ impl TestExecutor {
                 }))
             }
             "identity.openOffer" => {
+                self.opened.set(self.opened.get() + 1);
                 let offer = &p["signedOffer"];
                 let scid = offer["offer"]["scid"].as_str().unwrap();
                 let (code, body) = self
@@ -605,14 +659,15 @@ impl TestExecutor {
                 Ok(body)
             }
             "identity.claimOffer" => {
-                let offer = OfferString::parse_link(p["offer"].as_str().unwrap())
-                    .or_else(|_| OfferString::parse(p["offer"].as_str().unwrap()))
+                let link = p["offer"].as_str().unwrap();
+                let offer = OfferString::parse_link(link)
+                    .or_else(|_| OfferString::parse(link))
                     .unwrap();
                 // As a custody executor: a claim that may keep the master key carries the
                 // custody enc key, and only such a claim names one.
                 let can_keep_master = p["canKeepMaster"].as_bool().unwrap_or(false);
-                let enc = match (can_keep_master, p["enc"].as_str()) {
-                    (true, Some(enc)) => enc.to_string(),
+                let custody_enc = match (can_keep_master, p["enc"].as_str()) {
+                    (true, Some(enc)) => Some(enc),
                     (true, None) => {
                         return Err(RpcError {
                             code: 400,
@@ -625,48 +680,10 @@ impl TestExecutor {
                             message: "enc: only with canKeepMaster".into(),
                         })
                     }
-                    (false, None) => self.device_enc(),
+                    (false, None) => None,
                 };
-                let s = link::decode_secret(&offer.s).unwrap();
-                let claim = link::make_claim(
-                    &offer.scid,
-                    &offer.offer_id,
-                    *s,
-                    &self.device,
-                    enc,
-                    can_keep_master,
-                    p["hint"].as_str().map(str::to_string),
-                )
-                .unwrap();
-                let (code, body) = self
-                    .store
-                    .send(
-                        "POST",
-                        &format!("/v1/offers/{}/{}/claim", offer.scid, offer.offer_id),
-                        Some(&serde_json::to_value(&claim).unwrap()),
-                        None,
-                    )
-                    .await;
-                if code != 201 && code != 200 {
-                    return Err(Self::refused(code, &body));
-                }
-                self.joins
-                    .borrow_mut()
-                    .push((offer.offer_id.clone(), offer.scid.clone()));
-                Ok(json!({
-                    "did": did_of(&offer.scid),
-                    "offerId": offer.offer_id,
-                    "matchCode": link::match_code(
-                        &offer.scid,
-                        &offer.offer_id,
-                        &self.device_key(),
-                        self.shown_r.borrow().as_deref(),
-                    ),
-                    "kind": body["kind"],
-                    "expires": body["expires"],
-                    // An executor with an operator record: its claims need no accept.
-                    "needsAccept": false,
-                }))
+                self.claim_offer(offer, p["hint"].as_str(), None, custody_enc)
+                    .await
             }
             "identity.joinStatus" => {
                 let offer_id = p["offerId"].as_str().unwrap();
@@ -1421,7 +1438,6 @@ async fn a_bound_offer_takes_only_its_device_and_gives_its_ticket() {
         hint: None,
         store: STORE_URL.into(),
     };
-    *b.fake().shown_r.borrow_mut() = Some(r);
     let flow = LinkFlow::open(
         &a,
         &vault,
@@ -1448,7 +1464,12 @@ async fn a_bound_offer_takes_only_its_device_and_gives_its_ticket() {
         .await
         .unwrap_err();
     assert_eq!(refused.code, 403, "{}", refused.message);
-    let claimed_b = claim(&b, &flow.offer_string(), None).await.unwrap();
+    // The bound device takes the ticket from its pre-join inbox, with its string's `r`.
+    let claimed_b = b
+        .fake()
+        .claim_offer(ticket.offer_string(), None, Some(&r), None)
+        .await
+        .unwrap();
     // The genuine device's claim passes the holder's bound check (`verify_claim_view`).
     let claimed = flow.wait_for_claim().await.unwrap();
     assert_eq!(claimed.device_key, device_key);
@@ -1458,6 +1479,42 @@ async fn a_bound_offer_takes_only_its_device_and_gives_its_ticket() {
         .await
         .unwrap();
     assert_eq!(linked.head.seq, 1);
+}
+
+/// A device string past its `exp` opens no offer: the device no longer reads its inbox.
+#[tokio::test]
+async fn an_expired_device_string_opens_no_offer() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let b = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 9).await;
+    let device = DeviceString {
+        sign: b.fake().device_key(),
+        enc: b.fake().device_enc(),
+        r: bs58::encode([7u8; link::DEVICE_R_LEN]).into_string(),
+        exp: SystemClock.now() - 1,
+        hint: None,
+        store: STORE_URL.into(),
+    };
+    let refused = LinkFlow::open(
+        &a,
+        &vault,
+        &did,
+        OfferKind::Device,
+        Some(&device),
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .err()
+    .expect("an expired device string is refused");
+    assert!(
+        matches!(&refused, ClientError::Protocol(m) if m.contains("expired")),
+        "{refused}"
+    );
+    assert_eq!(a.fake().opened.get(), 0);
 }
 
 /// A confirm whose publish fails keeps the flow: confirming again, while the claim is still

@@ -5,6 +5,7 @@
  * and no claim it made binds this executor; `cancelled` names those claims' offers (none when no
  * ticket was taken). The cancel is local: the store may still accept the holder's confirmation.
  * `already-joined`: a claim it made already bound the main agent to `did`, which a cancel does
- * not undo. Every later call answers the same.
+ * not undo. Every later call answers the same while the executor keeps the device string
+ * (`PREPARED_KEPT_S` past its expiry, at most `PREPARED_KEPT` of them); then `not-found`.
  */
 export type PreparedEnded = { "state": "ended", cancelled: Array<string>, } | { "state": "already-joined", offerId: string, did: string, };

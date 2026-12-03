@@ -126,12 +126,14 @@ export class IdentityClient {
     }
 
     /**
-     * Claims an offer link for this executor (the operator only). `canKeepMaster` says this
-     * device keeps the master key, and `enc` is the custody service's own X25519 key, which
-     * the claim carries so a master key is sealed to it. Only the custody service of an
-     * executor started with `--custody-channel` passes them (403 `no-custody-channel`
-     * otherwise), and only together (400 `no-custody-enc` for `canKeepMaster` without `enc`,
-     * 400 for `enc` without `canKeepMaster`). Claiming the same offer again keeps the claim as
+     * Claims an offer link for this executor: the operator (the admin credential) or the
+     * custody service of an executor started with `--custody-channel`. `canKeepMaster` says
+     * this device keeps the master key, and `enc` is the custody service's own X25519 key,
+     * which the claim carries so a master key is sealed to it. A claim that passes either one
+     * needs the custody credential: every other caller, the admin credential included, gets
+     * 403 `no-custody-channel`. The custody service passes both together (400
+     * `no-custody-enc` for `canKeepMaster` without `enc`, 400 `invalid` for `enc` without
+     * `canKeepMaster`). Claiming the same offer again keeps the claim as
      * it is (`needsAccept` as it stands): 409 `cancelled` once cancelled, 409 `offer-conflict`
      * when the offer was claimed for another identity.
      */

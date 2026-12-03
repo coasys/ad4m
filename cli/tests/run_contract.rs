@@ -7,7 +7,7 @@
 //! services, and a few of them at once only slow each other down.
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -149,7 +149,8 @@ fn spawn(
 
 /// Starts the executor as a custody service's supervisor does: stdin is a pipe, `first` (when
 /// given) is written to it, and the pipe stays open while the [`Executor`] holds it. `None`
-/// writes nothing.
+/// writes nothing. An executor that refuses its start may have exited before the write: that
+/// broken pipe is no failure, its exit code and output say what happened.
 fn spawn_with_stdin(
     folder: &DataFolder,
     port: u16,
@@ -161,8 +162,10 @@ fn spawn_with_stdin(
     let mut executor = spawn(folder, port, args, Stdio::piped(), log, env);
     if let Some(bytes) = first {
         let stdin = executor.child.stdin.as_mut().expect("a piped stdin");
-        stdin.write_all(bytes).expect("write the first line");
-        stdin.flush().expect("flush the first line");
+        match stdin.write_all(bytes).and_then(|()| stdin.flush()) {
+            Err(e) if e.kind() == ErrorKind::BrokenPipe => {}
+            written => written.expect("write the first line"),
+        }
     }
     executor
 }
@@ -762,6 +765,33 @@ fn the_custody_credential_in_the_environment_is_refused_with_78() {
             executor.output()
         );
     }
+}
+
+/// An executor that refuses its start may exit before the supervisor's write reaches it. The
+/// input here is more than a pipe holds, so the write always meets the closed end.
+#[test]
+fn a_start_refused_before_stdin_is_read_still_reports_its_exit() {
+    let _serial = serial();
+    let folder = DataFolder::new();
+    let port = free_port();
+    let args = run_args(&folder, port, &["--custody-channel"]);
+    let mut executor = spawn_with_stdin(
+        &folder,
+        port,
+        args,
+        Some(&vec![b'x'; 1 << 20]),
+        "unread-stdin.log",
+        &[
+            ("AD4M_ADMIN_CREDENTIAL", ADMIN),
+            ("AD4M_CUSTODY_CREDENTIAL", CUSTODY),
+        ],
+    );
+    assert_eq!(
+        code(executor.exit_within(EXIT)),
+        Some(78),
+        "{}",
+        executor.output()
+    );
 }
 
 /// Every first line that is not a custody credential of its own is refused with 78: stdin closed

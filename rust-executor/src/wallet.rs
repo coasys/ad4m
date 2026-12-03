@@ -473,6 +473,13 @@ pub const KEY_NAME_PLATFORM: &str = "platform";
 pub(crate) static OPENED_FOR_TEST: Mutex<Vec<ad4m_identity_core::inbox::InboxAddress>> =
     Mutex::new(Vec::new());
 
+/// [`WalletBackend::open_sealed`] or [`WalletBackend::unwrap_record_key`] could not read the
+/// key (the wallet is locked, or holds no such secret). It says nothing about the sealed text,
+/// which may open later.
+#[derive(Debug, thiserror::Error)]
+#[error("{0} key not found")]
+pub struct KeyUnavailable(pub String);
+
 /// Abstracts key operations so different wallet implementations can coexist.
 /// `Send + Sync` required — accessed from multiple Deno worker threads.
 pub trait WalletBackend: Send + Sync {
@@ -619,7 +626,7 @@ fn enc_secret_of(
     secret: Option<Vec<u8>>,
     name: &str,
 ) -> Result<ad4m_identity_core::X25519Secret, AnyError> {
-    let secret = Zeroizing::new(secret.ok_or_else(|| anyhow!("{name} key not found"))?);
+    let secret = Zeroizing::new(secret.ok_or_else(|| KeyUnavailable(name.to_string()))?);
     let seed: Zeroizing<[u8; 32]> = Zeroizing::new(
         secret
             .get(..32)

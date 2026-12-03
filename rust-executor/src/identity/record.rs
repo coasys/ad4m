@@ -103,21 +103,15 @@ impl IdentityService {
         let Some(scid) = db(|db| db.agent_identity(&agent_did))? else {
             return Ok(None);
         };
-        let Some((chain, trusted)) = self.cache.trusted(&scid).await.map_err(cache_error)? else {
+        let Some((chain, head)) = self.cache.trusted_head(&scid).await.map_err(cache_error)? else {
             return Ok(None);
         };
-        let state = chain.state();
+        let (state, trusted) = (chain.state(), head.seq);
         let Some(key_id) = super::resolver::device_key_id(state, &key).filter(|id| {
             state.bot_scope_at(id, trusted).is_none() && state.key_valid_at_time(id, trusted, now())
         }) else {
             return Ok(None);
         };
-        let head = self
-            .cache
-            .accepted_head(&scid)
-            .map_err(cache_error)?
-            .filter(|head| head.seq == trusted)
-            .ok_or_else(|| WsRpcError::internal("the accepted head moved while signing"))?;
         Ok(Some(DevicePosition {
             agent: agent.clone(),
             did: did_of(&scid),
@@ -735,5 +729,25 @@ pub(crate) mod tests {
             .unwrap_err();
         assert_eq!(refused.code, 400);
         assert!(refused.message.starts_with("signer"), "{}", refused.message);
+    }
+
+    /// A refresh that accepts a newer head while a position is read does not fail the read:
+    /// the position is the one of the snapshot it started from.
+    #[tokio::test]
+    async fn a_head_accepted_while_a_position_is_read_does_not_fail_it() {
+        let world = Bound::new(73).await;
+        let chain = world.log.chain();
+        let head = chain.head();
+        let newer = world
+            .store
+            .key
+            .sign_head(chain.id(), head.seq + 1, &head.hash, 2);
+        *crate::identity::cache::tests::ADVANCE_AFTER_HEAD_READ
+            .lock()
+            .unwrap() = Some(newer);
+
+        let position = world.service.bound_position(&world.agent).await.unwrap();
+
+        assert_eq!(position.head.seq, head.seq);
     }
 }

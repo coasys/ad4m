@@ -254,8 +254,9 @@ impl ClaimService<'_> {
             // The binding, and on a desktop's first link the operator record, in one write
             // that reads the claim's accept: a claim cancelled meanwhile binds nothing. A
             // first-run claim gets here only once accepted, and a claim alone records nothing,
-            // so a claim that never completes (the wrong code scanned, the holder said No, the
-            // person here cancelled) leaves the desktop free to claim again.
+            // so after a claim that never completes (the wrong code scanned, the holder said No,
+            // the person here cancelled) the first-link rule still lets the desktop claim. Once
+            // the holder confirmed, the store refuses a later claim with that key (`key-taken`).
             let binding = if join.accept == JoinAccept::Accepted {
                 Binding::FirstRun(offer_id)
             } else {
@@ -289,17 +290,25 @@ impl ClaimService<'_> {
 
     /// `identity.acceptJoin`: the person at this computer accepts a held first-run claim, so
     /// the next `join_status` that reads `spent` binds the main agent and records the operator.
-    /// Before or after the offer is spent; again once accepted is a no-op. `not-found` for no
+    /// Before or after the offer is spent; again once accepted changes nothing but finishes a
+    /// cancel of the others that failed. `not-found` for no
     /// claim of the main agent, or one that needs no accept; `cancelled` once cancelled.
     /// Accepting ends the pre-join read and cancels the other held claims it made
-    /// (`IdentityService::end_reads_for_accept`).
+    /// (`IdentityService::end_reads_for_accept`), so of two claims of one read only one is
+    /// accepted.
     pub async fn accept_join(
         &self,
         agent: &AgentContext,
         offer_id: &str,
     ) -> Result<JoinAccepted, WsRpcError> {
+        // Read, written and followed up in one turn, so no other accept comes between.
+        let turn = self.identity.accept_turn().await;
         let join = self.join_of(agent, offer_id)?;
         if join.accept == JoinAccept::Accepted {
+            // An earlier call may have failed to cancel one of the other claims.
+            self.identity
+                .end_reads_for_accept(offer_id, true, turn)
+                .await?;
             return Ok(JoinAccepted { accepted: true });
         }
         if join.accept == JoinAccept::Cancelled {
@@ -321,7 +330,9 @@ impl ClaimService<'_> {
             ));
         }
         log::info!("identity: the claim of offer {offer_id} is accepted; the main agent joins once the holder confirms");
-        self.identity.end_reads_for_accept(offer_id).await?;
+        self.identity
+            .end_reads_for_accept(offer_id, false, turn)
+            .await?;
         Ok(JoinAccepted { accepted: true })
     }
 
