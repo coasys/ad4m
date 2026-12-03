@@ -74,7 +74,8 @@ pub const NO_LOG_TTL: Duration = Duration::from_secs(15 * 60);
 pub(crate) const PENDING_TTL: Duration = Duration::from_secs(15 * 60);
 /// The most logs, the most "no log" answers and the most pending marks the key map holds.
 /// Past it the logs and the "no log" answers start over and fill again from the cache and the
-/// store; the pending marks never do ([`KeyMap::note_pending`]).
+/// store; the pending marks never do ([`KeyMap::note_pending`]). Over it stay only the logs of
+/// local identities ([`KeyMap::pin`]) and of the keys held now ([`KeyMap::hold`]).
 pub(crate) const KEY_MAP_BOUND: usize = 16_384;
 
 /// The trusted part of one log: its state and the seq of its accepted, store-signed head.
@@ -113,8 +114,9 @@ struct KeyMapInner {
     pending_full_until: Option<Instant>,
     /// The signing keys of batches being judged now, each with how many [`PendingHold`]s name
     /// it: one of them with no answer at judgment is pending, whatever became of its mark
-    /// (pruned past [`PENDING_TTL`], or never held while the marks were full). Outside the
-    /// bound: it holds only the keys of batches in flight, and each batch drops its own.
+    /// (pruned past [`PENDING_TTL`], or never held while the marks were full), and the bound
+    /// keeps a log that lists one. Outside the bound: it holds only the keys of batches in
+    /// flight, and each batch drops its own.
     held: HashMap<String, usize>,
     /// The SCIDs of local identities (a row in `identity_agents`): the bound never drops them.
     pinned: HashSet<String>,
@@ -135,10 +137,12 @@ pub struct KeyMap {
     inner: StdMutex<KeyMapInner>,
 }
 
-/// The signing keys of one batch, held as pending while its links are judged
-/// ([`KeyMap::hold`]). Keep it until the last link of the batch is judged; dropping it lets the
-/// keys go. `PendingHold::none()` holds nothing (no key map to hold them in).
-#[must_use = "the batch's keys are pending only while the hold lives: keep it until its links are judged"]
+/// The signing keys of one batch, held while its links are judged ([`KeyMap::hold`]): one with
+/// no answer is pending, and the log that lists one stays in the map. Keep it until the last
+/// link of the batch is judged; dropping it lets the keys go. `PendingHold::none()` holds
+/// nothing (no key map to hold them in).
+#[derive(Default)]
+#[must_use = "the batch's keys are held only while the hold lives: keep it until its links are judged"]
 pub struct PendingHold {
     map: Option<Arc<KeyMap>>,
     keys: Vec<String>,
@@ -147,10 +151,15 @@ pub struct PendingHold {
 impl PendingHold {
     /// A hold of no key.
     pub fn none() -> Self {
-        PendingHold {
-            map: None,
-            keys: Vec::new(),
-        }
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for PendingHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingHold")
+            .field("keys", &self.keys.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -242,17 +251,28 @@ impl KeyMap {
     }
 
     fn put(inner: &mut KeyMapInner, scid: &str, log: TrustedLog) {
-        if inner.logs.len() >= KEY_MAP_BOUND && !inner.logs.contains_key(scid) {
+        // Room for one log per held key on top of the bound, so a hold past the bound does
+        // not make every new log walk the map again.
+        if inner.logs.len() >= KEY_MAP_BOUND + inner.held.len() && !inner.logs.contains_key(scid) {
             let KeyMapInner {
                 keys,
                 logs,
+                held,
                 pinned,
                 confirmed,
                 ..
             } = inner;
-            logs.retain(|held, _| pinned.contains(held));
-            keys.retain(|_, held| pinned.contains(held));
-            confirmed.retain(|held, _| pinned.contains(held));
+            logs.retain(|scid, log| {
+                pinned.contains(scid)
+                    || log
+                        .state
+                        .masters
+                        .iter()
+                        .chain(log.state.keys.values())
+                        .any(|record| held.contains_key(&record.sign))
+            });
+            keys.retain(|_, scid| logs.contains_key(scid));
+            confirmed.retain(|scid, _| pinned.contains(scid) || logs.contains_key(scid));
         }
         let trusted = log.trusted;
         for record in log.state.masters.iter().chain(log.state.keys.values()) {
@@ -352,10 +372,11 @@ impl KeyMap {
                 .is_none_or(|at| at.elapsed() >= NO_LOG_TTL)
     }
 
-    /// Holds `keys` (signing multikeys) as pending for one batch until the returned hold drops:
-    /// a key of them the map has no answer for when the batch's links are judged is pending
+    /// Holds `keys` (signing multikeys) for one batch until the returned hold drops. A key of
+    /// them the map has no answer for when the batch's links are judged is pending
     /// ([`KeyMap::is_pending`]), so its unanchored link is `CantCheck`, not `Valid` as one by a
-    /// key no log lists. The marks of [`KeyMap::note_pending`] are bounded and age out after
+    /// key no log lists. A log that lists a key of them stays past [`KEY_MAP_BOUND`], so what
+    /// the batch read is there to judge by; a newer head still replaces it. The marks of [`KeyMap::note_pending`] are bounded and age out after
     /// [`PENDING_TTL`]; nothing bounds how long a batch takes between its prepare and its
     /// judgment (each signer's refresh waits on the store), so the batch keeps its own.
     pub fn hold(self: &Arc<Self>, keys: impl IntoIterator<Item = String>) -> PendingHold {

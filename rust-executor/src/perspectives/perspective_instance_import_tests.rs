@@ -498,4 +498,59 @@ mod verdicts {
         assert_eq!(stored_verdict(&perspective), Some(LinkVerdict::Flagged));
         map.forget(&revoked.scid());
     }
+
+    /// A write (here: a bulk import) judges its links under `persist_lock` and commits them
+    /// later. A revocation's re-check that starts in between must wait for the commit: a page
+    /// read before it misses the link, which then stays `valid` for good.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_revocation_recheck_waits_for_the_write_in_progress() {
+        let perspective = import_test_perspective();
+        let mut log = TestLog::new(178);
+        let map = global_key_map();
+        map.forget(&log.scid());
+        let publish = |log: &TestLog| {
+            let chain = log.chain();
+            map.publish(
+                &log.scid(),
+                TrustedLog {
+                    state: chain.state().clone(),
+                    trusted: chain.head().seq,
+                },
+            );
+            map.note_confirmed(&log.scid(), chrono::Utc::now().timestamp() as u64);
+        };
+        publish(&log);
+        let link = LinkExpression::from(device_link(&log.device, Some(0), "ad4m://t"));
+        let signers = std::collections::BTreeSet::from([link.author.clone()]);
+
+        let writing = perspective
+            .persist_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rechecking = perspective.clone();
+        let mut recheck = tokio::spawn(async move {
+            rechecking
+                .recheck_links(&crate::perspectives::Recheck::Signers(signers))
+                .await
+        });
+        // Nothing signals "still waiting": the bound is how long the re-check gets to show it
+        // did not wait.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut recheck)
+                .await
+                .is_err(),
+            "the re-check read its page while a write was in progress"
+        );
+        // The write commits what it judged before the revocation; the revocation (`since`:
+        // everything received from the start) is then in the map.
+        perspective.sparql_store.add_link_supplied(&link).unwrap();
+        assert_eq!(stored_verdict(&perspective), Some(LinkVerdict::Valid));
+        log.revoke_d1_since(Some(0));
+        publish(&log);
+        drop(writing);
+
+        assert_eq!(recheck.await.unwrap().unwrap(), 1);
+        assert_eq!(stored_verdict(&perspective), Some(LinkVerdict::Flagged));
+        map.forget(&log.scid());
+    }
 }

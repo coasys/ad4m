@@ -359,7 +359,12 @@ the offer's state).
   with `check_signed_import` by those answers (`ImportSigners`). A load outlasts
   `ADMIT_FRESHNESS`, so a head confirmed since the reading began admits a key until the last
   link, and a "no log" answer holds as long: the exposure after a revocation is the length
-  of that import, unless the revocation reaches the key map meanwhile. An unanchored link
+  of that import, unless the revocation reaches the key map meanwhile, and a link counted
+  in that window stays counted as below (`flagged` by the re-check only if the `revoke`
+  names a `since` at or before its receipt, or its bot scope expired). `ImportSigners`
+  holds the file's signing keys (`KeyMap::hold`) for the load, so a file with more signers
+  than `KEY_MAP_BOUND` keeps every log it read: until the import ends the map takes up to
+  `KEY_MAP_BOUND` logs plus one per signer of the file. An unanchored link
   from a signer with no answer (key index down) is `cantCheck`, not `valid`, and the 60 s
   re-check (`Recheck::CantCheck`) reads the log and judges it. A restart confirms nothing
   until each log is read again. `ADMIT_FRESHNESS` is
@@ -381,7 +386,8 @@ the offer's state).
   refcounted, outside the bound) naming every signer it prepared, and each caller keeps it
   until the batch's links are judged. A held key with no answer at judgment is pending
   whatever the marks did meanwhile (a prune past `PENDING_TTL`, a lapsed full window), since
-  nothing bounds how long a prepare's serial refreshes take.
+  nothing bounds how long a prepare's serial refreshes take. A log that lists a held key
+  also stays in the map past `KEY_MAP_BOUND`.
 - **The person** is derived, never on the wire: the `did:scid` of the signer's log (a bot
   key: its owner), only for a `valid` link. The link store keeps it beside the verdict
   (`ad4m://ontology/person`, `ad4m://ontology/linkVerdict`) for SPARQL; `proofValid` is `true`
@@ -397,7 +403,10 @@ the offer's state).
   (`verdict::replaces`): the stored `valid` is the order the executor knows, and a log that
   is out of the key map for a while (before `load_held`, an eviction, `identity.resetLog`)
   must not cost it. `invalid` and `flagged` need no such guard: they are judged again from
-  the log alone once it is back. Before judging, a re-check reads back from the cache the
+  the log alone once it is back. A re-check of a key's or a log's links first waits for
+  `persist_lock` once: a write that judged by the map as it was before the change (a long
+  bulk import) commits under that lock, and a page read before the commit would miss its
+  links for good. Before judging, a re-check reads back from the cache the
   log each stored person names when the map does not hold it (`identity::read_logs_of`, no
   store or index call). A log the cache cannot read then leaves the re-check incomplete:
   its links keep their stored verdict for now, and the scope answers failure, so

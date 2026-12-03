@@ -45,8 +45,12 @@ describe("Ad4mModel — imported links", function () {
   });
 
   after(async () => {
-    fs.rmSync(dir, { recursive: true, force: true });
-    if (ownStop) await ownStop();
+    // `dir` is unset when `before` failed, and the executor must stop whatever fails here.
+    try {
+      if (dir) fs.rmSync(dir, { recursive: true, force: true });
+    } finally {
+      if (ownStop) await ownStop();
+    }
   });
 
   it("counts the links of a signer it has never seen, right after the import", async () => {

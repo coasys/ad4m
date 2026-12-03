@@ -4409,6 +4409,20 @@ impl PerspectiveInstance {
                     super::Recheck::Signers(signers) => signers.iter().cloned().collect(),
                     _ => Vec::new(),
                 };
+                // A write judges and commits its links under `persist_lock`. One that judged
+                // by the key map as it was before this re-check's cause (a long bulk import)
+                // may not have committed yet: wait for it, or the pages miss its links, and
+                // nothing revisits a `valid` link. A write that takes the lock later judges
+                // by the map as it is now.
+                let this = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    drop(
+                        this.persist_lock
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner),
+                    );
+                })
+                .await?;
                 let mut after: Option<String> = None;
                 loop {
                     let stored = match scope {

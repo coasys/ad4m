@@ -348,14 +348,17 @@ pub fn check_signed_with_provenance<T: serde::Serialize>(
 /// What the bulk import read about its file's signers before it judges their links
 /// ([`Resolver::read_import_signers`]). A load outlasts [`ADMIT_FRESHNESS`], and a large one
 /// the map's "no log" answers, so the answers read for it hold until its last link. The logs
-/// themselves are read from the live key map: a revocation that reaches it during the load
-/// counts. `default` is nothing read (no identity module).
+/// themselves are read from the live key map, which keeps them while this lives: a revocation
+/// that reaches it during the load counts. `default` is nothing read (no identity module).
 #[derive(Debug, Default)]
 pub struct ImportSigners {
     /// When the reading began (unix seconds).
     read_since: Option<u64>,
     /// Multikeys the store said no log lists.
     no_log: HashSet<String>,
+    /// Every signer of the file, held in the key map ([`KeyMap::hold`]): a file with more
+    /// signers than the map's bound must not drop the logs of its earlier batches.
+    _hold: PendingHold,
 }
 
 /// [`check_signed_with_provenance`] for the bulk import. A listed signer is admitted on a head
@@ -1264,13 +1267,21 @@ impl Resolver {
 
     /// Reads the signers of a bulk import's file ([`Resolver::prepare`], in batches of
     /// [`DISCOVERY_PER_BATCH`], so every one is asked about) and keeps the answers for the
-    /// import to judge by. One key index call per signer the key map does not know, plus a
-    /// log read per listed signer.
+    /// import to judge by: keep the result until the last link is judged. One key index call
+    /// per signer the key map does not know, plus a log read per listed signer. Until the
+    /// result drops, the key map keeps the log of every listed signer, past its bound for a
+    /// file with more of them.
     pub async fn read_import_signers(&self, signers: &[(String, Option<u64>)]) -> ImportSigners {
         let map = self.cache.key_map();
         let mut read = ImportSigners {
             read_since: Some(super::service::now()),
             no_log: HashSet::new(),
+            _hold: map.hold(
+                signers
+                    .iter()
+                    .filter_map(|(did, _)| multikey_of(did))
+                    .map(str::to_string),
+            ),
         };
         for batch in signers.chunks(DISCOVERY_PER_BATCH) {
             let _hold = self.prepare(batch).await;
@@ -4645,6 +4656,44 @@ mod link_check_tests {
         );
     }
 
+    /// A file with more signers than the key map's bound: the logs the later batches load must
+    /// not drop those of the earlier ones before the import has judged by them. Once the import
+    /// is done, the bound drops them as any other.
+    #[tokio::test]
+    async fn an_import_keeps_its_signers_logs_past_the_key_map_bound() {
+        use super::super::cache::KEY_MAP_BOUND;
+        let log = TestLog::new(177);
+        let resolver = resolver_on(Arc::new(FakeStore::new(log.events.clone())));
+        let expr = signed_with(&log.device, Some(0));
+        let signers = resolver
+            .read_import_signers(&[(expr.author.clone(), Some(0))])
+            .await;
+        let map = resolver.cache.key_map();
+        // Logs that list no key of this import, a bound's worth and one more.
+        let fill = |name: &str| {
+            let mut state = log.chain().state().clone();
+            state.masters.clear();
+            state.keys.clear();
+            for i in 0..=KEY_MAP_BOUND {
+                let other = TrustedLog {
+                    state: state.clone(),
+                    trusted: 0,
+                };
+                map.publish(&format!("{name}{i}"), other);
+            }
+        };
+        fill("during");
+        let now = super::super::service::now();
+        assert_eq!(
+            check_signed_import_with(&expr, map, &signers, None, now).verdict,
+            LinkVerdict::Valid,
+            "the log and its confirmation are still there"
+        );
+        drop(signers);
+        fill("after");
+        assert!(map.log(&log.scid()).is_none(), "nothing holds the log now");
+    }
+
     /// The bound of the key map's pending marks never drops a mark a batch just made. One
     /// prepare with more unknown signers than the bound, the key index down: every signer is
     /// noted pending, the first one before the set fills. Its unanchored link is `cantCheck`,
@@ -4733,6 +4782,7 @@ mod link_check_tests {
         let read = ImportSigners {
             read_since: Some(NOW),
             no_log: HashSet::from([signer.multikey()]),
+            ..Default::default()
         };
         assert_eq!(
             check_signed_import_with(&expr, &map, &read, None, NOW).verdict,
