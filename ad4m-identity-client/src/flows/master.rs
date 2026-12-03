@@ -163,7 +163,7 @@ pub(crate) async fn push<R: ExecutorRpc>(
         let by = master_at_head(chain, signer)?;
         let store = store_of(executor, did).await?;
         // Another flow may have used the master key at a later head since `chain` was read.
-        check_used(vault, &scid, chain, false)?;
+        check_used(vault, &scid, chain, None)?;
         let address = InboxAddress::Joined {
             scid: scid.clone(),
             key_id: key_id.to_string(),

@@ -53,8 +53,12 @@ master key for the person.
   published for a use of the master key (`Vault::head_used`, raised only, by
   `mark_head_used`). Every flow that uses the master key reads the log with
   `request::master_log_of`, which checks and raises that mark,
-  before the unlock; a flow that reuses a log across an await checks it again with
-  `check_used` before it signs (`wait_for_claim`, `push`). A head below the mark is
+  before the unlock; no master signature follows an await without a new check: the flow checks
+  its log again with `check_used` before it signs (`LinkFlow::open`, `wait_for_claim`, `push`,
+  the deletion of an answered `send-master` request), or reads it again as the last await
+  before the signature (the deletion of an answered `confirm-revoke` request, with or without
+  the words). The private record's master-signed writes are the exception: they are checked on
+  the log read that starts each try. A head below the mark is
   `ClientError::ServedLog`; a log with another event at the mark's seq is
   `ClientError::ForkedLog`. A vault that never used the key has no mark, and a revoke made on
   another surface is unknown until a log shows it.
@@ -75,15 +79,24 @@ master key for the person.
   every other use of the key stays refused (`ForkedLog` on a log with the other event). The
   mark never gives way.
   A kept `rotate` (the words sign it, `Publishing::Rotation`) is forgotten when the served
-  log already rotated to its master. It is published again only while the vault still keeps or
-  stages that master (custody); the rotation flow never sends one of its own builds again, it
-  builds anew. One that cannot land gives way to the next rotation (and a kept `revoke` of
-  keys that rotation's caller revokes next gives way to it); until a rotation replaces it,
-  every use of the key is refused, a `revoke` or `unlink` of other keys included.
+  log already rotated to its master, or when another event took its seq: it can never land,
+  and held it would stop a stolen device's `revoke`. It is published again only while the
+  vault still keeps or stages that master (custody); the rotation flow never sends one of its
+  own builds again, it builds anew. One refused or unsent whose seq is still free gives way to
+  the next rotation only (a kept `revoke` of keys that rotation's caller revokes next gives
+  way to it too); until then every use of the key is refused, a `revoke` or `unlink` of other
+  keys included.
 - **Words-signed flows raise the mark too.** `publish_rotation`, `publish_revoke` (so
   `finish_revoke`, `revoke_and_rotate`, `answer_with_words` and the restore's revoke) take
   their master from the words, yet read the log through the same check and publish through
   `publish_by_master`, so a later use of the vault's key refuses a log without their events.
+- **A kept event is forgotten last** (`master_log_for`, also one with nothing left to do, one
+  that can never land, or one the log shows): only after the log passed `check_used` and
+  `mark_head_used` raised the mark to its head. A failed check or mark keeps it, so it still
+  refuses an older log. After its own publish `mark_published` forgets it once the mark holds
+  it. `Vault::publish_done` names the event (its seq and hash,
+  `ad4m_identity_core::event_hash`) and removes nothing else: a publish answer that arrives
+  late leaves a newer kept event.
 - **Narrowing trust is best effort, handing out trust is strict** (`request::unless_narrowing`).
   A stolen device must be revocable with a broken vault, so a `revoke` or `unlink` (a
   `master_log_ending` with a non-empty `ends`, and `publish_by_master` of those two ops) goes on

@@ -21,8 +21,9 @@
 //!    was lost is found in the log by its hash and not published again. A kept `rotate` that did
 //!    not land is never published again by a rotation, whose own build replaces it. Other uses of
 //!    the master key publish it again where the log ends under its seq and the vault still holds
-//!    the key it names, and are refused until the log holds it or a rotation to its master, or a
-//!    rotation replaces it.
+//!    the key it names. While its seq stays free they are refused, until the log holds it or a
+//!    rotation to its master, or a rotation replaces it. Once another event took its seq it can
+//!    never land, and any use of the master key forgets it (`request::master_log_for`).
 //! 3. The vault promotes the staged master *n*+1 in place of master *n*
 //!    ([`Vault::promote_master`]); a promote another app sharing the vault made first (its
 //!    `refresh_master` saw the publish land) counts as kept, as does a newer key another app

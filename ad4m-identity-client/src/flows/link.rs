@@ -136,6 +136,8 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
         };
         let signer = unlocked.signer(clock.now())?;
         let by = master_at_head(&chain, signer)?;
+        // Another flow may have used the master key at a later head since `chain` was read.
+        check_used(vault, &scid, &chain, None)?;
         let signed = link::sign_offer(offer.clone(), by, signer)?;
         let wire: ad4m_ldk::identity::SignedOffer = serde_json::from_value(json!(&signed))
             .map_err(|e| ClientError::Protocol(e.to_string()))?;
@@ -325,7 +327,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
                 return Err(ClientError::OfferEnded("expired".into()));
             }
             // Another flow may have used the master key at a later head during the wait.
-            if check_used(self.vault, &self.offer.scid, &chain, false).is_err() {
+            if check_used(self.vault, &self.offer.scid, &chain, None).is_err() {
                 chain = master_log_of(self.executor, self.vault, &self.did).await?.1;
             }
             let request = self.list_request(&chain)?;

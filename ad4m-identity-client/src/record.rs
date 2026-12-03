@@ -432,7 +432,7 @@ async fn newest<R: ExecutorRpc>(
         return read_at(executor, vault, did, chain).await;
     };
     // The read is a store request the master key signs.
-    check_used(vault, chain.id(), chain, false)?;
+    check_used(vault, chain.id(), chain, None)?;
     let request =
         master_record_request(executor, did, chain, *master, "GET", b"", *clock, random).await?;
     // Read before the fetch, as in `read_at`.

@@ -1010,10 +1010,17 @@ current master key:
   the master key signs on the served head that ends every key it has left to end (a key the log
   already revokes is not named again); until then the key stays unused on that log. The mark
   has no such exit. A `rotate` is kept and marked in the same way, although the words sign it.
-  A kept `rotate` is forgotten when the served log already rotated to its master, is published
-  again only while the app still holds or stages that master, and else may be replaced only by
-  another `rotate`. A `revoke` signed with a master key from the words is kept and marked too,
-  so a later use of the app's kept key refuses a log without it. A broken app store never stops the app from ending a key: a `revoke` or
+  A kept `rotate` is forgotten when the served log already rotated to its master, or when
+  another event took its seq: it can never land on that log, so it does not stop a `revoke`.
+  It is published again only while the app still holds or stages that master. While its seq is
+  free and it does not land, only another `rotate` may replace it. A `revoke` signed with a
+  master key from the words is kept and marked too, so a later use of the app's kept key
+  refuses a log without it. The app forgets a kept event only after the served log passed these
+  checks and the mark was raised to its head, and it forgets only that event, named by its seq
+  and hash: a publish answer that arrives late leaves a newer kept event. No signature by the
+  app's kept master key follows a wait without these checks made again, apart from the writes
+  of the private record, which are checked on the log read that starts each try. A broken app
+  store never stops the app from ending a key: a `revoke` or
   `unlink` is signed and published also when the app cannot keep the event, raise the mark or
   read either, since whatever head it is built on it only ends keys. Everything that hands out
   trust (an offer and its ticket, list requests, an `add`, the master key to a device) is

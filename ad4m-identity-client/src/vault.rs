@@ -311,9 +311,10 @@ pub trait Vault: Send + Sync {
     fn keep_publish(&self, event: &Event) -> Result<(), VaultError>;
     /// The event of `scid` kept and not yet seen in a served log.
     fn pending_publish(&self, scid: &str) -> Result<Option<Event>, VaultError>;
-    /// A served log holds `scid`'s kept event, or the event can never matter: the vault
-    /// forgets it (no error when it holds none).
-    fn publish_done(&self, scid: &str) -> Result<(), VaultError>;
+    /// A served log holds the event of `scid` at `done` (its seq and event hash), or that event
+    /// can never matter: the vault forgets it. A kept event at another place stays (a late
+    /// answer must not drop a newer one), and it is no error when the vault holds none.
+    fn publish_done(&self, scid: &str, done: &Head) -> Result<(), VaultError>;
 }
 
 /// Who staged a master key ([`Vault::stage_master`]): an opaque token a rotating flow draws at
@@ -399,6 +400,7 @@ mod memory {
     use std::sync::Mutex;
 
     use super::*;
+    use crate::request::place_of;
 
     /// Each identity's master index and key.
     type Keys = HashMap<String, (u32, Secret<[u8; 32]>)>;
@@ -665,8 +667,14 @@ mod memory {
             Ok(self.publishes.lock().map_err(poisoned)?.get(scid).cloned())
         }
 
-        fn publish_done(&self, scid: &str) -> Result<(), VaultError> {
-            self.publishes.lock().map_err(poisoned)?.remove(scid);
+        fn publish_done(&self, scid: &str, done: &Head) -> Result<(), VaultError> {
+            let mut publishes = self.publishes.lock().map_err(poisoned)?;
+            if publishes
+                .get(scid)
+                .is_some_and(|kept| place_of(kept).is_ok_and(|place| place == *done))
+            {
+                publishes.remove(scid);
+            }
             Ok(())
         }
     }
