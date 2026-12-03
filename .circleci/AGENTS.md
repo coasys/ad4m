@@ -212,6 +212,32 @@ curl -X POST https://circleci.com/api/v2/project/circleci/VRkXSnZDyBKHhkHKBHTmLj
 
 This runs all nine nightly jobs.
 
+### Nightly suites before a merge
+
+A PR that changes code in the left column runs the jobs on its row before the
+merge (rule in the root `AGENTS.md`). Run them locally, or run the whole
+workflow on the branch with the request above. Commands run in `tests/js`
+with `LOCAL_MODE=true` after `pnpm run prepare-test-local`, unless they name a
+script. Compare the perf numbers with the last lines of `nightly/<job>.jsonl` in
+the history repository (`scripts/perf/AGENTS.md`).
+
+| Code the PR changes | Nightly jobs | Local command |
+|---|---|---|
+| The SFU and the call layer: `rust-executor/src/sfu/`, `rust-executor/src/api/sfu_ws.rs`, `Session`, `MeshManager` and `SfuManager` in `core/src/neighbourhood/`, `tests/js/helpers/sfu/` | `integration-tests-sfu`, `integration-tests-sfu-browsers`, `integration-tests-sfu-capacity` | `pnpm run test-sfu`, `SFU_BROWSERS_REQUIRED=1 pnpm run test-sfu-browsers`, `SFU_BROWSERS_REQUIRED=1 pnpm run test-sfu-capacity` |
+| Agents, users, identity and link verdicts, perspective storage, executor start and stop: `rust-executor/src/{agent,identity,perspectives,db}`, `rust-executor/src/db.rs` | `agent-scale` | `pnpm run test:agent-scale` |
+| Link import and sync, model queries, the SDK's perspective and mirror code: `rust-executor/src/perspectives/`, `rust-executor/src/languages/`, `core/src/perspectives/`, `core/src/mirror/` | `feed-scale` | `bash scripts/feed-scale.sh preflight`, then its `executor`, `sdk` and `we` steps |
+| The server link language and the link server: `bootstrap-languages/server-link-language/`, `link-server/` | `link-scale` | `cd link-server && pnpm run bench`, then `pnpm run test:link-scale` |
+| The AI service and prompts: `rust-executor/src/ai_service/` | `llm-e2e`, `coasys-spaces` | the `llm-e2e` job's commands; `bash scripts/coasys-spaces.sh` steps (both need a model server) |
+| MCP: `rust-executor/src/mcp/`, `tests/agent-harness/` | `integration-tests-agent-harness` | the job's commands (needs Docker) |
+| A test in `.config/timing-tests.txt`, or a timed SFU scenario | `rust-tests-timing`, `integration-tests-sfu-e2e-timing` | the job's `cargo nextest` filter; `SFU_E2E_SET=timing pnpm run test-sfu-e2e` |
+
+Two cases the table does not catch by path:
+
+- A PR that renames or removes an SDK or RPC method searches `tests/js`, `scripts/`
+  and the WE suites for its callers, nightly suites included, and runs the jobs that call it.
+- A PR that changes a hot path (executor start, the WebSocket RPC layer, the SDK
+  client) runs `agent-scale` too: its numbers move with them.
+
 
 ## K2 bootstrap server in CI (`install-hc-toolchain`)
 
