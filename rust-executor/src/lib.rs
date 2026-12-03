@@ -369,24 +369,14 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
                     SHUTDOWN_DEADLINE
                 ),
             }
-            std::process::exit(1);
+            exit::end_process(1);
         });
     }
 
     // Spawn the shutdown handler that waits for the signal and cleans up. It reads the PID
     // file from here: a stop may come before the global config is set.
     let pid_file = config.pid_file.clone();
-    tokio::spawn(async move {
-        if let Ok(reason) = shutdown_rx.await {
-            info!("Shutdown signal received ({reason:?}), cleaning up...");
-            clean_up_before_exit(pid_file.as_deref()).await;
-            info!(
-                "Graceful shutdown complete, exiting with {}.",
-                reason.code()
-            );
-            std::process::exit(reason.code());
-        }
-    });
+    tokio::spawn(exit_on_stop_request(shutdown_rx, pid_file));
 
     // One executor per data folder, before anything in it is opened, and before the log
     // rotation: a refused start must not rename the running executor's log. It reports to
@@ -435,7 +425,7 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
                     )
                 });
                 std::thread::sleep(SHUTDOWN_DEADLINE);
-                std::process::exit(1);
+                exit::end_process(1);
             })
             .expect("failed to start the parent-watch thread");
     }
@@ -1048,6 +1038,25 @@ pub(crate) async fn load_agent_and_end_revoked_key_grants(
     }
 }
 
+/// The graceful stop: waits for the request ([`exit::request_shutdown`]), cleans up and ends
+/// the process with the reason's code.
+pub(crate) async fn exit_on_stop_request(
+    requested: tokio::sync::oneshot::Receiver<exit::ExitReason>,
+    pid_file: Option<String>,
+) {
+    if let Ok(reason) = requested.await {
+        info!("Shutdown signal received ({reason:?}), cleaning up...");
+        clean_up_before_exit(pid_file.as_deref()).await;
+        info!(
+            "Graceful shutdown complete, exiting with {}.",
+            reason.code()
+        );
+        // What a `print!` left without a newline; a closed pipe is no reason to fail the stop.
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        exit::end_process(reason.code());
+    }
+}
+
 /// What the executor's graceful shutdown (`SHUTDOWN_TX`, which a signal fires) cleans up before
 /// the process exits. The Holochain conductor and the local AI runtimes stop at once,
 /// not one after the other, so both fit in the deadline a signal leaves the shutdown. `pid_file`
@@ -1157,7 +1166,7 @@ pub fn exit_when_api_fails(api_thread: JoinHandle<Result<(), AnyError>>) {
             Err(_) => (String::from("the REST API thread panicked"), 1),
         };
         error!("REST API server failed, exiting with {code}: {reason}");
-        std::process::exit(code);
+        exit::end_process(code);
     });
 }
 
