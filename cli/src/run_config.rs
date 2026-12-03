@@ -12,7 +12,9 @@ use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::value_parser;
 use rust_executor::ai_service::local::hardware::Backend;
-use rust_executor::config_file::{ExecutorConfigFile, ExecutorSecrets, REDACTED};
+use rust_executor::config_file::{
+    parse_ice_servers, ExecutorConfigFile, ExecutorSecrets, REDACTED,
+};
 use rust_executor::Ad4mConfig;
 use std::path::PathBuf;
 
@@ -341,6 +343,18 @@ pub struct RunArgs {
         value_parser = non_empty(StringValueParser::new())
     )]
     pub sfu_stun_server: Option<String>,
+    /// ICE servers (STUN and TURN) callers get from `sfu.getConfig`, as a JSON
+    /// array: `[{"urls":["turn:host:3478"],"username":"u","credential":"c"}]`.
+    /// A flag is visible to other users of this machine: give a TURN credential
+    /// in the variable or the config file. Unset: none, and the SDK uses public
+    /// STUN.
+    #[arg(
+        long,
+        env = "AD4M_SFU_ICE_SERVERS",
+        hide_env_values = true,
+        value_parser = non_empty(StringValueParser::new())
+    )]
+    pub sfu_ice_servers: Option<String>,
     /// UDP port the SFU binds. Default: a free port, chosen at each start.
     /// Fix it to forward it from a router; startup fails when it is taken.
     #[arg(long, env = "AD4M_SFU_UDP_PORT", value_parser = non_empty(value_parser!(u16)))]
@@ -465,6 +479,12 @@ impl RunArgs {
         overlay(&mut file.sfu_udp_port, &self.sfu_udp_port);
         overlay(&mut file.sfu_public_addr, &self.sfu_public_addr);
         overlay(&mut file.sfu_stun_server, &self.sfu_stun_server);
+        if let Some(json) = &self.sfu_ice_servers {
+            let servers = parse_ice_servers(json)
+                .map_err(anyhow::Error::msg)
+                .context("invalid --sfu-ice-servers / AD4M_SFU_ICE_SERVERS")?;
+            file.sfu_ice_servers = Some(servers);
+        }
         overlay(&mut file.log_dir, &self.log_dir);
         overlay(&mut file.public_origins, &self.public_origins);
         if self.identity_store_url.is_some()
@@ -547,6 +567,7 @@ impl RunArgs {
             ("sfu_udp_port", self.sfu_udp_port.is_some()),
             ("sfu_public_addr", self.sfu_public_addr.is_some()),
             ("sfu_stun_server", self.sfu_stun_server.is_some()),
+            ("sfu_ice_servers", self.sfu_ice_servers.is_some()),
             ("identity", identity),
             (
                 "auto_permit_cap_requests",
@@ -952,6 +973,13 @@ pub(crate) mod tests {
             "stun.c.example:3478",
         ),
         (
+            "/sfu_ice_servers",
+            "AD4M_SFU_ICE_SERVERS",
+            "--sfu-ice-servers",
+            r#"[{"urls":["turn:turn.b.example:3478"],"username":"b","credential":"b"}]"#,
+            r#"[{"urls":["stun:stun.c.example:3478"]}]"#,
+        ),
+        (
             "/identity/storeUrl",
             "AD4M_IDENTITY_STORE_URL",
             "--identity-store-url",
@@ -1029,6 +1057,11 @@ pub(crate) mod tests {
             sfu_udp_port: Some(40000),
             sfu_public_addr: Some("203.0.113.10".into()),
             sfu_stun_server: Some("stun.a.example:3478".into()),
+            sfu_ice_servers: Some(vec![rust_executor::sfu::IceServer {
+                urls: vec!["stun:stun.a.example:3478".into()],
+                username: None,
+                credential: None,
+            }]),
             identity: Some(rust_executor::config_file::IdentityFileSettings {
                 store_url: Some("http://127.0.0.1:8080".into()),
                 store_keys: Some(vec!["z6MkA".into()]),
@@ -1138,6 +1171,61 @@ pub(crate) mod tests {
             Some("http://127.0.0.1:8080")
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A TURN credential given to `--sfu-ice-servers` reaches the config and
+    /// the override that pins it, and neither is printed. A value that does not
+    /// parse is refused, naming the source and never the credential.
+    #[test]
+    fn the_ice_servers_flag_reaches_the_config_and_its_credential_is_never_shown() {
+        let _env = lock_env();
+        let json = r#"[{"urls":["turn:turn.example.org:3478"],"username":"caller","credential":"turn-secret"}]"#;
+        let resolved = resolve(&["--sfu-ice-servers", json], &[]).unwrap();
+        let servers = resolved.config.sfu_ice_servers.as_ref().expect("set");
+        assert_eq!(servers[0].credential.as_deref(), Some("turn-secret"));
+        assert_eq!(resolved.config.pinned_config_keys, vec!["sfu_ice_servers"]);
+        let printed = resolved.redacted_json();
+        assert_eq!(printed["sfuIceServers"][0]["credential"], REDACTED);
+        assert_eq!(
+            printed["configOverrides"]["sfu_ice_servers"][0]["credential"],
+            REDACTED
+        );
+        assert!(!printed.to_string().contains("turn-secret"), "{printed}");
+        let logged = format!("{:?}", resolved.config);
+        assert!(!logged.contains("turn-secret"), "{logged}");
+
+        for bad in [
+            // The whole array quoted once more: a string, not an array.
+            serde_json::to_string(json).unwrap(),
+            json.replace("credential", "credentail"),
+            "turn:turn-secret@turn.example.org".to_string(),
+        ] {
+            let error = resolve(&[], &[("AD4M_SFU_ICE_SERVERS", &bad)])
+                .err()
+                .expect("refused");
+            let error = format!("{error:#}");
+            assert!(error.contains("AD4M_SFU_ICE_SERVERS"), "{error}");
+            assert!(!error.contains("turn-secret"), "{error}");
+        }
+
+        // The same quoted array in the config file: the start error names the key only.
+        let dir = scratch_dir("ice-servers");
+        let quoted = serde_json::json!({ "sfu_ice_servers": json }).to_string();
+        let config = write_config(&dir, &quoted);
+        let error = resolve(&["--config", &config], &[]).err().expect("refused");
+        let error = format!("{error:#}");
+        assert!(error.contains("sfu_ice_servers"), "{error}");
+        assert!(!error.contains("turn-secret"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // A password inside a URL: refused at start, and never shown.
+        let userinfo = r#"[{"urls":["turn:caller:turn-secret@turn.example.org:3478"]}]"#;
+        let error = resolve(&["--sfu-ice-servers", userinfo], &[])
+            .err()
+            .expect("refused");
+        let error = format!("{error:#}");
+        assert!(error.contains("sfu_ice_servers"), "{error}");
+        assert!(!error.contains("turn-secret"), "{error}");
     }
 
     /// `--public-origin` (repeated or comma separated) / `AD4M_PUBLIC_ORIGINS` replace the
@@ -1404,7 +1492,7 @@ pub(crate) mod tests {
             checked += 1;
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-        assert_eq!(checked, 50, "every flag of run has a variable");
+        assert_eq!(checked, 51, "every flag of run has a variable");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
