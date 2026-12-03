@@ -26,9 +26,13 @@ Sandbox (`JsCore::new_for_language`):
 | HTTP, hash | `httpFetch` (10 s timeout, URL secrets redacted in errors), `hash` |
 | language context | `languageStorageDirectory`, `languageAddress`, `languageSettings` |
 | emit | `emitPerspectiveDiff`, `emitSyncStateChange`, `emitTelepresenceSignal`, `emitSignal` |
-| storage | `storageGet`, `storagePut`, `storageDelete`, `storageListKeys`; optional `readStorageFile`, `writeStorageFile` |
+| storage | `storageGet`, `storagePut`, `storageDelete`, `storageListKeys`; optional `readStorageFile`, `writeStorageFile` (atomic replace) |
 
 `host.js` is a wrapper. The ops behind it are also on globals that bundle code can call directly: `AGENT`, `HOLOCHAIN_SERVICE`, `LANGUAGE_CONTROLLER`.
+
+Key-value store: one SQLite file per language, `language-kv.sqlite` in its storage directory, opened by the isolate's thread on the first storage call. Each put and delete is one WAL transaction; a failed write throws to the language. Reads go per key, so the store does not live in the isolate's heap.
+
+Heap limit: each isolate may use `LANGUAGE_HEAP_LIMIT` (1 GiB) of V8 heap. Near the limit its callback stops the running script. The runtime then logs one error naming the language, fails the calls in flight and queued, and drops the isolate; every later call fails at once with the same error. The other languages and the executor go on.
 
 Threading:
 
@@ -45,7 +49,8 @@ Threading:
 - [rust-executor/src/js_core/mod.rs](../../../rust-executor/src/js_core/mod.rs): `JsCore`, `new_for_language` (permissions), `execute`.
 - [rust-executor/src/languages/language_runtime_handle.rs](../../../rust-executor/src/languages/language_runtime_handle.rs): `LANGUAGE_CALL_DEADLINE`, `wait_for_call`, `is_wasm_bundle`; [language_runtime.rs](../../../rust-executor/src/languages/language_runtime.rs): `CallKind`, `MAX_CONCURRENT_CALLS`, `process_requests`, `RunningRequest`.
 - [rust-executor/src/js_core/agent_extension.rs](../../../rust-executor/src/js_core/agent_extension.rs): `register_call_agent`, `CallAgent`, the agent of each call.
-- [rust-executor/src/js_core/options.rs](../../../rust-executor/src/js_core/options.rs): `ad4m_language_extensions()` (the op extensions every isolate gets), worker options, module loader.
+- [rust-executor/src/js_core/options.rs](../../../rust-executor/src/js_core/options.rs): `ad4m_language_extensions()` (the op extensions every isolate gets), worker options, `LANGUAGE_HEAP_LIMIT`, module loader.
+- [rust-executor/src/js_core/language_kv.rs](../../../rust-executor/src/js_core/language_kv.rs): the key-value store ops.
 - [rust-executor/src/js_core/host.js](../../../rust-executor/src/js_core/host.js): the `ad4m:host` module.
 - [rust-executor/src/js_core/language_bootstrap.js](../../../rust-executor/src/js_core/language_bootstrap.js): main module of every isolate; `initLanguage`, the export table, DOM and `Buffer` shims.
 - [rust-executor/src/js_core/agent_extension.rs](../../../rust-executor/src/js_core/agent_extension.rs), [languages_extension.rs](../../../rust-executor/src/js_core/languages_extension.rs), [signature_extension.rs](../../../rust-executor/src/js_core/signature_extension.rs), [utils_extension.rs](../../../rust-executor/src/js_core/utils_extension.rs): the ops.

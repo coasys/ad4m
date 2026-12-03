@@ -58,6 +58,14 @@ pub fn ad4m_language_extensions() -> Vec<deno_core::Extension> {
     ]
 }
 
+/// The most V8 heap one language's isolate may use. Past it the isolate is stopped and the
+/// language fails (`JsCore::out_of_memory`), and the executor and the other languages go on.
+/// Without a limit V8 sizes the heap from the machine's memory, and an isolate that reaches
+/// it aborts the whole process. 1 GiB is far above what a language holds in normal use (its
+/// KV store lives in SQLite, not in the heap) and low enough that a few failing languages
+/// cannot take the host's memory.
+pub const LANGUAGE_HEAP_LIMIT: usize = 1024 * 1024 * 1024;
+
 /// Create worker options for language-specific runtimes.
 /// These runtimes have the same Rust service extensions but minimal JS bootstrap.
 pub fn language_worker_options() -> WorkerOptions {
@@ -86,6 +94,9 @@ pub fn language_worker_options() -> WorkerOptions {
         #[cfg(not(feature = "generate_snapshot"))]
         residual_lazy_js_sources: super::residual_lazy::RESIDUAL_LAZY_JS_SOURCES,
         extensions: ad4m_language_extensions(),
+        create_params: Some(
+            deno_core::v8::Isolate::create_params().heap_limits(0, LANGUAGE_HEAP_LIMIT),
+        ),
         ..Default::default()
     }
 }

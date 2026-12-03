@@ -249,7 +249,7 @@ provide them (the wrappers throw a clear error at call time).
 - **Storage File I/O** — `readStorageFile`, `writeStorageFile`. Raw
   path-based read/write. Prefer the core KV (`storageGet` /
   `storagePut`) unless you specifically need filesystem-like
-  semantics (custom layouts, large blobs).
+  semantics (custom layouts, shared paths).
 
 ## Reference Languages
 

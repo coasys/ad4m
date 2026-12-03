@@ -18,7 +18,7 @@ use crate::languages::LanguageContext;
 
 use super::language_runtime::{
     CallKind, LanguageOperation, LanguageRuntime, LanguageRuntimeRequest, QueuedRequests,
-    RunningRequest,
+    RunningRequest, StopReason,
 };
 
 /// How long a script call into a language (`Execute`) may run before the calls behind it stop
@@ -80,6 +80,8 @@ pub struct LanguageRuntimeHandle {
     running: RunningRequest,
     /// The requests sent and not yet started by the runtime (`queue_report`).
     queued: QueuedRequests,
+    /// Set by the runtime when it stops for good: every call then fails with it.
+    stopped: StopReason,
     /// Set by `load_module` (`is_wasm_bundle`): the language is wasm-bindgen
     /// output, so every call into it runs ordered, a concurrent-marked one
     /// included — `send` rewrites such a call's kind before it is sent.
@@ -109,6 +111,8 @@ impl LanguageRuntimeHandle {
         let runtime_running = running.clone();
         let queued = QueuedRequests::default();
         let runtime_queued = queued.clone();
+        let stopped = StopReason::default();
+        let runtime_stopped = stopped.clone();
 
         std::thread::Builder::new()
             .name(format!("lang-{}", &addr[..prefix_len]))
@@ -129,7 +133,7 @@ impl LanguageRuntimeHandle {
                     }
 
                     runtime
-                        .process_requests(rx, runtime_running, runtime_queued)
+                        .process_requests(rx, runtime_running, runtime_queued, runtime_stopped)
                         .await;
                 });
             })
@@ -144,6 +148,7 @@ impl LanguageRuntimeHandle {
             call_stats: Arc::default(),
             running,
             queued,
+            stopped,
             wasm: Default::default(),
         })
     }
@@ -163,6 +168,7 @@ impl LanguageRuntimeHandle {
             call_stats: Arc::default(),
             running: RunningRequest::default(),
             queued: QueuedRequests::default(),
+            stopped: StopReason::default(),
             wasm: Default::default(),
         }
     }
@@ -195,6 +201,11 @@ impl LanguageRuntimeHandle {
                 .ordered
                 .map(|(_, since)| since.elapsed()),
         })
+    }
+
+    /// Why the runtime stopped for good, once it has (`StopReason`).
+    fn stopped(&self) -> Option<String> {
+        self.stopped.get().cloned()
     }
 
     /// Test-only: mark the language WASM, as `load_module` does on a real bundle.
@@ -307,6 +318,9 @@ impl LanguageRuntimeHandle {
         );
         // A call refused below (busy, channel closed) counts as an error.
         let counted = kind.is_some().then(|| self.call_stats.start());
+        if let Some(reason) = self.stopped() {
+            return Err(reason);
+        }
         if kind == Some(CallKind::Ordered) {
             // Not queued behind a call that has run past the deadline: retries during a hang
             // would pile up in the channel. A concurrent call does not wait for that call.
@@ -339,7 +353,10 @@ impl LanguageRuntimeHandle {
                     id,
                     started: started.clone(),
                 })
-                .map_err(|e| format!("Language runtime channel closed: {}", e))?;
+                .map_err(|e| {
+                    self.stopped()
+                        .unwrap_or_else(|| format!("Language runtime channel closed: {}", e))
+                })?;
         }
 
         let response = if let Some(kind) = kind {
@@ -356,8 +373,10 @@ impl LanguageRuntimeHandle {
             ran_from.saturating_duration_since(queued_at),
         );
         crate::call_diag::phase("language_call", ended.saturating_duration_since(ran_from));
-        let result =
-            response.map_err(|e| format!("Language runtime dropped without responding: {}", e))?;
+        let result = response.map_err(|e| {
+            self.stopped()
+                .unwrap_or_else(|| format!("Language runtime dropped without responding: {}", e))
+        })?;
         if let Some(call) = counted {
             call.finish(result.is_ok());
         }

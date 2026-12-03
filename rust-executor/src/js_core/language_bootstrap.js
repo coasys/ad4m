@@ -78,8 +78,19 @@ if (typeof globalThis.LANGUAGE_CONTROLLER === "object" && globalThis.LANGUAGE_CO
     globalThis.LANGUAGE_CONTROLLER.readStorageFile = function(path) {
         return Deno.readTextFileSync(path);
     };
+    // A temporary file beside the target, then a rename: a reader, or the
+    // file after a crash, has the old content or the new, never a part. The
+    // temporary name is new for every write, so executors that share a
+    // directory never write into each other's temporary file.
     globalThis.LANGUAGE_CONTROLLER.writeStorageFile = function(path, content) {
-        Deno.writeTextFileSync(path, content);
+        var temp = path + "." + crypto.randomUUID() + ".tmp";
+        try {
+            Deno.writeTextFileSync(temp, content);
+            Deno.renameSync(temp, path);
+        } catch (e) {
+            try { Deno.removeSync(temp); } catch (_) { /* never written */ }
+            throw e;
+        }
     };
 }
 

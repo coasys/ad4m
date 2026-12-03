@@ -8,6 +8,8 @@ pub mod capability;
 mod conductor_languages;
 pub mod error;
 #[cfg(test)]
+mod heap_limit_tests;
+#[cfg(test)]
 mod install_tests;
 /// How long one request to the language language may take before an install
 /// gives up on it. Its store is consistent, so this bounds a request that

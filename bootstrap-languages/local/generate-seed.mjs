@@ -7,6 +7,8 @@
 // The output directory receives:
 //   docker_seed.json          — seed file for the executor
 //   languages/<hash>/bundle.js — pre-populated language bundles
+//   language-language-store/  — address.txt and the language-language's
+//                               meta-<hash>.json / bundle-<hash>.js files
 //
 // The hash algorithm matches the executor's calculate_language_hash():
 //   SHA-256 → CIDv1 (raw codec 0x00) → multibase base58btc → "Qm" prefix
@@ -115,16 +117,20 @@ writeFileSync(
     JSON.stringify(seed, null, 2)
 );
 
-// Build language-language KV file so storageGet("bundle-<hash>") and
-// storageGet("meta-<hash>") both work at executor startup. Without these,
+// The language-language's store in its shared mode (`storagePath`, see
+// language-language.js): one meta-<hash>.json and one bundle-<hash>.js per
+// bootstrap language, so expressionGet and languageGetSource find them at
+// executor startup. Point the language's `storagePath` setting at a copy of
+// this directory inside its storage directory. Without these,
 // applyTemplateAndPublish (used by Flux createCommunity) fails with
 // "Language not found" because expressionGet returns null.
 const langLangAddr = addresses.languageLanguage;
-const kv = {};
+const storeDir = join(outputDir, "language-language-store");
+mkdirSync(storeDir, { recursive: true });
 for (const lang of LANGUAGES) {
     if (lang.role === "languageLanguage") continue;
     const addr = addresses[lang.role];
-    kv[langLangAddr + "::bundle-" + addr] = bundles[lang.role];
+    writeFileSync(join(storeDir, "bundle-" + addr + ".js"), bundles[lang.role]);
 
     const expression = {
         author: "",
@@ -141,15 +147,9 @@ for (const lang of LANGUAGES) {
         },
         proof: { key: "", signature: "" },
     };
-    kv[langLangAddr + "::meta-" + addr] = JSON.stringify(expression);
+    writeFileSync(join(storeDir, "meta-" + addr + ".json"), JSON.stringify(expression));
 }
-const sortedKv = {};
-Object.keys(kv).sort().forEach(k => { sortedKv[k] = kv[k]; });
-
-const kvDir = join(outputDir, "language-language-kv");
-mkdirSync(kvDir, { recursive: true });
-writeFileSync(join(kvDir, "ad4m-language-kv.json"), JSON.stringify(sortedKv));
-writeFileSync(join(kvDir, "address.txt"), langLangAddr);
+writeFileSync(join(storeDir, "address.txt"), langLangAddr);
 
 // Write file-storage language hash so downstream tooling can patch
 // hardcoded FILE_STORAGE_LANGUAGE constants to use the local version.
@@ -160,5 +160,5 @@ if (addresses.fileStorageLanguage) {
 
 console.log("\nSeed written to: " + join(outputDir, "docker_seed.json"));
 console.log("Pre-seed languages in: " + join(outputDir, "languages"));
-console.log("Language-language KV: " + join(kvDir, "ad4m-language-kv.json"));
+console.log("Language-language store: " + storeDir);
 console.log("Language-language address: " + langLangAddr);
