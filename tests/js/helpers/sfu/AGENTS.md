@@ -313,10 +313,10 @@ it, F its fixed traffic. Constants (measured with the e2e source below):
   and under the traffic the same step waits until two fresh rate windows
   have both shown the shortfall. Downlink NACKs are not a separate signal:
   str0m emits `MediaEgressStats` on this same 30 s stats timer, and a NACK
-  in that interval can predate the shortfall. The upgrade line is
-  E >= H * (C + F + step), and a granted step also needs the latest
-  estimate at E >= C + F + step, so an earlier peak alone never buys a
-  layer. With no bottleneck, str0m's estimate settles near the traffic it carries
+  in that interval can predate the shortfall. An upgrade hold starts at
+  E >= H * (C + F + step), and the step is granted at its end only if the
+  latest estimate is at E >= C + F + step, so an earlier reading alone never
+  buys a layer. With no bottleneck, str0m's estimate settles near the traffic it carries
   (about 1.5 times at full state). An overuse sets the estimate to 0.85 of
   the observed throughput and holds it there. That reading is under the
   traffic, so a cap that holds it for two windows is stepped down, and a
@@ -348,20 +348,17 @@ the moment a live layer's rate is first measured) lowers the loop's timeout.
   wait again. One fresh window under the traffic, including a reading on
   the 0.85 floor, does not step down. No estimate, or zero traffic, clears
   the timers and never steps.
-- Upgrades: the receiver has one hold (`hold_since`, `hold_peak`). It starts
-  when the estimate fits the cheapest step, E >= H * (C + F + step), and lasts
-  `UPGRADE_HOLD`. A dip does not reset it, because a loaded host's estimate is
-  a sawtooth: a probe reads far above the line and overuse drops it within a
-  second or two. The hold keeps the highest estimate seen, P. At its end
-  steps are granted in one run, cheapest first, one layer per track. With
-  `granted` the steps already granted in this run, each next step must pass
-  both P >= H * (C + F + granted + step) and, for the latest estimate E,
-  E >= C + F + granted + step (no headroom); str0m reports only changes, so
-  the latest report is the current one. The second check is for a capped
-  link, whose estimate sits over the traffic and under the traffic with a
-  step: P alone would let one probe spike buy that layer. A hold whose
-  latest estimate does not cover the cheapest step grants nothing, and a
-  later estimate that fits starts a new one. A collapse
+- Upgrades: the receiver has one hold (`hold_since`), and one hold grants one
+  step. It starts when the estimate fits the cheapest step,
+  E >= H * (C + F + step), and lasts `UPGRADE_HOLD`. A dip does not end it,
+  because a loaded host's estimate is a sawtooth: a probe reads far above the
+  line and overuse drops it within a second or two. At its end only the
+  cheapest step is granted, and only if the latest estimate covers
+  E >= C + F + step (no headroom); str0m reports only changes, so the latest
+  report is the current one. This check is for a capped link, whose estimate
+  sits over the traffic and under the traffic with a step: one probe spike
+  must not buy that layer. Else nothing is granted, and a later estimate that
+  fits starts a new hold. A further step needs a new hold. A collapse
   (`STEP_DOWN_IMMEDIATE`), a ceiling change, a track-set change, a completed
   switch, or no step left to take ends the hold. So does anything that blocks
   upgrades: the target layer, a forwarded video or an audio track without a
@@ -386,8 +383,7 @@ the moment a live layer's rate is first measured) lowers the loop's timeout.
   video; highest: per track the most a layer up to its permitted top costs,
   as a middle layer can measure above the top one).
 - A cap change is logged at `debug` (`rust_executor::sfu::simulcast`:
-  receiver, track, old and new layer, estimate, fixed, spent, layer rates;
-  an upgrade logs the hold's highest estimate).
+  receiver, track, old and new layer, estimate, fixed, spent, layer rates).
 
 The e2e video source (`videoSource`, `tests/js/helpers/sfu/e2e/media.ts`) is
 a drifting gradient with soft moving discs and light noise: it compresses like
