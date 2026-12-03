@@ -28,6 +28,8 @@ export interface WsClientHandlers {
     onStatusChanged?(msg: Extract<ServerWsMessage, { type: "status-changed" }>): void;
     /** A member sealed room key versions to this agent. */
     onKeysGranted(msg: Extract<ServerWsMessage, { type: "keys-granted" }>): void;
+    /** A member signed in without every room key version: grant them. Not presence. */
+    onKeyNeeded(msg: Extract<ServerWsMessage, { type: "key-needed" }>): void;
     /** Called on every successful (re)connect — the natural point to kick
      * off an HTTP catch-up sync in case anything was missed while offline. */
     onOpen?(): void;
@@ -224,6 +226,9 @@ export class WsClient {
                 break;
             case "keys-granted":
                 this.opts.handlers.onKeysGranted(msg);
+                break;
+            case "key-needed":
+                this.opts.handlers.onKeyNeeded(msg);
                 break;
             default:
                 console.warn(

@@ -103,6 +103,43 @@ test("on connect, agent receives an online-agents snapshot; a second connect tri
   });
 });
 
+test("a member that authenticates without the room's keys is announced with key-needed, not as an online peer, and no more once it holds them", async () => {
+  await withServer(async (server) => {
+    const roomId = randomUUID();
+    const admin = await createTestAgent();
+    const adminToken = await authenticateAgent(server.url, roomId, admin);
+    const { roomKey } = await clientSideRotate(server.url, roomId, adminToken);
+    const adminWs = await openAuthenticatedWs(server.wsUrl, roomId, adminToken);
+    const adminMessages = collectMessages(adminWs);
+
+    // The joiner authenticates over HTTP and opens no WebSocket: its first catch-up may fail before it would.
+    const joiner = await createTestAgent();
+    await postJson(`${server.url}/rooms/${roomId}/acl`, { action: "add", did: joiner.did }, adminToken);
+    await authenticateAgent(server.url, roomId, joiner);
+    assert.deepEqual(await adminMessages.waitForType("key-needed"), { type: "key-needed", did: joiner.did });
+
+    const grant = await postJson(
+      `${server.url}/rooms/${roomId}/keys/grant`,
+      { targetDid: joiner.did, keys: [{ version: 1, encryptedKey: sealToDid(joiner.did, roomKey) }] },
+      adminToken,
+    );
+    assert.equal(grant.status, 200);
+    // Holding every key, it authenticates again unannounced. A second joiner is the sentinel.
+    await authenticateAgent(server.url, roomId, joiner);
+    const second = await createTestAgent();
+    await postJson(`${server.url}/rooms/${roomId}/acl`, { action: "add", did: second.did }, adminToken);
+    await authenticateAgent(server.url, roomId, second);
+    await waitFor(() => adminMessages.messages.some((m) => m.type === "key-needed" && m.did === second.did));
+    assert.deepEqual(
+      adminMessages.messages.filter((m) => m.type === "key-needed").map((m) => m.did),
+      [joiner.did, second.did],
+    );
+    // Neither opened a WebSocket, so neither is an online peer.
+    assert.deepEqual(adminMessages.messages.filter((m) => m.type === "peer-joined"), []);
+    closeAll(adminWs);
+  });
+});
+
 test("a key grant tells the grantee's sockets which versions it received", async () => {
   await withServer(async (server) => {
     const roomId = randomUUID();

@@ -1,7 +1,8 @@
 /**
  * Paged /render (a snapshot pinned at `upto`, keyset-paged on
- * (sequence, link_hash)), paged /sync, and compressed answers. A request
- * without `limit` gets a page of DEFAULT_PAGE_LIMIT.
+ * (sequence, link_hash)), paged /sync, and compressed answers. The server
+ * sizes every page by bytes (PAGE_BYTES) and items (MAX_PAGE_ITEMS); a
+ * client's `limit` is ignored.
  */
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -14,15 +15,19 @@ import {
   createTestAgent,
   getJson,
   linkHashOf,
+  makeBatchCommit,
+  randomLinkHash,
   startTestServer,
   type TestAgent,
+  type JsonResponse,
   type TestServerHandle,
 } from "./helpers.js";
-import { DEFAULT_PAGE_LIMIT } from "../src/routes.js";
-import type { LinkExpression, PerspectiveDiff } from "../src/types.js";
+import { MAX_PAGE_ITEMS, PAGE_BYTES } from "../src/routes.js";
+import type { BatchCommit, CommitEntry, EncryptedBatch, LinkExpression } from "../src/types.js";
 
 interface RenderPage {
   links: LinkExpression[];
+  batches: Array<{ sequence: number; batch: EncryptedBatch; hashes: string[] }>;
   revision: string;
   sequence: number;
   upto: number;
@@ -30,7 +35,7 @@ interface RenderPage {
 }
 
 interface SyncPage {
-  diffs: Array<PerspectiveDiff & { sequence: number }>;
+  diffs: Array<CommitEntry & { sequence: number }>;
   revision: string;
   sequence: number;
   next: number | null;
@@ -51,24 +56,28 @@ async function withRoom(
 }
 
 /** Commits straight into the DB: the commit rate limit would make 60 HTTP commits take a minute. */
-function commit(server: TestServerHandle, roomId: string, did: string, diff: PerspectiveDiff): number {
-  return server.built.db.applyDiffAndAppend(roomId, diff, did).sequence;
+function commit(server: TestServerHandle, roomId: string, did: string, entry: CommitEntry): number {
+  return server.built.db.applyDiffAndAppend(roomId, entry, did).sequence;
 }
 
-async function makeLinks(agent: TestAgent, n: number, tag: string): Promise<LinkExpression[]> {
+/** `n` links whose encrypted JSON is about `bytes` long each. */
+async function makeLinks(agent: TestAgent, n: number, tag: string, bytes = 0): Promise<LinkExpression[]> {
   const links: LinkExpression[] = [];
   for (let i = 0; i < n; i++) {
-    links.push(await createSignedLink(agent, { source: `${tag}-${i}`, predicate: "p", target: "t" }));
+    // Base64 makes the ciphertext 4/3 of the plaintext.
+    const target = "t".repeat(Math.floor((bytes * 3) / 4));
+    links.push(await createSignedLink(agent, { source: `${tag}-${i}`, predicate: "p", target }));
   }
   return links;
 }
 
-async function renderAll(server: TestServerHandle, roomId: string, token: string, limit: number): Promise<RenderPage[]> {
+/** Every page of a render, sending `query` (such as a `limit`) with each request. */
+async function renderAll(server: TestServerHandle, roomId: string, token: string, query = ""): Promise<RenderPage[]> {
   const pages: RenderPage[] = [];
   let next: string | null = null;
   do {
-    const query: string = next === null ? `limit=${limit}` : `limit=${limit}&next=${encodeURIComponent(next)}`;
-    const res = await getJson<RenderPage>(`${server.url}/rooms/${roomId}/render?${query}`, token);
+    const params: string = [query, next === null ? "" : `next=${encodeURIComponent(next)}`].filter(Boolean).join("&");
+    const res: JsonResponse<RenderPage> = await getJson<RenderPage>(`${server.url}/rooms/${roomId}/render?${params}`, token);
     assert.equal(res.status, 200);
     pages.push(res.body);
     next = res.body.next;
@@ -76,10 +85,27 @@ async function renderAll(server: TestServerHandle, roomId: string, token: string
   return pages;
 }
 
+/** Every page of the diff log after `since`, sending `query` with each request. */
+async function syncAll(server: TestServerHandle, roomId: string, token: string, since = 0, query = ""): Promise<SyncPage[]> {
+  const pages: SyncPage[] = [];
+  for (;;) {
+    const params = [`since=${since}`, query].filter(Boolean).join("&");
+    const res = await getJson<SyncPage>(`${server.url}/rooms/${roomId}/sync?${params}`, token);
+    assert.equal(res.status, 200);
+    pages.push(res.body);
+    if (res.body.next === null) return pages;
+    since = res.body.next;
+  }
+}
+
+/** The UTF-8 bytes of the JSON a page's items take, as the server counts them. */
+function itemBytes(items: unknown[]): number {
+  return items.reduce<number>((sum, item) => sum + Buffer.byteLength(JSON.stringify(item), "utf8"), 0);
+}
+
 /** The hashes of the room's active links, read straight from the DB. */
 function activeHashes(server: TestServerHandle, roomId: string): string[] {
-  return server.built.db
-    .getActiveLinkPage(roomId, Number.MAX_SAFE_INTEGER, { sequence: 0, hash: "" }, Number.MAX_SAFE_INTEGER)
+  return [...server.built.db.activeLinksAfter(roomId, Number.MAX_SAFE_INTEGER, { sequence: 0, hash: "" })]
     .map((row) => row.link_hash);
 }
 
@@ -95,57 +121,147 @@ function rawGet(url: string, headers: Record<string, string>): Promise<{ headers
   });
 }
 
-test("render and sync without limit answer one page of DEFAULT_PAGE_LIMIT, in the paged shape", async () => {
+test("render and sync pages are sized by bytes, whatever limit the client sends", async () => {
   await withRoom(async ({ server, roomId, agent, token }) => {
-    const links = await makeLinks(agent, DEFAULT_PAGE_LIMIT + 1, "default");
+    // About 7 links of 130 kB fit a page.
+    const links = await makeLinks(agent, 20, "big", 130_000);
     for (const link of links) commit(server, roomId, agent.did, { additions: [link], removals: [] });
 
-    const render = await getJson<RenderPage>(`${server.url}/rooms/${roomId}/render`, token);
-    assert.equal(render.status, 200);
-    assert.deepEqual(Object.keys(render.body).sort(), ["links", "next", "revision", "sequence", "upto"]);
-    assert.equal(render.body.links.length, DEFAULT_PAGE_LIMIT);
-    assert.equal(render.body.upto, DEFAULT_PAGE_LIMIT + 1);
-    assert.equal(typeof render.body.next, "string");
-    const rest = await getJson<RenderPage>(
-      `${server.url}/rooms/${roomId}/render?next=${encodeURIComponent(render.body.next!)}`, token);
-    assert.equal(rest.body.links.length, 1);
-    assert.equal(rest.body.next, null);
+    const pages = await renderAll(server, roomId, token);
+    assert.deepEqual(Object.keys(pages[0]).sort(), ["batches", "links", "next", "revision", "sequence", "upto"]);
+    assert.ok(pages.length >= 3, `20 links of 130 kB take several pages, got ${pages.length}`);
+    for (const page of pages) {
+      assert.ok(page.links.length > 1, "a page holds every link that fits, not one");
+      assert.ok(itemBytes(page.links) <= PAGE_BYTES, "no page passes PAGE_BYTES");
+      assert.equal(page.upto, 20);
+    }
+    assert.deepEqual(pages.flatMap((p) => p.links.map(linkHashOf)), links.map(linkHashOf), "every link once, in order");
 
-    const sync = await getJson<SyncPage>(`${server.url}/rooms/${roomId}/sync?since=0`, token);
-    assert.equal(sync.status, 200);
-    assert.deepEqual(Object.keys(sync.body).sort(), ["diffs", "next", "revision", "sequence"]);
-    assert.equal(sync.body.diffs.length, DEFAULT_PAGE_LIMIT);
-    assert.equal(sync.body.next, DEFAULT_PAGE_LIMIT);
-    assert.deepEqual(sync.body.diffs[0], { additions: [links[0]], removals: [], sequence: 1 });
+    // The bundle in use asks for 500 links per render page and 100 diffs per sync page; any limit is ignored.
+    for (const limit of ["limit=1", "limit=500", "limit=0", "limit=abc"]) {
+      assert.deepEqual(await renderAll(server, roomId, token, limit), pages, limit);
+    }
+
+    const syncPages = await syncAll(server, roomId, token);
+    assert.ok(syncPages.length >= 3);
+    for (const page of syncPages) {
+      assert.ok(page.diffs.length > 1);
+      assert.ok(itemBytes(page.diffs.map(({ sequence: _, ...entry }) => entry)) <= PAGE_BYTES);
+      assert.equal(page.sequence, 20, "sequence is still the room's latest");
+    }
+    assert.deepEqual(syncPages.flatMap((p) => p.diffs.map((d) => d.sequence)), links.map((_, i) => i + 1));
+    assert.deepEqual(syncPages.map((p) => p.next), [...syncPages.slice(1).map((p) => p.diffs[0].sequence - 1), null]);
+    assert.deepEqual(await syncAll(server, roomId, token, 0, "limit=100"), syncPages);
   });
 });
 
-test("paged render returns every active link once, in pages of at most limit, pinned at one upto", async () => {
+test("pages count UTF-8 bytes, not characters", async () => {
   await withRoom(async ({ server, roomId, agent, token }) => {
-    const single = await makeLinks(agent, 13, "single");
-    for (const link of single) commit(server, roomId, agent.did, { additions: [link], removals: [] });
-    // Many links at one sequence: the link_hash half of the keyset orders them.
-    const batch = await makeLinks(agent, 12, "batch");
-    commit(server, roomId, agent.did, { additions: batch, removals: [] });
+    // 200,000 three-byte characters: 600 kB each, so two never share a page,
+    // though their 400,000 characters would.
+    const wide = "€".repeat(200_000);
+    const links = [
+      await createSignedLink(agent, { source: "wide-0", predicate: "p", target: wide }),
+      await createSignedLink(agent, { source: "wide-1", predicate: "p", target: wide }),
+    ];
+    for (const link of links) commit(server, roomId, agent.did, { additions: [link], removals: [] });
+    for (let i = 0; i < 2; i++) {
+      commit(server, roomId, agent.did, {
+        batch: { ciphertext: wide, nonce: `n${i}`, key_version: 1 },
+        added: [randomLinkHash()],
+        removed: [],
+      });
+    }
 
-    const pages = await renderAll(server, roomId, token, 10);
-    assert.deepEqual(pages.map((p) => p.links.length), [10, 10, 5]);
-    assert.ok(pages.every((p) => p.upto === 14), "every page names the snapshot's upto");
-    assert.equal(pages[2].next, null);
+    const pages = await renderAll(server, roomId, token);
+    assert.equal(pages.length, 4, "each wide link or batch takes a page of its own");
+    for (const page of pages) assert.ok(itemBytes([...page.links, ...page.batches]) <= PAGE_BYTES);
 
-    const hashes = pages.flatMap((p) => p.links.map(linkHashOf));
-    assert.equal(new Set(hashes).size, 25, "no link is sent twice");
-    assert.deepEqual(new Set(hashes), new Set([...single, ...batch].map(linkHashOf)));
+    const syncPages = await syncAll(server, roomId, token);
+    assert.deepEqual(syncPages.map((p) => p.diffs.map((d) => d.sequence)), [[1], [2], [3], [4]]);
+  });
+});
+
+test("a diff or batch larger than a page goes alone and whole, in render and sync", async () => {
+  await withRoom(async ({ server, roomId, agent, token }) => {
+    const small = makeBatchCommit([randomLinkHash(), randomLinkHash()]);
+    // 1.2 MB of ciphertext, 1.6 MB in base64: more than a page.
+    const big = makeBatchCommit([randomLinkHash(), randomLinkHash(), randomLinkHash()], [], 1_200_000);
+    const after = makeBatchCommit([randomLinkHash()]);
+    for (const entry of [small, big, after]) commit(server, roomId, agent.did, entry);
+
+    const pages = await renderAll(server, roomId, token);
+    const batchesOf = (page: RenderPage) => page.batches.map((b) => ({ sequence: b.sequence, hashes: b.hashes }));
+    assert.deepEqual(pages.map(batchesOf), [
+      [{ sequence: 1, hashes: [...small.added].sort() }],
+      [{ sequence: 2, hashes: [...big.added].sort() }],
+      [{ sequence: 3, hashes: after.added }],
+    ]);
+    assert.deepEqual(pages[1].batches[0].batch, big.batch, "the batch arrives whole");
+    assert.ok(pages.every((p) => p.links.length === 0));
+
+    const syncPages = await syncAll(server, roomId, token);
+    assert.deepEqual(syncPages.map((p) => p.diffs.map((d) => d.sequence)), [[1], [2], [3]]);
+    assert.deepEqual((syncPages[1].diffs[0] as BatchCommit).batch, big.batch);
+
+    // A per-link diff larger than a page goes alone too.
+    const [huge] = await makeLinks(agent, 1, "huge", 1_100_000);
+    commit(server, roomId, agent.did, { additions: [huge], removals: [] });
+    const tail = await syncAll(server, roomId, token, 1);
+    assert.deepEqual(tail.map((p) => p.diffs.map((d) => d.sequence)), [[2], [3], [4]]);
+    const renderTail = (await renderAll(server, roomId, token)).slice(-1)[0];
+    assert.deepEqual(renderTail.links.map(linkHashOf), [linkHashOf(huge)]);
+  });
+});
+
+test("a page carries at most MAX_PAGE_ITEMS links or diffs, however small", async () => {
+  await withRoom(async ({ server, roomId, agent, token }) => {
+    const db = server.built.db;
+    db.raw.transaction(() => {
+      for (let i = 0; i <= MAX_PAGE_ITEMS; i++) commit(server, roomId, agent.did, makeBatchCommit([randomLinkHash()], [], 8));
+    })();
+
+    const pages = await renderAll(server, roomId, token);
+    assert.deepEqual(pages.map((p) => p.batches.length), [MAX_PAGE_ITEMS, 1]);
+    const syncPages = await syncAll(server, roomId, token);
+    assert.deepEqual(syncPages.map((p) => p.diffs.length), [MAX_PAGE_ITEMS, 1]);
+  });
+});
+
+test("render counts every hash of a batch against the page budgets before it admits the batch", async () => {
+  await withRoom(async ({ server, roomId, agent, token }) => {
+    const hashes = (n: number) => Array.from({ length: n }, randomLinkHash);
+    const hashCounts = async () =>
+      (await renderAll(server, roomId, token)).map((p) => p.batches.map((b) => b.hashes.length));
+
+    // Two batches of 3,000 hashes each fit MAX_PAGE_ITEMS alone, not together.
+    for (const entry of [makeBatchCommit(hashes(3000)), makeBatchCommit(hashes(3000))]) {
+      commit(server, roomId, agent.did, entry);
+    }
+    assert.deepEqual(await hashCounts(), [[3000], [3000]]);
+
+    // A batch with more hashes than MAX_PAGE_ITEMS goes alone, on a page of its own.
+    commit(server, roomId, agent.did, makeBatchCommit(hashes(MAX_PAGE_ITEMS + 1)));
+    assert.deepEqual(await hashCounts(), [[3000], [3000], [MAX_PAGE_ITEMS + 1]]);
+  });
+
+  await withRoom(async ({ server, roomId, agent, token }) => {
+    // 800 kB of base64 and 4,000 hashes (about 270 kB) pass PAGE_BYTES together, not MAX_PAGE_ITEMS.
+    commit(server, roomId, agent.did, makeBatchCommit([randomLinkHash()], [], 600_000));
+    commit(server, roomId, agent.did, makeBatchCommit(Array.from({ length: 4000 }, randomLinkHash)));
+    const pages = await renderAll(server, roomId, token);
+    assert.deepEqual(pages.map((p) => p.batches.map((b) => b.hashes.length)), [[1], [4000]]);
   });
 });
 
 test("a paged render stays a snapshot under concurrent writes, and the tail from upto completes it", async () => {
   await withRoom(async ({ server, roomId, agent, token }) => {
-    const initial = await makeLinks(agent, 30, "init");
+    const initial = await makeLinks(agent, 30, "init", 130_000);
     for (const link of initial) commit(server, roomId, agent.did, { additions: [link], removals: [] });
 
-    const first = await getJson<RenderPage>(`${server.url}/rooms/${roomId}/render?limit=10`, token);
+    const first = await getJson<RenderPage>(`${server.url}/rooms/${roomId}/render`, token);
     assert.equal(first.body.upto, 30);
+    assert.ok(first.body.next !== null);
     const sentFirst = new Set(first.body.links.map(linkHashOf));
     const notYetSent = initial.find((l) => !sentFirst.has(linkHashOf(l)))!;
     const alreadySent = first.body.links[0];
@@ -158,10 +274,9 @@ test("a paged render stays a snapshot under concurrent writes, and the tail from
     commit(server, roomId, agent.did, { additions: [], removals: [alreadySent] });
 
     const pages = [first.body];
-    let next = first.body.next;
+    let next: string | null = first.body.next;
     while (next !== null) {
-      const res = await getJson<RenderPage>(
-        `${server.url}/rooms/${roomId}/render?limit=10&next=${encodeURIComponent(next)}`, token);
+      const res: JsonResponse<RenderPage> = await getJson<RenderPage>(`${server.url}/rooms/${roomId}/render?next=${encodeURIComponent(next)}`, token);
       assert.equal(res.body.upto, 30, "later pages keep the first page's upto");
       pages.push(res.body);
       next = res.body.next;
@@ -173,54 +288,22 @@ test("a paged render stays a snapshot under concurrent writes, and the tail from
     // Client view: snapshot, then the diff log after upto.
     const state = new Map<string, LinkExpression>();
     for (const page of pages) for (const l of page.links) state.set(linkHashOf(l), l);
-    const tail = await getJson<SyncPage>(`${server.url}/rooms/${roomId}/sync?since=30&limit=100`, token);
-    for (const d of tail.body.diffs) {
+    const [tail] = await syncAll(server, roomId, token, 30);
+    for (const d of tail.diffs) {
+      if (!("additions" in d)) throw new Error("a per-link room's log holds per-link diffs");
       for (const l of d.additions) state.set(linkHashOf(l), l);
       for (const l of d.removals) state.delete(linkHashOf(l));
     }
     assert.deepEqual(new Set(state.keys()), new Set(activeHashes(server, roomId)));
-    assert.equal(tail.body.next, null);
-    assert.equal(tail.body.revision, server.built.db.getRoomRevision(roomId));
+    assert.equal(tail.next, null);
+    assert.equal(tail.revision, server.built.db.getRoomRevision(roomId));
   });
 });
 
-test("paged sync returns at most limit diffs, each with its sequence, and next until the log ends", async () => {
-  await withRoom(async ({ server, roomId, agent, token }) => {
-    const links = await makeLinks(agent, 7, "s");
-    for (const link of links) commit(server, roomId, agent.did, { additions: [link], removals: [] });
-
-    const seen: SyncPage[] = [];
-    let since = 0;
-    for (;;) {
-      const res = await getJson<SyncPage>(`${server.url}/rooms/${roomId}/sync?since=${since}&limit=3`, token);
-      assert.equal(res.status, 200);
-      assert.equal(res.body.sequence, 7, "sequence is still the room's latest");
-      seen.push(res.body);
-      if (res.body.next === null) break;
-      since = res.body.next;
-    }
-    assert.deepEqual(seen.map((p) => p.diffs.map((d) => d.sequence)), [[1, 2, 3], [4, 5, 6], [7]]);
-    assert.deepEqual(seen.map((p) => p.next), [3, 6, null]);
-
-    assert.deepEqual(
-      seen.flatMap((p) => p.diffs.map(({ additions, removals }) => ({ additions, removals }))),
-      links.map((link) => ({ additions: [link], removals: [] })),
-    );
-
-    const empty = await getJson<SyncPage>(`${server.url}/rooms/${roomId}/sync?since=7&limit=3`, token);
-    assert.deepEqual(empty.body.diffs, []);
-    assert.equal(empty.body.next, null);
-  });
-});
-
-test("render and sync refuse an unusable limit or cursor", async () => {
+test("render refuses an unusable cursor", async () => {
   await withRoom(async ({ server, roomId, token }) => {
-    for (const q of ["limit=0", "limit=-1", "limit=abc", "limit=5001"]) {
-      assert.equal((await getJson(`${server.url}/rooms/${roomId}/render?${q}`, token)).status, 400, q);
-      assert.equal((await getJson(`${server.url}/rooms/${roomId}/sync?since=0&${q}`, token)).status, 400, q);
-    }
     for (const next of ["garbage", Buffer.from("[1,2]").toString("base64url"), Buffer.from('["a",1,"h"]').toString("base64url")]) {
-      const res = await getJson(`${server.url}/rooms/${roomId}/render?limit=10&next=${next}`, token);
+      const res = await getJson(`${server.url}/rooms/${roomId}/render?next=${next}`, token);
       assert.equal(res.status, 400, next);
     }
   });
