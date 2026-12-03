@@ -16,11 +16,14 @@ use ad4m_identity_core::requests::{
 };
 use ad4m_identity_core::{x25519_multikey_of, BotScope, X25519Secret};
 use axum::http::StatusCode;
+use base64::Engine as _;
 use ed25519_dalek::SigningKey;
 use identity_store::Fault;
 use serde_json::{json, Value};
 
-use common::agent::{person_enc_secret, Device, Person, RECORD_DEVICE_NAME, UNOPENABLE_SEALED};
+use common::agent::{
+    person_enc_secret, test_store_did, Device, Person, RECORD_DEVICE_NAME, UNOPENABLE_SEALED,
+};
 use common::{Reply, TestStore, T0};
 
 // ----- helpers -----
@@ -128,6 +131,7 @@ async fn the_master_writes_a_joined_inbox_and_only_its_device_reads_and_acknowle
     let payload = ad4m_identity_core::inbox::open(
         &person_enc_secret(&alice, 1),
         &alice.joined("d1"),
+        None,
         &sealed,
     )
     .unwrap();
@@ -506,7 +510,7 @@ async fn bound_offer(
 }
 
 fn bind(person: &Person, offer_id: &str, device: &Device) -> Value {
-    json!({"scid": person.scid(), "offerId": offer_id, "sign": device.sign_key(), "r": device.r()})
+    json!({"scid": person.scid(), "offerId": offer_id, "sign": device.sign_key()})
 }
 
 async fn put_pre(
@@ -663,7 +667,7 @@ async fn reply_id(t: &TestStore, reader: &Device, path: &str) -> String {
 }
 
 #[tokio::test]
-async fn a_pre_join_write_needs_the_open_bound_offer_its_r_and_the_master_that_opened_it() {
+async fn a_pre_join_write_needs_the_open_bound_offer_and_the_master_that_opened_it() {
     let t = TestStore::with_identity_burst(100);
     let (mut alice, phone) = alice_with_phone(&t).await;
     let desk = Device::new("alice desk");
@@ -692,10 +696,10 @@ async fn a_pre_join_write_needs_the_open_bound_offer_its_r_and_the_master_that_o
         )
         .await,
     );
-    // The wrong r for the address.
+    // A write that still carries r (the store must never learn it): 400.
     let mut b = bind(&alice, &offer_id, &desk);
-    b["r"] = json!(bs58::encode([4u8; 16]).into_string());
-    refused(
+    b["r"] = json!(desk.r());
+    assert_eq!(
         put_pre(
             &t,
             &alice,
@@ -703,7 +707,9 @@ async fn a_pre_join_write_needs_the_open_bound_offer_its_r_and_the_master_that_o
             &json!({"sealed": sealed, "bind": b}),
             as_master,
         )
-        .await,
+        .await
+        .status,
+        StatusCode::BAD_REQUEST
     );
     // Signed by a device key.
     let write = json!({"sealed": sealed, "bind": bind(&alice, &offer_id, &desk)});
@@ -739,6 +745,82 @@ async fn a_pre_join_write_needs_the_open_bound_offer_its_r_and_the_master_that_o
     refused(put_pre(&t, &alice, &address, &write, as_master).await);
     let path = format!("/v1/inbox/pre/{address}");
     assert_eq!(pre_read(&t, &desk, "GET", &path).await.body, json!([]));
+}
+
+/// 1632-N1: a pre-join read carries no `r`, so the store cannot check that the reader's key is
+/// the address's. It serves a reader only the messages whose writer bound them to the reader's
+/// key, and a header that still carries `r` is refused.
+#[tokio::test]
+async fn a_pre_join_reader_sees_only_the_messages_bound_to_its_key_and_sends_no_r() {
+    let t = TestStore::with_identity_burst(100);
+    let mut alice = Person::new("alice");
+    t.publish(&alice).await;
+    let desk = Device::new("alice desk");
+    let (offer, s) = bound_offer(&t, &mut alice, &desk).await;
+    let address = desk.pre_address();
+    let sealed = alice.seal_ticket(&desk, &offer, s);
+    let write = json!({"sealed": sealed, "bind": bind(&alice, &offer.offer.offer_id, &desk)});
+    let m = (alice.master_id(), alice.current_master());
+    let reply = put_pre(&t, &alice, &address, &write, (&m.0, &m.1)).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+
+    let path = format!("/v1/inbox/pre/{address}");
+    // The device's own read carries no r and sees its message.
+    let header = desk.pre_auth("GET", &path, t.now() + 60);
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(header.as_bytes())
+        .unwrap();
+    let value: Value = serde_json::from_slice(&decoded).unwrap();
+    assert!(value.get("r").is_none(), "{value}");
+    let reply = pre_read(&t, &desk, "GET", &path).await;
+    assert_eq!(reply.body.as_array().unwrap().len(), 1, "{}", reply.body);
+
+    // Another key, reading the same address (it learned the address, not r): nothing.
+    let other = Device::new("someone else");
+    let auth = other.pre_auth_value(&test_store_did(), "GET", &path, t.now() + 60);
+    let mut auth = serde_json::to_value(&auth).unwrap();
+    auth["address"] = json!(address);
+    auth.as_object_mut().unwrap().remove("sig");
+    let bytes = ad4m_identity_core::signing_bytes("coasys:inbox-read", &auth).unwrap();
+    auth["sig"] = json!(ad4m_hash_chain::encode_proof_value(
+        &ed25519_dalek::Signer::sign(&other.key, &bytes).to_bytes()
+    ));
+    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(ad4m_hash_chain::canonical_json(&auth).unwrap());
+    let reply = t
+        .send_with("GET", &path, None, None, &[("x-coasys-inbox", &header)])
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body, json!([]));
+    // It cannot acknowledge (delete) the device's message either.
+    let id = reply_id(&t, &desk, &path).await;
+    let ack = format!("{path}/{id}");
+    let auth = other.pre_auth_value(&test_store_did(), "DELETE", &ack, t.now() + 60);
+    let mut auth = serde_json::to_value(&auth).unwrap();
+    auth["address"] = json!(address);
+    auth.as_object_mut().unwrap().remove("sig");
+    let bytes = ad4m_identity_core::signing_bytes("coasys:inbox-read", &auth).unwrap();
+    auth["sig"] = json!(ad4m_hash_chain::encode_proof_value(
+        &ed25519_dalek::Signer::sign(&other.key, &bytes).to_bytes()
+    ));
+    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(ad4m_hash_chain::canonical_json(&auth).unwrap());
+    let reply = t
+        .send_with("DELETE", &ack, None, None, &[("x-coasys-inbox", &header)])
+        .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+    assert_eq!(t.count("inbox"), 1);
+
+    // A header that still carries r is refused.
+    let auth = desk.pre_auth_value(&test_store_did(), "GET", &path, t.now() + 60);
+    let mut auth = serde_json::to_value(&auth).unwrap();
+    auth["r"] = json!(desk.r());
+    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(ad4m_hash_chain::canonical_json(&auth).unwrap());
+    let reply = t
+        .send_with("GET", &path, None, None, &[("x-coasys-inbox", &header)])
+        .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
 }
 
 #[tokio::test]
@@ -824,8 +906,7 @@ async fn one_offer_holds_at_most_two_pre_join_messages_over_every_address() {
         .into_iter()
         .map(|r| {
             let address = pre_address(&desk.sign_key(), &r).unwrap();
-            let mut b = bind(&alice, &offer.offer.offer_id, &desk);
-            b["r"] = json!(r);
+            let b = bind(&alice, &offer.offer.offer_id, &desk);
             (address, json!({"sealed": sealed, "bind": b}))
         })
         .collect();
@@ -1847,7 +1928,7 @@ async fn an_inbox_message_lives_the_ttl_its_writer_set_up_to_30_days() {
     assert_eq!(t.open_offer(&offer).await.status, StatusCode::CREATED);
     let path = format!("/v1/inbox/pre/{}", phone.pre_address());
     let bind = json!({"scid": alice.scid(), "offerId": offer.offer.offer_id,
-        "sign": phone.sign_key(), "r": phone.r()});
+        "sign": phone.sign_key()});
     for (ttl, life) in [(60, 60), (3600, 300)] {
         let write = json!({"sealed": UNOPENABLE_SEALED, "bind": bind, "ttl": ttl});
         let reply = signed_body(&t, &alice, "PUT", &path, &write, master).await;
@@ -1877,6 +1958,7 @@ async fn a_master_message_goes_through_the_store_and_lasts_a_day() {
     let payload = ad4m_identity_core::inbox::open(
         &person_enc_secret(&alice, 1),
         &alice.joined("d1"),
+        None,
         &sealed,
     )
     .unwrap();

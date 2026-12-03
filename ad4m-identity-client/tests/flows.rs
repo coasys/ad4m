@@ -359,7 +359,13 @@ impl TestExecutor {
             .await;
         assert_eq!(code, 200, "{messages}");
         let sealed = messages[0]["sealed"].as_str().unwrap();
-        let payload = inbox::open(&self.enc_secret(), &InboxAddress::Pre(address), sealed).unwrap();
+        let payload = inbox::open(
+            &self.enc_secret(),
+            &InboxAddress::Pre(address),
+            Some(r),
+            sealed,
+        )
+        .unwrap();
         let InboxBody::OfferTicket(ticket) = &payload.body else {
             panic!("expected a ticket");
         };
@@ -376,7 +382,16 @@ impl TestExecutor {
         if let Some(enc) = enc {
             params["enc"] = json!(enc);
         }
-        self.call("identity.claimOffer", params).await
+        // As the executor's pre-join read: a ticket of the device-string path shows the match
+        // code that covers the string's `r` (1635-N1).
+        let mut claimed = self.call("identity.claimOffer", params).await?;
+        claimed["matchCode"] = json!(link::match_code(
+            &ticket.scid,
+            &ticket.offer_id,
+            &self.device_key(),
+            Some(r)
+        ));
+        Ok(claimed)
     }
 }
 
@@ -637,7 +652,7 @@ impl TestExecutor {
                 Ok(json!({
                     "did": did_of(&offer.scid),
                     "offerId": offer.offer_id,
-                    "matchCode": link::match_code(&offer.scid, &offer.offer_id, &self.device_key()),
+                    "matchCode": link::match_code(&offer.scid, &offer.offer_id, &self.device_key(), None),
                     "kind": body["kind"],
                     "expires": body["expires"],
                     // An executor with an operator record: its claims need no accept.

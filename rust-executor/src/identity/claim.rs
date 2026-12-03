@@ -85,6 +85,21 @@ impl ClaimService<'_> {
         custody_enc: Option<&str>,
         hint: Option<String>,
     ) -> Result<ClaimOfferResult, WsRpcError> {
+        self.claim_for_main_with_r(offer, custody_enc, hint, None)
+            .await
+    }
+
+    /// [`ClaimService::claim_for_main`] for a ticket of the device-string path: `r` is the
+    /// device string's `r`, and the match code covers it, so a ticket sender without the QR
+    /// code cannot grind a code equal to the one the person's other device shows (1635-N1).
+    /// `None` on the offer-string path.
+    pub async fn claim_for_main_with_r(
+        &self,
+        offer: &OfferString,
+        custody_enc: Option<&str>,
+        hint: Option<String>,
+        r: Option<&str>,
+    ) -> Result<ClaimOfferResult, WsRpcError> {
         let main = AgentContext::main_agent();
         let (_, key) = device_key(&main).map_err(WsRpcError::internal)?;
         if let Some(enc) = custody_enc {
@@ -180,7 +195,9 @@ impl ClaimService<'_> {
         }
         Ok(ClaimOfferResult {
             did: offer_did,
-            match_code: link::match_code(&offer.scid, &offer.offer_id, signer.key().as_str()),
+            // On the offer-string path (`identity.claimOffer`) this device scanned the holder's
+            // offer, so the offer id was fixed first and `r` is `None`.
+            match_code: link::match_code(&offer.scid, &offer.offer_id, signer.key().as_str(), r),
             offer_id: offer.offer_id.clone(),
             kind: convert(&receipt.kind).map_err(|e| WsRpcError::internal(e.to_string()))?,
             expires: receipt.expires,

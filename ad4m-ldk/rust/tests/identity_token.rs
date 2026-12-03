@@ -353,7 +353,6 @@ fn pre_auth() -> PreInboxAuth {
     PreInboxAuth {
         address: "zPre".into(),
         sign: "z6MkDev".into(),
-        r: "zR".into(),
         store: "did:key:z6MkStore".into(),
         method: "GET".into(),
         path: "/v1/inbox/pre/zPre".into(),
@@ -631,11 +630,10 @@ fn inbox_record_and_request_wire_types_use_the_stores_field_names() {
                 scid: "zScid".into(),
                 offer_id: "zOffer".into(),
                 sign: "z6MkDev".into(),
-                r: "zR".into(),
             }),
             ttl: Some(60),
         },
-        json!({"sealed": "AAAA", "bind": {"scid": "zScid", "offerId": "zOffer", "sign": "z6MkDev", "r": "zR"}, "ttl": 60}),
+        json!({"sealed": "AAAA", "bind": {"scid": "zScid", "offerId": "zOffer", "sign": "z6MkDev"}, "ttl": 60}),
     );
     wire(
         &InboxWrite {
@@ -659,7 +657,7 @@ fn inbox_record_and_request_wire_types_use_the_stores_field_names() {
     );
     wire(
         &InboxAuth::Pre(pre_auth()),
-        json!({"address": "zPre", "sign": "z6MkDev", "r": "zR", "store": "did:key:z6MkStore", "method": "GET",
+        json!({"address": "zPre", "sign": "z6MkDev", "store": "did:key:z6MkStore", "method": "GET",
                "path": "/v1/inbox/pre/zPre", "nonce": "zNonce", "expires": 1_700_000_060u64, "sig": "zSig"}),
     );
     let req = serde_json::to_value(request()).unwrap();
