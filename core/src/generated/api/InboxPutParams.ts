@@ -9,7 +9,9 @@ import type { SignedRequest } from "./SignedRequest";
  */
 export type InboxPutParams = { address: InboxAddress, sealed: string, bind?: InboxBind, 
 /**
- * Seconds the message lives (`InboxBody::ttl_s`: 24 hours for a master key); the store
- * caps it at the message's normal life, which it also is without `ttl`.
+ * Seconds the message lives. The store caps it at the message's normal life, which it
+ * also is without `ttl`: pre-join, until the offer expires; joined, 30 days. The executor
+ * adds none, so the sender of a master key sets 86400 (`InboxBody::ttl_s`): the device
+ * refuses an older one, and without `ttl` the store keeps the sealed key for 30 days.
  */
 ttl?: number, request: SignedRequest, };

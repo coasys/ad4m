@@ -266,16 +266,13 @@ async fn open_sealed(
 /// Pushes `flow`'s ticket into the pre-join inbox of the device string `device`.
 async fn push_ticket(
     executor: &ViaExecutor<WsRpcClient>,
-    vault: &MemoryVault,
     did: &str,
     device: &DeviceString,
     flow: &LinkFlow<'_, WsRpcClient>,
 ) -> Result<Value, String> {
     let (chain, store) = log_of(executor, did).await?;
-    let unlocked = vault
-        .unlock(chain.id(), MasterUse::Link, CLOCK.now())
-        .map_err(|e| e.to_string())?;
-    let master = unlocked.signer(CLOCK.now()).map_err(|e| e.to_string())?;
+    // The link's own unlock: no second prompt for its ticket.
+    let master = flow.signer().map_err(|e| e.to_string())?;
     let by = by_master(&chain)?;
     let pre = pre_address(&device.sign, &device.r).map_err(|e| e.to_string())?;
     let ticket = InboxBody::OfferTicket(Box::new(flow.ticket()));
@@ -408,7 +405,7 @@ async fn main() {
                     )
                     .await
                     .map_err(|e| e.to_string())?;
-                    let answer = push_ticket(&executor, &vault, did, &device, &flow).await?;
+                    let answer = push_ticket(&executor, did, &device, &flow).await?;
                     link = Some(flow);
                     claimed = None;
                     Ok(answer)

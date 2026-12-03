@@ -24,7 +24,7 @@ use serde_json::json;
 
 use crate::executor::{ExecutorRpc, ViaExecutor};
 use crate::secret::Secret;
-use crate::vault::{MasterUse, Unlocked, Vault};
+use crate::vault::{MasterSigner, MasterUse, Unlocked, Vault, VaultError};
 use crate::{fold, ClientError, Clock, Random};
 
 /// How long a signed list request stays valid (the store takes at most 300 s).
@@ -97,7 +97,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
     /// is at `store_url`, and makes its link. With `device` (a device string the holder scanned)
     /// the offer is bound to its signing key: only that key may claim it, its
     /// [`LinkFlow::ticket`] goes to the device's pre-join inbox, and the match code covers the
-    /// string's `r`.
+    /// string's `r`. A `device` string past its `exp` opens no offer.
     #[allow(clippy::too_many_arguments)]
     pub async fn open(
         executor: &'a ViaExecutor<R>,
@@ -149,6 +149,13 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
         let signed = link::sign_offer(offer.clone(), by, signer)?;
         let wire: ad4m_ldk::identity::SignedOffer = serde_json::from_value(json!(&signed))
             .map_err(|e| ClientError::Protocol(e.to_string()))?;
+        // Asked after the unlock, whose prompt can take any time: past its `exp` the device
+        // reads the string's inbox no more, so its ticket could not arrive.
+        if device.is_some_and(|device| clock.now() >= device.exp) {
+            return Err(ClientError::Protocol(
+                "the device string expired: scan a new one".into(),
+            ));
+        }
         let opened = executor.open_offer(&wire).await?;
         if opened.offer_id != offer.offer_id {
             return Err(ClientError::Protocol(
@@ -200,6 +207,12 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
             s: self.offer_string.s.clone(),
             signed_offer: self.signed.clone(),
         }
+    }
+
+    /// The current master under the flow's one unlock, for what the surface signs as part of
+    /// this link: the ticket for the device's inbox and the store request that writes it.
+    pub fn signer(&self) -> Result<&dyn MasterSigner, VaultError> {
+        self.unlocked.signer(self.clock.now())
     }
 
     /// A list request signed by the current master key at `chain`'s head.

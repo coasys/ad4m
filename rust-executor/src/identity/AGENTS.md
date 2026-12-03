@@ -196,8 +196,10 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   are one transaction (`set_agent_identity_and_first_run_operator`, which also requires
   `accepted` and refuses an operator record of another identity, binding included): a process that stops between them leaves neither, and the next `joinStatus`
   writes both. That is why `identity.joinStatus` is a write, not a `.read()`. So a claim that
-  never completes (the wrong code scanned, the holder said No, nobody accepted) leaves the
-  desktop free to claim again, for the same or another identity. From then on the rule
+  never completes (the wrong code scanned, the holder said No, nobody accepted) records
+  nothing, and this rule leaves the desktop free to claim again, for the same or another
+  identity. Where the holder had confirmed at the store, the claimed key is listed in that
+  log, and the store refuses a later claim with it (409 `key-taken`). From then on the rule
   applies as above: a claim for any other identity is `first-link`. Both the ticket path and
   `identity.claimOffer` (a pasted link) go through `claim_for_main_with_r` and end in `joinStatus`,
   so both get it. A claim that sets no operator record (`not-needed`) binds on `spent`
@@ -575,7 +577,8 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
   signed fresh, `after` the last `seq` seen) until a page is empty, at most
   `INBOX_PAGES_PER_ROUND` pages; the next read starts from `after` 0 again.
   **With the custody channel** each message is listed by id and times, left in the store
-  unopened, and announced once (`inbox-message {id}`, audience `Audience::LocalOperator`); the
+  unopened, and announced (`inbox-message {id}`, audience `Audience::LocalOperator`) once per
+  run of the executor (`Inbox::seen` is in memory); the
   pull deletes nothing (only the custody service, which can open it, judges it). **Without it** (a server, a
   host, Coasys cloud) the executor keeps no master key, and a master key is the only body a
   joined inbox carries, so each message is deleted at the pull unopened, with an error in the
@@ -590,7 +593,8 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
   pins that no executor path asks the wallet to open a joined message with the channel on.
 - **`identity.prepareDevice`** makes the main key's device string (`sign`, `enc`, a fresh
   `r`, `exp` 5 minutes ahead, `identity.storeUrl`) and reads `Pre(a)` with pre-join reads
-  (`sign_pre_auth` by the device key, for the first key of `identity.storeKeys`) until `exp`,
+  (`sign_pre_auth` by the device key, naming a key of `identity.storeKeys`: the first, and the
+  next one after each read the store refuses with 403 `store`, as while its key rotates) until `exp`,
   at most one round a second; a round walks the pages from `after` 0 (each read signed fresh;
   only the first waits) and takes the tickets of each page. A round ends at an empty page or
   after `INBOX_PAGES_PER_ROUND` pages, so a page of kept tickets hides no usable one behind it
@@ -606,7 +610,9 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
   `contested` or not found (`spent` stays held: it waits for the accept). A store that cannot
   answer frees nothing. `identity.acceptJoin` (`end_reads_for_accept`) cancels every read's
   token, waits for its `turn`, and cancels each other claim of the reads that still waits for
-  an accept, in a task of its own. `claim_for_main_with_r` (the first-link
+  an accept, in a task of its own. Accepts take turns (`accept_turn`, held through that task),
+  so a second claim of a read finds itself `cancelled`. A cancel that fails does not stop the
+  pass; the call answers the error, and the same accept again finishes it. `claim_for_main_with_r` (the first-link
   rule) claims a ticket that passes `check_payload` (its signed offer checked against the
   identity's log, refreshed from the store). With `{enc}` (the custody service's own X25519
   key; the custody credential only, `custody::admit`, 403 otherwise; 400 for a key that is no

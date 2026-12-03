@@ -463,7 +463,8 @@ pub struct EndPreparedParams {
 /// and no claim it made binds this executor; `cancelled` names those claims' offers (none when no
 /// ticket was taken). The cancel is local: the store may still accept the holder's confirmation.
 /// `already-joined`: a claim it made already bound the main agent to `did`, which a cancel does
-/// not undo. Every later call answers the same.
+/// not undo. Every later call answers the same while the executor keeps the device string
+/// (`PREPARED_KEPT_S` past its expiry, at most `PREPARED_KEPT` of them); then `not-found`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "state", rename_all = "kebab-case")]
 pub enum PreparedEnded {
@@ -477,9 +478,10 @@ pub enum PreparedEnded {
     },
 }
 
-/// An inbox's address: before the device joins `{pre}`, after it `{scid, keyId}`.
+/// An inbox's address: before the device joins `{pre}`, after it `{scid, keyId}`; one that
+/// names fields of both is refused.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum InboxAddress {
     Pre {
         pre: String,
@@ -511,8 +513,10 @@ pub struct InboxPutParams {
     #[serde(default)]
     #[ts(optional)]
     pub bind: Option<InboxBind>,
-    /// Seconds the message lives (`InboxBody::ttl_s`: 24 hours for a master key); the store
-    /// caps it at the message's normal life, which it also is without `ttl`.
+    /// Seconds the message lives. The store caps it at the message's normal life, which it
+    /// also is without `ttl`: pre-join, until the offer expires; joined, 30 days. The executor
+    /// adds none, so the sender of a master key sets 86400 (`InboxBody::ttl_s`): the device
+    /// refuses an older one, and without `ttl` the store keeps the sealed key for 30 days.
     #[serde(default)]
     #[ts(optional, type = "number")]
     pub ttl: Option<u64>,
