@@ -17,6 +17,7 @@
  */
 
 import { describe, it, afterEach, mock } from "node:test";
+import { randomBytes } from "node:crypto";
 import assert from "node:assert/strict";
 import { ed25519 } from "@noble/curves/ed25519";
 
@@ -36,16 +37,15 @@ import * as api from "../src/api.js";
 import {
   buildKeyRing,
   bytesToHex,
-  decryptLinkFromWire,
-  encryptLinkForWire,
   generateRoomKey,
-  hexToBytes,
+  openBatch,
+  sealBatch,
   sealToDid,
+  wireLinkHash,
   type KeyRing,
 } from "../src/encryption.js";
 import { grantMissingRoomKeys, rotateRoomKey } from "../src/room-keys.js";
-import type { LinkExpression, PerspectiveDiff, SealedBox, WireLinkExpression } from "../src/types.js";
-import { isEncryptedLinkData } from "../src/types.js";
+import type { BatchCommit, LinkExpression, PerspectiveDiff, RenderResponse, SealedBox, SyncResponse } from "../src/types.js";
 import { openSealed } from "./sealed-box.js";
 
 // Link-server imports — test helpers to boot a real server, and auth
@@ -193,7 +193,6 @@ function wireClient(
 
 afterEach(async () => {
   for (const fn of _cleanups.splice(0)) fn();
-  syncModule._setPageLimitsForTests();
   resetAdapters();
   syncModule._resetRenderStateForTests();
   auth.resetAuth();
@@ -247,7 +246,7 @@ describe("integration: a room is end-to-end encrypted from creation", () => {
           data: { source: "test://plain", predicate: "test://p", target: "test://t" },
         }],
         removals: [],
-      }),
+      } as unknown as BatchCommit),
       (err) => err instanceof api.ApiError && err.status === 400,
     );
 
@@ -265,40 +264,43 @@ describe("integration: a room is end-to-end encrypted from creation", () => {
       }],
       removals: [],
     }));
-    const render = await api.fetchRender({ serverUrl: server.url, roomId }, memberToken, { limit: 500, next: null });
-    assert.deepEqual(render.links, [], "nothing reached the server");
+    const render = await api.fetchRender({ serverUrl: server.url, roomId }, memberToken, null);
+    assert.deepEqual(render.batches, [], "nothing reached the server");
   });
 });
 
 describe("integration: commit + HTTP sync", () => {
-  it("committed links appear in /render and /sync", async () => {
+  it("a commit is one sealed batch: /render and /sync carry it with its link hashes, the links only inside", async () => {
     const server = await bootServer();
     const agent = RealAgent.create();
-    const { emittedDiffs } = wireClient(server.url, "commit-sync-room", agent);
+    const roomId = "commit-sync-room";
+    wireClient(server.url, roomId, agent);
 
-    const link: LinkExpression = {
-      author: agent.did(),
-      timestamp: new Date().toISOString(),
-      data: { source: "test://int-source", predicate: "test://p", target: "test://int-target" },
-      proof: { signature: "test-sig", key: `${agent.did()}#primary` },
-    };
-
-    // Commit via the sync module
-    await syncModule.commit({ additions: [link], removals: [] });
+    const links = ["one", "two"].map((s) => linkOf(agent, `test://int-${s}`));
+    await syncModule.commit({ additions: links, removals: [] });
+    await syncModule.commit({ additions: [], removals: [links[0]] });
 
     // Verify via direct HTTP (bypass the client — confirm server state)
     const token = await auth.getValidToken();
-    const transport = new FetchTransport();
-    const renderRes = await transport.fetch(
-      `${server.url}/rooms/commit-sync-room/render`,
-      "GET",
-      { Authorization: `Bearer ${token}` },
-      "",
-    );
-    const rendered = JSON.parse(renderRes.body) as { links: WireLinkExpression[] };
-    assert.equal(rendered.links.length, 1);
-    assert.ok(isEncryptedLinkData(rendered.links[0].data), "the server holds only ciphertext");
-    assert.deepEqual(decryptLinkFromWire(rendered.links[0], SHARED_RING), link);
+    const get = async <T>(path: string): Promise<T> => {
+      const res = await new FetchTransport().fetch(`${server.url}/rooms/${roomId}${path}`, "GET", { Authorization: `Bearer ${token}` }, "");
+      return JSON.parse(res.body) as T;
+    };
+
+    const synced = await get<SyncResponse>("/sync?since=0");
+    assert.deepEqual(synced.diffs.map((d) => Object.keys(d).sort()), [
+      ["added", "batch", "removed", "sequence"],
+      ["added", "batch", "removed", "sequence"],
+    ]);
+    assert.deepEqual(synced.diffs[0].added, links.map(wireLinkHash));
+    assert.deepEqual(synced.diffs[1].removed, [wireLinkHash(links[0])]);
+    assert.ok(!JSON.stringify(synced).includes("test://int"), "the server holds no link in the clear");
+    assert.deepEqual(await openBatch(synced.diffs[0].batch, SHARED_RING), { additions: links, removals: [] });
+
+    // The render sends the first batch with the hash of its one link still active.
+    const rendered = await get<RenderResponse>("/render");
+    assert.deepEqual(rendered.batches.map((b) => [b.sequence, b.hashes]), [[1, [wireLinkHash(links[1])]]]);
+    assert.equal(rendered.revision, wireLinkHash(links[1]), "the room's revision is the XOR of its one link hash");
   });
 });
 
@@ -643,41 +645,60 @@ function sourcesOf(diffs: PerspectiveDiff[], kind: "additions" | "removals"): st
   return diffs.flatMap((d) => d[kind]).map((l) => (l.data as { source: string }).source);
 }
 
-function activeSources(server: TestServerHandle, roomId: string): string[] {
-  return server.built.db
-    .getActiveLinkPage(roomId, Number.MAX_SAFE_INTEGER, { sequence: 0, hash: "" }, Number.MAX_SAFE_INTEGER)
-    .map((row) => (decryptLinkFromWire(JSON.parse(row.link_data) as WireLinkExpression, SHARED_RING).data as { source: string }).source)
+/** The link hashes the server holds active in `roomId`. */
+function activeHashes(server: TestServerHandle, roomId: string): string[] {
+  return [...server.built.db.activeLinksAfter(roomId, Number.MAX_SAFE_INTEGER, { sequence: 0, hash: "" })]
+    .map((row) => row.link_hash)
     .sort();
 }
 
+/** The link hashes of the language's store. */
+function localHashes(): string[] {
+  return store.allLinks().links.map(wireLinkHash).sort();
+}
+
+/** The bytes of random text in each `bulky` link: five of them make a batch of
+ *  more than half a server page (1 MB), so each such commit fills a page. */
+const BULKY_BYTES = 110_000;
+
+/** `count` links whose targets are random text: they barely compress, so their
+ *  batch is about as large as their text. */
+function bulky(agent: RealAgent, prefix: string, count = 5): LinkExpression[] {
+  return Array.from({ length: count }, (_, i) => ({
+    ...linkOf(agent, `${prefix}-${i}`),
+    data: { source: `${prefix}-${i}`, predicate: "test://p", target: randomBytes(BULKY_BYTES * 3 / 4).toString("base64") },
+  }));
+}
+
 describe("integration: paged render, then tail", () => {
-  it("loads a room larger than a page page by page, each emitted as its own diff, then tails /sync in pages", async () => {
+  const noLimit = (gets: string[]) => assert.ok(gets.every((g) => !g.includes("limit")), "the server sizes pages");
+
+  it("loads a room larger than a page page by page, each emitted as its own diff, then tails /sync", async () => {
     const server = await bootServer();
     const agentA = RealAgent.create();
     const roomId = "paged-render-room";
     wireClient(server.url, roomId, agentA);
-    await syncModule.commit({ additions: Array.from({ length: 23 }, (_, i) => linkOf(agentA, `bulk-${i}`)), removals: [] });
-    for (let i = 0; i < 4; i++) await syncModule.commit({ additions: [linkOf(agentA, `one-${i}`)], removals: [] });
+    for (const prefix of ["a", "b", "c"]) await syncModule.commit({ additions: bulky(agentA, prefix), removals: [] });
+    for (let i = 0; i < 2; i++) await syncModule.commit({ additions: [linkOf(agentA, `one-${i}`)], removals: [] });
 
     const agentB = RealAgent.create();
     const transport = new RecordingTransport();
     const { emittedDiffs } = wireClient(server.url, roomId, agentB, new MemoryStorage(), transport);
-    syncModule._setPageLimitsForTests(10, 2);
     await syncModule.bootstrap();
 
-    assert.deepEqual(emittedDiffs.map((d) => d.additions.length), [10, 10, 7], "one emitted diff per page");
-    assert.equal(new Set(sourcesOf(emittedDiffs, "additions")).size, 27, "each link emitted once");
-    assert.deepEqual(store.allLinks().links.map((l) => (l.data as { source: string }).source).sort(), activeSources(server, roomId));
+    assert.deepEqual(emittedDiffs.map((d) => d.additions.length), [5, 5, 7], "one emitted diff per page");
+    assert.equal(new Set(sourcesOf(emittedDiffs, "additions")).size, 17, "each link emitted once");
+    assert.deepEqual(localHashes(), activeHashes(server, roomId));
     assert.equal(store.getSequence(), 5);
     assert.equal(store.getRevision(), server.built.db.getRoomRevision(roomId));
     assert.equal(store.getRenderProgress(), null, "a finished render leaves no cursor");
-    assert.equal(syncModule.render()?.links.length, 27, "the rendered store hashes to the server's revision");
+    assert.equal(syncModule.render()?.links.length, 17, "the rendered store hashes to the server's revision");
 
     const renders = transport.gets.filter((g) => g.startsWith("/render"));
     assert.equal(renders.length, 3);
-    assert.ok(renders.every((g) => g.includes("limit=10")));
     assert.ok(!renders[0].includes("next=") && renders.slice(1).every((g) => g.includes("next=")));
-    assert.deepEqual(transport.gets.filter((g) => g.startsWith("/sync")), ["/sync?since=5&limit=2"]);
+    assert.deepEqual(transport.gets.filter((g) => g.startsWith("/sync")), ["/sync?since=5"]);
+    noLimit(transport.gets);
   });
 
   it("a render cut off mid-way resumes at its stored cursor after a restart, and the tail brings what changed meanwhile", async () => {
@@ -685,19 +706,18 @@ describe("integration: paged render, then tail", () => {
     const agentA = RealAgent.create();
     const roomId = "resume-render-room";
     wireClient(server.url, roomId, agentA);
-    const initial = Array.from({ length: 25 }, (_, i) => linkOf(agentA, `init-${i}`));
-    await syncModule.commit({ additions: initial, removals: [] });
+    const initial = ["a", "b", "c"].flatMap((prefix) => bulky(agentA, prefix));
+    for (let i = 0; i < 3; i++) await syncModule.commit({ additions: initial.slice(i * 5, i * 5 + 5), removals: [] });
 
     const agentB = RealAgent.create();
     const bStorage = new MemoryStorage();
     const transport = new RecordingTransport();
     wireClient(server.url, roomId, agentB, bStorage, transport);
-    syncModule._setPageLimitsForTests(10, 2);
     transport.failIf = (url) => url.includes("/render") && url.includes("next=");
     await assert.rejects(syncModule.bootstrap(), /timed out/);
     const progress = store.getRenderProgress();
     assert.equal(progress?.page, 1, "the first page is applied and its cursor stored");
-    assert.equal(progress?.upto, 1);
+    assert.equal(progress?.upto, 3);
 
     // Meanwhile A removes one link B already has and one it has not got yet, and adds two.
     const page1 = new Set(store.allLinks().links.map((l) => (l.data as { source: string }).source));
@@ -710,22 +730,21 @@ describe("integration: paged render, then tail", () => {
     // B restarts on its storage and resumes.
     const restarted = new RecordingTransport();
     const { emittedDiffs } = wireClient(server.url, roomId, agentB, bStorage, restarted);
-    syncModule._setPageLimitsForTests(10, 2);
     await syncModule.bootstrap();
 
     const renders = restarted.gets.filter((g) => g.startsWith("/render"));
     assert.ok(renders[0].includes("next="), "the restart resumes at the stored cursor, not page one");
     assert.equal(renders.length, 2, "pages two and three only");
-    assert.deepEqual(restarted.gets.filter((g) => g.startsWith("/sync")), ["/sync?since=1&limit=2"], "the tail starts at upto");
+    assert.deepEqual(restarted.gets.filter((g) => g.startsWith("/sync")), ["/sync?since=3"], "the tail starts at upto");
 
-    const local = store.allLinks().links.map((l) => (l.data as { source: string }).source).sort();
-    assert.deepEqual(local, activeSources(server, roomId), "B ends with the server's link set");
+    assert.deepEqual(localHashes(), activeHashes(server, roomId), "B ends with the server's link set");
     assert.deepEqual(sourcesOf(emittedDiffs, "removals"), [seenGone.data.source],
       "the tail removes the link B had; the other never reached B");
     assert.ok(!sourcesOf(emittedDiffs, "additions").includes(unseenGone.data.source));
-    assert.equal(store.getSequence(), 3);
+    assert.equal(store.getSequence(), 5);
     assert.equal(store.getRenderProgress(), null);
     assert.deepEqual(bStorage.listKeys("render/"), [], "the render's bookkeeping is gone");
+    noLimit(transport.gets.concat(restarted.gets));
   });
 
   it("catchUp does not tail while a render is pending; after the backoff it resumes the render, which then tails", async () => {
@@ -733,12 +752,11 @@ describe("integration: paged render, then tail", () => {
     const agentA = RealAgent.create();
     const roomId = "catchup-resumes-render-room";
     wireClient(server.url, roomId, agentA);
-    await syncModule.commit({ additions: Array.from({ length: 15 }, (_, i) => linkOf(agentA, `r-${i}`)), removals: [] });
+    for (const prefix of ["a", "b"]) await syncModule.commit({ additions: bulky(agentA, prefix), removals: [] });
 
     const agentB = RealAgent.create();
     const transport = new RecordingTransport();
     wireClient(server.url, roomId, agentB, new MemoryStorage(), transport);
-    syncModule._setPageLimitsForTests(10, 2);
     mock.timers.enable({ apis: ["Date"], now: Date.now() });
     try {
       transport.failIf = (url) => url.includes("/render");
@@ -754,13 +772,13 @@ describe("integration: paged render, then tail", () => {
       mock.timers.tick(syncModule.RENDER_RETRY_BASE_MS);
       await syncModule.catchUp();
       await syncModule._awaitRenderRetryForTests();
-      assert.equal(store.allLinks().links.length, 15);
-      assert.equal(store.getSequence(), 1);
+      assert.equal(store.allLinks().links.length, 10);
+      assert.equal(store.getSequence(), 2);
       assert.equal(store.getRenderProgress(), null);
       const renders = transport.gets.filter((g) => g.startsWith("/render"));
       assert.equal(renders.length, 2, "both pages, once each");
-      assert.deepEqual(transport.gets.filter((g) => g.startsWith("/sync")), ["/sync?since=1&limit=2"], "the tail starts at upto");
-      assert.ok(transport.gets.indexOf("/sync?since=1&limit=2") > transport.gets.indexOf(renders[1]), "after the last page");
+      assert.deepEqual(transport.gets.filter((g) => g.startsWith("/sync")), ["/sync?since=2"], "the tail starts at upto");
+      assert.ok(transport.gets.indexOf("/sync?since=2") > transport.gets.indexOf(renders[1]), "after the last page");
     } finally {
       mock.timers.reset();
     }
@@ -771,33 +789,31 @@ describe("integration: paged render, then tail", () => {
     const agentA = RealAgent.create();
     const roomId = "commit-during-render-room";
     wireClient(server.url, roomId, agentA);
-    await syncModule.commit({ additions: Array.from({ length: 15 }, (_, i) => linkOf(agentA, `r-${i}`)), removals: [] });
+    for (const prefix of ["a", "b"]) await syncModule.commit({ additions: bulky(agentA, prefix), removals: [] });
 
     const agentB = RealAgent.create();
     const bStorage = new MemoryStorage();
     const transport = new RecordingTransport();
     wireClient(server.url, roomId, agentB, bStorage, transport);
-    syncModule._setPageLimitsForTests(10, 2);
     transport.failIf = (url) => url.includes("/render") && url.includes("next=");
     await assert.rejects(syncModule.bootstrap());
 
     // B's own commit, and A's link arriving as a WebSocket push, while the render is unfinished.
     await syncModule.commit({ additions: [linkOf(agentB, "own")], removals: [] });
-    const pushed = encryptLinkForWire(linkOf(agentA, "pushed"), SHARED_RING.get(1)!, 1);
-    const { sequence, revision } = server.built.db.applyDiffAndAppend(roomId, { additions: [pushed], removals: [] }, agentA.did());
-    syncModule.applyInboundWireDiff({ additions: [pushed], removals: [] }, sequence, revision);
+    const pushed = await sealBatch({ additions: [linkOf(agentA, "pushed")], removals: [] }, SHARED_RING.get(1)!, 1);
+    const { sequence, revision } = server.built.db.applyDiffAndAppend(roomId, pushed, agentA.did());
+    await syncModule.applyInboundCommit(pushed, sequence, revision);
 
     transport.failIf = null;
     const { emittedDiffs } = wireClient(server.url, roomId, agentB, bStorage, transport);
-    syncModule._setPageLimitsForTests(10, 2);
     await syncModule.bootstrap();
 
     assert.deepEqual(sourcesOf(emittedDiffs, "removals"), [], "nothing is removed and re-added");
     assert.equal(sourcesOf(emittedDiffs, "additions").filter((s) => s === "pushed").length, 1,
       "the push, left to the render, arrives once with its tail");
     assert.ok(!sourcesOf(emittedDiffs, "additions").includes("own"), "B's own commit is not emitted back");
-    const local = store.allLinks().links.map((l) => (l.data as { source: string }).source).sort();
-    assert.deepEqual(local, activeSources(server, roomId));
+    assert.deepEqual(localHashes(), activeHashes(server, roomId));
+    const local = store.allLinks().links.map((l) => (l.data as { source: string }).source);
     assert.ok(local.includes("own") && local.includes("pushed"));
   });
 
@@ -812,7 +828,6 @@ describe("integration: paged render, then tail", () => {
     const agentB = RealAgent.create();
     const bStorage = new MemoryStorage();
     wireClient(server.url, roomId, agentB, bStorage, new RecordingTransport());
-    syncModule._setPageLimitsForTests(10, 2);
     await syncModule.bootstrap();
     assert.equal(store.getSequence(), 1);
 
@@ -823,18 +838,16 @@ describe("integration: paged render, then tail", () => {
 
     const restarted = new RecordingTransport();
     const { emittedDiffs } = wireClient(server.url, roomId, agentB, bStorage, restarted);
-    syncModule._setPageLimitsForTests(10, 2);
     syncModule.needRender();
     await syncModule.bootstrap();
 
     assert.deepEqual(restarted.gets.filter((g) => g.startsWith("/render")), [], "no render");
-    assert.deepEqual(restarted.gets.filter((g) => g.startsWith("/sync")), ["/sync?since=1&limit=2", "/sync?since=3&limit=2"]);
+    assert.deepEqual(restarted.gets.filter((g) => g.startsWith("/sync")), ["/sync?since=1"]);
     assert.deepEqual(sourcesOf(emittedDiffs, "additions"), ["later-0", "later-1", "later-2"]);
     assert.deepEqual(sourcesOf(emittedDiffs, "removals"), [first[0].data.source]);
-    const local = store.allLinks().links.map((l) => (l.data as { source: string }).source).sort();
-    assert.deepEqual(local, activeSources(server, roomId));
+    assert.deepEqual(localHashes(), activeHashes(server, roomId));
     assert.equal(store.getSequence(), 5);
-    assert.equal(syncModule.render()?.links.length, local.length, "the store hashes to the server's revision");
+    assert.equal(syncModule.render()?.links.length, 14, "the store hashes to the server's revision");
   });
 
   it("a restart with a cursor above 0 and a store short of the room renders the room again, then answers render()", async () => {
@@ -844,34 +857,31 @@ describe("integration: paged render, then tail", () => {
     const agentA = RealAgent.create();
     const roomId = "short-store-room";
     wireClient(server.url, roomId, agentA);
-    const all = Array.from({ length: 23 }, (_, i) => linkOf(agentA, `room-${i}`));
-    await syncModule.commit({ additions: all, removals: [] });
-    await syncModule.commit({ additions: [linkOf(agentA, "last")], removals: [] });
+    const all = ["a", "b"].flatMap((prefix) => bulky(agentA, prefix));
+    for (let i = 0; i < 2; i++) await syncModule.commit({ additions: all.slice(i * 5, i * 5 + 5), removals: [] });
 
     const agentB = RealAgent.create();
     const bStorage = new MemoryStorage();
     wireClient(server.url, roomId, agentB, bStorage, new RecordingTransport());
     await syncModule.bootstrap();
     assert.notEqual(syncModule.render(), null);
-    for (const link of all.slice(0, 20)) store.removeLink(link);
+    for (const link of all.slice(0, 7)) store.removeLink(link);
     assert.equal(syncModule.render(), null, "a short store is not the room");
 
     const restarted = new RecordingTransport();
     const { emittedDiffs } = wireClient(server.url, roomId, agentB, bStorage, restarted);
-    syncModule._setPageLimitsForTests(10, 2);
     syncModule.needRender();
     await syncModule.bootstrap();
     await syncModule._awaitRenderRetryForTests();
 
-    assert.deepEqual(restarted.gets.filter((g) => g.startsWith("/render")).length, 3, "24 links in pages of 10");
-    assert.equal(new Set(sourcesOf(emittedDiffs, "additions")).size, 20, "the links the store lacked, each once");
-    const local = store.allLinks().links.map((l) => (l.data as { source: string }).source).sort();
-    assert.deepEqual(local, activeSources(server, roomId));
+    assert.equal(restarted.gets.filter((g) => g.startsWith("/render")).length, 2, "two batches of over half a page each");
+    assert.equal(new Set(sourcesOf(emittedDiffs, "additions")).size, 7, "the links the store lacked, each once");
+    assert.deepEqual(localHashes(), activeHashes(server, roomId));
     assert.equal(store.getSequence(), 2);
-    assert.equal(syncModule.render()?.links.length, 24);
+    assert.equal(syncModule.render()?.links.length, 10);
 
     await syncModule.catchUp();
-    assert.deepEqual(restarted.gets.filter((g) => g.startsWith("/render")).length, 3, "healed: no further render");
+    assert.equal(restarted.gets.filter((g) => g.startsWith("/render")).length, 2, "healed: no further render");
   });
 
   it("catchUp reads a long diff log a page at a time", async () => {
@@ -879,17 +889,64 @@ describe("integration: paged render, then tail", () => {
     const agentA = RealAgent.create();
     const roomId = "paged-sync-room";
     wireClient(server.url, roomId, agentA);
-    for (let i = 0; i < 5; i++) await syncModule.commit({ additions: [linkOf(agentA, `d-${i}`)], removals: [] });
+    for (const prefix of ["a", "b", "c"]) await syncModule.commit({ additions: bulky(agentA, prefix), removals: [] });
 
     const agentB = RealAgent.create();
     const transport = new RecordingTransport();
     const { emittedDiffs } = wireClient(server.url, roomId, agentB, new MemoryStorage(), transport);
-    syncModule._setPageLimitsForTests(10, 2);
     await syncModule.catchUp();
 
-    assert.deepEqual(transport.gets, ["/sync?since=0&limit=2", "/sync?since=2&limit=2", "/sync?since=4&limit=2"]);
-    assert.deepEqual(sourcesOf(emittedDiffs, "additions"), ["d-0", "d-1", "d-2", "d-3", "d-4"]);
-    assert.equal(store.getSequence(), 5);
+    assert.deepEqual(transport.gets, ["/sync?since=0", "/sync?since=1", "/sync?since=2"], "one diff of over half a page per page");
+    assert.equal(new Set(sourcesOf(emittedDiffs, "additions")).size, 15);
+    assert.equal(store.getSequence(), 3);
     assert.equal(store.getRevision(), server.built.db.getRoomRevision(roomId));
+  });
+});
+
+describe("integration: key grants do not wait for catch-up", () => {
+  it("a member holding the key grants it to a joiner after a sync whose catch-up failed", async () => {
+    const server = await bootServer();
+    const roomId = "grants-when-catchup-fails-room";
+    const config = { serverUrl: server.url, roomId };
+    const admin = RealAgent.create();
+    wireClient(server.url, roomId, admin);
+    const adminToken = await auth.getValidToken();
+    await rotateRoomKey(config, adminToken);
+    const ring = buildKeyRing((await api.fetchRoomKeys(config, adminToken))?.keys ?? [], admin).ring;
+    assert.equal(ring.size, 1);
+
+    // A joiner signs in after the rotation: it holds no key.
+    const joiner = RealAgent.create();
+    wireClient(server.url, roomId, joiner);
+    const joinerToken = await auth.getValidToken();
+    assert.deepEqual(await api.fetchRoomKeys(config, joinerToken), { keys: [] });
+
+    // The admin's sync: every /sync fails, and onPostSync grants as index.ts's performKeyGrants does.
+    const transport = new RecordingTransport();
+    transport.failIf = (url) => url.includes("/sync");
+    const { syncStates } = wireClient(server.url, roomId, admin, new MemoryStorage(), transport, ring);
+    // performSync calls onPostSync before it returns, so the grant run exists
+    // once it has returned, or the test fails at once; a failed grant rejects it.
+    let grants: Promise<Array<{ did: string; versions: number[] }>> | undefined;
+    syncModule.initSync({
+      config,
+      getToken: () => auth.getValidToken(),
+      emitDiff: () => {},
+      emitSyncState: (state) => syncStates.push(state),
+      getKeyRing: () => ring,
+      onPostSync: async () => {
+        grants = auth.getValidToken().then((token) => grantMissingRoomKeys(config, token, ring, admin.did()));
+        await grants;
+      },
+    });
+
+    await syncModule.performSync();
+    assert.ok(syncStates.includes("LinkLanguageInstalledButNotSynced"), "the catch-up failed");
+    assert.ok(grants, "onPostSync ran after the failed catch-up");
+    assert.deepEqual(await grants, [{ did: joiner.did(), versions: [1] }]);
+
+    wireClient(server.url, roomId, joiner);
+    const joinerRing = buildKeyRing((await api.fetchRoomKeys(config, await auth.getValidToken()))?.keys ?? [], joiner).ring;
+    assert.deepEqual(joinerRing.get(1), ring.get(1), "the joiner holds the room's key");
   });
 });

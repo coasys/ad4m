@@ -303,7 +303,7 @@ test("sync from an early cursor returns every later diff, past 10,000 commits", 
       let sequence = 0;
       for (let next: number | null = since; next !== null; ) {
         const res = await getJson<{ diffs: PerspectiveDiff[]; sequence: number; next: number | null }>(
-          `${server.url}/rooms/${roomId}/sync?since=${next}&limit=5000`, token,
+          `${server.url}/rooms/${roomId}/sync?since=${next}`, token,
         );
         assert.equal(res.status, 200);
         diffs.push(...res.body.diffs);
@@ -360,5 +360,53 @@ test("render still returns the whole active set for a room whose early diffs wer
       "render answers from the active set, so it repairs a member behind the gap",
     );
     assert.equal(render.body.revision, computeRevision(links.slice(0, 4).map(linkHashOf)));
+  });
+});
+
+test("a commit body over the 10 MiB limit gets a readable 413 and changes nothing", async () => {
+  await withServer(async (server) => {
+    const roomId = randomUUID();
+    const agent = await createTestAgent();
+    const token = await authenticateAgent(server.url, roomId, agent);
+
+    // One signed link padded past the default limit: refused before the route sees it.
+    const link = await createSignedLink(agent, { source: "a", predicate: "rel", target: "b" });
+    const padded = { ...link, padding: "x".repeat(10 * 1024 * 1024) };
+    const tooLarge = await postJson<{ statusCode: number; code: string; error: string; message: string }>(
+      `${server.url}/rooms/${roomId}/commit`, { additions: [padded], removals: [] }, token,
+    );
+    assert.equal(tooLarge.status, 413);
+    assert.equal(tooLarge.body.code, "FST_ERR_CTP_BODY_TOO_LARGE");
+    assert.match(tooLarge.body.message, /too large/i);
+
+    const sync = await getJson<{ diffs: PerspectiveDiff[]; sequence: number }>(`${server.url}/rooms/${roomId}/sync?since=0`, token);
+    assert.equal(sync.body.diffs.length, 0, "the refused commit wrote nothing");
+
+    const accepted = await postJson(`${server.url}/rooms/${roomId}/commit`, { additions: [link], removals: [] }, token);
+    assert.equal(accepted.status, 200, "the same link in a body under the limit is taken");
+  });
+});
+
+test("a valid commit body just under 10 MiB is taken", async () => {
+  await withServer(async (server) => {
+    const roomId = randomUUID();
+    const agent = await createTestAgent();
+    const token = await authenticateAgent(server.url, roomId, agent);
+    const limit = 10 * 1024 * 1024;
+
+    // One link whose target fills the body to 1 KiB under the limit; base64 makes the
+    // ciphertext 4/3 of the plaintext.
+    const bodyOf = async (targetBytes: number) => {
+      const link = await createSignedLink(agent, { source: "a", predicate: "rel", target: "x".repeat(targetBytes) });
+      return { link, bytes: Buffer.byteLength(JSON.stringify({ additions: [link], removals: [] })) };
+    };
+    const probe = await bodyOf(1024);
+    const { link, bytes } = await bodyOf(1024 + Math.floor(((limit - 1024 - probe.bytes) * 3) / 4));
+    assert.ok(bytes <= limit && bytes > limit - 2048, `the body is just under the limit (${bytes} bytes)`);
+
+    const accepted = await postJson(`${server.url}/rooms/${roomId}/commit`, { additions: [link], removals: [] }, token);
+    assert.equal(accepted.status, 200);
+    const sync = await getJson<{ diffs: PerspectiveDiff[] }>(`${server.url}/rooms/${roomId}/sync?since=0`, token);
+    assert.deepEqual(sync.body.diffs.flatMap((d) => d.additions.map((l) => l.link_hash)), [link.link_hash]);
   });
 });

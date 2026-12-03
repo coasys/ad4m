@@ -37,6 +37,8 @@ pub mod protocol_tests;
 #[cfg(test)]
 pub mod query_stop_tests;
 #[cfg(test)]
+pub mod run_interpretation_mint_scopes_tests;
+#[cfg(test)]
 pub mod runtime_access_tests;
 #[cfg(test)]
 pub mod runtime_ws_tests;

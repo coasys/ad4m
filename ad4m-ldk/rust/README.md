@@ -141,6 +141,7 @@ agent answers across calls.
 
 - **Capability traits** (`Language`, `ExpressionCapability`,
   `PerspectiveCommitCapability`, `PerspectiveSyncCapability`,
+  `PerspectiveMissingCapability`,
   `PerspectiveQueryCapability`, `PeersCapability`,
   `TelepresenceCapability`, `LanguageSourceCapability`,
   `MountCapability`, `HolochainSignalHandler`). Implement only the ones
