@@ -1513,6 +1513,77 @@ fn an_older_holder_fact_is_refused_after_a_newer_one_was_seen() {
     assert_eq!(write_and_read(4, 2, &dev(1), &mut seen), Ok(()));
 }
 
+/// The next counter stops at the largest integer canonical JSON holds.
+#[test]
+fn the_next_holder_fact_counter_stops_at_the_highest_safe_integer() {
+    let max = ad4m_hash_chain::MAX_SAFE_INTEGER;
+    assert_eq!(next_fact_n("d1", 0), Ok(1));
+    assert_eq!(next_fact_n("d1", max - 1), Ok(max));
+    for highest in [max, max + 1, u64::MAX] {
+        assert_eq!(
+            next_fact_n("d1", highest),
+            Err(RecordError::HolderFactExhausted {
+                key_id: "d1".into()
+            })
+        );
+    }
+}
+
+/// A fact with an `n` above the highest safe integer is no word of its device, also when the
+/// device signed the very text: it names no held master and raises no mark, and no record that
+/// carries it is sealed.
+#[test]
+fn a_holder_fact_above_the_highest_safe_integer_does_not_count() {
+    let max = ad4m_hash_chain::MAX_SAFE_INTEGER;
+    let log = devices_log();
+    let scid = log.chain.state().scid.clone();
+    // The signed text written out by hand: canonical JSON refuses to make it above `max`.
+    let signed = |n: u64| {
+        let text = format!(
+            r#"{{"domain":"coasys:holder-fact","holdsMaster":true,"keyId":"d1","masterIndex":0,"n":{n},"scid":"{scid}"}}"#
+        );
+        let mut fact = HolderFact::unsigned(&scid, "d1", Some(0), n);
+        fact.sig = ad4m_hash_chain::encode_proof_value(&ad4m_identity_core::build::Signer::sign(
+            &dev(1),
+            text.as_bytes(),
+        ));
+        fact
+    };
+    let record_with = |fact: HolderFact| {
+        let mut record = record_fixture();
+        record.devices.get_mut("d1").unwrap().holder_fact = Some(fact);
+        record
+    };
+
+    // At the bound the hand-written text is the one the device signs.
+    let at = record_with(signed(max));
+    assert_eq!(held_master(&log.chain, "d1", &at.devices["d1"]), Some(0));
+    assert_eq!(
+        Seen::of_facts(&at, &log.chain).holder_facts.get("d1"),
+        Some(&max)
+    );
+
+    let above = record_with(signed(max + 1));
+    assert_eq!(own_fact(&log.chain, "d1", &above.devices["d1"]), None);
+    assert_eq!(held_master(&log.chain, "d1", &above.devices["d1"]), None);
+    assert_eq!(
+        Seen::of_facts(&above, &log.chain).holder_facts.get("d1"),
+        None
+    );
+    let sealed = seal_record(
+        &log.chain,
+        1,
+        &above,
+        None,
+        &dev(2),
+        &mut TestRng::new("above"),
+    );
+    assert!(
+        matches!(sealed, Err(RecordError::Malformed(_))),
+        "{sealed:?}"
+    );
+}
+
 /// A holder's entry names the master index it holds (`masterIndex`); an entry without one (an
 /// older record) still reads, as an unknown index, and is written back without the field.
 #[test]

@@ -12686,6 +12686,53 @@ async fn a_devices_holder_facts_count_up() {
     assert_eq!(fact_of(&a, &did, &d2).await.n, 5);
 }
 
+/// The last counter a signed fact can hold is signed; the write after it is refused before the
+/// executor is asked to sign, writes nothing and moves no mark.
+#[tokio::test]
+async fn a_holder_fact_at_the_highest_counter_has_no_successor() {
+    let max = ad4m_hash_chain::MAX_SAFE_INTEGER;
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 76).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    let mut fact = record_core::HolderFact::unsigned(&scid, "d1", Some(0), max - 1);
+    fact.sig = encode_proof_value(&Signer::sign(
+        &a.fake().device,
+        &fact.signing_bytes().unwrap(),
+    ));
+    put_edited(&a, &did, |record| {
+        record.devices.get_mut("d1").unwrap().holder_fact = Some(fact);
+    })
+    .await;
+
+    let hold = [Change::HolderFact { kept: Some(0) }];
+    record::write(&a, &vault, &did, &hold, &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(fact_of(&a, &did, "d1").await.n, max);
+
+    let marks = vault.record_seen(&scid).unwrap();
+    assert_eq!(marks.holder_facts.get("d1"), Some(&max));
+    let puts = a.fake().record_puts.get();
+    let before = a.fake().methods().len();
+    let written = record::write(&a, &vault, &did, &hold, &OsRandom).await;
+    assert!(
+        matches!(
+            &written,
+            Err(ClientError::Record(
+                record_core::RecordError::HolderFactExhausted { key_id }
+            )) if key_id == "d1"
+        ),
+        "{written:?}"
+    );
+    assert!(!a.fake().methods()[before..]
+        .iter()
+        .any(|method| method == "identity.signHolderFact" || method == "identity.recordPut"));
+    assert_eq!(a.fake().record_puts.get(), puts);
+    assert_eq!(vault.record_seen(&scid).unwrap(), marks);
+}
+
 /// An entry write that carries a device's older fact leaves the newer one standing.
 #[tokio::test]
 async fn a_device_entry_write_never_lowers_a_holder_fact() {

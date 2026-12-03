@@ -280,9 +280,11 @@ impl IdentityService {
             params.master_index,
             params.n,
         );
+        // The scid and key id come from the bound position, so only the caller's `n` (above
+        // 2^53 − 1, which canonical JSON cannot carry) makes this fail.
         let bytes = fact
             .signing_bytes()
-            .map_err(|e| WsRpcError::internal(e.to_string()))?;
+            .map_err(|e| WsRpcError::bad_request(e.to_string()))?;
         let signer = WalletSigner::new(&position.agent).map_err(WsRpcError::internal)?;
         let sig = signer.sign(&bytes);
         signer.check().map_err(WsRpcError::internal)?;
@@ -861,6 +863,20 @@ pub(crate) mod tests {
         assert!(!none.holds_master);
         assert_eq!(none.master_index, None);
         assert_eq!(held_master(&chain, "d2", &entry(&none)), None);
+
+        // A counter canonical JSON cannot carry is the caller's error.
+        let too_high = world
+            .service
+            .sign_holder_fact(
+                &world.agent,
+                &SignHolderFactParams {
+                    master_index: None,
+                    n: ad4m_hash_chain::MAX_SAFE_INTEGER + 1,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(too_high.code, 400, "{}", too_high.message);
 
         let refused = world
             .service
