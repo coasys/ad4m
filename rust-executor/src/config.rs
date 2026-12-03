@@ -192,6 +192,9 @@ pub struct Ad4mConfig {
     /// "unknown" unless the bind address is private. A loopback bind is
     /// never probed.
     pub sfu_stun_server: Option<String>,
+    /// ICE servers (STUN and TURN) callers get from `sfu.getConfig`, for mesh
+    /// and SFU calls. Unset: none, and the SDK uses public STUN.
+    pub sfu_ice_servers: Option<Vec<crate::sfu::IceServer>>,
     /// UDP port the SFU binds. Unset (or 0): a free port, chosen at each
     /// start. Fixed, a router can forward it; startup fails when it is taken.
     pub sfu_udp_port: Option<u16>,
@@ -212,6 +215,11 @@ pub struct Ad4mConfig {
     /// `identity.allowPrivateSrc`: let the `src` of a DID URL that `identity.resolve` reads
     /// reach loopback and private addresses. Off by default; for tests and local development.
     pub identity_allow_private_src: Option<bool>,
+    /// `public_origins`: the origins clients reach this executor at. A key statement's
+    /// `audience` must be one of them; unset, one of this executor's own loopback origins —
+    /// and on a listener the network reaches (`listens_on_network`: TLS, or `localhost`
+    /// off) none at all, so key login is refused.
+    pub public_origins: Option<Vec<String>>,
     /// The config file's `ai_endpoints`, `ai_models` and `ai_defaults`, applied at
     /// startup (`ai_service::endpoints::config::apply`).
     pub ai_settings: Option<crate::ai_service::endpoints::config::AiSettings>,
@@ -268,6 +276,14 @@ impl Ad4mConfig {
             Some("shared") => KEY_NAME_PLATFORM.to_string(),
             _ => KEY_NAME_MAIN.to_string(),
         }
+    }
+
+    /// Whether the API answers on a listener the network reaches: the TLS listener
+    /// binds 0.0.0.0, and the cleartext one does too when `localhost` is off without
+    /// TLS (`api::bind_api_listeners`). With no `public_origins` such a listener
+    /// accepts no key statement (`key_login::Audiences::None`).
+    pub fn listens_on_network(&self) -> bool {
+        self.tls.is_some() || self.localhost == Some(false)
     }
 
     /// The data folder: `app_data_path`, else the default `prepare` fills in.
@@ -427,6 +443,14 @@ impl Ad4mConfig {
         ] {
             if let Some(value) = json.pointer_mut(pointer) {
                 redact(value);
+            }
+        }
+        // TURN credentials, in the setting and in the override that pins it.
+        for pointer in ["/sfuIceServers", "/configOverrides/sfu_ice_servers"] {
+            if let Some(servers) = json.pointer_mut(pointer).and_then(|s| s.as_array_mut()) {
+                for credential in servers.iter_mut().filter_map(|s| s.get_mut("credential")) {
+                    redact(credential);
+                }
             }
         }
         // An endpoint URL's user name and password, for a config built in code (a file
@@ -656,12 +680,14 @@ impl Ad4mConfig {
             sfu_cascade_peers: None,
             sfu_bind_addr: None,
             sfu_stun_server: None,
+            sfu_ice_servers: None,
             sfu_udp_port: None,
             sfu_public_addr: None,
             sfu_preferred_node: None,
             identity_store_url: None,
             identity_store_keys: None,
             identity_allow_private_src: None,
+            public_origins: None,
             ai_settings: None,
             local_ai_dir: None,
             local_ai_autostart: None,
