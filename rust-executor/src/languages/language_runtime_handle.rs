@@ -625,21 +625,20 @@ mod tests {
     /// When a language's thread ends, its queued host tasks still run, in order. A new
     /// thread for the same language (a reload) runs its host tasks only after them, so an
     /// old diff never applies after a newer one.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    /// The host runtime is current-thread here, so the yields below run every ready task in
+    /// a fixed order: the check that the new thread's task has not run is deterministic.
+    #[tokio::test(flavor = "current_thread")]
     async fn a_reloaded_languages_host_tasks_run_after_the_old_threads_queued_ones() {
         let host = tokio::runtime::Handle::current();
         let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
-        // The old thread's first task waits until the new thread's task has run, up to a
-        // bound. In order, that task cannot run first, so the wait ends at the bound;
-        // side by side, it runs first.
-        let (new_task_ran, new_task_has_run) = oneshot::channel::<()>();
+        let (open, gate) = oneshot::channel::<()>();
         let (all_ran, every_task_has_run) = oneshot::channel::<()>();
         let (old_host, old_ran) = (host.clone(), ran.clone());
         let old = std::thread::spawn(move || {
             run_host_tasks_on(&old_host, "reloaded-language");
             let first = old_ran.clone();
             spawn_host_task(async move {
-                let _ = tokio::time::timeout(Duration::from_millis(500), new_task_has_run).await;
+                gate.await.unwrap();
                 first.lock().unwrap().push(0);
             });
             spawn_host_task(async move { old_ran.lock().unwrap().push(1) });
@@ -652,13 +651,21 @@ mod tests {
             run_host_tasks_on(&host, "reloaded-language");
             spawn_host_task(async move {
                 new_ran.lock().unwrap().push(2);
-                let _ = new_task_ran.send(());
                 let _ = all_ran.send(());
             });
         });
         tokio::task::spawn_blocking(move || new.join().unwrap())
             .await
             .unwrap();
+
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            ran.lock().unwrap().is_empty(),
+            "the new thread's task waits behind the old thread's"
+        );
+        open.send(()).unwrap();
 
         tokio::time::timeout(Duration::from_secs(10), every_task_has_run)
             .await
