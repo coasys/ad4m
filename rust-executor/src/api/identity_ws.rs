@@ -215,7 +215,8 @@ async fn accept_join(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, 
     answer(
         crate::identity::service()?
             .claims()
-            .accept_join(&AgentContext::main_agent(), &p.offer_id)?,
+            .accept_join(&AgentContext::main_agent(), &p.offer_id)
+            .await?,
     )
 }
 

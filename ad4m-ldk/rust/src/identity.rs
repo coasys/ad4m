@@ -480,20 +480,23 @@ pub struct SealedRecord {
     pub sig: String,
 }
 
-/// A master key over `{scid, recoveryKey, keyId}` (`coasys:recovery-key`).
+/// A master key over `{scid, recoveryKey, keyId, n}` (`coasys:recovery-key`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryAttestation {
     /// The master key's id (`"m0"`).
     pub key_id: String,
+    /// The master's counter for its attestations; a reader refuses a lower one than it has seen.
+    pub n: u64,
     pub sig: String,
 }
 
 /// The store's word that it accepted a record write: its head key (`store`, a `did:key`) over
-/// `{scid, version, envelope, seq, time, store}` (`coasys:record-receipt`), where `envelope` is
-/// the hash of the signed envelope, `seq` the log's head the write was checked against and
-/// `time` the store's clock then. A reader checks the record's writer at `seq`, so a record
-/// outlives its writer's revocation unless the revoke's `since` is at or before `time`.
+/// `{scid, version, envelope, seq, kelHash, time, store}` (`coasys:record-receipt`), where
+/// `envelope` is the hash of the signed envelope, `seq` and `kelHash` the log's head the write was
+/// checked against and `time` the store's clock then. A reader checks that its log holds `kelHash`
+/// at `seq` and the record's writer there, so a record outlives its writer's revocation unless the
+/// revoke's `since` is at or before `time`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordReceipt {
@@ -502,6 +505,8 @@ pub struct RecordReceipt {
     /// sha2-256 multihash of the signed envelope, base58btc.
     pub envelope: String,
     pub seq: u64,
+    /// sha2-256 multihash of the log's event at `seq`, base58btc.
+    pub kel_hash: String,
     /// When the store accepted the write, in seconds since the Unix epoch.
     pub time: u64,
     /// did:key of the store.

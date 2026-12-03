@@ -48,6 +48,7 @@ fn receipt(version: u64) -> RecordReceipt {
         version,
         envelope: "QmEnvelope".into(),
         seq: 4,
+        kel_hash: "QmKelHash".into(),
         time: 1_700_000_000,
         store: "did:key:zStore".into(),
         sig: "zReceiptSig".into(),
@@ -672,6 +673,7 @@ fn inbox_record_and_request_wire_types_use_the_stores_field_names() {
             recovery_key: Some("z6LSRec".into()),
             recovery_attestation: Some(RecoveryAttestation {
                 key_id: "m0".into(),
+                n: 2,
                 sig: "zAtt".into(),
             }),
             nonce: "zNonce".into(),
@@ -679,10 +681,10 @@ fn inbox_record_and_request_wire_types_use_the_stores_field_names() {
             signer: "d1".into(),
             sig: "zSig".into(),
         },
-        json!({"version": 2, "wrapped": {"d1": "AAAA"}, "keyHash": "QmKey", "recoveryKey": "z6LSRec", "recoveryAttestation": {"keyId": "m0", "sig": "zAtt"},
+        json!({"version": 2, "wrapped": {"d1": "AAAA"}, "keyHash": "QmKey", "recoveryKey": "z6LSRec", "recoveryAttestation": {"keyId": "m0", "n": 2, "sig": "zAtt"},
                "nonce": "zNonce", "ciphertext": "BBBB", "signer": "d1", "sig": "zSig"}),
     );
-    let receipt_json = json!({"scid": "zScid", "version": 2, "envelope": "QmEnvelope", "seq": 4, "time": 1_700_000_000u64,
+    let receipt_json = json!({"scid": "zScid", "version": 2, "envelope": "QmEnvelope", "seq": 4, "kelHash": "QmKelHash", "time": 1_700_000_000u64,
                               "store": "did:key:zStore", "sig": "zReceiptSig"});
     wire(&receipt(2), receipt_json.clone());
     wire(

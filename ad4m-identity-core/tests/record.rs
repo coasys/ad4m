@@ -8,7 +8,7 @@ mod common;
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
 use ad4m_identity_core::record::*;
-use ad4m_identity_core::{x25519_multikey_of, KelChain, KeyLife, Multikey, X25519Secret};
+use ad4m_identity_core::{x25519_multikey_of, Head, KelChain, KeyLife, Multikey, X25519Secret};
 use common::*;
 use ed25519_dalek::SigningKey;
 use serde_json::json;
@@ -28,7 +28,17 @@ const ACCEPTED_AT: u64 = LINK_NOW;
 
 /// The store's receipt for `s`, accepted when the log was `chain` (at its head).
 fn receipt(s: &SealedRecord, chain: &KelChain) -> RecordReceipt {
-    sign_receipt(chain.id(), s, chain.head().seq, ACCEPTED_AT, &store_key()).unwrap()
+    sign_receipt(chain.id(), s, &chain.head(), ACCEPTED_AT, &store_key()).unwrap()
+}
+
+/// A receipt the trusted store signs for `s` naming `seq`, with the hash `chain` holds there:
+/// what a dishonest store signs to move a write in the log.
+fn receipt_at(s: &SealedRecord, chain: &KelChain, seq: u64) -> RecordReceipt {
+    let at = Head {
+        seq,
+        hash: chain.hash_at(seq).unwrap().clone(),
+    };
+    sign_receipt(chain.id(), s, &at, ACCEPTED_AT, &store_key()).unwrap()
 }
 
 /// [`open_record`] of `s` as a reader fetches it right after the store accepted it: with the
@@ -39,7 +49,15 @@ fn open(
     entry: &str,
     secret: &X25519Secret,
 ) -> Result<PrivateRecord, RecordError> {
-    open_record(s, &receipt(s, chain), chain, &stores(), 0, entry, secret)
+    open_record(
+        s,
+        &receipt(s, chain),
+        chain,
+        &stores(),
+        &mut Seen::default(),
+        entry,
+        secret,
+    )
 }
 
 /// A record of `version` signed by d1.
@@ -84,7 +102,12 @@ fn resign(s: &mut SealedRecord, log: &Log, key: &SigningKey) {
 
 /// `key` attested as the recovery key by the log's current master.
 fn attest(log: &Log, key: &str) -> Recovery {
-    attest_recovery_key(&log.chain, key.to_string(), &master(log.n)).unwrap()
+    attest_after(log, key, &Seen::default())
+}
+
+/// [`attest`] by a master that has opened a record with the marks `seen`.
+fn attest_after(log: &Log, key: &str, seen: &Seen) -> Recovery {
+    attest_recovery_key(&log.chain, key.to_string(), seen, &master(log.n)).unwrap()
 }
 
 fn scid(log: &Log) -> String {
@@ -132,61 +155,48 @@ fn the_record_key_unwrapped_alone_decrypts_its_version_only() {
     let log = devices_log();
     let v1 = sealed(&log, 1, false);
     let key = unwrap_key(&v1.wrapped["d2"], &scid(&log), &enc_secret(2)).unwrap();
+    let decrypt = |s: &SealedRecord, r: &RecordReceipt, seen: &mut Seen| {
+        decrypt_record(s, r, &log.chain, &stores(), seen, &key)
+    };
+    let mut seen = Seen::default();
     assert_eq!(
-        decrypt_record(
-            &v1,
-            &receipt(&v1, &log.chain),
-            &log.chain,
-            &stores(),
-            1,
-            &key
-        ),
+        decrypt(&v1, &receipt(&v1, &log.chain), &mut seen),
         Ok(record_fixture())
     );
+    // The marks of the record that opened.
+    let marks = Seen {
+        seq: receipt(&v1, &log.chain).seq,
+        ..Seen::of(&v1)
+    };
+    assert_eq!(seen, marks);
     // A caller that read a later version refuses this one, as `open_record` does.
+    let mut later = Seen {
+        version: 2,
+        ..Seen::default()
+    };
     assert_eq!(
-        decrypt_record(
-            &v1,
-            &receipt(&v1, &log.chain),
-            &log.chain,
-            &stores(),
-            2,
-            &key
-        ),
+        decrypt(&v1, &receipt(&v1, &log.chain), &mut later),
         Err(RecordError::Rollback { version: 1, min: 2 })
     );
     assert_eq!(
         unwrap_key(&v1.wrapped["d2"], &scid(&log), &enc_secret(1)).map(|k| *k),
         Err(RecordError::Open)
     );
+    // A record that does not open raises no mark.
     let v2 = sealed(&log, 2, false);
     assert_eq!(
-        decrypt_record(
-            &v2,
-            &receipt(&v2, &log.chain),
-            &log.chain,
-            &stores(),
-            0,
-            &key
-        ),
+        decrypt(&v2, &receipt(&v2, &log.chain), &mut seen),
         Err(RecordError::Open)
     );
+    assert_eq!(seen, marks);
     let mut unsigned = v1.clone();
     unsigned.sig = String::new();
     let mut unsigned_receipt = receipt(&v1, &log.chain);
     unsigned_receipt.envelope = envelope_hash(&scid(&log), &unsigned).unwrap();
-    assert!(decrypt_record(&unsigned, &unsigned_receipt, &log.chain, &stores(), 0, &key).is_err());
+    assert!(decrypt(&unsigned, &unsigned_receipt, &mut Seen::default()).is_err());
     let mut renamed = v1.clone();
     renamed.signer = "d2".into();
-    assert!(decrypt_record(
-        &renamed,
-        &receipt(&v1, &log.chain),
-        &log.chain,
-        &stores(),
-        0,
-        &key
-    )
-    .is_err());
+    assert!(decrypt(&renamed, &receipt(&v1, &log.chain), &mut Seen::default()).is_err());
 }
 
 /// A writer whose key signs elsewhere (an app whose device key is in its executor's wallet)
@@ -335,14 +345,14 @@ fn a_version_past_the_safe_integers_is_refused_not_a_panic() {
             &accepted,
             &log.chain,
             &stores(),
-            0,
+            &mut Seen::default(),
             "d1",
             &enc_secret(1)
         ),
         Err(RecordError::Malformed(_))
     ));
     assert!(matches!(
-        RecordReceipt::unsigned(&scid(&log), &s, 1, ACCEPTED_AT, "did:key:z"),
+        RecordReceipt::unsigned(&scid(&log), &s, &log.chain.head(), ACCEPTED_AT, "did:key:z"),
         Err(RecordError::Malformed(_))
     ));
     assert!(matches!(
@@ -651,7 +661,7 @@ fn a_small_order_enc_or_recovery_key_is_refused_wherever_a_record_would_be_wrapp
         );
         // The master does not attest it as the recovery key.
         assert!(matches!(
-            attest_recovery_key(&log.chain, enc.clone(), &master(log.n)),
+            attest_recovery_key(&log.chain, enc.clone(), &Seen::default(), &master(log.n)),
             Err(RecordError::Malformed(_))
         ));
     }
@@ -676,7 +686,7 @@ fn a_non_canonical_enc_or_recovery_key_is_refused_wherever_a_record_would_be_wra
         ad4m_hash_chain::ChainError::Policy(ad4m_identity_core::FoldError::UnsupportedKeyType)
     );
     assert!(matches!(
-        attest_recovery_key(&log.chain, twin, &master(log.n)),
+        attest_recovery_key(&log.chain, twin, &Seen::default(), &master(log.n)),
         Err(RecordError::Malformed(_))
     ));
 }
@@ -1000,7 +1010,7 @@ fn a_revoked_or_bot_device_cannot_sign_a_record() {
             &accepted,
             &log.chain,
             &stores(),
-            0,
+            &mut Seen::default(),
             "d1",
             &enc_secret(1)
         ),
@@ -1083,7 +1093,7 @@ fn the_current_master_signs_a_record_and_a_replaced_one_does_not() {
             &accepted,
             &log.chain,
             &stores(),
-            0,
+            &mut Seen::default(),
             "d2",
             &enc_secret(2)
         ),
@@ -1133,9 +1143,10 @@ fn with_recovery(
 
 /// An attestation of `key` by `signer` under the id `key_id`.
 fn attestation_by(log: &Log, key: &str, key_id: &str, signer: &SigningKey) -> RecoveryAttestation {
-    let bytes = attestation_signing_bytes(&scid(log), key, key_id).unwrap();
+    let bytes = attestation_signing_bytes(&scid(log), key, key_id, 1).unwrap();
     RecoveryAttestation {
         key_id: key_id.into(),
+        n: 1,
         sig: ad4m_hash_chain::encode_proof_value(&ad4m_identity_core::build::Signer::sign(
             signer, &bytes,
         )),
@@ -1236,11 +1247,11 @@ fn a_recovery_key_counts_only_with_the_current_masters_attestation() {
         Err(RecordError::Attestation(_))
     ));
     assert!(matches!(
-        attest_recovery_key(&log.chain, other.clone(), &dev(1)),
+        attest_recovery_key(&log.chain, other.clone(), &Seen::default(), &dev(1)),
         Err(RecordError::Attestation(_))
     ));
     assert!(matches!(
-        attest_recovery_key(&log.chain, mk(&dev(1)), &master(0)),
+        attest_recovery_key(&log.chain, mk(&dev(1)), &Seen::default(), &master(0)),
         Err(RecordError::Malformed(_))
     ));
 }
@@ -1299,7 +1310,7 @@ fn after_a_rotation_the_old_masters_attestation_no_longer_counts() {
             &receipt(&v1, &before),
             &log.chain,
             &stores(),
-            0,
+            &mut Seen::default(),
             "d1",
             &enc_secret(1)
         ),
@@ -1557,7 +1568,7 @@ fn a_record_written_before_a_rotation_or_a_revocation_still_opens_for_its_reader
                 &accepted,
                 &log.chain,
                 &stores(),
-                0,
+                &mut Seen::default(),
                 entry,
                 &secret
             ),
@@ -1579,7 +1590,7 @@ fn a_record_written_before_a_rotation_or_a_revocation_still_opens_for_its_reader
         &accepted,
         &log.chain,
         &stores(),
-        0,
+        &mut Seen::default(),
         "d1",
         &enc_secret(1),
     );
@@ -1624,7 +1635,7 @@ fn a_writer_revoked_since_before_the_receipt_time_is_not_trusted() {
             &accepted,
             &log.chain,
             &stores(),
-            0,
+            &mut Seen::default(),
             "d1",
             &enc_secret(1),
         )
@@ -1652,7 +1663,10 @@ fn an_envelope_below_the_readers_version_is_refused() {
             &accepted,
             &log.chain,
             &stores(),
-            min_version,
+            &mut Seen {
+                version: min_version,
+                ..Seen::default()
+            },
             "d1",
             &enc_secret(1),
         )
@@ -1717,7 +1731,15 @@ fn a_receipt_that_does_not_hold_is_refused() {
     let by_d2 = sealed_by(&log, 1, false, &dev(2));
     let good = receipt(&by_d2, &log.chain);
     let read = |r: &RecordReceipt, chain: &KelChain| {
-        open_record(&by_d2, r, chain, &stores(), 0, "d1", &enc_secret(1))
+        open_record(
+            &by_d2,
+            r,
+            chain,
+            &stores(),
+            &mut Seen::default(),
+            "d1",
+            &enc_secret(1),
+        )
     };
     assert_eq!(read(&good, &log.chain), Ok(record_fixture()));
 
@@ -1762,7 +1784,10 @@ fn a_receipt_that_does_not_hold_is_refused() {
     let other = sign_receipt(
         &scid(&log),
         &by_d2,
-        good.seq,
+        &Head {
+            seq: good.seq,
+            hash: good.kel_hash.clone(),
+        },
         ACCEPTED_AT,
         &sk("another store"),
     )
@@ -1806,7 +1831,10 @@ fn a_receipt_that_does_not_hold_is_refused() {
     let ahead = sign_receipt(
         &scid(&log),
         &by_d2,
-        log.chain.head().seq + 1,
+        &Head {
+            seq: log.chain.head().seq + 1,
+            hash: log.chain.head().hash,
+        },
         ACCEPTED_AT,
         &store_key(),
     )
@@ -1821,8 +1849,7 @@ fn a_receipt_that_does_not_hold_is_refused() {
     log.revoke(&["d2"]);
     let revoked_at = log.chain.head().seq;
     assert_eq!(read(&good, &log.chain), Ok(record_fixture()));
-    let backdated =
-        sign_receipt(&scid(&log), &by_d2, revoked_at, ACCEPTED_AT, &store_key()).unwrap();
+    let backdated = receipt_at(&by_d2, &log.chain, revoked_at);
     assert_eq!(
         read(&backdated, &log.chain),
         Err(RecordError::Signer("d2".into()))
@@ -1845,7 +1872,7 @@ fn the_receipt_round_trips_as_json_and_names_the_signed_envelope() {
     let value = serde_json::to_value(&r).unwrap();
     assert_eq!(
         value.as_object().unwrap().keys().collect::<Vec<_>>(),
-        ["envelope", "scid", "seq", "sig", "store", "time", "version"]
+        ["envelope", "kelHash", "scid", "seq", "sig", "store", "time", "version"]
     );
     assert_eq!(
         serde_json::from_value::<RecordReceipt>(value.clone()).unwrap(),
@@ -1898,7 +1925,7 @@ fn a_stored_attestation_is_by_the_master_valid_at_the_receipt() {
         &receipt(&stale, &log.chain),
         &log.chain,
         &stores(),
-        0,
+        &mut Seen::default(),
         "d1",
         &enc_secret(1),
     );
@@ -1919,7 +1946,7 @@ fn a_stored_attestation_is_by_the_master_valid_at_the_receipt() {
         &receipt(&early, &before),
         &log.chain,
         &stores(),
-        0,
+        &mut Seen::default(),
         "d1",
         &enc_secret(1),
     );
@@ -1935,10 +1962,226 @@ fn a_stored_attestation_is_by_the_master_valid_at_the_receipt() {
             &receipt(&v1, &before),
             &log.chain,
             &stores(),
-            0,
+            &mut Seen::default(),
             "d1",
             &enc_secret(1)
         ),
         Ok(record_fixture())
+    );
+}
+
+// ----- what a reader keeps against the store -----
+
+/// [`open_record`] of `s` through d1 with `r`, by a reader whose marks are `seen`.
+fn read_with(
+    s: &SealedRecord,
+    r: &RecordReceipt,
+    chain: &KelChain,
+    seen: &mut Seen,
+) -> Result<PrivateRecord, RecordError> {
+    open_record(s, r, chain, &stores(), seen, "d1", &enc_secret(1))
+}
+
+/// The store accepted a write on one branch of the log and the reader holds another: the seq is
+/// one the reader has, the event there is not.
+#[test]
+fn a_receipt_for_another_event_at_its_seq_is_refused() {
+    let mut stores_log = devices_log();
+    stores_log.revoke(&["d2"]);
+    let mut log = devices_log();
+    log.add_key(sealable_device(4, KeyLife::Standing));
+    let seq = log.chain.head().seq;
+    assert_eq!(stores_log.chain.head().seq, seq);
+    assert_ne!(stores_log.chain.head().hash, log.chain.head().hash);
+
+    let s = sealed(&log, 1, false);
+    let theirs = receipt(&s, &stores_log.chain);
+    let mut seen = Seen::default();
+    assert_eq!(
+        read_with(&s, &theirs, &log.chain, &mut seen),
+        Err(RecordError::KelHash { seq })
+    );
+    assert_eq!(
+        verify_receipt(&s, &theirs, &log.chain, &stores()),
+        Err(RecordError::KelHash { seq })
+    );
+    assert_eq!(seen, Seen::default(), "a refused record leaves no mark");
+    assert_eq!(
+        read_with(&s, &receipt(&s, &log.chain), &log.chain, &mut seen),
+        Ok(record_fixture())
+    );
+}
+
+/// A stolen d2 is revoked; it signs a new version and a dishonest store signs a receipt naming a
+/// seq before the revoke. A reader that has accepted a receipt at or past the revoke refuses it.
+#[test]
+fn a_store_cannot_backdate_a_revoked_devices_write() {
+    let before = devices_log();
+    let old_seq = before.chain.head().seq;
+    let mut log = devices_log();
+    log.revoke(&["d2"]);
+    let revoked_at = log.chain.head().seq;
+
+    let current = sealed(&log, 8, false);
+    let mut seen = Seen::default();
+    assert_eq!(
+        read_with(
+            &current,
+            &receipt(&current, &log.chain),
+            &log.chain,
+            &mut seen
+        ),
+        Ok(record_fixture())
+    );
+    assert_eq!((seen.version, seen.seq), (8, revoked_at));
+
+    let thief = sealed_by(&before, 9, false, &dev(2));
+    let backdated = receipt_at(&thief, &log.chain, old_seq);
+    let marks = seen.clone();
+    assert_eq!(
+        read_with(&thief, &backdated, &log.chain, &mut seen),
+        Err(RecordError::Backdated {
+            signer: "d2".into(),
+            seq: old_seq,
+            min: revoked_at,
+        })
+    );
+    assert_eq!(seen, marks, "a refused record leaves no mark");
+
+    // A writer the head still lets write is not asked for a later seq, and its lower seq does
+    // not lower the mark.
+    let by_d1 = sealed(&before, 9, false);
+    assert_eq!(
+        read_with(
+            &by_d1,
+            &receipt_at(&by_d1, &log.chain, old_seq),
+            &log.chain,
+            &mut seen
+        ),
+        Ok(record_fixture())
+    );
+    assert_eq!((seen.version, seen.seq), (9, revoked_at));
+
+    // A reader whose mark is the seq of d2's last write still opens that write after the revoke.
+    let mut earlier = Seen {
+        seq: old_seq,
+        ..Seen::default()
+    };
+    assert_eq!(
+        read_with(&thief, &backdated, &log.chain, &mut earlier),
+        Ok(record_fixture())
+    );
+}
+
+#[test]
+fn a_store_cannot_backdate_a_rotated_masters_write() {
+    let mut log = devices_log();
+    let old_seq = log.chain.head().seq;
+    let by_m0 = sealed_by(&log, 2, false, &master(log.n));
+    log.rotate(&[], false);
+    let rotated_at = log.chain.head().seq;
+    let mut seen = Seen {
+        version: 1,
+        seq: rotated_at,
+        ..Seen::default()
+    };
+    assert_eq!(
+        read_with(
+            &by_m0,
+            &receipt_at(&by_m0, &log.chain, old_seq),
+            &log.chain,
+            &mut seen
+        ),
+        Err(RecordError::Backdated {
+            signer: "m0".into(),
+            seq: old_seq,
+            min: rotated_at,
+        })
+    );
+}
+
+/// The master replaces recovery key K1 by K2. A store with one device key serves K1 again, with
+/// its still valid attestation.
+#[test]
+fn an_older_recovery_attestation_is_refused_after_a_newer_one_was_seen() {
+    let mut log = devices_log();
+    let k1 = x25519_multikey_of(&recovery_secret_fixture());
+    let k2 = x25519_multikey_of(&enc_secret(9));
+    // `version` signed by `signer`, carrying `recovery`, read by a reader with the marks `seen`.
+    let write_and_read =
+        |log: &Log, version: u64, recovery: &Recovery, signer: &SigningKey, seen: &mut Seen| {
+            let s = seal_record(
+                &log.chain,
+                version,
+                &record_fixture(),
+                Some(recovery.clone()),
+                signer,
+                &mut TestRng::new(&format!("attested {version}")),
+            )
+            .unwrap();
+            read_with(&s, &receipt(&s, &log.chain), &log.chain, seen)
+        };
+    let mut seen = Seen::default();
+
+    let first = attest_after(&log, &k1, &seen);
+    assert_eq!(first.attestation.n, 1);
+    assert_eq!(
+        write_and_read(&log, 1, &first, &master(log.n), &mut seen),
+        Ok(record_fixture())
+    );
+    let second = attest_after(&log, &k2, &seen);
+    assert_eq!(second.attestation.n, 2);
+    assert_eq!(
+        write_and_read(&log, 2, &second, &master(log.n), &mut seen),
+        Ok(record_fixture())
+    );
+    assert_eq!(seen.attestations.get("m0"), Some(&2));
+
+    // K1's attestation still verifies against the log; only the reader's mark refuses it.
+    assert_eq!(
+        verify_attestation(&k1, &first.attestation, &log.chain),
+        Ok(())
+    );
+    assert_eq!(
+        write_and_read(&log, 3, &first, &dev(1), &mut seen),
+        Err(RecordError::StaleAttestation { n: 1, min: 2 })
+    );
+    assert_eq!((seen.version, seen.attestations.get("m0")), (2, Some(&2)));
+
+    // A device's copy of the current one and a newer one both open.
+    assert_eq!(
+        write_and_read(&log, 3, &second, &dev(1), &mut seen),
+        Ok(record_fixture())
+    );
+    let third = attest_after(&log, &k1, &seen);
+    assert_eq!(third.attestation.n, 3);
+    assert_eq!(
+        write_and_read(&log, 4, &third, &master(log.n), &mut seen),
+        Ok(record_fixture())
+    );
+    assert_eq!(seen.attestations.get("m0"), Some(&3));
+
+    // The counter is signed: raising it breaks the signature.
+    let mut raised = third.attestation.clone();
+    raised.n = 4;
+    assert!(matches!(
+        verify_attestation(&k1, &raised, &log.chain),
+        Err(RecordError::Attestation(_))
+    ));
+
+    // The counter is per master: the one a rotation brings starts again.
+    log.rotate(&[], false);
+    let rotated = attest_after(&log, &k1, &seen);
+    assert_eq!(
+        (rotated.attestation.key_id.as_str(), rotated.attestation.n),
+        ("m1", 1)
+    );
+    assert_eq!(
+        write_and_read(&log, 5, &rotated, &master(log.n), &mut seen),
+        Ok(record_fixture())
+    );
+    assert_eq!(
+        seen.attestations,
+        [("m0".to_string(), 3), ("m1".to_string(), 1)].into()
     );
 }

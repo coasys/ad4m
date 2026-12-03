@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 
 use crate::db::{self, from_sql, to_sql};
 use crate::error::ApiError;
-use crate::request::{Incoming, Signer};
+use crate::request::{Incoming, SignedTx, Signer};
 use crate::{inbox, limits, Store, Topic};
 
 /// How long a terminal offer stays readable.
@@ -342,7 +342,7 @@ impl Store {
     ) -> Result<(), ApiError> {
         let did = ad4m_identity_core::did_of(scid);
         let mut conn = self.db.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = SignedTx::begin(&mut conn)?;
         let now = self.now();
         self.verify_request_in(&tx, incoming, Some(&did), Signer::Master)?;
         self.checked();

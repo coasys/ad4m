@@ -475,12 +475,13 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             .store
             .map(|s| s.url)
             .ok_or_else(|| ClientError::Protocol("the executor has no identity store".into()))?;
-        let flow = LinkFlow::open(
+        let flow = LinkFlow::open_bound(
             self.executor,
             self.vault,
             &self.did,
             OfferKind::Device,
             Some(&status.device_key),
+            None,
             &store_url,
             self.clock,
             self.random,

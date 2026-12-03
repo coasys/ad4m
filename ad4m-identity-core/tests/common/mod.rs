@@ -20,7 +20,7 @@ use ad4m_identity_core::record::{
     attest_recovery_key, attestation_signing_bytes, check_sealed, envelope_hash,
     envelope_signing_bytes, held_master, open_record, record_aad, recovery_of, seal_record,
     sign_receipt, verify_receipt, wrap_info, DeviceEntry, DeviceKind, HolderFact, HoldsMaster,
-    PendingRevocation, PrivateRecord, RecordReceipt, RevocationReason, SealedRecord, Writer,
+    PendingRevocation, PrivateRecord, RecordReceipt, RevocationReason, SealedRecord, Seen, Writer,
 };
 use ad4m_identity_core::requests::{check_post, DeviceRequestBody, PostedRequest, REQUEST_TTL_S};
 use ad4m_identity_core::{
@@ -1696,7 +1696,13 @@ fn build_devices() -> Value {
     .unwrap();
     let recovery = x25519_multikey_of(&recovery_secret_fixture());
     let record = record_fixture();
-    let attested = attest_recovery_key(&log.chain, recovery.clone(), &master(log.n)).unwrap();
+    let attested = attest_recovery_key(
+        &log.chain,
+        recovery.clone(),
+        &Seen::default(),
+        &master(log.n),
+    )
+    .unwrap();
     let sealed_record = seal_record(
         &log.chain,
         1,
@@ -1709,7 +1715,7 @@ fn build_devices() -> Value {
     let receipt = sign_receipt(
         &state.scid,
         &sealed_record,
-        log.chain.head().seq,
+        &log.chain.head(),
         LINK_NOW + 1,
         &sk("vector store"),
     )
@@ -1724,7 +1730,7 @@ fn build_devices() -> Value {
         expires: LINK_NOW + REQUEST_TTL_S,
     };
     json!({
-        "description": "The device inbox, the private record and the request box. HPKE base mode (RFC 9180): DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD; sealed = base64url(enc || ciphertext). An inbox seal's info is \"coasys:inbox\" || 0x00 || \"<scid>/<keyId>\" for a joined address, and \"coasys:inbox\" || 0x00 || \"pre:<a>\" || 0x00 || r for a pre-join address (r, the device string's secret, is never sent to the store); a record key's is \"coasys:record\" || 0x00 || scid. The record's aad is JCS({scid, version, recoveryKey, keyHash}), keyHash the sha2-256 multihash of the record key; its recoveryKey carries recoveryAttestation {keyId, sig}, the current master m0 over signing_bytes(\"coasys:recovery-key\", {scid, recoveryKey, keyId}); its envelope is signed by d1 over signing_bytes(\"coasys:private-record\", {scid, version, wrapped, keyHash, recoveryKey, recoveryAttestation, nonce, ciphertext, signer}); the store's receipt for it is its head key over signing_bytes(\"coasys:record-receipt\", {scid, version, envelope, seq, time, store}), envelope the sha2-256 multihash of JCS(the signed envelope with scid and sig), seq the head and time the store's clock (seconds) when it accepted the write. A pre-join address is base58btc(sha256(hashInput)); a pre-join read carries no r and is signed over signing_bytes(\"coasys:inbox-read\", the read without sig). The RNG is one byte stream: the blocks sha256(seed || u64be(i)), i from 0, joined end to end, with the named seed; a draw takes the next bytes where the last one stopped, not at a block start. Each HPKE seal draws 32 bytes that are the ikm of DeriveKeyPair (RFC 9180), and the ephemeral key is the pair that derives, not the draw itself. The inbox seal draws once. The record seal draws the 32-byte record key, then the 24-byte nonce, then 32 bytes for the wrap of each reader in the order of the wrapped keys sorted as strings: d1, d2, recovery. The X25519 secrets are sha256(\"enc secret d<n>\") and sha256(\"recovery secret\"). A device entry's holderFact {scid, keyId, holdsMaster, masterIndex, sig} is that device's own key over signing_bytes(\"coasys:holder-fact\", {scid, keyId, holdsMaster, masterIndex}), masterIndex left out when it keeps none; holderFact below is d1's, which counts for master 0 on this log.",
+        "description": "The device inbox, the private record and the request box. HPKE base mode (RFC 9180): DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD; sealed = base64url(enc || ciphertext). An inbox seal's info is \"coasys:inbox\" || 0x00 || \"<scid>/<keyId>\" for a joined address, and \"coasys:inbox\" || 0x00 || \"pre:<a>\" || 0x00 || r for a pre-join address (r, the device string's secret, is never sent to the store); a record key's is \"coasys:record\" || 0x00 || scid. The record's aad is JCS({scid, version, recoveryKey, keyHash}), keyHash the sha2-256 multihash of the record key; its recoveryKey carries recoveryAttestation {keyId, n, sig}, the current master m0 over signing_bytes(\"coasys:recovery-key\", {scid, recoveryKey, keyId, n}), n the master's attestation counter; its envelope is signed by d1 over signing_bytes(\"coasys:private-record\", {scid, version, wrapped, keyHash, recoveryKey, recoveryAttestation, nonce, ciphertext, signer}); the store's receipt for it is its head key over signing_bytes(\"coasys:record-receipt\", {scid, version, envelope, seq, kelHash, time, store}), envelope the sha2-256 multihash of JCS(the signed envelope with scid and sig), seq and kelHash the head and time the store's clock (seconds) when it accepted the write. A pre-join address is base58btc(sha256(hashInput)); a pre-join read carries no r and is signed over signing_bytes(\"coasys:inbox-read\", the read without sig). The RNG is one byte stream: the blocks sha256(seed || u64be(i)), i from 0, joined end to end, with the named seed; a draw takes the next bytes where the last one stopped, not at a block start. Each HPKE seal draws 32 bytes that are the ikm of DeriveKeyPair (RFC 9180), and the ephemeral key is the pair that derives, not the draw itself. The inbox seal draws once. The record seal draws the 32-byte record key, then the 24-byte nonce, then 32 bytes for the wrap of each reader in the order of the wrapped keys sorted as strings: d1, d2, recovery. The X25519 secrets are sha256(\"enc secret d<n>\") and sha256(\"recovery secret\"). A device entry's holderFact {scid, keyId, holdsMaster, masterIndex, sig} is that device's own key over signing_bytes(\"coasys:holder-fact\", {scid, keyId, holdsMaster, masterIndex}), masterIndex left out when it keeps none; holderFact below is d1's, which counts for master 0 on this log.",
         "log": log.json(),
         "now": LINK_NOW,
         "preAddress": {
@@ -1759,7 +1765,7 @@ fn build_devices() -> Value {
             "plaintext": ad4m_hash_chain::canonical_json(&serde_json::to_value(&record).unwrap()).unwrap(),
             "aad": String::from_utf8(record_aad(&state.scid, 1, Some(&recovery), &sealed_record.key_hash).unwrap()).unwrap(),
             "signingBytes": String::from_utf8(envelope_signing_bytes(&state.scid, &sealed_record).unwrap()).unwrap(),
-            "attestationSigningBytes": String::from_utf8(attestation_signing_bytes(&state.scid, &recovery, "m0").unwrap()).unwrap(),
+            "attestationSigningBytes": String::from_utf8(attestation_signing_bytes(&state.scid, &recovery, "m0", 1).unwrap()).unwrap(),
             "wrapInfo": hex(&wrap_info(&state.scid)),
             "recoverySecret": hex(&recovery_secret_fixture().to_bytes()),
             "rngSeed": "record seal",
@@ -1899,7 +1905,13 @@ fn check_devices(file: &Value) {
     let attestation = sealed.recovery_attestation.clone().unwrap();
     assert_eq!(attestation.key_id, "m0");
     assert_eq!(
-        attestation_signing_bytes(scid, sealed.recovery_key.as_deref().unwrap(), "m0").unwrap(),
+        attestation_signing_bytes(
+            scid,
+            sealed.recovery_key.as_deref().unwrap(),
+            "m0",
+            attestation.n
+        )
+        .unwrap(),
         rec["attestationSigningBytes"].as_str().unwrap().as_bytes()
     );
     assert!(recovery_of(&sealed, &chain).is_some());
@@ -1929,11 +1941,29 @@ fn check_devices(file: &Value) {
         Writer::Device("d1".into())
     );
     assert_eq!(
-        open_record(&sealed, &receipt, &chain, &stores, 1, "d1", &enc_secret(1)).unwrap(),
+        open_record(
+            &sealed,
+            &receipt,
+            &chain,
+            &stores,
+            &mut Seen::default(),
+            "d1",
+            &enc_secret(1)
+        )
+        .unwrap(),
         record
     );
     assert_eq!(
-        open_record(&sealed, &receipt, &chain, &stores, 1, "recovery", &recovery).unwrap(),
+        open_record(
+            &sealed,
+            &receipt,
+            &chain,
+            &stores,
+            &mut Seen::default(),
+            "recovery",
+            &recovery
+        )
+        .unwrap(),
         record
     );
     let mut rng = TestRng::new(rec["rngSeed"].as_str().unwrap());
