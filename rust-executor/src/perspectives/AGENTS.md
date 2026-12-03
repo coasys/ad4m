@@ -118,8 +118,12 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   earlier removal; a repeated `+x` or `-x` is sent once.
   One commit per batch still.
   When a batch of several diffs fails, the oldest diff is sent alone, then the rest, merged from
-  the rest's own rows (`get_pending_diffs_among`). A diff that
-  fails while the language accepts the rest is parked: its `perspective_diff` row stays with
+  the rest's own rows (`get_pending_diffs_among`). A row the size cap selects alone (above
+  `MAX_COMMIT_BYTES`, or too large to go with the next) that fails is sent once more, then
+  followed by the next row alone (`send_pending_row`, a batch of it when it is above the cap
+  too). A failed database write after the language accepted is not a failure of the row: the
+  tick stops there. The older row is parked before the next row's checkpoint (`checkpoint_pending_row`). A diff that
+  fails while the language accepts the rest or the next row is parked: its `perspective_diff` row stays with
   `is_pending = 0` (`Ad4mDb::park_pending_diffs`; the export lists it), logged at
   error level by row id (its links stay local). The failure may have been transient, so the row
   is kept, but it is never sent again after its successors: that would reorder it behind newer diffs.

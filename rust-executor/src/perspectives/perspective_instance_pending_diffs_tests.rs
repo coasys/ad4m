@@ -21,6 +21,10 @@ struct FakeLanguage {
     down: AtomicBool,
     /// Fail this many of the next commits, whatever they carry.
     fail_next: AtomicUsize,
+    /// Fail the commit attempt with this number (the first is 1); 0 fails none.
+    fail_attempt: AtomicUsize,
+    /// Serialized size of each accepted commit, in order.
+    bytes: std::sync::Mutex<Vec<usize>>,
     committed: std::sync::Mutex<Vec<String>>,
     /// Links per accepted commit, in order.
     batches: std::sync::Mutex<Vec<usize>>,
@@ -32,8 +36,9 @@ struct FakeLanguage {
 
 impl FakeLanguage {
     fn commit(&self, diff: PerspectiveDiff) -> Result<Option<String>, AnyError> {
-        self.attempts.fetch_add(1, Ordering::SeqCst);
+        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
         if self.down.load(Ordering::SeqCst)
+            || self.fail_attempt.load(Ordering::SeqCst) == attempt
             || self
                 .fail_next
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -48,6 +53,10 @@ impl FakeLanguage {
             .lock()
             .unwrap()
             .push(diff.additions.len() + diff.removals.len());
+        self.bytes
+            .lock()
+            .unwrap()
+            .push(serde_json::to_string(&diff).unwrap().len());
         let mut committed = self.committed.lock().unwrap();
         committed.extend(diff.additions.iter().map(|l| format!("+{}", l.data.target)));
         committed.extend(diff.removals.iter().map(|l| format!("-{}", l.data.target)));
@@ -485,6 +494,227 @@ async fn a_refused_diff_does_not_block_the_diffs_behind_it() {
     assert_eq!(fake.committed(), vec!["+before", "+after", "+later"]);
     assert_eq!(pending(&perspective), 0);
     assert_eq!(parked_targets(&perspective), vec![REFUSED]);
+}
+
+/// A diff that adds `first` and padding links named `prefix`-..., about `bytes`
+/// in all, serialized.
+fn padded(first: &str, prefix: &str, bytes: usize) -> PerspectiveDiff {
+    let pad = "p".repeat(1_000);
+    let mut additions = vec![link("did:key:alice", first)];
+    additions.extend(
+        targets(&format!("{}-{}-", prefix, pad), bytes / 1_200)
+            .iter()
+            .map(|t| link("did:key:alice", t)),
+    );
+    PerspectiveDiff {
+        additions,
+        removals: vec![],
+    }
+}
+
+/// A refused diff that the size cap selects alone, because it is above the cap
+/// (it goes in batches) or does not fit with the next one, is parked like any
+/// refused diff: the diffs behind it still reach the language.
+#[tokio::test(start_paused = true)]
+async fn a_refused_diff_selected_alone_does_not_block_the_diffs_behind_it() {
+    for refused_bytes in [MAX_COMMIT_BYTES * 6 / 5, MAX_COMMIT_BYTES * 9 / 10] {
+        let fake = Arc::new(FakeLanguage::default());
+        let perspective = neighbourhood_perspective(&fake).await;
+        let refused = padded(REFUSED, "pad", refused_bytes);
+        let after = padded("after", "after-pad", MAX_COMMIT_BYTES / 5);
+        assert_eq!(
+            serde_json::to_string(&refused).unwrap().len() > MAX_COMMIT_BYTES,
+            refused_bytes > MAX_COMMIT_BYTES
+        );
+        enqueue(&perspective, &refused);
+        enqueue(&perspective, &after);
+        let (_, selected) = Ad4mDb::with_global_instance(|db| {
+            db.get_pending_diffs_by_size(&perspective.uuid, MAX_COMMIT_BYTES, None)
+        })
+        .unwrap();
+        assert_eq!(selected.len(), 1, "{} bytes: selected alone", refused_bytes);
+        let task = start_loop(&perspective);
+
+        let drained = run_until(Duration::from_secs(60), || pending(&perspective) == 0).await;
+        task.abort();
+
+        assert!(
+            drained.is_some(),
+            "{} bytes: {} diffs still pending after {} commit attempts",
+            refused_bytes,
+            pending(&perspective),
+            fake.attempts()
+        );
+        let sent: Vec<String> = after
+            .additions
+            .iter()
+            .map(|l| format!("+{}", l.data.target))
+            .collect();
+        assert_eq!(fake.committed(), sent, "{} bytes", refused_bytes);
+        let parked = parked_targets(&perspective);
+        assert_eq!(parked.first().map(String::as_str), Some(REFUSED));
+        assert_eq!(
+            parked.len(),
+            refused.additions.len(),
+            "the whole refused diff is kept"
+        );
+    }
+}
+
+/// A slice of a row above the cap that fails once is sent again before the next
+/// row: a transient failure parks nothing, and the row's links all arrive, in
+/// order, before the next row's.
+#[tokio::test(start_paused = true)]
+async fn a_slice_that_fails_once_is_sent_again_before_the_next_row() {
+    let fake = Arc::new(FakeLanguage::default());
+    // The second slice of the large row fails once.
+    fake.fail_attempt.store(2, Ordering::SeqCst);
+    let perspective = neighbourhood_perspective(&fake).await;
+    let large = padded("large", "pad", MAX_COMMIT_BYTES * 12 / 5);
+    enqueue(&perspective, &large);
+    enqueue(&perspective, &add("small"));
+    let task = start_loop(&perspective);
+
+    let drained = run_until(Duration::from_secs(60), || pending(&perspective) == 0).await;
+    task.abort();
+
+    assert!(drained.is_some(), "{} still pending", pending(&perspective));
+    assert_eq!(parked_targets(&perspective), Vec::<String>::new());
+    let expected: Vec<String> = large
+        .additions
+        .iter()
+        .map(|l| format!("+{}", l.data.target))
+        .chain(["+small".to_string()])
+        .collect();
+    assert_eq!(fake.committed(), expected);
+}
+
+/// A slice the language accepts is not taken for refused when the write that
+/// keeps the rest of its row fails: nothing is parked, and the row goes again
+/// before the next row.
+#[tokio::test(start_paused = true)]
+async fn a_failed_write_after_an_accepted_slice_parks_nothing() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    let large = padded("large", "pad", MAX_COMMIT_BYTES * 12 / 5);
+    enqueue(&perspective, &large);
+    enqueue(&perspective, &add("small"));
+    let sql = |sql: &str| Ad4mDb::with_global_instance(|db| db.execute_batch(sql)).unwrap();
+    sql(
+        "CREATE TEMP TRIGGER fail_write BEFORE UPDATE OF additions ON perspective_diff \
+         BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END;",
+    );
+
+    assert!(perspective.commit_pending_diffs().await.is_err());
+    sql("DROP TRIGGER temp.fail_write;");
+    while pending(&perspective) > 0 {
+        perspective.commit_pending_diffs().await.unwrap();
+    }
+
+    assert_eq!(parked_targets(&perspective), Vec::<String>::new());
+    assert_eq!(fake.committed().last().map(String::as_str), Some("+small"));
+    let mut expected: Vec<String> = large
+        .additions
+        .iter()
+        .map(|l| l.data.target.clone())
+        .chain(["small".to_string()])
+        .collect();
+    expected.sort();
+    assert_eq!(fake.held_targets(), expected);
+}
+
+/// A row selected alone that fails twice while the language accepts the next
+/// row is parked before the next row leaves the queue. When the park fails, the
+/// next row stays queued and goes again after the older row: the older row's
+/// removal of a link does not undo the next row's addition of it.
+#[tokio::test(start_paused = true)]
+async fn a_failed_park_keeps_the_accepted_next_row_queued() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    let older = PerspectiveDiff {
+        removals: vec![link("did:key:alice", "x")],
+        ..padded("old", "pad", MAX_COMMIT_BYTES * 9 / 10)
+    };
+    let next = padded("x", "next-pad", MAX_COMMIT_BYTES / 5);
+    enqueue(&perspective, &older);
+    enqueue(&perspective, &next);
+    let (_, ids) =
+        Ad4mDb::with_global_instance(|db| db.get_pending_diffs(&perspective.uuid, None)).unwrap();
+    // Both sends of the older row fail; the language accepts the next row.
+    fake.fail_next.store(2, Ordering::SeqCst);
+    let sql = |sql: &str| Ad4mDb::with_global_instance(|db| db.execute_batch(sql)).unwrap();
+    sql(
+        "CREATE TEMP TRIGGER fail_park BEFORE UPDATE OF is_pending ON perspective_diff \
+         BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END;",
+    );
+
+    assert!(perspective.commit_pending_diffs().await.is_err());
+    assert_eq!(fake.attempts(), 3);
+    let next_row =
+        Ad4mDb::with_global_instance(|db| db.get_pending_diffs_among(&perspective.uuid, &ids[1..]))
+            .unwrap();
+    assert_eq!(next_row, next, "the next row is still queued, unchanged");
+    sql("DROP TRIGGER temp.fail_park;");
+    while pending(&perspective) > 0 {
+        perspective.commit_pending_diffs().await.unwrap();
+    }
+
+    assert!(
+        fake.held_targets().contains(&"x".to_string()),
+        "the next row's addition stands"
+    );
+}
+
+/// One queued diff above `MAX_COMMIT_BYTES` (a share of thousands of links)
+/// goes in commits of at most the cap, removals first, then additions, each
+/// link once. A batch that fails is the only one sent again: the batches
+/// committed before it are not.
+#[tokio::test(start_paused = true)]
+async fn one_large_queued_diff_goes_in_bounded_batches_and_a_failure_resends_only_its_batch() {
+    let fake = Arc::new(FakeLanguage::default());
+    // The second batch fails once.
+    fake.fail_attempt.store(2, Ordering::SeqCst);
+    let perspective = neighbourhood_perspective(&fake).await;
+    let pad = "p".repeat(1_000);
+    let added = targets(&format!("add-{}-", pad), 2_500);
+    let removed = targets(&format!("rm-{}-", pad), 500);
+    let diff = PerspectiveDiff {
+        additions: added.iter().map(|t| link("did:key:alice", t)).collect(),
+        removals: removed.iter().map(|t| link("did:key:alice", t)).collect(),
+    };
+    assert!(serde_json::to_string(&diff).unwrap().len() > 3 * MAX_COMMIT_BYTES);
+    enqueue(&perspective, &diff);
+
+    let task = start_loop(&perspective);
+    let drained = run_until(Duration::from_secs(60), || pending(&perspective) == 0).await;
+    task.abort();
+
+    assert!(drained.is_some(), "{} still pending", pending(&perspective));
+    let bytes = fake.bytes.lock().unwrap().clone();
+    assert!(bytes.len() >= 4, "batches: {:?}", bytes);
+    assert!(
+        bytes.iter().all(|b| *b <= MAX_COMMIT_BYTES),
+        "a batch above the cap: {:?}",
+        bytes
+    );
+    assert_eq!(fake.attempts(), bytes.len() + 1, "one failed attempt");
+    let expected: Vec<String> = removed
+        .iter()
+        .map(|t| format!("-{}", t))
+        .chain(added.iter().map(|t| format!("+{}", t)))
+        .collect();
+    // The fake records each commit's additions, then its removals; a receiver
+    // applies a commit's removals first.
+    let committed = fake.committed();
+    let mut sent = Vec::new();
+    let mut at = 0;
+    for count in fake.batches.lock().unwrap().iter() {
+        let batch = &committed[at..at + count];
+        sent.extend(batch.iter().filter(|op| op.starts_with('-')).cloned());
+        sent.extend(batch.iter().filter(|op| op.starts_with('+')).cloned());
+        at += count;
+    }
+    assert_eq!(sent, expected, "every link once, removals first, in order");
 }
 
 /// Queue `diffs` as one burst, run the commit loop until the queue drains, and
