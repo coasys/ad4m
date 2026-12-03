@@ -7,7 +7,7 @@
 //! `ad4m-client`'s WebSocket client serves it natively (feature `ws`).
 
 use ad4m_identity_core::inbox::InboxAddress;
-use ad4m_identity_core::record::{RecordReceipt, SealedRecord, RECORD_KEY_LEN};
+use ad4m_identity_core::record::{HolderFact, RecordReceipt, SealedRecord, RECORD_KEY_LEN};
 use ad4m_identity_core::Event;
 use ad4m_ldk::identity::{
     DeviceRequest, DeviceRequestBody, InboxStored, InboxWrite, OfferListing, OfferOpened,
@@ -413,6 +413,13 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
         const METHOD: &str = "identity.unwrapRecordKey";
         let mut value = self.rpc.call(METHOD, json!({ "wrapped": wrapped })).await?;
         take_secret(&mut value, METHOD, "key")
+    }
+
+    /// The executor's device key signs its own holder fact for its record entry: it keeps
+    /// master `kept`, or none. The executor takes the identity and the key id from the device.
+    pub async fn sign_holder_fact(&self, kept: Option<u32>) -> Result<HolderFact, RpcError> {
+        self.call("identity.signHolderFact", json!({ "masterIndex": kept }))
+            .await
     }
 
     /// The request box since `since` (unix seconds), read with the executor's device key.

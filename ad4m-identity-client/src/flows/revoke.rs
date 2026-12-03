@@ -290,7 +290,7 @@ pub(crate) async fn publish_revoke<R: ExecutorRpc>(
         }
         let signer = super::rotate::master_of(seed, super::rotate::current_index(&chain, seed)?)?;
         let event = revoke_event(&chain, &signer, &keys, since)?;
-        match publish_by_master(executor, vault, &event).await {
+        match publish_by_master(executor, vault, &chain, &event).await {
             Ok(head) => return Ok(head),
             Err(ClientError::Rpc(e)) if e.code == 409 => {}
             Err(e) if transient(&e) => {}
@@ -332,7 +332,7 @@ pub(crate) async fn revoke_with<R: ExecutorRpc>(
     random: &dyn Random,
 ) -> Result<Revoked, ClientError> {
     let event = revoke_event(chain, signer, key_ids, since)?;
-    let head = publish_by_master(executor, vault, &event).await?;
+    let head = publish_by_master(executor, vault, chain, &event).await?;
     let record = record::write(executor, vault, did, &[], random).await;
     Ok(Revoked { head, record })
 }

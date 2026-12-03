@@ -424,7 +424,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
         } else {
             let signer = self.unlocked.signer(self.clock.now())?;
             let event = add_claimed(&chain, signer, &self.offer, &claimed.claim)?;
-            let head = publish_by_master(self.executor, self.vault, &event).await?;
+            let head = publish_by_master(self.executor, self.vault, &chain, &event).await?;
             let (events, chain) = master_log_of(self.executor, self.vault, &self.did).await?;
             (head, events, chain)
         };

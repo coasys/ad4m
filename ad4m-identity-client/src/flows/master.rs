@@ -21,7 +21,8 @@
 //! opens nothing), checks it against its own fold of the log, keeps it in the vault
 //! — under the vault's never-go-back rule, so an older key taken late never replaces a newer
 //! one already kept — acknowledges the message, and marks itself `holdsMaster: true` with
-//! the `masterIndex` the vault keeps in the record ([`hold_mark`], fenced by the custody
+//! the `masterIndex` the vault keeps in the record, with its signed holder fact
+//! ([`ad4m_identity_core::record::HolderFact`]; [`hold_mark`], fenced by the custody
 //! epoch, so the mark never stands for a copy a `remove_master` on the shared vault already
 //! took). When that write is refused because the
 //! record's recovery pair is stale after a rotation ([`ClientError::RecoveryNeedsReattest`]),
@@ -42,17 +43,18 @@
 //!
 //! **Removing the master key from a device** ([`remove_master`]): refused when no other
 //! device valid at the head holds the current master key: one the record lists as
-//! `holdsMaster: true` with the log's current `masterIndex` and the log lets keep it
-//! ([`may_keep_master`], never the record's kind; a key only offered, an entry without an
-//! index or with a replaced one, or the 12 words, do not count). Otherwise the record marks
-//! this device `holdsMaster: false` first, then the vault forgets the key and its retry list
+//! `holdsMaster: true` with the log's current `masterIndex`, whose own holder fact says the
+//! same, and that the log lets keep it ([`may_keep_master`], never the record's kind; a key
+//! only offered, an entry without an index or with a replaced one, a mark another key wrote,
+//! or the 12 words, do not count). Otherwise the record marks this device `holdsMaster:
+//! false`, with its own fact saying so, first, then the vault forgets the key and its retry list
 //! for the identity. The check runs on the version the record write builds on, again after
 //! each stale version, so two holders removing it at once leave one copy.
 
 use ad4m_identity_core::build::Signer;
 use ad4m_identity_core::inbox::{InboxAddress, InboxError, MASTER_TTL_S};
 use ad4m_identity_core::link::may_keep_master;
-use ad4m_identity_core::record::{HoldsMaster, PrivateRecord};
+use ad4m_identity_core::record::{held_master, HoldsMaster, PrivateRecord};
 use ad4m_identity_core::{Event, KelChain, KeyId};
 use ad4m_ldk::identity::InboxWrite;
 
@@ -472,7 +474,8 @@ pub async fn take_master<R: ExecutorRpc>(
 /// epoch read before it and again after: while it moved under a write, a custody
 /// operation won in between — a removal the record may not advertise past, or another
 /// app's store — and the entry is written again from what the vault keeps then, so a
-/// `true` never stands for a copy a `remove_master` already took.
+/// `true` never stands for a copy a `remove_master` already took. Each write carries the
+/// device's holder fact for the same index, signed by its device key.
 pub(crate) async fn hold_mark<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -498,6 +501,8 @@ pub(crate) async fn hold_mark<R: ExecutorRpc>(
                 index: kept,
             });
         }
+        // The device's own signed word, the one another device acts on.
+        changes.push(Change::HolderFact(executor.sign_holder_fact(held).await?));
         let written =
             record::write_as(executor, vault, did, reader, &changes, None, random).await?;
         if vault.custody_epoch(scid)? == fenced {
@@ -737,12 +742,14 @@ pub async fn refresh_master<R: ExecutorRpc>(
 /// Removes the master key of `did`, its executor's identity, from this device. Refused with
 /// [`ClientError::OnlyCopy`] unless another device valid at the head holds the current master
 /// key ([`another_copy`]): the record lists it as `holdsMaster: true` with the log's current
-/// master index, and the log lets it keep the master key ([`may_keep_master`]; the record's
-/// device kind grants nothing, any linked device can write the record). The check runs on the
+/// master index, its own holder fact says the same, and the log lets it keep the master key
+/// ([`may_keep_master`]; the record's device kind grants nothing, any linked device can write
+/// the record). The check runs on the
 /// record version the write builds on, again after each stale version ([`record::write_if`]),
 /// so of two holders removing it at once at most one does. Writes the record (this device
 /// `holdsMaster: false`) before the vault forgets the key, so a failed write leaves the key
-/// where it was; the forget is [`Vault::forget_master_at`] the custody epoch read before the
+/// where it was; the same write carries this device's holder fact that it keeps none, so a
+/// later writer that lists it as a holder again gets it no master key. The forget is [`Vault::forget_master_at`] the custody epoch read before the
 /// check, so a key another app sharing the vault installed in between, the same one
 /// included, is never removed. Answers the
 /// record version written.
@@ -768,14 +775,19 @@ pub async fn remove_master<R: ExecutorRpc>(
             Err(ClientError::OnlyCopy)
         }
     };
+    // The device's own word goes with the mark: no writer can make it a holder again.
+    let removed = executor.sign_holder_fact(None).await?;
     let version = record::write_if(
         executor,
         vault,
         did,
-        &[Change::HoldsMaster {
-            key_id: own.clone(),
-            holds: HoldsMaster::No,
-        }],
+        &[
+            Change::HoldsMaster {
+                key_id: own.clone(),
+                holds: HoldsMaster::No,
+            },
+            Change::HolderFact(removed),
+        ],
         &check,
         random,
     )
@@ -811,9 +823,10 @@ pub async fn remove_master<R: ExecutorRpc>(
 }
 
 /// Whether `record` lists a device other than `own` that holds the current master key of
-/// `chain`: valid at the head, `holdsMaster: true` with `masterIndex` the index of the log's
-/// current master (an entry without an index, or with an older one, proves no current copy),
-/// and let keep it by the log `events` ([`may_keep_master`]).
+/// `chain`: `holdsMaster: true` with `masterIndex` the index of the log's current master (an
+/// entry without an index, or with an older one, proves no current copy), the same said by the
+/// device's own holder fact ([`held_master`], which also needs its key valid at the head), and
+/// let keep it by the log `events` ([`may_keep_master`]).
 pub(crate) fn another_copy(
     record: &PrivateRecord,
     events: &[Event],
@@ -821,7 +834,6 @@ pub(crate) fn another_copy(
     own: &str,
 ) -> bool {
     let state = chain.state();
-    let head = chain.head().seq;
     let Some(current) = state
         .current_master()
         .and_then(|_| u32::try_from(state.masters.len() - 1).ok())
@@ -832,8 +844,7 @@ pub(crate) fn another_copy(
         id != own
             && entry.holds_master == HoldsMaster::Yes
             && entry.master_index == Some(current)
-            && state.keys.contains_key(id)
-            && state.key_valid_at(id, head)
+            && held_master(chain, id, entry) == Some(current)
             && may_keep_master(events, id)
     })
 }

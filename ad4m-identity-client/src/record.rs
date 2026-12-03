@@ -45,8 +45,8 @@
 
 use ad4m_identity_core::record::{
     attest_recovery_key, decrypt_record, open_record, recovery_of, seal_record, seal_unsigned,
-    verify_receipt, DeviceEntry, DeviceKind, HoldsMaster, PendingRevocation, PrivateRecord,
-    RecordError, RecordReceipt, Recovery, SealedRecord, RECOVERY_ENTRY,
+    verify_receipt, DeviceEntry, DeviceKind, HolderFact, HoldsMaster, PendingRevocation,
+    PrivateRecord, RecordError, RecordReceipt, Recovery, SealedRecord, RECOVERY_ENTRY,
 };
 use ad4m_identity_core::{KelChain, KeyId, Multikey, X25519Secret};
 use ad4m_ldk::identity::SignedRequest;
@@ -92,7 +92,8 @@ pub(crate) const MAX_WRITES: usize = 4;
 /// writers' changes to different entries both stay.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
-    /// A device the holder linked: its whole entry, replacing an older one.
+    /// A device the holder linked: its whole entry, replacing an older one. An entry without a
+    /// holder fact keeps the one the older entry had: only the device signs its own.
     Device { key_id: KeyId, entry: DeviceEntry },
     /// A new name for a listed device.
     Rename { key_id: KeyId, name: String },
@@ -109,6 +110,10 @@ pub enum Change {
     /// by the device when it took it), which stands. So a hand-over's write, built on whatever
     /// version is newest, never puts `"offered"` over a take that landed first.
     Offered { key_id: KeyId, index: u32 },
+    /// A listed device's own signed word on the master key it keeps
+    /// ([`crate::ViaExecutor::sign_holder_fact`]), for the entry of the key it names. Only the
+    /// device whose vault it speaks of writes it.
+    HolderFact(HolderFact),
     /// A revocation no reachable master key could sign yet; one per key.
     PendingRevocation(PendingRevocation),
 }
@@ -168,6 +173,7 @@ pub(crate) fn generic_entry(key_id: &str) -> DeviceEntry {
         holds_master: HoldsMaster::No,
         master_index: None,
         operator: None,
+        holder_fact: None,
     }
 }
 
@@ -179,7 +185,14 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
     for change in changes {
         match change {
             Change::Device { key_id, entry } => {
-                record.devices.insert(key_id.clone(), entry.clone());
+                let mut entry = entry.clone();
+                if entry.holder_fact.is_none() {
+                    entry.holder_fact = record
+                        .devices
+                        .get(key_id)
+                        .and_then(|older| older.holder_fact.clone());
+                }
+                record.devices.insert(key_id.clone(), entry);
             }
             Change::Rename { key_id, name } => {
                 if let Some(entry) = record.devices.get_mut(key_id) {
@@ -210,6 +223,11 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
                         entry.holds_master = HoldsMaster::Offered;
                         entry.master_index = None;
                     }
+                }
+            }
+            Change::HolderFact(fact) => {
+                if let Some(entry) = record.devices.get_mut(&fact.key_id) {
+                    entry.holder_fact = Some(fact.clone());
                 }
             }
             Change::PendingRevocation(pending) => {
@@ -377,6 +395,7 @@ fn opened_of(
 #[allow(clippy::too_many_arguments)]
 async fn master_record_request<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
     did: &str,
     chain: &KelChain,
     master: &dyn MasterSigner,
@@ -393,6 +412,8 @@ async fn master_record_request<R: ExecutorRpc>(
         by: &by,
     };
     let path = format!("/v1/private/{}", chain.id());
+    // Another flow may have used the master key at a later head since `chain` was read.
+    check_used(vault, chain.id(), chain, None)?;
     master_request(&at, master, method, &path, body, random, clock.now())
 }
 
@@ -432,9 +453,10 @@ async fn newest<R: ExecutorRpc>(
         return read_at(executor, vault, did, chain).await;
     };
     // The read is a store request the master key signs.
-    check_used(vault, chain.id(), chain, None)?;
-    let request =
-        master_record_request(executor, did, chain, *master, "GET", b"", *clock, random).await?;
+    let request = master_record_request(
+        executor, vault, did, chain, *master, "GET", b"", *clock, random,
+    )
+    .await?;
     // Read before the fetch, as in `read_at`.
     let seen = vault.record_seen(chain.id(), 0)?.unwrap_or(0);
     let Some(stored) = executor.record_with(&request).await? else {
@@ -633,6 +655,9 @@ async fn write_checked<R: ExecutorRpc>(
             {
                 Some(key_id.clone())
             }
+            Change::HolderFact(fact) if !record.devices.contains_key(&fact.key_id) => {
+                Some(fact.key_id.clone())
+            }
             _ => None,
         }) {
             return Err(ClientError::NotListed(missing));
@@ -668,6 +693,9 @@ async fn write_checked<R: ExecutorRpc>(
                 // recovery key: kept unchanged when it still counts, else `recovery_key` —
                 // or the stale key the stored record names — attested by `master` (a
                 // rotation re-attests it with the new master).
+                // Another flow may have used the master key at a later head while the record
+                // was read.
+                check_used(vault, chain.id(), &chain, None)?;
                 let recovery = match carried {
                     Some(kept) => Some(kept),
                     None => recovery_key
@@ -685,6 +713,7 @@ async fn write_checked<R: ExecutorRpc>(
                 )?;
                 let request = master_record_request(
                     executor,
+                    vault,
                     did,
                     &chain,
                     *master,

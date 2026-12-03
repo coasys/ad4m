@@ -64,6 +64,8 @@ pub const CUSTODY_METHODS: &[&str] = &[
     "identity.recordPut",
     // The custody service decrypts the record it reads and writes with this device's entry.
     "identity.unwrapRecordKey",
+    // And signs this device's holder fact for that entry.
+    "identity.signHolderFact",
     "identity.requests",
     "identity.postRequest",
     "identity.deleteRequest",

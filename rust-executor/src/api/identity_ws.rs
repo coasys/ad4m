@@ -18,13 +18,13 @@ use crate::agent::AgentContext;
 use crate::identity::types::{
     AcceptJoinParams, CancelJoinParams, ClaimOfferParams, ClaimOfferResult, CosignInceptParams,
     DeleteRequestParams, DeviceKeys, DeviceRequest, DeviceView, DidResolutionResult,
-    EndPreparedParams, IdentityLog, IdentityStatus, InboxAckParams, InboxEntry, InboxPutParams,
-    InboxStored, JoinAccepted, JoinCancelled, JoinStatus, JoinStatusParams, KeyOwner,
-    KeyOwnerParams, LogParams, OfferListing, OfferOpened, OffersParams, OpenOfferParams,
+    EndPreparedParams, HolderFact, IdentityLog, IdentityStatus, InboxAckParams, InboxEntry,
+    InboxPutParams, InboxStored, JoinAccepted, JoinCancelled, JoinStatus, JoinStatusParams,
+    KeyOwner, KeyOwnerParams, LogParams, OfferListing, OfferOpened, OffersParams, OpenOfferParams,
     PostRequestParams, PrepareDeviceParams, PreparedDevice, PreparedEnded, PublishParams,
     RecordKey, RecordParams, RecordPutParams, RecordStored, RequestPosted, RequestsParams,
-    ResetLogParams, ResolveParams, SealedInboxMessage, SignedHead, StoredRecord,
-    UnwrapRecordKeyParams,
+    ResetLogParams, ResolveParams, SealedInboxMessage, SignHolderFactParams, SignedHead,
+    StoredRecord, UnwrapRecordKeyParams,
 };
 use crate::types::RequestContext;
 
@@ -327,6 +327,15 @@ async fn unwrap_record_key(params: Value, _ctx: Arc<RequestContext>) -> Result<V
     )
 }
 
+async fn sign_holder_fact(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let p: SignHolderFactParams = parse(params)?;
+    answer(
+        crate::identity::service()?
+            .sign_holder_fact(&ctx.acts_as(), &p)
+            .await?,
+    )
+}
+
 async fn requests(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let p: RequestsParams = parse(params)?;
     answer(
@@ -473,6 +482,10 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<UnwrapRecordKeyParams, RecordKey>("identity.unwrapRecordKey", unwrap_record_key)
         .local_only()
         .guard(Guard::Operator);
+    // The device key's own word on the master key it keeps, for its record entry: it speaks for
+    // this device, as a record write does.
+    map.method::<SignHolderFactParams, HolderFact>("identity.signHolderFact", sign_holder_fact)
+        .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
     map.method::<RequestsParams, Vec<DeviceRequest>>("identity.requests", requests)
         .read()
         .guard(Guard::UserOrOperator(AGENT_READ_CAPABILITY.clone()));
@@ -621,6 +634,10 @@ mod tests {
             ),
             ("identity.resetLog", format!("{:?}", Guard::Operator)),
             ("identity.resolve", cap(&AGENT_READ_CAPABILITY)),
+            (
+                "identity.signHolderFact",
+                user_or_operator(&AGENT_UPDATE_CAPABILITY),
+            ),
             ("identity.status", cap(&AGENT_READ_CAPABILITY)),
             (
                 "identity.unlinkSelf",
@@ -662,6 +679,7 @@ mod tests {
                 serde_json::json!({ "body": { "kind": "send-master" } }),
             ),
             ("identity.deleteRequest", serde_json::json!({ "id": "r" })),
+            ("identity.signHolderFact", serde_json::json!({})),
             ("identity.requests", serde_json::json!({})),
             ("identity.record", serde_json::json!({})),
             (

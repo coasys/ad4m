@@ -125,6 +125,7 @@ fn device_entry(
         holds_master: HoldsMaster::No,
         master_index: None,
         operator: None,
+        holder_fact: None,
     })
 }
 

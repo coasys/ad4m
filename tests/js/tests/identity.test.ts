@@ -1023,6 +1023,8 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
         const opened = await holder.send({ cmd: "record", did });
         expect(opened.version).to.equal(2);
         expect(opened.record.devices.d2).to.include({ name: "Desk", kind: "desktop-app", holdsMaster: false });
+        // The desktop has not written its own word on the master key yet.
+        expect(opened.record.devices.d2).to.not.have.property("holderFact");
         // `deviceEnc` still names the wallet's key; the log lists the custody service's key for
         // d2, which the next tests' seal to it shows.
         expect(joined.deviceEnc).to.equal(status.deviceEnc);
@@ -1101,7 +1103,20 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
             const opened = await reader.send({ cmd: "record", did });
             expect(opened.version).to.equal(sent.record + 1);
             expect(opened.record.devices.d2).to.include({ name: "Desk", holdsMaster: true });
+            // The desktop's own device key says so too (`identity.signHolderFact`).
+            expect(opened.record.devices.d2.holderFact).to.include({ keyId: "d2", holdsMaster: true, masterIndex: 0 });
         }
+    });
+
+    it("signs a device's holder fact about its own key of the identity only", async () => {
+        const scid = did.split(":").pop();
+        const kept = await desk.client.identity.signHolderFact(0);
+        expect(kept).to.include({ scid, keyId: "d2", holdsMaster: true, masterIndex: 0 });
+        expect(kept.sig).to.match(/^z/);
+        const none = await desk.client.identity.signHolderFact();
+        expect(none).to.include({ scid, keyId: "d2", holdsMaster: false });
+        expect(none).to.not.have.property("masterIndex");
+        expect(none.sig).to.not.equal(kept.sig);
     });
 
     it("answers the desktop's request for the master key from the holder", async () => {

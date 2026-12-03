@@ -21,7 +21,7 @@ request box), is informative.
 | `src/keys.rs` | X25519 multikeys; key-type checks; `X25519Secret`, `x25519_multikey_of`, `x25519_secret_of_ed25519` (an executor key's `enc` secret) |
 | `src/seal.rs` | the one HPKE construction (RFC 9180 base mode, X25519/HKDF-SHA256/ChaCha20-Poly1305, `base64url(enc ‖ ct)`), crate-private; used by `inbox` and `record` |
 | `src/inbox.rs` | the device inbox (spec section 17): `InboxAddress`, `pre_address`, `InboxPayload`, `InboxBody` (`OfferTicket`, `Master`), `sign_payload`, `seal`/`open`, `check_payload` → `Accept` (`ClaimOffer`, `KeepMaster`, `Stale`), `PreInboxAuth` (`sign_pre_auth`, `verify_pre_auth`), `check_sealed` (the store's shape check), the limits (`InboxBody::ttl_s`: `MASTER_TTL_S` 24 hours, `JOINED_TTL_S` 30 days) |
-| `src/record.rs` | the private details record: `SealedRecord`, `PrivateRecord`, `DeviceEntry`, `DeviceKind`, `Place`, `HoldsMaster`, `PendingRevocation`, `RevocationReason`; `readers` (who a record is wrapped to), `seal_record` (signs the envelope), `open_record` (verifies the receipt and the envelope first), `verify_envelope` → `Writer` (at the head), `envelope_signing_bytes`, `check_sealed` (the store's check), the store's `RecordReceipt` (`sign_receipt`, `verify_receipt` → `Writer` at the receipt's seq, `envelope_hash`, `RECEIPT_DOMAIN`), `record_aad`, `wrap_info`; the recovery key's `RecoveryAttestation`, `Recovery`, `attest_recovery_key`, `verify_attestation`, `recovery_of`, `attestation_signing_bytes` |
+| `src/record.rs` | the private details record: `SealedRecord`, `PrivateRecord`, `DeviceEntry`, `DeviceKind`, `Place`, `HoldsMaster`, `PendingRevocation`, `RevocationReason`; a device's own word on its custody, `HolderFact`, `HOLDER_FACT_DOMAIN`, `held_master`; `readers` (who a record is wrapped to), `seal_record` (signs the envelope), `open_record` (verifies the receipt and the envelope first), `verify_envelope` → `Writer` (at the head), `envelope_signing_bytes`, `check_sealed` (the store's check), the store's `RecordReceipt` (`sign_receipt`, `verify_receipt` → `Writer` at the receipt's seq, `envelope_hash`, `RECEIPT_DOMAIN`), `record_aad`, `wrap_info`; the recovery key's `RecoveryAttestation`, `Recovery`, `attest_recovery_key`, `verify_attestation`, `recovery_of`, `attestation_signing_bytes` |
 | `src/requests.rs` | the request box: `DeviceRequestBody` (`SendMaster`, `ConfirmRevoke`), `PostedRequest`, `check_post`, `posted_bytes`, `verify_posted` (a reader's check of the poster, on `BoxedRequest`/`SignedStoreRequest`), `REQUEST_TTL_S`, `MAX_OPEN_REQUESTS`, `MAX_OPEN_REQUESTS_PER_KEY` |
 | `src/document.rs` | `did_document(chain, version, also_known_as)`: `DidDocument`, `VerificationMethod`, `DocumentMetadata`, `DocumentError` (spec section 9); the contexts `DID_CONTEXT`, `MULTIKEY_CONTEXT`, `COASYS_CONTEXT` |
 | `src/domain.rs` | the signing-domain registry and labels (spec sections 7 and 16); `signing_bytes`, `verify_signed`, `check_domain`; `LINK_DOMAIN`, `AGENT_RECORD_DOMAIN`, `HEAD_DOMAIN`, `REQUEST_DOMAIN`, `SESSION_DOMAIN` (key statements: a device key's login on an executor); `HeadStatement` (what the store signs for a head; the store signs it, executors verify it) |
@@ -88,6 +88,12 @@ request box), is informative.
   still opens such a record, and refuses an attestation no master of the log signed. The store
   lets only a master-signed write change the recovery key. So after a rotation the master's
   holder attests the recovery key with the new master and rewrites the record promptly.
+- **A device's custody is its own word** (`record::HolderFact` in `DeviceEntry::holder_fact`,
+  `coasys:holder-fact` over `{scid, keyId, holdsMaster, masterIndex}`). Any writer can rewrite
+  every entry, so `holdsMaster` alone proves nothing: `held_master` answers an index only for a
+  fact the entry's own device key signed, naming this identity and key id, that key valid at the
+  head and without the bot mark. A fact names no time, so a writer can put back an older fact of
+  the same device.
 - An internally tagged unit variant ignores extra fields under `deny_unknown_fields`; a kind
   with no fields is an empty struct variant (`DeviceRequestBody::SendMaster {}`).
 - The executor and the store enable `build`, never `words`: no node can make the words. Only

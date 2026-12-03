@@ -588,6 +588,7 @@ impl Person {
                 holds_master: HoldsMaster::Yes,
                 master_index: None,
                 operator: None,
+                holder_fact: None,
             },
         );
         seal_record(

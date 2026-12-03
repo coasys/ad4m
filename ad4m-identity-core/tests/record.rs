@@ -1383,6 +1383,68 @@ fn holds_master_is_false_offered_or_true() {
     assert!(serde_json::from_value::<HoldsMaster>(json!(1)).is_err());
 }
 
+/// Only a device's own signature says that it keeps the master key: a fact another key signed,
+/// one made for another identity or device, one whose words were changed, or none, says nothing.
+#[test]
+fn a_holder_fact_counts_only_signed_by_the_device_it_is_about() {
+    let mut log = devices_log();
+    let entry = |fact: Option<HolderFact>| {
+        let mut entry = record_fixture().devices.remove("d1").unwrap();
+        entry.holder_fact = fact;
+        entry
+    };
+    let own = holder_fact(&log, 1, Some(0), &dev(1));
+    let held =
+        |log: &Log, id: &str, fact: HolderFact| held_master(&log.chain, id, &entry(Some(fact)));
+    assert_eq!(held(&log, "d1", own.clone()), Some(0));
+    assert_eq!(held_master(&log.chain, "d1", &entry(None)), None);
+
+    // Another device wrote it, or the master.
+    for signer in [dev(2), master(0)] {
+        assert_eq!(
+            held(&log, "d1", holder_fact(&log, 1, Some(0), &signer)),
+            None
+        );
+    }
+    // A device's own fact put into another device's entry.
+    assert_eq!(held(&log, "d2", own.clone()), None);
+    // Signed by d1 about another identity.
+    let mut elsewhere = HolderFact::unsigned("another-scid", "d1", Some(0));
+    elsewhere.sig = ad4m_hash_chain::encode_proof_value(&ad4m_identity_core::build::Signer::sign(
+        &dev(1),
+        &elsewhere.signing_bytes().unwrap(),
+    ));
+    assert_eq!(held(&log, "d1", elsewhere), None);
+    // "Keeps none" cannot be turned into "keeps", nor the index changed, without the device.
+    let none = holder_fact(&log, 1, None, &dev(1));
+    assert_eq!(held(&log, "d1", none.clone()), None);
+    let mut flipped = none;
+    flipped.holds_master = true;
+    flipped.master_index = Some(0);
+    assert_eq!(held(&log, "d1", flipped), None);
+    // A master the log does not list yet, and a bot.
+    let ahead = holder_fact(&log, 1, Some(1), &dev(1));
+    assert_eq!(held(&log, "d1", ahead.clone()), None);
+    assert_eq!(
+        held(&log, "d3", holder_fact(&log, 3, Some(0), &dev(3))),
+        None
+    );
+
+    // After a rotation the log lists master 1; a fact naming master 0 keeps saying so.
+    log.rotate(&[], false);
+    assert_eq!(held(&log, "d1", ahead), Some(1));
+    assert_eq!(held(&log, "d1", own), Some(0));
+    let mut changed = holder_fact(&log, 1, Some(0), &dev(1));
+    changed.master_index = Some(1);
+    assert_eq!(held(&log, "d1", changed), None);
+
+    // A revoked device says nothing any more.
+    let d2 = holder_fact(&log, 2, Some(1), &dev(2));
+    assert_eq!(held(&log, "d2", d2.clone()), Some(1));
+    log.revoke(&["d2"]);
+    assert_eq!(held(&log, "d2", d2), None);
+}
+
 /// A holder's entry names the master index it holds (`masterIndex`); an entry without one (an
 /// older record) still reads, as an unknown index, and is written back without the field.
 #[test]

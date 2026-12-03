@@ -3,6 +3,7 @@ import type { ClaimOfferResult } from "../generated/api/ClaimOfferResult";
 import type { DeviceKeys } from "../generated/api/DeviceKeys";
 import type { DeviceView } from "../generated/api/DeviceView";
 import type { DidResolutionResult } from "../generated/api/DidResolutionResult";
+import type { HolderFact } from "../generated/api/HolderFact";
 import type { IdentityLog } from "../generated/api/IdentityLog";
 import type { IdentityStatus } from "../generated/api/IdentityStatus";
 import type { JoinAccepted } from "../generated/api/JoinAccepted";
@@ -274,6 +275,15 @@ export class IdentityClient {
     /** Writes the next version of the sealed record: the version and the store's receipt for it. */
     async recordPut(record: SealedRecord, request?: SignedRequest): Promise<RecordStored> {
         return this.#apiClient.call("identity.recordPut", { record, request });
+    }
+
+    /**
+     * This device's signed word on the master key it keeps (`masterIndex`; none without it),
+     * for its entry of the private record. The executor takes the identity and the key id from
+     * the device itself.
+     */
+    async signHolderFact(masterIndex?: number): Promise<HolderFact> {
+        return this.#apiClient.call("identity.signHolderFact", { masterIndex });
     }
 
     /** The request box, since `since` (unix seconds). */

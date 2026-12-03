@@ -74,7 +74,7 @@ pub async fn unlink_key<R: ExecutorRpc>(
     }
     let unlocked = vault.unlock(&scid, MasterUse::Unlink, clock.now())?;
     let event = unlink_event(&chain, unlocked.signer(clock.now())?, key_id)?;
-    let head = publish_by_master(executor, vault, &event).await?;
+    let head = publish_by_master(executor, vault, &chain, &event).await?;
     let record = record::write(executor, vault, did, &[], random).await;
     Ok(Unlinked { head, record })
 }

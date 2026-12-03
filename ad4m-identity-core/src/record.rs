@@ -42,6 +42,11 @@
 //! rewrites the record promptly: until then the stored record still opens, but its recovery
 //! key no longer counts ([`recovery_of`]).
 //!
+//! Any device without the bot mark can write the whole record, so an entry's fields are what the
+//! last writer said. Whether a device keeps the master key is also that device's own word, signed
+//! with its device key ([`HolderFact`], domain `coasys:holder-fact`): [`held_master`] reads it,
+//! so another writer cannot make a device look like a holder.
+//!
 //! Pure functions: no I/O, no clock, and the caller's RNG for the record key and the nonce.
 
 use std::collections::BTreeMap;
@@ -70,6 +75,8 @@ pub const RECORD_DOMAIN: &str = "coasys:private-record";
 pub const RECOVERY_DOMAIN: &str = "coasys:recovery-key";
 /// The signing domain of the store's receipt for a record write it accepted.
 pub const RECEIPT_DOMAIN: &str = "coasys:record-receipt";
+/// The signing domain of a device's own [`HolderFact`].
+pub const HOLDER_FACT_DOMAIN: &str = "coasys:holder-fact";
 /// The entry of `wrapped` for the recovery key.
 pub const RECOVERY_ENTRY: &str = "recovery";
 /// Bytes of the record key.
@@ -243,6 +250,84 @@ pub struct DeviceEntry {
     /// else here is not sealed and does not open.
     #[serde(default)]
     pub operator: Option<String>,
+    /// The device's own signed word on whether it keeps the master key; only [`held_master`]
+    /// reads it. Absent until the device writes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_fact: Option<HolderFact>,
+}
+
+/// A device's own word on whether it keeps the master key of identity `scid`: `sig` is device
+/// `keyId` over `signing_bytes("coasys:holder-fact", {scid, keyId, holdsMaster, masterIndex})`.
+/// The device writes it into its entry when what it keeps changes; other writers copy it. It
+/// names no time, so a writer can put an older fact of the same device back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HolderFact {
+    pub scid: String,
+    pub key_id: KeyId,
+    pub holds_master: bool,
+    /// With `holdsMaster: true`: the index *n* of the master key the device keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_index: Option<u32>,
+    /// base58btc (`z…`).
+    pub sig: String,
+}
+
+impl HolderFact {
+    /// The fact that device `key_id` of identity `scid` keeps master `kept` (`None`: keeps
+    /// none), not yet signed: `sig` is empty. The device key signs
+    /// [`HolderFact::signing_bytes`].
+    pub fn unsigned(scid: &str, key_id: &str, kept: Option<u32>) -> Self {
+        HolderFact {
+            scid: scid.to_string(),
+            key_id: key_id.to_string(),
+            holds_master: kept.is_some(),
+            master_index: kept,
+            sig: String::new(),
+        }
+    }
+
+    /// The bytes the device key signs: `signing_bytes("coasys:holder-fact", {scid, keyId,
+    /// holdsMaster, masterIndex})`, `masterIndex` left out when the device keeps none.
+    pub fn signing_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        signing_bytes(HOLDER_FACT_DOMAIN, &self.statement()).map_err(|e| malformed(e.to_string()))
+    }
+
+    fn statement(&self) -> Value {
+        let mut statement = json!({
+            "scid": self.scid,
+            "keyId": self.key_id,
+            "holdsMaster": self.holds_master,
+        });
+        if let Some(index) = self.master_index {
+            statement["masterIndex"] = json!(index);
+        }
+        statement
+    }
+}
+
+/// The index of the master key that device `key_id` of `chain` says it keeps, by the fact in its
+/// `entry`. `None` unless the fact names this identity and this key id, is signed by that device
+/// key, valid at the head and without the bot mark, says `holdsMaster: true`, and names a master
+/// the log lists. A fact another key signed, or none, is no word of the device.
+pub fn held_master(chain: &KelChain, key_id: &str, entry: &DeviceEntry) -> Option<u32> {
+    let fact = entry.holder_fact.as_ref()?;
+    let state = chain.state();
+    let head = chain.head().seq;
+    let device = state.keys.get(key_id)?;
+    if fact.scid != *chain.id()
+        || fact.key_id != key_id
+        || !fact.holds_master
+        || !device.scopes.is_empty()
+        || !state.key_valid_at(key_id, head)
+    {
+        return None;
+    }
+    let index = fact
+        .master_index
+        .filter(|n| usize::try_from(*n).is_ok_and(|n| n < state.masters.len()))?;
+    let sig = decode_proof_value(&fact.sig)?;
+    verify_signed(HOLDER_FACT_DOMAIN, &fact.statement(), &device.sign, &sig).then_some(index)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

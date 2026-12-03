@@ -22,8 +22,9 @@
 //!    not land is never published again by a rotation, whose own build replaces it. Other uses of
 //!    the master key publish it again where the log ends under its seq and the vault still holds
 //!    the key it names. While its seq stays free they are refused, until the log holds it or a
-//!    rotation to its master, or a rotation replaces it. Once another event took its seq it can
-//!    never land, and any use of the master key forgets it (`request::master_log_for`).
+//!    rotation to its master, or a rotation replaces it. When another event holds its seq, which
+//!    may be a fork of the log it is in, only a plain `revoke` or `unlink` goes past it, and
+//!    leaves it kept (`request::master_log_for`).
 //! 3. The vault promotes the staged master *n*+1 in place of master *n*
 //!    ([`Vault::promote_master`]); a promote another app sharing the vault made first (its
 //!    `refresh_master` saw the publish land) counts as kept, as does a newer key another app
@@ -49,7 +50,9 @@
 
 use ad4m_identity_core::build::{rotate as rotate_event, Signer};
 use ad4m_identity_core::link::may_keep_master;
-use ad4m_identity_core::record::{DeviceEntry, HoldsMaster, PrivateRecord, RecordError};
+use ad4m_identity_core::record::{
+    held_master, DeviceEntry, HoldsMaster, PrivateRecord, RecordError,
+};
 use ad4m_identity_core::words::{self, Seed, Words};
 use ad4m_identity_core::{event_hash, x25519_multikey_of, Event, KelChain, KeyId, Multikey};
 use ad4m_ldk::identity::SignedHead;
@@ -307,7 +310,7 @@ async fn publish_staged<R: ExecutorRpc>(
         // The new master is in the vault before anything names it publicly.
         stage(vault, scid, seed, index, &attempt.owner)?;
         attempt.staged = Some(index);
-        match publish_by_master(executor, vault, &event).await {
+        match publish_by_master(executor, vault, &chain, &event).await {
             Ok(head) => {
                 return Ok(Published {
                     head,
@@ -329,9 +332,11 @@ async fn publish_staged<R: ExecutorRpc>(
 }
 
 /// The devices of `record` besides `own` that kept the master key: listed as holding it (`true`
-/// or `"offered"`), valid at `chain`'s head, and let keep it by the log `events` (`chain`'s
-/// events, [`may_keep_master`]). The record's device kind grants nothing: any linked device can
-/// write the record.
+/// or `"offered"`), saying so themselves in a holder fact their device key signed
+/// ([`held_master`], which also needs the key valid at `chain`'s head), and let keep it by the
+/// log `events` (`chain`'s events, [`may_keep_master`]). Any linked device can write the record,
+/// so neither the record's device kind nor its `holdsMaster` grants anything on its own. A
+/// fact that names a replaced master counts: that device was away at a rotation.
 pub(crate) fn kept_holders(
     record: &PrivateRecord,
     events: &[Event],
@@ -339,8 +344,6 @@ pub(crate) fn kept_holders(
     own: Option<&str>,
     exclude: &[KeyId],
 ) -> Vec<KeyId> {
-    let state = chain.state();
-    let head = chain.head().seq;
     record
         .devices
         .iter()
@@ -348,8 +351,7 @@ pub(crate) fn kept_holders(
             Some(id.as_str()) != own
                 && !exclude.contains(*id)
                 && matches!(entry.holds_master, HoldsMaster::Yes | HoldsMaster::Offered)
-                && state.keys.contains_key(*id)
-                && state.key_valid_at(id, head)
+                && held_master(chain, id, entry).is_some()
                 && may_keep_master(events, id)
         })
         .map(|(id, _)| id.clone())
@@ -417,6 +419,14 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
         (Some(this), Some(epoch)) if this.kept.is_some() => Some((this.key_id.clone(), epoch)),
         _ => None,
     };
+    // This device's own word on what its vault keeps, signed by its device key.
+    let fact = match &this {
+        Some(this) => match executor.sign_holder_fact(this.kept).await {
+            Ok(fact) => Some(fact),
+            Err(e) => return (Vec::new(), Err(e.into())),
+        },
+        None => None,
+    };
     let mut changes = Vec::new();
     match this {
         Some(ThisDevice {
@@ -450,6 +460,7 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
         }),
         None => {}
     }
+    changes.extend(fact.map(Change::HolderFact));
     let mut written = record::write_as(
         executor,
         vault,

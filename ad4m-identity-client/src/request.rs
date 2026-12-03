@@ -50,12 +50,10 @@ pub(crate) async fn log_of<R: ExecutorRpc>(
 /// The keys `kept` ends that `chain` has not ended yet: what a replacement of `kept` still has
 /// to end. None are left when there is nothing to do: a kept `add` ends no key, a key already
 /// revoked takes no second revoke, an `unlink` is done once its key is no longer valid, and a
-/// `rotate` once the log shows a rotation to the same master. A `rotate` whose seq another event
-/// took has none left either, whatever it would have unlinked: it can never land on this log,
-/// and held it would stop every use of the master key, a stolen device's revoke included. A key
+/// `rotate` once the log shows a rotation to the same master. A key
 /// that only unlinked itself still waits for a kept `revoke`, which also ends what it signed
-/// after `since`. `None` for a `rotate` the log does not show and whose seq is still free,
-/// which only another rotation replaces, and for an event [`publish_by_master`] never keeps.
+/// after `since`. `None` for a `rotate` to a master the log does not list, which only another
+/// rotation replaces, and for an event [`publish_by_master`] never keeps.
 fn still_to_end<'e>(kept: &'e Event, chain: &KelChain) -> Option<Vec<&'e KeyId>> {
     let state = chain.state();
     match &kept.op {
@@ -68,11 +66,9 @@ fn still_to_end<'e>(kept: &'e Event, chain: &KelChain) -> Option<Vec<&'e KeyId>>
         ),
         Op::Unlink { unlink } if state.key_valid_at(unlink, chain.head().seq) => Some(vec![unlink]),
         Op::Unlink { .. } => Some(Vec::new()),
-        // A log that reaches the seq holds this rotation there, or another event for good.
-        Op::Rotate { master, .. }
-            if chain.hash_at(kept.seq).is_some()
-                || state.masters.iter().any(|m| m.sign == *master) =>
-        {
+        // Another event at its seq is not enough: it may be a fork of the log the rotation
+        // is in.
+        Op::Rotate { master, .. } if state.masters.iter().any(|m| m.sign == *master) => {
             Some(Vec::new())
         }
         _ => None,
@@ -125,6 +121,27 @@ pub(crate) fn place_of(event: &Event) -> Result<Head, ClientError> {
         seq: event.seq,
         hash,
     })
+}
+
+/// Whether `chain` holds another event than `named` at its seq.
+fn holds_another(chain: &KelChain, named: &Head) -> bool {
+    chain
+        .hash_at(named.seq)
+        .is_some_and(|hash| *hash != named.hash)
+}
+
+/// Whether `vault` keeps a `rotate` whose seq another event holds on `chain`. A `revoke` or
+/// `unlink` goes past it and leaves it and the mark as they are: the log may be a fork of the one
+/// the rotation landed in, so every other use of the master key stays refused.
+fn passes_a_taken_rotate(vault: &dyn Vault, chain: &KelChain) -> Result<bool, ClientError> {
+    Ok(
+        match unless_narrowing(vault.pending_publish(chain.id()), true)? {
+            Some(kept) if matches!(kept.op, Op::Rotate { .. }) => {
+                holds_another(chain, &place_of(&kept)?)
+            }
+            _ => false,
+        },
+    )
 }
 
 /// Whether `chain` holds the event `named`: that hash at that seq.
@@ -204,10 +221,12 @@ pub(crate) async fn master_log_ending<R: ExecutorRpc>(
 /// left is replaced by a flow that ends every one of them (so the person can sign it again on
 /// the served head, also a `since` the store refused, one before the key's `add`), or by a
 /// rotation after which the flow revokes them; only that event, so one another flow kept
-/// meanwhile still counts. A kept `rotate` the log does not show, at a seq still free, is
-/// replaced by a rotation only. A kept event is forgotten only after the log passed
-/// [`check_used`] and the mark was raised to its head, also where the log shows the event.
-/// The mark gives way to neither.
+/// meanwhile still counts. A kept `rotate` to a master the log does not list is replaced by a
+/// rotation only. When another event holds its seq, a flow that narrows trust also goes past it
+/// ([`passes_a_taken_rotate`]): the rotate stays kept and the mark stays where it is, so every
+/// other flow is still refused [`ClientError::ForkedLog`]. A kept event is forgotten only after
+/// the log passed [`check_used`] and the mark was raised to its head, also where the log shows
+/// the event. The mark gives way to none of this.
 pub(crate) async fn master_log_for<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -223,6 +242,8 @@ pub(crate) async fn master_log_for<R: ExecutorRpc>(
     let mut replaces = None;
     // The kept event with nothing left to do, if any.
     let mut done = None;
+    // Whether this flow goes past a taken kept `rotate` ([`passes_a_taken_rotate`]).
+    let mut passes = false;
     if let Some(kept) = unless_narrowing(vault.pending_publish(chain.id()), narrows)? {
         // A rotation never sends a kept `rotate`: its own build replaces it.
         let mut refused = rotates && matches!(kept.op, Op::Rotate { .. });
@@ -237,9 +258,7 @@ pub(crate) async fn master_log_for<R: ExecutorRpc>(
             }
         }
         let place = place_of(&kept)?;
-        let taken = chain
-            .hash_at(place.seq)
-            .is_some_and(|hash| *hash != place.hash);
+        let taken = holds_another(&chain, &place);
         if refused || taken {
             match still_to_end(&kept, &chain) {
                 Some(left) => {
@@ -249,6 +268,10 @@ pub(crate) async fn master_log_for<R: ExecutorRpc>(
                     done = left.is_empty().then_some(place);
                 }
                 None if rotates && matches!(kept.op, Op::Rotate { .. }) => replaces = Some(place),
+                None if narrows && taken && matches!(kept.op, Op::Rotate { .. }) => {
+                    replaces = Some(place);
+                    passes = true;
+                }
                 None => {}
             }
         }
@@ -258,6 +281,9 @@ pub(crate) async fn master_log_for<R: ExecutorRpc>(
         Err(ClientError::Vault(_)) if narrows => false,
         other => other.map(|()| true)?,
     };
+    if passes {
+        return Ok((events, chain));
+    }
     let marked = vault.mark_head_used(chain.id(), &chain.head());
     let noted = marked.is_ok();
     unless_narrowing(marked, narrows)?;
@@ -274,17 +300,23 @@ pub(crate) async fn master_log_for<R: ExecutorRpc>(
     Ok((events, chain))
 }
 
-/// Publishes `event`, which a master key signed: kept in the vault first
+/// Publishes `event`, which a master key signed on the log `on`: kept in the vault first
 /// ([`Vault::keep_publish`]), so the mark stands whatever the executor answers. Once the
 /// executor takes it, the head mark holds it instead ([`mark_published`]). A `revoke` or
 /// `unlink` is published also when the vault cannot keep it ([`unless_narrowing`]); an `add` or
-/// a `rotate` is not. The same for an event the words signed.
+/// a `rotate` is not. A `revoke` or `unlink` that goes past a taken kept `rotate`
+/// ([`passes_a_taken_rotate`]) is neither kept nor marked: the vault holds one kept event per
+/// identity, and the rotate stays. The same for an event the words signed.
 pub(crate) async fn publish_by_master<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
+    on: &KelChain,
     event: &Event,
 ) -> Result<SignedHead, ClientError> {
     let narrows = matches!(event.op, Op::Revoke { .. } | Op::Unlink { .. });
+    if narrows && passes_a_taken_rotate(vault, on)? {
+        return Ok(executor.publish(std::slice::from_ref(event)).await?);
+    }
     unless_narrowing(vault.keep_publish(event), narrows)?;
     let head = executor.publish(std::slice::from_ref(event)).await?;
     mark_published(vault, event);
