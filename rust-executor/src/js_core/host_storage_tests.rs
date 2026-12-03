@@ -322,11 +322,16 @@ fn a_lone_surrogate_in_a_key_or_value_throws() {
 
 /// `writeStorageFile` writes a temporary file in the target's directory and renames it. The
 /// temporary name does not grow with the target's name, so a target name of 250 bytes (ext4
-/// allows 255) is written, and no temporary file stays behind.
+/// allows 255) is written, and no temporary file stays behind. Off Windows, `\` is a filename
+/// character, not a separator: the name below holds one near its start.
 #[test]
 fn write_storage_file_replaces_a_file_with_a_long_name() {
     let dir = tempfile::tempdir().unwrap();
-    let name = "f".repeat(250);
+    let name = if cfg!(windows) {
+        "f".repeat(250)
+    } else {
+        format!("f\\{}", "f".repeat(248))
+    };
     let target = dir.path().join(&name);
     let target_js = serde_json::to_string(&target.to_string_lossy()).unwrap();
     let out = in_language(

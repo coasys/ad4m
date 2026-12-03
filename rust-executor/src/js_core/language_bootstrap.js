@@ -85,8 +85,10 @@ if (typeof globalThis.LANGUAGE_CONTROLLER === "object" && globalThis.LANGUAGE_CO
     // and does not contain the target's name, so a target name near the
     // file system's limit (255 bytes on ext4) still gets a temporary file;
     // it is in the target's directory, so the rename stays on one file system.
+    // Only Windows separates directories with `\`; elsewhere it is a filename character.
+    var windows = Deno.build.os === "windows";
     globalThis.LANGUAGE_CONTROLLER.writeStorageFile = function(path, content) {
-        var dirEnd = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1;
+        var dirEnd = Math.max(path.lastIndexOf("/"), windows ? path.lastIndexOf("\\") : -1) + 1;
         var temp = path.slice(0, dirEnd) + ".tmp-" + crypto.randomUUID();
         try {
             Deno.writeTextFileSync(temp, content);
