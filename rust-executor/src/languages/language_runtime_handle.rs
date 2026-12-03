@@ -64,21 +64,28 @@ static HOST_QUEUES: std::sync::LazyLock<
 /// same `address`: its queue starts only after the old thread's queue has run out, so an
 /// old diff never applies after a newer one.
 fn run_host_tasks_on(host: &tokio::runtime::Handle, address: &str) {
-    let (tx, mut rx) = mpsc::unbounded_channel::<HostTask>();
+    let (tx, rx) = mpsc::unbounded_channel::<HostTask>();
     HOST_TASKS.with(|tasks| {
         let _ = tasks.set(tx);
     });
     let mut queues = HOST_QUEUES.lock().unwrap_or_else(|e| e.into_inner());
     let previous = queues.remove(address);
-    let queue = host.spawn(async move {
-        if let Some(previous) = previous {
-            let _ = previous.await;
-        }
-        while let Some(task) = rx.recv().await {
-            task.await;
-        }
-    });
+    let queue = host.spawn(host_queue(previous, rx));
     queues.insert(address.to_string(), queue);
+}
+
+/// Runs the tasks of `rx` one at a time, in order, once `previous` (the queue of the
+/// language's last thread) has ended.
+async fn host_queue(
+    previous: Option<tokio::task::JoinHandle<()>>,
+    mut rx: mpsc::UnboundedReceiver<HostTask>,
+) {
+    if let Some(previous) = previous {
+        let _ = previous.await;
+    }
+    while let Some(task) = rx.recv().await {
+        task.await;
+    }
 }
 
 /// Runs `task`, executor work a language event starts (a synced diff, a sync state), on the
@@ -622,55 +629,68 @@ mod tests {
         );
     }
 
-    /// When a language's thread ends, its queued host tasks still run, in order. A new
-    /// thread for the same language (a reload) runs its host tasks only after them, so an
-    /// old diff never applies after a newer one.
-    /// The host runtime is current-thread here, so the yields below run every ready task in
-    /// a fixed order: the check that the new thread's task has not run is deterministic.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_reloaded_languages_host_tasks_run_after_the_old_threads_queued_ones() {
+    /// When a language's thread ends, its queued host tasks still run, in order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_language_threads_queued_host_tasks_run_after_it_ends() {
         let host = tokio::runtime::Handle::current();
         let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (open, gate) = oneshot::channel::<()>();
         let (all_ran, every_task_has_run) = oneshot::channel::<()>();
-        let (old_host, old_ran) = (host.clone(), ran.clone());
-        let old = std::thread::spawn(move || {
-            run_host_tasks_on(&old_host, "reloaded-language");
-            let first = old_ran.clone();
+        let thread_ran = ran.clone();
+        let language = std::thread::spawn(move || {
+            run_host_tasks_on(&host, "ended-language");
+            let first = thread_ran.clone();
             spawn_host_task(async move {
                 gate.await.unwrap();
                 first.lock().unwrap().push(0);
             });
-            spawn_host_task(async move { old_ran.lock().unwrap().push(1) });
-        });
-        tokio::task::spawn_blocking(move || old.join().unwrap())
-            .await
-            .unwrap();
-        let new_ran = ran.clone();
-        let new = std::thread::spawn(move || {
-            run_host_tasks_on(&host, "reloaded-language");
             spawn_host_task(async move {
-                new_ran.lock().unwrap().push(2);
+                thread_ran.lock().unwrap().push(1);
                 let _ = all_ran.send(());
             });
         });
-        tokio::task::spawn_blocking(move || new.join().unwrap())
+        tokio::task::spawn_blocking(move || language.join().unwrap())
             .await
             .unwrap();
 
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            ran.lock().unwrap().is_empty(),
-            "the new thread's task waits behind the old thread's"
-        );
         open.send(()).unwrap();
-
         tokio::time::timeout(Duration::from_secs(10), every_task_has_run)
             .await
-            .expect("every queued task runs")
+            .expect("the queued tasks run after the thread ended")
             .unwrap();
-        assert_eq!(*ran.lock().unwrap(), vec![0, 1, 2]);
+        assert_eq!(*ran.lock().unwrap(), vec![0, 1]);
+    }
+
+    /// A reloaded language's queue (`host_queue`) runs nothing until the queue of the
+    /// language's previous thread has ended, so an old diff never applies after a newer one.
+    /// The runner is polled by hand: a poll while the predecessor is pending must return
+    /// `Pending` with no task run.
+    #[tokio::test]
+    async fn a_reloaded_languages_queue_waits_for_the_old_threads_queue() {
+        use std::task::Poll;
+        let (open, gate) = oneshot::channel::<()>();
+        let previous = tokio::spawn(async move {
+            gate.await.unwrap();
+        });
+        let ran = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::unbounded_channel::<HostTask>();
+        let task_ran = ran.clone();
+        tx.send(Box::pin(
+            async move { task_ran.store(true, Ordering::SeqCst) },
+        ))
+        .unwrap();
+        drop(tx);
+
+        let mut runner = Box::pin(host_queue(Some(previous), rx));
+        let first = std::future::poll_fn(|cx| Poll::Ready(runner.as_mut().poll(cx))).await;
+        assert!(first.is_pending(), "the runner waits for the old queue");
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "no task runs before the old queue ends"
+        );
+
+        open.send(()).unwrap();
+        runner.await;
+        assert!(ran.load(Ordering::SeqCst));
     }
 }
