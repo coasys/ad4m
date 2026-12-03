@@ -12,7 +12,9 @@ use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::value_parser;
 use rust_executor::ai_service::local::hardware::Backend;
-use rust_executor::config_file::{ExecutorConfigFile, ExecutorSecrets, REDACTED};
+use rust_executor::config_file::{
+    parse_ice_servers, ExecutorConfigFile, ExecutorSecrets, REDACTED,
+};
 use rust_executor::Ad4mConfig;
 use std::path::PathBuf;
 
@@ -257,9 +259,12 @@ pub struct RunArgs {
     )]
     pub watch_stdin: Option<bool>,
     /// Serve the custody channel: the desktop app's custody service, which keeps the master key,
-    /// reads the main agent's device keys and takes a master key sent to this computer (opened
-    /// from the executor's inbox and passed on, never stored), with the admin credential on a
-    /// loopback listener. Refused together with multi-user mode (exit 78).
+    /// reads the main agent's device keys and the joined inbox's messages, still sealed to the
+    /// custody service's own key (it opens them itself; the executor never holds a master key).
+    /// The service presents a custody credential of its own, which the executor reads from the
+    /// first line of stdin at start, on a loopback listener; the admin credential does not open
+    /// the channel. Refused together with multi-user mode, without the credential, and with
+    /// `--localhost false` and no TLS (exit 78).
     #[arg(
         long,
         num_args = 0..=1,
@@ -272,6 +277,20 @@ pub struct RunArgs {
     /// run; five runs kept). Default: stdout.
     #[arg(long, env = "AD4M_LOG_DIR", value_parser = non_empty(StringValueParser::new()))]
     pub log_dir: Option<String>,
+    /// An origin clients reach this executor at (`public_origins`), e.g.
+    /// `https://ad4m.example.org`; repeat it or separate with commas. A key login or a session
+    /// renewal is accepted only when its signed statement's audience names one of them — the
+    /// check restricts the signed audience, not the caller's location. Default: only this
+    /// executor's own loopback origins as the audience — and only on a loopback listener:
+    /// a remote caller may sign one too, so on a listener the network reaches (TLS, or
+    /// `localhost` off) key login is refused without this.
+    #[arg(
+        long = "public-origin",
+        env = "AD4M_PUBLIC_ORIGINS",
+        value_delimiter = ',',
+        value_parser = non_empty(StringValueParser::new())
+    )]
+    pub public_origins: Option<Vec<String>>,
     /// Shut down once the process that started the executor is gone, however it ended
     /// (SIGKILLed, crashed, exited without stopping the executor). For launchers and test
     /// harnesses. Linux and macOS only; no effect on Windows. Default: false
@@ -327,6 +346,18 @@ pub struct RunArgs {
         value_parser = non_empty(StringValueParser::new())
     )]
     pub sfu_stun_server: Option<String>,
+    /// ICE servers (STUN and TURN) callers get from `sfu.getConfig`, as a JSON
+    /// array: `[{"urls":["turn:host:3478"],"username":"u","credential":"c"}]`.
+    /// A flag is visible to other users of this machine: give a TURN credential
+    /// in the variable or the config file. Unset: none, and the SDK uses public
+    /// STUN.
+    #[arg(
+        long,
+        env = "AD4M_SFU_ICE_SERVERS",
+        hide_env_values = true,
+        value_parser = non_empty(StringValueParser::new())
+    )]
+    pub sfu_ice_servers: Option<String>,
     /// UDP port the SFU binds. Default: a free port, chosen at each start.
     /// Fix it to forward it from a router; startup fails when it is taken.
     #[arg(long, env = "AD4M_SFU_UDP_PORT", value_parser = non_empty(value_parser!(u16)))]
@@ -451,7 +482,14 @@ impl RunArgs {
         overlay(&mut file.sfu_udp_port, &self.sfu_udp_port);
         overlay(&mut file.sfu_public_addr, &self.sfu_public_addr);
         overlay(&mut file.sfu_stun_server, &self.sfu_stun_server);
+        if let Some(json) = &self.sfu_ice_servers {
+            let servers = parse_ice_servers(json)
+                .map_err(anyhow::Error::msg)
+                .context("invalid --sfu-ice-servers / AD4M_SFU_ICE_SERVERS")?;
+            file.sfu_ice_servers = Some(servers);
+        }
         overlay(&mut file.log_dir, &self.log_dir);
+        overlay(&mut file.public_origins, &self.public_origins);
         if self.identity_store_url.is_some()
             || self.identity_store_keys.is_some()
             || self.identity_allow_private_src.is_some()
@@ -532,6 +570,7 @@ impl RunArgs {
             ("sfu_udp_port", self.sfu_udp_port.is_some()),
             ("sfu_public_addr", self.sfu_public_addr.is_some()),
             ("sfu_stun_server", self.sfu_stun_server.is_some()),
+            ("sfu_ice_servers", self.sfu_ice_servers.is_some()),
             ("identity", identity),
             (
                 "auto_permit_cap_requests",
@@ -539,6 +578,7 @@ impl RunArgs {
             ),
             ("multi_user_config", self.enable_multi_user.is_some() || tls),
             ("log_dir", self.log_dir.is_some()),
+            ("public_origins", self.public_origins.is_some()),
         ]
         .into_iter()
         .filter(|(_, pinned)| *pinned)
@@ -584,6 +624,9 @@ impl RunArgs {
         config.exit_with_parent = self.exit_with_parent;
         config.config_file = self.config.clone();
         config.pinned_config_keys = pinned;
+        // The custody credential is not resolved here: `run` reads it from stdin
+        // (`read_custody_credential`), and `ExecutorSecrets::from_env` refused it in the
+        // environment.
         rust_executor::config::refuse_custody_channel_with_multi_user(
             config.custody_channel == Some(true),
             config.enable_multi_user == Some(true),
@@ -617,9 +660,10 @@ impl ResolvedRun {
     }
 }
 
-/// `std::env::var`, as the lookup [`RunArgs::resolve`] takes.
+/// `std::env::var`, as the lookup [`RunArgs::resolve`] takes; a custody credential variable of
+/// a non-Unicode value still reads as set ([`rust_executor::config_file::process_env`]).
 pub fn process_env(name: &str) -> Option<String> {
-    std::env::var(name).ok()
+    rust_executor::config_file::process_env(name)
 }
 
 #[cfg(test)]
@@ -722,6 +766,8 @@ pub(crate) mod tests {
         .config;
         assert_eq!(resolved.watch_stdin, Some(true));
         assert_eq!(resolved.custody_channel, Some(true));
+        // The custody credential is read from stdin after the resolve, by `run` only.
+        assert!(resolved.custody_credential.is_none());
         assert_eq!(resolved.log_dir.as_deref(), Some("/data/adam/logs"));
         assert_eq!(resolved.config_file.as_deref(), Some(Path::new(&config)));
         let mut pinned = resolved.pinned_config_keys.clone();
@@ -763,6 +809,36 @@ pub(crate) mod tests {
         )
         .is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The custody credential never comes from the environment: `run` refuses
+    /// `AD4M_CUSTODY_CREDENTIAL` or `AD4M_CUSTODY_CREDENTIAL_FILE`, with or without the channel,
+    /// naming the variable. Without them the channel resolves; `run` then reads the credential
+    /// from stdin.
+    #[test]
+    fn the_custody_credential_in_the_environment_is_refused() {
+        let _env = lock_env();
+        for variable in rust_executor::config::CUSTODY_CREDENTIAL_VARIABLES {
+            for argv in [&["--custody-channel"][..], &[]] {
+                let refused = resolve(
+                    argv,
+                    &[("AD4M_ADMIN_CREDENTIAL", "secret"), (variable, "custody")],
+                )
+                .err()
+                .expect("refused");
+                let message = format!("{refused:#}");
+                let expected =
+                    rust_executor::config::custody_credential_in_environment_error(variable);
+                assert!(message.contains(&expected), "{message}");
+                assert!(!message.contains("\"custody\""), "{message}");
+            }
+        }
+        assert!(resolve(
+            &["--custody-channel"],
+            &[("AD4M_ADMIN_CREDENTIAL", "secret")]
+        )
+        .is_ok());
+        assert!(resolve(&[], &[("AD4M_ADMIN_CREDENTIAL", "secret")]).is_ok());
     }
 
     #[cfg(unix)]
@@ -936,6 +1012,13 @@ pub(crate) mod tests {
             "stun.c.example:3478",
         ),
         (
+            "/sfu_ice_servers",
+            "AD4M_SFU_ICE_SERVERS",
+            "--sfu-ice-servers",
+            r#"[{"urls":["turn:turn.b.example:3478"],"username":"b","credential":"b"}]"#,
+            r#"[{"urls":["stun:stun.c.example:3478"]}]"#,
+        ),
+        (
             "/identity/storeUrl",
             "AD4M_IDENTITY_STORE_URL",
             "--identity-store-url",
@@ -1013,12 +1096,18 @@ pub(crate) mod tests {
             sfu_udp_port: Some(40000),
             sfu_public_addr: Some("203.0.113.10".into()),
             sfu_stun_server: Some("stun.a.example:3478".into()),
+            sfu_ice_servers: Some(vec![rust_executor::sfu::IceServer {
+                urls: vec!["stun:stun.a.example:3478".into()],
+                username: None,
+                credential: None,
+            }]),
             identity: Some(rust_executor::config_file::IdentityFileSettings {
                 store_url: Some("http://127.0.0.1:8080".into()),
                 store_keys: Some(vec!["z6MkA".into()]),
                 allow_private_src: Some(false),
             }),
             log_dir: Some("/a/logs".into()),
+            public_origins: Some(vec!["https://a.example".into()]),
             local_ai_dir: Some("/store-a".into()),
             local_ai_autostart: Some(true),
             local_ai_device: Some(Backend::Cuda),
@@ -1048,6 +1137,8 @@ pub(crate) mod tests {
             "/multi_user_config/tls_config/enabled",
             // A list: `identity_store_keys_take_a_comma_separated_list` covers it.
             "/identity/storeKeys",
+            // A list: `public_origins_take_a_repeated_or_comma_separated_list` covers it.
+            "/public_origins",
         ];
         for key in keys.iter().filter(|key| !flagless.contains(&key.as_str())) {
             assert!(
@@ -1117,6 +1208,100 @@ pub(crate) mod tests {
         assert_eq!(
             resolved.identity_store_url.as_deref(),
             Some("http://127.0.0.1:8080")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A TURN credential given to `--sfu-ice-servers` reaches the config and
+    /// the override that pins it, and neither is printed. A value that does not
+    /// parse is refused, naming the source and never the credential.
+    #[test]
+    fn the_ice_servers_flag_reaches_the_config_and_its_credential_is_never_shown() {
+        let _env = lock_env();
+        let json = r#"[{"urls":["turn:turn.example.org:3478"],"username":"caller","credential":"turn-secret"}]"#;
+        let resolved = resolve(&["--sfu-ice-servers", json], &[]).unwrap();
+        let servers = resolved.config.sfu_ice_servers.as_ref().expect("set");
+        assert_eq!(servers[0].credential.as_deref(), Some("turn-secret"));
+        assert_eq!(resolved.config.pinned_config_keys, vec!["sfu_ice_servers"]);
+        let printed = resolved.redacted_json();
+        assert_eq!(printed["sfuIceServers"][0]["credential"], REDACTED);
+        assert_eq!(
+            printed["configOverrides"]["sfu_ice_servers"][0]["credential"],
+            REDACTED
+        );
+        assert!(!printed.to_string().contains("turn-secret"), "{printed}");
+        let logged = format!("{:?}", resolved.config);
+        assert!(!logged.contains("turn-secret"), "{logged}");
+
+        for bad in [
+            // The whole array quoted once more: a string, not an array.
+            serde_json::to_string(json).unwrap(),
+            json.replace("credential", "credentail"),
+            "turn:turn-secret@turn.example.org".to_string(),
+        ] {
+            let error = resolve(&[], &[("AD4M_SFU_ICE_SERVERS", &bad)])
+                .err()
+                .expect("refused");
+            let error = format!("{error:#}");
+            assert!(error.contains("AD4M_SFU_ICE_SERVERS"), "{error}");
+            assert!(!error.contains("turn-secret"), "{error}");
+        }
+
+        // The same quoted array in the config file: the start error names the key only.
+        let dir = scratch_dir("ice-servers");
+        let quoted = serde_json::json!({ "sfu_ice_servers": json }).to_string();
+        let config = write_config(&dir, &quoted);
+        let error = resolve(&["--config", &config], &[]).err().expect("refused");
+        let error = format!("{error:#}");
+        assert!(error.contains("sfu_ice_servers"), "{error}");
+        assert!(!error.contains("turn-secret"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // A password inside a URL: refused at start, and never shown.
+        let userinfo = r#"[{"urls":["turn:caller:turn-secret@turn.example.org:3478"]}]"#;
+        let error = resolve(&["--sfu-ice-servers", userinfo], &[])
+            .err()
+            .expect("refused");
+        let error = format!("{error:#}");
+        assert!(error.contains("sfu_ice_servers"), "{error}");
+        assert!(!error.contains("turn-secret"), "{error}");
+    }
+
+    /// `--public-origin` (repeated or comma separated) / `AD4M_PUBLIC_ORIGINS` replace the
+    /// file's `public_origins`, the flag over the variable.
+    #[test]
+    fn public_origins_take_a_repeated_or_comma_separated_list() {
+        let _env = lock_env();
+        let dir = scratch_dir("public-origins");
+        let config = write_config(&dir, r#"{"public_origins": ["https://a.example"]}"#);
+        let origins = |argv: &[&str], env: &[(&'static str, &str)]| {
+            let mut full = vec!["--config", config.as_str()];
+            full.extend_from_slice(argv);
+            resolve(&full, env).unwrap().config.public_origins
+        };
+        let list = |items: &[&str]| Some(items.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(origins(&[], &[]), list(&["https://a.example"]));
+        assert_eq!(
+            origins(
+                &[],
+                &[(
+                    "AD4M_PUBLIC_ORIGINS",
+                    "https://b.example,https://c.example:8443"
+                )]
+            ),
+            list(&["https://b.example", "https://c.example:8443"])
+        );
+        assert_eq!(
+            origins(
+                &[
+                    "--public-origin",
+                    "https://d.example",
+                    "--public-origin",
+                    "https://e.example"
+                ],
+                &[("AD4M_PUBLIC_ORIGINS", "https://b.example")]
+            ),
+            list(&["https://d.example", "https://e.example"])
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1346,7 +1531,7 @@ pub(crate) mod tests {
             checked += 1;
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-        assert_eq!(checked, 49, "every flag of run has a variable");
+        assert_eq!(checked, 51, "every flag of run has a variable");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

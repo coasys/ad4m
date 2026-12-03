@@ -10,8 +10,8 @@ use ts_rs::TS;
 
 /// A neighbourhood's call configuration. Only `mode` and
 /// `maxMeshParticipants` are stored in the neighbourhood (see
-/// `sfu::config_store`); `sfu.getConfig` fills the node fields from the
-/// executor, and `sfu.setConfig` refuses them and `iceServers`.
+/// `sfu::config_store`); `sfu.getConfig` fills the node fields and
+/// `iceServers` from the executor, and `sfu.setConfig` refuses them.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -51,10 +51,10 @@ pub struct SfuConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub preferred_sfu_did: Option<String>,
-    /// ICE servers (STUN + TURN) for the SFU path, when an app passes this
-    /// config to `createSession`. Never stored in the neighbourhood, where
-    /// every member would sync every credential: `sfu.setConfig` refuses
-    /// it and `sfu.getConfig` leaves it empty.
+    /// ICE servers (STUN + TURN) for calls, mesh and SFU: the executor's
+    /// `sfu_ice_servers`, as `sfu.getConfig` reports them. Empty: the SDK
+    /// uses public STUN. Never stored in the neighbourhood, where every
+    /// member would sync every credential: `sfu.setConfig` refuses it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<IceServer>>", optional)]
     pub ice_servers: Vec<IceServer>,
@@ -62,7 +62,7 @@ pub struct SfuConfig {
 
 /// One ICE server entry as understood by browser `RTCConfiguration` —
 /// mirrors the WebIDL shape so clients can pass it through unchanged.
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct IceServer {

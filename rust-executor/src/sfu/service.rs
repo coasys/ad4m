@@ -59,7 +59,7 @@ pub fn get_sfu_service() -> Option<Arc<SfuService>> {
 
 // Public types live in `super::types`.  Re-exported from the SFU module
 // root so external callers can `use crate::sfu::SfuConfig` etc.
-use super::types::{CallSessionInfo, SfuConfig, SfuParticipantInfo, SfuRoomInfo};
+use super::types::{CallSessionInfo, IceServer, SfuConfig, SfuParticipantInfo, SfuRoomInfo};
 
 /// Compute the max quality preference across a set of values.
 ///
@@ -86,7 +86,7 @@ fn max_quality_preference<'a>(values: impl Iterator<Item = &'a String>) -> Strin
 ///
 /// Only `mode` and `maxMeshParticipants` are stored (`fallback` is not:
 /// nothing reads it). The other fields describe a deployment (executor
-/// flags), and ICE credentials must not go into a link every member syncs,
+/// settings), and ICE credentials must not go into a link every member syncs,
 /// so a config that sets them is refused rather than stored in part.
 fn call_policy(config: SfuConfig) -> Result<config_store::CallPolicy, String> {
     match config.mode.as_str() {
@@ -114,8 +114,8 @@ fn call_policy(config: SfuConfig) -> Result<config_store::CallPolicy, String> {
     .collect();
     if !executor_fields.is_empty() {
         return Err(format!(
-            "{} cannot be stored in the neighbourhood: SFU nodes and capacity are \
-             executor settings (--sfu-* flags), and ICE servers are passed to createSession",
+            "{} cannot be stored in the neighbourhood: SFU nodes, capacity and ICE servers are \
+             executor settings (--sfu-* flags, or the config file's sfu_* keys)",
             executor_fields.join(", ")
         ));
     }
@@ -284,6 +284,8 @@ pub struct SfuService {
     /// DIDs of the cascade peers this node was configured with
     /// (`--sfu-cascade-peers`).
     cascade_peer_dids: Vec<String>,
+    /// The ICE servers (STUN and TURN) this executor gives its callers.
+    ice_servers: Vec<IceServer>,
     /// Serialises [`Self::publish_roster`]: a roster read before another
     /// join must not be published after that join's roster. Held across
     /// the rooms lock that takes the next revision.
@@ -340,6 +342,7 @@ impl SfuService {
     ) -> Result<Arc<Self>, String> {
         let preferred_node = config.preferred_node.clone();
         let cascade_peer_dids = config.cascade_peer_dids.clone();
+        let ice_servers = config.ice_servers.clone();
         let server = SfuServer::start(config)
             .await
             .map_err(|e| format!("Failed to start SFU server: {}", e))?;
@@ -364,6 +367,7 @@ impl SfuService {
             reachability,
             preferred_node,
             cascade_peer_dids,
+            ice_servers,
             roster_order: tokio::sync::Mutex::new(()),
             loop_reply_timeout_ms: AtomicU64::new(SFU_LOOP_REPLY_TIMEOUT.as_millis() as u64),
         });
@@ -2165,8 +2169,6 @@ impl SfuService {
 
     /// The neighbourhood's call config: its policy (`mode`,
     /// `maxMeshParticipants`) from its links, the rest from this executor.
-    /// ICE servers stay empty: clients bring their own (`iceServers` on
-    /// `createSession`).
     /// Errors when the policy cannot be read and there is no earlier one to
     /// answer (a failed membership check with nothing cached): an "unknown"
     /// never becomes a silent "mesh".
@@ -2175,6 +2177,7 @@ impl SfuService {
             max_participants_per_node: Some(self.gossip.max_participants_per_node()),
             sfu_peers: self.cascade_peer_dids.clone(),
             preferred_sfu_did: self.preferred_node.clone(),
+            ice_servers: self.ice_servers.clone(),
             ..config_store::read_policy(neighbourhood_url)
                 .await
                 .map_err(|e| e.to_string())?
@@ -2285,6 +2288,7 @@ async fn fresh_test_service() -> Arc<SfuService> {
         local_quality_preferences: RwLock::new(HashMap::new()),
         preferred_node: None,
         cascade_peer_dids: vec![],
+        ice_servers: vec![],
         roster_order: tokio::sync::Mutex::new(()),
         loop_reply_timeout_ms: AtomicU64::new(SFU_LOOP_REPLY_TIMEOUT.as_millis() as u64),
     })
@@ -2308,7 +2312,6 @@ impl SfuService {
 mod tests {
     use super::*;
     use crate::events::Topic;
-    use crate::sfu::IceServer;
     use crate::sfu::{SfuAnswerRefusal, SfuAnswerResult};
 
     /// A service of the test's own. Registering the global one would leave
@@ -3933,6 +3936,35 @@ mod tests {
         .unwrap();
         assert_eq!(policy.mode, "designated");
         assert_eq!(policy.max_mesh_participants, 6);
+    }
+
+    /// Every caller gets the executor's ICE servers, credentials included.
+    #[tokio::test]
+    async fn get_config_returns_the_executors_ice_servers() {
+        let configured = vec![
+            IceServer {
+                urls: vec!["stun:stun.example.org:3478".into()],
+                username: None,
+                credential: None,
+            },
+            IceServer {
+                urls: vec!["turn:turn.example.org:3478?transport=tcp".into()],
+                username: Some("caller".into()),
+                credential: Some("turn-secret".into()),
+            },
+        ];
+        let mut service = fresh_test_service().await;
+        Arc::get_mut(&mut service).unwrap().ice_servers = configured.clone();
+
+        // A neighbourhood this node has not joined has the default policy.
+        let config = service
+            .get_config("neighbourhood://ice-servers-config")
+            .await
+            .unwrap();
+
+        assert_eq!(config.ice_servers, configured);
+        assert_eq!(config.mode, "mesh");
+        service.shutdown().await;
     }
 
     /// Node fields and ICE servers are refused, each by name, never stored

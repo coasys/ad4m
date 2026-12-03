@@ -294,7 +294,7 @@ function fakeApi() {
 
 /** A manager with its membership and media events recorded. */
 function recordedManager(api: ReturnType<typeof fakeApi>) {
-    const manager = new SfuManager(api, ROOM, ME, URL, undefined, undefined, DEVICE)
+    const manager = new SfuManager(api, ROOM, ME, URL, undefined, DEVICE)
     const joined: string[] = []
     const left: string[] = []
     const added: [MediaStream, FakeTrack][] = []
@@ -325,15 +325,29 @@ beforeEach(() => {
 
 // ── Server events ─────────────────────────────────────────────────
 
-test("the app's ICE servers reach the connection as given, ahead of the config's", async () => {
+test("the executor's ICE servers reach the connection as given, instead of the public STUN", async () => {
+    // One entry lists STUN and TURN URLs under one credential; splitting it would
+    // leave TURN URLs without one, which WebRTC refuses.
     const relay = {
         urls: ["stun:relay.example.com:3478", "turn:relay.example.com:3478"],
         username: "user",
         credential: "pass",
     }
-    const config = { iceServers: [{ urls: ["stun:config.example.com:3478"] }] } as unknown as SfuConfig
-    await new SfuManager(fakeApi(), ROOM, ME, URL, { servers: [relay] }, config).join(fakeStream())
+    const config = { iceServers: [relay] } as unknown as SfuConfig
+    await new SfuManager(fakeApi(), ROOM, ME, URL, config).join(fakeStream())
     expect(FakePeerConnection.instances[0].configuration).toEqual({ iceServers: [relay] })
+})
+
+// An executor with none configured sends no list, or an empty one.
+test.each([
+    ["no config", undefined],
+    ["a config without a list", {}],
+    ["an empty list", { iceServers: [] }],
+])("the connection uses public STUN with %s", async (_, config) => {
+    await new SfuManager(fakeApi(), ROOM, ME, URL, config as unknown as SfuConfig | undefined).join(fakeStream())
+    expect(FakePeerConnection.instances[0].configuration).toEqual({
+        iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+    })
 })
 
 test("subscribes to offers and the roster before sfuCallJoin", async () => {
@@ -1045,7 +1059,7 @@ test("a roster that lists another device of this agent but not this session rebu
     jest.useFakeTimers({ doNotFake: ["queueMicrotask", "nextTick", "setImmediate"] })
     try {
         const api = fakeApi()
-        const manager = new SfuManager(api, ROOM, ME, URL, undefined, undefined, DEVICE)
+        const manager = new SfuManager(api, ROOM, ME, URL, undefined, DEVICE)
         api.sfuCallResume.mockResolvedValue({ listed: false })
         await manager.join(fakeStream())
         const dropped = currentPc()
@@ -1074,7 +1088,7 @@ for (const order of ["roster first", "notice first"] as const) {
         jest.useFakeTimers({ doNotFake: ["queueMicrotask", "nextTick", "setImmediate"] })
         try {
             const api = fakeApi()
-            const manager = new SfuManager(api, ROOM, ME, URL, undefined, undefined, DEVICE)
+            const manager = new SfuManager(api, ROOM, ME, URL, undefined, DEVICE)
             await manager.join(fakeStream())
             const pc = currentPc()
             const newerTab = roster([ALICE, ["P2", ME]], {}, { withoutMe: true })
@@ -1316,7 +1330,7 @@ test("replaced while a reconnect waits between leave and join: it stops, and nev
     // Another tab joined just before this reconnect's leave landed: the
     // executor replaced the old session, so the leave finds nothing.
     const api = fakeApi()
-    const manager = new SfuManager(api, ROOM, ME, URL, undefined, undefined, DEVICE)
+    const manager = new SfuManager(api, ROOM, ME, URL, undefined, DEVICE)
     const replacedEvents: unknown[] = []
     manager.on("replaced", (event: unknown) => replacedEvents.push(event))
     await manager.join(fakeStream())
@@ -1340,7 +1354,7 @@ test("a rebuild's join refused as replaced stops the call, says so, and never jo
     jest.useFakeTimers({ doNotFake: ["queueMicrotask", "nextTick", "setImmediate"] })
     try {
         const api = fakeApi()
-        const manager = new SfuManager(api, ROOM, ME, URL, undefined, undefined, DEVICE)
+        const manager = new SfuManager(api, ROOM, ME, URL, undefined, DEVICE)
         const replacedEvents: unknown[] = []
         const errors: unknown[] = []
         manager.on("replaced", (event: unknown) => replacedEvents.push(event))
@@ -1366,7 +1380,7 @@ test("a rebuild's join refused as replaced stops the call, says so, and never jo
 
 test("a rebuild joins with the session key of its call; a new join takes a new key", async () => {
     const api = fakeApi()
-    const manager = new SfuManager(api, ROOM, ME, URL, undefined, undefined, DEVICE)
+    const manager = new SfuManager(api, ROOM, ME, URL, undefined, DEVICE)
     await manager.join(fakeStream())
     await iceState("failed")
     await manager.leave()
@@ -1381,7 +1395,7 @@ test("a rebuild joins with the session key of its call; a new join takes a new k
 
 test("replaced while a reconnect's join is out: the session that join got is left", async () => {
     const api = fakeApi()
-    const manager = new SfuManager(api, ROOM, ME, URL, undefined, undefined, DEVICE)
+    const manager = new SfuManager(api, ROOM, ME, URL, undefined, DEVICE)
     const replacedEvents: unknown[] = []
     manager.on("replaced", (event: unknown) => replacedEvents.push(event))
     await manager.join(fakeStream())
@@ -1407,7 +1421,7 @@ test("replaced while a reconnect's join is out: the session that join got is lef
 
 test("a reconnect whose leave never landed is not stopped by its own rejoin replacing the old session", async () => {
     const api = fakeApi()
-    const manager = new SfuManager(api, ROOM, ME, URL, undefined, undefined, DEVICE)
+    const manager = new SfuManager(api, ROOM, ME, URL, undefined, DEVICE)
     const replacedEvents: unknown[] = []
     manager.on("replaced", (event: unknown) => replacedEvents.push(event))
     await manager.join(fakeStream())
@@ -1469,7 +1483,7 @@ test("a manager that never joined, or whose join was refused, sends no leave", a
 
 test("replaced while the join applies its answer: the join resolves, and leaves nothing", async () => {
     const api = fakeApi()
-    const manager = new SfuManager(api, ROOM, ME, URL, undefined, undefined, DEVICE)
+    const manager = new SfuManager(api, ROOM, ME, URL, undefined, DEVICE)
     const replacedEvents: unknown[] = []
     manager.on("replaced", (event: unknown) => replacedEvents.push(event))
     const original = FakePeerConnection.prototype.setRemoteDescription
@@ -1686,7 +1700,7 @@ describe("the default device id", () => {
     test("an explicit device id overrides it", async () => {
         g.localStorage = fakeLocalStorage()
         const api = fakeApi()
-        await new SfuManager(api, ROOM, ME, URL, undefined, undefined, "electron-main").join(fakeStream())
+        await new SfuManager(api, ROOM, ME, URL, undefined, "electron-main").join(fakeStream())
         expect(api.sfuCallJoin).toHaveBeenCalledWith(URL, ROOM, expect.any(String), "electron-main", expect.any(String))
         expect(g.localStorage.items.size).toBe(0)
     })
@@ -2106,7 +2120,7 @@ test("a restart names the session of the current join: after a rebuild, the new 
         api.sfuCallJoin
             .mockResolvedValueOnce(session())
             .mockResolvedValueOnce(session({ participantId: "P2" }))
-        const manager = new SfuManager(api, ROOM, ME, URL, undefined, undefined, DEVICE)
+        const manager = new SfuManager(api, ROOM, ME, URL, undefined, DEVICE)
         await manager.join(fakeStream())
         await iceState("disconnected")
         await iceState("failed")
@@ -2154,7 +2168,7 @@ test("a replaced manager sends no restart, and its restart in flight rebuilds no
     fakeTimers()
     try {
         const api = fakeApi()
-        const manager = new SfuManager(api, ROOM, ME, URL, undefined, undefined, DEVICE)
+        const manager = new SfuManager(api, ROOM, ME, URL, undefined, DEVICE)
         await manager.join(fakeStream())
         const pc = currentPc()
         await iceState("disconnected")

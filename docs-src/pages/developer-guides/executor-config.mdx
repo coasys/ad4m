@@ -42,6 +42,7 @@ ignored, and the error names the key by its path, e.g.
 |---|---|---|---|
 | `app_data_path` | string | `~/.ad4m` | `--app-data-path` / `AD4M_APP_DATA_PATH` |
 | `port` | number | `12000` | `--port` / `AD4M_PORT` |
+| `public_origins` | list of origins | none: only this executor's loopback origins as a key statement's audience — and none on a network listener, so key login is refused there | `--public-origin` (repeat it, or separate with `,`) / `AD4M_PUBLIC_ORIGINS` |
 | `hc_admin_port` | number | first free from 2000 | `--hc-admin-port` / `AD4M_HC_ADMIN_PORT` |
 | `hc_app_port` | number | first free from 1337 | `--hc-app-port` / `AD4M_HC_APP_PORT` |
 | `localhost` | bool | `true` | `--localhost` / `AD4M_LOCALHOST` |
@@ -53,6 +54,7 @@ ignored, and the error names the key by its path, e.g.
 | `sfu_udp_port` | number | a free port, new at each start | `--sfu-udp-port` / `AD4M_SFU_UDP_PORT` |
 | `sfu_public_addr` | string (IP) | the STUN probe's address | `--sfu-public-addr` / `AD4M_SFU_PUBLIC_ADDR` |
 | `sfu_stun_server` | string (`host:port`) | no probe | `--sfu-stun-server` / `AD4M_SFU_STUN_SERVER` |
+| `sfu_ice_servers` | list of `{urls, username?, credential?}` | none: callers use public STUN | `--sfu-ice-servers` / `AD4M_SFU_ICE_SERVERS` (a JSON array) |
 | `ai_endpoints` | list of endpoints | none | file only, see below |
 | `ai_models` | list of models | none | file only, see below |
 | `ai_defaults` | object: `llm`, `embedding`, `transcription` → model name | none | file only, see below |
@@ -145,6 +147,30 @@ startup only: after the public IP changes, restart the executor.
   "sfu_stun_server": "stun.l.google.com:19302" }
 ```
 
+**`sfu_ice_servers`** are the STUN and TURN servers callers use, in calls
+through the SFU and in mesh calls. A TURN server is the relay a caller falls
+back to when it cannot send UDP to the other end. `sfu.getConfig` returns the
+list to the members of a neighbourhood, and the SDK takes a call's ICE servers
+from there only: no neighbourhood or app sets them. The list replaces the
+SDK's public STUN, so include a STUN server if callers need one. The executor
+does not use the list for its own media. Put a relay's user name and password
+in `username` and `credential`: a URL that holds them (`turn:user:pass@host`,
+as some relays' quick-starts print) stops the start.
+
+```json
+{ "sfu_ice_servers": [
+    { "urls": ["stun:stun.example.org:3478"] },
+    { "urls": ["turn:turn.example.org:3478", "turns:turn.example.org:5349"],
+      "username": "ad4m", "credential": "relay-password" }
+] }
+```
+
+Every member receives a TURN `username` and `credential`, so use ones made for
+the relay alone. A file that holds them should be readable by the executor's
+user only. `config print` and the log show the `credential` as `"<redacted>"`.
+The flag is visible to other users of the host through `ps`: prefer the file or
+the variable.
+
 **The `ai_*` keys** register AI model servers and models at startup, before
 the AI service loads. The executor runs no model itself: without these keys (or
 models added through the launcher or `ai.addModel`) AI features stay off. They apply by name: an entry that exists is brought to
@@ -198,6 +224,36 @@ the seed's `identityStore`.
   "storeKeys": ["z6Mk…"] } }
 ```
 
+**`public_origins`** lists the origins (`scheme://host[:port]`) clients reach
+this executor at, such as `["https://ad4m.example.org"]`. A key login
+(`user.loginWithKey`, `user.renewSession`) signs the origin the client dialed
+into its statement, and the executor accepts the statement only when that
+origin, normalised (`wss` reads as `https`, `ws` as `http`, the host in lower
+case, a default port left out), is one of these. So a server that passes this
+executor's challenge on to a person's app gets a statement for its own origin,
+which this executor refuses. Without `public_origins` a loopback-only executor
+accepts only its own loopback origins (`http://127.0.0.1:<port>`,
+`http://localhost:<port>`, `http://[::1]:<port>`), and refuses a statement for
+any other origin with 403 `no-public-origin`. The check restricts the signed
+audience, not the caller's location: a remote key holder can sign a loopback
+audience just as easily as any other, so on a listener the network reaches (TLS,
+or `localhost` off) without `public_origins` no origin is accepted at all and
+key login is refused outright — `user.sessionChallenge`, `user.loginWithKey`
+and `user.renewSession` answer 403 `no-audience`, which names the setting.
+Set `public_origins` there to pin key logins to origins the operator names. Once the key is set, only the listed origins count: list a
+loopback origin too if local apps log in with a key. The executor never reads
+the origin from the connection's `Host` or `Origin` header, which a caller
+chooses. A value that is not an origin (a path, a query, no host) stops the
+start with an error that names `public_origins`.
+
+`user.sessionChallenge` counts open challenges by the address the caller
+connects from: at most 100 per address. An IPv6 address counts by its /64
+prefix, so all addresses in one /64 share that budget. The executor does not read forwarding
+headers for this. Behind a reverse proxy every caller connects from the proxy,
+so all of them share the proxy's budget. Callers without connect info share one
+budget too. Rate-limit `user.sessionChallenge` at the proxy. A key session's
+renewal does not draw from this budget: each key session has its own slot.
+
 **`log_config`** sets a level (`error`, `warn`, `info`, `debug`, `trace`)
 per crate over the defaults `rust_executor: info`, `holochain: warn`,
 `wasmer_compiler_cranelift: warn`, `warp::server: info`.
@@ -249,7 +305,7 @@ write, with a reason:
 
 `restart` keys: `mcp_enabled`, `mcp_port`, `log_config`,
 `auto_permit_cap_requests`, `ai_models`, `ai_defaults`, `local_ai_autostart`.
-Every other key is a `machine` key: paths, listeners, ports,
+Every other key is a `machine` key: paths, listeners, ports, `public_origins`,
 `multi_user_config`, `identity`, `log_dir`, `local_ai_dir`, `local_ai_device`,
 and `ai_endpoints` (an endpoint names an environment variable whose value is
 sent to its URL, so only the operator on this machine sets it). A write
@@ -263,7 +319,7 @@ A supervisor (the desktop app, systemd, a host) reads the exit code:
 |---|---|---|
 | 0 | stopped: `runtime.quit`, SIGTERM, SIGINT, or stdin closed with `--watch-stdin true` | nothing |
 | 75 | `runtime.restart` | start the executor again with the same arguments |
-| 78 | the config or a flag is refused (also `--custody-channel` with multi-user mode) | do not retry: it fails the same way |
+| 78 | the config or a flag is refused (also `--custody-channel` with multi-user mode, without a custody credential on the first line of stdin, with `AD4M_CUSTODY_CREDENTIAL` set, or with `--localhost false` and no TLS) | do not retry: it fails the same way |
 | 79 | another executor holds this data folder (`<app_data_path>/executor.lock`) | report it |
 | 80 | the API port does not bind | pick another port and start again |
 | other, or a signal | a crash | restart with a delay |
@@ -281,12 +337,44 @@ A supervisor (the desktop app, systemd, a host) reads the exit code:
   the run before), and a file stops at 50 MiB. `runtime.logTail { lines }`
   (operator, at most 2000) returns its newest lines.
 - **`--custody-channel`**: this executor serves the custody channel
-  (`identity.custodyStatus`) to the admin credential on a loopback listener
-  only. Multi-user mode refuses it: `run` exits 78, and
+  (`identity.custodyStatus`, `identity.inboxSealed`, and `identity.inboxAck`,
+  which with the channel on only the custody service may call) to the custody
+  credential on a loopback listener only. The custody service links this
+  computer with its own X25519 key (`identity.prepareDevice { enc }` or
+  `identity.claimOffer` with `canKeepMaster` and `enc`), so a master key is
+  sealed to that key, and `identity.inboxSealed` hands it the message still
+  sealed: the executor never opens a master key. The custody credential is a second
+  secret, given only to the custody service. It is not an operator: on a
+  network listener it opens no session at all (it is answered as any wrong
+  token), and on a loopback listener it
+  reaches only the identity calls the custody service makes (no
+  `runtime.setConfig`, `agent.lock` or `identity.rekey`: 403
+  `not-a-custody-call`). The supervisor writes it as the
+  **first line of the executor's stdin** (the value, then `\n`; a trailing
+  `\r` is dropped), right after it starts the executor; the executor reads
+  that line before anything else, keeps the value in memory only, and wipes
+  it when it is dropped. Then the supervisor keeps the pipe open and writes
+  nothing more (with `--watch-stdin true` the executor stops when it
+  closes; without it, closing does nothing). Generate a new random credential
+  of at least 32 bytes at each start (a UUID, or 32 random bytes in
+  base64url).
+
+  Not the environment and not a flag: a process's environment is a file
+  others can read (`/proc/<pid>/environ` on Linux; same-user processes on
+  macOS too), so is its command line, and the admin credential, which an
+  app's window may hold, reads host files. `AD4M_CUSTODY_CREDENTIAL` or
+  `AD4M_CUSTODY_CREDENTIAL_FILE` set stops `run` with 78, as does stdin
+  ending before the line, an empty line, a line shorter than 32 bytes, or the
+  admin credential's value;
+  so does `--localhost false` with no TLS, because the custody credential
+  opens a session on a loopback listener only (configure TLS: it keeps a
+  separate cleartext loopback listener).
+  The admin credential gets 403 `no-custody-channel`. Multi-user mode
+  refuses the channel too: `run` exits 78, and
   `user.setMultiUserEnabled(true)` answers 403.
 - **Local only**: `runtime.quit`, `runtime.restart`, `agent.unlock`,
-  `identity.rekey` and `identity.custodyStatus` answer only the operator on a
-  loopback listener.
+  `agent.signSessionStatement` and `identity.rekey`
+  answer only the operator on a loopback listener.
   A caller without the admin credential gets 403 `Admin credential required`;
   the admin credential on a network listener gets 403 `local-only`.
   `runtime.setConfig` from such a caller writes the other keys and lists each
@@ -302,7 +390,11 @@ A supervisor (the desktop app, systemd, a host) reads the exit code:
   no admin credential (`--insecure-no-admin-credential`), a loopback connection without a token
   is the operator, and the WebSocket endpoint does not check `Origin`: a web
   page in a browser on the same machine can reach these methods. Run with an
-  admin credential.
+  admin credential. An operator who logged in with a device key is never on
+  this machine, so these refuse it too. Creating, importing or locking the
+  agent and exporting or importing data (`agent.generate`, `agent.import`,
+  `agent.lock`, `runtime.exportData`, `runtime.importData`) are not local
+  only: a remote operator may move the whole data folder.
 - **`ad4m-executor rekey`**: gives the executor a new main wallet key, so a
   revoked server links again. Run it on the server itself: it calls
   `identity.rekey` on a loopback address with the admin credential from
@@ -313,9 +405,11 @@ A supervisor (the desktop app, systemd, a host) reads the exit code:
 
 ## Secrets
 
-The config file never holds a secret value. An `admin_credential` key or a
-`smtp_config.password` key stops `run` with an error that names the key.
-Secrets come from files or environment variables:
+The config file never holds one of the executor's own secrets. An
+`admin_credential` key or a `smtp_config.password` key stops `run` with an
+error that names the key. The one credential it does hold is a TURN server's,
+in `sfu_ice_servers`, which callers receive (and `runtime.config` returns to
+the operator). The executor's secrets come from files or environment variables:
 
 | Secret | From a file | From a value | In the config file |
 |---|---|---|---|
@@ -325,6 +419,10 @@ Secrets come from files or environment variables:
 
 - Setting both variables of one secret stops `run`. The variables win over
   `smtp_config.password_file`.
+- The custody credential (`--custody-channel`) comes from none of these: only
+  from the first line of stdin (see [Running under a supervisor](#running-under-a-supervisor)).
+  A `custody_credential` key in the config file stops `run`, and so does
+  `AD4M_CUSTODY_CREDENTIAL` or `AD4M_CUSTODY_CREDENTIAL_FILE`.
 - A secret file must not be readable by group or others: mode `0600` or
   `0400`, otherwise `run` stops and names the file and its mode.
 - One trailing newline is removed, so `echo "$SECRET" > file` works.

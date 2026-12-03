@@ -169,12 +169,6 @@ export interface SfuCallEnded {
 
 export type SfuEventCallback = (...args: any[]) => void
 
-/** ICE server configuration for SFU peer connections. */
-export interface SfuIceConfig {
-    /** Used as given, before `sfuConfig.iceServers`. */
-    servers?: RTCIceServer[]
-}
-
 // ── Constants ─────────────────────────────────────────────────────
 
 /** The last answer a connection produced for a server offer. The executor
@@ -428,7 +422,6 @@ export class SfuManager {
         roomId: string,
         agentDid: string,
         neighbourhoodUrl?: string,
-        iceConfig?: SfuIceConfig,
         sfuConfig?: SfuConfig,
         /** This device; unset, `defaultDeviceId()`. Apps outside a browser profile (Electron, tests) pass their own. */
         deviceId?: string,
@@ -448,21 +441,8 @@ export class SfuManager {
             peerConnection: null,
         }
 
-        // Resolution order for ICE servers:
-        //   1. iceConfig.servers — the app's (Session's `iceServers`)
-        //   2. sfuConfig.iceServers
-        //   3. DEFAULT_ICE_SERVERS — public STUN fallback
-        let servers: RTCIceServer[] = []
-        if (iceConfig?.servers && iceConfig.servers.length > 0) {
-            servers = iceConfig.servers
-        } else if (sfuConfig?.iceServers && sfuConfig.iceServers.length > 0) {
-            servers = sfuConfig.iceServers.map((s) => ({
-                urls: s.urls,
-                username: s.username,
-                credential: s.credential,
-            }))
-        }
-        this.iceServers = servers.length > 0 ? servers : DEFAULT_ICE_SERVERS
+        // The executor's ICE servers; public STUN when it has none.
+        this.iceServers = sfuConfig?.iceServers?.length ? sfuConfig.iceServers : DEFAULT_ICE_SERVERS
     }
 
     /**

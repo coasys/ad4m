@@ -40,7 +40,7 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 | `config.rs` | `Ad4mConfig` + global config accessor | — |
 | `config_file.rs` | The `run --config` JSON file shared with the launcher (`launcher-state.json` key names), secret resolution (`AD4M_*_FILE`), and the one mapping to `Ad4mConfig` | `docs-src/pages/developer-guides/executor-config.mdx` |
 | `config_rpc.rs` | The config file as RPC (`runtime.config`, `runtime.setConfig`, handlers in `api/config_ws.rs`): key classes (`restart`, `machine`), atomic 0600 writes, pinned keys, validators (`register_config_key`), `config-changed`. A value is written only when the file still maps to `Ad4mConfig` as the next start maps it (`to_ad4m_config`), else `invalid` | — |
-| `exit.rs` | The run contract a supervisor reads: `ExitReason` (0, 75, 78, 79, 80), `StartRefused`, the graceful stop (`request_shutdown`), `--watch-stdin` (`stop_when_closed`), the data-folder lock (`executor.lock`, taken before the log folder rotates, so a refused start leaves the running executor's log alone and reports to stdout), no core dumps on Linux | — |
+| `exit.rs` | The run contract a supervisor reads: `ExitReason` (0, 75, 78, 79, 80), `StartRefused`, the graceful stop (`request_shutdown`), `--watch-stdin` (`stop_when_closed`, on the process's buffered `Stdin`, after the custody line when `--custody-channel` took one), the data-folder lock (`executor.lock`, taken before the log folder rotates, so a refused start leaves the running executor's log alone and reports to stdout), no core dumps on Linux | — |
 | `log_files.rs` | `--log-dir`: one file per run (`executor-0.log`), five runs kept, 50 MiB cap per file, `tail` for `runtime.logTail` | — |
 | `api/` | axum WS RPC (`/api/v1/ws`), event stream, OpenAI-compatible `/v1` | `src/api/AGENTS.md` |
 | `mcp/` | MCP server + tools (static + SHACL-generated dynamic tools) | `src/mcp/AGENTS.md` |
@@ -52,7 +52,7 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 | `tool_bundles/` | Tool bundles: an app's JS for its agents' tools, one bare `JsRuntime` per bundle with two ops (random bytes, a log line); time limit on load and every call, memory cap on heap and ArrayBuffers. `builtin.rs` compiles in WE's template tools (`template_read` / `template_update` in `mcp/`), downloaded from a WE release by `build.rs` (version and sha256 pinned there) | `src/tool_bundles/AGENTS.md` |
 | `holochain_service/` | Embedded Holochain conductor behind an actor channel; signal fan-in | `src/holochain_service/AGENTS.md` |
 | `agent/` | Agent keys/DID, signing, multi-user (managed agents by DID; a user's email is only the login name), `capabilities/` (auth tokens, capability defs) | — |
-| `identity/` | `did:scid:coasys:1` on the executor: `KelCache` (key logs on `ad4m-hash-chain`'s `SqliteChainStore` in `ad4m_db.sqlite`), the agent-language backend, the operator record and first-link rule, `ClaimService`, the `identity.*` calls (handlers in `api/identity_ws.rs`), the `identity-fork` event | `src/identity/AGENTS.md` |
+| `identity/` | `did:scid:coasys:1` on the executor: `KelCache` (key logs on `ad4m-hash-chain`'s `SqliteChainStore` in `ad4m_db.sqlite`), the agent-language backend, the operator record and first-link rule, `ClaimService`, the `identity.*` calls (handlers in `api/identity_ws.rs`), the device inbox, the private record and the request box, the `identity-fork`, `link-ticket` and `inbox-message` events | `src/identity/AGENTS.md` |
 | `db.rs`, `db/` | All SQLite access (`rusqlite`): `impl Ad4mDb` in `db.rs` plus child modules in `db/`. Executor code reaches it through `db_backend::db_backend()`, never `Ad4mDb` directly. Perspective **links** are not here (they are in `perspectives/sparql_store.rs`); `db` holds handles, diffs, agent data, AI models/tasks, users, billing, notifications. | `src/db/AGENTS.md` |
 | `db_backend.rs` | `DbBackend`: the executor's database, one domain method per `Ad4mDb` method that executor code calls (`ad4m_db_methods!`), plus key-value methods for the shared records. `LocalDb` runs on SQLite; `SharedDb` (`config.db_backend == "shared"`) serves the key-value methods from the platform Worker over HTTP and every domain method from SQLite | `src/db/AGENTS.md` |
 | `metrics.rs` | Resource counters for `GET /metrics` (`api/metrics.rs`): `PerspectiveCounters` on each `PerspectiveInstance` (`metrics` field), `LanguageCallStats` on each `LanguageRuntimeHandle`, `UserCounters` per acting DID, two executor-wide gauges. Hot paths only add to atomics; a client query counts from `query_gate` until its `EvalStop` drops; link writes count in `write_link_diff`, for the caller of the RPC request (`metrics::as_caller` in `HandlerMap::dispatch`); gauges owned elsewhere (subscriptions, owners, store bytes) are read at scrape time | — |
@@ -75,7 +75,10 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 - **The run contract** (`exit.rs`), for a supervisor (the desktop app, systemd, a host). Exit
   codes: 0 stopped (`runtime.quit`, SIGTERM, SIGINT, stdin closed with `--watch-stdin true`),
   75 `runtime.restart`, 78 a refused config (the CLI's resolve, the admin-credential check,
-  `--custody-channel` with multi-user mode), 79 another executor holds
+  `--custody-channel` with multi-user mode, without a custody credential of at least 32 bytes
+  on stdin's first line,
+  or with `AD4M_CUSTODY_CREDENTIAL` set), 79 another
+  executor holds
   `<app_data_path>/executor.lock`, 80 the API port does not bind; any other code is a crash.
   `run` returns a refused start through its handle as a `StartRefused`, and
   `exit_when_api_fails` exits with its code. Readiness: `GET /health` answers once the API
@@ -88,8 +91,14 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   executor without one, on a loopback listener). The method's guard answers first (403 "Admin
   credential required" for a caller without the credential); the admin credential on a
   network listener gets 403 `local-only`. It is on `agent.unlock`,
-  `identity.rekey`, `identity.custodyStatus`, `runtime.quit` and `runtime.restart`, and `runtime.setConfig`
+  `agent.signSessionStatement`, `identity.rekey`, `identity.custodyStatus`,
+  `identity.inboxSealed`, `identity.prepareDevice`, `identity.endPrepared`, `identity.inbox`, `identity.inboxAck`,
+  `identity.acceptJoin`, `identity.cancelJoin`, `runtime.quit` and `runtime.restart`, and `runtime.setConfig`
   refuses its `machine` keys the same way (the guard table in `api/AGENTS.md` marks them).
+  An operator from a key login is never on this machine, so these refuse it too; it calls
+  every other method as the operator, `agent.generate`, `agent.import`, `agent.lock`,
+  `runtime.exportData` and `runtime.importData` included (a remote operator may move the
+  whole data folder).
   An executor on `--localhost false` without TLS has no loopback listener, so these calls
   answer on no listener there.
 - **Prolog is off.** `prolog_service::PROLOG_MODE` is `Disabled`; Prolog query paths return empty.
@@ -137,6 +146,39 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   session watches through `Session::ended()`. Start-up drops expired rows. The app registry of
   executors before grants (`apps_data.json`) is not read: no migration exists. Tests mint with
   `test_utils::granted_token(auth)`; a token signed without a grant is refused.
+- **Key sessions** (`identity/key_login.rs`, `grants::mint_key_grant`): a login signed by a
+  person's device key (`user.sessionChallenge`, `user.loginWithKey`; the statement names the
+  origin it was signed for, accepted only from `public_origins` or, without them on a
+  loopback-only listener, this executor's own loopback origins; a network listener with
+  `public_origins` unset accepts no audience: `src/identity/AGENTS.md`) mints a grant bound to that
+  key (`KeyBinding`: the `did:scid`, the multikey, its key id; columns `scid`, `signing_key`,
+  `key_id`, `head_seq`, `checked_at`) for one hour. Its role (`GrantRole`, column `role`) is
+  `Operator` for the operator record's identity (`Session::open` opens `Principal::Operator`,
+  `OperatorSource::Key`, within the grant) or `Agent` on the local agent that speaks for the
+  identity. Its expiry is atomic: `user.renewSession` moves it and `Session::over` follows it,
+  so open sockets stay open. `Grants::revoke_key` ends a key's grants on the key-log cache's
+  `VerdictChange` and on the 5-minute re-check, which reads the store whatever the cache's
+  age, so a revocation the change missed ends its sessions within 5 minutes (it also ends
+  grants whose key could not be read for an hour). A definitive invalid verdict of the re-check (the
+  store's, or the cache's) goes through `revoke_key` too, so a grant made while the read was
+  pending ends with it; outage grace and the selected-agent check end grants one by one.
+  `checked_at` is the time recorded for the last successful read. Login stamps the admission
+  verdict's `SessionKey::checked_at` (taken before the waits on the chains lock). A live
+  renewal and a periodic re-check record the caller's `now`. A renewal the cache admits keeps
+  the grant's existing `checked_at`. A renewal on the cached log checks the grace again at the commit,
+  after its last wait (the agent's lookup included). The outage fallback of the re-check judges the grace the same way: after the agents' lookups, and in the same step as the end (`Grants::end_if`, under the lock `Grants::renew` publishes under): a renewal that races the end is refused (`NotFound`), never published on an ended grant. A failed clear of a pending write's note queues the op again and starts the retry loop. `user.logout` ends any grant. `user.endAllSessions` from a key session ends that identity's key sessions and needs no capability; ending a managed agent's password logins and approved apps needs `agent/UPDATE`. A grant `agent.generateJwt` mints on an approval a
+  key-bound session made inherits that session's binding as it is at the redemption, delegated (`KeyBinding::delegated`,
+  column `delegated`): `revoke_key` and `revoke_identity` reach it, but it is no key session —
+  `Session::key_binding()`, `user.renewSession`, `end_all_sessions` and the renewal-challenge
+  slot treat it as any other grant. An approval still waiting for its code is no grant yet, so
+  it carries the approving session's binding and grant id (`pending::Approval`): `revoke_key`,
+  `revoke_identity` and `revoke_agent_except` first drop the approvals they would end
+  (`PendingRequests::drop_*`, same selection as the grants, `keep`/`before` on the approval's
+  time), and select and end the grants (in memory) under the lock an approval and a redemption
+  take, so a redemption lands before the selection (its grant is in it) or finds the approver ended. The selection takes
+  expired grants too: a renewal writes its later expiry before it publishes it, so a grant
+  whose old expiry passed is still ended, and the renewal then finds it ended. `generate_capability_token` also refuses an
+  approval whose session's grant no longer holds. An approval from a session with no key binding (the admin credential) carries none and stays. An approval from a key-bound session, a key-login operator included, carries that binding and drops with the grant.
 - **Managed agents' wallet keys** are named by the DID (`KEY_NAME_MAIN` for the main agent):
   `AgentService::create_managed_agent_key` creates one under its DID,
   `AgentService::wallet_key_for_did` finds it (cached). A shared wallet cannot name keys, so there
@@ -190,8 +232,10 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   only while the backup holds exactly those keys. Write the agent file only through
   `AgentService::save` / `try_save`.
 - **Identity** (`identity/`): an agent's device key (the wallet key) may speak
-  for a `did:scid` whose log lists it; the master key and the 12 words never reach the executor
-  (apps hold them through `ad4m-identity-client`). The configured store's logs come through the
+  for a `did:scid` whose log lists it; the 12 words never reach the executor and the master key
+  rests in none (apps hold them through `ad4m-identity-client`; a master key sealed to the
+  desktop app's computer is sealed to its custody service's own key, which the custody service
+  reads still sealed through `identity.inboxSealed`: the executor never opens it). The configured store's logs come through the
   agent language (`Capability::Identity*`, refused on any other language); a DID URL's foreign
   `src` is read by the executor itself (`identity/src_fetch.rs`, public addresses only at
   connect). The configured store's logs are kept after `fold` in `KelCache`; a foreign `src`
@@ -217,7 +261,25 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   `ad4m-executor rekey`) gives the main agent a new wallet key and moves the places that hold
   its DID (`identity/rekey.rs`); tokens signed with the old key stop working. A perspective
   that is not open at the time keeps the retired DID as owner until a later unlock moves it.
-  `identity.custodyStatus` is the custody channel (`identity/custody.rs`).
+  `identity.custodyStatus` and `identity.inboxSealed` are the custody channel
+  (`identity/custody.rs`): only the custody credential (a session with
+  `Principal::Custody`) on a loopback listener opens it, never the admin credential,
+  which an app's window may hold. The custody credential is no operator: off a loopback
+  listener `Session::open` answers it as any wrong token, and it reaches only `custody::CUSTODY_METHODS`. With the
+  channel on, `identity.inboxAck` is the custody service's alone too. The credential arrives as the first line of stdin
+  (`config::read_custody_credential`, read by `ad4m-executor run` before anything else reads
+  stdin; `--watch-stdin` then reads on from the same buffered `Stdin`), never from the
+  environment or a flag: both are files another process, or the admin credential's host file
+  reads, can open (`/proc/<pid>/environ`, `/proc/<pid>/cmdline`). `AD4M_CUSTODY_CREDENTIAL`
+  (or `_FILE`) set refuses the start, exit 78. Do not add another way in. The device inbox (`identity/inbox.rs`): the main agent's joined
+  inbox is read at start, unlock, binding and every 15 minutes; an executor with the custody
+  channel keeps each message, unopened, for `identity.inboxSealed` (the device key's `enc` is
+  the custody service's own key: a claim with `canKeepMaster` carries it, and only the custody
+  credential passes it); every other executor deletes each message unopened. `identity.prepareDevice` (and `ad4m-executor link-code`) shows a device string and
+  claims the ticket a holder pushes to its pre-join inbox (`link-ticket`); `identity.endPrepared`
+  ends that read and cancels its claims here (Cancel on the code screen; the store is not
+  told); the private record
+  and the request box pass through `identity/record.rs`.
 
 - **The SFU media loop has no tick** (`sfu/server.rs`, `SfuServer::event_loop`). A packet,
   a command, a due timer or written media drives only the peers it touches: the loop keeps a

@@ -10,9 +10,11 @@
 //!  AD4M_*_FILE, AD4M_SMTP_PASSWORD ─> ExecutorSecrets ──────┘
 //! ```
 //!
-//! The file holds no secret values, only paths to them: an inline
-//! `admin_credential` or `smtp_config.password` fails the parse, and so does
-//! any other key this module does not know. That check lives in
+//! The file holds no secret of the executor's own, only paths to them: an
+//! inline `admin_credential` or `smtp_config.password` fails the parse, and so
+//! does any other key this module does not know. (A TURN credential in
+//! `sfu_ice_servers` is inline: `sfu.getConfig` hands it to every member who
+//! calls through this executor.) That check lives in
 //! [`ExecutorConfigFile::parse`], not on the types: the launcher reads its
 //! `launcher-state.json` through [`MultiUserSettings`] and [`TlsSettings`]
 //! too, and must keep reading a file a later launcher added keys to.
@@ -26,6 +28,7 @@ use crate::ai_service::endpoints::config::{
 };
 use crate::config::{Ad4mConfig, SmtpConfig, TlsConfig, DEFAULT_PORT};
 use crate::secret::Secret;
+use crate::sfu::IceServer;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
@@ -59,6 +62,11 @@ pub enum ConfigFileError {
         path: PathBuf,
         key: String,
     },
+    /// `sfu_ice_servers` has the wrong shape. serde's message would quote the
+    /// value, which may hold a TURN credential, so this one names only the key.
+    IceServersShape {
+        path: PathBuf,
+    },
     /// A string value that is empty or only whitespace.
     EmptyValue {
         path: PathBuf,
@@ -70,6 +78,14 @@ pub enum ConfigFileError {
     },
     MissingSmtpPassword,
     TlsPortOverflow,
+    /// `variable` would carry the custody credential: refused, it comes only from stdin.
+    CustodyCredentialInEnvironment {
+        variable: &'static str,
+    },
+    /// A `sfu_ice_servers` URL holds a user name or password
+    /// (`turn:user:pass@host`). ICE URLs have no such part (RFC 7064, 7065),
+    /// browsers refuse it, and it would escape redaction.
+    IceServerUrlUserinfo,
 }
 
 impl fmt::Display for ConfigFileError {
@@ -82,6 +98,12 @@ impl fmt::Display for ConfigFileError {
             Self::InlineSecret { path, message } => {
                 write!(f, "invalid config file {}: {}", path.display(), message)
             }
+            Self::IceServersShape { path } => write!(
+                f,
+                "invalid config file {}: `sfu_ice_servers` is {}",
+                path.display(),
+                ICE_SERVERS_SHAPE
+            ),
             Self::SecretFileMode { path, mode } => write!(
                 f,
                 "secret file {} has mode {:04o}; it must not be readable by group or others \
@@ -115,6 +137,14 @@ impl fmt::Display for ConfigFileError {
                 f,
                 "tls_config.tls_port is unset and port + 1 is above 65535; set tls_port"
             ),
+            Self::CustodyCredentialInEnvironment { variable } => f.write_str(
+                &crate::config::custody_credential_in_environment_error(variable),
+            ),
+            Self::IceServerUrlUserinfo => write!(
+                f,
+                "a sfu_ice_servers URL holds a user name or password; \
+                 put them in `username` and `credential`"
+            ),
         }
     }
 }
@@ -135,6 +165,9 @@ impl ConfigFileError {
             Self::UnknownKey { key, .. } => Self::UnknownKey {
                 path: file.to_path_buf(),
                 key,
+            },
+            Self::IceServersShape { .. } => Self::IceServersShape {
+                path: file.to_path_buf(),
             },
             Self::EmptyValue { key, .. } => Self::EmptyValue {
                 path: file.to_path_buf(),
@@ -177,6 +210,29 @@ pub struct MultiUserSettings<Smtp = SmtpSettings> {
     pub enabled: bool,
     pub smtp_config: Option<Smtp>,
     pub tls_config: Option<TlsSettings>,
+}
+
+/// What `sfu_ice_servers` must be, for errors that may not quote its value.
+const ICE_SERVERS_SHAPE: &str = "not a JSON array of {urls, username?, credential?} objects";
+
+/// The JSON array `--sfu-ice-servers` / `AD4M_SFU_ICE_SERVERS` takes: the
+/// file's `sfu_ice_servers`, with the file's refusal of unknown keys and blank
+/// strings. No error quotes a value, which may be a credential.
+pub fn parse_ice_servers(json: &str) -> Result<Vec<IceServer>, String> {
+    let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    if let Some(key) = first_blank_string(&value, "") {
+        return Err(format!("`{key}` is empty or only whitespace"));
+    }
+    let mut unknown = None;
+    let servers = serde_ignored::deserialize(value, |path| {
+        unknown.get_or_insert_with(|| key_path(&path));
+    })
+    // serde's own message quotes the value it refused.
+    .map_err(|_| ICE_SERVERS_SHAPE.to_string())?;
+    match unknown {
+        Some(key) => Err(format!("unknown key `{key}`")),
+        None => Ok(servers),
+    }
 }
 
 /// The config file. Every key is optional; an unset key keeps the
@@ -226,6 +282,10 @@ pub struct ExecutorConfigFile {
     /// address. Unset: no probe.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sfu_stun_server: Option<String>,
+    /// ICE servers (STUN and TURN) callers get from `sfu.getConfig`, for mesh
+    /// and SFU calls. Unset: none, and the SDK uses public STUN.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sfu_ice_servers: Option<Vec<IceServer>>,
     /// `identity.storeUrl` and `identity.storeKeys`: the identity store the agent language
     /// reaches and the keys its heads must be signed by.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -233,6 +293,15 @@ pub struct ExecutorConfigFile {
     /// The folder of the executor's own rotated log files. Unset: stdout.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_dir: Option<String>,
+    /// The origins clients reach this executor at (`scheme://host[:port]`, e.g.
+    /// `https://ad4m.example.org`). A key login or a session renewal is accepted only when its
+    /// signed statement's `audience` is one of them. Unset on a loopback-only listener: this
+    /// executor's own loopback origins (`http://127.0.0.1:<port>`, `http://localhost:<port>`,
+    /// `http://[::1]:<port>`). That restricts the origin the statement names, not where the
+    /// caller is. Unset on a network listener (TLS, or `localhost` off): no accepted audience,
+    /// so key login is refused until this is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_origins: Option<Vec<String>>,
     /// AI endpoints registered at startup, by name. A key comes from the
     /// environment variable an entry's `api_key_env` names.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -291,6 +360,16 @@ pub(crate) const INLINE_SECRETS: &[(&str, &str)] = &[
         "smtp_config.password is not allowed in the config file; put the password in a \
          file and set smtp_config.password_file or AD4M_SMTP_PASSWORD_FILE",
     ),
+    (
+        "/custody_credential",
+        "custody_credential is not allowed in the config file; with --custody-channel the \
+         custody service writes it as the first line of the executor's stdin",
+    ),
+    (
+        "/custodyCredential",
+        "custody_credential is not allowed in the config file; with --custody-channel the \
+         custody service writes it as the first line of the executor's stdin",
+    ),
 ];
 
 /// The secret values, resolved outside the config file. `Debug` shows only
@@ -329,7 +408,9 @@ impl ExecutorSecrets {
     /// | SMTP password | `AD4M_SMTP_PASSWORD` | `AD4M_SMTP_PASSWORD_FILE` | `smtp_config.password_file` |
     /// | unlock passphrase | | `AD4M_UNLOCK_PASSPHRASE_FILE` | |
     ///
-    /// Setting both variables of one secret is an error.
+    /// Setting both variables of one secret is an error. The custody credential is not here: it
+    /// comes only from stdin ([`crate::config::read_custody_credential`]), and
+    /// `AD4M_CUSTODY_CREDENTIAL` or `AD4M_CUSTODY_CREDENTIAL_FILE` set is an error.
     pub fn from_env(
         env: impl Fn(&str) -> Option<String>,
         file: &ExecutorConfigFile,
@@ -339,6 +420,12 @@ impl ExecutorSecrets {
             .as_ref()
             .and_then(|m| m.smtp_config.as_ref())
             .and_then(|s| s.password_file.as_deref());
+        if let Some(variable) = crate::config::CUSTODY_CREDENTIAL_VARIABLES
+            .into_iter()
+            .find(|variable| env(variable).is_some())
+        {
+            return Err(ConfigFileError::CustodyCredentialInEnvironment { variable });
+        }
         Ok(ExecutorSecrets {
             admin_credential: secret_from_env(
                 &env,
@@ -380,6 +467,17 @@ fn secret_from_env(
             .map(|path| read_secret_file(Path::new(path)))
             .transpose(),
     }
+}
+
+/// `std::env::var` as the lookup [`ExecutorSecrets::from_env`] takes, with one difference: a
+/// custody credential variable ([`crate::config::CUSTODY_CREDENTIAL_VARIABLES`]) set to a
+/// non-Unicode value reads as set (lossy), not as unset, so the start still refuses it. The
+/// value of those variables is never used.
+pub fn process_env(name: &str) -> Option<String> {
+    if crate::config::CUSTODY_CREDENTIAL_VARIABLES.contains(&name) {
+        return std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
+    }
+    std::env::var(name).ok()
 }
 
 /// Reads a secret from `path`, which must not be readable by group or
@@ -486,11 +584,20 @@ impl ExecutorConfigFile {
             });
         }
         let blank = first_blank_string(&json, "");
+        // serde's shape error quotes the value; for ICE servers that may be a credential.
+        let ice_servers_misshaped = json
+            .get("sfu_ice_servers")
+            .is_some_and(|servers| Option::<Vec<IceServer>>::deserialize(servers).is_err());
         let mut unknown = None;
         let file = serde_ignored::deserialize(json, |path| {
             unknown.get_or_insert_with(|| key_path(&path));
         })
-        .map_err(unlocated)?;
+        .map_err(|error| match ice_servers_misshaped {
+            true => ConfigFileError::IceServersShape {
+                path: PathBuf::new(),
+            },
+            false => unlocated(error),
+        })?;
         if let Some(key) = unknown {
             return Err(ConfigFileError::UnknownKey {
                 path: PathBuf::new(),
@@ -510,6 +617,15 @@ impl ExecutorConfigFile {
     /// file does not set stays unset, and `run` gives it its default (see
     /// [`Ad4mConfig::prepare`]); the TLS port defaults to `port + 1`.
     pub fn to_ad4m_config(&self, secrets: &ExecutorSecrets) -> Result<Ad4mConfig, ConfigFileError> {
+        if self
+            .sfu_ice_servers
+            .iter()
+            .flatten()
+            .flat_map(|server| &server.urls)
+            .any(|url| url.contains('@'))
+        {
+            return Err(ConfigFileError::IceServerUrlUserinfo);
+        }
         let multi_user = self.multi_user_config.as_ref();
 
         let tls = match multi_user.and_then(|m| m.tls_config.as_ref()) {
@@ -568,10 +684,12 @@ impl ExecutorConfigFile {
             sfu_udp_port: self.sfu_udp_port,
             sfu_public_addr: self.sfu_public_addr.clone(),
             sfu_stun_server: self.sfu_stun_server.clone(),
+            sfu_ice_servers: self.sfu_ice_servers.clone(),
             identity_store_url: self.identity.as_ref().and_then(|i| i.store_url.clone()),
             identity_store_keys: self.identity.as_ref().and_then(|i| i.store_keys.clone()),
             identity_allow_private_src: self.identity.as_ref().and_then(|i| i.allow_private_src),
             log_dir: self.log_dir.clone(),
+            public_origins: self.public_origins.clone(),
             ai_settings: (self.ai_endpoints.is_some()
                 || self.ai_models.is_some()
                 || self.ai_defaults.is_some())
@@ -635,6 +753,22 @@ mod tests {
         assert_eq!(unset.identity_allow_private_src, None);
     }
 
+    /// `public_origins` reaches the executor's config.
+    #[test]
+    fn public_origins_reach_the_executor_config() {
+        let file = parse(r#"{"public_origins": ["https://ad4m.example.org"]}"#).unwrap();
+        let config = file.to_ad4m_config(&ExecutorSecrets::default()).unwrap();
+        assert_eq!(
+            config.public_origins,
+            Some(vec!["https://ad4m.example.org".to_string()])
+        );
+        let unset = parse("{}")
+            .unwrap()
+            .to_ad4m_config(&ExecutorSecrets::default())
+            .unwrap();
+        assert_eq!(unset.public_origins, None);
+    }
+
     /// The SFU keys an operator behind NAT sets reach the executor's config.
     #[test]
     fn sfu_keys_reach_the_executor_config() {
@@ -658,6 +792,85 @@ mod tests {
             .unwrap();
         assert_eq!(unset.sfu_udp_port, None);
         assert_eq!(unset.sfu_public_addr, None);
+    }
+
+    /// `sfu_ice_servers` reaches the executor's config; a misspelt key inside a
+    /// server entry is refused like any other, and so is a blank value.
+    #[test]
+    fn sfu_ice_servers_reach_the_executor_config() {
+        let file = parse(
+            r#"{"sfu_ice_servers": [
+                {"urls": ["stun:stun.example.org:3478"]},
+                {"urls": ["turn:turn.example.org:3478", "turns:turn.example.org:5349"],
+                 "username": "caller", "credential": "turn-secret"}]}"#,
+        )
+        .unwrap();
+        let config = file.to_ad4m_config(&ExecutorSecrets::default()).unwrap();
+        assert_eq!(
+            config.sfu_ice_servers,
+            Some(vec![
+                IceServer {
+                    urls: vec!["stun:stun.example.org:3478".into()],
+                    username: None,
+                    credential: None,
+                },
+                IceServer {
+                    urls: vec![
+                        "turn:turn.example.org:3478".into(),
+                        "turns:turn.example.org:5349".into(),
+                    ],
+                    username: Some("caller".into()),
+                    credential: Some("turn-secret".into()),
+                },
+            ])
+        );
+        assert_eq!(
+            parse("{}")
+                .unwrap()
+                .to_ad4m_config(&ExecutorSecrets::default())
+                .unwrap()
+                .sfu_ice_servers,
+            None
+        );
+
+        let misspelt = parse(r#"{"sfu_ice_servers": [{"urls": ["turn:t"], "credentail": "c"}]}"#);
+        assert!(
+            matches!(misspelt, Err(ConfigFileError::UnknownKey { ref key, .. }) if key.contains("credentail")),
+            "{misspelt:?}"
+        );
+        let blank = parse(r#"{"sfu_ice_servers": [{"urls": [" "]}]}"#);
+        assert!(
+            matches!(blank, Err(ConfigFileError::EmptyValue { .. })),
+            "{blank:?}"
+        );
+
+        // The array quoted by mistake: the error names the key, never the credential.
+        let quoted = parse(
+            r#"{"sfu_ice_servers": "[{\"urls\":[\"turn:t\"],\"credential\":\"turn-secret\"}]"}"#,
+        )
+        .unwrap_err()
+        .at(Path::new("/etc/ad4m.json"));
+        assert!(
+            matches!(quoted, ConfigFileError::IceServersShape { .. }),
+            "{quoted:?}"
+        );
+        let shown = format!("{quoted} {quoted:?}");
+        assert!(shown.contains("sfu_ice_servers"), "{shown}");
+        assert!(!shown.contains("turn-secret"), "{shown}");
+
+        // A relay quick-start's `turn:user:pass@host` URL: refused, the password never shown.
+        let userinfo = parse(
+            r#"{"sfu_ice_servers": [{"urls": ["turn:caller:turn-secret@turn.example.org:3478"]}]}"#,
+        )
+        .unwrap()
+        .to_ad4m_config(&ExecutorSecrets::default())
+        .unwrap_err();
+        assert!(
+            matches!(userinfo, ConfigFileError::IceServerUrlUserinfo),
+            "{userinfo:?}"
+        );
+        let shown = format!("{userinfo} {userinfo:?}");
+        assert!(!shown.contains("turn-secret"), "{shown}");
     }
 
     /// The AI keys reach the executor config; a key itself has no place in the file.
@@ -905,6 +1118,44 @@ mod tests {
         assert!(err.contains("admin_credential is not allowed"), "{err}");
     }
 
+    /// The custody credential is no config key: it comes only from stdin. A pasted one stops
+    /// the start with the reason, and `runtime.config` leaves it out of its echo.
+    #[test]
+    fn an_inline_custody_credential_is_rejected_and_never_echoed() {
+        let err = parse(r#"{"custody_credential": "pasted-custody"}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("custody_credential is not allowed"), "{err}");
+        assert!(err.contains("stdin"), "{err}");
+        assert!(!err.contains("pasted-custody"), "{err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.json");
+        std::fs::write(
+            &file,
+            r#"{"port": 4000, "custody_credential": "pasted-custody"}"#,
+        )
+        .unwrap();
+        let echoed = crate::config_rpc::runtime_config(Some(&file), &[]).unwrap();
+        assert!(!echoed.values.contains_key("custody_credential"));
+        assert_eq!(echoed.values["port"], 4000);
+
+        // The spelling of the executor's own JSON config is refused and left out as well.
+        let err = parse(r#"{"custodyCredential": "pasted-custody"}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("custody_credential is not allowed"), "{err}");
+        assert!(!err.contains("pasted-custody"), "{err}");
+        std::fs::write(
+            &file,
+            r#"{"port": 4000, "custodyCredential": "pasted-custody"}"#,
+        )
+        .unwrap();
+        let echoed = crate::config_rpc::runtime_config(Some(&file), &[]).unwrap();
+        assert!(!echoed.values.contains_key("custodyCredential"));
+        assert_eq!(echoed.values["port"], 4000);
+    }
+
     #[test]
     fn an_unknown_key_is_rejected() {
         let err = parse(r#"{"mcp_prot": 3003}"#).unwrap_err().to_string();
@@ -1075,6 +1326,33 @@ mod tests {
         assert_eq!(secrets.smtp_password.as_deref(), Some("config-pw"));
         assert!(secrets.admin_credential.is_none());
         assert_eq!(secrets.unlock_passphrase, None);
+
+        // The custody credential never comes from the environment: either variable set is an
+        // error that names it, and never echoes the value.
+        for variable in crate::config::CUSTODY_CREDENTIAL_VARIABLES {
+            let error =
+                ExecutorSecrets::from_env(env_of(vec![(variable, "custody".to_string())]), &file)
+                    .expect_err("the custody credential in the environment is refused");
+            let message = error.to_string();
+            assert!(message.contains(variable), "{message}");
+            assert!(message.contains("first line of stdin"), "{message}");
+            assert!(!message.contains("\"custody\""), "{message}");
+        }
+
+        // A non-Unicode value is still a set variable.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            for variable in crate::config::CUSTODY_CREDENTIAL_VARIABLES {
+                std::env::set_var(variable, std::ffi::OsStr::from_bytes(b"cus\xFFtody"));
+                let error = ExecutorSecrets::from_env(process_env, &file);
+                std::env::remove_var(variable);
+                let message = error
+                    .expect_err("a non-Unicode custody variable is refused")
+                    .to_string();
+                assert!(message.contains(variable), "{message}");
+            }
+        }
 
         let path = |p: &PathBuf| p.to_string_lossy().into_owned();
         let secrets = ExecutorSecrets::from_env(
