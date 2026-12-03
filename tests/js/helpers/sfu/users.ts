@@ -247,7 +247,13 @@ export function clusterJoinNode(
   if (!entry) {
     throw new Error(`${session.label}: no cluster auth for node ${nodeKey}`);
   }
-  return { client: entry.client, token: entry.token, port: node.port, nodeDid: node.did };
+  return {
+    client: entry.client,
+    token: entry.token,
+    port: node.port,
+    host: entry.client.config.host,
+    nodeDid: node.did,
+  };
 }
 
 /**

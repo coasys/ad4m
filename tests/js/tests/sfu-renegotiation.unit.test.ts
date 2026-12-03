@@ -27,9 +27,16 @@ class FakeNode {
   /** Resolves with the params of the first `sfu.callAnswerServerOffer`. */
   readonly answered: Promise<Record<string, unknown>>;
   private resolveAnswered!: (params: Record<string, unknown>) => void;
+  /**
+   * Resolves when a watcher answers the ping sent after its offer. Client and
+   * server share one process, so by then the client has handled the offer frame.
+   */
+  readonly offerDelivered: Promise<void>;
+  private resolveOfferDelivered!: () => void;
 
   constructor(readonly nodeDid: string, private readonly onJoin: JoinBehaviour) {
     this.answered = new Promise((resolve) => (this.resolveAnswered = resolve));
+    this.offerDelivered = new Promise((resolve) => (this.resolveOfferDelivered = resolve));
     this.server.on("connection", (socket: WebSocket) => {
       socket.on("message", (data: WebSocket.Data) => this.handle(socket, JSON.parse(data.toString())));
       socket.on("close", () => this.watching.delete(socket));
@@ -54,6 +61,8 @@ class FakeNode {
           offerId: `offer-${this.nodeDid}`,
           sdpOffer: JSON.stringify({ type: "offer", sdp: "server-offer" }),
         }));
+        watcher.once("pong", () => this.resolveOfferDelivered());
+        watcher.ping();
       }
       if (this.onJoin === "admit") {
         reply({
@@ -92,8 +101,8 @@ class FakeNode {
   }
 }
 
-/** Records the order of the SDP steps. */
-function recordingPeer(): { peer: RenegotiationPeer; steps: string[] } {
+/** Records the order of the SDP steps. `acceptAnswer` waits for `gate`. */
+function recordingPeer(gate: Promise<void> = Promise.resolve()): { peer: RenegotiationPeer; steps: string[] } {
   const steps: string[] = [];
   return {
     steps,
@@ -104,8 +113,7 @@ function recordingPeer(): { peer: RenegotiationPeer; steps: string[] } {
         return { type: "offer", sdp: "client-offer" };
       },
       async acceptAnswer(answer) {
-        // Long enough for an offer that is not held to overtake the answer.
-        await new Promise((r) => setTimeout(r, 50));
+        await gate;
         steps.push(`acceptAnswer:${answer.sdp}`);
       },
       async createAnswer(offer) {
@@ -131,9 +139,15 @@ describe("SFU: join with the renegotiation wire attached first", function () {
 
   it("answers the offer published during the join, after the join answer", async () => {
     const server = fakeNode("did:a", "admit");
-    const { peer, steps } = recordingPeer();
+    let openGate!: () => void;
+    const { peer, steps } = recordingPeer(new Promise((r) => (openGate = r)));
 
-    const joined = await joinWithRenegotiation({ peer, node: await server.join(), ...ROOM });
+    const joining = joinWithRenegotiation({ peer, node: await server.join(), ...ROOM });
+    await server.offerDelivered;
+    // The offer reached the wire while the join answer is still being applied.
+    expect(steps).to.deep.equal(["createOffer"]);
+    openGate();
+    const joined = await joining;
     const answer = await server.answered;
     await joined.wire.detach();
 
