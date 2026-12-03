@@ -384,9 +384,10 @@ describe("Link scale: the server link language over a growing room", function ()
         // A small language call, again and again, until Bob holds every link: its time is the
         // whole call (RPC, the language's queue behind the render, GET /peers). Each is a GET
         // /peers on Bob's token, so they start SMALL_CALL_SPACING_MS apart: back to back they use
-        // up the server's per-token limit and Bob's own key fetch gets a 429. Not awaited: a call
-        // that never answers must not hold up the teardown.
-        void (async () => {
+        // up the server's per-token limit and Bob's own key fetch gets a 429. Awaited, with a time
+        // bound, once Bob holds every link: the call still in flight then started during the render
+        // and is the one most likely to wait behind it.
+        const calls = (async () => {
           while (!stopCalls) {
             const t0 = now();
             try {
@@ -410,6 +411,13 @@ describe("Link scale: the server link language over a growing room", function ()
           await pollUntil(() => smallCalls.length > 0, { timeoutMs, intervalMs: 100, label: "Bob's language answers a small call" }).catch((err) => {
             throw new Error(`${err.message}; last error: ${lastCallError}`);
           });
+          stopCalls = true;
+          await Promise.race([
+            calls,
+            sleep(timeoutMs).then(() => {
+              throw new Error(`the small call in flight when Bob held every link did not answer in ${timeoutMs} ms`);
+            }),
+          ]);
         } finally {
           stopCalls = true;
         }
