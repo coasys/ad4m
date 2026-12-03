@@ -116,6 +116,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Holder** (`ad4m-identity-client`): An app that keeps the master key of a person identity and signs with it. Example: "The holder compares the match code and adds the device key." [Person identity](agents/identity/person-identity/README.md)
 
+**Holder fact** (`HolderFact`, `identity.signHolderFact`): A device's own signed word, in its entry of the private record, on whether it keeps the master key of the person identity, with a counter that rises with each new one. Example: "The rotation sends the new key only where the holder fact says the device kept one." [Private record](agents/identity/person-identity/store-data/private-record.md)
+
 **Holder mark** (`hold_mark`): The write of a device's `holdsMaster` in the private record from what its vault and custody note say. Example: "The holder mark names the vault id of the copy." [Copies](agents/identity/person-identity/master-key/copies.md)
 
 **Holochain service** (`HolochainService`, `HolochainServiceInterface`): The executor service that runs the embedded Holochain conductor behind one actor channel. Example: "Languages call Holochain through the Holochain service." [Holochain service](agents/executor/services/holochain.md)
@@ -238,7 +240,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Publishing (a neighbourhood)** (`neighbourhood.publish`, `neighbourhood_publish_from_perspective_with_context`): Storing a neighbourhood expression for a perspective and recording its URL on that perspective. The perspective is then a neighbourhood. Example: "`neighbourhood.publish` turns Alice's perspective into a neighbourhood." [Publishing and joining](perspectives/neighbourhoods/publishing-and-joining.md)
 
-**Record receipt** (`RecordReceipt`): The identity store's signed statement that it accepted one version of a private record at a seq of the key log and at a store time. Example: "The reader checks the record receipt before it opens the record." [Private record](agents/identity/person-identity/store-data/private-record.md)
+**Record receipt** (`RecordReceipt`): The identity store's signed statement that it accepted one version of a private record at a seq of the key log (with the hash of the event there) and at a store time. Example: "The reader checks the record receipt before it opens the record." [Private record](agents/identity/person-identity/store-data/private-record.md)
 
 **Recovery key** (`words::recovery_secret`, `RecoveryAttestation`): The X25519 key that derives from the 12 words and opens a private record that is sealed to it. It counts only with an attestation by the current master key. Example: "The restoring app opens the private record with the recovery key." [Private record](agents/identity/person-identity/store-data/private-record.md)
 
@@ -298,7 +300,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **User token** (`generate_user_jwt`): A JWT that the executor issues at a password or email-code login, with the DID of a managed agent as its `sub`. Its grant holds the default user capabilities. Example: "`user.login` returns the user token." [Managed agents](agents/executor/managed-agents.md) — not: user JWT, login JWT
 
-**Vault** (`Vault`): The place where a holder keeps its master keys, its retry list of master-key sends, the highest private record version that it read and the highest log head at which it used a master key. For each person identity it keeps at most one kept key and one staged key, a vault id and custody notes. Example: "The device stores the master key in its vault." [Master key](agents/identity/person-identity/master-key/README.md)
+**Vault** (`Vault`): The place where a holder keeps its master keys, its retry list of master-key sends, the highest private record version that it read, the seq and event hash of the highest log head at which it used a master key and a master-signed event that no log showed yet. For each person identity it keeps at most one kept key and one staged key, a vault id and custody notes. Example: "The device stores the master key in its vault." [Master key](agents/identity/person-identity/master-key/README.md)
 
 **Vault id** (`VaultId`, `Vault::vault_id`): The random value that names one physical vault for one person identity. A private record entry that holds the master key names it, so copies are counted by vault. Example: "Two apps on one vault have the same vault id." [Copies](agents/identity/person-identity/master-key/copies.md)
 

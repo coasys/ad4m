@@ -49,6 +49,8 @@ pub mod secret;
 pub mod store;
 pub mod vault;
 
+/// A key log's seq and the event hash there: what [`Vault::head_used`] answers.
+pub use ad4m_hash_chain::Head;
 pub use ad4m_identity_core::record::VaultId;
 pub use enc::{EncKey, EncOpenError, SealedInboxMessage, SoftEncKey, WithEncKey};
 pub use executor::{ExecutorRpc, KeyCalls, RpcError, ViaExecutor};
@@ -205,9 +207,21 @@ pub enum ClientError {
     #[error("the record waits for the master to re-attest the recovery key")]
     RecoveryNeedsReattest,
     /// The executor served a log whose head is `served`, under the head `used` this vault used
-    /// the master key at: an older log, refused before the master key signs or seals anything.
+    /// the master key at, or under the seq of an event the master key signed that no log showed
+    /// yet: an older log, refused before the master key signs or seals anything.
     #[error("the executor served the log up to seq {served}, under seq {used} the master key was used at")]
     ServedLog { served: u64, used: u64 },
+    /// The executor served a log that reaches `seq` with another event there than the head this
+    /// vault used the master key at, or than an event the master key signed that no log showed
+    /// yet: another branch of the log, or one where another event took that seq first, refused
+    /// as [`ClientError::ServedLog`] is.
+    #[error("the executor served another event at seq {seq} than the one the master key was used at or signed")]
+    ForkedLog { seq: u64 },
+    /// The answer to a record write does not prove it: it names another version, or its
+    /// receipt does not hold for the envelope written. The store may hold the write; the
+    /// client raises no mark from the answer.
+    #[error("the answer to the record write does not prove it: {0}")]
+    WriteReceipt(ad4m_identity_core::record::RecordError),
     /// The record's version moved under every write tried.
     #[error("the private record kept changing; try again")]
     RecordBusy,

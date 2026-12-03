@@ -8,12 +8,17 @@
 //! and the record is decrypted here. A write
 //! ([`write`]) reads the newest version, applies its [`Change`]s ([`merge`]), seals the result
 //! as the next version to every reader of the log at its head, and writes it
-//! (`identity.recordPut`), where the executor's device key signs the envelope. When another
+//! (`identity.recordPut`), where the executor's device key signs the envelope. The answer
+//! must prove the write ([`proven`]): it names the version written, and with its `sig` on the
+//! envelope the store's receipt holds as a read checks it ([`verify_receipt`]), against the
+//! log read again when the receipt's seq is past the one sealed to. Any other answer is
+//! [`ClientError::WriteReceipt`] (the store may hold the write). When another
 //! writer got there first (the store answers a stale version) or the log's readers changed
 //! under the write, it reads and merges again.
 //!
-//! **A refused writer.** The newest version no longer opens when its writer is refused (a
-//! revoke with a `since` at or before the store's receipt time). [`read`] refuses it. [`write`]
+//! **A distrusted writer.** The newest version no longer opens when a revoke of its writer
+//! names a `since` at or before the store's receipt time (K17,
+//! [`RecordError::Distrusted`]; any other refusal stays an error). [`read`] refuses it. [`write`]
 //! still writes over it, or no later write would pass: the store keeps only the newest version
 //! and this client keeps no content, so the next version is built on an empty record that lists
 //! this device alone, with a generic entry ([`generic_entry`]) and the recovery key that counts.
@@ -26,16 +31,27 @@
 //! store key the client trusts for signed heads signed over this identity, version and
 //! envelope, so the envelope's writer is checked at the seq the store accepted it — a record
 //! whose writer was revoked after writing still opens, unless the revoke's `since` is at or
-//! before the receipt's time (K17) — and the recovery key's attestation against the log. The recovery key that counts is [`recovery_of`]. A device write copies that
-//! recovery key and its attestation unchanged: only a master-signed write installs, replaces or
-//! drops it. When the stored pair's attestation is stale — by a master a rotation replaced — a
-//! device write is refused [`ClientError::RecoveryNeedsReattest`] rather than seal the record
-//! without the recovery key (the store takes the stale pair as none, and the words could not
-//! open it any more); a device holding the new master re-attests it with a master-signed write
-//! ([`Reader::Master`]), as a rotation's rewrite does ([`Reader::Recovery`]). A store can
-//! serve back an older version with a receipt that still verifies, so this client keeps each
-//! identity's highest version read in the vault ([`Vault::record_seen`]) and passes it to
-//! every open ([`decrypt_record`], [`open_record`]), which refuses a lower one.
+//! before the receipt's time (K17) — and the recovery key's attestation against the log. The
+//! recovery key that counts is [`recovery_of`]. A device write copies that recovery key and its
+//! attestation unchanged: only a master-signed write installs, replaces or drops it. When the
+//! stored pair's attestation is stale — by a master a rotation replaced — a device write is
+//! refused [`ClientError::RecoveryNeedsReattest`] rather than seal the record without the
+//! recovery key (the store takes the stale pair as none, and the words could not open it any
+//! more); a device holding the new master re-attests it with a master-signed write
+//! ([`Reader::Master`]), as a rotation's rewrite does ([`Reader::Recovery`]).
+//!
+//! **The marks.** A store can serve back an older version with a receipt that still verifies,
+//! and it picks the seq it signs; a writer can put a device's older holder fact back. So the
+//! vault keeps each identity's [`Seen`] ([`Vault::record_seen`]): the highest version, receipt
+//! seq, attestation `n` and holder fact `n` per device accepted. Every read refuses a record
+//! older than them ([`Seen::check`], [`Seen::check_facts`]): a lower version is
+//! [`ClientError::ServedRecordVersion`]; a [`RecordError::Backdated`],
+//! [`RecordError::StaleAttestation`] or [`RecordError::StaleHolderFact`] record is
+//! [`ClientError::Record`], like any record that does not hold, and a [`write`] does not go over
+//! it, also when its writer is distrusted (a distrusted writer's facts are not read, so only the
+//! envelope's marks count there). The marks rise to a record's version, receipt seq,
+//! attestation `n` ([`Seen::of`]) and holder facts ([`Seen::of_facts`]) when it opens, and to a
+//! write's once its answer proves it.
 //!
 //! A restore reads and writes the record before its device can: as [`Reader::Recovery`], the
 //! words' recovery key opens the record's `"recovery"` entry, and the current master key signs
@@ -44,16 +60,18 @@
 //! re-attests the recovery key with the new master.
 
 use ad4m_identity_core::record::{
-    attest_recovery_key, decrypt_record, open_record, recovery_of, seal_record, seal_unsigned,
-    verify_receipt, DeviceEntry, DeviceKind, HoldsMaster, PendingRevocation, PrivateRecord,
-    RecordError, RecordReceipt, Recovery, SealedRecord, VaultId, RECOVERY_ENTRY,
+    attest_recovery_key, decrypt_record, next_fact_n, open_record, own_fact, recovery_of,
+    seal_record, seal_unsigned, verify_receipt, DeviceEntry, DeviceKind, HoldsMaster,
+    PendingRevocation, PrivateRecord, RecordError, RecordReceipt, Recovery, SealedRecord, Seen,
+    VaultId, RECOVERY_ENTRY,
 };
 use ad4m_identity_core::{KelChain, KeyId, Multikey, X25519Secret};
 use ad4m_ldk::identity::SignedRequest;
 
-use crate::executor::{ExecutorRpc, RpcError, ViaExecutor};
+use crate::executor::{ExecutorRpc, RecordStored, RpcError, ViaExecutor};
 use crate::request::{
-    body_bytes, chain_of, check_used, master_at_head, master_request, store_of, MasterPosition,
+    body_bytes, chain_of, check_used, master_at_head, master_log_of, master_request, store_of,
+    MasterPosition,
 };
 use crate::vault::{MasterSigner, Vault};
 use crate::{ClientError, Clock, Random, RandomRng};
@@ -91,7 +109,9 @@ pub(crate) const MAX_WRITES: usize = 4;
 /// writers' changes to different entries both stay.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
-    /// A device the holder linked: its whole entry, replacing an older one.
+    /// A device the holder linked: its whole entry, replacing an older one. Only the device
+    /// signs its holder fact, so the older entry's stays when the new one brings none, or one
+    /// with a lower `n`.
     Device { key_id: KeyId, entry: DeviceEntry },
     /// A new name for a listed device.
     Rename { key_id: KeyId, name: String },
@@ -121,6 +141,12 @@ pub enum Change {
     /// by the device when it took it), which stands. So a hand-over's write, built on whatever
     /// version is newest, never puts `"offered"` over a take that landed first.
     Offered { key_id: KeyId, index: u32 },
+    /// The executor's device says, about its own listed entry, that its vault keeps master
+    /// `kept` (`None`: none). Its device key signs the fact in the write, on the version the
+    /// write builds on ([`crate::ViaExecutor::sign_holder_fact`]), with an `n` above the entry's
+    /// fact and above the vault's mark for this device. A caller that is not the custody
+    /// service gets no fact, and the entry keeps what it had.
+    HolderFact { kept: Option<u32> },
     /// A revocation no reachable master key could sign yet; one per key.
     PendingRevocation(PendingRevocation),
 }
@@ -146,10 +172,10 @@ enum Newest {
     /// Nothing written yet.
     Missing,
     Opened(Opened),
-    /// Its writer `writer` is refused, so nothing in it is used: only its version, which the
-    /// next write follows, and the recovery key that counts, which that write must keep.
-    /// `stale`: it names a recovery key that does not count.
-    Refused {
+    /// A revoke's `since` covers the write of its writer `writer` (K17), so nothing in it is
+    /// used: only its version, which the next write follows, and the recovery key that counts,
+    /// which that write must keep. `stale`: it names a recovery key that does not count.
+    Distrusted {
         writer: KeyId,
         version: u64,
         recovery: Option<Recovery>,
@@ -158,12 +184,12 @@ enum Newest {
 }
 
 impl Newest {
-    /// The record a read answers: a refused writer's is [`RecordError::Signer`].
+    /// The record a read answers: a distrusted writer's is [`RecordError::Distrusted`].
     fn readable(self) -> Result<Option<Opened>, ClientError> {
         match self {
             Newest::Missing => Ok(None),
             Newest::Opened(opened) => Ok(Some(opened)),
-            Newest::Refused { writer, .. } => Err(RecordError::Signer(writer).into()),
+            Newest::Distrusted { writer, .. } => Err(RecordError::Distrusted(writer).into()),
         }
     }
 }
@@ -181,6 +207,7 @@ pub(crate) fn generic_entry(key_id: &str) -> DeviceEntry {
         master_index: None,
         vault: None,
         operator: None,
+        holder_fact: None,
     }
 }
 
@@ -196,6 +223,14 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
                 // A vault id goes only with a holding.
                 if entry.holds_master != HoldsMaster::Yes {
                     entry.vault = None;
+                }
+                if let Some(older) = record.devices.get(key_id) {
+                    let replaced = own_fact(chain, key_id, older).is_some_and(|older| {
+                        own_fact(chain, key_id, &entry).is_none_or(|new| new.n < older.n)
+                    });
+                    if entry.holder_fact.is_none() || replaced {
+                        entry.holder_fact = older.holder_fact.clone();
+                    }
                 }
                 record.devices.insert(key_id.clone(), entry);
             }
@@ -257,6 +292,8 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
                     }
                 }
             }
+            // Signed by the write, on what this builds ([`sign_facts`]).
+            Change::HolderFact { .. } => {}
             Change::PendingRevocation(pending) => {
                 if !record
                     .pending_revocations
@@ -278,9 +315,43 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
         .retain(|p| state.key_valid_at(&p.key_id, head));
 }
 
+/// Puts into `record` the holder fact each [`Change::HolderFact`] asks for, signed by the
+/// executor's device key about its own entry: `n` is one above the higher of the entry's fact
+/// and the vault's mark for this device, so a reader that saw an older fact takes this one and
+/// refuses the older ones from then on. [`ClientError::NotListed`] when `record` does not list
+/// the device; [`RecordError::HolderFactExhausted`], before the executor is asked to sign, when
+/// no higher `n` exists.
+async fn sign_facts<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    chain: &KelChain,
+    record: &mut PrivateRecord,
+    changes: &[Change],
+) -> Result<(), ClientError> {
+    for change in changes {
+        let Change::HolderFact { kept } = change else {
+            continue;
+        };
+        let key_id = executor.status().await?.key_id.ok_or_else(|| {
+            ClientError::Protocol("the executor's device key is in no log".into())
+        })?;
+        let Some(entry) = record.devices.get_mut(&key_id) else {
+            return Err(ClientError::NotListed(key_id));
+        };
+        let in_record = own_fact(chain, &key_id, entry).map_or(0, |fact| fact.n);
+        let seen = vault.record_seen(chain.id())?;
+        let highest = in_record.max(seen.holder_facts.get(&key_id).copied().unwrap_or(0));
+        let n = next_fact_n(&key_id, highest)?;
+        if let Some(fact) = executor.sign_holder_fact(*kept, n).await? {
+            entry.holder_fact = Some(fact);
+        }
+    }
+    Ok(())
+}
+
 /// The record of `did`, the executor's identity, opened through the executor's entry; `None`
-/// before the first write. A newest version whose writer is refused is
-/// [`RecordError::Signer`].
+/// before the first write. A newest version of a distrusted writer is
+/// [`RecordError::Distrusted`].
 pub async fn read<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -309,8 +380,8 @@ async fn device_key_id<R: ExecutorRpc>(
 /// [`read`] against the log `chain` of `did`, through the executor's entry: the store's
 /// receipt for the stored record is checked against the store key the client trusts for
 /// signed heads (the one whose head the executor accepted, [`store_of`]), so the envelope's
-/// writer is checked at the seq the store accepted it. A record served back under the
-/// identity's high-water in `vault` is refused, and the opened version becomes that mark.
+/// writer is checked at the seq the store accepted it. A record older than the identity's marks
+/// in `vault` is refused, and one that opens raises them.
 async fn read_at<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -319,46 +390,47 @@ async fn read_at<R: ExecutorRpc>(
 ) -> Result<Newest, ClientError> {
     device_key_id(executor, did).await?;
     // Read before the fetch, so a write that lands meanwhile never counts against it.
-    let seen = vault.record_seen(chain.id(), 0)?.unwrap_or(0);
+    let mut seen = vault.record_seen(chain.id())?;
     let Some(stored) = executor.record().await? else {
         // No record is version 0. A store that answers "missing" after this client read a
         // version has rolled the record back: refused like any lower version.
-        if seen > 0 {
-            return Err(ClientError::ServedRecordVersion { served: 0, seen });
+        if seen.version > 0 {
+            return Err(ClientError::ServedRecordVersion {
+                served: 0,
+                seen: seen.version,
+            });
         }
         return Ok(Newest::Missing);
     };
     let sealed = &stored.record;
     let stores = trusted_stores(store_of(executor, did).await?);
-    // Checked before this device's wrap is touched: what a refused writer sealed there need
+    // Checked before this device's wrap is touched: what a distrusted writer sealed there need
     // not open.
-    if let Some(refused) = refused_writer(sealed, &stored.receipt, chain, &stores, seen)? {
-        return Ok(refused);
+    if let Some(distrusted) = distrusted_writer(sealed, &stored.receipt, chain, &stores, &seen)? {
+        return Ok(distrusted);
     }
-    let record = open_as_device(executor, did, sealed, &stored.receipt, chain, seen).await?;
-    opened_of(vault, chain, sealed, record).map(Newest::Opened)
+    let record = open_as_device(executor, did, sealed, &stored.receipt, chain, &mut seen).await?;
+    opened_of(vault, chain, sealed, record, &seen).map(Newest::Opened)
 }
 
-/// [`Newest::Refused`] when the receipt of `sealed` verifies and its writer is refused.
-fn refused_writer(
+/// [`Newest::Distrusted`] when the receipt of `sealed` verifies and a revoke's `since` covers
+/// its writer's write.
+fn distrusted_writer(
     sealed: &SealedRecord,
     receipt: &RecordReceipt,
     chain: &KelChain,
     stores: &[Multikey],
-    seen: u64,
+    seen: &Seen,
 ) -> Result<Option<Newest>, ClientError> {
-    let Err(RecordError::Signer(writer)) = verify_receipt(sealed, receipt, chain, stores) else {
+    let Err(RecordError::Distrusted(writer)) = verify_receipt(sealed, receipt, chain, stores)
+    else {
         return Ok(None);
     };
-    // The high-water holds for a version nothing is read from, too.
-    if sealed.version < seen {
-        return Err(ClientError::ServedRecordVersion {
-            served: sealed.version,
-            seen,
-        });
-    }
+    // The marks hold for a version nothing is read from, too: the next write follows its
+    // version and keeps its recovery key.
+    seen.check(sealed, receipt, chain).map_err(refused)?;
     let recovery = recovery_of(sealed, chain);
-    Ok(Some(Newest::Refused {
+    Ok(Some(Newest::Distrusted {
         writer,
         version: sealed.version,
         stale: sealed.recovery_key.is_some() && recovery.is_none(),
@@ -367,15 +439,15 @@ fn refused_writer(
 }
 
 /// `sealed` opened through the executor's device entry: its `wrapped[key_id]` unwrapped in
-/// the executor's wallet, the receipt checked and a version below `seen` refused before the
-/// record is trusted.
+/// the executor's wallet, the receipt checked and a record older than `seen` refused before it
+/// is trusted; `seen` rises when it opens.
 async fn open_as_device<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     did: &str,
     sealed: &SealedRecord,
     receipt: &RecordReceipt,
     chain: &KelChain,
-    seen: u64,
+    seen: &mut Seen,
 ) -> Result<PrivateRecord, ClientError> {
     let key_id = device_key_id(executor, did).await?;
     let wrapped = sealed
@@ -387,26 +459,16 @@ async fn open_as_device<R: ExecutorRpc>(
     decrypt_record(sealed, receipt, chain, &stores, seen, key.expose()).map_err(refused)
 }
 
-/// An open's refusal: a version under the high-water is the store serving an old record.
-fn refused(e: RecordError) -> ClientError {
-    match e {
-        RecordError::Rollback { version, min } => ClientError::ServedRecordVersion {
-            served: version,
-            seen: min,
-        },
-        e => e.into(),
-    }
-}
-
-/// `record`, opened from `sealed`: its version becomes the identity's high-water in `vault`,
-/// with the recovery key that counts at `chain`'s head.
+/// `record`, opened from `sealed`, with the recovery key that counts at `chain`'s head; the
+/// marks `seen`, which the open raised, are noted in `vault`.
 fn opened_of(
     vault: &dyn Vault,
     chain: &KelChain,
     sealed: &SealedRecord,
     record: PrivateRecord,
+    seen: &Seen,
 ) -> Result<Opened, ClientError> {
-    vault.record_seen(chain.id(), sealed.version)?;
+    vault.mark_record_seen(chain.id(), seen)?;
     Ok(Opened {
         version: sealed.version,
         record,
@@ -420,6 +482,7 @@ fn opened_of(
 #[allow(clippy::too_many_arguments)]
 async fn master_record_request<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
     did: &str,
     chain: &KelChain,
     master: &dyn MasterSigner,
@@ -436,14 +499,16 @@ async fn master_record_request<R: ExecutorRpc>(
         by: &by,
     };
     let path = format!("/v1/private/{}", chain.id());
+    // Another flow may have used the master key at a later head since `chain` was read.
+    check_used(vault, chain.id(), chain, None)?;
     master_request(&at, master, method, &path, body, random, clock.now())
 }
 
 /// The record of `did` as `reader` opens it, at `chain`'s head; `None` before the first write.
 /// As [`Reader::Recovery`] the read itself is a store request `master` signs
 /// (`identity.record` with `request`), and the `"recovery"` entry opens it — a device the log
-/// does not list yet reads the record all the same. A newest version whose writer is refused is
-/// [`RecordError::Signer`].
+/// does not list yet reads the record all the same. A newest version of a distrusted writer is
+/// [`RecordError::Distrusted`].
 pub async fn read_as<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -457,7 +522,7 @@ pub async fn read_as<R: ExecutorRpc>(
         .readable()
 }
 
-/// [`read_as`], with a refused writer's version as what it is, for a write to follow.
+/// [`read_as`], with a distrusted writer's version as what it is, for a write to follow.
 async fn newest<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -475,22 +540,26 @@ async fn newest<R: ExecutorRpc>(
         return read_at(executor, vault, did, chain).await;
     };
     // The read is a store request the master key signs.
-    check_used(vault, chain.id(), chain)?;
-    let request =
-        master_record_request(executor, did, chain, *master, "GET", b"", *clock, random).await?;
+    let request = master_record_request(
+        executor, vault, did, chain, *master, "GET", b"", *clock, random,
+    )
+    .await?;
     // Read before the fetch, as in `read_at`.
-    let seen = vault.record_seen(chain.id(), 0)?.unwrap_or(0);
+    let mut seen = vault.record_seen(chain.id())?;
     let Some(stored) = executor.record_with(&request).await? else {
         // No record is version 0, refused after a seen version as `read_at` refuses it.
-        if seen > 0 {
-            return Err(ClientError::ServedRecordVersion { served: 0, seen });
+        if seen.version > 0 {
+            return Err(ClientError::ServedRecordVersion {
+                served: 0,
+                seen: seen.version,
+            });
         }
         return Ok(Newest::Missing);
     };
     let sealed = &stored.record;
     let stores = trusted_stores(store_of(executor, did).await?);
-    if let Some(refused) = refused_writer(sealed, &stored.receipt, chain, &stores, seen)? {
-        return Ok(refused);
+    if let Some(distrusted) = distrusted_writer(sealed, &stored.receipt, chain, &stores, &seen)? {
+        return Ok(distrusted);
     }
     let record = if sealed.wrapped.contains_key(RECOVERY_ENTRY) {
         open_record(
@@ -498,27 +567,60 @@ async fn newest<R: ExecutorRpc>(
             &stored.receipt,
             chain,
             &stores,
-            seen,
+            &mut seen,
             RECOVERY_ENTRY,
             secret,
         )
         .map_err(refused)?
     } else {
         // Written before the recovery key was set: only a device of the log opens it.
-        match open_as_device(executor, did, sealed, &stored.receipt, chain, seen).await {
+        match open_as_device(executor, did, sealed, &stored.receipt, chain, &mut seen).await {
             Ok(record) => record,
-            // An old version is refused as that, whoever reads it.
-            Err(e @ ClientError::ServedRecordVersion { .. }) => return Err(e),
+            // A record the marks refuse is refused as that, whoever reads it.
+            Err(
+                e @ (ClientError::ServedRecordVersion { .. }
+                | ClientError::Record(
+                    RecordError::Backdated { .. }
+                    | RecordError::StaleAttestation { .. }
+                    | RecordError::StaleHolderFact { .. },
+                )),
+            ) => return Err(e),
             Err(_) => return Err(RecordError::NoEntry(RECOVERY_ENTRY.into()).into()),
         }
     };
-    opened_of(vault, chain, sealed, record).map(Newest::Opened)
+    opened_of(vault, chain, sealed, record, &seen).map(Newest::Opened)
+}
+
+/// A refused record as the client's error: a version under the mark is a rolled back record.
+fn refused(e: RecordError) -> ClientError {
+    match e {
+        RecordError::Rollback { version, min } => ClientError::ServedRecordVersion {
+            served: version,
+            seen: min,
+        },
+        e => e.into(),
+    }
 }
 
 /// The store keys a receipt verifies against: the multikeys of the `did:key`s of the stores
 /// whose heads the executor accepted.
 fn trusted_stores(store: String) -> Vec<Multikey> {
     vec![store.strip_prefix("did:key:").unwrap_or(&store).to_string()]
+}
+
+/// The log of `did` as a write by `reader` reads it: a master-signed write's must hold the
+/// events the master key was used at and signed ([`master_log_of`]).
+async fn write_log<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    did: &str,
+    reader: &Reader<'_>,
+) -> Result<KelChain, ClientError> {
+    match reader {
+        Reader::Executor => chain_of(executor, did).await,
+        // The master key signs this write.
+        _ => Ok(master_log_of(executor, vault, did).await?.1),
+    }
 }
 
 /// The store refused the write because the record or the log moved under it: a stale version
@@ -659,11 +761,7 @@ async fn write_checked<R: ExecutorRpc>(
     random: &dyn Random,
 ) -> Result<u64, ClientError> {
     for _ in 0..MAX_WRITES {
-        let chain = chain_of(executor, did).await?;
-        if !matches!(reader, Reader::Executor) {
-            // The master key signs this write.
-            check_used(vault, chain.id(), &chain)?;
-        }
+        let chain = write_log(executor, vault, did, reader).await?;
         // The record the next version builds on (`None` before the first write).
         let (version, base, carried, stored_key) =
             match newest(executor, vault, did, &chain, reader, random).await? {
@@ -673,13 +771,13 @@ async fn write_checked<R: ExecutorRpc>(
                     opened.recovery,
                     opened.recovery_key,
                 ),
-                Newest::Refused {
+                Newest::Distrusted {
                     version,
                     recovery,
                     stale,
                     ..
                 } => {
-                    // A stale pair's key is only the refused writer's word: it is never
+                    // A stale pair's key is only the distrusted writer's word: it is never
                     // attested, so only the caller's own (the words') may replace it.
                     if stale && (matches!(reader, Reader::Executor) || recovery_key.is_none()) {
                         return Err(ClientError::RecoveryNeedsReattest);
@@ -696,6 +794,7 @@ async fn write_checked<R: ExecutorRpc>(
         check(base.as_ref(), &chain)?;
         let mut record = base.unwrap_or_default();
         merge(&mut record, &chain, changes);
+        sign_facts(executor, vault, &chain, &mut record, changes).await?;
         // A `holdsMaster` (or a master held or offered) for a device the record does not list
         // would be a silent no-op that its caller reports as done: refuse it instead.
         if let Some(missing) = changes.iter().find_map(|change| match change {
@@ -710,6 +809,8 @@ async fn write_checked<R: ExecutorRpc>(
         }) {
             return Err(ClientError::NotListed(missing));
         }
+        // Read before the put: a failure here writes nothing.
+        let stores = trusted_stores(store_of(executor, did).await?);
         let put = match reader {
             Reader::Executor => {
                 // The stored record's recovery pair went stale with a rotation (its
@@ -734,18 +835,29 @@ async fn write_checked<R: ExecutorRpc>(
                     key_id,
                     &mut RandomRng(random),
                 )?;
-                executor.record_put(&sealed).await
+                executor
+                    .record_put(&sealed)
+                    .await
+                    .map(|stored| (stored, sealed))
             }
             Reader::Master { master, clock } | Reader::Recovery { master, clock, .. } => {
                 // The master signs the envelope itself, so the write may install the
                 // recovery key: kept unchanged when it still counts, else `recovery_key` —
                 // or the stale key the stored record names — attested by `master` (a
                 // rotation re-attests it with the new master).
+                // Another flow may have used the master key at a later head while the record
+                // was read.
+                check_used(vault, chain.id(), &chain, None)?;
                 let recovery = match carried {
                     Some(kept) => Some(kept),
                     None => recovery_key
                         .or(stored_key.as_ref())
-                        .map(|key| attest_recovery_key(&chain, key.clone(), *master))
+                        .map(|key| {
+                            // One more than the highest counter this client has seen.
+                            let seen = vault.record_seen(chain.id())?;
+                            attest_recovery_key(&chain, key.clone(), &seen, *master)
+                                .map_err(ClientError::from)
+                        })
                         .transpose()?,
                 };
                 let sealed = seal_record(
@@ -758,6 +870,7 @@ async fn write_checked<R: ExecutorRpc>(
                 )?;
                 let request = master_record_request(
                     executor,
+                    vault,
                     did,
                     &chain,
                     *master,
@@ -767,17 +880,28 @@ async fn write_checked<R: ExecutorRpc>(
                     random,
                 )
                 .await?;
-                executor.record_put_with(&sealed, &request).await
+                executor
+                    .record_put_with(&sealed, &request)
+                    .await
+                    .map(|stored| (stored, sealed))
             }
         };
         match put {
-            Ok(version) => {
-                // A version this client wrote is one it read, for the high-water: a store
-                // serving back an older one trips on it too.
-                vault.record_seen(chain.id(), version)?;
-                if !matches!(reader, Reader::Executor) {
-                    vault.head_used(chain.id(), chain.head().seq)?;
-                }
+            Ok((stored, sealed)) => {
+                let version = sealed.version;
+                let facts = Seen::of_facts(&record, &chain);
+                // The log may have grown between its read and the store's receipt.
+                let chain = if stored.receipt.seq > chain.head().seq {
+                    write_log(executor, vault, did, reader).await?
+                } else {
+                    chain
+                };
+                // A version this client wrote is one it read, for the marks: a store serving
+                // back an older one, or backdating a receipt under this one's seq, trips on
+                // them, and so does a writer that puts a holder fact older than this one's back.
+                let mut written = proven(sealed, stored, &chain, &stores)?;
+                written.raise(&facts);
+                vault.mark_record_seen(chain.id(), &written)?;
                 return Ok(version);
             }
             Err(e) if moved(&e) => continue,
@@ -785,4 +909,25 @@ async fn write_checked<R: ExecutorRpc>(
         }
     }
     Err(ClientError::RecordBusy)
+}
+
+/// The marks of the write of `sealed` that the executor answered with `stored`, when the answer
+/// proves it: it names `sealed`'s version, and its receipt holds, as a read checks it
+/// ([`verify_receipt`]), for `sealed` signed with the answered `sig`, against the log `chain`
+/// and the trusted `stores`. Else [`ClientError::WriteReceipt`].
+fn proven(
+    mut sealed: SealedRecord,
+    stored: RecordStored,
+    chain: &KelChain,
+    stores: &[Multikey],
+) -> Result<Seen, ClientError> {
+    if stored.version != sealed.version {
+        return Err(ClientError::WriteReceipt(RecordError::Receipt(format!(
+            "the answer names version {}, the record written is version {}",
+            stored.version, sealed.version
+        ))));
+    }
+    sealed.sig = stored.sig;
+    verify_receipt(&sealed, &stored.receipt, chain, stores).map_err(ClientError::WriteReceipt)?;
+    Ok(Seen::of(&sealed, &stored.receipt))
 }

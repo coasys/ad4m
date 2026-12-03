@@ -11,5 +11,9 @@
   token cannot widen a grant, so its `resume` answers 403 `login-required`.
 - A bot's harness gives the reason for its writes as the frame's `meta.reason`:
   `ApiClient.setReason` / `Ad4mClient.setReason` for every call, `CallOptions.reason` for one.
+- A bot reads an expression through a space of its grant:
+  `PerspectiveProxy.getLinkedExpression(url)` (`PerspectiveClient.getLinkedExpression(uuid,
+  url)`). `Ad4mClient.expression.get`, `getMany`, `getRaw` and `interactions` answer a bot
+  403 `bot-grant`, so `PerspectiveProxy.getExpression` does too.
 - Tests: `src/Ad4mClient.test.ts` (`describe('BotClient')`); end to end in
   `tests/js/tests/identity.test.ts`.

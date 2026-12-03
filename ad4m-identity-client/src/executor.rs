@@ -7,7 +7,7 @@
 //! `ad4m-client`'s WebSocket client serves it natively (feature `ws`).
 
 use ad4m_identity_core::inbox::InboxAddress;
-use ad4m_identity_core::record::{RecordReceipt, SealedRecord, RECORD_KEY_LEN};
+use ad4m_identity_core::record::{HolderFact, RecordReceipt, SealedRecord, RECORD_KEY_LEN};
 use ad4m_identity_core::Event;
 use ad4m_ldk::identity::{
     DeviceRequest, DeviceRequestBody, InboxStored, InboxWrite, OfferListing, OfferOpened,
@@ -39,9 +39,11 @@ pub trait ExecutorRpc {
     fn keys(&self) -> &dyn KeyCalls;
 }
 
-/// The calls that answer a secret key. They answer it typed, in a [`Secret`] that wipes it:
-/// a key an app opens or reads itself is never a `String` in a JSON value, which nothing
-/// wipes. The defaults are those of a plain executor connection.
+/// The calls that answer a secret key. They answer it typed, in a [`Secret`] that wipes it,
+/// and a key the app's own enc key opens is never a `String` in a JSON value, which nothing
+/// wipes. The one key that does cross as JSON is the record key the executor's wallet opens
+/// (the default [`KeyCalls::unwrap_record_key`]): it is decoded and that string is wiped.
+/// The defaults are those of a plain executor connection.
 #[async_trait(?Send)]
 pub trait KeyCalls: ExecutorRpc {
     /// The oldest current master key sealed to this device; `None` when none waits. No
@@ -56,7 +58,8 @@ pub trait KeyCalls: ExecutorRpc {
     }
 
     /// The record key that `wrapped` seals to this device's enc key. The default is the
-    /// executor's `identity.unwrapRecordKey`, which answers it as JSON over its transport.
+    /// executor's `identity.unwrapRecordKey`, which answers it as JSON over its transport;
+    /// the string of the parsed answer is decoded and wiped, the transport's buffers are not.
     async fn unwrap_record_key(
         &self,
         wrapped: &str,
@@ -158,6 +161,16 @@ pub struct IdentityLog {
 #[serde(rename_all = "camelCase")]
 pub struct StoredRecord {
     pub record: SealedRecord,
+    pub receipt: RecordReceipt,
+}
+
+/// `identity.recordPut`: the version written, the stored envelope's `sig` (the executor signs
+/// an envelope sent with none) and the store's receipt for it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordStored {
+    pub version: u64,
+    pub sig: String,
     pub receipt: RecordReceipt,
 }
 
@@ -340,16 +353,11 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
         self.call("identity.record", json!({})).await
     }
 
-    /// Writes the next version of the record with the executor's device key; answers the
-    /// version stored.
-    pub async fn record_put(&self, record: &SealedRecord) -> Result<u64, RpcError> {
-        let stored: Value = self
-            .call("identity.recordPut", json!({ "record": json_of(record)? }))
-            .await?;
-        stored["version"].as_u64().ok_or(RpcError {
-            code: 502,
-            message: "identity.recordPut answered no version".into(),
-        })
+    /// Writes the next version of the record with the executor's device key; answers what
+    /// the executor says the store took, unchecked.
+    pub async fn record_put(&self, record: &SealedRecord) -> Result<RecordStored, RpcError> {
+        self.call("identity.recordPut", json!({ "record": json_of(record)? }))
+            .await
     }
 
     /// The sealed private record of an identity the executor may not speak for, read with the
@@ -364,22 +372,17 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
     }
 
     /// Writes the next version of a record with the signed `request` of its
-    /// `PUT /v1/private/{scid}`; answers the version stored.
+    /// `PUT /v1/private/{scid}`; answers what the executor says the store took, unchecked.
     pub async fn record_put_with(
         &self,
         record: &SealedRecord,
         request: &SignedRequest,
-    ) -> Result<u64, RpcError> {
-        let stored: Value = self
-            .call(
-                "identity.recordPut",
-                json!({ "record": json_of(record)?, "request": json_of(request)? }),
-            )
-            .await?;
-        stored["version"].as_u64().ok_or(RpcError {
-            code: 502,
-            message: "identity.recordPut answered no version".into(),
-        })
+    ) -> Result<RecordStored, RpcError> {
+        self.call(
+            "identity.recordPut",
+            json!({ "record": json_of(record)?, "request": json_of(request)? }),
+        )
+        .await
     }
 
     /// The identity the signing multikey `key` belongs to, by the store's key index (master
@@ -429,6 +432,29 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
         wrapped: &str,
     ) -> Result<Secret<[u8; RECORD_KEY_LEN]>, RpcError> {
         self.rpc.keys().unwrap_record_key(wrapped).await
+    }
+
+    /// The executor's device key signs its own holder fact for its record entry: it keeps
+    /// master `kept`, or none, as its fact number `n`. The executor takes the identity and the key id from the device,
+    /// and signs for the custody service only: `None` when it answers 403 (this caller is not
+    /// custody), so the entry carries no fact, which gets the device no master key and counts
+    /// as no copy.
+    pub async fn sign_holder_fact(
+        &self,
+        kept: Option<u32>,
+        n: u64,
+    ) -> Result<Option<HolderFact>, RpcError> {
+        match self
+            .call(
+                "identity.signHolderFact",
+                json!({ "masterIndex": kept, "n": n }),
+            )
+            .await
+        {
+            Ok(fact) => Ok(Some(fact)),
+            Err(RpcError { code: 403, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// The request box since `since` (unix seconds), read with the executor's device key.

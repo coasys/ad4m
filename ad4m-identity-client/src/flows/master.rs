@@ -25,7 +25,11 @@
 //! acknowledges the message, and marks itself
 //! `holdsMaster: true` with the `masterIndex` the vault keeps in the record ([`hold_mark`],
 //! fenced by the custody epoch and the note, so the mark never stands for a copy a
-//! `remove_master` on the shared vault already took), then clears the note. When that write is
+//! `remove_master` on the shared vault already took), then clears the note. The mark carries
+//! the device's signed holder fact for the same index
+//! ([`ad4m_identity_core::record::HolderFact`]): the executor signs it for the custody service
+//! only, so another caller's entry has none, and a phone's `ViaStore` signs it with its own
+//! device key. When that write is
 //! refused because the record's recovery pair is stale after a rotation
 //! ([`ClientError::RecoveryNeedsReattest`]), the key, the note and the ack stand all the same —
 //! the master copy is never lost behind a record that cannot be written — and the take
@@ -135,11 +139,14 @@
 //!
 //! **Removing the master key from a device** ([`remove_master`]): refused when no other
 //! vault keeps the current master key: no entry the record lists as `holdsMaster: true` with
-//! the log's current `masterIndex`, a vault id that is not this device's vault, on a device
+//! the log's current `masterIndex`, a vault id that is not this device's vault, whose own
+//! holder fact says the same, on a device
 //! key valid at the head that the log lets keep it ([`may_keep_master`], never the record's
 //! kind; a key only offered, an entry without an index, with a replaced one or without a vault
-//! id, another device key on this vault, or the 12 words, do not count). Otherwise the record
-//! marks this device `holdsMaster: false` and every other entry on this vault `false` in one
+//! id, a mark another key wrote, another device key on this vault, or the 12 words, do not
+//! count). Otherwise the record
+//! marks this device `holdsMaster: false`, with its own fact saying so, and every other entry
+//! on this vault `false` in one
 //! write, then the vault forgets the key and its retry list for the identity. When the custody
 //! epoch moved between the release and that write (a store came between), the write marks only
 //! this device: the other entries can name the new key. Before that write the release goes on
@@ -156,15 +163,17 @@ use ad4m_identity_core::inbox::{InboxAddress, InboxError, MASTER_TTL_S};
 use ad4m_identity_core::link::may_keep_master;
 use std::cell::{Cell, RefCell};
 
-use ad4m_identity_core::record::{DeviceEntry, HoldsMaster, PrivateRecord, RecordError, VaultId};
+use ad4m_identity_core::record::{
+    held_master, DeviceEntry, HoldsMaster, PrivateRecord, RecordError, VaultId,
+};
 use ad4m_identity_core::{Event, KelChain, KeyId, Multikey};
 use ad4m_ldk::identity::InboxWrite;
 
 use crate::executor::{ExecutorRpc, RpcError, ViaExecutor};
 use crate::record::{self, Change, Reader};
 use crate::request::{
-    body_bytes, chain_of, log_of, master_at_head, master_log_of, master_request, scid_of, store_of,
-    MasterPosition,
+    body_bytes, chain_of, check_used, log_of, master_at_head, master_log_of, master_request,
+    scid_of, store_of, MasterPosition,
 };
 use crate::vault::{
     CustodyNote, Forgot, KeySigner, MasterSigner, MasterUse, NoteToken, PendingPush, Standing,
@@ -215,9 +224,14 @@ pub struct Taken {
     pub record_pending: bool,
 }
 
-/// A refusal that a later try may pass: the store or the executor unreachable or busy.
+/// A refusal that a later try may pass: the store or the executor unreachable or busy, or a
+/// served log without what the master key was used at or signed (`request::check_used`).
 pub(crate) fn transient(e: &ClientError) -> bool {
     matches!(e, ClientError::Rpc(RpcError { code, .. }) if *code >= 500 || *code == 429)
+        || matches!(
+            e,
+            ClientError::ServedLog { .. } | ClientError::ForkedLog { .. }
+        )
 }
 
 /// The device key `key_id` of `chain` that may be sent the master key: valid at the head,
@@ -265,6 +279,8 @@ pub(crate) async fn push<R: ExecutorRpc>(
     let put = async {
         let by = master_at_head(chain, signer)?;
         let store = store_of(executor, did).await?;
+        // Another flow may have used the master key at a later head since `chain` was read.
+        check_used(vault, &scid, chain, None)?;
         let address = InboxAddress::Joined {
             scid: scid.clone(),
             key_id: key_id.to_string(),
@@ -287,9 +303,6 @@ pub(crate) async fn push<R: ExecutorRpc>(
         Ok::<_, ClientError>(stored.id)
     };
     let sent = put.await;
-    if sent.is_ok() {
-        vault.head_used(&scid, chain.head().seq)?;
-    }
     if !matches!(&sent, Err(e) if transient(e)) {
         vault.push_done(&pending)?;
     }
@@ -797,6 +810,10 @@ fn note_busy() -> ClientError {
 ///   left as the record says. A key in a shared vault without a receipt of this device can be
 ///   another device's.
 ///
+/// A write that decides the holding carries the device's holder fact for the same index,
+/// signed by its device key, when the caller is the custody service
+/// ([`ViaExecutor::sign_holder_fact`]).
+///
 /// Two fences:
 ///
 /// - the note, the vault's note ([`VAULT_NOTE`]) and the custody epoch are read again inside
@@ -931,7 +948,7 @@ async fn hold_mark_gated<R: ExecutorRpc>(
             (_, Some(Some(_))) => note.as_ref().and_then(CustodyNote::receipt),
         }
         .map(|receipt| receipt.token());
-        let changes = match entry {
+        let mut changes = match entry {
             // Listed anew: the whole entry, holding exactly what this device is known to keep.
             Some(entry) => {
                 let held = held.flatten();
@@ -969,6 +986,12 @@ async fn hold_mark_gated<R: ExecutorRpc>(
                 None => Vec::new(),
             },
         };
+        // The device's own signed word, the one another device acts on: for the holding this
+        // write decides. A write that leaves the holding as the record says leaves it too.
+        // A device listed anew with an undecided holding is listed `false`, and says so.
+        if let Some(kept) = held.or(entry.map(|_| None)) {
+            changes.push(Change::HolderFact { kept });
+        }
         // Checked on the version the write builds on, after it was read. The epoch too: while it
         // is `fenced`, what the mark was decided on (`emptying`, `kept`) still holds; a removal
         // that came and went, or one that read a later epoch, moved it.
@@ -1521,10 +1544,13 @@ async fn mark_gated<R: ExecutorRpc>(
 /// Removes the master key of `did`, its executor's identity, from this device. Refused with
 /// [`ClientError::OnlyCopy`] unless another device valid at the head holds the current master
 /// key ([`another_copy`]): the record lists it as `holdsMaster: true` with the log's current
-/// master index, and the log lets it keep the master key ([`may_keep_master`]; the record's
-/// device kind grants nothing, any linked device can write the record). The check runs on the
+/// master index, its own holder fact says the same, and the log lets it keep the master key
+/// ([`may_keep_master`]; the record's device kind grants nothing, any linked device can write
+/// the record). The check runs on the
 /// record version the write builds on, again after each stale version ([`record::write_if`]),
-/// so of two holders removing it at once at most one does.
+/// so of two holders removing it at once at most one does. From the custody service, the write
+/// that marks this device `holdsMaster: false` also carries its holder fact that it keeps none,
+/// so a later writer that lists it as a holder again gets it no master key.
 ///
 /// The order: the custody epoch is read; a [`CustodyNote::Released`] layer with it goes on
 /// top of this device's custody note; the epoch is read again, and when it moved (a store
@@ -1628,13 +1654,20 @@ pub async fn remove_master<R: ExecutorRpc>(
             key_id: own.clone(),
             holds: HoldsMaster::No,
         };
+        // The device's own word goes with the mark: no writer can make it a holder again.
+        let own_word = Change::HolderFact { kept: None };
         // Every entry on this vault named the copy the forget takes: all of them go `false`
         // in the same write as this device's, before the forget, so no removal on another
         // vault counts this one after it is gone.
-        let emptied = [own_false.clone(), Change::VaultEmptied { vault: here }];
+        let emptied = [
+            own_false.clone(),
+            Change::VaultEmptied { vault: here },
+            own_word.clone(),
+        ];
         let version = match record::write_if(executor, vault, did, &emptied, &check, random).await {
             Err(ClientError::CustodyNoteMoved) if moved.get() => {
-                record::write_if(executor, vault, did, &[own_false], &check, random).await?
+                record::write_if(executor, vault, did, &[own_false, own_word], &check, random)
+                    .await?
             }
             written => written?,
         };
@@ -1919,8 +1952,10 @@ async fn mark_cleared_again<R: ExecutorRpc>(
 
 /// Whether `record` lists a copy of the current master key of `chain` on a vault other than
 /// `own_vault`, the vault of the device `own` that asks: an entry of a device other than `own`,
-/// valid at the head, `holdsMaster: true` with `masterIndex` the index of the log's current
-/// master (an entry without an index, or with an older one, proves no current copy), with a
+/// `holdsMaster: true` with `masterIndex` the index of the log's current
+/// master (an entry without an index, or with an older one, proves no current copy), the same
+/// said by the device's own holder fact ([`held_master`], which also needs its key valid at
+/// the head), with a
 /// vault id that is not `own_vault` (an entry without one proves no copy), and let keep it by
 /// the log `events` ([`may_keep_master`]). Copies are vaults, not entries: two entries on one
 /// vault are one copy, and an entry on `own_vault` is the copy the caller would forget.
@@ -1932,7 +1967,6 @@ pub(crate) fn another_copy(
     own_vault: &VaultId,
 ) -> bool {
     let state = chain.state();
-    let head = chain.head().seq;
     let Some(current) = state
         .current_master()
         .and_then(|_| u32::try_from(state.masters.len() - 1).ok())
@@ -1944,8 +1978,7 @@ pub(crate) fn another_copy(
             && entry.holds_master == HoldsMaster::Yes
             && entry.master_index == Some(current)
             && entry.vault.is_some_and(|vault| vault != *own_vault)
-            && state.keys.contains_key(id)
-            && state.key_valid_at(id, head)
+            && held_master(chain, id, entry) == Some(current)
             && may_keep_master(events, id)
     })
 }

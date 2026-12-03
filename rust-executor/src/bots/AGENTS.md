@@ -31,6 +31,11 @@ Rules:
   reads, subscribes, creates or updates (the perspective's UUID, or its neighbourhood URL,
   must be in the grant), and `neighbourhood.join` (its URL). Methods that change or run work on
   a perspective (`PERSPECTIVE_ADMIN`) and every other guarded method are outside.
+- **A bot reads an expression only through a space:** `perspective.getLinkedExpression
+  { uuid, url }` (`api/expressions_ws.rs`), a read in that perspective that answers when a
+  link of it that counts (`proof.valid`) names `url` as its source or target, checked on each
+  call. `expression.get`, `getMany`, `getRaw` and `interactions` name no space, so they are
+  outside every grant.
 - **A new method** is outside every grant unless its guard is `Owns { Perspective }`. Adding a
   method a bot should call means adding it to `reach` and to the matrix walk's lists.
 - **An event is a read.** `events.watch` passes the grant (`admit_watch`), and each event of
@@ -80,7 +85,8 @@ Rules:
   `neighbourhood.addBot`/`removeBot` (slice 3). The log's scope is the ceiling of the grant:
   `bot.setGrant` refuses a `can` outside it when the log is readable.
 - **Known limit:** a grant scopes by space and action only. It names no class, predicate or
-  subject: a bot that may write in a space may write any link there.
+  subject: a bot that may write in a space may write any link there, so a bot with `write`
+  can link an address it knows and then read it with `perspective.getLinkedExpression`.
 - `bot.createAgent` claims through `ClaimService::claim_for_agent`, the path a hosted
   tenant's claim will reuse. It runs beside `--custody-channel` and without multi-user mode
   (`config::may_add_managed_user`).

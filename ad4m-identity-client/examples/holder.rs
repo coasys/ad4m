@@ -44,7 +44,8 @@
 //! own (answered as `enc`) and reaches the executor through `WithEncKey`, which lists that key
 //! on `prepareDevice` and `claimOffer`, and opens the inbox and the record key itself. The
 //! executor passes only sealed text. `prepareDevice` and `takeMaster` are this side's commands;
-//! a plain executor answers no `takeMaster`.
+//! a plain executor answers no `takeMaster`. The executor signs a holder fact for the custody
+//! service only, so a plain connection's record entry carries none and counts as no copy.
 //!
 //! `create` lists this device in the record as `name` (default `This computer`) of `kind`
 //! (default `desktop-app`), holding master #0. It answers the 12 words too, so a test can restore from them on another executor;
@@ -135,6 +136,7 @@ fn device_entry(
         master_index: None,
         vault: None,
         operator: None,
+        holder_fact: None,
     })
 }
 

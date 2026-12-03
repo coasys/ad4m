@@ -127,7 +127,7 @@ pub enum Reach {
     /// (dispatch logs that refusal).
     Own,
     /// An action, in the space `space` (a perspective's UUID, or a neighbourhood URL to
-    /// join); `None` for a read of public data that names no space (an expression).
+    /// join); `None` only for the refused watch of every perspective ([`admit_watch`]).
     Action {
         action: BotAction,
         space: Option<Space>,
@@ -156,14 +156,6 @@ impl Space {
 
 /// Methods on the bot's own agent and session, beside the [`Guard::Open`] ones.
 const OWN: &[&str] = &["agent.get", "agent.status"];
-
-/// Methods that read public data and name no space: allowed with `read`.
-const READS_WITHOUT_SPACE: &[&str] = &[
-    "expression.get",
-    "expression.getMany",
-    "expression.getRaw",
-    "expression.interactions",
-];
 
 /// Joins: the method and the param that holds the neighbourhood URL.
 const JOINS: &[(&str, &str)] = &[("neighbourhood.join", "url")];
@@ -199,12 +191,6 @@ pub const BOT_MCP_TOOLS: &[&str] = &[
 pub fn reach(method: &str, guard: &Guard, params: &Value) -> Reach {
     if matches!(guard, Guard::Open) || OWN.contains(&method) {
         return Reach::Own;
-    }
-    if READS_WITHOUT_SPACE.contains(&method) {
-        return Reach::Action {
-            action: BotAction::Read,
-            space: None,
-        };
     }
     if let Some((_, param)) = JOINS.iter().find(|(name, _)| *name == method) {
         return match params.get(*param).and_then(Value::as_str) {

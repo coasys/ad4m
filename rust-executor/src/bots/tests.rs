@@ -66,8 +66,11 @@ fn reach_reads_what_a_method_does_from_its_guard() {
         )
     );
     assert_eq!(
-        reach_of("expression.get", json!({"url": "lang://x"})),
-        action(BotAction::Read, None)
+        reach_of(
+            "perspective.getLinkedExpression",
+            json!({"uuid": "p1", "url": "lang://x"})
+        ),
+        action(BotAction::Read, in_space("p1"))
     );
     assert_eq!(reach_of("agent.get", json!({})), Reach::Own);
     assert_eq!(reach_of("runtime.info", json!({})), Reach::Own);
@@ -81,6 +84,11 @@ fn reach_reads_what_a_method_does_from_its_guard() {
         "agent.updateProfile",
         "bot.setGrant",
         "identity.publish",
+        // An expression read that names no space.
+        "expression.get",
+        "expression.getMany",
+        "expression.getRaw",
+        "expression.interactions",
     ] {
         assert_eq!(
             reach_of(outside, json!({"uuid": "p1"})),

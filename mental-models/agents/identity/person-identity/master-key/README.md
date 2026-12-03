@@ -19,7 +19,7 @@ The **master key** is the key that signs the key log of a person's identity. The
 vault:  kept key (signs)      staged key (signs nothing until promoted)
 ```
 
-1. `CreateFlow::finish` stores master #0 in the vault and publishes the `incept`. Then it writes the first [Private record](../store-data/private-record.md), signed by master #0, with the recovery key and this device as `holdsMaster: true` on its vault id.
+1. `CreateFlow::finish` stores master #0 in the vault and publishes the `incept`. Then it writes the first [Private record](../store-data/private-record.md), signed by master #0, with the recovery key and this device as `holdsMaster: true` on its vault id and with its holder fact.
 2. The apps on a computer can share one vault (`Vault`), which has a **vault id** for each identity. For each identity it keeps at most one **kept** key and one **staged** key. A rotation stages the next key before it publishes. The kept key never goes back to a lower index. Each flow that signs with the kept key opens the vault once (`unlock`).
 3. The log decides which devices may keep the key. A holder sends it to such a device, and the device takes it from its [Device inbox](../store-data/device-inbox.md). The [Private record](../store-data/private-record.md) says which devices hold it.
 4. `refresh_master` brings a vault to the current master key, in this order:

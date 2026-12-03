@@ -83,6 +83,7 @@ import type { FlowStateEntry } from "./FlowStateEntry";
 import type { FriendsListRequest } from "./FriendsListRequest";
 import type { GenerateAgentRequest } from "./GenerateAgentRequest";
 import type { GenerateJwtRequest } from "./GenerateJwtRequest";
+import type { HolderFact } from "./HolderFact";
 import type { HostRate } from "./HostRate";
 import type { HostingInfoResult } from "./HostingInfoResult";
 import type { HostingRequestPaymentResult } from "./HostingRequestPaymentResult";
@@ -156,6 +157,7 @@ import type { PerspectiveGetSubjectDataParams } from "./PerspectiveGetSubjectDat
 import type { PerspectiveHandle } from "./PerspectiveHandle";
 import type { PerspectiveLinkDiff } from "./PerspectiveLinkDiff";
 import type { PerspectiveLinkMutationsParams } from "./PerspectiveLinkMutationsParams";
+import type { PerspectiveLinkedExpressionRequest } from "./PerspectiveLinkedExpressionRequest";
 import type { PerspectiveMintFlowReceiptParams } from "./PerspectiveMintFlowReceiptParams";
 import type { PerspectiveMintFlowReceiptResult } from "./PerspectiveMintFlowReceiptResult";
 import type { PerspectiveModelQueryParams } from "./PerspectiveModelQueryParams";
@@ -253,6 +255,7 @@ import type { SfuSendDataParams } from "./SfuSendDataParams";
 import type { SfuSetConfigParams } from "./SfuSetConfigParams";
 import type { SfuStatus } from "./SfuStatus";
 import type { ShapeSummary } from "./ShapeSummary";
+import type { SignHolderFactParams } from "./SignHolderFactParams";
 import type { SignMessageRequest } from "./SignMessageRequest";
 import type { SignSessionStatementParams } from "./SignSessionStatementParams";
 import type { SignedHead } from "./SignedHead";
@@ -385,6 +388,7 @@ export interface RpcMethods {
   "identity.requests": { params: RequestsParams; result: Array<DeviceRequest> };
   "identity.resetLog": { params: ResetLogParams; result: boolean };
   "identity.resolve": { params: ResolveParams; result: DidResolutionResult };
+  "identity.signHolderFact": { params: SignHolderFactParams; result: HolderFact };
   "identity.status": { params: Record<string, never>; result: IdentityStatus };
   "identity.unlinkSelf": { params: Record<string, never>; result: SignedHead };
   "identity.unwrapRecordKey": { params: UnwrapRecordKeyParams; result: RecordKey };
@@ -423,6 +427,7 @@ export interface RpcMethods {
   "perspective.flowStates": { params: PerspectiveFlowStatesParams; result: Array<FlowStateEntry> };
   "perspective.flowValidOutputs": { params: PerspectiveFlowValidOutputsParams; result: Array<ValidOutput> };
   "perspective.get": { params: PerspectiveUuidParams; result: PerspectiveHandle | null };
+  "perspective.getLinkedExpression": { params: PerspectiveLinkedExpressionRequest; result: ExpressionRendered | null };
   "perspective.getSubjectData": { params: PerspectiveGetSubjectDataParams; result: string };
   "perspective.interpretationOverlays": { params: PerspectiveUuidParams; result: Array<OverlayView> };
   "perspective.linkMutations": { params: PerspectiveLinkMutationsParams; result: PerspectiveLinkDiff };
@@ -598,6 +603,7 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "perspective.flowStates",
   "perspective.flowValidOutputs",
   "perspective.get",
+  "perspective.getLinkedExpression",
   "perspective.getSubjectData",
   "perspective.interpretationOverlays",
   "perspective.modelQuery",

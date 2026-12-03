@@ -225,6 +225,9 @@ pub struct Ad4mConfig {
     /// "unknown" unless the bind address is private. A loopback bind is
     /// never probed.
     pub sfu_stun_server: Option<String>,
+    /// ICE servers (STUN and TURN) callers get from `sfu.getConfig`, for mesh
+    /// and SFU calls. Unset: none, and the SDK uses public STUN.
+    pub sfu_ice_servers: Option<Vec<crate::sfu::IceServer>>,
     /// UDP port the SFU binds. Unset (or 0): a free port, chosen at each
     /// start. Fixed, a router can forward it; startup fails when it is taken.
     pub sfu_udp_port: Option<u16>,
@@ -475,6 +478,14 @@ impl Ad4mConfig {
         ] {
             if let Some(value) = json.pointer_mut(pointer) {
                 redact(value);
+            }
+        }
+        // TURN credentials, in the setting and in the override that pins it.
+        for pointer in ["/sfuIceServers", "/configOverrides/sfu_ice_servers"] {
+            if let Some(servers) = json.pointer_mut(pointer).and_then(|s| s.as_array_mut()) {
+                for credential in servers.iter_mut().filter_map(|s| s.get_mut("credential")) {
+                    redact(credential);
+                }
             }
         }
         // An endpoint URL's user name and password, for a config built in code (a file
@@ -874,6 +885,7 @@ impl Ad4mConfig {
             sfu_cascade_peers: None,
             sfu_bind_addr: None,
             sfu_stun_server: None,
+            sfu_ice_servers: None,
             sfu_udp_port: None,
             sfu_public_addr: None,
             sfu_preferred_node: None,

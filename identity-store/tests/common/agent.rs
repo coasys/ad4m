@@ -18,7 +18,7 @@ use ad4m_identity_core::link::{
 };
 use ad4m_identity_core::record::{
     attest_recovery_key, seal_record, DeviceEntry, DeviceKind, HoldsMaster, Place, PrivateRecord,
-    Recovery, SealedRecord,
+    Recovery, SealedRecord, Seen,
 };
 use ad4m_identity_core::REQUEST_DOMAIN;
 use ad4m_identity_core::{
@@ -158,9 +158,12 @@ impl Device {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text)
     }
 
-    /// Opens a message sealed to this device's `enc` for `address`.
+    /// Opens a message sealed to this device's `enc` for `address` (with its string's `r` for
+    /// a pre-join address).
     pub fn open(&self, address: &InboxAddress, sealed: &str) -> InboxPayload {
-        open(&self.enc_secret(), address, sealed).unwrap()
+        let r = self.r();
+        let r = matches!(address, InboxAddress::Pre(_)).then_some(r.as_str());
+        open(&self.enc_secret(), address, r, sealed).unwrap()
     }
 }
 
@@ -487,7 +490,14 @@ impl Person {
             &self.current_master(),
         )
         .map_err(|e| e.to_string())?;
-        seal(enc, &self.joined(key_id), &payload, &mut rand::rngs::OsRng).map_err(|e| e.to_string())
+        seal(
+            enc,
+            &self.joined(key_id),
+            None,
+            &payload,
+            &mut rand::rngs::OsRng,
+        )
+        .map_err(|e| e.to_string())
     }
 
     /// The ticket of the bound `offer` (secret `s`), sealed for `device`'s pre-join inbox.
@@ -520,6 +530,7 @@ impl Person {
         seal(
             &enc_of(&device.key),
             &InboxAddress::Pre(device.pre_address()),
+            Some(&device.r()),
             &payload,
             &mut rand::rngs::OsRng,
         )
@@ -544,7 +555,7 @@ impl Person {
 
     /// `key` attested as the recovery key by the current master.
     pub fn attest_recovery(&self, key: String) -> Recovery {
-        attest_recovery_key(&self.chain, key, &self.current_master()).unwrap()
+        attest_recovery_key(&self.chain, key, &Seen::default(), &self.current_master()).unwrap()
     }
 
     /// [`Person::sealed_record`] carrying `recovery` as given, signed by `signer`, a device key
@@ -578,6 +589,7 @@ impl Person {
                 master_index: None,
                 vault: None,
                 operator: None,
+                holder_fact: None,
             },
         );
         seal_record(

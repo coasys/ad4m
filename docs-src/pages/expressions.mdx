@@ -104,6 +104,8 @@ Any agent can retrieve an Expression using its address:
 const expression = await ad4m.expression.get("QmSocialApp123://post789");
 ```
 
+A [bot](./agents) reads only through a Perspective of its grant: `perspective.getLinkedExpression(url)` returns the Expression when a validly signed link of that Perspective names the address as its source or target, and `ad4m.expression.get()` is refused.
+
 The retrieved Expression includes:
 - The original data
 - Who created it (author DID)

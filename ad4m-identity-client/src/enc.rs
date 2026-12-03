@@ -6,8 +6,9 @@
 //! joined inbox through as sealed text (`identity.inboxSealed`); this crate opens each message
 //! with the enc key and checks it against its own fold of the log ([`take_from`]). The adapter
 //! answers `identity.inbox` for its caller, and the master key and the record key typed
-//! ([`KeyCalls`], never as JSON), so every flow runs unchanged over
-//! `ViaExecutor<WithEncKey<R>>`.
+//! ([`KeyCalls`]), so every flow runs unchanged over `ViaExecutor<WithEncKey<R>>`. What this
+//! enc key opens never becomes JSON. A record key it does not open comes from the executor's
+//! wallet (`identity.unwrapRecordKey`) as JSON, which is decoded and wiped.
 //!
 //! A phone has no executor: its `ViaStore` (feature `store`) holds its own enc key, reads the
 //! joined inbox from the store and runs the same `take_from`, so the desktop's custody
@@ -50,10 +51,13 @@ pub trait EncKey {
     fn enc(&self) -> Multikey;
     /// Opens a message sealed for `address` (`coasys:inbox` + address is the seal's `info`, so
     /// a seal for one inbox never opens at another); [`check_payload`] checks it after.
+    /// `r` is the device string's secret for a pre-join address and `None` for a joined one: a
+    /// pre-join message opens only with the `r` that its sender read from the device string.
     /// `Unavailable` keeps the message for the next try; `Sealed` drops it.
     fn open(
         &self,
         address: &InboxAddress,
+        r: Option<&str>,
         sealed: &str,
     ) -> Result<InboxPayload, EncOpenError<InboxError>>;
     /// The record key that `wrapped` (this device's entry of a record's `wrapped`) seals for
@@ -89,9 +93,11 @@ impl EncKey for SoftEncKey {
     fn open(
         &self,
         address: &InboxAddress,
+        r: Option<&str>,
         sealed: &str,
     ) -> Result<InboxPayload, EncOpenError<InboxError>> {
-        ad4m_identity_core::inbox::open(&self.secret, address, sealed).map_err(EncOpenError::Sealed)
+        ad4m_identity_core::inbox::open(&self.secret, address, r, sealed)
+            .map_err(EncOpenError::Sealed)
     }
 
     fn unwrap_record_key(
@@ -152,7 +158,7 @@ pub(crate) fn take_from(
 ) -> Result<Taken, EncOpenError<InboxError>> {
     let mut drop = Vec::new();
     for message in messages {
-        let payload = match enc.open(&message.address(), &message.sealed) {
+        let payload = match enc.open(&message.address(), None, &message.sealed) {
             Ok(payload) => payload,
             Err(EncOpenError::Sealed(_)) => {
                 drop.push(message.id.clone());
@@ -310,7 +316,7 @@ impl<R: ExecutorRpc> WithEncKey<R> {
     async fn inbox(&self) -> Result<Value, RpcError> {
         let mut entries = Vec::new();
         for message in self.sealed().await? {
-            let payload = match self.enc.open(&message.address(), &message.sealed) {
+            let payload = match self.enc.open(&message.address(), None, &message.sealed) {
                 Ok(payload) => payload,
                 Err(EncOpenError::Sealed(_)) => continue,
                 Err(EncOpenError::Unavailable(m)) => {
@@ -496,7 +502,7 @@ mod tests {
             kel_hash: chain.hash_at(seq).unwrap().clone(),
         };
         let payload = sign_payload(to.key(), body, NOW, by, signer).unwrap();
-        let sealed = seal(enc, &address, &payload, &mut rand_core::OsRng).unwrap();
+        let sealed = seal(enc, &address, None, &payload, &mut rand_core::OsRng).unwrap();
         SealedInboxMessage {
             id: id.into(),
             sealed,
@@ -571,6 +577,7 @@ mod tests {
         fn open(
             &self,
             _: &InboxAddress,
+            _: Option<&str>,
             _: &str,
         ) -> Result<InboxPayload, EncOpenError<InboxError>> {
             Err(EncOpenError::Unavailable("locked".into()))

@@ -9,18 +9,22 @@ use ad4m_identity_core::inbox::{
 };
 use ad4m_identity_core::link::OfferKind;
 use ad4m_identity_core::record::{
-    self, open_record, verify_receipt, RecordReceipt, RecoveryAttestation, SealedRecord, Writer,
+    self, open_record, verify_receipt, RecordReceipt, RecoveryAttestation, SealedRecord, Seen,
+    Writer,
 };
 use ad4m_identity_core::requests::{
     verify_posted, BoxedRequest, MAX_OPEN_REQUESTS, MAX_OPEN_REQUESTS_PER_KEY, REQUEST_TTL_S,
 };
 use ad4m_identity_core::{x25519_multikey_of, BotScope, X25519Secret};
 use axum::http::StatusCode;
+use base64::Engine as _;
 use ed25519_dalek::SigningKey;
 use identity_store::Fault;
 use serde_json::{json, Value};
 
-use common::agent::{person_enc_secret, Device, Person, RECORD_DEVICE_NAME, UNOPENABLE_SEALED};
+use common::agent::{
+    person_enc_secret, test_store_did, Device, Person, RECORD_DEVICE_NAME, UNOPENABLE_SEALED,
+};
 use common::{Reply, TestStore, T0};
 
 // ----- helpers -----
@@ -72,6 +76,17 @@ async fn signed_body(
     let bytes = body(value);
     let header = person.request(signer.0, signer.1, method, path, &bytes, t.now() + 60);
     t.send(method, path, Some(bytes), Some(header)).await
+}
+
+/// The refusal of a request whose nonce the store has seen.
+fn assert_nonce_seen(reply: &Reply) {
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
+    assert_eq!(reply.body["error"], "signer", "{}", reply.body);
+    assert!(
+        reply.body.to_string().contains("the nonce was seen"),
+        "{}",
+        reply.body
+    );
 }
 
 fn bot_scope() -> BotScope {
@@ -128,6 +143,7 @@ async fn the_master_writes_a_joined_inbox_and_only_its_device_reads_and_acknowle
     let payload = ad4m_identity_core::inbox::open(
         &person_enc_secret(&alice, 1),
         &alice.joined("d1"),
+        None,
         &sealed,
     )
     .unwrap();
@@ -249,24 +265,70 @@ async fn an_inbox_read_pages_by_a_rising_seq_within_a_byte_budget_and_the_reader
 }
 
 #[tokio::test]
-async fn a_refused_acknowledgement_spends_no_nonce() {
+async fn a_refused_acknowledgement_spends_its_nonce() {
     let t = TestStore::with_identity_burst(100);
     let alice = Person::new("alice");
     t.publish(&alice).await;
+    let d1 = ("d1", &alice.device_key(1));
     let ack = format!("/v1/inbox/{}/d1/nosuchmessage", alice.scid());
-    let header = alice.request(
-        "d1",
-        &alice.device_key(1),
-        "DELETE",
-        &ack,
-        b"",
-        t.now() + 60,
-    );
+    let header = alice.request(d1.0, d1.1, "DELETE", &ack, b"", t.now() + 60);
     let first = t.send("DELETE", &ack, None, Some(header.clone())).await;
     assert_eq!(first.status, StatusCode::NOT_FOUND);
-    // The 404 rolled the nonce back with the delete: the same request answers the same.
-    let again = t.send("DELETE", &ack, None, Some(header)).await;
-    assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.body);
+    assert_nonce_seen(&t.send("DELETE", &ack, None, Some(header)).await);
+}
+
+#[tokio::test]
+async fn a_refused_write_spends_its_nonce() {
+    // One token per key, so the second post is refused until the bucket refills.
+    let t = TestStore::with_settings(identity_store::Settings {
+        identity_burst: 1,
+        ..identity_store::Settings::default()
+    });
+    let alice = Person::new("alice");
+    t.publish(&alice).await;
+    let path = format!("/v1/requests/{}", alice.scid());
+    let d1 = ("d1", &alice.device_key(1));
+    let send = json!({"body": {"kind": "send-master"}, "expires": T0 + 3600});
+    let first = signed_body(&t, &alice, "POST", &path, &send, d1).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.body);
+
+    // The second send-master drops the older one and then finds no token.
+    let bytes = body(&send);
+    let header = alice.request(d1.0, d1.1, "POST", &path, &bytes, T0 + 300);
+    let refused = t
+        .send("POST", &path, Some(bytes.clone()), Some(header.clone()))
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        refused.body
+    );
+
+    // The bucket refills; whoever saw the refused post sends it again.
+    t.set_now(T0 + 240);
+    assert_nonce_seen(&t.send("POST", &path, Some(bytes), Some(header)).await);
+    // Only the nonce of the refused post was kept: the older request is still there.
+    let list = signed(&t, &alice, "GET", &path, d1).await;
+    assert_eq!(list.body.as_array().unwrap().len(), 1, "{}", list.body);
+    assert_eq!(list.body[0]["id"], first.body["id"]);
+}
+
+#[tokio::test]
+async fn a_refused_record_write_spends_its_nonce() {
+    let t = TestStore::with_identity_burst(100);
+    let alice = Person::new("alice");
+    t.publish(&alice).await;
+    let path = format!("/v1/private/{}", alice.scid());
+    let d1 = ("d1", &alice.device_key(1));
+    let v2 = body(&serde_json::to_value(alice.sealed_record(2, None)).unwrap());
+    let header = alice.request(d1.0, d1.1, "PUT", &path, &v2, t.now() + 60);
+    let refused = t
+        .send("PUT", &path, Some(v2.clone()), Some(header.clone()))
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    // Refused for its nonce now, before the version is looked at.
+    assert_nonce_seen(&t.send("PUT", &path, Some(v2), Some(header)).await);
 }
 
 #[tokio::test]
@@ -506,7 +568,7 @@ async fn bound_offer(
 }
 
 fn bind(person: &Person, offer_id: &str, device: &Device) -> Value {
-    json!({"scid": person.scid(), "offerId": offer_id, "sign": device.sign_key(), "r": device.r()})
+    json!({"scid": person.scid(), "offerId": offer_id, "sign": device.sign_key()})
 }
 
 async fn put_pre(
@@ -663,7 +725,7 @@ async fn reply_id(t: &TestStore, reader: &Device, path: &str) -> String {
 }
 
 #[tokio::test]
-async fn a_pre_join_write_needs_the_open_bound_offer_its_r_and_the_master_that_opened_it() {
+async fn a_pre_join_write_needs_the_open_bound_offer_and_the_master_that_opened_it() {
     let t = TestStore::with_identity_burst(100);
     let (mut alice, phone) = alice_with_phone(&t).await;
     let desk = Device::new("alice desk");
@@ -692,10 +754,10 @@ async fn a_pre_join_write_needs_the_open_bound_offer_its_r_and_the_master_that_o
         )
         .await,
     );
-    // The wrong r for the address.
+    // A write that still carries r (the store must never learn it): 400.
     let mut b = bind(&alice, &offer_id, &desk);
-    b["r"] = json!(bs58::encode([4u8; 16]).into_string());
-    refused(
+    b["r"] = json!(desk.r());
+    assert_eq!(
         put_pre(
             &t,
             &alice,
@@ -703,7 +765,9 @@ async fn a_pre_join_write_needs_the_open_bound_offer_its_r_and_the_master_that_o
             &json!({"sealed": sealed, "bind": b}),
             as_master,
         )
-        .await,
+        .await
+        .status,
+        StatusCode::BAD_REQUEST
     );
     // Signed by a device key.
     let write = json!({"sealed": sealed, "bind": bind(&alice, &offer_id, &desk)});
@@ -739,6 +803,82 @@ async fn a_pre_join_write_needs_the_open_bound_offer_its_r_and_the_master_that_o
     refused(put_pre(&t, &alice, &address, &write, as_master).await);
     let path = format!("/v1/inbox/pre/{address}");
     assert_eq!(pre_read(&t, &desk, "GET", &path).await.body, json!([]));
+}
+
+/// 1632-N1: a pre-join read carries no `r`, so the store cannot check that the reader's key is
+/// the address's. It serves a reader only the messages whose writer bound them to the reader's
+/// key, and a header that still carries `r` is refused.
+#[tokio::test]
+async fn a_pre_join_reader_sees_only_the_messages_bound_to_its_key_and_sends_no_r() {
+    let t = TestStore::with_identity_burst(100);
+    let mut alice = Person::new("alice");
+    t.publish(&alice).await;
+    let desk = Device::new("alice desk");
+    let (offer, s) = bound_offer(&t, &mut alice, &desk).await;
+    let address = desk.pre_address();
+    let sealed = alice.seal_ticket(&desk, &offer, s);
+    let write = json!({"sealed": sealed, "bind": bind(&alice, &offer.offer.offer_id, &desk)});
+    let m = (alice.master_id(), alice.current_master());
+    let reply = put_pre(&t, &alice, &address, &write, (&m.0, &m.1)).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+
+    let path = format!("/v1/inbox/pre/{address}");
+    // The device's own read carries no r and sees its message.
+    let header = desk.pre_auth("GET", &path, t.now() + 60);
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(header.as_bytes())
+        .unwrap();
+    let value: Value = serde_json::from_slice(&decoded).unwrap();
+    assert!(value.get("r").is_none(), "{value}");
+    let reply = pre_read(&t, &desk, "GET", &path).await;
+    assert_eq!(reply.body.as_array().unwrap().len(), 1, "{}", reply.body);
+
+    // Another key, reading the same address (it learned the address, not r): nothing.
+    let other = Device::new("someone else");
+    let auth = other.pre_auth_value(&test_store_did(), "GET", &path, t.now() + 60);
+    let mut auth = serde_json::to_value(&auth).unwrap();
+    auth["address"] = json!(address);
+    auth.as_object_mut().unwrap().remove("sig");
+    let bytes = ad4m_identity_core::signing_bytes("coasys:inbox-read", &auth).unwrap();
+    auth["sig"] = json!(ad4m_hash_chain::encode_proof_value(
+        &ed25519_dalek::Signer::sign(&other.key, &bytes).to_bytes()
+    ));
+    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(ad4m_hash_chain::canonical_json(&auth).unwrap());
+    let reply = t
+        .send_with("GET", &path, None, None, &[("x-coasys-inbox", &header)])
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body, json!([]));
+    // It cannot acknowledge (delete) the device's message either.
+    let id = reply_id(&t, &desk, &path).await;
+    let ack = format!("{path}/{id}");
+    let auth = other.pre_auth_value(&test_store_did(), "DELETE", &ack, t.now() + 60);
+    let mut auth = serde_json::to_value(&auth).unwrap();
+    auth["address"] = json!(address);
+    auth.as_object_mut().unwrap().remove("sig");
+    let bytes = ad4m_identity_core::signing_bytes("coasys:inbox-read", &auth).unwrap();
+    auth["sig"] = json!(ad4m_hash_chain::encode_proof_value(
+        &ed25519_dalek::Signer::sign(&other.key, &bytes).to_bytes()
+    ));
+    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(ad4m_hash_chain::canonical_json(&auth).unwrap());
+    let reply = t
+        .send_with("DELETE", &ack, None, None, &[("x-coasys-inbox", &header)])
+        .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+    assert_eq!(t.count("inbox"), 1);
+
+    // A header that still carries r is refused.
+    let auth = desk.pre_auth_value(&test_store_did(), "GET", &path, t.now() + 60);
+    let mut auth = serde_json::to_value(&auth).unwrap();
+    auth["r"] = json!(desk.r());
+    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(ad4m_hash_chain::canonical_json(&auth).unwrap());
+    let reply = t
+        .send_with("GET", &path, None, None, &[("x-coasys-inbox", &header)])
+        .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
 }
 
 #[tokio::test]
@@ -824,8 +964,7 @@ async fn one_offer_holds_at_most_two_pre_join_messages_over_every_address() {
         .into_iter()
         .map(|r| {
             let address = pre_address(&desk.sign_key(), &r).unwrap();
-            let mut b = bind(&alice, &offer.offer.offer_id, &desk);
-            b["r"] = json!(r);
+            let b = bind(&alice, &offer.offer.offer_id, &desk);
             (address, json!({"sealed": sealed, "bind": b}))
         })
         .collect();
@@ -893,6 +1032,7 @@ async fn a_record_is_kept_with_rising_versions_and_read_by_the_identitys_keys() 
         ["receipt", "version"]
     );
     assert_eq!(receipt.seq, alice.chain.head().seq);
+    assert_eq!(receipt.kel_hash, alice.chain.head().hash);
     assert_eq!(receipt.store, format!("did:key:{}", t.store_key()));
     let read: SealedRecord = serde_json::from_value(v1_json.clone()).unwrap();
     assert_eq!(
@@ -917,7 +1057,7 @@ async fn a_record_is_kept_with_rising_versions_and_read_by_the_identitys_keys() 
             &receipt,
             &alice.chain,
             &[t.store_key()],
-            1,
+            &mut Seen::default(),
             entry,
             &secret,
         )
@@ -1031,7 +1171,15 @@ async fn a_stored_record_outlives_its_writers_revocation_or_rotation() {
         ("d2", phone.enc_secret()),
         ("recovery", recovery.clone()),
     ] {
-        let record = open_record(&sealed, &receipt, &alice.chain, &stores, 1, entry, &secret);
+        let record = open_record(
+            &sealed,
+            &receipt,
+            &alice.chain,
+            &stores,
+            &mut Seen::default(),
+            entry,
+            &secret,
+        );
         assert_eq!(
             record.map(|r| r.devices["d1"].name.clone()),
             Ok(RECORD_DEVICE_NAME.to_string()),
@@ -1086,7 +1234,7 @@ async fn a_stored_record_outlives_its_writers_revocation_or_rotation() {
         &receipt,
         &alice.chain,
         &stores,
-        3,
+        &mut Seen::default(),
         "d1",
         &person_enc_secret(&alice, 1),
     )
@@ -1208,9 +1356,10 @@ async fn the_recovery_key_needs_the_current_masters_attestation() {
     // Attested by d1 itself, under its own id or naming the master: 400 attestation.
     for key_id in ["d1", "m0"] {
         let mut self_attested = alice.sealed_record(1, Some(key_a.clone()));
-        let bytes = record::attestation_signing_bytes(&alice.scid(), &key_a, key_id).unwrap();
+        let bytes = record::attestation_signing_bytes(&alice.scid(), &key_a, key_id, 1).unwrap();
         self_attested.recovery_attestation = Some(RecoveryAttestation {
             key_id: key_id.into(),
+            n: 1,
             sig: ad4m_hash_chain::encode_proof_value(
                 &ed25519_dalek::Signer::sign(&d1_key, &bytes).to_bytes(),
             ),
@@ -1847,7 +1996,7 @@ async fn an_inbox_message_lives_the_ttl_its_writer_set_up_to_30_days() {
     assert_eq!(t.open_offer(&offer).await.status, StatusCode::CREATED);
     let path = format!("/v1/inbox/pre/{}", phone.pre_address());
     let bind = json!({"scid": alice.scid(), "offerId": offer.offer.offer_id,
-        "sign": phone.sign_key(), "r": phone.r()});
+        "sign": phone.sign_key()});
     for (ttl, life) in [(60, 60), (3600, 300)] {
         let write = json!({"sealed": UNOPENABLE_SEALED, "bind": bind, "ttl": ttl});
         let reply = signed_body(&t, &alice, "PUT", &path, &write, master).await;
@@ -1877,6 +2026,7 @@ async fn a_master_message_goes_through_the_store_and_lasts_a_day() {
     let payload = ad4m_identity_core::inbox::open(
         &person_enc_secret(&alice, 1),
         &alice.joined("d1"),
+        None,
         &sealed,
     )
     .unwrap();

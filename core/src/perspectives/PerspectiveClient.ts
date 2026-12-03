@@ -654,6 +654,14 @@ export class PerspectiveClient {
         )
     }
 
+    /**
+     * The Expression at `url`, when a link of the perspective names it as its source or
+     * target. Rejects with 404 when none does. A bot reads expressions only this way.
+     */
+    async getLinkedExpression(uuid: string, url: string): Promise<ExpressionRendered | null> {
+        return this.#apiClient.call('perspective.getLinkedExpression', { uuid, url })
+    }
+
     // ExpressionClient functions, needed for Subjects:
     async getExpression(expressionURI: string): Promise<ExpressionRendered> {
         return await this.#expressionClient!.get(expressionURI)

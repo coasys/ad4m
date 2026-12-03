@@ -21,8 +21,10 @@ use ad4m_identity_client::{
     ClientError, EncKey, EncOpenError, ExecutorRpc, MemoryVault, OsRandom, Random, Secret,
     SoftEncKey, SystemClock, Vault, ViaExecutor,
 };
-use ad4m_identity_core::inbox::{InboxAddress, InboxError, InboxPayload, MASTER_TTL_S};
-use ad4m_identity_core::link::{DeviceString, OfferKind};
+use ad4m_identity_core::inbox::{
+    pre_address, seal, InboxAddress, InboxError, InboxPayload, MASTER_TTL_S,
+};
+use ad4m_identity_core::link::{match_code, DeviceString, OfferKind};
 use ad4m_identity_core::record::{
     DeviceEntry, DeviceKind, HoldsMaster, RecordError, RECORD_KEY_LEN,
 };
@@ -31,15 +33,18 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::Request;
 use axum::Router;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use ed25519_dalek::SigningKey;
 use http_body_util::BodyExt;
 use identity_store::db::Db;
 use identity_store::{router, system_clock, Settings, Store, StoreKey};
+use rand_core::OsRng;
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 
 const STORE_URL: &str = "http://store.test";
@@ -145,12 +150,13 @@ impl EncKey for LockableEncKey {
     fn open(
         &self,
         address: &InboxAddress,
+        r: Option<&str>,
         sealed: &str,
     ) -> Result<InboxPayload, EncOpenError<InboxError>> {
         if self.lock.load(Ordering::Relaxed) {
             return Err(EncOpenError::Unavailable("the keystore is locked".into()));
         }
-        self.inner.open(address, sealed)
+        self.inner.open(address, r, sealed)
     }
 
     fn unwrap_record_key(
@@ -236,6 +242,7 @@ fn entry(name: &str, kind: DeviceKind) -> DeviceEntry {
         master_index: None,
         vault: None,
         operator: None,
+        holder_fact: None,
     }
 }
 
@@ -748,6 +755,279 @@ async fn a_phone_claims_a_ticket_from_its_pre_join_inbox() {
     let entries = inbox(&phone_rpc).await;
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["kind"].as_str().unwrap(), "master");
+}
+
+/// The seed of the phone whose pre-join traffic the `r` tests watch.
+const SCANNED_SEED: u8 = 3;
+
+/// Rewrites one `sealed` text of a pre-join read's reply.
+type Reseal = Box<dyn Fn(&str) -> String + Send>;
+
+/// An `HttpClient` that keeps every request the phone sends and, once `reseal` is set,
+/// rewrites the messages the store serves from the pre-join inbox.
+struct TapHttp {
+    inner: RouterHttp,
+    sent: Arc<Mutex<Vec<HttpRequest>>>,
+    reseal: Arc<Mutex<Option<Reseal>>>,
+}
+
+#[async_trait(?Send)]
+impl HttpClient for TapHttp {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let pre_read = request.method == "GET" && request.url.contains("/v1/inbox/pre/");
+        self.sent.lock().unwrap().push(HttpRequest {
+            method: request.method.clone(),
+            url: request.url.clone(),
+            headers: request.headers.clone(),
+            body: request.body.clone(),
+        });
+        let mut response = self.inner.send(request).await?;
+        if let Some(reseal) = self.reseal.lock().unwrap().as_ref().filter(|_| pre_read) {
+            let mut listed: Vec<Value> = serde_json::from_slice(&response.body).unwrap();
+            for message in &mut listed {
+                message["sealed"] = json!(reseal(message["sealed"].as_str().unwrap()));
+            }
+            response.body = serde_json::to_vec(&listed).unwrap();
+        }
+        Ok(response)
+    }
+}
+
+/// A phone whose requests and pre-join replies the test sees, a holder that scanned its
+/// device string, and the identity's offer whose ticket waits for it.
+struct Scanned {
+    router: Router,
+    _dir: tempfile::TempDir,
+    phone: ViaExecutor<ViaStore>,
+    sent: Arc<Mutex<Vec<HttpRequest>>>,
+    reseal: Arc<Mutex<Option<Reseal>>>,
+    device: DeviceString,
+}
+
+impl Scanned {
+    async fn new() -> Scanned {
+        let (router, dir) = store();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let reseal = Arc::new(Mutex::new(None));
+        let key = SigningKey::from_bytes(&[SCANNED_SEED; 32]);
+        let enc = SoftEncKey::from_ed25519(&key);
+        let phone = ViaExecutor::new(ViaStore::new(
+            Box::new(TapHttp {
+                inner: RouterHttp {
+                    router: router.clone(),
+                },
+                sent: sent.clone(),
+                reseal: reseal.clone(),
+            }),
+            Box::new(key),
+            Box::new(enc),
+            Box::new(SystemClock),
+            Box::new(OsRandom),
+            StoreEndpoint {
+                url: STORE_URL.to_string(),
+                keys: store_keys(),
+            },
+            None,
+        ));
+        let prepared = phone
+            .rpc()
+            .call("identity.prepareDevice", json!({}))
+            .await
+            .unwrap();
+        let device = DeviceString::parse(prepared["device"].as_str().unwrap()).unwrap();
+        Scanned {
+            router,
+            _dir: dir,
+            phone,
+            sent,
+            reseal,
+            device,
+        }
+    }
+
+    /// Serves the phone every ticket opened with its device string's `r` and sealed again
+    /// under `under_r`, to the same address.
+    fn reseal_under(&self, under_r: String) {
+        let r = self.device.r.clone();
+        let address = InboxAddress::Pre(pre_address(&self.device.sign, &r).unwrap());
+        let enc = SoftEncKey::from_ed25519(&SigningKey::from_bytes(&[SCANNED_SEED; 32]));
+        *self.reseal.lock().unwrap() = Some(Box::new(move |sealed| {
+            let payload = enc.open(&address, Some(&r), sealed).unwrap();
+            seal(&enc.enc(), &address, Some(&under_r), &payload, &mut OsRng).unwrap()
+        }));
+    }
+}
+
+/// A device string's `r` that is not `r`.
+fn another_r(r: &str) -> String {
+    let other = bs58::encode([9u8; 16]).into_string();
+    assert_ne!(other, r);
+    other
+}
+
+// `r` is the secret the phone shares with the holder that scanned its string. From the
+// pre-join read to the joined inbox, no URL, header or body the phone sends carries it.
+#[tokio::test]
+async fn nothing_a_phone_sends_to_the_store_carries_r() {
+    let scanned = Scanned::new().await;
+    let holder = phone(&scanned.router, 1, None);
+    let holder_vault = MemoryVault::new();
+    let did = create(&holder, &holder_vault, 61).await;
+    let flow = LinkFlow::scan(
+        &holder,
+        &holder_vault,
+        &did,
+        OfferKind::Device,
+        &scanned.device,
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+
+    let ticket = inbox(&scanned.phone).await.remove(0);
+    accept(&scanned.phone, &ticket["offerId"]).await;
+    let claimed = flow.wait_for_claim().await.unwrap();
+    flow.confirm(&claimed, this_phone(), true).await.unwrap();
+    join_status(&scanned.phone, &ticket["offerId"]).await;
+    take_master(&scanned.phone, &MemoryVault::new(), &OsRandom)
+        .await
+        .unwrap()
+        .expect("the master key arrived");
+
+    let r = &scanned.device.r;
+    let sent = scanned.sent.lock().unwrap();
+    let mut pre_auths = 0;
+    for request in sent.iter() {
+        let line = format!("{} {}", request.method, request.url);
+        assert!(!request.url.contains(r), "r in the URL: {line}");
+        assert!(
+            !String::from_utf8_lossy(&request.body).contains(r),
+            "r in the body of {line}"
+        );
+        for (name, value) in &request.headers {
+            assert!(!value.contains(r), "r in {name} of {line}");
+            if !name.starts_with("x-coasys-") {
+                continue;
+            }
+            let json = String::from_utf8(URL_SAFE_NO_PAD.decode(value).unwrap()).unwrap();
+            assert!(!json.contains(r), "r in {name} of {line}: {json}");
+            if name == "x-coasys-inbox" {
+                let auth: Value = serde_json::from_str(&json).unwrap();
+                assert!(auth.get("r").is_none(), "{auth}");
+                pre_auths += 1;
+            }
+        }
+    }
+    // The pre-join read and the ticket's acknowledgement were among the requests.
+    assert!(pre_auths >= 2, "{pre_auths} pre-join requests");
+}
+
+// The ticket's seal covers `r`: the phone opens a ticket sealed under its own `r` only, so a
+// sender that knows its public keys and its inbox but not `r` gets no claim from it.
+#[tokio::test]
+async fn a_ticket_sealed_under_another_r_does_not_open_on_the_phone() {
+    for own_r in [true, false] {
+        let scanned = Scanned::new().await;
+        let holder = phone(&scanned.router, 1, None);
+        let holder_vault = MemoryVault::new();
+        let did = create(&holder, &holder_vault, 62).await;
+        LinkFlow::scan(
+            &holder,
+            &holder_vault,
+            &did,
+            OfferKind::Device,
+            &scanned.device,
+            STORE_URL,
+            &SystemClock,
+            &OsRandom,
+        )
+        .await
+        .unwrap();
+        let r = &scanned.device.r;
+        scanned.reseal_under(if own_r { r.clone() } else { another_r(r) });
+
+        let entries = inbox(&scanned.phone).await;
+        // The same rewrite under the right `r` is claimed: only `r` tells the two apart.
+        assert_eq!(entries.len(), usize::from(own_r), "{entries:?}");
+    }
+}
+
+// A ticket opens neither without `r` nor under another one, through the phone's `EncKey`.
+#[tokio::test]
+async fn a_phones_enc_key_does_not_open_a_ticket_without_r() {
+    let scanned = Scanned::new().await;
+    let holder = phone(&scanned.router, 1, None);
+    let holder_vault = MemoryVault::new();
+    let did = create(&holder, &holder_vault, 63).await;
+    LinkFlow::scan(
+        &holder,
+        &holder_vault,
+        &did,
+        OfferKind::Device,
+        &scanned.device,
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    // Keeps the sealed text the store serves.
+    let served = Arc::new(Mutex::new(String::new()));
+    let keep = served.clone();
+    *scanned.reseal.lock().unwrap() = Some(Box::new(move |sealed| {
+        *keep.lock().unwrap() = sealed.to_string();
+        sealed.to_string()
+    }));
+    assert_eq!(inbox(&scanned.phone).await.len(), 1);
+
+    let sealed = served.lock().unwrap().clone();
+    let r = &scanned.device.r;
+    let address = InboxAddress::Pre(pre_address(&scanned.device.sign, r).unwrap());
+    let enc = SoftEncKey::from_ed25519(&SigningKey::from_bytes(&[SCANNED_SEED; 32]));
+    assert!(enc.open(&address, Some(r), &sealed).is_ok());
+    for wrong in [None, Some(another_r(r))] {
+        assert!(
+            matches!(
+                enc.open(&address, wrong.as_deref(), &sealed),
+                Err(EncOpenError::Sealed(_))
+            ),
+            "opened with r = {wrong:?}"
+        );
+    }
+}
+
+// The two screens compare the match code: the phone's is the holder's for the same offer and
+// `r`, and neither is the code of another `r` or of none.
+#[tokio::test]
+async fn a_phones_match_code_is_the_holders_and_covers_r() {
+    let scanned = Scanned::new().await;
+    let holder = phone(&scanned.router, 1, None);
+    let holder_vault = MemoryVault::new();
+    let did = create(&holder, &holder_vault, 64).await;
+    let flow = LinkFlow::scan(
+        &holder,
+        &holder_vault,
+        &did,
+        OfferKind::Device,
+        &scanned.device,
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+
+    let ticket = inbox(&scanned.phone).await.remove(0);
+    let claimed = flow.wait_for_claim().await.unwrap();
+    assert_eq!(ticket["matchCode"], json!(claimed.match_code));
+    let offer_id = ticket["offerId"].as_str().unwrap();
+    let code = |r: Option<&str>| match_code(scid(&did), offer_id, &scanned.device.sign, r);
+    let r = &scanned.device.r;
+    assert_eq!(claimed.match_code, code(Some(r)));
+    assert_ne!(claimed.match_code, code(Some(&another_r(r))));
+    assert_ne!(claimed.match_code, code(None));
 }
 
 // A phone without the master key posts `send-master` (signed by its device key); the holder

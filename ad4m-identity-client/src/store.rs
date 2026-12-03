@@ -17,7 +17,8 @@
 //!   version. An `EncOpenError::Unavailable` (a locked keystore) keeps the message and
 //!   answers 503; a `Sealed` drops it.
 //! - `clock` and `random`: a signed request's `expires` and `nonce`, and a device string's
-//!   `r`.
+//!   `r`. `r` is the secret the device string shares with the holder that scans it: it opens
+//!   the ticket and goes into the match code, and no request to the store carries it.
 //! - [`StoreEndpoint`]: the store's base URL (an offer or device string names it) and the
 //!   store keys (Ed25519 multikeys) a signed head must be signed by — the executor's
 //!   `identity.storeKeys`. With no key, the calls that sign or commit refuse
@@ -52,13 +53,14 @@
 //! | `joinStatus` | `GET /v1/offers/{scid}/{offerId}/state?key=`; `awaiting-accept` until accepted |
 //! | `acceptJoin`, `cancelJoin` | local: the person's answer to a held claim |
 //! | `devices` | folded `GET /v1/logs/{scid}`, the record's names stay in the app |
-//! | `prepareDevice` | local device string; `identity.inbox` reads `/v1/inbox/pre/{a}` |
-//! | `inbox` | `GET /v1/inbox/pre/{a}` (`X-Coasys-Inbox`), `GET /v1/inbox/{scid}/{keyId}` (signed) |
+//! | `prepareDevice` | local device string with a fresh `r`; `identity.inbox` reads `/v1/inbox/pre/{a}`, `a` = H(`sign`, `r`) |
+//! | `inbox` | `GET /v1/inbox/pre/{a}` (`X-Coasys-Inbox`, signed by `sign`, no `r`; a ticket opens only with `r`), `GET /v1/inbox/{scid}/{keyId}` (signed) |
 //! | `inboxAck` | `DELETE /v1/inbox/{scid}/{keyId}/{id}` signed by `device` |
 //! | `take_master` ([`KeyCalls`], typed) | the joined read above; each message opened by `enc`, checked against the log |
 //! | `inboxPut` | `PUT /v1/inbox/pre/{a}` / `PUT /v1/inbox/{scid}/{keyId}` with the caller's request |
 //! | `record` | `GET /v1/private/{scid}`: `device`-signed, or the caller's master-signed request |
-//! | `recordPut` | `PUT /v1/private/{scid}` the same way (`404`/`200` → `null`/record) |
+//! | `recordPut` | `PUT /v1/private/{scid}` the same way; the store's `{version, receipt}` plus the envelope's `sig` |
+//! | `signHolderFact` | local: `device` signs this device's holder fact |
 //! | `unwrap_record_key` ([`KeyCalls`], typed) | local: `enc` unwraps this device's entry |
 //! | `requests` | `GET /v1/requests/{scid}?since=` signed by `device` |
 //! | `postRequest` | `POST /v1/requests/{scid}` signed by `device` |
@@ -83,7 +85,9 @@ use ad4m_identity_core::inbox::{
     PreInboxAuth,
 };
 use ad4m_identity_core::link::{decode_secret, make_claim, match_code, DeviceString, OfferString};
-use ad4m_identity_core::record::{envelope_signing_bytes, SealedRecord, RECORD_KEY_LEN};
+use ad4m_identity_core::record::{
+    envelope_signing_bytes, HolderFact, SealedRecord, RECORD_KEY_LEN,
+};
 use ad4m_identity_core::{
     did_of, is_ed25519_multikey, scid_of, signing_bytes, Event, HeadStatement, KelChain, Op,
     REQUEST_DOMAIN,
@@ -1189,17 +1193,25 @@ impl ViaStore {
             .ok_or_else(|| bad_request("offer is an offer string or link"))?;
         let offer =
             OfferString::parse_link(offer).map_err(|e| bad_request(format!("the offer: {e}")))?;
-        self.claim(&offer, params["hint"].as_str().map(str::to_string), params)
-            .await
+        self.claim(
+            &offer,
+            params["hint"].as_str().map(str::to_string),
+            params,
+            None,
+        )
+        .await
     }
 
     /// The claim of `offer` with this device's keys — `identity.claimOffer`, and a ticket
-    /// claimed through `identity.inbox` (which carries `can_keep_master`, not a param).
+    /// claimed through `identity.inbox` (which carries `can_keep_master`, not a param). `r` is
+    /// the device string's `r` the match code covers on the device-string path, else `None`;
+    /// it is never sent.
     async fn claim(
         &self,
         offer: &OfferString,
         hint: Option<String>,
         params: &Value,
+        r: Option<&str>,
     ) -> Result<Value, RpcError> {
         if !self.trusted() {
             return Err(no_store_keys());
@@ -1264,7 +1276,7 @@ impl ViaStore {
         Ok(json!({
             "did": did_of(&offer.scid),
             "offerId": offer.offer_id,
-            "matchCode": match_code(&offer.scid, &offer.offer_id, &self.device.key()),
+            "matchCode": match_code(&offer.scid, &offer.offer_id, &self.device.key(), r),
             "kind": receipt["kind"],
             "expires": receipt["expires"],
             "needsAccept": !accepted,
@@ -1470,10 +1482,11 @@ impl ViaStore {
             };
             for message in listed {
                 let id = message["id"].as_str().unwrap_or_default().to_string();
-                match self
-                    .enc
-                    .open(&sealed_at, message["sealed"].as_str().unwrap_or_default())
-                {
+                match self.enc.open(
+                    &sealed_at,
+                    None,
+                    message["sealed"].as_str().unwrap_or_default(),
+                ) {
                     Ok(payload) => {
                         // `Opened` wipes the payload's secret on drop.
                         let payload = Opened(payload);
@@ -1532,10 +1545,10 @@ impl ViaStore {
     ) -> Result<Option<Value>, RpcError> {
         let id = message["id"].as_str().unwrap_or_default().to_string();
         let sealed_at = InboxAddress::Pre(pre.address.clone());
-        let payload = match self
-            .enc
-            .open(&sealed_at, message["sealed"].as_str().unwrap_or_default())
-        {
+        // The seal covers the device string's `r`, which only the holder that scanned the
+        // string knows: a message sealed without it, or under another, does not open.
+        let sealed = message["sealed"].as_str().unwrap_or_default();
+        let payload = match self.enc.open(&sealed_at, Some(&pre.r), sealed) {
             Ok(payload) => Opened(payload),
             Err(EncOpenError::Sealed(_)) => {
                 self.ack_pre(pre, &id).await;
@@ -1571,6 +1584,7 @@ impl ViaStore {
                 &offer.0,
                 None,
                 &json!({ "canKeepMaster": self.can_keep_master }),
+                Some(&pre.r),
             )
             .await;
         drop(offer);
@@ -1714,7 +1728,8 @@ impl ViaStore {
     /// the bytes the request's `bodyHash` covers — and the caller's master-signed request or
     /// `device`'s. An envelope with an empty `sig` is this device's write: its `signer` must
     /// be this device key's id, and `device` signs the envelope here (the executor signs it
-    /// in the wallet). A signed envelope — a master-signed write — passes unchanged.
+    /// in the wallet). A signed envelope — a master-signed write — passes unchanged. Answers
+    /// `{version, sig, receipt}`, as the executor does.
     async fn record_put(&self, params: &Value) -> Result<Value, RpcError> {
         let mut sealed: SealedRecord = serde_json::from_value(params["record"].clone())
             .map_err(|e| bad_request(format!("record: {e}")))?;
@@ -1733,7 +1748,7 @@ impl ViaStore {
             position = Some(at);
         }
         let body = body_bytes(&sealed)?;
-        if let Some(request) = params.get("request").filter(|r| !r.is_null()) {
+        let mut stored = if let Some(request) = params.get("request").filter(|r| !r.is_null()) {
             let request = signed_request_of(request)?;
             let scid = record_scid(&request, "PUT")?;
             self.fetch(
@@ -1742,7 +1757,7 @@ impl ViaStore {
                 Some(body),
                 Auth::Request(&request),
             )
-            .await
+            .await?
         } else {
             let position = match position {
                 Some(at) => at,
@@ -1753,8 +1768,42 @@ impl ViaStore {
             if !(200..300).contains(&status) {
                 return Err(refused(status, &reply));
             }
-            serde_json::from_slice(&reply).map_err(|e| bad_reply(format!("the store served {e}")))
+            serde_json::from_slice::<Value>(&reply)
+                .map_err(|e| bad_reply(format!("the store served {e}")))?
+        };
+        // The store answers `{version, receipt}`; the envelope's `sig` completes the
+        // executor's answer. The writer checks the receipt (`crate::record`).
+        if !stored.is_object() {
+            return Err(bad_reply(
+                "the store answered the record write with no object",
+            ));
         }
+        stored["sig"] = json!(sealed.sig);
+        Ok(stored)
+    }
+
+    /// `identity.signHolderFact`: `device` signs which master key it keeps (none without
+    /// `masterIndex`), as its fact number `n`. The scid and the key id are this device's own
+    /// position, never the caller's. The phone is its own custody service, so the call is never
+    /// refused for a caller.
+    async fn sign_holder_fact(&self, params: &Value) -> Result<Value, RpcError> {
+        let kept = match params.get("masterIndex").filter(|v| !v.is_null()) {
+            Some(index) => Some(
+                index
+                    .as_u64()
+                    .and_then(|index| u32::try_from(index).ok())
+                    .ok_or_else(|| bad_request("masterIndex is a u32"))?,
+            ),
+            None => None,
+        };
+        let n = params["n"].as_u64().ok_or_else(|| bad_request("n"))?;
+        let position = self.position().await?;
+        let mut fact = HolderFact::unsigned(&position.scid, &position.key_id, kept, n);
+        let bytes = fact
+            .signing_bytes()
+            .map_err(|e| bad_request(e.to_string()))?;
+        fact.sig = encode_proof_value(&self.device.sign(&bytes));
+        serde_json::to_value(&fact).map_err(|e| internal(e.to_string()))
     }
 
     /// `enc` unwraps this device's entry of the identity's record — local.
@@ -1920,6 +1969,7 @@ impl ExecutorRpc for ViaStore {
             "identity.inboxPut" => self.inbox_put(&params).await,
             "identity.record" => self.record(&params).await,
             "identity.recordPut" => self.record_put(&params).await,
+            "identity.signHolderFact" => self.sign_holder_fact(&params).await,
             "identity.requests" => self.requests(&params).await,
             "identity.postRequest" => self.post_request(&params).await,
             "identity.deleteRequest" => self.delete_request(&params).await,

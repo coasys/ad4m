@@ -2,7 +2,8 @@
 //! 17). The executor never decrypts a record: an app does. An app on this machine whose device
 //! is this executor (the desktop's custody service) has no `enc` key of its own, so the operator
 //! may have the executor unwrap the record key of its entry (`identity.unwrapRecordKey`), in
-//! the wallet, and decrypts the record with it. A read, a
+//! the wallet, and decrypts the record with it. The device signs its own holder fact for its
+//! record entry (`identity.signHolderFact`, for the custody channel only). A read, a
 //! record write and a deletion pass the request the caller signed with the identity's master
 //! key (the custody service, a restoring app), or, when the caller gives none, sign one with
 //! this agent's device key at its [`DevicePosition`]. A post is the device key's only: the
@@ -19,9 +20,9 @@ use serde::Serialize;
 use super::device::{body_bytes, device_key, store_request, WalletSigner, REQUEST_TTL_S};
 use super::service::{backend_error, cache_error, db, now, IdentityService};
 use super::types::{
-    convert, DeleteRequestParams, DeviceRequest, PostRequestParams, RecordKey, RecordParams,
-    RecordPutParams, RecordStored, RequestPosted, RequestsParams, SealedRecord, SignedRequest,
-    StoredRecord, UnwrapRecordKeyParams,
+    convert, DeleteRequestParams, DeviceRequest, HolderFact, PostRequestParams, RecordKey,
+    RecordParams, RecordPutParams, RecordStored, RequestPosted, RequestsParams, SealedRecord,
+    SignHolderFactParams, SignedRequest, StoredRecord, UnwrapRecordKeyParams,
 };
 use crate::agent::AgentContext;
 use crate::api::ws_handler::WsRpcError;
@@ -202,8 +203,8 @@ impl IdentityService {
         wire(&record)
     }
 
-    /// `identity.recordPut`: writes the next version of the sealed record; answers the version
-    /// and the store's receipt for the write. An envelope with an empty `sig` is this device's
+    /// `identity.recordPut`: writes the next version of the sealed record; answers the version,
+    /// the stored envelope's `sig` and the store's receipt for the write. An envelope with an empty `sig` is this device's
     /// write: its `signer` must be the agent's device key id, and the device key signs the
     /// envelope in the wallet (an app's device key never leaves it). A signed envelope (a
     /// master-signed write) passes unchanged.
@@ -228,7 +229,11 @@ impl IdentityService {
             .put_record(&did, &record, &request)
             .await
             .map_err(backend_error)?;
-        wire(&stored)
+        Ok(RecordStored {
+            version: stored.version,
+            sig: record.sig,
+            receipt: wire(&stored.receipt)?,
+        })
     }
 
     /// `identity.unwrapRecordKey`: the record key that `wrapped`, this device's entry of a
@@ -256,6 +261,35 @@ impl IdentityService {
         Ok(RecordKey {
             key: bs58::encode(key.as_ref()).into_string(),
         })
+    }
+
+    /// `identity.signHolderFact` (the custody channel admitted the caller): `agent`'s device key
+    /// signs, about itself, which master key it keeps (none without `masterIndex`), as its fact
+    /// number `n`. The scid and the key id are the device's own position, never the caller's, so
+    /// a device speaks for no other.
+    pub async fn sign_holder_fact(
+        &self,
+        agent: &AgentContext,
+        params: &SignHolderFactParams,
+    ) -> Result<HolderFact, WsRpcError> {
+        use ad4m_identity_core::build::Signer;
+        let position = self.bound_position(agent).await?;
+        let mut fact = ad4m_identity_core::record::HolderFact::unsigned(
+            &position.scid,
+            &position.key_id,
+            params.master_index,
+            params.n,
+        );
+        // The scid and key id come from the bound position, so only the caller's `n` (above
+        // 2^53 − 1, which canonical JSON cannot carry) makes this fail.
+        let bytes = fact
+            .signing_bytes()
+            .map_err(|e| WsRpcError::bad_request(e.to_string()))?;
+        let signer = WalletSigner::new(&position.agent).map_err(WsRpcError::internal)?;
+        let sig = signer.sign(&bytes);
+        signer.check().map_err(WsRpcError::internal)?;
+        fact.sig = ad4m_hash_chain::encode_proof_value(&sig);
+        wire(&fact)
     }
 
     /// `identity.requests`: the request box since `since` (unix seconds, default all).
@@ -406,7 +440,7 @@ pub(crate) mod tests {
             "wrapped": {"d2": "AAAA", "recovery": "RRRR"},
             "keyHash": hash_bytes(b"record key").to_string(),
             "recoveryKey": "z6LSRec",
-            "recoveryAttestation": {"keyId": "m0", "sig": "zAtt"},
+            "recoveryAttestation": {"keyId": "m0", "n": 3, "sig": "zAtt"},
             "nonce": "zN",
             "ciphertext": "CCCC",
             "signer": "d2",
@@ -419,7 +453,7 @@ pub(crate) mod tests {
         let receipt = serde_json::to_value(&held.receipt).unwrap();
         assert_eq!(
             serde_json::to_value(&stored).unwrap(),
-            serde_json::json!({ "version": 1, "receipt": receipt })
+            serde_json::json!({ "version": 1, "sig": "zSig", "receipt": receipt })
         );
         let read = service
             .record(&world.agent, &RecordParams::default())
@@ -444,6 +478,7 @@ pub(crate) mod tests {
             core_receipt.store,
             format!("did:key:{}", world.store.key.multikey())
         );
+        assert_eq!(core_receipt.kel_hash, world.log.chain().head().hash);
         let seen = world.store.requests.lock().unwrap().clone();
         let (call, put) = &seen[0];
         assert_eq!(*call, "put_record");
@@ -640,7 +675,7 @@ pub(crate) mod tests {
     /// entry sealed to another device's key does not open.
     #[tokio::test]
     async fn the_record_key_of_the_agents_entry_opens_in_the_wallet() {
-        use ad4m_identity_core::record::{decrypt_record, seal_record, PrivateRecord};
+        use ad4m_identity_core::record::{decrypt_record, seal_record, PrivateRecord, Seen};
         let world = Bound::new(73).await;
         let chain = world.log.chain();
         let record = PrivateRecord {
@@ -674,14 +709,21 @@ pub(crate) mod tests {
         let receipt = ad4m_identity_core::record::sign_receipt(
             &world.log.scid(),
             &sealed,
-            chain.head().seq,
+            &chain.head(),
             chrono::Utc::now().timestamp() as u64,
             &world.store.key.0,
         )
         .unwrap();
         let stores = [world.store.key.multikey()];
         assert_eq!(
-            decrypt_record(&sealed, &receipt, &chain, &stores, 1, &bytes),
+            decrypt_record(
+                &sealed,
+                &receipt,
+                &chain,
+                &stores,
+                &mut Seen::default(),
+                &bytes
+            ),
             Ok(record)
         );
         assert!(!format!("{key:?}").contains(&key.key));
@@ -726,7 +768,7 @@ pub(crate) mod tests {
             record: convert(&unsigned).unwrap(),
             request: None,
         };
-        world
+        let written = world
             .service
             .record_put(&world.agent, &params)
             .await
@@ -741,6 +783,8 @@ pub(crate) mod tests {
                 .record,
         )
         .unwrap();
+        // The answer's `sig` is the stored envelope's, so the writer can check the receipt.
+        assert_eq!(written.sig, stored.sig);
         assert_eq!(
             check_sealed(&stored, &chain),
             Ok(Writer::Device("d2".into()))
@@ -768,5 +812,82 @@ pub(crate) mod tests {
             .unwrap_err();
         assert_eq!(refused.code, 400);
         assert!(refused.message.starts_with("signer"), "{}", refused.message);
+    }
+
+    /// The holder fact names the agent's own identity and key id and verifies as that key's word
+    /// (`held_master`); without a master index it says the device keeps none. An agent that
+    /// speaks for no identity signs nothing.
+    #[tokio::test]
+    async fn the_holder_fact_is_signed_about_this_device() {
+        use ad4m_identity_core::record::{held_master, DeviceEntry};
+        let world = Bound::new(75).await;
+        let chain = world.log.chain();
+        let sign = |index, n| {
+            let service = world.service.clone();
+            let agent = world.agent.clone();
+            async move {
+                service
+                    .sign_holder_fact(
+                        &agent,
+                        &SignHolderFactParams {
+                            master_index: index,
+                            n,
+                        },
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let entry = |fact: &HolderFact| -> DeviceEntry {
+            serde_json::from_value(serde_json::json!({
+                "name": "n", "kind": "desktop-app", "runsExecutor": true,
+                "holdsMaster": true, "holderFact": fact,
+            }))
+            .unwrap()
+        };
+        let kept = sign(Some(0), 7).await;
+        assert_eq!(
+            (kept.scid.clone(), kept.key_id.as_str(), kept.holds_master),
+            (world.log.scid(), "d2", true)
+        );
+        assert_eq!(held_master(&chain, "d2", &entry(&kept)), Some(0));
+        assert_eq!(held_master(&chain, "d1", &entry(&kept)), None);
+        // The caller's counter is part of what the device signed.
+        assert_eq!(kept.n, 7);
+        let renumbered = HolderFact {
+            n: 8,
+            ..kept.clone()
+        };
+        assert_eq!(held_master(&chain, "d2", &entry(&renumbered)), None);
+        let none = sign(None, 8).await;
+        assert!(!none.holds_master);
+        assert_eq!(none.master_index, None);
+        assert_eq!(held_master(&chain, "d2", &entry(&none)), None);
+
+        // A counter canonical JSON cannot carry is the caller's error.
+        let too_high = world
+            .service
+            .sign_holder_fact(
+                &world.agent,
+                &SignHolderFactParams {
+                    master_index: None,
+                    n: ad4m_hash_chain::MAX_SAFE_INTEGER + 1,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(too_high.code, 400, "{}", too_high.message);
+
+        let refused = world
+            .service
+            .sign_holder_fact(
+                &AgentContext::managed(crate::test_utils::create_test_user(
+                    "nobody-75@example.org",
+                )),
+                &SignHolderFactParams::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, 409, "{}", refused.message);
     }
 }
