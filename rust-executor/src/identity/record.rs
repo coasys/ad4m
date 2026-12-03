@@ -594,7 +594,7 @@ pub(crate) mod tests {
     /// entry sealed to another device's key does not open.
     #[tokio::test]
     async fn the_record_key_of_the_agents_entry_opens_in_the_wallet() {
-        use ad4m_identity_core::record::{decrypt_record, seal_record, PrivateRecord};
+        use ad4m_identity_core::record::{decrypt_record, seal_record, PrivateRecord, Seen};
         let world = Bound::new(73).await;
         let chain = world.log.chain();
         let record = PrivateRecord {
@@ -635,7 +635,14 @@ pub(crate) mod tests {
         .unwrap();
         let stores = [world.store.key.multikey()];
         assert_eq!(
-            decrypt_record(&sealed, &receipt, &chain, &stores, 1, &bytes),
+            decrypt_record(
+                &sealed,
+                &receipt,
+                &chain,
+                &stores,
+                &mut Seen::default(),
+                &bytes
+            ),
             Ok(record)
         );
         assert!(!format!("{key:?}").contains(&key.key));

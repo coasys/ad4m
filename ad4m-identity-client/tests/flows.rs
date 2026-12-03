@@ -1117,9 +1117,16 @@ impl Vault for RefusingVault {
     fn record_seen(
         &self,
         scid: &str,
-        version: u64,
-    ) -> Result<Option<u64>, ad4m_identity_client::VaultError> {
-        self.0.record_seen(scid, version)
+    ) -> Result<record_core::Seen, ad4m_identity_client::VaultError> {
+        self.0.record_seen(scid)
+    }
+
+    fn mark_record_seen(
+        &self,
+        scid: &str,
+        seen: &record_core::Seen,
+    ) -> Result<(), ad4m_identity_client::VaultError> {
+        self.0.mark_record_seen(scid, seen)
     }
 
     fn record_seen_reset(&self, scid: &str) -> Result<(), ad4m_identity_client::VaultError> {
@@ -5373,4 +5380,289 @@ async fn a_push_sees_a_mark_raised_before_its_seal() {
     let sent = a.fake().methods()[calls..].to_vec();
     assert!(!sent.iter().any(|m| m == "identity.inboxPut"), "{sent:?}");
     assert_eq!(vault.pending_pushes().unwrap().len(), 1);
+}
+
+/// A record of the identity of `chain` as a store would serve it: version `version`, signed by
+/// `signer`, with the store's receipt for the head of `chain`.
+fn stored_record(
+    chain: &KelChain,
+    version: u64,
+    recovery: Option<record_core::Recovery>,
+    signer: &dyn Signer,
+) -> Value {
+    let sealed = record_core::seal_record(
+        chain,
+        version,
+        &record_core::PrivateRecord::default(),
+        recovery,
+        signer,
+        &mut rand_core::OsRng,
+    )
+    .unwrap();
+    let receipt = record_core::sign_receipt(
+        chain.id(),
+        &sealed,
+        &chain.head(),
+        SystemClock.now(),
+        &SigningKey::from_bytes(&STORE_SECRET),
+    )
+    .unwrap();
+    json!({ "record": sealed, "receipt": receipt })
+}
+
+/// Master #0 of the identity [`create`] makes from `entropy`.
+fn first_master(entropy: u8) -> SigningKey {
+    words::master_key(&words::seed(&words::from_entropy(&[entropy; 16])), 0).unwrap()
+}
+
+/// The first two attestations `master` makes of one recovery key: `n` 1 and `n` 2.
+fn two_attestations(
+    chain: &KelChain,
+    master: &SigningKey,
+) -> (record_core::Recovery, record_core::Recovery) {
+    let key = ad4m_identity_core::x25519_multikey_of(&X25519Secret::from([9; 32]));
+    let mut seen = record_core::Seen::default();
+    let first = record_core::attest_recovery_key(chain, key.clone(), &seen, master).unwrap();
+    seen.attestations
+        .insert(first.attestation.key_id.clone(), first.attestation.n);
+    let second = record_core::attest_recovery_key(chain, key, &seen, master).unwrap();
+    assert_eq!((first.attestation.n, second.attestation.n), (1, 2));
+    (first, second)
+}
+
+fn is_stale_attestation<T>(result: &Result<T, ClientError>) -> bool {
+    matches!(
+        result,
+        Err(ClientError::Record(
+            record_core::RecordError::StaleAttestation { n: 1, min: 2 }
+        ))
+    )
+}
+
+/// A store picks the seq it signs. A reader that has accepted a record at the head after a
+/// revoke refuses one the revoked device signed under a receipt for a seq before it, however
+/// high its version; a reader with no mark has only the receipt's word.
+#[tokio::test]
+async fn a_record_backdated_under_a_revoked_writer_is_refused() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let b = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 60).await;
+    let d2 = link_app(
+        &a,
+        &vault,
+        &did,
+        &b,
+        entry("Desk", DeviceKind::DesktopApp),
+        false,
+    )
+    .await;
+    let before = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
+    let backdated = stored_record(&before, 100, None, &b.fake().device);
+
+    let revoked = revoke(
+        &a,
+        &vault,
+        &did,
+        std::slice::from_ref(&d2),
+        None,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    revoked.record.unwrap();
+    record::read(&a, &vault, &did).await.unwrap().unwrap();
+    let revoked_at = before.head().seq + 1;
+
+    *a.fake().serve_record.borrow_mut() = Some(backdated);
+    let unmarked = record::read(&a, &MemoryVault::new(), &did).await.unwrap();
+    assert_eq!(unmarked.unwrap().version, 100);
+    let puts = a.fake().record_puts.get();
+    for refused in [
+        record::read(&a, &vault, &did).await.map(|_| ()),
+        record::write(&a, &vault, &did, &[], &OsRandom)
+            .await
+            .map(|_| ()),
+    ] {
+        assert!(
+            matches!(
+                &refused,
+                Err(ClientError::Record(record_core::RecordError::Backdated { signer, seq, min }))
+                    if *signer == d2 && *seq == before.head().seq && *min == revoked_at
+            ),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(a.fake().record_puts.get(), puts);
+}
+
+/// A reader that has seen a master's attestation `n` refuses a later version that carries
+/// `n` - 1: an older recovery key put back.
+#[tokio::test]
+async fn a_record_with_an_older_attestation_is_refused() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 61).await;
+    let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
+    let master = first_master(61);
+    let (first, second) = two_attestations(&chain, &master);
+
+    *a.fake().serve_record.borrow_mut() = Some(stored_record(&chain, 5, Some(second), &master));
+    record::read(&a, &vault, &did).await.unwrap().unwrap();
+
+    *a.fake().serve_record.borrow_mut() = Some(stored_record(&chain, 6, Some(first), &master));
+    let read = record::read(&a, &vault, &did).await;
+    assert!(is_stale_attestation(&read), "{read:?}");
+    let written = record::write(&a, &vault, &did, &[], &OsRandom).await;
+    assert!(is_stale_attestation(&written), "{written:?}");
+    assert_eq!(a.fake().record_puts.get(), 0);
+}
+
+/// The marks are the vault's, not one flow's: what a read saw holds for the record write of a
+/// later revoke.
+#[tokio::test]
+async fn what_one_flow_saw_holds_for_the_next_flow_on_the_vault() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let b = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 62).await;
+    let d2 = link_app(
+        &a,
+        &vault,
+        &did,
+        &b,
+        entry("Desk", DeviceKind::DesktopApp),
+        false,
+    )
+    .await;
+    let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
+    let master = first_master(62);
+    let (first, second) = two_attestations(&chain, &master);
+
+    *a.fake().serve_record.borrow_mut() = Some(stored_record(&chain, 5, Some(second), &master));
+    record::read(&a, &vault, &did).await.unwrap().unwrap();
+    let seen = vault
+        .record_seen(ad4m_identity_core::scid_of(&did).unwrap())
+        .unwrap();
+    assert_eq!(
+        (seen.version, seen.seq, seen.attestations.get("m0")),
+        (5, chain.head().seq, Some(&2))
+    );
+
+    *a.fake().serve_record.borrow_mut() = Some(stored_record(&chain, 6, Some(first), &master));
+    let puts = a.fake().record_puts.get();
+    let revoked = revoke(
+        &a,
+        &vault,
+        &did,
+        std::slice::from_ref(&d2),
+        None,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    assert!(
+        is_stale_attestation(&revoked.record),
+        "{:?}",
+        revoked.record
+    );
+    assert_eq!(a.fake().record_puts.get(), puts);
+}
+
+/// A write over a distrusted writer's version keeps its recovery key, so the marks hold for
+/// that version too: an older attestation there is refused, not copied into the next version.
+#[tokio::test]
+async fn a_distrusted_version_with_an_older_attestation_is_not_written_over() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let b = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 63).await;
+    let d2 = link_app(
+        &a,
+        &vault,
+        &did,
+        &b,
+        entry("Desk", DeviceKind::DesktopApp),
+        false,
+    )
+    .await;
+    let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
+    let master = first_master(63);
+    let (first, second) = two_attestations(&chain, &master);
+
+    *a.fake().serve_record.borrow_mut() = Some(stored_record(&chain, 5, Some(second), &master));
+    record::read(&a, &vault, &did).await.unwrap().unwrap();
+
+    let stolen_at = SystemClock.now() * 1000;
+    *a.fake().serve_record.borrow_mut() =
+        Some(stored_record(&chain, 6, Some(first), &b.fake().device));
+    let puts = a.fake().record_puts.get();
+    let revoked = revoke(
+        &a,
+        &vault,
+        &did,
+        std::slice::from_ref(&d2),
+        Some(stolen_at),
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    assert!(
+        is_stale_attestation(&revoked.record),
+        "{:?}",
+        revoked.record
+    );
+    let read = record::read(&a, &vault, &did).await;
+    assert!(is_stale_attestation(&read), "{read:?}");
+    let written = record::write(&a, &vault, &did, &[], &OsRandom).await;
+    assert!(is_stale_attestation(&written), "{written:?}");
+    assert_eq!(a.fake().record_puts.get(), puts);
+}
+
+/// A receipt naming another event at its seq than the log holds is refused like any record
+/// that does not hold.
+#[tokio::test]
+async fn a_record_with_a_receipt_for_another_log_is_refused() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 64).await;
+    let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
+    let mut served = stored_record(&chain, 1, None, &first_master(64));
+    let sealed: record_core::SealedRecord =
+        serde_json::from_value(served["record"].clone()).unwrap();
+    let other = Head {
+        seq: 0,
+        hash: hash_bytes(b"another incept"),
+    };
+    served["receipt"] = serde_json::to_value(
+        record_core::sign_receipt(
+            chain.id(),
+            &sealed,
+            &other,
+            SystemClock.now(),
+            &SigningKey::from_bytes(&STORE_SECRET),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    *a.fake().serve_record.borrow_mut() = Some(served);
+
+    let read = record::read(&a, &vault, &did).await;
+    assert!(
+        matches!(
+            read,
+            Err(ClientError::Record(record_core::RecordError::KelHash {
+                seq: 0
+            }))
+        ),
+        "{read:?}"
+    );
 }

@@ -78,11 +78,12 @@ request box), is informative.
   the head (`seal_record`, `check_sealed`), so a revoked key cannot write again.
 - **The reader's marks are `record::Seen`** (`{version, seq, attestations}`, one per identity),
   because a store can serve back an older envelope whole and picks the `seq` it signs.
-  `open_record` takes `&mut Seen` and refuses a lower version (`Rollback`), a receipt seq below
-  `seen.seq` for a writer that cannot write at the head (`Backdated`) and a lower attestation `n`
-  of a master (`StaleAttestation`). It raises the marks only when the record opens.
-  `decrypt_record`, for a record key unwrapped elsewhere, takes only a `min_version`. Storing the
-  marks is the client's work, not the core's.
+  `open_record`, and `decrypt_record` for a record key unwrapped elsewhere, take `&mut Seen` and
+  refuse a lower version (`Rollback`), a receipt seq below `seen.seq` for a writer that cannot
+  write at the head (`Backdated`) and a lower attestation `n` of a master (`StaleAttestation`):
+  the one rule is `Seen::check`. They raise the marks only when the record opens. A writer
+  raises its own with `Seen::of` and `Seen::raise`, which never lower one. Storing the marks is
+  the client's work, not the core's.
 - **A recovery key counts only with the current master's attestation**
   (`record::RecoveryAttestation`, `coasys:recovery-key` over `{scid, recoveryKey, keyId, n}`;
   `attest_recovery_key`, `verify_attestation`, `recovery_of`). A device writer passes

@@ -25,13 +25,20 @@
 //! whose writer was revoked after writing still opens — and the recovery key's attestation
 //! against the log. The recovery key that counts is [`recovery_of`]. A device write copies that
 //! recovery key and its attestation unchanged: only a master-signed write installs, replaces or
-//! drops it. A store can serve back an older version with a receipt that still verifies, so
-//! this client keeps each identity's highest version read in the vault
-//! ([`Vault::record_seen`]) and passes it to [`decrypt_record`], which refuses a lower one.
+//! drops it, and this client writes none, so it makes no attestation.
+//!
+//! **The marks.** A store can serve back an older version with a receipt that still verifies,
+//! and it picks the seq it signs. So the vault keeps each identity's [`Seen`]
+//! ([`Vault::record_seen`]): the highest version, receipt seq and attestation `n` accepted.
+//! Every read refuses a record older than them ([`Seen::check`]): a lower version is
+//! [`ClientError::ServedRecordVersion`]; a [`RecordError::Backdated`] or
+//! [`RecordError::StaleAttestation`] record is [`ClientError::Record`], like any record that does
+//! not hold, and a [`write`] does not go over it, also when its writer is distrusted. The marks
+//! rise when a record opens, and to a write's version and attestation once the store took it.
 
 use ad4m_identity_core::record::{
     decrypt_record, recovery_of, seal_unsigned, verify_receipt, DeviceEntry, DeviceKind,
-    HoldsMaster, PendingRevocation, PrivateRecord, RecordError, Recovery,
+    HoldsMaster, PendingRevocation, PrivateRecord, RecordError, Recovery, Seen,
 };
 use ad4m_identity_core::{KelChain, KeyId, Multikey};
 
@@ -158,8 +165,8 @@ pub async fn read<R: ExecutorRpc>(
 /// [`read`] against the log `chain` of `did`, with the executor's device key id: the store's
 /// receipt for the stored record is checked against the store key the client trusts for
 /// signed heads (the one whose head the executor accepted, [`store_of`]), so the envelope's
-/// writer is checked at the seq the store accepted it. A record served back under the
-/// identity's high-water in `vault` is refused, and the opened version becomes that mark.
+/// writer is checked at the seq the store accepted it. A record older than the identity's marks
+/// in `vault` is refused, and one that opens raises them.
 async fn read_at<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -176,12 +183,15 @@ async fn read_at<R: ExecutorRpc>(
         .key_id
         .ok_or_else(|| ClientError::Protocol("the executor's device key is in no log".into()))?;
     // Read before the fetch, so a write that lands meanwhile never counts against it.
-    let seen = vault.record_seen(chain.id(), 0)?.unwrap_or(0);
+    let mut seen = vault.record_seen(chain.id())?;
     let Some(stored) = executor.record().await? else {
         // No record is version 0. A store that answers "missing" after this client read a
         // version has rolled the record back: refused like any lower version.
-        if seen > 0 {
-            return Err(ClientError::ServedRecordVersion { served: 0, seen });
+        if seen.version > 0 {
+            return Err(ClientError::ServedRecordVersion {
+                served: 0,
+                seen: seen.version,
+            });
         }
         return Ok(Newest::Missing);
     };
@@ -192,13 +202,10 @@ async fn read_at<R: ExecutorRpc>(
     if let Err(RecordError::Distrusted(writer)) =
         verify_receipt(sealed, &stored.receipt, chain, &stores)
     {
-        // The high-water holds for a version nothing is read from, too.
-        if sealed.version < seen {
-            return Err(ClientError::ServedRecordVersion {
-                served: sealed.version,
-                seen,
-            });
-        }
+        // The marks hold for a version nothing is read from, too: the next write follows its
+        // version and keeps its recovery key.
+        seen.check(sealed, &stored.receipt, chain)
+            .map_err(refused)?;
         return Ok(Newest::Distrusted {
             writer,
             version: sealed.version,
@@ -211,21 +218,34 @@ async fn read_at<R: ExecutorRpc>(
         .get(&key_id)
         .ok_or_else(|| RecordError::NoEntry(key_id.clone()))?;
     let key = executor.unwrap_record_key(wrapped).await?;
-    let record = decrypt_record(sealed, &stored.receipt, chain, &stores, seen, key.expose())
-        .map_err(|e| match e {
-            RecordError::Rollback { version, min } => ClientError::ServedRecordVersion {
-                served: version,
-                seen: min,
-            },
-            e => e.into(),
-        })?;
-    vault.record_seen(chain.id(), sealed.version)?;
+    let record = decrypt_record(
+        sealed,
+        &stored.receipt,
+        chain,
+        &stores,
+        &mut seen,
+        key.expose(),
+    )
+    .map_err(refused)?;
+    // Raised by the open, so noted only once the record opened.
+    vault.mark_record_seen(chain.id(), &seen)?;
     let opened = Opened {
         version: sealed.version,
         record,
         recovery: recovery_of(sealed, chain),
     };
     Ok(Newest::Opened { opened, key_id })
+}
+
+/// A refused record as the client's error: a version under the mark is a rolled back record.
+fn refused(e: RecordError) -> ClientError {
+    match e {
+        RecordError::Rollback { version, min } => ClientError::ServedRecordVersion {
+            served: version,
+            seen: min,
+        },
+        e => e.into(),
+    }
 }
 
 /// The store keys a receipt verifies against: the multikeys of the `did:key`s of the stores
@@ -337,9 +357,15 @@ async fn write_from<R: ExecutorRpc>(
         )?;
         match executor.record_put(&sealed).await {
             Ok(version) => {
-                // A version this client wrote is one it read, for the high-water: a store
-                // serving back an older one trips on it too.
-                vault.record_seen(chain.id(), version)?;
+                // A version this client wrote is one it read, for the marks: a store serving
+                // back an older one trips on it too.
+                vault.mark_record_seen(
+                    chain.id(),
+                    &Seen {
+                        version,
+                        ..Seen::of(&sealed)
+                    },
+                )?;
                 return Ok(version);
             }
             Err(e) if moved(&e) => continue,

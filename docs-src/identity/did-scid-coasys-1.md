@@ -851,11 +851,13 @@ other than the stored version plus one; with no record stored the version is 0, 
 is version 1; a write of the envelope the host already holds, a retry after a lost response, is
 answered `200` with the stored receipt); a reader refuses a version lower than one it has read. A host can serve back an
 older version with its valid receipt, so the high-water marks are the reader's own state: per
-identity the client keeps the highest version it has read and passes it to every open
-(`decrypt_record`'s `min_version`), which refuses a lower one. `open_record` takes a `Seen`: the
-highest version and receipt `seq` the reader has accepted and the highest attestation `n` per
-master; it refuses what falls below them and raises them only when the record opens. The core
-functions store none.
+identity a reader keeps a `Seen`: the highest version and receipt `seq` it has accepted and the
+highest attestation `n` per master. `open_record`, and `decrypt_record` for a record key unwrapped
+elsewhere, take it: they refuse a lower version, a lower `n` of the same master, and a writer the
+log's head no longer lets write under a receipt `seq` below the accepted one, and they raise the
+marks only when the record opens. The core functions store none: the client library keeps each
+identity's `Seen` in its vault, also notes the version and attestation of a write the host took,
+and writes over no record that falls below the marks, a refused writer's included.
 
 When the newest version's writer is refused (a `since` at or before its receipt's `time`), no
 reader uses it. A writer still writes the version after it: the host keeps only the newest

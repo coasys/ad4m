@@ -155,61 +155,48 @@ fn the_record_key_unwrapped_alone_decrypts_its_version_only() {
     let log = devices_log();
     let v1 = sealed(&log, 1, false);
     let key = unwrap_key(&v1.wrapped["d2"], &scid(&log), &enc_secret(2)).unwrap();
+    let decrypt = |s: &SealedRecord, r: &RecordReceipt, seen: &mut Seen| {
+        decrypt_record(s, r, &log.chain, &stores(), seen, &key)
+    };
+    let mut seen = Seen::default();
     assert_eq!(
-        decrypt_record(
-            &v1,
-            &receipt(&v1, &log.chain),
-            &log.chain,
-            &stores(),
-            1,
-            &key
-        ),
+        decrypt(&v1, &receipt(&v1, &log.chain), &mut seen),
         Ok(record_fixture())
     );
+    // The marks of the record that opened.
+    let marks = Seen {
+        seq: receipt(&v1, &log.chain).seq,
+        ..Seen::of(&v1)
+    };
+    assert_eq!(seen, marks);
     // A caller that read a later version refuses this one, as `open_record` does.
+    let mut later = Seen {
+        version: 2,
+        ..Seen::default()
+    };
     assert_eq!(
-        decrypt_record(
-            &v1,
-            &receipt(&v1, &log.chain),
-            &log.chain,
-            &stores(),
-            2,
-            &key
-        ),
+        decrypt(&v1, &receipt(&v1, &log.chain), &mut later),
         Err(RecordError::Rollback { version: 1, min: 2 })
     );
     assert_eq!(
         unwrap_key(&v1.wrapped["d2"], &scid(&log), &enc_secret(1)).map(|k| *k),
         Err(RecordError::Open)
     );
+    // A record that does not open raises no mark.
     let v2 = sealed(&log, 2, false);
     assert_eq!(
-        decrypt_record(
-            &v2,
-            &receipt(&v2, &log.chain),
-            &log.chain,
-            &stores(),
-            0,
-            &key
-        ),
+        decrypt(&v2, &receipt(&v2, &log.chain), &mut seen),
         Err(RecordError::Open)
     );
+    assert_eq!(seen, marks);
     let mut unsigned = v1.clone();
     unsigned.sig = String::new();
     let mut unsigned_receipt = receipt(&v1, &log.chain);
     unsigned_receipt.envelope = envelope_hash(&scid(&log), &unsigned).unwrap();
-    assert!(decrypt_record(&unsigned, &unsigned_receipt, &log.chain, &stores(), 0, &key).is_err());
+    assert!(decrypt(&unsigned, &unsigned_receipt, &mut Seen::default()).is_err());
     let mut renamed = v1.clone();
     renamed.signer = "d2".into();
-    assert!(decrypt_record(
-        &renamed,
-        &receipt(&v1, &log.chain),
-        &log.chain,
-        &stores(),
-        0,
-        &key
-    )
-    .is_err());
+    assert!(decrypt(&renamed, &receipt(&v1, &log.chain), &mut Seen::default()).is_err());
 }
 
 /// A writer whose key signs elsewhere (an app whose device key is in its executor's wallet)
