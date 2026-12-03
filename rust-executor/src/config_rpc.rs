@@ -69,8 +69,9 @@ pub struct ConfigKeyInfo {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct RuntimeConfig {
-    /// The file's keys and values: what the next start reads. The file holds no secret (a
-    /// secret is named by a `*_file` path), and a secret pasted into it is left out.
+    /// The file's keys and values: what the next start reads. The file holds no secret of the
+    /// executor's own (each is named by a `*_file` path), and one pasted into it is left out.
+    /// A TURN credential in `sfu_ice_servers` is included: `sfu.getConfig` hands it to callers.
     #[ts(type = "Record<string, unknown>")]
     pub values: Map<String, Value>,
     /// Every key `runtime.setConfig` knows, with its class.
@@ -156,8 +157,9 @@ pub const VALIDATOR_LIMIT: Duration = Duration::from_secs(10);
 
 /// The keys of the config file and their classes. Machine: paths, listening addresses and
 /// ports, the multi-user and TLS settings, the identity store's address and keys, the local AI
-/// store and device, and the AI endpoints (an endpoint names an environment variable whose
-/// value is sent to its URL).
+/// store and device, the AI endpoints (an endpoint names an environment variable whose
+/// value is sent to its URL), and the ICE servers (they say which relay callers' media goes
+/// through).
 const BUILT_IN_KEYS: &[(&str, KeyClass)] = &[
     ("ai_defaults", KeyClass::Restart),
     ("ai_models", KeyClass::Restart),
@@ -180,6 +182,7 @@ const BUILT_IN_KEYS: &[(&str, KeyClass)] = &[
     ("public_origins", KeyClass::Machine),
     ("run_dapp_server", KeyClass::Machine),
     ("sfu_bind_addr", KeyClass::Machine),
+    ("sfu_ice_servers", KeyClass::Machine),
     ("sfu_public_addr", KeyClass::Machine),
     ("sfu_stun_server", KeyClass::Machine),
     ("sfu_udp_port", KeyClass::Machine),
@@ -558,6 +561,7 @@ mod tests {
             "ai_endpoints",
             "local_ai_dir",
             "local_ai_device",
+            "sfu_ice_servers",
         ] {
             assert_eq!(class(key), Some(KeyClass::Machine), "{key}");
         }
@@ -580,6 +584,7 @@ mod tests {
             sfu_udp_port: Some(1),
             sfu_public_addr: Some("a".into()),
             sfu_stun_server: Some("a".into()),
+            sfu_ice_servers: Some(Vec::new()),
             identity: Some(Default::default()),
             log_dir: Some("a".into()),
             public_origins: Some(vec!["https://a.example".into()]),
