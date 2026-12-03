@@ -1135,9 +1135,13 @@ impl Vault for RefusingVault {
         self.0.pending_publish(scid)
     }
 
-    fn publish_done(&self, scid: &str) -> Result<(), ad4m_identity_client::VaultError> {
+    fn publish_done(
+        &self,
+        scid: &str,
+        done: &Head,
+    ) -> Result<(), ad4m_identity_client::VaultError> {
         self.allows("publish_done")?;
-        self.0.publish_done(scid)
+        self.0.publish_done(scid, done)
     }
 }
 
@@ -4965,6 +4969,159 @@ async fn an_unlink_of_a_key_another_holder_revoked_does_not_hold_the_master_key_
         .await
         .unwrap();
     assert_eq!(vault.pending_publish(scid).unwrap(), None);
+}
+
+/// A kept revoke another holder made first has nothing left to do, but it stays until the log
+/// passed the check against the mark and the mark holds that log's head: until then it is all
+/// that refuses the log from before the revoke.
+#[tokio::test]
+async fn a_done_revoke_is_kept_until_the_mark_holds_its_log() {
+    for failure in ["mark", "mark while ending a key", "check"] {
+        let store = TestStore::new();
+        let a = custody(&store, 1);
+        let desk = custody(&store, 2);
+        let vault = MemoryVault::new();
+        let (did, d2, before) = with_a_keeper(&a, &desk, &vault, 61).await;
+        let scid = ad4m_identity_core::scid_of(&did).unwrap();
+        let ends = std::slice::from_ref(&d2);
+        let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
+        // The `since` makes this event another one than the other holder's revoke of the key.
+        let since = Some(SystemClock.now() * 1000);
+        a.fake().refuse_publish.set(true);
+        revoke(&a, &vault, &did, ends, since, &SystemClock, &OsRandom)
+            .await
+            .expect_err("the publish failed");
+        let kept = vault.pending_publish(scid).unwrap().expect("kept");
+
+        let holder = vault.unlock(scid, MasterUse::Revoke, 0).unwrap();
+        let event =
+            ad4m_identity_core::build::revoke(&chain, holder.signer(0).unwrap(), ends, None)
+                .unwrap();
+        let other = a.publish(std::slice::from_ref(&event)).await.unwrap();
+        assert_eq!(other.seq, kept.seq);
+
+        if failure == "check" {
+            // The vault used the key at a head past the served log, so the check refuses it.
+            let ahead = Head {
+                seq: kept.seq + 1,
+                hash: ad4m_identity_core::event_hash(&kept).unwrap(),
+            };
+            vault.mark_head_used(scid, &ahead).unwrap();
+            let refused = send_master(&a, &vault, &did, &d2, &SystemClock, &OsRandom).await;
+            assert!(
+                matches!(refused, Err(ClientError::ServedLog { .. })),
+                "{refused:?}"
+            );
+            assert_eq!(vault.pending_publish(scid).unwrap(), Some(kept));
+            continue;
+        }
+        let vault = RefusingVault(vault, &["mark_head_used"]);
+        if failure == "mark" {
+            let refused = send_master(&a, &vault, &did, &d2, &SystemClock, &OsRandom).await;
+            assert!(matches!(refused, Err(ClientError::Vault(_))), "{refused:?}");
+        } else {
+            // A flow that ends keys goes on without the mark. This one then stops at a key
+            // the log does not list, so it keeps no event of its own.
+            let unknown = ["d9".to_string()];
+            let refused = revoke(&a, &vault, &did, &unknown, None, &SystemClock, &OsRandom).await;
+            assert!(
+                matches!(refused, Err(ClientError::Protocol(_))),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(
+            vault.pending_publish(scid).unwrap(),
+            Some(kept),
+            "{failure}"
+        );
+        assert_no_master_key_on_the_prefix(&a, &vault.0, &did, &d2, before).await;
+    }
+}
+
+/// Forwards to the executor `a`. The answer to the first `identity.publish` is slow: before it
+/// arrives, another flow of this holder revokes `key_id` and loses its own answer. From then on
+/// the executor serves the first `events` events only, the log without that revoke.
+struct RevokeBeforeAnswer<'a> {
+    a: &'a Custody,
+    vault: &'a MemoryVault,
+    did: String,
+    key_id: String,
+    events: usize,
+    revoked: Cell<bool>,
+}
+
+#[async_trait(?Send)]
+impl ExecutorRpc for RevokeBeforeAnswer<'_> {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let mut answer = self.a.rpc().call(method, params).await?;
+        if method == "identity.publish" && !self.revoked.replace(true) {
+            self.a.fake().lose_publish_answer.set(true);
+            revoke(
+                self.a,
+                self.vault,
+                &self.did,
+                std::slice::from_ref(&self.key_id),
+                None,
+                &SystemClock,
+                &OsRandom,
+            )
+            .await
+            .expect_err("the answer was lost");
+        }
+        if method == "identity.log" && self.revoked.get() {
+            answer["events"]
+                .as_array_mut()
+                .expect("a log has events")
+                .truncate(self.events);
+        }
+        Ok(answer)
+    }
+}
+
+/// The answer to an `add` arrives after a newer revoke was kept: it completes the `add` only,
+/// so the revoke still refuses the log from before it.
+#[tokio::test]
+async fn a_late_publish_answer_does_not_forget_a_newer_kept_event() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let phone = custody(&store, 3);
+    let vault = MemoryVault::new();
+    let (did, d2, before) = with_a_keeper(&a, &desk, &vault, 62).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap();
+    let host = ViaExecutor::new(RevokeBeforeAnswer {
+        a: &a,
+        vault: &vault,
+        did: did.clone(),
+        key_id: d2.clone(),
+        events: before + 1,
+        revoked: Cell::new(false),
+    });
+    let flow = LinkFlow::open(
+        &host,
+        &vault,
+        &did,
+        OfferKind::Device,
+        None,
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    claim(&phone, &flow.offer_string(), None).await.unwrap();
+    let claimed = flow.wait_for_claim().await.unwrap();
+    let refused = flow
+        .confirm(&claimed, entry("Phone", DeviceKind::PhoneApp), false)
+        .await;
+
+    let kept = vault.pending_publish(scid).unwrap().expect("still kept");
+    assert!(matches!(kept.op, Op::Revoke { .. }));
+    assert!(
+        matches!(refused, Err(ClientError::ServedLog { .. })),
+        "{refused:?}"
+    );
+    assert_no_master_key_on_the_prefix(&a, &vault, &did, &d2, before + 1).await;
 }
 
 /// A revoke of two keys that lost its seq to another holder's revoke of one of them: revoking

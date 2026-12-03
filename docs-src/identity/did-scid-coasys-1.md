@@ -982,7 +982,10 @@ a new string ends the read of the last one.
   the key signed after `since`. Any other kept `revoke` or `unlink` may be replaced only by one
   the master key signs on the served head that ends every key it has left to end (a key the log
   already revokes is not named again); until then the key stays unused on that log. The mark
-  has no such exit. A broken app store never stops the app from ending a key: a `revoke` or
+  has no such exit. The app forgets a kept event only after the served log passed these checks
+  and the mark was raised to its head, and it forgets only that event, named by its seq and
+  hash: a publish answer that arrives late leaves a newer kept event. No signature by the
+  master key follows a wait without these checks made again. A broken app store never stops the app from ending a key: a `revoke` or
   `unlink` is signed and published also when the app cannot keep the event, raise the mark or
   read either, since whatever head it is built on it only ends keys. Everything that hands out
   trust (an offer and its ticket, list requests, an `add`, the master key to a device) is

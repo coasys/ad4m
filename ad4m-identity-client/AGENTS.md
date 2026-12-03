@@ -41,8 +41,11 @@ master key for the person.
   published for a use of the master key (`Vault::head_used`, raised only, by
   `mark_head_used`). Every flow that uses the master key reads the log with
   `request::master_log_of`, which checks and raises that mark,
-  before the unlock; a flow that reuses a log across an await checks it again with
-  `check_used` before it signs (`wait_for_claim`, `push`). A head below the mark is
+  before the unlock; no master signature follows an await without a new check: the flow checks
+  its log again with `check_used` before it signs (`LinkFlow::open`, `wait_for_claim`, `push`,
+  the deletion of an answered `send-master` request), or reads it again as the last await
+  before the signature (the deletion of an answered `confirm-revoke` request). A head below the
+  mark is
   `ClientError::ServedLog`; a log with another event at the mark's seq is
   `ClientError::ForkedLog`. A vault that never used the key has no mark, and a revoke made on
   another surface is unknown until a log shows it.
@@ -62,6 +65,11 @@ master key for the person.
   can be signed again; a key another holder revoked meanwhile is not named again); until then
   every other use of the key stays refused (`ForkedLog` on a log with the other event). The
   mark never gives way.
+- **A kept event is forgotten last** (`master_log_ending`, also one with nothing left to do or
+  one the log shows): only after the log passed `check_used` and `mark_head_used` raised the
+  mark to its head. A failed check or mark keeps it, so it still refuses an older log.
+  `Vault::publish_done` names the event (its seq and hash, `ad4m_identity_core::event_hash`)
+  and removes nothing else: a publish answer that arrives late leaves a newer kept event.
 - **Narrowing trust is best effort, handing out trust is strict** (`request::unless_narrowing`).
   A stolen device must be revocable with a broken vault, so a `revoke` or `unlink` (a
   `master_log_ending` with a non-empty `ends`, and `publish_by_master` of those two ops) goes on

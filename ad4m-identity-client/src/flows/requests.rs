@@ -24,7 +24,7 @@ use crate::executor::{ExecutorRpc, ViaExecutor};
 use crate::flows::master::{self, Sent};
 use crate::flows::revoke::{revoke_with, Revoked};
 use crate::request::{
-    body_bytes, master_at_head, master_log_ending, master_request, scid_of, store_of,
+    body_bytes, check_used, master_at_head, master_log_ending, master_request, scid_of, store_of,
     MasterPosition,
 };
 use crate::vault::{MasterSigner, MasterUse, Vault};
@@ -145,7 +145,10 @@ pub async fn answer<R: ExecutorRpc>(
                 random,
             )
             .await?;
-            delete(executor, &chain, did, signer, &request.id, clock, random).await?;
+            let store = store_of(executor, did).await?;
+            // Another flow may have used the master key at a later head since `chain` was read.
+            check_used(vault, &scid, &chain, None)?;
+            delete(executor, &store, &chain, signer, &request.id, clock, random).await?;
             Ok(Answered::MasterSent(sent))
         }
         DeviceRequestBody::ConfirmRevoke { rotate: true, .. } => Err(ClientError::NeedsWords),
@@ -154,30 +157,33 @@ pub async fn answer<R: ExecutorRpc>(
             let signer = unlocked.signer(clock.now())?;
             let revoked =
                 revoke_with(executor, vault, did, &chain, signer, key_ids, None, random).await?;
-            // Still the path that ends keys: a broken vault must not fail a revoke that landed.
+            let store = store_of(executor, did).await?;
+            // The last await before the deletion is signed, so this read's check covers it. Still
+            // the path that ends keys: a broken vault must not fail a revoke that landed.
             let (_, chain) = master_log_ending(executor, vault, did, key_ids).await?;
-            delete(executor, &chain, did, signer, &request.id, clock, random).await?;
+            delete(executor, &store, &chain, signer, &request.id, clock, random).await?;
             Ok(Answered::Revoked(revoked))
         }
     }
 }
 
-/// Deletes request `id` with a store request `signer` signs at `chain`'s head. One the store
-/// no longer holds (it expired, or its poster's key left the log) is gone already.
+/// Deletes request `id` of `chain`'s identity with a store request for `store` that `signer`
+/// signs at `chain`'s head. Signs before its first await, so the caller's check of `chain`
+/// against the vault still holds. One the store no longer holds (it expired, or its poster's
+/// key left the log) is gone already.
 async fn delete<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
+    store: &str,
     chain: &KelChain,
-    did: &str,
     signer: &dyn MasterSigner,
     id: &str,
     clock: &dyn Clock,
     random: &dyn Random,
 ) -> Result<(), ClientError> {
-    let store = store_of(executor, did).await?;
     let by = master_at_head(chain, signer)?;
     let at = MasterPosition {
-        did,
-        store: &store,
+        did: &chain.state().did,
+        store,
         by: &by,
     };
     let path = format!("/v1/requests/{}/{id}", chain.id());
