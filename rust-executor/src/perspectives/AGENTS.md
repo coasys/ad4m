@@ -156,12 +156,10 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   (`share_links_after_publish`: `publish` and `attach_link_language` in
   `NeighbourhoodCreationInitiated`) sends the whole set: the links made before the
   neighbourhood existed were never sent. When a commit of that push fails, it queues that
-  batch and the ones after it (the batches the room took are not sent again); when
-  `render()` or `missing` is null while the language's first render runs (or the push fails
-  before a batch went), it queues every shared link no queued diff holds. So the queue, not
-  the refusing fallback, delivers them. When queueing fails after a batch went, it returns
-  false and queues nothing more (`Pass::PartlySent`): queueing every unsent link would queue
-  the batches the room took.
+  batch and the ones after it; when any other step fails (`render()` or `missing` is null
+  while the language's first render runs, or that queue write fails), it queues every shared
+  link no queued diff holds. So the queue, not the refusing fallback, delivers them. A batch
+  the room took may be queued and sent again; the link server takes each hash once.
   The push holds `share_links_mutex` until its links are queued too: a pass between would find
   them neither sent nor queued and ask the language about the whole set while the commit loop
   waits for the lock (`share_links_missing_remotely` takes the guard). The push and the queued rows go in batches

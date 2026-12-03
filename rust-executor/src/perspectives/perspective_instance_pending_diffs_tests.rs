@@ -1703,20 +1703,22 @@ async fn a_link_removed_while_a_failed_push_queues_the_rest_stays_removed() {
     );
 }
 
-/// A push after publish whose second commit fails, and whose queue write
-/// fails after some of the rest is queued, returns false and queues nothing
-/// more: queueing every unsent shared link is for a push that sent nothing,
-/// and would queue the batch the room took again.
+/// A push after publish whose second commit fails, and whose queue write of
+/// the rest fails after some of it is queued, loses no link: the push returns
+/// false, and `share_links_after_publish` queues every shared link no queued
+/// diff holds. The batch the room took is queued again; the link server takes
+/// each hash once. The first queue write fails on the last link (in the last
+/// batch); the fall-through's write runs after the trigger is dropped.
 #[tokio::test(start_paused = true)]
-async fn a_failed_queue_write_after_a_partial_push_does_not_queue_the_sent_batch() {
+async fn a_failed_queue_write_after_a_partial_push_loses_no_link() {
+    use crate::perspectives::fallback_sync::test_hooks::between_check_and_queue;
+
     let prefix = format!("{}-", "p".repeat(1_000));
     let fake = Arc::new(FakeLanguage::default());
     let perspective = neighbourhood_perspective(&fake).await;
-    store_many_shared(&perspective, &prefix, 4_000);
+    let shared = store_many_shared(&perspective, &prefix, 4_000);
     fake.fail_attempt.store(2, Ordering::SeqCst);
     *perspective.link_language.write().await = Some(rendering_language(&fake, vec![]));
-    // The last link in the push's order is in its last batch: the queue write
-    // of that batch fails, after the ones before it are queued.
     let last = perspective
         .sparql_store
         .get_all_links(&EvalStop::none())
@@ -1724,16 +1726,28 @@ async fn a_failed_queue_write_after_a_partial_push_does_not_queue_the_sent_batch
         .pop()
         .map(|l| LinkExpression::from(l).data.target)
         .unwrap();
-    Ad4mDb::with_global_instance(|db| {
-        db.execute_batch(&format!(
-            "CREATE TEMP TRIGGER fail_queue BEFORE INSERT ON perspective_diff \
-             WHEN instr(NEW.additions, '\"{last}\"') > 0 \
-             BEGIN SELECT RAISE(ABORT, 'disk full'); END;"
-        ))
-    })
-    .unwrap();
+    let fell_through = Arc::new(AtomicBool::new(false));
+    let fell_through_in = fell_through.clone();
+    between_check_and_queue(move || {
+        Ad4mDb::with_global_instance(|db| {
+            db.execute_batch(&format!(
+                "CREATE TEMP TRIGGER fail_queue BEFORE INSERT ON perspective_diff \
+                 WHEN instr(NEW.additions, '\"{last}\"') > 0 \
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;"
+            ))
+        })
+        .unwrap();
+        between_check_and_queue(move || {
+            Ad4mDb::with_global_instance(|db| db.execute_batch("DROP TRIGGER fail_queue")).unwrap();
+            fell_through_in.store(true, Ordering::SeqCst);
+        });
+    });
 
-    assert!(!perspective.share_links_after_publish().await);
+    assert!(perspective.share_links_after_publish().await);
+    assert!(
+        fell_through.load(Ordering::SeqCst),
+        "the queue write of the rest failed, and every unsent link was queued"
+    );
     let committed: HashSet<String> = fake
         .committed()
         .iter()
@@ -1741,13 +1755,15 @@ async fn a_failed_queue_write_after_a_partial_push_does_not_queue_the_sent_batch
         .collect();
     let queued: HashSet<String> = queued_targets(&perspective).into_iter().collect();
     assert!(!committed.is_empty(), "the first batch is sent");
+    let lost: Vec<_> = shared
+        .iter()
+        .map(|l| &l.data.target)
+        .filter(|t| !committed.contains(*t) && !queued.contains(*t))
+        .collect();
     assert!(
-        !queued.is_empty(),
-        "the batches before the failed write are queued"
-    );
-    assert!(
-        committed.is_disjoint(&queued),
-        "a committed link is queued again"
+        lost.is_empty(),
+        "{} links are neither sent nor queued",
+        lost.len()
     );
 }
 
