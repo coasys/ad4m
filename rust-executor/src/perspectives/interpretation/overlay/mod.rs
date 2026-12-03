@@ -282,7 +282,10 @@ pub(crate) async fn apply_with_overlay(
         }
     }
 
-    // The scope links ride in the same batch as the bases they point at.
+    // The scope links ride in the same batch as the bases they point at. A
+    // `Create` always names a base minted for it (`graph/write.rs` mints
+    // `<prefix><class>/<uuid>`; a match with an existing instance becomes an
+    // `Update` or no op), so each scope link here is new.
     let created = crate::perspectives::flow_spawn::created_bases_of(&real_ops);
     for (parent, predicate) in parents.into_iter().filter(|_| !created.is_empty()) {
         real_ops.push(InterpretationOp::AddLinks {
