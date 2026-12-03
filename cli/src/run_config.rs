@@ -259,9 +259,12 @@ pub struct RunArgs {
     )]
     pub watch_stdin: Option<bool>,
     /// Serve the custody channel: the desktop app's custody service, which keeps the master key,
-    /// reads the main agent's device keys and takes a master key sent to this computer (opened
-    /// from the executor's inbox and passed on, never stored), with the admin credential on a
-    /// loopback listener. Refused together with multi-user mode (exit 78).
+    /// reads the main agent's device keys and the joined inbox's messages, still sealed to the
+    /// custody service's own key (it opens them itself; the executor never holds a master key).
+    /// The service presents a custody credential of its own, which the executor reads from the
+    /// first line of stdin at start, on a loopback listener; the admin credential does not open
+    /// the channel. Refused together with multi-user mode, without the credential, and with
+    /// `--localhost false` and no TLS (exit 78).
     #[arg(
         long,
         num_args = 0..=1,
@@ -621,6 +624,9 @@ impl RunArgs {
         config.exit_with_parent = self.exit_with_parent;
         config.config_file = self.config.clone();
         config.pinned_config_keys = pinned;
+        // The custody credential is not resolved here: `run` reads it from stdin
+        // (`read_custody_credential`), and `ExecutorSecrets::from_env` refused it in the
+        // environment.
         rust_executor::config::refuse_custody_channel_with_multi_user(
             config.custody_channel == Some(true),
             config.enable_multi_user == Some(true),
@@ -654,9 +660,10 @@ impl ResolvedRun {
     }
 }
 
-/// `std::env::var`, as the lookup [`RunArgs::resolve`] takes.
+/// `std::env::var`, as the lookup [`RunArgs::resolve`] takes; a custody credential variable of
+/// a non-Unicode value still reads as set ([`rust_executor::config_file::process_env`]).
 pub fn process_env(name: &str) -> Option<String> {
-    std::env::var(name).ok()
+    rust_executor::config_file::process_env(name)
 }
 
 #[cfg(test)]
@@ -759,6 +766,8 @@ pub(crate) mod tests {
         .config;
         assert_eq!(resolved.watch_stdin, Some(true));
         assert_eq!(resolved.custody_channel, Some(true));
+        // The custody credential is read from stdin after the resolve, by `run` only.
+        assert!(resolved.custody_credential.is_none());
         assert_eq!(resolved.log_dir.as_deref(), Some("/data/adam/logs"));
         assert_eq!(resolved.config_file.as_deref(), Some(Path::new(&config)));
         let mut pinned = resolved.pinned_config_keys.clone();
@@ -800,6 +809,36 @@ pub(crate) mod tests {
         )
         .is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The custody credential never comes from the environment: `run` refuses
+    /// `AD4M_CUSTODY_CREDENTIAL` or `AD4M_CUSTODY_CREDENTIAL_FILE`, with or without the channel,
+    /// naming the variable. Without them the channel resolves; `run` then reads the credential
+    /// from stdin.
+    #[test]
+    fn the_custody_credential_in_the_environment_is_refused() {
+        let _env = lock_env();
+        for variable in rust_executor::config::CUSTODY_CREDENTIAL_VARIABLES {
+            for argv in [&["--custody-channel"][..], &[]] {
+                let refused = resolve(
+                    argv,
+                    &[("AD4M_ADMIN_CREDENTIAL", "secret"), (variable, "custody")],
+                )
+                .err()
+                .expect("refused");
+                let message = format!("{refused:#}");
+                let expected =
+                    rust_executor::config::custody_credential_in_environment_error(variable);
+                assert!(message.contains(&expected), "{message}");
+                assert!(!message.contains("\"custody\""), "{message}");
+            }
+        }
+        assert!(resolve(
+            &["--custody-channel"],
+            &[("AD4M_ADMIN_CREDENTIAL", "secret")]
+        )
+        .is_ok());
+        assert!(resolve(&[], &[("AD4M_ADMIN_CREDENTIAL", "secret")]).is_ok());
     }
 
     #[cfg(unix)]

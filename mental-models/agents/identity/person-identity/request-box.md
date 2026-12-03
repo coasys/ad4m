@@ -19,6 +19,7 @@ The **request box** holds short requests between the devices of a person's ident
 
 3. The store takes a post as the canonical JSON of `{body, expires}`. A request lives at most 7 days. An identity holds at most 16 open requests, and one key at most 4. A new `send-master` replaces the older one of the same key. A revoked key's requests are deleted with its revocation.
 4. A reader checks that the named key posted the request (`verify_posted`): the signed store request covers the body, and the key is valid where it signed and at the head.
+5. `identity.requests` and `identity.deleteRequest` carry the signed request that the caller passes, else one that the agent's device key signs. The device key always signs `identity.postRequest`. On the main agent only the operator and the custody service may call these, never an app.
 
 </details>
 
@@ -26,6 +27,7 @@ The **request box** holds short requests between the devices of a person's ident
 
 - [ad4m-identity-core/src/requests.rs](../../../../ad4m-identity-core/src/requests.rs): `DeviceRequestBody`, `check_post`, `posted_bytes`, `verify_posted`.
 - [identity-store/src/request_box.rs](../../../../identity-store/src/request_box.rs): `post_request`, `list_requests`, `delete_request`.
+- [rust-executor/src/identity/record.rs](../../../../rust-executor/src/identity/record.rs): the executor's calls.
 - [docs-src/identity/did-scid-coasys-1.md](../../../../docs-src/identity/did-scid-coasys-1.md): section 17.
 
 </details>

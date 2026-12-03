@@ -7,20 +7,24 @@
 //! 2. The surface hands the link over (QR code, paste, `ad4m-executor claim <link>`).
 //! 3. [`LinkFlow::wait_for_claim`]: master-signed list requests (`identity.offers`) until the
 //!    offer is claimed; the device's co-signature must cover the claim the store answered
-//!    (`link::verify_claim_view`); the claim's device key gives the match code both sides show.
+//!    (`link::verify_claim_view`); the claim's device key gives the match code both sides show
+//!    (with a scanned device string, its `r` too).
 //! 4. [`LinkFlow::confirm`] after the person sees the same code: the `add` that spends the
 //!    claim, signed by the current master key (`identity.publish`).
 
 use ad4m_hash_chain::{encode_proof_value, hash_bytes};
 use ad4m_identity_core::build::add_claimed;
-use ad4m_identity_core::link::{self, ClaimView, Offer, OfferKind, OfferString, SignedBy};
+use ad4m_identity_core::inbox::OfferTicket;
+use ad4m_identity_core::link::{
+    self, ClaimView, DeviceString, Offer, OfferKind, OfferString, SignedBy, SignedOffer,
+};
 use ad4m_identity_core::{signing_bytes, KelChain, REQUEST_DOMAIN};
 use ad4m_ldk::identity::{OfferState, RequestBody, SignedHead, SignedRequest};
 use serde_json::json;
 
 use crate::executor::{ExecutorRpc, ViaExecutor};
 use crate::secret::Secret;
-use crate::vault::{MasterUse, Unlocked, Vault};
+use crate::vault::{MasterSigner, MasterUse, Unlocked, Vault, VaultError};
 use crate::{fold, ClientError, Clock, Random};
 
 /// How long a signed list request stays valid (the store takes at most 300 s).
@@ -49,7 +53,10 @@ pub struct LinkFlow<'a, R: ExecutorRpc> {
     /// The store's `did:key`, from the head the executor accepted: what a signed request names.
     store: String,
     offer: Offer,
+    signed: SignedOffer,
     offer_string: OfferString,
+    /// The scanned device string's `r`, which the match code covers.
+    r: Option<zeroize::Zeroizing<String>>,
     _secret: Secret<[u8; 32]>,
 }
 
@@ -87,12 +94,17 @@ async fn store_of<R: ExecutorRpc>(
 
 impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
     /// Opens an offer of `kind` (`Node` for an executor) for the identity `did`, whose store
-    /// is at `store_url`, and makes its link.
+    /// is at `store_url`, and makes its link. With `device` (a device string the holder scanned)
+    /// the offer is bound to its signing key: only that key may claim it, its
+    /// [`LinkFlow::ticket`] goes to the device's pre-join inbox, and the match code covers the
+    /// string's `r`. A `device` string past its `exp` opens no offer.
+    #[allow(clippy::too_many_arguments)]
     pub async fn open(
         executor: &'a ViaExecutor<R>,
         vault: &dyn Vault,
         did: &str,
         kind: OfferKind,
+        device: Option<&DeviceString>,
         store_url: &str,
         clock: &'a dyn Clock,
         random: &'a dyn Random,
@@ -115,7 +127,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
             kind,
             commit: link::offer_commit(secret.expose()),
             expires: now + link::OFFER_TTL_S,
-            device_key: None,
+            device_key: device.map(|device| device.sign.clone()),
             bot: None,
         };
         let signer = unlocked.signer(clock.now())?;
@@ -135,8 +147,15 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
             kel_hash: head.hash.clone(),
         };
         let signed = link::sign_offer(offer.clone(), by, signer)?;
-        let wire: ad4m_ldk::identity::SignedOffer = serde_json::from_value(json!(signed))
+        let wire: ad4m_ldk::identity::SignedOffer = serde_json::from_value(json!(&signed))
             .map_err(|e| ClientError::Protocol(e.to_string()))?;
+        // Asked after the unlock, whose prompt can take any time: past its `exp` the device
+        // reads the string's inbox no more, so its ticket could not arrive.
+        if device.is_some_and(|device| clock.now() >= device.exp) {
+            return Err(ClientError::Protocol(
+                "the device string expired: scan a new one".into(),
+            ));
+        }
         let opened = executor.open_offer(&wire).await?;
         if opened.offer_id != offer.offer_id {
             return Err(ClientError::Protocol(
@@ -157,7 +176,9 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
             did: did.to_string(),
             store,
             offer,
+            signed,
             offer_string,
+            r: device.map(|device| zeroize::Zeroizing::new(device.r.clone())),
             _secret: secret,
         })
     }
@@ -174,6 +195,24 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
 
     pub fn offer_id(&self) -> &str {
         &self.offer.offer_id
+    }
+
+    /// The offer as a ticket for the device's inbox (`InboxBody::OfferTicket`): the offer
+    /// string's fields and the signed offer, which the device checks against the log.
+    pub fn ticket(&self) -> OfferTicket {
+        OfferTicket {
+            store: self.offer_string.store.clone(),
+            scid: self.offer_string.scid.clone(),
+            offer_id: self.offer_string.offer_id.clone(),
+            s: self.offer_string.s.clone(),
+            signed_offer: self.signed.clone(),
+        }
+    }
+
+    /// The current master under the flow's one unlock, for what the surface signs as part of
+    /// this link: the ticket for the device's inbox and the store request that writes it.
+    pub fn signer(&self) -> Result<&dyn MasterSigner, VaultError> {
+        self.unlocked.signer(self.clock.now())
     }
 
     /// A list request signed by the current master key at `chain`'s head.
@@ -231,13 +270,14 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
                     // and `canKeepMaster` too) before the master can sign it into the log.
                     link::verify_claim_view(&self.offer, &view)?;
                     return Ok(Claimed {
-                        // The offer-string path: the device scanned this offer, so its id was
-                        // fixed before the device key was known, and no `r` enters the code.
+                        // `r` enters the code on the device-string path only: on the
+                        // offer-string path the device scanned this offer, so its id was
+                        // fixed before the device key was known.
                         match_code: link::match_code(
                             &self.offer.scid,
                             &self.offer.offer_id,
                             &view.device_key,
-                            None,
+                            self.r.as_ref().map(|r| r.as_str()),
                         ),
                         device_key: view.device_key.clone(),
                         hint: view.hint.clone(),

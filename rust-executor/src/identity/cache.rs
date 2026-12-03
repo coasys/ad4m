@@ -1091,6 +1091,12 @@ impl KelCache {
         !self.store_keys.is_empty()
     }
 
+    /// `identity.storeKeys` (multikeys): the keys a store head counts under. A pre-join read,
+    /// which has no head to name its store, names one of them.
+    pub fn store_keys(&self) -> &[String] {
+        &self.store_keys
+    }
+
     /// Calls `listener` for each fork recorded for the first time.
     pub fn set_fork_listener(&mut self, listener: ForkListener) {
         self.on_fork = Some(listener);
@@ -1144,6 +1150,20 @@ impl KelCache {
             .collect()
     }
 
+    /// The cached event of `scid` at `seq`, if cached.
+    pub async fn stored_event(&self, scid: &str, seq: u64) -> Result<Option<Event>, CacheError> {
+        let entries = self
+            .store
+            .range(KEL_TYPE, &scid.to_string(), seq, 1)
+            .await
+            .map_err(storage)?;
+        entries
+            .first()
+            .map(|e| e.entry::<Event>().map_err(storage))
+            .transpose()
+            .map(|event| event.filter(|e| e.seq == seq))
+    }
+
     /// The last signed head accepted for `scid`.
     pub fn accepted_head(&self, scid: &str) -> Result<Option<SignedHead>, CacheError> {
         let meta = self.meta.lock().map_err(storage)?;
@@ -1155,6 +1175,17 @@ impl KelCache {
             )
             .optional()
             .map_err(storage)?;
+        drop(meta);
+        #[cfg(test)]
+        {
+            let next = tests::ADVANCE_AFTER_HEAD_READ
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(next) = next {
+                self.accept_head(&next)?;
+            }
+        }
         row.map(|head| serde_json::from_str(&head).map_err(storage))
             .transpose()
     }
@@ -1195,6 +1226,18 @@ impl KelCache {
     /// to its person reads the log only up to this seq. Events past it (from a foreign `src`,
     /// or not yet under a store head) are for resolution display only.
     pub async fn trusted(&self, scid: &str) -> Result<Option<(KelChain, u64)>, CacheError> {
+        Ok(self
+            .trusted_head(scid)
+            .await?
+            .map(|(chain, head)| (chain, head.seq)))
+    }
+
+    /// [`KelCache::trusted`] with the accepted head itself, for a caller that signs over it:
+    /// both come from one read, so a head accepted meanwhile cannot split them.
+    pub async fn trusted_head(
+        &self,
+        scid: &str,
+    ) -> Result<Option<(KelChain, SignedHead)>, CacheError> {
         #[cfg(test)]
         if tests::FAIL_TRUSTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
             return Err(CacheError::Storage("the read was made to fail".into()));
@@ -1219,7 +1262,7 @@ impl KelCache {
         if matches {
             self.publish_trusted(scid, chain.state(), head.seq, None);
         }
-        Ok(matches.then_some((chain, head.seq)))
+        Ok(matches.then_some((chain, head)))
     }
 
     fn accept_head(&self, head: &SignedHead) -> Result<(), CacheError> {
@@ -1817,8 +1860,10 @@ pub(crate) mod tests {
     use ad4m_identity_core::build::{cosign, incept_human, revoke, Signer};
     use ad4m_identity_core::{DeviceKey, KeyLife};
     use ad4m_ldk::identity::{
-        AgentRecord, AppendRequest, Claim, ClaimReceipt, KeyIndexEntry, LogPage, OfferListing,
-        OfferOpened, OfferProgress, SignedOffer, SignedRequest,
+        AgentRecord, AppendRequest, Claim, ClaimReceipt, DeviceRequest, InboxAddress, InboxAuth,
+        InboxMessage, InboxStored, InboxWrite, KeyIndexEntry, LogPage, OfferListing, OfferOpened,
+        OfferProgress, PostedRequest, RecordReceipt, RecordStored, RequestPosted, SealedRecord,
+        SignedOffer, SignedRequest, StoredRecord,
     };
     use async_trait::async_trait;
     use ed25519_dalek::SigningKey;
@@ -2034,6 +2079,10 @@ pub(crate) mod tests {
     /// Test seam: the next `trusted` fails as a cache whose storage cannot be read.
     pub(crate) static FAIL_TRUSTED: AtomicBool = AtomicBool::new(false);
 
+    /// Test seam: the head accepted right after the next `accepted_head` read, as a refresh
+    /// that runs between two reads would.
+    pub(crate) static ADVANCE_AFTER_HEAD_READ: StdMutex<Option<SignedHead>> = StdMutex::new(None);
+
     /// Takes `events` (a log from seq 0) into `cache` as the configured store would answer
     /// them: with a head signed by [`store_key`] at their last event, so that event is the log's
     /// trusted seq. The events may continue what the cache holds.
@@ -2102,6 +2151,32 @@ pub(crate) mod tests {
         }
     }
 
+    /// Two messages and a deleted one never share an id.
+    #[tokio::test]
+    async fn the_fake_store_gives_each_message_its_own_id() {
+        let world = crate::identity::record::tests::Bound::new(74).await;
+        let position = world.service.bound_position(&world.agent).await.unwrap();
+        let signed = position.request("PUT", "/v1/inbox/a", b"").unwrap();
+        let request: SignedRequest = crate::identity::types::convert(&signed).unwrap();
+        let store = FakeStore::new(vec![]);
+        let address = InboxAddress::Pre { pre: "a".into() };
+        let write = InboxWrite {
+            sealed: "s".into(),
+            bind: None,
+            ttl: None,
+        };
+        let first = store
+            .inbox_put(&address, &write, &request)
+            .await
+            .unwrap()
+            .id;
+        store.inbox_put(&address, &write, &request).await.unwrap();
+        store.inbox.lock().unwrap().retain(|(_, m)| m.id != first);
+        store.inbox_put(&address, &write, &request).await.unwrap();
+        let held = store.inbox.lock().unwrap();
+        assert_ne!(held[0].1.id, held[1].1.id);
+    }
+
     /// A store that serves one log through the backend interface and signs its heads.
     pub(crate) struct FakeStore {
         pub key: TestStoreKey,
@@ -2127,6 +2202,30 @@ pub(crate) mod tests {
         pub puts: StdMutex<Vec<(AgentRecord, Option<SignedRequest>)>>,
         /// A `put_agent` call fails as unavailable.
         pub put_down: AtomicBool,
+        /// A `claim_offer` call is recorded, then fails as unavailable.
+        pub claim_down: AtomicBool,
+        /// A `claim_offer` call for one of these offer ids is recorded, then fails as unavailable.
+        pub claim_down_for: StdMutex<HashSet<String>>,
+        /// The inbox messages it holds, with their address.
+        pub inbox: StdMutex<Vec<(InboxAddress, InboxMessage)>>,
+        /// The id the next inbox write gets: never one given before.
+        next_inbox_id: AtomicUsize,
+        /// The ids of the inbox messages acknowledged, in order.
+        pub acks: StdMutex<Vec<String>>,
+        /// Each inbox read's and acknowledgement's authentication.
+        pub inbox_auths: StdMutex<Vec<InboxAuth>>,
+        /// The most messages an inbox read answers, when set (the store's page size).
+        pub inbox_page_limit: StdMutex<Option<usize>>,
+        /// The `after` of each inbox read, in order.
+        pub inbox_afters: StdMutex<Vec<u64>>,
+        /// The claims made, with their offer id.
+        pub claims: StdMutex<Vec<(String, Claim)>>,
+        /// The state an offer reads as, by offer id, instead of `claimed`.
+        pub offer_states: StdMutex<HashMap<String, String>>,
+        /// The private record it holds, with the receipt it signed for it.
+        pub record: StdMutex<Option<StoredRecord>>,
+        /// The signed requests of the record and request-box calls, by call name.
+        pub requests: StdMutex<Vec<(&'static str, SignedRequest)>>,
         /// The most events a page holds, when set (the head stays the log's).
         pub page_limit: StdMutex<Option<usize>>,
         /// How many times a page serves each of its events (1: once), as a store that pads its
@@ -2150,8 +2249,61 @@ pub(crate) mod tests {
                 key_owner_calls: AtomicUsize::new(0),
                 puts: StdMutex::new(vec![]),
                 put_down: AtomicBool::new(false),
+                claim_down: AtomicBool::new(false),
+                claim_down_for: StdMutex::new(HashSet::new()),
+                inbox: StdMutex::new(vec![]),
+                next_inbox_id: AtomicUsize::new(0),
+                acks: StdMutex::new(vec![]),
+                inbox_auths: StdMutex::new(vec![]),
+                inbox_page_limit: StdMutex::new(None),
+                inbox_afters: StdMutex::new(vec![]),
+                claims: StdMutex::new(vec![]),
+                offer_states: StdMutex::new(HashMap::new()),
+                record: StdMutex::new(None),
+                requests: StdMutex::new(vec![]),
                 page_limit: StdMutex::new(None),
                 repeat: AtomicUsize::new(1),
+            }
+        }
+
+        /// Holds `sealed` at `address` as the store would keep it.
+        pub fn deliver(&self, address: InboxAddress, id: &str, sealed: String) {
+            let writer = match &address {
+                InboxAddress::Pre { .. } => ad4m_ldk::identity::InboxWriter::Offer {
+                    scid: "Qm".into(),
+                    offer_id: "o".into(),
+                },
+                InboxAddress::Joined { scid, .. } => ad4m_ldk::identity::InboxWriter::Master {
+                    scid: scid.clone(),
+                    key_id: "m0".into(),
+                },
+            };
+            let mut inbox = self.inbox.lock().unwrap();
+            // Above every message it holds, as the store's seq.
+            let seq = inbox.iter().map(|(_, m)| m.seq).max().unwrap_or(0) + 1;
+            inbox.push((
+                address,
+                InboxMessage {
+                    seq,
+                    id: id.into(),
+                    sealed,
+                    writer,
+                    stored_at: 1,
+                    expires: u64::MAX / 2,
+                },
+            ));
+        }
+
+        /// A pre-join read names the store it is for; one that names another is refused, as
+        /// the identity store refuses it.
+        fn check_pre_store(&self, auth: &InboxAuth) -> Result<(), IdentityError> {
+            match auth {
+                InboxAuth::Pre(pre) if pre.store != format!("did:key:{}", self.key.multikey()) => {
+                    Err(IdentityError::Forbidden(
+                        ad4m_ldk::identity::ForbiddenReason::Store,
+                    ))
+                }
+                _ => Ok(()),
             }
         }
 
@@ -2310,19 +2462,181 @@ pub(crate) mod tests {
         async fn claim_offer(
             &self,
             _: &str,
-            _: &str,
-            _: &Claim,
+            offer_id: &str,
+            claim: &Claim,
         ) -> Result<ClaimReceipt, IdentityError> {
-            unimplemented_call("claim_offer")
+            self.claims
+                .lock()
+                .unwrap()
+                .push((offer_id.to_string(), claim.clone()));
+            if self.claim_down.load(Ordering::SeqCst)
+                || self.claim_down_for.lock().unwrap().contains(offer_id)
+            {
+                return Err(IdentityError::Unavailable("down".into()));
+            }
+            Ok(ClaimReceipt {
+                state: "claimed".into(),
+                kind: ad4m_ldk::identity::OfferKind::Device,
+                expires: u64::MAX / 2,
+            })
         }
+        /// A claimed offer reads `claimed` unless `offer_states` names another state; any
+        /// other offer is not found.
         async fn offer_state(
             &self,
             _: &str,
-            _: &str,
+            offer_id: &str,
             _: &str,
             _: u8,
         ) -> Result<OfferProgress, IdentityError> {
-            unimplemented_call("offer_state")
+            if !self
+                .claims
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(id, _)| id == offer_id)
+            {
+                return Err(IdentityError::NotFound);
+            }
+            let state = self.offer_states.lock().unwrap().get(offer_id).cloned();
+            Ok(OfferProgress {
+                state: state.unwrap_or_else(|| "claimed".into()),
+                seq: None,
+            })
+        }
+        async fn inbox_put(
+            &self,
+            address: &InboxAddress,
+            write: &InboxWrite,
+            _: &SignedRequest,
+        ) -> Result<InboxStored, IdentityError> {
+            let id = format!("m{}", self.next_inbox_id.fetch_add(1, Ordering::SeqCst));
+            self.deliver(address.clone(), &id, write.sealed.clone());
+            Ok(InboxStored {
+                id,
+                expires: u64::MAX / 2,
+            })
+        }
+        async fn inbox_list(
+            &self,
+            address: &InboxAddress,
+            auth: &InboxAuth,
+            _: u8,
+            after: u64,
+        ) -> Result<Vec<InboxMessage>, IdentityError> {
+            // Answers after a yield, as a store over the network does: reads at once interleave.
+            tokio::task::yield_now().await;
+            self.inbox_auths.lock().unwrap().push(auth.clone());
+            self.check_pre_store(auth)?;
+            self.inbox_afters.lock().unwrap().push(after);
+            let page = self.inbox_page_limit.lock().unwrap().unwrap_or(usize::MAX);
+            Ok(self
+                .inbox
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(at, m)| at == address && m.seq > after)
+                .map(|(_, m)| m.clone())
+                .take(page)
+                .collect())
+        }
+        async fn inbox_ack(
+            &self,
+            address: &InboxAddress,
+            id: &str,
+            auth: &InboxAuth,
+        ) -> Result<(), IdentityError> {
+            self.inbox_auths.lock().unwrap().push(auth.clone());
+            self.check_pre_store(auth)?;
+            let mut inbox = self.inbox.lock().unwrap();
+            let before = inbox.len();
+            inbox.retain(|(at, m)| !(at == address && m.id == id));
+            if inbox.len() == before {
+                return Err(IdentityError::NotFound);
+            }
+            self.acks.lock().unwrap().push(id.to_string());
+            Ok(())
+        }
+        async fn get_record(
+            &self,
+            _: &str,
+            req: &SignedRequest,
+        ) -> Result<Option<StoredRecord>, IdentityError> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push(("get_record", req.clone()));
+            Ok(self.record.lock().unwrap().clone())
+        }
+        async fn put_record(
+            &self,
+            _: &str,
+            record: &SealedRecord,
+            req: &SignedRequest,
+        ) -> Result<RecordStored, IdentityError> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push(("put_record", req.clone()));
+            // The receipt the identity store signs: over the envelope, at the log's head.
+            let events = self.events.lock().unwrap().clone();
+            let chain = ad4m_identity_core::fold(&events).unwrap();
+            let sealed: ad4m_identity_core::record::SealedRecord =
+                serde_json::from_value(serde_json::to_value(record).unwrap()).unwrap();
+            let receipt = ad4m_identity_core::record::sign_receipt(
+                chain.id(),
+                &sealed,
+                &chain.head(),
+                chrono::Utc::now().timestamp() as u64,
+                &self.key.0,
+            )
+            .unwrap();
+            let receipt: RecordReceipt =
+                serde_json::from_value(serde_json::to_value(&receipt).unwrap()).unwrap();
+            *self.record.lock().unwrap() = Some(StoredRecord {
+                record: record.clone(),
+                receipt: receipt.clone(),
+            });
+            Ok(RecordStored {
+                version: record.version,
+                receipt,
+            })
+        }
+        async fn post_request(
+            &self,
+            _: &str,
+            _: &PostedRequest,
+            req: &SignedRequest,
+        ) -> Result<RequestPosted, IdentityError> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push(("post_request", req.clone()));
+            Ok(RequestPosted { id: "r1".into() })
+        }
+        async fn list_requests(
+            &self,
+            _: &str,
+            _: u64,
+            req: &SignedRequest,
+        ) -> Result<Vec<DeviceRequest>, IdentityError> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push(("list_requests", req.clone()));
+            Ok(vec![])
+        }
+        async fn delete_request(
+            &self,
+            _: &str,
+            _: &str,
+            req: &SignedRequest,
+        ) -> Result<(), IdentityError> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push(("delete_request", req.clone()));
+            Ok(())
         }
     }
 
