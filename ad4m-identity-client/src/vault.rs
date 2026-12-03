@@ -169,7 +169,8 @@ pub trait Vault: Send + Sync {
     /// for the same identity. A publish can land while its answer is an error or lost, so until a
     /// served log holds the event at its seq the master key is not used on that log, and a log
     /// that ends under that seq gets it published again (`crate::request`). It holds public data
-    /// only, no secret.
+    /// only, no secret. An error here, or from the mark's calls, stops every flow that hands out
+    /// trust; a `revoke` or `unlink` goes on without it.
     fn keep_publish(&self, event: &Event) -> Result<(), VaultError>;
     /// The event of `scid` kept and not yet seen in a served log.
     fn pending_publish(&self, scid: &str) -> Result<Option<Event>, VaultError>;

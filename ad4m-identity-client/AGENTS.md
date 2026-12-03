@@ -54,14 +54,22 @@ master key for the person.
   another event at its seq (a device's self-`unlink`, or another holder of the master key, was
   first; the event hash leaves out the proof, so a device's self-`unlink` is the same event as a
   kept `unlink` of its key, which then counts as shown). Then (`master_log_ending`) a kept event
-  with nothing left to do is forgotten: an `add` (it ends no key), a `revoke` whose every key the
-  served log already revokes (the log takes one `revoke` per key; the kept `since` goes with
-  it), an `unlink` whose key is no longer valid at the served head. A self-`unlink` does not
-  stand in for a `revoke`. Any other kept `revoke` or `unlink` gives way only to a new one on the
-  served head that ends all the same keys (a refused `since` can be signed again); until then
-  every other use of the key stays refused (`ForkedLog` on a log with the other event). So a
-  `revoke` of several keys of which another holder revoked only some stays kept: no replacement
-  can name those again. The mark never gives way.
+  with nothing left to do (`still_to_end`) is forgotten: an `add` (it ends no key), a `revoke`
+  whose every key the served log already revokes (the log takes one `revoke` per key; the kept
+  `since` goes with it), an `unlink` whose key is no longer valid at the served head. A
+  self-`unlink` does not stand in for a `revoke`. Any other kept `revoke` or `unlink` gives way
+  only to a new one on the served head that ends every key it has left to end (a refused `since`
+  can be signed again; a key another holder revoked meanwhile is not named again); until then
+  every other use of the key stays refused (`ForkedLog` on a log with the other event). The
+  mark never gives way.
+- **Narrowing trust is best effort, handing out trust is strict** (`request::unless_narrowing`).
+  A stolen device must be revocable with a broken vault, so a `revoke` or `unlink` (a
+  `master_log_ending` with a non-empty `ends`, and `publish_by_master` of those two ops) goes on
+  when the vault cannot keep the event, raise the mark, forget a kept event or be read for
+  either: whatever head it is built on, it only ends keys. The deletion of an answered
+  `confirm-revoke` request is on that path. What the vault does answer is still checked
+  (`ServedLog`, `ForkedLog`). Every other use of the key (an offer and its ticket, list
+  requests, the `add`, a master-key push) is refused with the vault's error.
 - The core (no features) builds for `wasm32-unknown-unknown`; keep `tokio`, sockets and the
   system clock out of it (they sit behind `ws`, in examples and tests).
 - **Custody before publish.** `create` stores master #0 and the co-signed incept in the vault

@@ -1027,18 +1027,40 @@ async fn create_makes_an_identity_that_lists_the_executor_as_d1() {
     ));
 }
 
-/// A vault that refuses to keep a master key (the person cancelled, no screen lock, …) or an
-/// event before its publish.
-struct RefusingVault(MemoryVault);
+/// A vault that refuses the calls named (the person cancelled, no screen lock, a broken file,
+/// …) and answers every other one as its [`MemoryVault`] does.
+struct RefusingVault(MemoryVault, &'static [&'static str]);
+
+/// What a broken vault cannot write, of what a flow writes before and after it signs.
+const NO_WRITES: &[&str] = &["mark_head_used", "keep_publish", "publish_done"];
+
+/// [`NO_WRITES`], and the mark and the kept event cannot be read either.
+const NO_WRITES_OR_READS: &[&str] = &[
+    "mark_head_used",
+    "keep_publish",
+    "publish_done",
+    "head_used",
+    "pending_publish",
+];
+
+impl RefusingVault {
+    fn allows(&self, call: &str) -> Result<(), ad4m_identity_client::VaultError> {
+        match self.1.contains(&call) {
+            true => Err(ad4m_identity_client::VaultError::Cancelled),
+            false => Ok(()),
+        }
+    }
+}
 
 impl Vault for RefusingVault {
     fn store_master(
         &self,
-        _scid: &str,
-        _index: u32,
-        _secret: ad4m_identity_client::Secret<[u8; 32]>,
+        scid: &str,
+        index: u32,
+        secret: ad4m_identity_client::Secret<[u8; 32]>,
     ) -> Result<(), ad4m_identity_client::VaultError> {
-        Err(ad4m_identity_client::VaultError::Cancelled)
+        self.allows("store_master")?;
+        self.0.store_master(scid, index, secret)
     }
 
     fn unlock(
@@ -1087,6 +1109,7 @@ impl Vault for RefusingVault {
     }
 
     fn head_used(&self, scid: &str) -> Result<Option<Head>, ad4m_identity_client::VaultError> {
+        self.allows("head_used")?;
         self.0.head_used(scid)
     }
 
@@ -1095,21 +1118,25 @@ impl Vault for RefusingVault {
         scid: &str,
         head: &Head,
     ) -> Result<(), ad4m_identity_client::VaultError> {
+        self.allows("mark_head_used")?;
         self.0.mark_head_used(scid, head)
     }
 
-    fn keep_publish(&self, _event: &Event) -> Result<(), ad4m_identity_client::VaultError> {
-        Err(ad4m_identity_client::VaultError::Cancelled)
+    fn keep_publish(&self, event: &Event) -> Result<(), ad4m_identity_client::VaultError> {
+        self.allows("keep_publish")?;
+        self.0.keep_publish(event)
     }
 
     fn pending_publish(
         &self,
         scid: &str,
     ) -> Result<Option<Event>, ad4m_identity_client::VaultError> {
+        self.allows("pending_publish")?;
         self.0.pending_publish(scid)
     }
 
     fn publish_done(&self, scid: &str) -> Result<(), ad4m_identity_client::VaultError> {
+        self.allows("publish_done")?;
         self.0.publish_done(scid)
     }
 }
@@ -1120,7 +1147,7 @@ async fn create_publishes_nothing_when_the_vault_cannot_keep_the_master_key() {
     let a = custody(&store, 1);
 
     let refused = confirmed(6)
-        .finish(&a, &RefusingVault(MemoryVault::new()))
+        .finish(&a, &RefusingVault(MemoryVault::new(), &["store_master"]))
         .await;
     assert!(
         matches!(
@@ -1133,7 +1160,7 @@ async fn create_publishes_nothing_when_the_vault_cannot_keep_the_master_key() {
     );
     assert_eq!(a.fake().publishes.get(), 0, "nothing reached the store");
     assert_eq!(a.status().await.unwrap().did, None);
-    let refusing = RefusingVault(MemoryVault::new());
+    let refusing = RefusingVault(MemoryVault::new(), &["store_master"]);
     let _ = confirmed(6).finish(&a, &refusing).await;
     assert!(refusing.pending_incepts().unwrap().is_empty());
 
@@ -1892,29 +1919,89 @@ async fn a_device_unlinks_itself_without_the_vault_and_the_master_unlinks_anothe
     assert!(chain.state().keys["d2"].revoked.is_some());
 }
 
-/// The mark goes into the vault before the publish: a vault that cannot keep it publishes
-/// nothing.
+/// A stolen device must be revocable with a broken vault: a `revoke` and an `unlink` land
+/// though the vault keeps neither the event nor the mark, and though it cannot be read.
 #[tokio::test]
-async fn nothing_is_published_when_the_vault_cannot_keep_the_event() {
+async fn a_revoke_is_published_when_the_vault_cannot_keep_the_event() {
+    for refuses in [NO_WRITES, NO_WRITES_OR_READS] {
+        let (a, _b, _c, vault, did) = three_executors().await;
+        let vault = RefusingVault(vault, refuses);
+        let revoked = revoke(
+            &a,
+            &vault,
+            &did,
+            &["d2".to_string()],
+            None,
+            &SystemClock,
+            &OsRandom,
+        )
+        .await
+        .unwrap();
+        let unlinked = unlink_key(&a, &vault, &did, &"d3".to_string(), &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+        let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
+        assert_eq!(chain.state().keys["d2"].revoked, Some(revoked.head.seq));
+        assert_eq!(chain.state().keys["d3"].unlinked, Some(unlinked.head.seq));
+    }
+}
+
+/// A request the person confirms is a revoke too: with a broken vault the key ends, the answer
+/// says so and the request is deleted.
+#[tokio::test]
+async fn a_confirmed_revoke_request_is_answered_when_the_vault_cannot_keep_the_event() {
+    let (a, b, _c, vault, did) = three_executors().await;
+    b.post_request(
+        &DeviceRequestBody::ConfirmRevoke {
+            key_ids: vec!["d3".into()],
+            rotate: false,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let listed = a.requests(0).await.unwrap();
+    let vault = RefusingVault(vault, NO_WRITES);
+    let answered = answer(&a, &vault, &did, &listed[0], &SystemClock, &OsRandom).await;
+    assert!(matches!(answered, Ok(Answered::Revoked(_))), "{answered:?}");
+    let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
+    assert!(chain.state().keys["d3"].revoked.is_some());
+    assert!(a.requests(0).await.unwrap().is_empty());
+}
+
+/// A kept revoke that another holder made first has nothing left to do: a vault that cannot
+/// forget it does not block the next revoke.
+#[tokio::test]
+async fn a_done_event_the_vault_cannot_forget_does_not_block_a_revoke() {
     let (a, _b, _c, vault, did) = three_executors().await;
-    let vault = RefusingVault(vault);
-    let events = a.events(&did).await.unwrap().len();
-    let publishes = a.fake().publishes.get();
-    let refused = revoke(
+    let scid = ad4m_identity_core::scid_of(&did).unwrap();
+    let ends = ["d2".to_string()];
+    let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
+    // The `since` makes the kept event another one than the other holder's.
+    let since = Some(SystemClock.now() * 1000);
+    a.fake().refuse_publish.set(true);
+    revoke(&a, &vault, &did, &ends, since, &SystemClock, &OsRandom)
+        .await
+        .expect_err("the publish failed");
+    let holder = vault.unlock(scid, MasterUse::Revoke, 0).unwrap();
+    let event =
+        ad4m_identity_core::build::revoke(&chain, holder.signer(0).unwrap(), &ends, None).unwrap();
+    a.publish(std::slice::from_ref(&event)).await.unwrap();
+
+    let vault = RefusingVault(vault, &["publish_done"]);
+    revoke(
         &a,
         &vault,
         &did,
-        &["d2".to_string()],
+        &["d3".to_string()],
         None,
         &SystemClock,
         &OsRandom,
     )
-    .await;
-    assert!(matches!(refused, Err(ClientError::Vault(_))), "{refused:?}");
-    let refused = unlink_key(&a, &vault, &did, &"d3".to_string(), &SystemClock, &OsRandom).await;
-    assert!(matches!(refused, Err(ClientError::Vault(_))), "{refused:?}");
-    assert_eq!(a.fake().publishes.get(), publishes);
-    assert_eq!(a.events(&did).await.unwrap().len(), events);
+    .await
+    .unwrap();
+    let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
+    assert!(chain.state().keys["d3"].revoked.is_some());
 }
 
 #[tokio::test]
@@ -4586,6 +4673,68 @@ async fn a_revoke_that_never_reached_the_store_is_published_by_the_next_master_u
     assert_eq!(vault.pending_publish(scid).unwrap(), None);
 }
 
+/// Handing out trust is strict: with a vault that cannot record the mark, or cannot be read,
+/// the master key is neither unlocked nor put into an inbox.
+#[tokio::test]
+async fn a_master_push_is_refused_when_the_vault_cannot_record_the_mark() {
+    for refuses in [
+        &["mark_head_used"] as &[&str],
+        &["head_used"],
+        &["pending_publish"],
+    ] {
+        let store = TestStore::new();
+        let a = custody(&store, 1);
+        let desk = custody(&store, 2);
+        let vault = MemoryVault::new();
+        let (did, d2, _) = with_a_keeper(&a, &desk, &vault, 57).await;
+        let vault = RefusingVault(vault, refuses);
+        let unlocks = vault.0.unlocks();
+        let calls = a.fake().methods().len();
+        let refused = send_master(&a, &vault, &did, &d2, &SystemClock, &OsRandom).await;
+        assert!(
+            matches!(refused, Err(ClientError::Vault(_))),
+            "{refuses:?}: {refused:?}"
+        );
+        assert_eq!(vault.0.unlocks(), unlocks);
+        assert!(vault.pending_pushes().unwrap().is_empty());
+        let sent = a.fake().methods()[calls..].to_vec();
+        assert!(!sent.iter().any(|m| m == "identity.inboxPut"), "{sent:?}");
+    }
+}
+
+/// An `add` hands out trust: a vault that cannot keep it publishes nothing.
+#[tokio::test]
+async fn a_link_publishes_nothing_when_the_vault_cannot_keep_the_add() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 58).await;
+    let vault = RefusingVault(vault, &["keep_publish"]);
+    let flow = LinkFlow::open(
+        &a,
+        &vault,
+        &did,
+        OfferKind::Device,
+        None,
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    claim(&desk, &flow.offer_string(), None).await.unwrap();
+    let claimed = flow.wait_for_claim().await.unwrap();
+    let events = a.events(&did).await.unwrap().len();
+    let publishes = a.fake().publishes.get();
+    let refused = flow
+        .confirm(&claimed, entry("Desk", DeviceKind::DesktopApp), false)
+        .await;
+    assert!(matches!(refused, Err(ClientError::Vault(_))), "{refused:?}");
+    assert_eq!(a.fake().publishes.get(), publishes);
+    assert_eq!(a.events(&did).await.unwrap().len(), events);
+}
+
 /// An `add` the store refuses for good (here a repeat on a spent offer) ends no key, so it does
 /// not hold the master key back.
 #[tokio::test]
@@ -4815,6 +4964,42 @@ async fn an_unlink_of_a_key_another_holder_revoked_does_not_hold_the_master_key_
     send_master(&a, &vault, &did, &d2, &SystemClock, &OsRandom)
         .await
         .unwrap();
+    assert_eq!(vault.pending_publish(scid).unwrap(), None);
+}
+
+/// A revoke of two keys that lost its seq to another holder's revoke of one of them: revoking
+/// the one left replaces it, since the log takes no second revoke of the other.
+#[tokio::test]
+async fn a_multi_key_revoke_partly_made_by_another_holder_is_finished_by_revoking_the_rest() {
+    let (a, _b, _c, vault, did) = three_executors().await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap();
+    let both = ["d2".to_string(), "d3".to_string()];
+    let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
+    a.fake().refuse_publish.set(true);
+    revoke(&a, &vault, &did, &both, None, &SystemClock, &OsRandom)
+        .await
+        .expect_err("the publish failed");
+    let kept = vault.pending_publish(scid).unwrap().expect("kept");
+
+    let holder = vault.unlock(scid, MasterUse::Revoke, 0).unwrap();
+    let event =
+        ad4m_identity_core::build::revoke(&chain, holder.signer(0).unwrap(), &both[1..], None)
+            .unwrap();
+    let other = a.publish(std::slice::from_ref(&event)).await.unwrap();
+    assert_eq!(other.seq, kept.seq);
+
+    // d2 is still valid, so the kept revoke holds the master key back.
+    let refused = unlink_key(&a, &vault, &did, &both[1], &SystemClock, &OsRandom).await;
+    assert!(
+        matches!(refused, Err(ClientError::ForkedLog { seq }) if seq == kept.seq),
+        "{refused:?}"
+    );
+    let revoked = revoke(&a, &vault, &did, &both[..1], None, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(revoked.head.seq, kept.seq + 1);
+    let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
+    assert_eq!(chain.state().keys["d2"].revoked, Some(kept.seq + 1));
     assert_eq!(vault.pending_publish(scid).unwrap(), None);
 }
 

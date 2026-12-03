@@ -9,7 +9,7 @@ use ad4m_ldk::identity::{RequestBody, SignedHead, SignedRequest};
 use serde::Serialize;
 
 use crate::executor::{ExecutorRpc, ViaExecutor};
-use crate::vault::{MasterSigner, Vault};
+use crate::vault::{MasterSigner, Vault, VaultError};
 use crate::{fold, ClientError, Random};
 
 /// How long a signed store request stays valid (the store takes at most 300 s).
@@ -47,13 +47,37 @@ pub(crate) async fn log_of<R: ExecutorRpc>(
     Ok((events, chain))
 }
 
-/// Whether publishing a new event that ends the keys `ends` stands in for `kept`: every key
-/// `kept` ends, the new one ends too.
-pub(crate) fn covered(kept: &Event, ends: &[KeyId]) -> bool {
+/// The keys `kept` ends that `chain` has not ended yet: what a replacement of `kept` still has
+/// to end. None are left when there is nothing to do: a kept `add` ends no key, a key already
+/// revoked takes no second revoke, and an `unlink` is done once its key is no longer valid. A
+/// key that only unlinked itself still waits for a kept `revoke`, which also ends what it
+/// signed after `since`. `None` for an event [`publish_by_master`] never keeps.
+fn still_to_end<'e>(kept: &'e Event, chain: &KelChain) -> Option<Vec<&'e KeyId>> {
+    let state = chain.state();
     match &kept.op {
-        Op::Revoke { revoke, .. } => revoke.iter().all(|id| ends.contains(id)),
-        Op::Unlink { unlink } => ends.contains(unlink),
-        _ => false,
+        Op::Add { .. } => Some(Vec::new()),
+        Op::Revoke { revoke, .. } => Some(
+            revoke
+                .iter()
+                .filter(|id| state.record(id).is_none_or(|r| r.revoked.is_none()))
+                .collect(),
+        ),
+        Op::Unlink { unlink } if state.key_valid_at(unlink, chain.head().seq) => Some(vec![unlink]),
+        Op::Unlink { .. } => Some(Vec::new()),
+        _ => None,
+    }
+}
+
+/// A vault read or write for a flow that `narrows` trust (a `revoke` or `unlink`) or not.
+/// Ending keys is best effort: a broken vault must not stop a stolen device's revoke, so there
+/// a failure counts as nothing kept. Every flow that hands out trust gets the error.
+fn unless_narrowing<T: Default>(
+    result: Result<T, VaultError>,
+    narrows: bool,
+) -> Result<T, VaultError> {
+    match result {
+        Err(_) if narrows => Ok(T::default()),
+        other => other,
     }
 }
 
@@ -114,16 +138,19 @@ pub(crate) async fn master_log_of<R: ExecutorRpc>(
 
 /// [`master_log_of`] for a flow about to end the keys `ends` with a `revoke` or `unlink`.
 ///
+/// With `ends` non-empty the vault is best effort ([`unless_narrowing`]): the log is answered
+/// also when the vault cannot be read, raise the mark or forget a kept event. A log that does
+/// not hold what the vault does answer is refused on every path ([`check_used`]).
+///
 /// A log that ends under the kept event's seq ([`Vault::pending_publish`]) gets that event
 /// published again and is read again: the way on after a publish that really failed. The kept
 /// event cannot land when the executor refuses that publish for good, or when the log holds
 /// another event at its seq (a device's self-`unlink`, or another holder of the master key, was
-/// first). Then two cases need no log that shows it. A kept `add` is forgotten: it ends no key,
-/// so a log without it holds no key that a log with it revoked. A kept `revoke` whose keys the
-/// served log already revokes, or a kept `unlink` whose key it already ends, is forgotten too: its
-/// work is done, and the log would refuse it. Any other kept event that ending `ends` stands in
-/// for is left to be replaced, so the person can sign it again on the served head (also a `since`
-/// the store refused, one before the key's `add`). The mark gives way to neither.
+/// first). Then a kept event with no key left to end ([`still_to_end`]) is forgotten: its work
+/// is done, and a kept `add` ends no key, so a log without it holds no key that a log with it
+/// revoked. Any other is left to be replaced when `ends` holds every key it has left to end, so
+/// the person can sign it again on the served head (also a `since` the store refused, one before
+/// the key's `add`). The mark gives way to neither.
 pub(crate) async fn master_log_ending<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -131,8 +158,9 @@ pub(crate) async fn master_log_ending<R: ExecutorRpc>(
     ends: &[KeyId],
 ) -> Result<(Vec<Event>, KelChain), ClientError> {
     let (mut events, mut chain) = log_of(executor, did).await?;
+    let narrows = !ends.is_empty();
     let mut replaces = false;
-    if let Some(kept) = vault.pending_publish(chain.id())? {
+    if let Some(kept) = unless_narrowing(vault.pending_publish(chain.id()), narrows)? {
         let mut refused = false;
         if chain.head().seq < kept.seq {
             let sent = executor.publish(std::slice::from_ref(&kept)).await;
@@ -144,32 +172,23 @@ pub(crate) async fn master_log_ending<R: ExecutorRpc>(
             .hash_at(place.seq)
             .is_some_and(|hash| *hash != place.hash);
         if refused || taken {
-            // A kept `add` ends no key. A kept `revoke` whose keys the served log already revokes
-            // (another holder was first), or a kept `unlink` whose key it already ends, has
-            // nothing left to do: the log refuses a second revoke, so it could never land.
-            // A key that only unlinked itself still waits for the revoke, which also ends what it
-            // signed after `since`.
-            let state = chain.state();
-            let done = match &kept.op {
-                Op::Add { .. } => true,
-                Op::Revoke { revoke, .. } => revoke
-                    .iter()
-                    .all(|id| state.record(id).is_some_and(|r| r.revoked.is_some())),
-                Op::Unlink { unlink } => !state.key_valid_at(unlink, chain.head().seq),
-                _ => false,
-            };
-            if done {
-                vault.publish_done(chain.id())?;
-            } else {
-                replaces = covered(&kept, ends);
+            if let Some(left) = still_to_end(&kept, &chain) {
+                if left.is_empty() {
+                    unless_narrowing(vault.publish_done(chain.id()), narrows)?;
+                }
+                replaces = left.iter().all(|id| ends.contains(id));
             }
         }
     }
-    check_used(vault, chain.id(), &chain, replaces)?;
-    vault.mark_head_used(chain.id(), &chain.head())?;
-    if let Some(kept) = vault.pending_publish(chain.id())? {
+    match check_used(vault, chain.id(), &chain, replaces) {
+        // Whatever head it is built on, a `revoke` or `unlink` can only end keys.
+        Err(ClientError::Vault(_)) if narrows => {}
+        checked => checked?,
+    }
+    unless_narrowing(vault.mark_head_used(chain.id(), &chain.head()), narrows)?;
+    if let Some(kept) = unless_narrowing(vault.pending_publish(chain.id()), narrows)? {
         if shows(&chain, &place_of(&kept)?) {
-            vault.publish_done(chain.id())?;
+            unless_narrowing(vault.publish_done(chain.id()), narrows)?;
         }
     }
     Ok((events, chain))
@@ -177,14 +196,16 @@ pub(crate) async fn master_log_ending<R: ExecutorRpc>(
 
 /// Publishes `event`, which the master key signed: kept in the vault first
 /// ([`Vault::keep_publish`]), so the mark stands whatever the executor answers. Once the
-/// executor takes it, the head mark holds it instead.
+/// executor takes it, the head mark holds it instead. A `revoke` or `unlink` is published also
+/// when the vault cannot keep it ([`unless_narrowing`]); an `add` is not.
 pub(crate) async fn publish_by_master<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
     event: &Event,
 ) -> Result<SignedHead, ClientError> {
     let place = place_of(event)?;
-    vault.keep_publish(event)?;
+    let narrows = matches!(event.op, Op::Revoke { .. } | Op::Unlink { .. });
+    unless_narrowing(vault.keep_publish(event), narrows)?;
     let head = executor.publish(std::slice::from_ref(event)).await?;
     // The event is published: a vault that fails now keeps it, which holds the mark as well.
     if vault.mark_head_used(&event.scid, &place).is_ok() {

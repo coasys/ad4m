@@ -24,8 +24,8 @@ use crate::executor::{ExecutorRpc, ViaExecutor};
 use crate::flows::master::{self, Sent};
 use crate::flows::revoke::{revoke_with, Revoked};
 use crate::request::{
-    body_bytes, master_at_head, master_log_ending, master_log_of, master_request, scid_of,
-    store_of, MasterPosition,
+    body_bytes, master_at_head, master_log_ending, master_request, scid_of, store_of,
+    MasterPosition,
 };
 use crate::vault::{MasterSigner, MasterUse, Vault};
 use crate::{ClientError, Clock, Random};
@@ -154,7 +154,8 @@ pub async fn answer<R: ExecutorRpc>(
             let signer = unlocked.signer(clock.now())?;
             let revoked =
                 revoke_with(executor, vault, did, &chain, signer, key_ids, None, random).await?;
-            let (_, chain) = master_log_of(executor, vault, did).await?;
+            // Still the path that ends keys: a broken vault must not fail a revoke that landed.
+            let (_, chain) = master_log_ending(executor, vault, did, key_ids).await?;
             delete(executor, &chain, did, signer, &request.id, clock, random).await?;
             Ok(Answered::Revoked(revoked))
         }

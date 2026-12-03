@@ -980,10 +980,13 @@ a new string ends the read of the last one.
   `since` goes with it), and an `unlink` whose key is no longer valid at the served head. A
   key's `unlink` of itself does not make a kept `revoke` of it done: a `revoke` also ends what
   the key signed after `since`. Any other kept `revoke` or `unlink` may be replaced only by one
-  the master key signs on the served head that ends all the same keys; until then the key stays
-  unused on that log. So a `revoke` of several keys of which another holder revoked only some
-  cannot be replaced. The mark has no such exit. An app that has not used the key has no such
-  mark, and a
+  the master key signs on the served head that ends every key it has left to end (a key the log
+  already revokes is not named again); until then the key stays unused on that log. The mark
+  has no such exit. A broken app store never stops the app from ending a key: a `revoke` or
+  `unlink` is signed and published also when the app cannot keep the event, raise the mark or
+  read either, since whatever head it is built on it only ends keys. Everything that hands out
+  trust (an offer and its ticket, list requests, an `add`, the master key to a device) is
+  refused then. An app that has not used the key has no such mark, and a
   revocation made elsewhere is unknown to it until it is served. A revocation that races a push
   cannot be closed beyond the `since` rule (K17).
 - *Links with the holder scanning.* It reads a device string, refuses one past its `exp` or
