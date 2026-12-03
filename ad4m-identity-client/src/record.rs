@@ -7,7 +7,11 @@
 //! which [`crate::WithEncKey`] answers in the app), and the record is decrypted here. A write
 //! ([`write`]) reads the newest version, applies its [`Change`]s ([`merge`]), seals the result
 //! as the next version to every reader of the log at its head, and writes it
-//! (`identity.recordPut`), where the executor's device key signs the envelope. When another
+//! (`identity.recordPut`), where the executor's device key signs the envelope. The answer
+//! must prove the write ([`proven`]): it names the version written, and with its `sig` on the
+//! envelope the store's receipt holds as a read checks it ([`verify_receipt`]), against the
+//! log read again when the receipt's seq is past the one sealed to. Any other answer is
+//! [`ClientError::WriteReceipt`] (the store may hold the write). When another
 //! writer got there first (the store answers a stale version) or the log's readers changed
 //! under the write, it reads and merges again.
 //!
@@ -44,8 +48,9 @@
 //! [`RecordError::StaleAttestation`] or [`RecordError::StaleHolderFact`] record is
 //! [`ClientError::Record`], like any record that does not hold, and a [`write`] does not go over
 //! it, also when its writer is distrusted (a distrusted writer's facts are not read, so only the
-//! envelope's marks count there). The marks rise when a record opens, and to a write's version,
-//! attestation and facts once the store took it.
+//! envelope's marks count there). The marks rise to a record's version, receipt seq,
+//! attestation `n` ([`Seen::of`]) and holder facts ([`Seen::of_facts`]) when it opens, and to a
+//! write's once its answer proves it.
 //!
 //! A restore reads and writes the record before its device can: as [`Reader::Recovery`], the
 //! words' recovery key opens the record's `"recovery"` entry, and the current master key signs
@@ -61,7 +66,7 @@ use ad4m_identity_core::record::{
 use ad4m_identity_core::{KelChain, KeyId, Multikey, X25519Secret};
 use ad4m_ldk::identity::SignedRequest;
 
-use crate::executor::{ExecutorRpc, RpcError, ViaExecutor};
+use crate::executor::{ExecutorRpc, RecordStored, RpcError, ViaExecutor};
 use crate::request::{
     body_bytes, chain_of, check_used, master_at_head, master_log_of, master_request, store_of,
     MasterPosition,
@@ -556,6 +561,21 @@ fn trusted_stores(store: String) -> Vec<Multikey> {
     vec![store.strip_prefix("did:key:").unwrap_or(&store).to_string()]
 }
 
+/// The log of `did` as a write by `reader` reads it: a master-signed write's must hold the
+/// events the master key was used at and signed ([`master_log_of`]).
+async fn write_log<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    did: &str,
+    reader: &Reader<'_>,
+) -> Result<KelChain, ClientError> {
+    match reader {
+        Reader::Executor => chain_of(executor, did).await,
+        // The master key signs this write.
+        _ => Ok(master_log_of(executor, vault, did).await?.1),
+    }
+}
+
 /// The store refused the write because the record or the log moved under it: a stale version
 /// (`409 {version}`, which the agent language passes as `invalid: version`), or readers that
 /// are no longer the log's (`invalid: wrapped`).
@@ -664,11 +684,7 @@ async fn write_checked<R: ExecutorRpc>(
     random: &dyn Random,
 ) -> Result<u64, ClientError> {
     for _ in 0..MAX_WRITES {
-        let chain = match reader {
-            Reader::Executor => chain_of(executor, did).await?,
-            // The master key signs this write.
-            _ => master_log_of(executor, vault, did).await?.1,
-        };
+        let chain = write_log(executor, vault, did, reader).await?;
         // The record the next version builds on (`None` before the first write).
         let (version, base, carried, stored_key) =
             match newest(executor, vault, did, &chain, reader, random).await? {
@@ -716,6 +732,8 @@ async fn write_checked<R: ExecutorRpc>(
         }) {
             return Err(ClientError::NotListed(missing));
         }
+        // Read before the put: a failure here writes nothing.
+        let stores = trusted_stores(store_of(executor, did).await?);
         let put = match reader {
             Reader::Executor => {
                 // The stored record's recovery pair went stale with a rotation (its
@@ -743,7 +761,7 @@ async fn write_checked<R: ExecutorRpc>(
                 executor
                     .record_put(&sealed)
                     .await
-                    .map(|version| (version, sealed))
+                    .map(|stored| (stored, sealed))
             }
             Reader::Master { master, clock } | Reader::Recovery { master, clock, .. } => {
                 // The master signs the envelope itself, so the write may install the
@@ -788,18 +806,24 @@ async fn write_checked<R: ExecutorRpc>(
                 executor
                     .record_put_with(&sealed, &request)
                     .await
-                    .map(|version| (version, sealed))
+                    .map(|stored| (stored, sealed))
             }
         };
         match put {
-            Ok((version, sealed)) => {
-                // A version this client wrote is one it read, for the marks: a store serving
-                // back an older one trips on it too.
-                let mut written = Seen {
-                    version,
-                    ..Seen::of(&sealed)
+            Ok((stored, sealed)) => {
+                let version = sealed.version;
+                let facts = Seen::of_facts(&record, &chain);
+                // The log may have grown between its read and the store's receipt.
+                let chain = if stored.receipt.seq > chain.head().seq {
+                    write_log(executor, vault, did, reader).await?
+                } else {
+                    chain
                 };
-                written.raise(&Seen::of_facts(&record, &chain));
+                // A version this client wrote is one it read, for the marks: a store serving
+                // back an older one, or backdating a receipt under this one's seq, trips on
+                // them, and so does a writer that puts a holder fact older than this one's back.
+                let mut written = proven(sealed, stored, &chain, &stores)?;
+                written.raise(&facts);
                 vault.mark_record_seen(chain.id(), &written)?;
                 return Ok(version);
             }
@@ -808,4 +832,25 @@ async fn write_checked<R: ExecutorRpc>(
         }
     }
     Err(ClientError::RecordBusy)
+}
+
+/// The marks of the write of `sealed` that the executor answered with `stored`, when the answer
+/// proves it: it names `sealed`'s version, and its receipt holds, as a read checks it
+/// ([`verify_receipt`]), for `sealed` signed with the answered `sig`, against the log `chain`
+/// and the trusted `stores`. Else [`ClientError::WriteReceipt`].
+fn proven(
+    mut sealed: SealedRecord,
+    stored: RecordStored,
+    chain: &KelChain,
+    stores: &[Multikey],
+) -> Result<Seen, ClientError> {
+    if stored.version != sealed.version {
+        return Err(ClientError::WriteReceipt(RecordError::Receipt(format!(
+            "the answer names version {}, the record written is version {}",
+            stored.version, sealed.version
+        ))));
+    }
+    sealed.sig = stored.sig;
+    verify_receipt(&sealed, &stored.receipt, chain, stores).map_err(ClientError::WriteReceipt)?;
+    Ok(Seen::of(&sealed, &stored.receipt))
 }

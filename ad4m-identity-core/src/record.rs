@@ -38,11 +38,11 @@
 //! The store picks the `seq` it signs, and every version is a whole envelope it can serve back. So
 //! a reader keeps one [`Seen`] per identity and passes it to [`open_record`] (or
 //! [`decrypt_record`], for a record key unwrapped elsewhere): the highest version
-//! and receipt `seq` it has accepted, the highest attestation counter `n` per master key, and the
-//! highest holder fact counter `n` per device key. It refuses a lower version, a lower `n` of
-//! either kind, and a writer the log's head no longer lets write under a receipt `seq` below the
-//! accepted one. A reader with no mark yet has only the receipt's word. This module keeps no
-//! state.
+//! and receipt `seq` it has accepted (from a read, or from the receipt of its own write), the
+//! highest attestation counter `n` per master key, and the highest holder fact counter `n` per
+//! device key. It refuses a lower version, a lower `n` of either kind, and a writer the log's
+//! head no longer lets write under a receipt `seq` below the accepted one. A reader with no mark
+//! yet has only the receipt's word. This module keeps no state.
 //!
 //! After a rotation the master's holder attests the recovery key again with the new master and
 //! rewrites the record promptly: until then the stored record still opens, but its recovery
@@ -144,7 +144,8 @@ pub struct RecoveryAttestation {
 
 /// What a reader has accepted of one identity's record. It keeps this between reads and passes it
 /// to [`open_record`] or [`decrypt_record`], which refuse what is older and raise the marks when
-/// a record opens. The default has seen nothing.
+/// a record opens; a writer raises them to [`Seen::of`] its write once the receipt for it holds.
+/// The default has seen nothing.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Seen {
@@ -159,13 +160,15 @@ pub struct Seen {
 }
 
 impl Seen {
-    /// The marks the envelope `sealed` itself carries: its version and its attestation's `n`,
-    /// with no receipt `seq` and no holder fact ([`Seen::of_facts`]: those are encrypted). A
-    /// writer raises its marks to these once the store took `sealed`.
-    pub fn of(sealed: &SealedRecord) -> Self {
+    /// The marks of the envelope `sealed` that the store accepted with `receipt`: its version,
+    /// the receipt's `seq` and its attestation's `n`, with no holder fact ([`Seen::of_facts`]:
+    /// those are encrypted). The caller has checked that `receipt` holds for `sealed`
+    /// ([`verify_receipt`]): a read raises its marks to these once the record opens, a writer
+    /// once the receipt for its write holds.
+    pub fn of(sealed: &SealedRecord, receipt: &RecordReceipt) -> Self {
         Seen {
             version: sealed.version,
-            seq: 0,
+            seq: receipt.seq,
             attestations: sealed
                 .recovery_attestation
                 .iter()
@@ -1288,10 +1291,7 @@ fn decrypt_verified(
     let record = serde_json::from_slice(&plain).map_err(|e| malformed(e.to_string()))?;
     check_operators(&record)?;
     seen.check_facts(&record, chain)?;
-    seen.raise(&Seen {
-        seq: receipt.seq,
-        ..Seen::of(sealed)
-    });
+    seen.raise(&Seen::of(sealed, receipt));
     seen.raise(&Seen::of_facts(&record, chain));
     Ok(record)
 }

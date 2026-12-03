@@ -889,7 +889,7 @@ impl TestExecutor {
                     record_core::sign_envelope(&chain, &mut sealed, &self.device).unwrap();
                 }
                 let record = serde_json::to_value(&sealed).unwrap();
-                if let Some(request) = given_request(&p) {
+                let mut body = if let Some(request) = given_request(&p) {
                     let scid = record_scid(&request, "PUT")?;
                     let (code, body) = self
                         .store
@@ -903,12 +903,15 @@ impl TestExecutor {
                     if code >= 400 {
                         return Err(Self::refused(code, &body));
                     }
-                    return Ok(body);
-                }
-                let (scid, ..) = self.position().await?;
-                let (_, body) = self
-                    .as_device("PUT", &format!("/v1/private/{scid}"), Some(&record))
-                    .await?;
+                    body
+                } else {
+                    let (scid, ..) = self.position().await?;
+                    self.as_device("PUT", &format!("/v1/private/{scid}"), Some(&record))
+                        .await?
+                        .1
+                };
+                // As the executor: the store's answer with the envelope's signature.
+                body["sig"] = json!(sealed.sig);
                 Ok(body)
             }
             // As `IdentityService::sign_holder_fact`: this device's key about its own id.
@@ -12185,7 +12188,7 @@ async fn a_record_backdated_under_a_revoked_writer_is_refused() {
     .await
     .unwrap();
     revoked.record.unwrap();
-    record::read(&a, &vault, &did).await.unwrap().unwrap();
+    // No read since the revoke: its record write alone raised the seq mark.
     let revoked_at = before.head().seq + 1;
 
     *a.fake().serve_record.borrow_mut() = Some(backdated);
@@ -12645,4 +12648,204 @@ async fn a_device_entry_write_never_lowers_a_holder_fact() {
         .unwrap();
     let fact = fact_of(&a, &did, &d2).await;
     assert_eq!((fact.holds_master, fact.n), (false, 3));
+}
+
+/// Forwards to the executor `inner` and changes its answer to `identity.recordPut`: `rewrite`
+/// gets the answer and the envelope as the store holds it.
+struct RewrittenPut<'a> {
+    inner: &'a Adapted,
+    rewrite: &'a dyn Fn(&mut Value, &record_core::SealedRecord),
+}
+
+#[async_trait(?Send)]
+impl ExecutorRpc for RewrittenPut<'_> {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let mut answer = self.inner.call(method, params.clone()).await?;
+        if method == "identity.recordPut" {
+            let mut sealed: record_core::SealedRecord =
+                serde_json::from_value(params["record"].clone()).unwrap();
+            sealed.sig = answer["sig"].as_str().unwrap().to_string();
+            (self.rewrite)(&mut answer, &sealed);
+        }
+        Ok(answer)
+    }
+}
+
+/// A write raises the marks only from an answer that proves it: the version written, and a
+/// receipt that holds for the envelope written, signed by the trusted store over the log.
+/// Any other answer is an error and raises nothing, so later reads still pass.
+#[tokio::test]
+async fn a_write_answer_that_does_not_prove_the_write_raises_no_mark() {
+    use record_core::RecordError;
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 65).await;
+    record::write(&a, &vault, &did, &[], &OsRandom)
+        .await
+        .unwrap();
+    let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
+    let signed = |sealed: &record_core::SealedRecord, at: &Head, key: [u8; 32]| {
+        let key = SigningKey::from_bytes(&key);
+        let receipt =
+            record_core::sign_receipt(chain.id(), sealed, at, SystemClock.now(), &key).unwrap();
+        serde_json::to_value(receipt).unwrap()
+    };
+
+    type Rewrite<'a> = &'a dyn Fn(&mut Value, &record_core::SealedRecord);
+    type Refusal = fn(&RecordError) -> bool;
+    let cases: [(&str, Rewrite, Refusal); 4] = [
+        (
+            "another version",
+            &|answer, _| answer["version"] = json!(1000),
+            |e| matches!(e, RecordError::Receipt(why) if why.contains("version 1000")),
+        ),
+        (
+            "another envelope",
+            &|answer, sealed| {
+                let mut other = sealed.clone();
+                other.nonce.push('1');
+                answer["receipt"] = signed(&other, &chain.head(), STORE_SECRET);
+            },
+            |e| matches!(e, RecordError::Receipt(why) if why.contains("another envelope")),
+        ),
+        (
+            "an unknown store key",
+            &|answer, sealed| answer["receipt"] = signed(sealed, &chain.head(), [99; 32]),
+            |e| matches!(e, RecordError::Receipt(why) if why.contains("not a trusted store")),
+        ),
+        (
+            "another log",
+            &|answer, sealed| {
+                let other = Head {
+                    seq: 0,
+                    hash: hash_bytes(b"another incept"),
+                };
+                answer["receipt"] = signed(sealed, &other, STORE_SECRET);
+            },
+            |e| matches!(e, RecordError::KelHash { seq: 0 }),
+        ),
+    ];
+    for (case, rewrite, expected) in cases {
+        // The marks of the record as it stands, so only the write's answer can move them.
+        record::read(&a, &vault, &did).await.unwrap().unwrap();
+        let before = vault.record_seen(chain.id()).unwrap();
+        let host = ViaExecutor::new(RewrittenPut {
+            inner: a.rpc(),
+            rewrite,
+        });
+        let written = record::write(&host, &vault, &did, &[], &OsRandom).await;
+        assert!(
+            matches!(&written, Err(ClientError::WriteReceipt(e)) if expected(e)),
+            "{case}: {written:?}"
+        );
+        assert_eq!(vault.record_seen(chain.id()).unwrap(), before, "{case}");
+        record::read(&a, &vault, &did).await.unwrap().unwrap();
+    }
+}
+
+/// Forwards to the executor `a`, which publishes `event` before its first record write: the
+/// log grows between the writer's read of it and the store's receipt.
+struct PublishBeforePut<'a> {
+    a: &'a Custody,
+    event: RefCell<Option<Event>>,
+}
+
+#[async_trait(?Send)]
+impl ExecutorRpc for PublishBeforePut<'_> {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        if method == "identity.recordPut" {
+            let event = self.event.borrow_mut().take();
+            if let Some(event) = event {
+                self.a.publish(std::slice::from_ref(&event)).await?;
+            }
+        }
+        self.a.rpc().call(method, params).await
+    }
+}
+
+/// A receipt for a seq past the log the writer sealed to is checked against the log as it is
+/// now, and raises the marks to that seq. A revoke of an unlinked key leaves the readers and the
+/// master as they are, so the store takes the write.
+#[tokio::test]
+async fn a_write_the_log_grew_under_is_proven_against_the_new_log() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 66).await;
+    let desk = custody(&store, 2);
+    let d2 = link_app(
+        &a,
+        &vault,
+        &did,
+        &desk,
+        entry("Desk", DeviceKind::DesktopApp),
+        false,
+    )
+    .await;
+    unlink_key(&a, &vault, &did, &d2, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
+    let seed = words::seed(&words::from_entropy(&[66; 16]));
+    let revoked = ad4m_identity_core::build::revoke(
+        &chain,
+        &words::master_key(&seed, 0).unwrap(),
+        &[d2],
+        None,
+    )
+    .unwrap();
+    let host = ViaExecutor::new(PublishBeforePut {
+        a: &a,
+        event: RefCell::new(Some(revoked)),
+    });
+
+    // The creation's fact of d1 is n = 1; this write signs n = 2.
+    let fact = Change::HolderFact { kept: Some(0) };
+    let version = record::write(&host, &vault, &did, &[fact], &OsRandom)
+        .await
+        .unwrap();
+    // No read since the write: it alone raised the receipt seq and the fact mark together.
+    let seen = vault.record_seen(chain.id()).unwrap();
+    assert_eq!((seen.version, seen.seq), (version, chain.head().seq + 1));
+    assert_eq!(seen.holder_facts.get("d1"), Some(&2));
+}
+
+/// A master-signed write goes by the same rule: only an answer that proves it raises a mark.
+#[tokio::test]
+async fn a_master_signed_write_raises_marks_only_from_an_answer_that_proves_it() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 67).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    let unlocked = vault
+        .unlock(&scid, MasterUse::Record, SystemClock.now())
+        .unwrap();
+    let master = unlocked.signer(SystemClock.now()).unwrap();
+    let reader = record::Reader::Master {
+        master,
+        clock: &SystemClock,
+    };
+    record::read(&a, &vault, &did).await.unwrap().unwrap();
+    let before = vault.record_seen(&scid).unwrap();
+
+    let host = ViaExecutor::new(RewrittenPut {
+        inner: a.rpc(),
+        rewrite: &|answer, _| answer["version"] = json!(1000),
+    });
+    let refused = record::write_as(&host, &vault, &did, &reader, &[], None, &OsRandom).await;
+    assert!(
+        matches!(refused, Err(ClientError::WriteReceipt(_))),
+        "{refused:?}"
+    );
+    assert_eq!(vault.record_seen(&scid).unwrap(), before);
+
+    let fact = Change::HolderFact { kept: Some(0) };
+    let version = record::write_as(&a, &vault, &did, &reader, &[fact], None, &OsRandom)
+        .await
+        .unwrap();
+    let seen = vault.record_seen(&scid).unwrap();
+    assert_eq!(seen.version, version);
+    assert_eq!(seen.holder_facts.get("d1"), Some(&2));
 }

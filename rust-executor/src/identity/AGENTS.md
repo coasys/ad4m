@@ -660,7 +660,8 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
   **`identity.recordPut`** whose envelope has an empty `sig` must name the agent's device key
   as `signer` (400 `signer` otherwise), and `DevicePosition::sign_envelope` signs it in the
   wallet (`coasys:private-record`) before the put; a signed envelope (a master-signed write)
-  passes unchanged.
+  passes unchanged. The answer (`RecordStored`) is the store's `{version, receipt}` with the
+  stored envelope's `sig`, so the writer can check the receipt for what the store holds.
 - **`identity.signHolderFact`** `{masterIndex?, n}` (custody channel, `custody::admit`) signs the
   main agent's holder fact in the wallet (`coasys:holder-fact`): which master key this device
   keeps, or none without the index, and the fact's counter `n`. The caller picks `n`, above

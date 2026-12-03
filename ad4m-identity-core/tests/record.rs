@@ -165,10 +165,9 @@ fn the_record_key_unwrapped_alone_decrypts_its_version_only() {
     );
     // The marks of the record that opened.
     let marks = Seen {
-        seq: receipt(&v1, &log.chain).seq,
         // The facts d1 and d2 signed in the fixture.
         holder_facts: [("d1".to_string(), 1), ("d2".to_string(), 1)].into(),
-        ..Seen::of(&v1)
+        ..Seen::of(&v1, &receipt(&v1, &log.chain))
     };
     assert_eq!(seen, marks);
     // A caller that read a later version refuses this one, as `open_record` does.

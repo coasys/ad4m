@@ -203,8 +203,8 @@ impl IdentityService {
         wire(&record)
     }
 
-    /// `identity.recordPut`: writes the next version of the sealed record; answers the version
-    /// and the store's receipt for the write. An envelope with an empty `sig` is this device's
+    /// `identity.recordPut`: writes the next version of the sealed record; answers the version,
+    /// the stored envelope's `sig` and the store's receipt for the write. An envelope with an empty `sig` is this device's
     /// write: its `signer` must be the agent's device key id, and the device key signs the
     /// envelope in the wallet (an app's device key never leaves it). A signed envelope (a
     /// master-signed write) passes unchanged.
@@ -229,7 +229,11 @@ impl IdentityService {
             .put_record(&did, &record, &request)
             .await
             .map_err(backend_error)?;
-        wire(&stored)
+        Ok(RecordStored {
+            version: stored.version,
+            sig: record.sig,
+            receipt: wire(&stored.receipt)?,
+        })
     }
 
     /// `identity.unwrapRecordKey`: the record key that `wrapped`, this device's entry of a
@@ -447,7 +451,7 @@ pub(crate) mod tests {
         let receipt = serde_json::to_value(&held.receipt).unwrap();
         assert_eq!(
             serde_json::to_value(&stored).unwrap(),
-            serde_json::json!({ "version": 1, "receipt": receipt })
+            serde_json::json!({ "version": 1, "sig": "zSig", "receipt": receipt })
         );
         let read = service
             .record(&world.agent, &RecordParams::default())
@@ -762,7 +766,7 @@ pub(crate) mod tests {
             record: convert(&unsigned).unwrap(),
             request: None,
         };
-        world
+        let written = world
             .service
             .record_put(&world.agent, &params)
             .await
@@ -777,6 +781,8 @@ pub(crate) mod tests {
                 .record,
         )
         .unwrap();
+        // The answer's `sig` is the stored envelope's, so the writer can check the receipt.
+        assert_eq!(written.sig, stored.sig);
         assert_eq!(
             check_sealed(&stored, &chain),
             Ok(Writer::Device("d2".into()))

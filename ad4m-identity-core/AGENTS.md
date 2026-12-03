@@ -84,8 +84,9 @@ request box), is informative.
   attestation `n` of a master (`StaleAttestation`) and a verified holder fact with an `n` below
   its device's mark (`StaleHolderFact`). `Seen::check` is the one rule for the envelope;
   `Seen::check_facts` is the one rule for the facts, which are encrypted, so it runs on the
-  opened record. Both functions raise the marks only when the record opens. A writer raises its
-  own with `Seen::of` (the envelope), `Seen::of_facts` (the verified facts of the plaintext) and
+  opened record. Both functions raise the marks only when the record opens. A writer checks the
+  receipt for its write (`verify_receipt`), then raises its own with `Seen::of(sealed, receipt)`
+  (version, receipt seq, `n`), `Seen::of_facts` (the verified facts of the plaintext) and
   `Seen::raise`, which never lowers one. An unverified fact raises no mark. Storing the marks is
   the client's work, not the core's.
 - **A recovery key counts only with the current master's attestation**

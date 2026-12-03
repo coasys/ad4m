@@ -204,6 +204,11 @@ pub enum ClientError {
     /// as [`ClientError::ServedLog`] is.
     #[error("the executor served another event at seq {seq} than the one the master key was used at or signed")]
     ForkedLog { seq: u64 },
+    /// The answer to a record write does not prove it: it names another version, or its
+    /// receipt does not hold for the envelope written. The store may hold the write; the
+    /// client raises no mark from the answer.
+    #[error("the answer to the record write does not prove it: {0}")]
+    WriteReceipt(ad4m_identity_core::record::RecordError),
     /// The record's version moved under every write tried.
     #[error("the private record kept changing; try again")]
     RecordBusy,
