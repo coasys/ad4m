@@ -9604,6 +9604,20 @@ impl Vault for CancelRecordUnlock<'_> {
     ) -> Result<(), ad4m_identity_client::VaultError> {
         self.inner.publish_done(scid, done)
     }
+    fn mark_publish_refused(
+        &self,
+        scid: &str,
+        refused: &Head,
+    ) -> Result<(), ad4m_identity_client::VaultError> {
+        self.inner.mark_publish_refused(scid, refused)
+    }
+    fn publish_refused(
+        &self,
+        scid: &str,
+        place: &Head,
+    ) -> Result<bool, ad4m_identity_client::VaultError> {
+        self.inner.publish_refused(scid, place)
+    }
     fn store_master(
         &self,
         scid: &str,
@@ -11338,6 +11352,20 @@ impl Vault for FaultVault {
         done: &Head,
     ) -> Result<(), ad4m_identity_client::VaultError> {
         self.inner.publish_done(scid, done)
+    }
+    fn mark_publish_refused(
+        &self,
+        scid: &str,
+        refused: &Head,
+    ) -> Result<(), ad4m_identity_client::VaultError> {
+        self.inner.mark_publish_refused(scid, refused)
+    }
+    fn publish_refused(
+        &self,
+        scid: &str,
+        place: &Head,
+    ) -> Result<bool, ad4m_identity_client::VaultError> {
+        self.inner.publish_refused(scid, place)
     }
     fn custody_epoch(&self, scid: &str) -> Result<u64, ad4m_identity_client::VaultError> {
         self.inner.custody_epoch(scid)
