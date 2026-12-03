@@ -121,7 +121,8 @@ pub(crate) const AUTO_PROCESSOR_CLASS: &str = "ad4m://AutoProcessor";
 /// reader keys on for a multi-valued *literal* property — so its `addLink`
 /// setter accumulates class URIs instead of replacing them, and hydration
 /// returns them as an array. No `maxCount` is declared on it: the number of
-/// classes one processor materializes is open-ended.
+/// classes one processor materializes is open-ended. `flow` and
+/// `mint_scopes` (one JSON `Scope` per entry) are declared the same way.
 // Loaded from a JSON file so the TS parity test can read the SAME file and
 // build its expectations from IT — no hand-maintained parallel reference in
 // either language (2026-08-20 debug: hardcoded references in both tests
@@ -205,15 +206,16 @@ pub struct AutoProcessorConfig {
     /// subtree rooted at [`Scope::id`] linked via [`Scope::predicate`] — the
     /// SoA-tree pattern of "existing items live under THIS project node."
     pub existing_scope: Option<Scope>,
-    /// Optional parent-scope target for newly minted instances. When set, every
-    /// new base URI returned by an interpretation pass gets an additional
-    /// `Scope::id --predicate--> new-uri` link written into the perspective,
-    /// so the minted instance becomes a first-class child of the target scope
-    /// (not just a URI-prefix convention). `None` skips the child-link write
-    /// and preserves the pre-scope behaviour where mint sites are unlinked.
-    /// May differ from [`Self::existing_scope`] — a watcher can read from a
-    /// broader subtree than it writes into, or vice-versa.
-    pub mint_scope: Option<Scope>,
+    /// Parent-scope targets for newly minted instances. Every new base URI an
+    /// interpretation pass creates gets one `Scope::id --predicate--> new-uri`
+    /// link per scope, written in the same commit as the record, so the
+    /// minted instance becomes a first-class child of each target scope (not
+    /// just a URI-prefix convention). Empty skips the child-link write and
+    /// preserves the pre-scope behaviour where mint sites are unlinked. Each
+    /// scope must be [`Scope::Raw`]. May differ from [`Self::existing_scope`]
+    /// — a watcher can read from a broader subtree than it writes into, or
+    /// vice-versa.
+    pub mint_scopes: Vec<Scope>,
     /// Interpretation-pass tool-call budget. `None` or `Some(0)` = the
     /// original single-shot LLM path (no tools). `Some(N)` with `N > 0` =
     /// engage the tool-calling harness (see [`crate::ai_service::harness`])
@@ -249,12 +251,13 @@ pub async fn ensure_auto_processor_class(
     ensure_subject_classes(perspective, &[AUTO_PROCESSOR], context).await
 }
 
-/// The hard-wired `AutoProcessor` class. `flows` is its newest property: a
-/// shape without it is older.
+/// The hard-wired `AutoProcessor` class. `mintScopes` is its newest property
+/// and replaced the single-valued `ad4m://mint_scope`: a stored shape without
+/// the one, or with the other, is older.
 pub(crate) const AUTO_PROCESSOR: HardwiredClass = HardwiredClass {
     sdna: AUTO_PROCESSOR_SDNA,
-    newest_path: Some("ad4m://flow"),
-    removed_path: None,
+    newest_path: Some("ad4m://mint_scopes"),
+    removed_path: Some("ad4m://mint_scope"),
 };
 
 /// Register the class if needed, then mint the processor as a subject instance.
@@ -316,11 +319,6 @@ pub async fn write_processor(
         let json = serde_json::to_string(existing_scope)
             .map_err(|e| anyhow::anyhow!("write_processor: serialize existing_scope: {e:#}"))?;
         values["existingScope"] = json.into();
-    }
-    if let Some(mint_scope) = &cfg.mint_scope {
-        let json = serde_json::to_string(mint_scope)
-            .map_err(|e| anyhow::anyhow!("write_processor: serialize mint_scope: {e:#}"))?;
-        values["mintScope"] = json.into();
     }
     if let Some(max_tool_calls) = cfg.max_tool_calls {
         values["maxToolCalls"] = max_tool_calls.to_string().into();
@@ -398,6 +396,27 @@ pub async fn write_processor(
         // Flow selection rides the same way as the class list: links in the
         // same batch, `Shared` status — a peer whose processor view lacked
         // the flow set would run flow-blind passes on the same batches.
+        // Mint scopes ride the same way: one literal link per scope, holding
+        // its JSON.
+        for scope in cfg.mint_scopes.iter() {
+            let json = serde_json::to_string(scope)
+                .map_err(|e| anyhow::anyhow!("write_processor: serialize mint_scope: {e:#}"))?;
+            perspective
+                .add_link(
+                    Link {
+                        source: node.clone(),
+                        predicate: Some("ad4m://mint_scopes".to_string()),
+                        target: ad4m_client::literal::Literal::from_string(json).to_url()?,
+                    },
+                    LinkStatus::Shared,
+                    Some(batch_id.clone()),
+                    context,
+                )
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("write_processor: add_link(mint_scopes) failed: {e:#}")
+                })?;
+        }
         for flow in cfg.flows.iter() {
             perspective
                 .add_link(
@@ -535,7 +554,7 @@ pub async fn load_processors(
             "processorId", "sourceScopeQuery", "basePrefix",
             "interpretationClasses", "flows", "debounceMs", "batchMin", "batchMax",
             "maxWaitMs", "claimTtlMs", "dedupStrategy", "sourceWindowMs",
-            "existingScope", "mintScope", "maxToolCalls", "emitDebugEvents",
+            "existingScope", "mintScopes", "maxToolCalls", "emitDebugEvents",
         ]
     })
     .to_string();
@@ -678,16 +697,28 @@ fn config_from_instance(instance: &serde_json::Value) -> Option<AutoProcessorCon
         },
         None => None,
     };
-    let mint_scope = match scalar("mintScope") {
-        Some(json) => match serde_json::from_str::<Scope>(&json) {
-            Ok(scope) => Some(scope),
+    // `mintScopes` is a collection: a present-but-unparseable entry bails the
+    // same way. Absent → empty. Sorted by JSON text for a stable order.
+    let mut mint_scope_json: Vec<String> = match instance.get("mintScopes") {
+        None => Vec::new(),
+        Some(v) => v
+            .as_array()?
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+    };
+    mint_scope_json.sort();
+    mint_scope_json.dedup();
+    let mut mint_scopes = Vec::with_capacity(mint_scope_json.len());
+    for json in &mint_scope_json {
+        match serde_json::from_str::<Scope>(json) {
+            Ok(scope) => mint_scopes.push(scope),
             Err(e) => {
-                log::warn!("config_from_instance: mintScope parse failed: {e:#}");
+                log::warn!("config_from_instance: mintScopes parse failed: {e:#}");
                 return None;
             }
-        },
-        None => None,
-    };
+        }
+    }
 
     // `maxToolCalls`: absent → `None` (single-shot, no harness). Present but
     // unparseable → bail like the other required-shape fields; silently
@@ -724,7 +755,7 @@ fn config_from_instance(instance: &serde_json::Value) -> Option<AutoProcessorCon
         dedup_strategy_json: scalar("dedupStrategy"),
         source_window_ms,
         existing_scope,
-        mint_scope,
+        mint_scopes,
         max_tool_calls,
         emit_debug_events,
     })
@@ -889,10 +920,18 @@ mod tests {
             id: "soa://project/42".into(),
             predicate: "soa://contains".into(),
         });
-        raw.mint_scope = Some(Scope::Raw {
-            id: "soa://project/42/backlog".into(),
-            predicate: "ad4m://has_child".into(),
-        });
+        // Two mint scopes: one record needs a containment and a provenance edge.
+        // The loader sorts them by their JSON, so the order here is the sorted one.
+        raw.mint_scopes = vec![
+            Scope::Raw {
+                id: "soa://project/42/backlog".into(),
+                predicate: "ad4m://has_child".into(),
+            },
+            Scope::Raw {
+                id: "we://collection/7".into(),
+                predicate: "we://extracted".into(),
+            },
+        ];
         write_processor(&mut p, &raw, Some(false), &ctx)
             .await
             .expect("write");
@@ -906,7 +945,7 @@ mod tests {
             id: "soa://project/42".into(),
             field: Some("tasks".into()),
         });
-        model.mint_scope = None;
+        model.mint_scopes = Vec::new();
         write_processor(&mut p, &model, Some(false), &ctx)
             .await
             .expect("write");
@@ -919,7 +958,7 @@ mod tests {
         assert_eq!(loaded[2], raw);
     }
 
-    /// A `mint_scope` value that fails to parse as JSON is a config error, so
+    /// A `mint_scopes` entry that fails to parse as JSON is a config error, so
     /// the processor is skipped rather than silently loaded without scope
     /// wiring — otherwise a hand-edited scope with a typo would mint
     /// unlinked children as if it were correctly configured.
@@ -932,10 +971,13 @@ mod tests {
         write_processor(&mut p, &sample_config("garbled-scope"), Some(false), &ctx)
             .await
             .expect("write");
-        p.update_subject_raw(
-            class_option(),
-            processor_node("garbled-scope"),
-            serde_json::json!({ "mintScope": "not-json {" }),
+        p.add_link(
+            Link {
+                source: processor_node("garbled-scope"),
+                predicate: Some("ad4m://mint_scopes".into()),
+                target: "literal:string:not-json {".into(),
+            },
+            LinkStatus::Shared,
             None,
             &ctx,
         )

@@ -1,7 +1,7 @@
 /**
- * Identity end to end (create, link, the person's profile, the first-link refusal, revoke and
- * the links of the revoked key on a reader, DID resolution on an executor that never saw the
- * log, fork, restart): executors
+ * Identity end to end (create, link, the person's profile, login with a device key, the first-link refusal,
+ * revoke, the links of the revoked key on a reader and the end of the revoked key's sessions, DID resolution on
+ * an executor that never saw the log, fork, restart): executors
  * with no Holochain, a real identity-store this suite starts on a temp file, and the
  * centralized agent language seeded as every executor's agent language.
  *
@@ -24,6 +24,7 @@ import {
     Ad4mClient, Ad4mModel, ExpressionProof, Flag, Link, LinkExpression, LinkQuery, Model, Perspective,
     PerspectiveProxy, PerspectiveState,
 } from "@coasys/ad4m";
+import WebSocket from "ws";
 import {
     baseUrl, executorBinary, executorDataPath, pollUntil, quitExecutor, spawnExecutor, startExecutor,
 } from "../utils/utils";
@@ -306,6 +307,165 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         expect((await b.client.agent.byDID(await keyOf(a)))?.did).to.equal(await keyOf(a));
     });
 
+    /** `signer` signs a login to `target` with its own device key; `target` answers the session. */
+    async function keyLogin(signer: Node, target: Node) {
+        const challenge = await target.client.agent.sessionChallenge();
+        const proof = await signer.client.agent.signSessionStatement({
+            v: 1,
+            purpose: "login",
+            executor: challenge.executor,
+            // The origin the client dials: the target's API.
+            audience: baseUrl(target.ports[0]),
+            challenge: challenge.challenge,
+            client: { kind: "native" },
+            issuedAt: Math.floor(Date.now() / 1000),
+        });
+        const app = {
+            appName: `${signer.name} shell`,
+            appDesc: "key login test",
+            appDomain: "coasys.org",
+            capabilities: [{ with: { domain: "*", pointers: ["*"] }, can: ["*"] }],
+        };
+        const session = await target.client.agent.loginWithKey(proof, app);
+        return { proof, app, session, client: new Ad4mClient(baseUrl(target.ports[0]), session.token) };
+    }
+
+    /** One raw RPC on a fresh socket. Rejects when the socket closes before the reply, or when
+     *  none comes within `timeoutMs`; resolves with the reply frame (result or error). */
+    function rawCall(port: number, type: string, params: unknown, headers: Record<string, string> = {}, timeoutMs = 10_000): Promise<any> {
+        return new Promise<any>((resolve, reject) => {
+            const ws = new WebSocket(`ws://127.0.0.1:${port}/api/v1/ws`, { headers });
+            let replied = false;
+            const timer = setTimeout(() => {
+                ws.terminate();
+                reject(new Error(`no reply to ${type} within ${timeoutMs} ms`));
+            }, timeoutMs);
+            ws.on("open", () => ws.send(JSON.stringify({ id: "raw", type, params })));
+            ws.on("message", (data) => {
+                const reply = JSON.parse(String(data));
+                if (reply.id === "raw") {
+                    replied = true;
+                    clearTimeout(timer);
+                    ws.close();
+                    resolve(reply);
+                }
+            });
+            ws.on("close", (code, reason) => {
+                if (replied) return;
+                clearTimeout(timer);
+                reject(new Error(`socket closed before the reply to ${type}: ${code} ${String(reason)}`));
+            });
+            ws.on("error", (e) => {
+                clearTimeout(timer);
+                reject(e);
+            });
+        });
+    }
+
+    /** Resolves with the reason once the SDK client learns its token stopped working (a 401, or
+     *  a socket closed with 1008); rejects after `timeoutMs`. Register it before the action. */
+    function authFailed(client: Ad4mClient, timeoutMs = 15_000): Promise<string> {
+        return new Promise<string>((resolve, reject) => {
+            const timer = setTimeout(() => {
+                off();
+                reject(new Error(`the client's token was not refused within ${timeoutMs} ms`));
+            }, timeoutMs);
+            const off = client.onAuthFailed((reason) => {
+                clearTimeout(timer);
+                off();
+                resolve(reason);
+            });
+        });
+    }
+
+    let bOnA: Ad4mClient | null = null;
+
+    it("logs B's device key in to A as A's agent, and A's key in to B as its operator", async () => {
+        // A has no operator record, and its main agent speaks for the identity: B's device key
+        // (d2 of the same identity) gets a session on A's main agent.
+        const { proof, app, session, client } = await keyLogin(b, a);
+        expect(session.role).to.equal("app");
+        expect(session.scid).to.equal(did);
+        expect(session.did).to.equal((await a.client.agent.status()).did);
+        const info = await client.agent.currentSession();
+        expect(info.role).to.equal("app");
+        expect(info.keyId).to.equal("d2");
+        expect(info.grantId).to.equal(session.grantId);
+        // It acts as A's agent: A's identity, A's device key d1.
+        const status = await client.identity.status();
+        expect(status.did).to.equal(did);
+        expect(status.keyId).to.equal("d1");
+        bOnA = client;
+
+        // The challenge was used: the same statement again is refused.
+        const replay = await a.client.agent.loginWithKey(proof, app).then(() => null, (e) => e);
+        expect(String(replay?.message ?? replay)).to.contain("challenge");
+
+        // B was started with --operator <the identity>: A's device key gets the operator role.
+        const onB = await keyLogin(a, b);
+        expect(onB.session.role).to.equal("operator");
+        const operator = await onB.client.agent.currentSession();
+        expect(operator.operatorSource).to.equal("key");
+        // Log out ends that session only.
+        const loggedOut = authFailed(onB.client);
+        expect(await onB.client.agent.logout()).to.be.true;
+        await loggedOut;
+        const refusedAfter = await onB.client.agent.currentSession().then(() => null, (e) => e);
+        expect(refusedAfter?.status).to.equal(401);
+        expect((await client.agent.currentSession()).grantId).to.equal(session.grantId);
+    });
+
+    // A relay: a server the person added takes a challenge from A and has the person's executor
+    // sign it. The app names the origin it dialed, the relay's, so A refuses the statement
+    // whatever Host the relay's own connection to A sends. A runs without public_origins, so
+    // only its own loopback origins are accepted.
+    it("refuses a key statement signed for another origin, whatever Host the connection sends", async () => {
+        const port = a.ports[0];
+        const call = (host: string, type: string, params: unknown) => rawCall(port, type, params, { Host: host });
+        const signed = async (audience: string) => {
+            const challenge = await a.client.agent.sessionChallenge();
+            return b.client.agent.signSessionStatement({
+                v: 1,
+                purpose: "login",
+                executor: challenge.executor,
+                audience,
+                challenge: challenge.challenge,
+                client: { kind: "native" },
+                issuedAt: Math.floor(Date.now() / 1000),
+            });
+        };
+        const app = {
+            appName: "relay",
+            appDesc: "key login relay test",
+            appDomain: "coasys.org",
+            capabilities: [{ with: { domain: "*", pointers: ["*"] }, can: ["*"] }],
+        };
+        const login = async (host: string, audience: string) =>
+            call(host, "user.loginWithKey", { proof: await signed(audience), app });
+
+        // The relay's origin, with the Host the relay forges to match it: refused, naming the setting.
+        for (const [host, audience] of [
+            ["e.example", "https://e.example"],
+            ["e.example", "http://e.example"],
+            [`127.0.0.1:${port}`, "https://e.example"],
+        ]) {
+            const refused = await login(host, audience);
+            expect(refused.result, `${host} ${audience}`).to.be.undefined;
+            expect(refused.error.code).to.equal(403);
+            expect(refused.error.message).to.contain("no-public-origin");
+            expect(refused.error.message).to.contain("public_origins");
+        }
+        // A loopback origin on another port is another executor: refused.
+        const other = await login(`127.0.0.1:${port + 1}`, `http://127.0.0.1:${port + 1}`);
+        expect(other.error.message).to.equal("audience");
+        // A's own origin logs in, whatever the Host: the Host plays no part.
+        for (const audience of [baseUrl(port), `http://localhost:${port}`, `ws://127.0.0.1:${port}`]) {
+            const own = await login("e.example", audience);
+            expect(own.error, audience).to.be.undefined;
+            expect(own.result.role).to.equal("app");
+        }
+    });
+
     it("refuses a claim on an executor started without --operator, and a stranger's first link", async () => {
         c = await startNode("c");
         const opened = await holder.send({ cmd: "open", did, store: store.url });
@@ -379,9 +539,35 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         const lateLink = await b.client.perspective.addLink(onB.uuid, note("late"), "local");
         expect(lateLink.proof.anchor).to.equal(1);
 
-        // 2. A revokes d2.
+        // 2. A revokes d2. A fresh login proof of d2 for A is prepared first (B holds d2 only
+        // until it learns of the revoke) and kept unused, to be sent once A has read the revoke.
+        const staleChallenge = await a.client.agent.sessionChallenge();
+        const staleProof = await b.client.agent.signSessionStatement({
+            v: 1,
+            purpose: "login",
+            executor: staleChallenge.executor,
+            audience: baseUrl(a.ports[0]),
+            challenge: staleChallenge.challenge,
+            client: { kind: "native" },
+            issuedAt: Math.floor(Date.now() / 1000),
+        });
         const revoked = await revokeD2();
         expect(revoked.seq).to.equal(2);
+        // A reads the log the revoke made, inside the challenge's lifetime: d2's login is refused
+        // by A's verdict on the key, not by a signing or challenge error.
+        expect((await a.client.identity.log(did, 0, true)).head?.seq).to.equal(2);
+        const refusedLogin = await rawCall(a.ports[0], "user.loginWithKey", {
+            proof: staleProof,
+            app: {
+                appName: "revoked key",
+                appDesc: "key login test",
+                appDomain: "coasys.org",
+                capabilities: [{ with: { domain: "*", pointers: ["*"] }, can: ["*"] }],
+            },
+        });
+        expect(refusedLogin.result).to.be.undefined;
+        expect(refusedLogin.error.code).to.equal(403);
+        expect(refusedLogin.error.message).to.equal("key");
 
         // 3. The revocation gets to the reader's key map. L1 entered before it: it stays valid
         // and counted.
@@ -520,6 +706,21 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         const devices = await a.client.identity.devices();
         expect(devices.find((d) => d.keyId === "d2")!.revokedSeq).to.equal(2);
         expect((await a.client.identity.status()).revoked).to.be.null;
+    });
+
+    it("ends B's key session on A once A learns B's key is revoked", async () => {
+        expect(bOnA, "the key login test ran").to.not.be.null;
+        // A reads the log the revoke made (its accepted head moves): the key's verdict changes,
+        // and every grant bound to it ends, and its socket closes with 1008. An earlier test may
+        // already have let A learn the revocation, so that close can come before this test
+        // starts: the test checks the session's state, not for one close event.
+        await a.client.identity.log(did, 0, true);
+        await pollUntil(
+            () => bOnA!.agent.currentSession().then(() => false, (e) => e?.status === 401),
+            { timeoutMs: 15_000, intervalMs: 100, label: "B's key session on A refused" },
+        );
+        // A new login by the revoked key is refused: the proof prepared before the revoke is
+        // checked in the test that revokes it.
     });
 
     it("resolves the DID on an executor that never saw its log", async () => {

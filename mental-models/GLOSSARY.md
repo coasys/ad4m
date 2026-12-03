@@ -94,7 +94,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Fold** (`fold`, `fold_read_set`, `ReadSet`, `DerivedState`): The pure function that computes the state of a flow instance. It walks the flow from its first state over the signed proposals, votes, role grants and role revocations. The `fold` of `ad4m-hash-chain` computes chain state and is a different thing. Example: "Every executor runs the fold and gets the same state." [Flow consensus](perspectives/social-dna/flows/consensus.md)
 
-**Grant** (`LiveGrant` in `agent/grants.rs`, table `grants`): The executor's record of one issued token: the agent it acts as, its capabilities and the app that holds it. A token works only while its grant is active and not expired. Example: "The operator revokes the grant, and the token stops working." [App grants](agents/access/app-grants.md)
+**Grant** (`LiveGrant` in `agent/grants.rs`, table `grants`): The executor's record behind an issued token: the agent it acts as, its capabilities or the operator role, the app that holds it and, from a key login, the bound device key. A token works only while its grant is active and not expired. Example: "The operator revokes the grant, and the token stops working." [App grants](agents/access/app-grants.md)
 
 **Hard-wired class** (`hardwired_class.rs`, `hardwired_sdna/`): A subject class that the executor registers itself from bundled JSON, such as `FlowInstance`, `InterpretationRun` or `AutoProcessor`. Example: "`InterpretationRun` is a hard-wired class." [Social DNA](perspectives/social-dna/README.md)
 
@@ -115,6 +115,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **Interpretation overlay** (`InterpretationOverlay`): A second instance on the same base that records the values the LLM inferred and the run that wrote them. A person uses it to accept or reject those values. Example: "The person accepts the interpretation overlay, and the values go to the real instance." [Interpretation overlay](perspectives/social-dna/interpretation/overlay.md)
 
 **Key log** (`KelCache`, `ad4m-hash-chain/`, `ad4m-identity-core/`): The signed chain of events that defines a `did:scid` identity: its master keys and its device keys. The executor keeps each log it checked and trusts it up to the seq of the last store-signed head. Example: "Removing a device adds an event to the key log." [Person identity](agents/identity/person-identity.md)
+
+**Key login** (`user.loginWithKey`, `identity/key_login.rs`, `KeyBinding`): A login with a device key of a person's identity, which mints a grant bound to that key. A key session is a session on such a grant. Example: "The key login of the operator's phone gets the operator role." [Key login](agents/identity/key-login.md)
 
 **Keystore** (`AgentStore.keystore`, `KeystoreEnvelope`): The encrypted form of all wallet keys in `agent.json`. Example: "The operator's passphrase unlocks the keystore." [Wallet and keys](agents/identity/wallet-and-keys.md)
 
@@ -188,9 +190,9 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Notification** (`notification_check_loop`, `runtime_service/notification_access.rs`): A SPARQL trigger that an app registers. The executor sends each new match to the owner's events and to an optional webhook. Example: "The app registers a notification for each new mention." [Live queries](perspectives/querying/live-queries.md)
 
-**Operator** (`Principal::Operator`): The administrator role of the executor, which the caller who presents the admin credential holds. On an executor with no admin credential, a caller with no token on a loopback listener holds it. The operator is not an agent and acts as the main agent. Example: "Only the operator can start multi-user mode." [Operator and main agent](agents/access/operator-and-main-agent.md)
+**Operator** (`Principal::Operator`): The administrator role of the executor, which the caller who presents the admin credential holds, and so does a key login of the operator record's identity. On an executor with no admin credential, a caller with no token on a loopback listener holds it. The operator is not an agent and acts as the main agent. Example: "Only the operator can start multi-user mode." [Operator and main agent](agents/access/operator-and-main-agent.md)
 
-**Operator record** (`record_operator_at_init`, `operator_record`, `first_link_check`): The `did:scid` that `ad4m-executor init --operator` records as the operator's identity. The main agent's first link to an identity must go to it. Example: "The main agent can join only the identity the operator record names." [Person identity](agents/identity/person-identity.md)
+**Operator record** (`record_operator_at_init`, `operator_record`, `first_link_check`): The `did:scid` that `ad4m-executor init --operator` records as the operator's identity. The main agent's first link to an identity must go to it, and a key login with it gets the operator role. Example: "The main agent can join only the identity the operator record names." [Person identity](agents/identity/person-identity.md)
 
 **Ordered index** (`scope_index/`, `ordered.rs`): The lists in time order that the executor keeps for the instances of each subject class, also under each parent, and for the admitted links of each source and predicate. Example: "The ordered index gives the newest page." [Ordered index](perspectives/querying/derived-data/ordered-index.md)
 
@@ -268,6 +270,6 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **User cell** (`UserCells`, `user_app_id`, app id `<app id>@<did>`): A managed agent's own copy of a language's Holochain app, installed from the main app's payload under the agent's own key for that language on its first call. It has the main cell's DNA hash, so it joins the same network, and it writes and signs as the managed agent. System languages have no user cells. Example: "The user's zome call goes to its user cell, not to the main agent's cell." [Holochain service](agents/executor/services/holochain.md)
 
-**User token** (`generate_user_jwt`): A JWT that the executor issues at login, with the DID of a managed agent as its `sub`. Its grant holds the default user capabilities. Example: "`user.login` returns the user token." [Managed agents](agents/executor/managed-agents.md) — not: user JWT, login JWT
+**User token** (`generate_user_jwt`): A JWT that the executor issues at a password or email-code login, with the DID of a managed agent as its `sub`. Its grant holds the default user capabilities. Example: "`user.login` returns the user token." [Managed agents](agents/executor/managed-agents.md) — not: user JWT, login JWT
 
 **Wallet** (`WalletBackend`, `LocalWallet`, `SharedWallet`): The executor's store of all its Ed25519 keys, by name, which the operator's passphrase locks. The keystore is its encrypted form in a file. Example: "The wallet holds the main key and the key of each managed agent." [Wallet and keys](agents/identity/wallet-and-keys.md)
