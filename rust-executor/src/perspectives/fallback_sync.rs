@@ -161,9 +161,10 @@ impl PerspectiveInstance {
     /// `scope` says how many it may send. A language with
     /// `perspectiveSyncMissing` is asked which links it lacks, in batches
     /// (`ask_missing`), and asked again before the commit; one without it is
-    /// compared with its whole `render()` (`rendered_remote_links`). The caller
-    /// holds `share_links_mutex` (`_sharing`).
-    pub(crate) async fn share_links_missing_remotely(
+    /// compared with its whole `render()` (`rendered_remote_links`).
+    /// `_sharing` is the caller's guard of `share_links_mutex`, held for the
+    /// whole pass.
+    async fn share_links_missing_remotely(
         &self,
         scope: ShareScope,
         _sharing: &MutexGuard<'_, ()>,
@@ -224,23 +225,14 @@ impl PerspectiveInstance {
             links_to_commit = still_missing;
         }
 
-        // The store and the queue may have changed while the language was asked.
-        // A link removed meanwhile is no longer Shared here: the link server keeps
-        // no tombstone, so sending it would bring it back for every member. A link
-        // a commit queued meanwhile is the queue's to send. The commit await below
-        // still leaves a short window.
-        let (Some(shared_now), Some(unsent_now)) = (
-            self.shared_links("ensure_public_links_are_shared"),
-            self.unsent_additions("ensure_public_links_are_shared"),
-        ) else {
+        // The queue may have changed while the language was asked: a link a
+        // commit queued meanwhile is the queue's to send. One queued during the
+        // commits below is sent twice, which the link server takes once.
+        let Some(unsent_now) = self.unsent_additions("ensure_public_links_are_shared") else {
             return false;
         };
-        let shared_now: HashSet<_> = shared_now.iter().map(|(l, _)| link_identity(l)).collect();
         let unsent_now: HashSet<_> = unsent_now.iter().map(link_identity).collect();
-        links_to_commit.retain(|l| {
-            let id = link_identity(l);
-            shared_now.contains(&id) && !unsent_now.contains(&id)
-        });
+        links_to_commit.retain(|l| !unsent_now.contains(&link_identity(l)));
         if links_to_commit.is_empty() {
             return true;
         }
@@ -249,7 +241,9 @@ impl PerspectiveInstance {
         // perspective is more than one commit carries. A failure leaves the
         // batches before it sent. A fallback pass asks about the rest again;
         // at publish the rest goes to the queue, and the batches the room took
-        // are not sent again.
+        // are not sent again. Each batch, and the rest before it is queued,
+        // keeps only the links the store still holds as Shared
+        // (`still_shared`): the language was asked, and each commit awaited.
         let links_count = links_to_commit.len();
         let batches = match commit_batches(
             &PerspectiveDiff::from_additions(links_to_commit),
@@ -265,12 +259,28 @@ impl PerspectiveInstance {
             }
         };
         for (sent, batch) in batches.iter().enumerate() {
-            if let Err(e) = link_language.commit(batch.clone()).await {
+            let Some(batch) = self.still_shared(batch) else {
+                return false;
+            };
+            if batch.additions.is_empty() {
+                continue;
+            }
+            if let Err(e) = link_language.commit(batch).await {
                 log::error!(
                     "Error calling link language's commit in ensure_public_links_are_shared: {:?}",
                     e
                 );
-                return scope == ShareScope::Publish && self.queue_batches(&batches[sent..]);
+                if scope != ShareScope::Publish {
+                    return false;
+                }
+                let Some(rest) = batches[sent..]
+                    .iter()
+                    .map(|b| self.still_shared(b))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return false;
+                };
+                return self.queue_batches(&rest);
             }
         }
         log::debug!(
@@ -278,6 +288,31 @@ impl PerspectiveInstance {
             links_count
         );
         true
+    }
+
+    /// `batch` without the links the store no longer holds as Shared: a link
+    /// removed since the push read the store. The link server keeps no
+    /// tombstone, so sending it would bring it back for every member. One
+    /// index lookup per link (`holds_shared`), so the check costs the batch,
+    /// not the store. The commit await after it still leaves a short window.
+    /// None, after logging, when the store cannot be read.
+    fn still_shared(&self, batch: &PerspectiveDiff) -> Option<PerspectiveDiff> {
+        let mut kept = Vec::with_capacity(batch.additions.len());
+        for link in &batch.additions {
+            match self.sparql_store.holds_shared(link) {
+                Ok(true) => kept.push(link.clone()),
+                Ok(false) => {}
+                Err(e) => {
+                    log::error!(
+                        "ensure_public_links_are_shared: could not read the links of perspective {}: {}",
+                        self.uuid,
+                        e
+                    );
+                    return None;
+                }
+            }
+        }
+        Some(PerspectiveDiff::from_additions(kept))
     }
 
     /// The perspective's Shared links, read from the SPARQL store. None, after
@@ -354,12 +389,14 @@ impl PerspectiveInstance {
     }
 
     /// Queues `batches` for the pending-diffs loop, one row each, after the push
-    /// to a new neighbourhood failed. False when the queue could not be written.
+    /// to a new neighbourhood failed; an empty batch is skipped. False when the
+    /// queue could not be written.
     fn queue_batches(&self, batches: &[PerspectiveDiff]) -> bool {
         let db = crate::db_backend::db_backend();
         let count: usize = batches.iter().map(|b| b.additions.len()).sum();
         match batches
             .iter()
+            .filter(|batch| !batch.additions.is_empty())
             .try_for_each(|batch| db.add_pending_diff(&self.uuid, batch))
         {
             Ok(()) => {

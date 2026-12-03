@@ -1562,6 +1562,97 @@ async fn a_push_after_publish_that_fails_midway_queues_only_the_batches_not_sent
     assert_eq!(committed.len() + queued.len(), 3_000);
 }
 
+/// A push after publish of 3,000 large links (several batches) whose first
+/// commit, while in flight, sees the user remove a link of a later batch: the
+/// store drops it and its removal is queued, as `remove_link` does. Returns
+/// the removed link.
+async fn push_after_publish_with_a_removal_during_the_first_batch(
+    fake: &Arc<FakeLanguage>,
+) -> (PerspectiveInstance, LinkExpression) {
+    let prefix = format!("{}-", "p".repeat(1_000));
+    let perspective = neighbourhood_perspective(fake).await;
+    let shared = store_many_shared(&perspective, &prefix, 3_000);
+    let removed = Arc::new(std::sync::Mutex::new(None::<LinkExpression>));
+    let store = perspective.sparql_store.clone();
+    let uuid = perspective.uuid.clone();
+    let fake_in = fake.clone();
+    let removed_in = removed.clone();
+    *perspective.link_language.write().await = Some(
+        Language::with_test_commit(
+            "fake-link-language".to_string(),
+            Arc::new(move |diff: PerspectiveDiff| {
+                let mut removed = removed_in.lock().unwrap();
+                if removed.is_none() {
+                    let in_first: HashSet<_> = diff.additions.iter().map(link_identity).collect();
+                    let later = shared
+                        .iter()
+                        .find(|l| !in_first.contains(&link_identity(l)))
+                        .expect("the push has more than one batch")
+                        .clone();
+                    store.remove_link(&later).unwrap();
+                    let removal = PerspectiveDiff {
+                        additions: vec![],
+                        removals: vec![later.clone()],
+                    };
+                    Ad4mDb::with_global_instance(|db| db.add_pending_diff(&uuid, &removal))
+                        .unwrap();
+                    *removed = Some(later);
+                }
+                fake_in.commit(diff)
+            }),
+        )
+        .with_test_render(Arc::new(|| Ok(Some(Perspective { links: vec![] })))),
+    );
+
+    assert!(perspective.share_links_after_publish().await);
+    let removed = removed.lock().unwrap().clone().expect("a link was removed");
+    (perspective, removed)
+}
+
+/// A link removed while an earlier batch of the push after publish is in
+/// flight is not sent by a later batch: the link server keeps no tombstone,
+/// so the addition after the removal would bring it back for every member.
+#[tokio::test(start_paused = true)]
+async fn a_link_removed_during_the_push_after_publish_is_not_sent_by_a_later_batch() {
+    let fake = Arc::new(FakeLanguage::default());
+    let (_perspective, removed) =
+        push_after_publish_with_a_removal_during_the_first_batch(&fake).await;
+
+    assert!(fake.attempts() >= 3, "{}", fake.attempts());
+    assert!(
+        !fake
+            .committed()
+            .contains(&format!("+{}", removed.data.target)),
+        "a later batch sent the removed link"
+    );
+    assert_eq!(fake.committed().len(), 2_999);
+}
+
+/// When a later batch fails, the batches queued in its place do not hold a
+/// link removed while an earlier batch was in flight: the queue would send
+/// its addition after its removal and bring it back for every member.
+#[tokio::test(start_paused = true)]
+async fn a_link_removed_during_the_push_after_publish_is_not_queued_after_a_failure() {
+    let fake = Arc::new(FakeLanguage::default());
+    fake.fail_attempt.store(2, Ordering::SeqCst);
+    let (perspective, removed) =
+        push_after_publish_with_a_removal_during_the_first_batch(&fake).await;
+
+    let unsent =
+        Ad4mDb::with_global_instance(|db| db.get_unsent_additions(&perspective.uuid)).unwrap();
+    assert!(
+        !unsent.is_empty(),
+        "the batches after the failure are queued"
+    );
+    assert!(
+        !unsent
+            .iter()
+            .any(|l| link_identity(l) == link_identity(&removed)),
+        "the removed link is queued after its removal"
+    );
+    assert_eq!(fake.committed().len() + unsent.len(), 2_999);
+}
+
 /// The push after publish can fail: the language refuses the commit, or does
 /// not know the room yet (`render()` null while its first render is stored).
 /// The background fallback refuses a push of the whole set, so the creator's

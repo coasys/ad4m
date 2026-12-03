@@ -163,7 +163,11 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   them neither sent nor queued and ask the language about the whole set while the commit loop
   waits for the lock (`share_links_missing_remotely` takes the guard). The push and the queued rows go in batches
   of at most `MAX_COMMIT_BYTES` (`crate::db::commit_batches`): no commit and no row holds a
-  large set whole.
+  large set whole. Each batch, and the rest before it is queued, drops the links the store no
+  longer holds as Shared (`still_shared`, one `holds_shared` lookup per link, so the check costs
+  the batch, not the store): a removed link sent or queued after its removal comes back for
+  every member. The queue is read once, before the first batch; a link queued during the push
+  is sent twice, which the link server takes once.
 - Background loops (`nh_sync_loop`, `pending_diffs_loop`, `fallback_sync_loop`,
   `subscribed_queries_loop`, `notification_check_loop`, auto-processor supervisor) exit on
   `is_teardown`; `teardown_background_tasks` must be called on remove.
