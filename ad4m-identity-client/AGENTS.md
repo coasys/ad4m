@@ -49,12 +49,19 @@ master key for the person.
 - **A master-signed event is kept before its publish** (`request::publish_by_master`,
   `Vault::keep_publish`): the executor may take it and drop the answer, so it counts as used
   until a served log holds it at its seq. A served log that ends under that seq gets it
-  published again first, which is the way on after a publish that really failed. Another event
-  at that seq is `ForkedLog` and the event stays kept, also when the honest log took that seq
-  before the kept event reached it. When that publish is refused for good
-  (4xx but 429), a kept `add` is forgotten (it ends no key), and a kept `revoke` or `unlink`
-  gives way to a new one that ends all the same keys (`master_log_ending`: a refused `since`
-  can be signed again). Every other use of the key stays refused.
+  published again first, which is the way on after a publish that really failed. The kept event
+  cannot land when that publish is refused for good (4xx but 429), or when the served log holds
+  another event at its seq (a device's self-`unlink`, or another holder of the master key, was
+  first; the event hash leaves out the proof, so a device's self-`unlink` is the same event as a
+  kept `unlink` of its key, which then counts as shown). Then (`master_log_ending`) a kept event
+  with nothing left to do is forgotten: an `add` (it ends no key), a `revoke` whose every key the
+  served log already revokes (the log takes one `revoke` per key; the kept `since` goes with
+  it), an `unlink` whose key is no longer valid at the served head. A self-`unlink` does not
+  stand in for a `revoke`. Any other kept `revoke` or `unlink` gives way only to a new one on the
+  served head that ends all the same keys (a refused `since` can be signed again); until then
+  every other use of the key stays refused (`ForkedLog` on a log with the other event). So a
+  `revoke` of several keys of which another holder revoked only some stays kept: no replacement
+  can name those again. The mark never gives way.
 - The core (no features) builds for `wasm32-unknown-unknown`; keep `tokio`, sockets and the
   system clock out of it (they sit behind `ws`, in examples and tests).
 - **Custody before publish.** `create` stores master #0 and the co-signed incept in the vault

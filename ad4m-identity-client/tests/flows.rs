@@ -4511,6 +4511,43 @@ async fn an_ended_key_gets_no_master_key_on_a_fork_with_the_executors_own_unlink
             "answer lost {answer_lost}: {refused:?}"
         );
         assert_eq!(vault.pending_publish(scid).unwrap(), kept);
+
+        // Revoking the key again: where only the kept revoke named the seq, a new one is built
+        // on the fork's head (the store, which has the first, refuses it); the mark never gives
+        // way. The ended key gets nothing either way.
+        let again = revoke(
+            &host,
+            &vault,
+            &did,
+            std::slice::from_ref(&d2),
+            None,
+            &SystemClock,
+            &OsRandom,
+        )
+        .await;
+        if answer_lost {
+            assert!(matches!(again, Err(ClientError::Rpc(_))), "{again:?}");
+            let rebuilt = vault.pending_publish(scid).unwrap().expect("kept");
+            assert!(matches!(rebuilt.op, Op::Revoke { .. }));
+            assert_eq!(rebuilt.seq, before as u64 + 1);
+        } else {
+            assert!(
+                matches!(again, Err(ClientError::ForkedLog { .. })),
+                "{again:?}"
+            );
+        }
+        let refused = send_master(&host, &vault, &did, &d2, &SystemClock, &OsRandom).await;
+        assert!(
+            matches!(
+                refused,
+                Err(ClientError::ForkedLog { .. } | ClientError::ServedLog { .. })
+            ),
+            "answer lost {answer_lost}: {refused:?}"
+        );
+        assert!(vault.pending_pushes().unwrap().is_empty());
+        assert!(!a.fake().methods()[calls..]
+            .iter()
+            .any(|m| m == "identity.inboxPut"));
     }
 }
 
@@ -4587,6 +4624,195 @@ async fn an_add_the_store_refuses_for_good_does_not_hold_the_master_key_back() {
     assert!(vault.pending_publish(scid).unwrap().is_some());
 
     send_master(&a, &vault, &did, &linked.key_id, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(vault.pending_publish(scid).unwrap(), None);
+}
+
+/// An `add` whose publish never reached the store, and a device's self-`unlink` took its seq: the
+/// log can never show it, and it ends no key, so it is forgotten and the link goes on.
+#[tokio::test]
+async fn an_add_that_lost_its_seq_does_not_hold_the_master_key_back() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let phone = custody(&store, 3);
+    let vault = MemoryVault::new();
+    let (did, d2, before) = with_a_keeper(&a, &desk, &vault, 52).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap();
+    let flow = LinkFlow::open(
+        &a,
+        &vault,
+        &did,
+        OfferKind::Device,
+        None,
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    claim(&phone, &flow.offer_string(), None).await.unwrap();
+    let claimed = flow.wait_for_claim().await.unwrap();
+    let device = entry("Phone", DeviceKind::PhoneApp);
+    a.fake().refuse_publish.set(true);
+    flow.confirm(&claimed, device.clone(), false)
+        .await
+        .expect_err("the publish failed");
+    let kept = vault.pending_publish(scid).unwrap().expect("kept");
+    assert!(matches!(kept.op, Op::Add { .. }));
+
+    let other = unlink_self(&a, &did, &d2, &SigningKey::from_bytes(&[2; 32]))
+        .await
+        .unwrap();
+    assert_eq!(other.head.seq, kept.seq);
+
+    let linked = flow.confirm(&claimed, device, false).await.unwrap();
+    assert_eq!(linked.key_id, "d3");
+    assert_eq!(a.events(&did).await.unwrap().len(), before + 2);
+    assert_eq!(vault.pending_publish(scid).unwrap(), None);
+}
+
+/// A revoke whose publish never reached the store, and the device's self-`unlink` took its seq:
+/// every other use of the master key stays refused until the same key is revoked again, with a
+/// new event on the served head.
+#[tokio::test]
+async fn a_revoke_that_lost_its_seq_is_replaced_by_revoking_the_key_again() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let node = custody(&store, 3);
+    let vault = MemoryVault::new();
+    let (did, d2, _) = with_a_keeper(&a, &desk, &vault, 53).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap();
+    let d3 = link_app(
+        &a,
+        &vault,
+        &did,
+        &node,
+        entry("node.example", DeviceKind::Server),
+        false,
+    )
+    .await;
+    let ends = std::slice::from_ref(&d3);
+    a.fake().refuse_publish.set(true);
+    revoke(&a, &vault, &did, ends, None, &SystemClock, &OsRandom)
+        .await
+        .expect_err("the publish failed");
+    let kept = vault.pending_publish(scid).unwrap().expect("kept");
+
+    let other = unlink_self(&a, &did, &d3, &SigningKey::from_bytes(&[3; 32]))
+        .await
+        .unwrap();
+    assert_eq!(other.head.seq, kept.seq);
+
+    let unlocks = vault.unlocks();
+    let refused = send_master(&a, &vault, &did, &d2, &SystemClock, &OsRandom).await;
+    assert!(
+        matches!(refused, Err(ClientError::ForkedLog { seq }) if seq == kept.seq),
+        "{refused:?}"
+    );
+    assert_eq!(vault.unlocks(), unlocks);
+    assert_eq!(vault.pending_publish(scid).unwrap(), Some(kept.clone()));
+
+    let revoked = revoke(&a, &vault, &did, ends, None, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(revoked.head.seq, kept.seq + 1);
+    let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
+    assert_eq!(chain.state().keys[&d3].revoked, Some(kept.seq + 1));
+    assert_eq!(vault.pending_publish(scid).unwrap(), None);
+    send_master(&a, &vault, &did, &d2, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+}
+
+/// A revoke whose publish never reached the store, and another holder of the master key revoked
+/// the same key at its seq: the log takes no second revoke of a key, so the kept one is forgotten
+/// and the master key is used again.
+#[tokio::test]
+async fn a_revoke_another_holder_made_first_does_not_hold_the_master_key_back() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let node = custody(&store, 3);
+    let vault = MemoryVault::new();
+    let (did, d2, _) = with_a_keeper(&a, &desk, &vault, 54).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap();
+    let d3 = link_app(
+        &a,
+        &vault,
+        &did,
+        &node,
+        entry("node.example", DeviceKind::Server),
+        false,
+    )
+    .await;
+    let ends = std::slice::from_ref(&d3);
+    let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
+    // The `since` makes this event another one than the other holder's revoke of the same key.
+    let since = Some(SystemClock.now() * 1000);
+    a.fake().refuse_publish.set(true);
+    revoke(&a, &vault, &did, ends, since, &SystemClock, &OsRandom)
+        .await
+        .expect_err("the publish failed");
+    let kept = vault.pending_publish(scid).unwrap().expect("kept");
+
+    // The other holder's revoke: signed with the same master key, outside this vault's flows.
+    let holder = vault.unlock(scid, MasterUse::Revoke, 0).unwrap();
+    let event =
+        ad4m_identity_core::build::revoke(&chain, holder.signer(0).unwrap(), ends, None).unwrap();
+    let other = a.publish(std::slice::from_ref(&event)).await.unwrap();
+    assert_eq!(other.seq, kept.seq);
+    assert_ne!(event, kept);
+
+    send_master(&a, &vault, &did, &d2, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(vault.pending_publish(scid).unwrap(), None);
+}
+
+/// An unlink whose publish never reached the store, and another holder of the master key revoked
+/// the key at its seq: the key is ended, so the kept unlink is forgotten and the master key is used
+/// again.
+#[tokio::test]
+async fn an_unlink_of_a_key_another_holder_revoked_does_not_hold_the_master_key_back() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let node = custody(&store, 3);
+    let vault = MemoryVault::new();
+    let (did, d2, _) = with_a_keeper(&a, &desk, &vault, 55).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap();
+    let d3 = link_app(
+        &a,
+        &vault,
+        &did,
+        &node,
+        entry("node.example", DeviceKind::Server),
+        false,
+    )
+    .await;
+    let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
+    a.fake().refuse_publish.set(true);
+    unlink_key(&a, &vault, &did, &d3, &SystemClock, &OsRandom)
+        .await
+        .expect_err("the publish failed");
+    let kept = vault.pending_publish(scid).unwrap().expect("kept");
+    assert!(matches!(kept.op, Op::Unlink { .. }));
+
+    let holder = vault.unlock(scid, MasterUse::Revoke, 0).unwrap();
+    let event = ad4m_identity_core::build::revoke(
+        &chain,
+        holder.signer(0).unwrap(),
+        std::slice::from_ref(&d3),
+        None,
+    )
+    .unwrap();
+    let other = a.publish(std::slice::from_ref(&event)).await.unwrap();
+    assert_eq!(other.seq, kept.seq);
+
+    send_master(&a, &vault, &did, &d2, &SystemClock, &OsRandom)
         .await
         .unwrap();
     assert_eq!(vault.pending_publish(scid).unwrap(), None);

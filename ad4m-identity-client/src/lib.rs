@@ -166,7 +166,8 @@ pub enum ClientError {
     ServedLog { served: u64, used: u64 },
     /// The executor served a log that reaches `seq` with another event there than the head this
     /// vault used the master key at, or than an event the master key signed that no log showed
-    /// yet: another branch of the log, refused as [`ClientError::ServedLog`] is.
+    /// yet: another branch of the log, or one where another event took that seq first, refused
+    /// as [`ClientError::ServedLog`] is.
     #[error("the executor served another event at seq {seq} than the one the master key was used at or signed")]
     ForkedLog { seq: u64 },
     /// The record's version moved under every write tried.

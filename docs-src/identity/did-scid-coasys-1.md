@@ -970,12 +970,20 @@ a new string ends the read of the last one.
   the mark's seq, or whose event at that seq has another hash. Before it publishes an event the
   master key signed, it keeps that event, which counts the same way until a served log holds it
   at its seq: an answer that is lost does not lower the mark. A served log that ends under the
-  kept event's seq gets it published again first. If the executor refuses that publish for good,
-  an `add` is forgotten (it ends no key), and a `revoke` or `unlink` may be replaced by one the
-  master key signs that ends all the same keys; until then the key stays unused on that log. A
-  served log with another event at the kept event's seq is refused and the event stays kept,
-  also when an honest log took that seq before the kept event reached it. An app that has not
-  used the key has no such mark, and a
+  kept event's seq gets it published again first. The kept event cannot land when the executor
+  refuses that publish for good, or when the served log holds another event at its seq (a
+  device's `unlink` of itself, or another holder of the master key, was first; the event hash
+  leaves out the proof, so a device's `unlink` of itself is the same event as a kept `unlink`
+  of its key, which then counts as shown). Then a kept event with nothing left to do is
+  forgotten: an `add` (it ends no key), a `revoke` whose every key the served log already
+  revokes (the log takes one `revoke` per key, so the kept one could never land, and its
+  `since` goes with it), and an `unlink` whose key is no longer valid at the served head. A
+  key's `unlink` of itself does not make a kept `revoke` of it done: a `revoke` also ends what
+  the key signed after `since`. Any other kept `revoke` or `unlink` may be replaced only by one
+  the master key signs on the served head that ends all the same keys; until then the key stays
+  unused on that log. So a `revoke` of several keys of which another holder revoked only some
+  cannot be replaced. The mark has no such exit. An app that has not used the key has no such
+  mark, and a
   revocation made elsewhere is unknown to it until it is served. A revocation that races a push
   cannot be closed beyond the `since` rule (K17).
 - *Links with the holder scanning.* It reads a device string, refuses one past its `exp` or

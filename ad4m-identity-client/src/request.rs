@@ -114,12 +114,16 @@ pub(crate) async fn master_log_of<R: ExecutorRpc>(
 
 /// [`master_log_of`] for a flow about to end the keys `ends` with a `revoke` or `unlink`.
 ///
-/// A log without the kept event ([`Vault::pending_publish`]) gets that event published again
-/// and is read again: the way on after a publish that really failed. When the executor refuses
-/// it for good, two cases need no log that shows it. A kept event that ending `ends` stands in
-/// for is left to be replaced, so the person can sign again what the store refused (a `since`
-/// before the key's `add`). A kept `add` (its offer ended) is forgotten: it ends no key, so a
-/// log without it holds no key that a log with it revoked.
+/// A log that ends under the kept event's seq ([`Vault::pending_publish`]) gets that event
+/// published again and is read again: the way on after a publish that really failed. The kept
+/// event cannot land when the executor refuses that publish for good, or when the log holds
+/// another event at its seq (a device's self-`unlink`, or another holder of the master key, was
+/// first). Then two cases need no log that shows it. A kept `add` is forgotten: it ends no key,
+/// so a log without it holds no key that a log with it revoked. A kept `revoke` whose keys the
+/// served log already revokes, or a kept `unlink` whose key it already ends, is forgotten too: its
+/// work is done, and the log would refuse it. Any other kept event that ending `ends` stands in
+/// for is left to be replaced, so the person can sign it again on the served head (also a `since`
+/// the store refused, one before the key's `add`). The mark gives way to neither.
 pub(crate) async fn master_log_ending<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -129,16 +133,36 @@ pub(crate) async fn master_log_ending<R: ExecutorRpc>(
     let (mut events, mut chain) = log_of(executor, did).await?;
     let mut replaces = false;
     if let Some(kept) = vault.pending_publish(chain.id())? {
+        let mut refused = false;
         if chain.head().seq < kept.seq {
             let sent = executor.publish(std::slice::from_ref(&kept)).await;
-            if matches!(&sent, Err(e) if (400..500).contains(&e.code) && e.code != 429) {
-                if matches!(kept.op, Op::Add { .. }) {
-                    vault.publish_done(chain.id())?;
-                } else {
-                    replaces = covered(&kept, ends);
-                }
-            }
+            refused = matches!(&sent, Err(e) if (400..500).contains(&e.code) && e.code != 429);
             (events, chain) = log_of(executor, did).await?;
+        }
+        let place = place_of(&kept)?;
+        let taken = chain
+            .hash_at(place.seq)
+            .is_some_and(|hash| *hash != place.hash);
+        if refused || taken {
+            // A kept `add` ends no key. A kept `revoke` whose keys the served log already revokes
+            // (another holder was first), or a kept `unlink` whose key it already ends, has
+            // nothing left to do: the log refuses a second revoke, so it could never land.
+            // A key that only unlinked itself still waits for the revoke, which also ends what it
+            // signed after `since`.
+            let state = chain.state();
+            let done = match &kept.op {
+                Op::Add { .. } => true,
+                Op::Revoke { revoke, .. } => revoke
+                    .iter()
+                    .all(|id| state.record(id).is_some_and(|r| r.revoked.is_some())),
+                Op::Unlink { unlink } => !state.key_valid_at(unlink, chain.head().seq),
+                _ => false,
+            };
+            if done {
+                vault.publish_done(chain.id())?;
+            } else {
+                replaces = covered(&kept, ends);
+            }
         }
     }
     check_used(vault, chain.id(), &chain, replaces)?;
