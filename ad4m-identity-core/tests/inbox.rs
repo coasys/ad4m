@@ -17,6 +17,7 @@ fn sealed_to_d1(log: &Log, payload: &InboxPayload) -> String {
     seal(
         &x25519_multikey_of(&enc_secret(1)),
         &joined(log, 1),
+        None,
         payload,
         &mut TestRng::new("test"),
     )
@@ -28,7 +29,10 @@ fn a_sealed_message_opens_with_the_device_key_at_its_address() {
     let log = devices_log();
     let payload = master_payload(&log, 1, 0);
     let sealed = sealed_to_d1(&log, &payload);
-    assert_eq!(open(&enc_secret(1), &joined(&log, 1), &sealed), Ok(payload));
+    assert_eq!(
+        open(&enc_secret(1), &joined(&log, 1), None, &sealed),
+        Ok(payload)
+    );
 }
 
 #[test]
@@ -36,15 +40,18 @@ fn another_key_or_another_address_does_not_open_it() {
     let log = devices_log();
     let sealed = sealed_to_d1(&log, &master_payload(&log, 1, 0));
     assert_eq!(
-        open(&enc_secret(2), &joined(&log, 1), &sealed),
+        open(&enc_secret(2), &joined(&log, 1), None, &sealed),
         Err(InboxError::Open)
     );
     assert_eq!(
-        open(&enc_secret(1), &joined(&log, 2), &sealed),
+        open(&enc_secret(1), &joined(&log, 2), None, &sealed),
         Err(InboxError::Open)
     );
     let pre = InboxAddress::Pre(pre_address(&mk(&dev(1)), &device_r()).unwrap());
-    assert_eq!(open(&enc_secret(1), &pre, &sealed), Err(InboxError::Open));
+    assert_eq!(
+        open(&enc_secret(1), &pre, None, &sealed),
+        Err(InboxError::Open)
+    );
 }
 
 #[test]
@@ -56,7 +63,7 @@ fn a_tampered_message_does_not_open() {
         bytes[i] = if bytes[i] == b'A' { b'B' } else { b'A' };
         let tampered = String::from_utf8(bytes).unwrap();
         assert_eq!(
-            open(&enc_secret(1), &joined(&log, 1), &tampered),
+            open(&enc_secret(1), &joined(&log, 1), None, &tampered),
             Err(InboxError::Open),
             "byte {i}"
         );
@@ -65,6 +72,7 @@ fn a_tampered_message_does_not_open() {
         open(
             &enc_secret(1),
             &joined(&log, 1),
+            None,
             &"A".repeat(MAX_SEALED_BYTES + 1)
         ),
         Err(InboxError::Open)
@@ -387,10 +395,8 @@ fn a_pre_join_read_verifies_only_for_its_address_and_signature() {
     assert_eq!(verify_pre_auth(&elsewhere), Err(InboxError::Signature));
     let mut moved = auth.clone();
     moved.address = pre_address(&mk(&dev(5)), &device_r()).unwrap();
-    assert!(matches!(
-        verify_pre_auth(&moved),
-        Err(InboxError::Malformed(_))
-    ));
+    // The address is signed, so a read cannot be moved to another address.
+    assert_eq!(verify_pre_auth(&moved), Err(InboxError::Signature));
     let mut other = auth.clone();
     other.method = "DELETE".into();
     assert_eq!(verify_pre_auth(&other), Err(InboxError::Signature));
@@ -468,4 +474,81 @@ fn payload_signing_bytes_are_wiped_when_dropped() {
     };
     let secret = secret.as_str().as_bytes();
     assert!(bytes.windows(secret.len()).any(|w| w == secret));
+}
+
+// 1632-N1: the device string's `r` is the secret the QR code carries. It enters the seal of
+// a pre-join message, so a sender that has only what the store has (the address, `sign`)
+// cannot make a message that opens, and it never goes to the store in a read.
+
+fn pre_of_d1() -> InboxAddress {
+    InboxAddress::Pre(pre_address(&mk(&dev(1)), &device_r()).unwrap())
+}
+
+#[test]
+fn a_ticket_sealed_without_r_does_not_open() {
+    let log = devices_log();
+    let payload = master_payload(&log, 1, 0);
+    let to = x25519_multikey_of(&enc_secret(1));
+    // Sealed with the device string's r: it opens with r and not without it.
+    let with_r = seal(
+        &to,
+        &pre_of_d1(),
+        Some(&device_r()),
+        &payload,
+        &mut TestRng::new("r"),
+    )
+    .unwrap();
+    assert_eq!(
+        open(&enc_secret(1), &pre_of_d1(), Some(&device_r()), &with_r),
+        Ok(payload.clone())
+    );
+    let other_r = bs58::encode([7u8; 16]).into_string();
+    assert_eq!(
+        open(&enc_secret(1), &pre_of_d1(), Some(&other_r), &with_r),
+        Err(InboxError::Open)
+    );
+    assert_eq!(
+        open(&enc_secret(1), &pre_of_d1(), None, &with_r),
+        Err(InboxError::Open)
+    );
+    // A sender without r cannot seal for a pre address at all, and a seal made with
+    // another r does not open with the device's.
+    assert!(seal(&to, &pre_of_d1(), None, &payload, &mut TestRng::new("r")).is_err());
+    let guessed = seal(
+        &to,
+        &pre_of_d1(),
+        Some(&other_r),
+        &payload,
+        &mut TestRng::new("r"),
+    )
+    .unwrap();
+    assert_eq!(
+        open(&enc_secret(1), &pre_of_d1(), Some(&device_r()), &guessed),
+        Err(InboxError::Open)
+    );
+}
+
+#[test]
+fn a_pre_join_read_does_not_carry_r() {
+    let auth = sign_pre_auth(
+        &device_r(),
+        &store_did(),
+        "GET",
+        "/v1/inbox/pre/x",
+        "n",
+        LINK_NOW,
+        &dev(4),
+    )
+    .unwrap();
+    let value = serde_json::to_value(&auth).unwrap();
+    assert!(value.get("r").is_none(), "{value}");
+    assert!(!value.to_string().contains(&device_r()));
+    assert_eq!(
+        auth.address,
+        pre_address(&mk(&dev(4)), &device_r()).unwrap()
+    );
+    // A header that still carries r is not a pre-join read.
+    let mut old = value.clone();
+    old["r"] = serde_json::json!(device_r());
+    assert!(serde_json::from_value::<PreInboxAuth>(old).is_err());
 }
