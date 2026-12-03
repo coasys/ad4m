@@ -106,7 +106,9 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   `author`/`timestamp` with no other properties. Migrating it to `model_query` is planned (spec
   item 1). Prefer `model_query` for reads.
 - `commit`: holds `commit_order` from its pending-queue check until the diff is sent or queued,
-  so a commit whose language call fails is queued ahead of every later one. The immediate-commit
+  so a commit whose language call fails is queued ahead of every later one. It sends directly
+  only a diff of at most `MAX_COMMIT_BYTES` (or one link, `split_off_commit_batch` returns `None`);
+  a larger diff is queued at once, and the queue splits it. The immediate-commit
   counter has its own short lock: `set_immediate_commits` never waits for a language call.
 - `pending_diffs_loop`: a failed `commit_pending_diffs` is logged at warn and retried after
   100 ms doubling to 30 s, reset on success (tests: `perspective_instance_pending_diffs_tests.rs`).
@@ -130,7 +132,9 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   error level by row id (its links stay local). The failure may have been transient, so the row
   is kept, but it is never sent again after its successors: that would reorder it behind newer diffs.
   The fallback sync (`ensure_public_links_are_shared`) skips every unsent addition, queued or
-  parked: the queue owns them. The commit loop
+  parked: the queue owns them. `fallback_sync_loop` runs no pass while a row is queued
+  (`has_queued_diffs`): a pass then would ask the language about every link sent so far while
+  the queue waits for the lock. The commit loop
   holds `share_links_mutex` from its first send of a batch until the clear or the park, so a
   fallback sync runs either before the batch is sent or after it is cleared or parked. The lock
   spans up to three `link_language.commit` calls, and a language commit has no timeout on this

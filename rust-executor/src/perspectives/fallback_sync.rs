@@ -332,6 +332,14 @@ impl PerspectiveInstance {
         }
     }
 
+    /// Whether the pending-diffs queue holds a row to send (a parked row does
+    /// not count). False when the queue cannot be read.
+    pub(crate) fn has_queued_diffs(&self) -> bool {
+        crate::db_backend::db_backend()
+            .pending_diff_ids(&self.uuid, 1)
+            .is_ok_and(|ids| !ids.is_empty())
+    }
+
     /// The additions of the queued and parked diffs: their links stay Shared in
     /// the store, but the queue owns them. A queued one would be sent twice, a
     /// parked one after its successors. None, after logging for `caller`, when

@@ -589,6 +589,47 @@ async fn a_slice_that_fails_once_is_sent_again_before_the_next_row() {
     assert_eq!(fake.committed(), expected);
 }
 
+/// A diff above the cap through `commit()`, with the queue empty, reaches the
+/// language only in commits of at most `MAX_COMMIT_BYTES` (a larger link
+/// alone), all its links in order, before a diff committed after it.
+#[tokio::test(start_paused = true)]
+async fn a_commit_above_the_cap_reaches_the_language_in_batches_within_it() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    let mut large = padded("large", "pad", MAX_COMMIT_BYTES * 12 / 5);
+    large.additions.insert(
+        1,
+        link("did:key:alice", &"x".repeat(MAX_COMMIT_BYTES * 3 / 2)),
+    );
+    assert!(serde_json::to_string(&large).unwrap().len() > MAX_COMMIT_BYTES);
+
+    perspective.commit(&large).await.unwrap();
+    perspective.commit(&add("after")).await.unwrap();
+    let task = start_loop(&perspective);
+    let drained = run_until(Duration::from_secs(60), || pending(&perspective) == 0).await;
+    task.abort();
+
+    assert!(drained.is_some(), "{} still pending", pending(&perspective));
+    let bytes = fake.bytes.lock().unwrap().clone();
+    let batches = fake.batches.lock().unwrap().clone();
+    assert!(batches.len() > 2, "split into commits: {:?}", batches);
+    for (size, links) in bytes.iter().zip(&batches) {
+        assert!(
+            *size <= MAX_COMMIT_BYTES || *links == 1,
+            "a commit of {} links has {} bytes",
+            links,
+            size
+        );
+    }
+    let expected: Vec<String> = large
+        .additions
+        .iter()
+        .map(|l| format!("+{}", l.data.target))
+        .chain(["+after".to_string()])
+        .collect();
+    assert_eq!(fake.committed(), expected);
+}
+
 /// A slice the language accepts is not taken for refused when the write that
 /// keeps the rest of its row fails: nothing is parked, and the row goes again
 /// before the next row.
@@ -1842,6 +1883,58 @@ async fn the_fallback_loop_never_pushes_from_an_old_languages_short_mirror() {
         *perspective.fallback_sync_interval.lock().await,
         Duration::from_secs(300)
     );
+}
+
+/// While the queue holds diffs, the fallback loop does not ask the language
+/// what the room lacks: the queue sends those links, and a pass would hold
+/// `share_links_mutex`, which each commit of the queue needs. The first pass
+/// after the queue is empty sends the link no diff holds.
+#[tokio::test(start_paused = true)]
+async fn the_fallback_loop_waits_until_the_queue_is_empty() {
+    let fake = Arc::new(FakeLanguage::default());
+    fake.down.store(true, Ordering::SeqCst);
+    let perspective = neighbourhood_perspective(&fake).await;
+    store_shared(&perspective, "queued");
+    store_shared(&perspective, "missing");
+    enqueue(&perspective, &add("queued"));
+    let renders = Arc::new(AtomicUsize::new(0));
+    let (f, r, rendered) = (fake.clone(), renders.clone(), fake.clone());
+    *perspective.link_language.write().await = Some(
+        Language::with_test_commit(
+            "fake-link-language".to_string(),
+            Arc::new(move |diff| f.commit(diff)),
+        )
+        // The remote holds what the language accepted so far.
+        .with_test_render(Arc::new(move || {
+            r.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(Perspective {
+                links: rendered
+                    .committed()
+                    .iter()
+                    .filter_map(|c| c.strip_prefix('+'))
+                    .map(|target| link("did:key:alice", target))
+                    .collect(),
+            }))
+        })),
+    );
+
+    let looping = perspective.clone();
+    let fallback = tokio::spawn(async move { looping.fallback_sync_loop().await });
+    tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+    assert_eq!(renders.load(Ordering::SeqCst), 0, "no pass while queued");
+
+    fake.down.store(false, Ordering::SeqCst);
+    let queue = start_loop(&perspective);
+    run_until(Duration::from_secs(120), || {
+        fake.committed().contains(&"+missing".to_string())
+    })
+    .await
+    .expect("the first pass after the queue drains sends the missing link");
+    perspective.is_teardown.store(true, Ordering::Release);
+    queue.await.unwrap();
+    fallback.await.unwrap();
+
+    assert_eq!(fake.committed(), vec!["+queued", "+missing"]);
 }
 
 /// A failed push after publish queues the shared links no queued or parked
