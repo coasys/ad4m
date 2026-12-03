@@ -31,9 +31,21 @@ import { MAX_PAGE_ITEMS, PAGE_BYTES } from "../src/routes.js";
 import { authenticateAgent, createTestAgent, startTestServer, type TestServerHandle } from "../tests/helpers.js";
 import type { BatchCommit } from "../src/types.js";
 
-const LINKS = Number(process.env.LINKS ?? 30_000);
+/** The positive integer in environment variable `name`, or `fallback` when it is unset; exits on anything else. */
+function positiveInteger(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const value = Number(raw);
+  if (raw.trim() === "" || !Number.isSafeInteger(value) || value < 1) {
+    console.error(`${name} must be a positive integer, got "${raw}"`);
+    process.exit(2);
+  }
+  return value;
+}
+
+const LINKS = positiveInteger("LINKS", 30_000);
 /** Links per commit. */
-const BATCH = Number(process.env.BATCH ?? 1);
+const BATCH = positiveInteger("BATCH", 1);
 /** Links per commit of a bulk send: the server bytes per link are also measured at this size. */
 const BULK_BATCH = 1000;
 /** Mean decrypted link size in the team room (DEFECTS PERF-48). */

@@ -90,12 +90,12 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   through `receive`; links a held entry gives later go through
   `retryHeld`. Opening a batch is async, so `receive` runs one entry at a
   time in arrival order (`inOrder`): a small push must not overtake a large
-  batch before it. It checks the cursor before and after the open and, in
-  one synchronous step, emits its links as the batch has them, removals
-  included (only the links whose hash `added`/`removed` names: `named`),
-  holds the entry if no key opens it and moves the cursor to it. The
-  cursor moves after the emit, so an emit that throws leaves the entry to
-  apply again.
+  batch before it. It checks the cursor, opens the batch, emits its links
+  as the batch has them, removals included (only the links whose hash
+  `added`/`removed` names: `named`), holds the entry if no key opens it and
+  moves the cursor to it. Only work in that queue moves the cursor, so
+  nothing moves it while a batch opens. The cursor moves after the emit,
+  so an emit that throws leaves the entry to apply again.
   The executor's store is idempotent, so a link that arrives twice changes
   nothing. If you add a new inbound source, route it through `receive`.
 - **An entry is applied once, in log order.** A `/sync` or WebSocket entry
@@ -112,11 +112,13 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   cursor, so a render cut off after its first entry resumes from `/sync`
   like any member with a cursor: no render state is stored and there is no
   retry backoff. Then `/sync?since=<cursor>` a page at a time. When the
-  room's head is below the cursor (the server lost entries: a data reset),
-  the pull drops the cursor and held entries and renders once again; a
-  second time fails the pull. One pull runs at a time (`Rerun`): a call
-  while one runs makes it run once more, so every caller waits for a pull
-  that started after its call. The pull keeps none of the links it emits
+  room's head is below the request's `since` (the server lost entries: a
+  data reset; a push that moved the cursor while the request was out is
+  no loss), the pull drops the cursor and held entries and renders once
+  again; a second time fails the pull. One pull runs at a time (`Rerun`):
+  a call while one runs makes it run once more, also when the run fails,
+  so every caller waits for a pull that started after its call and
+  settles from it. The pull keeps none of the links it emits
   and resolves to nothing (`sync()` returns an empty diff), so a room of
   any size never sits in memory or passes through one call. The host's
   `httpFetch` deadline is a fixed
@@ -132,10 +134,13 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   additions the room still holds and its removals the room still lacks
   (`POST /missing`). It emits a page's links, then releases its entries,
   with no `await` between them, so two runs at once emit an entry once and
-  an emit that throws leaves the entries held. When the
-  cursor is past an answer's sequence (an entry applied while `/missing`
-  answered may change a link the answer decides), it emits nothing and the
-  entries stay held for the next retry. An entry the log no longer has, or
+  an emit that throws leaves the entries held. When an answer's sequence
+  is below the cursor (an entry past it was applied while `/missing`
+  answered, and may change a link the answer decides), it emits nothing and
+  the entries stay held for the next retry. When the cursor was reset
+  since the run read the held entries (`store.resetGeneration()` changed),
+  it stops without emitting or releasing: a held entry is known by its
+  sequence only, and the new render may hold another entry there. An entry the log no longer has, or
   one no key will open, is released without links.
 - **A batch the key it names does not open costs that batch only.** Its
   ciphertext or payload is malformed, and a key version is fixed by its
@@ -146,12 +151,11 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   line.
 - **Commit: nothing is stored, nothing is echoed.** `sync.commit()` posts
   the diff and does NOT emit it back to the executor: the executor
-  committed those links and already holds them. When the server's answer
-  puts the commit at exactly cursor + 1 the cursor moves past it, so the
-  pull does not fetch our own links back; otherwise another agent's entry
-  is in between, and the pull brings our entry too (idempotent). A commit
-  that changed nothing on the server (a resend) gets `{}` and leaves the
-  cursor. A commit the server rate-limits (429) waits the `retryAfterSec`
+  committed those links and already holds them. It never moves the cursor:
+  the room's log is the order, and the pull or a push applies our entry
+  like any other, after the entries the server put before it (the pull may
+  apply those while the POST is out). Reading our own links back changes
+  nothing in the executor. A commit the server rate-limits (429) waits the `retryAfterSec`
   it asks for (at most 30 s, under the host's 60 s call deadline) and is
   sent once more: a rejection would make the executor's pending-diffs queue
   send the next diff and park this one as refused.

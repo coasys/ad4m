@@ -433,6 +433,43 @@ describe("sync: an entry no key opens yet is held, then read again", () => {
         assert.deepEqual(await executorView(), [await wireLinkHash(link)]);
     });
 
+    it("a data reset while /missing answers leaves the hold the new render made at the same sequence", async () => {
+        const { server, transport } = setup();
+        const [rk2, rk3] = [generateRoomKey(), generateRoomKey()];
+        const stale = makeLink({ source: "before-reset" });
+        cursorAt(server, 0);
+        await syncModule.receivePush(await server.commit({ additions: [makeLink({ source: "a" })] }, TEST_KEY));
+        await syncModule.receivePush(await server.commit({ additions: [stale] }, rk2, 2)); // held at 2
+        await syncModule.receivePush(await server.commit({ additions: [makeLink({ source: "c" })] }, TEST_KEY));
+        keyRing = new Map([[1, TEST_KEY], [2, rk2]]);
+
+        // While the retry's /missing is out, the server loses its data and
+        // gets two new entries; a pull renders the room again and holds the
+        // new entry 2, under a key version this member lacks.
+        let reset = false;
+        const fresh = makeLink({ source: "after-reset" });
+        transport.route(
+            (url, m) => m === "POST" && new URL(url).pathname.endsWith("/missing") && !reset,
+            async (_url, _m, body) => {
+                reset = true;
+                server.wipe();
+                await server.commit({ additions: [makeLink({ source: "x" })] }, TEST_KEY);
+                await server.commit({ additions: [stale, fresh] }, rk3, 3);
+                await syncModule.catchUp();
+                assert.deepEqual(store.heldEntries(), [{ sequence: 2, keyVersion: 3 }]);
+                const { hashes } = JSON.parse(body) as { hashes: string[] };
+                return jsonResponse({ missing: hashes.filter((h) => !server.live.has(h)), sequence: server.head().sequence });
+            },
+        );
+        emittedDiffs = [];
+
+        await syncModule.retryHeld();
+
+        assert.ok(reset);
+        assert.deepEqual(store.heldEntries(), [{ sequence: 2, keyVersion: 3 }], "the new hold waits for key version 3");
+        assert.deepEqual(emittedDiffs.flatMap((diff) => diff.additions), [makeLink({ source: "x" })], "only the new render's entry 1");
+    });
+
     it("an applied entry and a retried held entry hash each of their links once, with the native SHA-256", async (t) => {
         const { server } = setup();
         const rk2 = generateRoomKey();
@@ -537,7 +574,6 @@ describe("sync: commit", () => {
 
         assert.equal(transport.callsTo("/commit").length, 2);
         assert.equal(server.log.length, 1, "the resend is in the room's log");
-        assert.equal(store.cursorSequence(), 1);
     });
 
     it("a commit the server does not accept rejects and writes nothing: the executor's retry is its only send", async () => {
@@ -550,48 +586,47 @@ describe("sync: commit", () => {
         assert.deepEqual(store.getCursor(), { sequence: 0, revision: EMPTY_REVISION });
     });
 
-    it("an accepted commit stores no link, emits nothing, and moves the cursor when it is the next entry", async () => {
-        const { server, transport } = setup();
-        cursorAt(server, 0);
-
-        await syncModule.commit({ additions: [makeLink()], removals: [] });
-
-        assert.deepEqual(emittedDiffs, []);
-        assert.deepEqual(store.getCursor(), server.head());
-        assert.deepEqual(storage.listKeys(""), ["cursor"]);
-
-        await syncModule.catchUp();
-        assert.deepEqual(emittedDiffs, [], "the pull does not read our own entry back");
-        assert.deepEqual(
-            transport.callsTo("/sync").map((c) => new URL(c.url).searchParams.get("since")),
-            ["1"],
-        );
-    });
-
-    it("with another member's entry between, the cursor stays, and the pull brings both: our own links come back, harmlessly", async () => {
+    it("an accepted commit stores no link, emits nothing and leaves the cursor: the pull reads our own entry back, harmlessly", async () => {
         const { server } = setup();
         cursorAt(server, 0);
-        const theirs = makeLink({ source: "theirs" });
         const ours = makeLink({ source: "ours" });
-        await server.commit({ additions: [theirs] }, TEST_KEY);
 
         await syncModule.commit({ additions: [ours], removals: [] });
-        assert.equal(store.cursorSequence(), 0, "entry 1 is still to apply");
+
+        assert.deepEqual(emittedDiffs, []);
+        assert.deepEqual(storage.listKeys(""), ["cursor"]);
+        assert.equal(store.cursorSequence(), 0, "entry 1, ours, is still to apply");
 
         await syncModule.catchUp();
-        assert.equal(store.cursorSequence(), 2);
-        assert.deepEqual(await executorView(), await hashesOf([theirs, ours]));
+        assert.deepEqual(store.getCursor(), server.head());
+        assert.deepEqual(emittedDiffs, [{ additions: [ours], removals: [] }], "the executor already holds it: it changes nothing");
     });
 
-    it("a resend the server already holds names no sequence: the cursor stays", async () => {
-        const { server } = setup();
-        const link = makeLink();
+    it("a commit the server puts after entries the pull applied while the POST was out is applied too: the room's log is the order", async () => {
+        const { server, transport } = setup();
+        cursorAt(server, 0);
+        const link = makeLink({ source: "added-removed-added" });
+        // Another member adds the link at 1 and removes it at 2. This member
+        // adds it too; while its POST is out, the pull applies 1 and 2, and
+        // the server puts our commit at 3, which adds the link again.
         await server.commit({ additions: [link] }, TEST_KEY);
-        cursorAt(server, 1);
+        await server.commit({ removals: [link] }, TEST_KEY);
+        transport.route(
+            (url, m) => m === "POST" && new URL(url).pathname.endsWith("/commit"),
+            async (_url, _m, body) => {
+                await syncModule.catchUp();
+                const entry = server.append(JSON.parse(body));
+                return jsonResponse(entry ? { sequence: entry.sequence, revision: entry.revision } : {});
+            },
+        );
 
         await syncModule.commit({ additions: [link], removals: [] });
-        assert.deepEqual(store.getCursor(), { sequence: 1, revision: server.revisionAt(1) });
-        assert.equal(server.log.length, 1);
+        assert.equal(store.cursorSequence(), 2);
+        await syncModule.catchUp();
+
+        assert.deepEqual(store.getCursor(), server.head());
+        assert.deepEqual(roomView(server), [await wireLinkHash(link)]);
+        assert.deepEqual(await executorView(), roomView(server), "entry 3 restores the link entry 2 removed");
     });
 });
 
@@ -726,6 +761,56 @@ describe("sync: the pull", () => {
         assert.deepEqual(await executorView(), [await wireLinkHash(late)]);
     });
 
+    it("a pull asked for while one is out runs once more when the first fails, and both callers settle from that run", async () => {
+        const { server, transport } = setup();
+        cursorAt(server, 0);
+        const late = makeLink({ source: "late" });
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        let first = true;
+        transport.route(
+            (url) => new URL(url).pathname.endsWith("/sync") && first,
+            async () => {
+                first = false;
+                await gate;
+                return jsonResponse({ error: "down" }, 500);
+            },
+        );
+
+        const a = syncModule.catchUp();
+        await server.commit({ additions: [late] }, TEST_KEY);
+        const b = syncModule.catchUp();
+        release();
+        await Promise.all([a, b]);
+
+        assert.equal(transport.callsTo("/sync").length, 2, "the rerun the second caller asked for");
+        assert.deepEqual(await executorView(), [await wireLinkHash(late)]);
+    });
+
+    it("a /sync answer whose head is below the cursor a push moved meanwhile is not a data reset: the held entries stay", async () => {
+        const { server, transport } = setup();
+        const rk2 = generateRoomKey();
+        cursorAt(server, 0);
+        await syncModule.receivePush(await server.commit({ additions: [makeLink({ source: "held" })] }, rk2, 2));
+        const pushed = await server.commit({ additions: [makeLink({ source: "pushed" })] }, TEST_KEY);
+        // The server answers /sync?since=1 with its head before entry 2; entry 2's push is applied before that answer arrives.
+        let raced = false;
+        transport.route(
+            (url) => new URL(url).pathname.endsWith("/sync") && !raced,
+            async () => {
+                raced = true;
+                await syncModule.receivePush(pushed);
+                return jsonResponse({ entries: [], next: null, sequence: 1 });
+            },
+        );
+
+        await syncModule.catchUp();
+
+        assert.equal(transport.callsTo("/render").length, 0, "no render again");
+        assert.deepEqual(store.heldEntries(), [{ sequence: 1, keyVersion: 2 }]);
+        assert.deepEqual(store.getCursor(), server.head());
+    });
+
     it("a room whose head is below the cursor (the server lost entries) drops the cursor and the held entries, and renders again", async () => {
         const { server } = setup();
         for (const link of manyLinks(4, "old")) await server.commit({ additions: [link] }, TEST_KEY);
@@ -793,12 +878,16 @@ describe("sync: the pull", () => {
         });
         cursorAt(server, 0);
         transport.route(
-            (url) => new URL(url).pathname.endsWith("/sync") && token === "stale",
+            (url, _m, headers) => new URL(url).pathname.endsWith("/sync") && headers["Authorization"] === "Bearer stale",
             () => jsonResponse({ error: "session revoked" }, 401),
         );
 
         await syncModule.catchUp();
         assert.equal(invalidated, 1);
+        assert.deepEqual(
+            transport.callsTo("/sync").map((c) => c.headers["Authorization"]),
+            ["Bearer stale", "Bearer fresh"],
+        );
     });
 
     it("refuses a /sync answer without the expected fields instead of reading it as a page", async () => {

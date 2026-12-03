@@ -164,7 +164,7 @@ executor's language sandbox runs a full `deno_runtime` worker (not a bare
 | `src/api.ts` | Typed HTTP client for every server endpoint |
 | `src/auth.ts` | DID challenge-response flow + token expiry tracking/refresh |
 | `src/ws-client.ts` | WebSocket lifecycle: connect, typed message dispatch, send queue, exponential-backoff reconnect |
-| `src/sync.ts` | Commit (not echoed back) / the pull (a fresh member's render, then the log from the cursor) / `missing`; the single inbound path |
+| `src/sync.ts` | Commit (not emitted back: the pull reads it from the log like any entry) / the pull (a fresh member's render, then the log from the cursor) / `missing`; the single inbound path |
 | `src/telepresence.ts` | Online-agent roster + outbound signal/broadcast/status |
 | `src/encryption.ts` | Room keys sealed to DIDs (through the executor), key ring, commit batches (brotli, then AES-256-GCM) |
 | `src/room-keys.ts` | Room admin's rotation and any member's grants of the versions it holds |
@@ -199,8 +199,11 @@ entries the ring now opens again from the log, from the lowest held
 sequence, and emits only what each still decides: an addition the room
 still holds and a removal the room still lacks (`POST /missing`). The later
 entries were applied meanwhile, so a link added and then removed before the
-key arrived is never emitted. When an entry is applied while `/missing`
-answers, the held entries wait for the next retry. A batch the key it names does not open
+key arrived is never emitted. When an answer's sequence is below the cursor
+(an entry past it was applied while `/missing` answered), the held entries
+wait for the next retry. When the cursor was reset (a data reset) since the
+retry read the held entries, it stops without emitting or releasing any: the
+new render may hold another entry at the same sequence. A batch the key it names does not open
 (malformed ciphertext or payload) is logged and skipped, inbound or held: no
 key ever opens it, and it costs that one entry only.
 
@@ -214,8 +217,12 @@ key ever opens it, and it costs that one entry only.
   `/sync?since=<cursor>` a page at a time, which brings every change since
   (the server keeps the whole log). A render cut off part way is resumed by
   the next pull from `/sync`, like any member with a cursor: nothing else
-  is stored for it. A room whose head is below the cursor (the server lost
-  its data) gets the cursor dropped and one render again.
+  is stored for it. A room whose head is below the `since` of a `/sync`
+  (the server lost its data) gets the cursor dropped and one render again.
+- `commit()` posts the batch and leaves the cursor: the room's log is the
+  order, so the pull or a push applies our own entry after the entries the
+  server put before it, like any other. The executor already holds our
+  links, so reading them back changes nothing.
 - The language's storage is the cursor and the held entries, a few hundred
   bytes, whatever the room's size.
 - `render()` returns null (unknown) and `currentRevision()` the revision at

@@ -24,8 +24,9 @@
  * arrives twice (our own commit, read back from the log) changes nothing.
  *
  * Opening a batch is async (decompression), so inbound work runs one entry
- * at a time, in arrival order (`inOrder`): each entry opens its batch, then
- * checks the cursor and applies in one synchronous step.
+ * at a time, in arrival order (`inOrder`): each entry checks the cursor,
+ * opens its batch and applies. Only work in that queue moves the cursor, so
+ * nothing moves it while a batch opens.
  *
  * An entry no key this agent holds opens is held (its sequence and key
  * version) and the cursor moves past it. Once a key opens it, `retryHeld`
@@ -107,6 +108,8 @@ const nothing = (): PerspectiveDiff => ({ additions: [], removals: [] });
 /**
  * Single flight with a rerun: a call while a run is out joins it and makes it
  * run once more, so every caller waits for a run that started after its call.
+ * A run that fails while a rerun is asked for runs again, and the callers
+ * settle from that run.
  */
 class Rerun {
     private flight: Promise<void> | null = null;
@@ -122,7 +125,11 @@ class Rerun {
         const flight = (async () => {
             do {
                 this.again = false;
-                await this.run();
+                try {
+                    await this.run();
+                } catch (err) {
+                    if (!this.again) throw err;
+                }
             } while (this.again);
         })().finally(() => {
             if (this.flight === flight) this.flight = null;
@@ -237,17 +244,12 @@ function emit(diff: PerspectiveDiff): void {
  */
 function receive(entry: Entry, fromRender: boolean): Promise<void> {
     return inOrder(async () => {
-        const due = () => {
-            const at = store.cursorSequence();
-            return fromRender ? entry.sequence > at : entry.sequence === at + 1;
-        };
-        if (!due()) return;
+        const at = store.cursorSequence();
+        if (fromRender ? entry.sequence <= at : entry.sequence !== at + 1) return;
         const commit = isBatchCommit(entry) ? entry : null;
         if (!commit) console.error(`[server-link-language] skipping entry ${entry.sequence}: it is not a batch commit`);
         const opened = commit ? await openWireBatch(entry.sequence, commit.batch) : UNOPENABLE;
         const links = opened && opened !== UNOPENABLE ? await named(opened, commit!.added, commit!.removed) : null;
-        // Our own commit can move the cursor while the batch opens.
-        if (!due()) return;
         if (links) {
             emit({ additions: links.additions.map(([link]) => link), removals: links.removals.map(([link]) => link) });
         }
@@ -300,12 +302,14 @@ async function absentHashes(hashes: string[]): Promise<{ absent: Set<string>; se
  *
  * Call it whenever the key ring is loaded; a pull calls it every cycle. Two
  * runs at once are safe: an entry is released in the same step as its links
- * are emitted, so the other run skips it.
+ * are emitted, so the other run skips it. A run during which the cursor was
+ * reset (a data reset) stops without emitting or releasing anything.
  */
 export async function retryHeld(): Promise<void> {
     const { config } = deps();
     const ring = deps().getKeyRing();
     if (!ring) return;
+    const generation = store.resetGeneration();
     let pending = store.heldEntries().filter((h) => ring.has(h.keyVersion)).map((h) => h.sequence);
     while (pending.length > 0) {
         const since = pending[0] - 1;
@@ -334,9 +338,12 @@ export async function retryHeld(): Promise<void> {
         const { absent, sequences } = await absentHashes([...hashes]);
 
         // No await from here on: an entry is released in the same step as its
-        // links are emitted. A reset while this read ran released them all.
-        // An entry applied after an answer's sequence may have changed a link
-        // the answer decides: the entries stay held for the next retry.
+        // links are emitted. A reset since `pending` was read dropped every
+        // held entry, and a held entry at the same sequence now is another
+        // entry: nothing of this run applies. An entry applied after an
+        // answer's sequence may have changed a link the answer decides: the
+        // entries stay held for the next retry.
+        if (store.resetGeneration() !== generation) return;
         if (sequences.some((sequence) => sequence < store.cursorSequence())) return;
         const diff = nothing();
         const released = [...gone];
@@ -380,13 +387,11 @@ const MAX_RATE_LIMIT_WAIT_MS = 30_000;
  * executor batches bursts before they get here, up to about 1 MB of links
  * per commit.
  *
- * Nothing is written locally and nothing is emitted back: the executor
- * committed these links and already holds them. When the server put the
- * commit right after the cursor, the cursor moves to it, so the pull does
- * not read our own links back (otherwise another agent's entry is between,
- * and the pull brings our entry too, which the executor already holds). A
- * resend the server already holds changes nothing, and its answer names no
- * sequence.
+ * Nothing is written locally, nothing is emitted back and the cursor does not
+ * move: the room's log is the order. The pull (or a push) applies our entry
+ * like any other, after the entries the server put before it, which the pull
+ * may apply while the POST is out; the executor already holds our links, so
+ * reading them back changes nothing.
  */
 export async function commit(diff: PerspectiveDiff): Promise<void> {
     const { config } = deps();
@@ -401,7 +406,7 @@ export async function commit(diff: PerspectiveDiff): Promise<void> {
     if (!key) throw new Error("commit: no room key to encrypt with yet");
     const sealed = await sealBatch(diff, key, version);
     const post = () => withToken((token) => api.commitDiff(config, token, sealed));
-    const res = await post().catch(async (err) => {
+    await post().catch(async (err) => {
         // A rate limit is the server's, not this diff's: wait as it asks and
         // send once more. A rejection here would make the executor's queue
         // send the next diff and park this one as one the server refuses.
@@ -410,9 +415,6 @@ export async function commit(diff: PerspectiveDiff): Promise<void> {
         await new Promise((resolve) => setTimeout(resolve, waitMs));
         return post();
     });
-    if (res.sequence !== undefined && res.revision !== undefined && res.sequence === store.cursorSequence() + 1) {
-        store.setCursor({ sequence: res.sequence, revision: res.revision });
-    }
     emitSyncStateSafe("Synced");
 }
 
@@ -469,8 +471,10 @@ async function renderRoom(): Promise<void> {
 
 /**
  * The log after the cursor, a page at a time. False when the room's head is
- * below the cursor: the server lost entries this member applied (a data
- * reset), and no `/sync` from the cursor brings the room.
+ * below the `since` of the request: the server lost entries this member
+ * applied (a data reset), and no `/sync` from the cursor brings the room. A
+ * push may move the cursor past that head while the request is out; that is
+ * no loss.
  */
 async function tail(): Promise<boolean> {
     const { config } = deps();
@@ -478,7 +482,7 @@ async function tail(): Promise<boolean> {
     for (;;) {
         const from = since;
         const res = await withToken((token) => api.fetchSync(config, token, from));
-        if (res.sequence < store.cursorSequence()) return false;
+        if (res.sequence < from) return false;
         console.debug(
             `[server-link-language] pull: since=${from}, ${res.entries.length} entr(ies), head=${res.sequence}` +
             (res.next !== null ? `, next=${res.next}` : ""),

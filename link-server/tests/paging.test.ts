@@ -214,6 +214,57 @@ test("render pages only the entries that still add a live link, by sequence", as
   });
 });
 
+/**
+ * Counts the log rows (`diffs` rows with their ciphertext) every statement of
+ * `raw` reads while `fn` runs.
+ */
+async function logRowsRead(raw: TestServerHandle["built"]["db"]["raw"], fn: () => Promise<void>): Promise<number> {
+  const proto = Object.getPrototypeOf(raw.prepare("SELECT 1"));
+  const { get, iterate } = proto;
+  const readsLog = (stmt: { source: string }) => /ciphertext\s+FROM diffs/.test(stmt.source);
+  let rows = 0;
+  proto.get = function (this: { source: string }, ...args: unknown[]) {
+    const row = get.apply(this, args);
+    if (row !== undefined && readsLog(this)) rows++;
+    return row;
+  };
+  proto.iterate = function* (this: { source: string }, ...args: unknown[]) {
+    for (const row of iterate.apply(this, args)) {
+      if (readsLog(this)) rows++;
+      yield row;
+    }
+  };
+  try {
+    await fn();
+  } finally {
+    proto.get = get;
+    proto.iterate = iterate;
+  }
+  return rows;
+}
+
+test("render reads only the log rows of entries that still add a live link, not the removed history", async () => {
+  await withRoom(async ({ server, roomId, agent, token }) => {
+    // 2,000 entries whose links one later entry removes, then 3 live ones.
+    const dead = hashes(2000);
+    server.built.db.raw.transaction(() => {
+      for (const hash of dead) commit(server, roomId, agent.did, makeBatchCommit([hash]));
+      commit(server, roomId, agent.did, makeBatchCommit([], dead));
+    })();
+    const live = hashes(3);
+    for (const hash of live) commit(server, roomId, agent.did, makeBatchCommit([hash]));
+
+    let pages: RenderReply[] = [];
+    const rows = await logRowsRead(server.built.db.raw, async () => {
+      pages = await renderAll(server, roomId, token);
+    });
+
+    assert.deepEqual(pages.map((p) => p.entries.map((e) => [e.sequence, e.added])), [[[2002, [live[0]]], [2003, [live[1]]], [2004, [live[2]]]]]);
+    assert.equal(pages[0].next, null);
+    assert.equal(rows, live.length, "one log row per live entry");
+  });
+});
+
 test("a paged render stays a snapshot under concurrent writes, and the tail from upto completes it", async () => {
   await withRoom(async ({ server, roomId, agent, token }) => {
     const initial = Array.from({ length: 30 }, randomLinkHash);

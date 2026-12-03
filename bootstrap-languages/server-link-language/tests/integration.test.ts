@@ -344,7 +344,7 @@ describe("integration: commit + HTTP sync", () => {
     assert.equal(rendered.revision, await wireLinkHash(links[1]), "the room's revision is the XOR of its one link hash");
   });
 
-  it("our own commit moves the cursor when it is the next entry, so the pull does not read it back", async () => {
+  it("our own commit leaves the cursor: the pull reads it back like any entry", async () => {
     const server = await bootServer();
     const agent = RealAgent.create();
     const roomId = "own-commit-room";
@@ -353,11 +353,12 @@ describe("integration: commit + HTTP sync", () => {
     await syncModule.catchUp();
 
     await syncModule.commit({ additions: [linkOf(agent, "own")], removals: [] });
+    assert.equal(store.cursorSequence(), 0);
     await syncModule.catchUp();
 
-    assert.deepEqual(emittedDiffs, []);
+    assert.deepEqual(sourcesOf(emittedDiffs, "additions"), ["own"], "the executor holds it already: it changes nothing");
     assert.deepEqual(store.getCursor(), server.built.db.head(roomId));
-    assert.deepEqual(transport.gets.filter((g) => g.startsWith("/sync")), ["/sync?since=0", "/sync?since=1"]);
+    assert.deepEqual(transport.gets.filter((g) => g.startsWith("/sync")), ["/sync?since=0", "/sync?since=0"]);
   });
 });
 
@@ -445,7 +446,11 @@ describe("integration: a fresh member renders, a member with a cursor tails", ()
 
     const a = wireClient(server.url, roomId, agentA, aStorage);
     await syncModule.catchUp();
-    assert.deepEqual(sourcesOf(a.emittedDiffs, "additions"), ["test://from-b"]);
+    assert.deepEqual(
+      sourcesOf(a.emittedDiffs, "additions").sort(),
+      ["test://from-a", "test://from-b"],
+      "A's first pull renders the room: its own link comes back too, which the executor already holds",
+    );
   });
 
   it("a pushed entry right after the cursor is applied without an HTTP call", async () => {

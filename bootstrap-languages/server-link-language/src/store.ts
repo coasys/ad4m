@@ -46,11 +46,25 @@ export function setCursor(cursor: Cursor): void {
     getStorage().put(CURSOR_KEY, JSON.stringify({ sequence: cursor.sequence, revision: cursor.revision }));
 }
 
+/** How many times `resetCursor` ran in this module instance. */
+let resets = 0;
+
+/**
+ * Changes whenever `resetCursor` runs. A held entry is known by its sequence
+ * only, and a render after a reset can hold a different entry at the same
+ * sequence: work that read the held entries before an await compares this
+ * after it.
+ */
+export function resetGeneration(): number {
+    return resets;
+}
+
 /** Drops the cursor and every held entry: the next pull renders the room. */
 export function resetCursor(): void {
     const storage = getStorage();
     for (const key of storage.listKeys(HELD_PREFIX)) storage.delete(key);
     storage.delete(CURSOR_KEY);
+    resets++;
 }
 
 /** Keeps entry `sequence` until key `keyVersion` opens it. */

@@ -72,6 +72,8 @@ CREATE TABLE IF NOT EXISTS server_identity (
   private_key TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_diffs_room_seq ON diffs(room_id, sequence);
+-- The live links by the entry that added them: /render reads only the entries a live link names.
+CREATE INDEX IF NOT EXISTS idx_links_room_seq ON links(room_id, sequence);
 CREATE INDEX IF NOT EXISTS idx_acl_room ON acl(room_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_room_did ON sessions(room_id, did);
 -- Append-only record of ACL changes: who admitted or removed whom, and through which path.
@@ -120,6 +122,10 @@ interface DiffRow {
   removed: string;
   ciphertext: string;
 }
+
+/** The diffs columns of a `DiffRow`. */
+const DIFF_COLUMNS = `sequence, lower(hex(revision)) AS revision, key_version, nonce,
+  lower(hex(added)) AS added, lower(hex(removed)) AS removed, ciphertext`;
 
 /** The room's last sequence (0 for none) and its revision then. */
 export interface RoomHead {
@@ -233,6 +239,10 @@ export class LinkServerDB {
       ),
       removeLink: this.raw.prepare("DELETE FROM links WHERE room_id = ? AND hash = ?"),
       linkSequence: this.raw.prepare("SELECT sequence FROM links WHERE room_id = ? AND hash = unhex(?)").pluck(),
+      liveSequences: this.raw.prepare(
+        `SELECT DISTINCT sequence FROM links WHERE room_id = ? AND sequence > ? AND sequence <= ?
+         ORDER BY sequence ASC`
+      ).pluck(),
 
       head: this.raw.prepare(
         "SELECT sequence, revision FROM diffs WHERE room_id = ? ORDER BY sequence DESC LIMIT 1"
@@ -243,10 +253,9 @@ export class LinkServerDB {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ),
       diffsBetween: this.raw.prepare(
-        `SELECT sequence, lower(hex(revision)) AS revision, key_version, nonce,
-                lower(hex(added)) AS added, lower(hex(removed)) AS removed, ciphertext FROM diffs
-         WHERE room_id = ? AND sequence > ? AND sequence <= ? ORDER BY sequence ASC`
+        `SELECT ${DIFF_COLUMNS} FROM diffs WHERE room_id = ? AND sequence > ? AND sequence <= ? ORDER BY sequence ASC`
       ),
+      diffAt: this.raw.prepare(`SELECT ${DIFF_COLUMNS} FROM diffs WHERE room_id = ? AND sequence = ?`),
 
       createSession: this.raw.prepare(
         "INSERT OR REPLACE INTO sessions (token, room_id, did, expires_at) VALUES (?, ?, ?, ?)"
@@ -426,16 +435,14 @@ export class LinkServerDB {
    * The entries in `(after, upto]` that still add a live link, in sequence
    * order, read lazily, each naming in `added` only its hashes still live and
    * nothing in `removed`. A link is live from the entry that added it until
-   * one removes it, and the live set names that entry, so an entry whose
-   * links were all removed is skipped.
+   * one removes it, and the live set names that entry, so only the entries
+   * the live set names are read: an entry whose links were all removed costs
+   * nothing, however long the removed history.
    */
   *liveEntries(roomId: string, after: number, upto: number): IterableIterator<LogEntry> {
-    for (const row of this.stmts.diffsBetween.iterate(roomId, after, upto) as IterableIterator<DiffRow>) {
-      const live: string[] = [];
-      for (const hash of unpackHashes(row.added)) {
-        if (this.stmts.linkSequence.get(roomId, hash) === row.sequence) live.push(hash);
-      }
-      if (live.length === 0) continue;
+    for (const sequence of this.stmts.liveSequences.iterate(roomId, after, upto) as IterableIterator<number>) {
+      const row = this.stmts.diffAt.get(roomId, sequence) as DiffRow;
+      const live = unpackHashes(row.added).filter((hash) => this.stmts.linkSequence.get(roomId, hash) === sequence);
       yield toEntry(row, live, []);
     }
   }

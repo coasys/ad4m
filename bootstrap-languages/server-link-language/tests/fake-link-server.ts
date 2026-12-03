@@ -22,25 +22,26 @@ export class MockStorage implements StorageAdapter {
 }
 
 type Handler = (url: string, method: string, body: string) => TransportResponse | Promise<TransportResponse>;
+type RouteTest = (url: string, method: string, headers: Record<string, string>) => boolean;
 
 export class MockTransport implements Transport {
-    calls: Array<{ url: string; method: string; body: string }> = [];
-    private routes: Array<{ test: (url: string, method: string) => boolean; handle: Handler }> = [];
+    calls: Array<{ url: string; method: string; headers: Record<string, string>; body: string }> = [];
+    private routes: Array<{ test: RouteTest; handle: Handler }> = [];
 
     /** Adds a route. A route added later wins over an earlier one for the same request. */
-    route(test: (url: string, method: string) => boolean, handle: Handler): void {
+    route(test: RouteTest, handle: Handler): void {
         this.routes.unshift({ test, handle });
     }
 
-    async fetch(url: string, method: string, _headers: Record<string, string>, body: string): Promise<TransportResponse> {
-        this.calls.push({ url, method, body });
-        const route = this.routes.find((r) => r.test(url, method));
+    async fetch(url: string, method: string, headers: Record<string, string>, body: string): Promise<TransportResponse> {
+        this.calls.push({ url, method, headers, body });
+        const route = this.routes.find((r) => r.test(url, method, headers));
         if (!route) throw new Error(`MockTransport: no route for ${method} ${url}`);
         return route.handle(url, method, body);
     }
 
     /** The calls to `path` (e.g. "/render"), in order. */
-    callsTo(path: string): Array<{ url: string; method: string; body: string }> {
+    callsTo(path: string): MockTransport["calls"] {
         return this.calls.filter((c) => new URL(c.url).pathname.endsWith(path));
     }
 }
