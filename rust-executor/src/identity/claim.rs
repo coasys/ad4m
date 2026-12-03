@@ -88,7 +88,7 @@ impl ClaimService<'_> {
         let claim = link::make_claim(
             &offer.scid,
             &offer.offer_id,
-            secret,
+            *secret,
             &signer,
             enc,
             // An executor never keeps the master key: `canKeepMaster` is false.
@@ -117,7 +117,7 @@ impl ClaimService<'_> {
             .map_err(backend_error)?;
         Ok(ClaimOfferResult {
             did: offer_did,
-            match_code: link::match_code(&offer.scid, &offer.offer_id, signer.key().as_str()),
+            match_code: link::match_code(&offer.scid, &offer.offer_id, signer.key().as_str(), None),
             offer_id: offer.offer_id,
             kind: convert(&receipt.kind).map_err(|e| WsRpcError::internal(e.to_string()))?,
             expires: receipt.expires,

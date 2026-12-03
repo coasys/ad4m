@@ -366,7 +366,7 @@ impl ExecutorRpc for TestExecutor {
                 let claim = link::make_claim(
                     &offer.scid,
                     &offer.offer_id,
-                    s,
+                    *s,
                     &self.device,
                     self.device_enc(),
                     false,
@@ -391,7 +391,7 @@ impl ExecutorRpc for TestExecutor {
                 Ok(json!({
                     "did": did_of(&offer.scid),
                     "offerId": offer.offer_id,
-                    "matchCode": link::match_code(&offer.scid, &offer.offer_id, &self.device_key()),
+                    "matchCode": link::match_code(&offer.scid, &offer.offer_id, &self.device_key(), None),
                     "kind": body["kind"],
                     "expires": body["expires"],
                 }))
