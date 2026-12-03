@@ -81,9 +81,13 @@ if (typeof globalThis.LANGUAGE_CONTROLLER === "object" && globalThis.LANGUAGE_CO
     // A temporary file beside the target, then a rename: a reader, or the
     // file after a crash, has the old content or the new, never a part. The
     // temporary name is new for every write, so executors that share a
-    // directory never write into each other's temporary file.
+    // directory never write into each other's temporary file. It is short
+    // and does not contain the target's name, so a target name near the
+    // file system's limit (255 bytes on ext4) still gets a temporary file;
+    // it is in the target's directory, so the rename stays on one file system.
     globalThis.LANGUAGE_CONTROLLER.writeStorageFile = function(path, content) {
-        var temp = path + "." + crypto.randomUUID() + ".tmp";
+        var dirEnd = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1;
+        var temp = path.slice(0, dirEnd) + ".tmp-" + crypto.randomUUID();
         try {
             Deno.writeTextFileSync(temp, content);
             Deno.renameSync(temp, path);

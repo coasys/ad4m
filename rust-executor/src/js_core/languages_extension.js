@@ -33,9 +33,21 @@ import {
             return language_settings();
         },
         // The language's key-value store (language_kv.rs): one SQLite file per language.
-        storageGet: (key) => language_kv_get(key),
-        storagePut: (key, value) => language_kv_put(key, value),
-        storageDelete: (key) => language_kv_delete(key),
-        storageListKeys: (prefix) => language_kv_list(prefix),
+        storageGet: (key) => language_kv_get(wellFormed("storageGet", "key", key)),
+        storagePut: (key, value) => language_kv_put(
+            wellFormed("storagePut", "key", key),
+            wellFormed("storagePut", "value", value),
+        ),
+        storageDelete: (key) => language_kv_delete(wellFormed("storageDelete", "key", key)),
+        storageListKeys: (prefix) => language_kv_list(wellFormed("storageListKeys", "prefix", prefix)),
     };
+
+    // The ops take UTF-8: the conversion turns a lone surrogate into U+FFFD, so two
+    // different strings would become one key or one value. Refuse them instead.
+    function wellFormed(method, name, s) {
+        if (typeof s === "string" && !s.isWellFormed()) {
+            throw new TypeError(`${method}: the ${name} is not well-formed UTF-16 (it has a lone surrogate)`);
+        }
+        return s;
+    }
   })(globalThis);

@@ -12,8 +12,9 @@ standalone, Docker and test setups.
 (`dist/languages/<address>/bundle.js`), and a store for the language-language
 in shared mode (`dist/language-language-store/`: the other bootstrap languages'
 `meta-<address>.json` and `bundle-<address>.js`, and `address.txt`). The Docker
-entrypoint copies it into the language-language's storage directory and sets
-`storagePath` to it.
+entrypoint copies it into the `storagePath` of the language-language's
+`settings.json`. When no `storagePath` is set, it uses `store/` in the
+language-language's storage directory and adds `storagePath` to the settings.
 
 `pnpm test` runs the unit tests in `tests/` on Node (22.15 or later). `tests/ad4m-host.mjs`
 stands in for `ad4m:host` with an in-memory store.

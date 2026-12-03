@@ -181,7 +181,8 @@ installed before any language is loaded.
 | `storageListKeys(prefix)` | SYNC | `(string) => string[]` | Every key that starts with `prefix`, in key order. |
 
 The store belongs to the language the runtime runs: no other language
-sees its keys. See "Storage KV" below.
+sees its keys. Each method throws on a key, value or prefix that is not
+well-formed UTF-16. See "Storage KV" below.
 
 #### Event dispatch (Spec section 7.5)
 
@@ -293,6 +294,9 @@ runtime installs. The contract:
 - `storageGet` returns `null` (not `undefined`) for a missing key.
 - `storageListKeys(prefix)` returns every key with the prefix, in key
   order, in one array (no paging).
+- Keys, values and prefixes are well-formed UTF-16. A string with a lone
+  surrogate throws a `TypeError` and changes nothing: converted to
+  UTF-8 it would become U+FFFD, and two different strings would be one.
 
 The Deno executor keeps each language's store in one SQLite file,
 `<languageStorageDirectory>/language-kv.sqlite`

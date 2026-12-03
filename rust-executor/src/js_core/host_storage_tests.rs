@@ -1,6 +1,6 @@
 //! The key-value store of `ad4m:host` (`storageGet`, `storagePut`, `storageDelete`,
 //! `storageListKeys`), run inside real language isolates on their language's SQLite file
-//! (`language_kv.rs`).
+//! (`language_kv.rs`), and `writeStorageFile` of the storage file extension.
 //!
 //! Each language runs on its own thread with its own isolate, as in the executor
 //! (`LanguageRuntimeHandle::spawn`), so `in_language` starts one for each step. A second
@@ -266,4 +266,86 @@ fn a_store_that_cannot_open_throws_on_every_call() {
         out.starts_with("threw: ") && out.contains("Cannot open the language's storage"),
         "{out}"
     );
+}
+
+/// A lone surrogate would turn into U+FFFD on the way to SQLite, so a lone surrogate and
+/// U+FFFD would be one key. Every storage call refuses a string that is not well-formed
+/// UTF-16, and the refused calls change nothing.
+#[test]
+fn a_lone_surrogate_in_a_key_or_value_throws() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = in_language(
+        dir.path(),
+        "QmKvLoneSurrogate",
+        r#"(() => {
+            const tried = (f) => { try { f(); return "returned"; } catch (e) { return e.name + ": " + e.message; } };
+            const replacement = String.fromCharCode(0xFFFD);
+            kv.put(replacement, "replacement char");
+            kv.put("pair" + String.fromCodePoint(0x1F600), "a surrogate pair is well-formed");
+            return JSON.stringify([
+                tried(() => kv.put("\uD800", "lone high")),
+                tried(() => kv.put("k", "lone low \uDC00")),
+                tried(() => kv.get("\uD800")),
+                tried(() => kv.del("\uD800")),
+                tried(() => kv.list("\uDBFF")),
+                kv.get(replacement),
+                kv.get("k"),
+                kv.list("").length,
+            ]);
+        })()"#,
+    )
+    .unwrap();
+    let seen: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+    for (i, call) in [
+        "storagePut: the key",
+        "storagePut: the value",
+        "storageGet: the key",
+        "storageDelete: the key",
+        "storageListKeys: the prefix",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(
+            seen[i],
+            format!("TypeError: {call} is not well-formed UTF-16 (it has a lone surrogate)"),
+            "{seen:?}"
+        );
+    }
+    assert_eq!(
+        seen[5], "replacement char",
+        "the refused put left U+FFFD alone"
+    );
+    assert!(seen[6].is_null(), "the refused put stored nothing");
+    assert_eq!(seen[7], 2);
+}
+
+/// `writeStorageFile` writes a temporary file in the target's directory and renames it. The
+/// temporary name does not grow with the target's name, so a target name of 250 bytes (ext4
+/// allows 255) is written, and no temporary file stays behind.
+#[test]
+fn write_storage_file_replaces_a_file_with_a_long_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = "f".repeat(250);
+    let target = dir.path().join(&name);
+    let target_js = serde_json::to_string(&target.to_string_lossy()).unwrap();
+    let out = in_language(
+        dir.path(),
+        "QmWriteStorageFile",
+        &format!(
+            r#"(() => {{
+                LANGUAGE_CONTROLLER.writeStorageFile({target_js}, "first");
+                LANGUAGE_CONTROLLER.writeStorageFile({target_js}, "second");
+                return LANGUAGE_CONTROLLER.readStorageFile({target_js});
+            }})()"#
+        ),
+    )
+    .expect("the writes ran");
+    assert_eq!(out, "second");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "second");
+    let names: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec![name], "no temporary file is left");
 }

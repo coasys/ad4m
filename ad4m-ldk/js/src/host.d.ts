@@ -67,7 +67,8 @@ declare module "ad4m:host" {
     // Always available; every runtime implements this. One store per
     // language. A put or delete is durable when it returns and throws
     // when it fails. storageListKeys returns every key with the prefix,
-    // in key order.
+    // in key order. A key, value or prefix that is not well-formed UTF-16
+    // (a lone surrogate) throws a TypeError.
     export function storageGet(key: string): string | null;
     export function storagePut(key: string, value: string): void;
     export function storageDelete(key: string): void;

@@ -677,8 +677,9 @@ users at once.
 
 Per-Language scoped key/value persistence. Each Language has its own
 store, so two Languages cannot read each other's values even if they
-pick the same key. Values are arbitrary strings — Languages serialize
-structured data themselves.
+pick the same key. Values are arbitrary well-formed strings — Languages
+serialize structured data themselves. A key, value or prefix with a
+lone surrogate (not well-formed UTF-16) throws.
 
 | Import | Parameters | Returns |
 |---|---|---|

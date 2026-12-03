@@ -51,15 +51,32 @@ fi
 # bootstrap-languages/local/language-language.js), pointed at a directory in
 # its own storage directory. Every boot copies the bootstrap entries in again
 # (so applyTemplateAndPublish finds them) and keeps the languages published at
-# runtime, which live in the same directory.
+# runtime, which live in the same directory. A `storagePath` the operator set
+# in settings.json stays, and gets the entries; other settings stay too.
 LL_SEED=/opt/ad4m/language-language-store
 if [ -f "${LL_SEED}/address.txt" ]; then
     LL_ADDR=$(cat "${LL_SEED}/address.txt")
-    LL_STORE="/data/ad4m/languages/${LL_ADDR}/store"
+    LL_DIR="/data/ad4m/languages/${LL_ADDR}"
+    LL_SETTINGS="${LL_DIR}/settings.json"
+    LL_STORE="${LL_DIR}/store"
+    mkdir -p "${LL_DIR}"
+    if [ -f "${LL_SETTINGS}" ]; then
+        if ! configured=$(jq -r '.storagePath | strings | select(. != "")' "${LL_SETTINGS}"); then
+            echo "ERROR: ${LL_SETTINGS} is not a JSON object; fix or remove it" >&2
+            exit 1
+        fi
+        if [ -n "${configured}" ]; then
+            LL_STORE="${configured}"
+        else
+            jq --arg p "${LL_STORE}" '.storagePath = $p' "${LL_SETTINGS}" > "${LL_SETTINGS}.tmp"
+            mv "${LL_SETTINGS}.tmp" "${LL_SETTINGS}"
+        fi
+    else
+        jq -n --arg p "${LL_STORE}" '{storagePath: $p}' > "${LL_SETTINGS}"
+    fi
     mkdir -p "${LL_STORE}"
     cp "${LL_SEED}"/meta-*.json "${LL_SEED}"/bundle-*.js "${LL_STORE}/"
-    printf '{"storagePath":"%s"}' "${LL_STORE}" > "/data/ad4m/languages/${LL_ADDR}/settings.json"
-    echo "Seeded the language-language store for ${LL_ADDR}"
+    echo "Seeded the language-language store ${LL_STORE} for ${LL_ADDR}"
 fi
 
 # ── Build executor args ─────────────────────────────────────────────────────
