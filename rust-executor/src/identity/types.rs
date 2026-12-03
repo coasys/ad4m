@@ -517,14 +517,14 @@ pub enum InboxAddress {
     },
 }
 
-/// The bound offer a pre-join write is for.
+/// The bound offer a pre-join write is for. It carries no `r`: `r` is the secret the device
+/// string shares with the holder that scanned it, and never reaches the store.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InboxBind {
     pub scid: String,
     pub offer_id: String,
     pub sign: String,
-    pub r: String,
 }
 
 /// `identity.inboxPut` params: a sealed message and the master-signed request of the write
@@ -624,6 +624,10 @@ pub struct SealedRecord {
 pub struct RecoveryAttestation {
     /// The master key's id (`"m0"`).
     pub key_id: String,
+    /// The master's counter for its attestations: a reader refuses a lower one than it has
+    /// seen.
+    #[ts(type = "number")]
+    pub n: u64,
     /// base58btc (`z…`).
     pub sig: String,
 }
@@ -649,10 +653,11 @@ pub struct RecordPutParams {
 }
 
 /// The store's word that it accepted a record write: its head key (`store`, a did:key) over
-/// `{scid, version, envelope, seq, time, store}` (domain `coasys:record-receipt`). `envelope` is
-/// the sha2-256 multihash of the signed envelope (with `sig`), `seq` the log's head the write was
-/// checked against and `time` the store's clock then: a reader checks the record's writer at
-/// `seq`, and refuses one revoked with `since` at or before `time`
+/// `{scid, version, envelope, seq, kelHash, time, store}` (domain `coasys:record-receipt`).
+/// `envelope` is the sha2-256 multihash of the signed envelope (with `sig`), `seq` and
+/// `kelHash` the log's head the write was checked against and `time` the store's clock then: a
+/// reader checks that its log holds `kelHash` at `seq`, checks the record's writer there, and
+/// refuses one revoked with `since` at or before `time`
 /// (`ad4m_identity_core::record::open_record`). The executor passes it unchanged.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -664,6 +669,8 @@ pub struct RecordReceipt {
     pub envelope: String,
     #[ts(type = "number")]
     pub seq: u64,
+    /// sha2-256 multihash of the log's event at `seq`, base58btc.
+    pub kel_hash: String,
     /// The store's clock when it accepted the write, in seconds: a reader refuses a writer
     /// revoked with a `since` at or before it.
     #[ts(type = "number")]
@@ -682,13 +689,53 @@ pub struct StoredRecord {
     pub receipt: RecordReceipt,
 }
 
-/// `identity.recordPut`: the version written and the store's receipt for it.
+/// `identity.recordPut`: the version written, the signature of the stored envelope and the
+/// store's receipt for it. With `sig` the writer of an envelope the executor signed has the
+/// stored envelope, so it can check the receipt against it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordStored {
     #[ts(type = "number")]
     pub version: u64,
+    /// The signed envelope's `sig`: the device key's for an envelope sent with none, else
+    /// the one sent.
+    pub sig: String,
     pub receipt: RecordReceipt,
+}
+
+/// `identity.signHolderFact` params: the index of the master key this device keeps (without it
+/// the device keeps none), and the fact's counter.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SignHolderFactParams {
+    #[serde(default)]
+    #[ts(optional)]
+    pub master_index: Option<u32>,
+    /// Higher than the `n` of every earlier fact of this device: a reader refuses a lower one
+    /// than it has seen. The caller, which reads the record, picks it.
+    #[ts(type = "number")]
+    pub n: u64,
+}
+
+/// `identity.signHolderFact`: this device's word on whether it keeps the master key, for its
+/// entry of the private record (`ad4m_identity_core::record::HolderFact`, domain
+/// `coasys:holder-fact`). Signed for the custody channel only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct HolderFact {
+    pub scid: String,
+    /// This device's key id in the log (`d3`).
+    pub key_id: String,
+    pub holds_master: bool,
+    /// The index of the master key kept; absent when `holdsMaster` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub master_index: Option<u32>,
+    /// The counter of this device's facts, as the caller passed it.
+    #[ts(type = "number")]
+    pub n: u64,
+    /// The device key's signature, base58btc (`z…`).
+    pub sig: String,
 }
 
 /// `identity.unwrapRecordKey` params: this executor's entry of a record's `wrapped`.

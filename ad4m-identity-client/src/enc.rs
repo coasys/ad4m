@@ -79,7 +79,8 @@ impl EncKey for SoftEncKey {
         address: &InboxAddress,
         sealed: &str,
     ) -> Result<InboxPayload, EncOpenError<InboxError>> {
-        ad4m_identity_core::inbox::open(&self.secret, address, sealed).map_err(EncOpenError::Sealed)
+        ad4m_identity_core::inbox::open(&self.secret, address, None, sealed)
+            .map_err(EncOpenError::Sealed)
     }
 
     fn unwrap_record_key(
@@ -483,7 +484,7 @@ mod tests {
             kel_hash: chain.hash_at(seq).unwrap().clone(),
         };
         let payload = sign_payload(to.key(), body, NOW, by, signer).unwrap();
-        let sealed = seal(enc, &address, &payload, &mut rand_core::OsRng).unwrap();
+        let sealed = seal(enc, &address, None, &payload, &mut rand_core::OsRng).unwrap();
         SealedInboxMessage {
             id: id.into(),
             sealed,

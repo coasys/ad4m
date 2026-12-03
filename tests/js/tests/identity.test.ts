@@ -1024,6 +1024,8 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
         const opened = await holder.send({ cmd: "record", did });
         expect(opened.version).to.equal(2);
         expect(opened.record.devices.d2).to.include({ name: "Desk", kind: "desktop-app", holdsMaster: false });
+        // The desktop has not written its own word on the master key yet.
+        expect(opened.record.devices.d2).to.not.have.property("holderFact");
         // `deviceEnc` still names the wallet's key; the log lists the custody service's key for
         // d2, which the next tests' seal to it shows.
         expect(joined.deviceEnc).to.equal(status.deviceEnc);
@@ -1102,7 +1104,29 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
             const opened = await reader.send({ cmd: "record", did });
             expect(opened.version).to.equal(sent.record + 1);
             expect(opened.record.devices.d2).to.include({ name: "Desk", holdsMaster: true });
+            // The desktop's own device key says so too (`identity.signHolderFact`).
+            expect(opened.record.devices.d2.holderFact).to.include({ keyId: "d2", holdsMaster: true, masterIndex: 0 });
         }
+    });
+
+    it("signs a device's holder fact about its own key of the identity, for the custody service only", async () => {
+        const scid = did.split(":").pop();
+        // Neither the admin credential (an app's window may hold it) nor a caller without a
+        // credential speaks for whether this device holds the master key.
+        expect(await refused(desk.client.identity.signHolderFact(0))).to.contain("no-custody-channel");
+        const stranger = new Ad4mClient(baseUrl(desk.ports[0]));
+        expect(await refused(stranger.identity.signHolderFact(0))).to.match(/Admin credential required|403/);
+        // The plain holder is not the custody service, so d1's entry carries no fact.
+        expect((await holder.send({ cmd: "record", did })).record.devices.d1).to.not.have.property("holderFact");
+
+        const service = new Ad4mClient(baseUrl(desk.ports[0]), CUSTODY);
+        const kept = await service.identity.signHolderFact(0);
+        expect(kept).to.include({ scid, keyId: "d2", holdsMaster: true, masterIndex: 0 });
+        expect(kept.sig).to.match(/^z/);
+        const none = await service.identity.signHolderFact();
+        expect(none).to.include({ scid, keyId: "d2", holdsMaster: false });
+        expect(none).to.not.have.property("masterIndex");
+        expect(none.sig).to.not.equal(kept.sig);
     });
 
     it("answers the desktop's request for the master key from the holder", async () => {

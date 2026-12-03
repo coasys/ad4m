@@ -2167,6 +2167,8 @@ pub(crate) mod tests {
         pub inbox_afters: StdMutex<Vec<u64>>,
         /// The claims made, with their offer id.
         pub claims: StdMutex<Vec<(String, Claim)>>,
+        /// The state an offer reads as, by offer id, instead of `claimed`.
+        pub offer_states: StdMutex<HashMap<String, String>>,
         /// The private record it holds, with the receipt it signed for it.
         pub record: StdMutex<Option<StoredRecord>>,
         /// The signed requests of the record and request-box calls, by call name.
@@ -2203,6 +2205,7 @@ pub(crate) mod tests {
                 inbox_page_limit: StdMutex::new(None),
                 inbox_afters: StdMutex::new(vec![]),
                 claims: StdMutex::new(vec![]),
+                offer_states: StdMutex::new(HashMap::new()),
                 record: StdMutex::new(None),
                 requests: StdMutex::new(vec![]),
                 page_limit: StdMutex::new(None),
@@ -2417,14 +2420,29 @@ pub(crate) mod tests {
                 expires: u64::MAX / 2,
             })
         }
+        /// A claimed offer reads `claimed` unless `offer_states` names another state; any
+        /// other offer is not found.
         async fn offer_state(
             &self,
             _: &str,
-            _: &str,
+            offer_id: &str,
             _: &str,
             _: u8,
         ) -> Result<OfferProgress, IdentityError> {
-            unimplemented_call("offer_state")
+            if !self
+                .claims
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(id, _)| id == offer_id)
+            {
+                return Err(IdentityError::NotFound);
+            }
+            let state = self.offer_states.lock().unwrap().get(offer_id).cloned();
+            Ok(OfferProgress {
+                state: state.unwrap_or_else(|| "claimed".into()),
+                seq: None,
+            })
         }
         async fn inbox_put(
             &self,
@@ -2506,7 +2524,7 @@ pub(crate) mod tests {
             let receipt = ad4m_identity_core::record::sign_receipt(
                 chain.id(),
                 &sealed,
-                chain.head().seq,
+                &chain.head(),
                 chrono::Utc::now().timestamp() as u64,
                 &self.key.0,
             )

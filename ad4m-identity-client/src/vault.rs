@@ -6,9 +6,11 @@
 //! Implementations: `DesktopVault` (the desktop shell), `PhoneVault` and `WebVault` (neither
 //! written yet), and [`MemoryVault`] for tests (feature `test-vault`, never in a release build).
 
+use ad4m_hash_chain::Head;
 use ad4m_identity_core::build::Signer;
 use ad4m_identity_core::inbox::{seal, sign_payload, InboxAddress, InboxBody, InboxError};
 use ad4m_identity_core::link::SignedBy;
+use ad4m_identity_core::record::Seen;
 use ad4m_identity_core::{Event, KeyId, Multikey};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -283,19 +285,44 @@ pub trait Vault: Send + Sync {
     /// The push is done (the store took it) or no longer wanted: the vault forgets it (no error
     /// when it holds none).
     fn push_done(&self, push: &PendingPush) -> Result<(), VaultError>;
-    /// Notes `version` of `scid`'s private record as read and answers the highest version read
-    /// before it (the high-water mark, `None` before the first read). A store can serve back
-    /// an older record with a receipt that still verifies, so the reader refuses a version
-    /// under the answer (`crate::record`).
-    fn record_seen(&self, scid: &str, version: u64) -> Result<Option<u64>, VaultError>;
-    /// Forgets the versions of `scid`'s record seen so far: a caller that means to read an
-    /// older version on purpose resets the mark first.
+    /// The marks of `scid`'s private record ([`Seen`]): what this client has accepted of it,
+    /// the default before the first. A store can serve back an older record with a receipt
+    /// that still verifies, so the reader refuses one older than these (`crate::record`).
+    fn record_seen(&self, scid: &str) -> Result<Seen, VaultError>;
+    /// Raises the marks of `scid`'s record to those of `seen` ([`Seen::raise`]) in one step, so
+    /// no flow lowers what another noted.
+    fn mark_record_seen(&self, scid: &str, seen: &Seen) -> Result<(), VaultError>;
+    /// Forgets the marks of `scid`'s record: a caller that means to read an older version on
+    /// purpose resets them first.
     fn record_seen_reset(&self, scid: &str) -> Result<(), VaultError>;
-    /// Notes `seq` as a head of `scid`'s key log the master key was used at and answers the
-    /// highest one noted before it (`None` before the first use). An executor can serve an older
-    /// log that is still valid, with a since-revoked device in it, so a flow refuses to use the
-    /// master key on a log whose head is under the answer (`crate::request`).
-    fn head_used(&self, scid: &str, seq: u64) -> Result<Option<u64>, VaultError>;
+    /// The mark of `scid`: of the heads noted with [`Vault::mark_head_used`], the one with the
+    /// highest seq (`None` before the first use). An executor can serve an older log that is
+    /// still valid, with a since-revoked device in it, also one it made long enough again with
+    /// an event of its own, so a flow refuses to use the master key on a log that does not hold
+    /// the mark's hash at the mark's seq (`crate::request`).
+    fn head_used(&self, scid: &str) -> Result<Option<Head>, VaultError>;
+    /// Notes `head`, an event of `scid`'s key log (its seq and hash), as served or published for
+    /// a use of the master key. The mark only rises: a head at or below its seq leaves it.
+    fn mark_head_used(&self, scid: &str, head: &Head) -> Result<(), VaultError>;
+    /// Keeps `event`, which a master key signed (the vault's, or the one the words derive: a
+    /// `rotate`, or a `revoke` after the unlock), before it is published. The vault holds one
+    /// slot per identity, and this call overwrites it. A flow signs only after its log check has
+    /// dealt with the kept event (published it, forgotten it, or chosen to replace it), so one
+    /// flow never overwrites an event that still needs a publish. Two flows that share a vault
+    /// and sign at the same time can overwrite each other's event; both sign at the same seq, so
+    /// the log takes at most one of them, and the mark only rises. A publish can land while its
+    /// answer is an error or lost, so until a served log holds the event at its seq the master
+    /// key is not used on that log, and a log that ends under that seq gets it published again
+    /// (`crate::request`). It holds public data
+    /// only, no secret. An error here, or from the mark's calls, stops every flow that hands out
+    /// trust; a `revoke` or `unlink` goes on without it.
+    fn keep_publish(&self, event: &Event) -> Result<(), VaultError>;
+    /// The event of `scid` kept and not yet seen in a served log.
+    fn pending_publish(&self, scid: &str) -> Result<Option<Event>, VaultError>;
+    /// A served log holds the event of `scid` at `done` (its seq and event hash), or that event
+    /// can never matter: the vault forgets it. A kept event at another place stays (a late
+    /// answer must not drop a newer one), and it is no error when the vault holds none.
+    fn publish_done(&self, scid: &str, done: &Head) -> Result<(), VaultError>;
 }
 
 /// Who staged a master key ([`Vault::stage_master`]): an opaque token a rotating flow draws at
@@ -368,7 +395,7 @@ impl MasterSigner for KeySigner {
             secret: bs58::encode(secret.as_ref()).into_string().into(),
         };
         let payload = sign_payload(to.to_string(), body, sent_at, by, self)?;
-        seal(to_enc, address, &payload, &mut RandomRng(random))
+        seal(to_enc, address, None, &payload, &mut RandomRng(random))
     }
 }
 
@@ -381,6 +408,7 @@ mod memory {
     use std::sync::Mutex;
 
     use super::*;
+    use crate::request::place_of;
 
     /// Each identity's master index and key.
     type Keys = HashMap<String, (u32, Secret<[u8; 32]>)>;
@@ -398,8 +426,9 @@ mod memory {
         pending: Mutex<Vec<Event>>,
         pushes: Mutex<Vec<PendingPush>>,
         unlocks: Mutex<Vec<MasterUse>>,
-        record_seen: Mutex<HashMap<String, u64>>,
-        head_used: Mutex<HashMap<String, u64>>,
+        record_seen: Mutex<HashMap<String, Seen>>,
+        head_used: Mutex<HashMap<String, Head>>,
+        publishes: Mutex<HashMap<String, Event>>,
     }
 
     impl MemoryVault {
@@ -427,18 +456,6 @@ mod memory {
 
     fn poisoned<T>(_: T) -> VaultError {
         VaultError::Unavailable("the memory vault's lock is poisoned".into())
-    }
-
-    /// Raises `scid`'s mark in `marks` to `value` and answers the mark before it.
-    fn raise(
-        marks: &Mutex<HashMap<String, u64>>,
-        scid: &str,
-        value: u64,
-    ) -> Result<Option<u64>, VaultError> {
-        let mut marks = marks.lock().map_err(poisoned)?;
-        let before = marks.get(scid).copied();
-        marks.insert(scid.to_string(), before.unwrap_or(0).max(value));
-        Ok(before)
     }
 
     impl Vault for MemoryVault {
@@ -615,8 +632,15 @@ mod memory {
             Ok(())
         }
 
-        fn record_seen(&self, scid: &str, version: u64) -> Result<Option<u64>, VaultError> {
-            raise(&self.record_seen, scid, version)
+        fn record_seen(&self, scid: &str) -> Result<Seen, VaultError> {
+            let marks = self.record_seen.lock().map_err(poisoned)?;
+            Ok(marks.get(scid).cloned().unwrap_or_default())
+        }
+
+        fn mark_record_seen(&self, scid: &str, seen: &Seen) -> Result<(), VaultError> {
+            let mut marks = self.record_seen.lock().map_err(poisoned)?;
+            marks.entry(scid.to_string()).or_default().raise(seen);
+            Ok(())
         }
 
         fn record_seen_reset(&self, scid: &str) -> Result<(), VaultError> {
@@ -624,8 +648,37 @@ mod memory {
             Ok(())
         }
 
-        fn head_used(&self, scid: &str, seq: u64) -> Result<Option<u64>, VaultError> {
-            raise(&self.head_used, scid, seq)
+        fn head_used(&self, scid: &str) -> Result<Option<Head>, VaultError> {
+            Ok(self.head_used.lock().map_err(poisoned)?.get(scid).cloned())
+        }
+
+        fn mark_head_used(&self, scid: &str, head: &Head) -> Result<(), VaultError> {
+            let mut marks = self.head_used.lock().map_err(poisoned)?;
+            if marks.get(scid).is_none_or(|mark| mark.seq < head.seq) {
+                marks.insert(scid.to_string(), head.clone());
+            }
+            Ok(())
+        }
+
+        fn keep_publish(&self, event: &Event) -> Result<(), VaultError> {
+            let mut publishes = self.publishes.lock().map_err(poisoned)?;
+            publishes.insert(event.scid.clone(), event.clone());
+            Ok(())
+        }
+
+        fn pending_publish(&self, scid: &str) -> Result<Option<Event>, VaultError> {
+            Ok(self.publishes.lock().map_err(poisoned)?.get(scid).cloned())
+        }
+
+        fn publish_done(&self, scid: &str, done: &Head) -> Result<(), VaultError> {
+            let mut publishes = self.publishes.lock().map_err(poisoned)?;
+            if publishes
+                .get(scid)
+                .is_some_and(|kept| place_of(kept).is_ok_and(|place| place == *done))
+            {
+                publishes.remove(scid);
+            }
+            Ok(())
         }
     }
 
@@ -811,20 +864,35 @@ mod memory {
             ));
         }
 
-        /// `record_seen` keeps each identity's highest record version and answers the one
-        /// before, so the reader refuses a version served back under it; `record_seen_reset`
-        /// clears the mark.
+        /// Each identity's marks only rise, one by one, whatever order they are noted in;
+        /// `record_seen_reset` clears them.
         #[test]
-        fn the_record_high_water_rises_only() {
+        fn the_record_marks_rise_only() {
             let vault = MemoryVault::new();
-            assert_eq!(vault.record_seen("Qm", 1).unwrap(), None);
-            assert_eq!(vault.record_seen("Qm", 3).unwrap(), Some(1));
-            // A version under the mark answers the mark it trips on; the mark does not fall.
-            assert_eq!(vault.record_seen("Qm", 2).unwrap(), Some(3));
-            assert_eq!(vault.record_seen("Qm", 3).unwrap(), Some(3));
-            assert_eq!(vault.record_seen("Qm2", 1).unwrap(), None);
+            let marks = |version, seq, n| Seen {
+                version,
+                seq,
+                attestations: [("m0".to_string(), n)].into(),
+                holder_facts: [("d1".to_string(), n)].into(),
+            };
+            assert_eq!(vault.record_seen("Qm").unwrap(), Seen::default());
+            vault.mark_record_seen("Qm", &marks(3, 1, 2)).unwrap();
+            vault.mark_record_seen("Qm", &marks(2, 4, 1)).unwrap();
+            assert_eq!(vault.record_seen("Qm").unwrap(), marks(3, 4, 2));
+            // A write notes no seq and may carry no attestation: neither mark falls.
+            vault
+                .mark_record_seen(
+                    "Qm",
+                    &Seen {
+                        version: 5,
+                        ..Seen::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(vault.record_seen("Qm").unwrap(), marks(5, 4, 2));
+            assert_eq!(vault.record_seen("Qm2").unwrap(), Seen::default());
             vault.record_seen_reset("Qm").unwrap();
-            assert_eq!(vault.record_seen("Qm", 2).unwrap(), None);
+            assert_eq!(vault.record_seen("Qm").unwrap(), Seen::default());
         }
     }
 }

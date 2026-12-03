@@ -48,6 +48,7 @@ fn receipt(version: u64) -> RecordReceipt {
         version,
         envelope: "QmEnvelope".into(),
         seq: 4,
+        kel_hash: "QmKelHash".into(),
         time: 1_700_000_000,
         store: "did:key:zStore".into(),
         sig: "zReceiptSig".into(),
@@ -353,7 +354,6 @@ fn pre_auth() -> PreInboxAuth {
     PreInboxAuth {
         address: "zPre".into(),
         sign: "z6MkDev".into(),
-        r: "zR".into(),
         store: "did:key:z6MkStore".into(),
         method: "GET".into(),
         path: "/v1/inbox/pre/zPre".into(),
@@ -631,11 +631,10 @@ fn inbox_record_and_request_wire_types_use_the_stores_field_names() {
                 scid: "zScid".into(),
                 offer_id: "zOffer".into(),
                 sign: "z6MkDev".into(),
-                r: "zR".into(),
             }),
             ttl: Some(60),
         },
-        json!({"sealed": "AAAA", "bind": {"scid": "zScid", "offerId": "zOffer", "sign": "z6MkDev", "r": "zR"}, "ttl": 60}),
+        json!({"sealed": "AAAA", "bind": {"scid": "zScid", "offerId": "zOffer", "sign": "z6MkDev"}, "ttl": 60}),
     );
     wire(
         &InboxWrite {
@@ -659,7 +658,7 @@ fn inbox_record_and_request_wire_types_use_the_stores_field_names() {
     );
     wire(
         &InboxAuth::Pre(pre_auth()),
-        json!({"address": "zPre", "sign": "z6MkDev", "r": "zR", "store": "did:key:z6MkStore", "method": "GET",
+        json!({"address": "zPre", "sign": "z6MkDev", "store": "did:key:z6MkStore", "method": "GET",
                "path": "/v1/inbox/pre/zPre", "nonce": "zNonce", "expires": 1_700_000_060u64, "sig": "zSig"}),
     );
     let req = serde_json::to_value(request()).unwrap();
@@ -674,6 +673,7 @@ fn inbox_record_and_request_wire_types_use_the_stores_field_names() {
             recovery_key: Some("z6LSRec".into()),
             recovery_attestation: Some(RecoveryAttestation {
                 key_id: "m0".into(),
+                n: 2,
                 sig: "zAtt".into(),
             }),
             nonce: "zNonce".into(),
@@ -681,10 +681,10 @@ fn inbox_record_and_request_wire_types_use_the_stores_field_names() {
             signer: "d1".into(),
             sig: "zSig".into(),
         },
-        json!({"version": 2, "wrapped": {"d1": "AAAA"}, "keyHash": "QmKey", "recoveryKey": "z6LSRec", "recoveryAttestation": {"keyId": "m0", "sig": "zAtt"},
+        json!({"version": 2, "wrapped": {"d1": "AAAA"}, "keyHash": "QmKey", "recoveryKey": "z6LSRec", "recoveryAttestation": {"keyId": "m0", "n": 2, "sig": "zAtt"},
                "nonce": "zNonce", "ciphertext": "BBBB", "signer": "d1", "sig": "zSig"}),
     );
-    let receipt_json = json!({"scid": "zScid", "version": 2, "envelope": "QmEnvelope", "seq": 4, "time": 1_700_000_000u64,
+    let receipt_json = json!({"scid": "zScid", "version": 2, "envelope": "QmEnvelope", "seq": 4, "kelHash": "QmKelHash", "time": 1_700_000_000u64,
                               "store": "did:key:zStore", "sig": "zReceiptSig"});
     wire(&receipt(2), receipt_json.clone());
     wire(

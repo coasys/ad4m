@@ -21,7 +21,7 @@ request box), is informative.
 | `src/keys.rs` | X25519 multikeys; key-type checks; `X25519Secret`, `x25519_multikey_of`, `x25519_secret_of_ed25519` (an executor key's `enc` secret) |
 | `src/seal.rs` | the one HPKE construction (RFC 9180 base mode, X25519/HKDF-SHA256/ChaCha20-Poly1305, `base64url(enc ‖ ct)`), crate-private; used by `inbox` and `record` |
 | `src/inbox.rs` | the device inbox (spec section 17): `InboxAddress`, `pre_address`, `InboxPayload`, `InboxBody` (`OfferTicket`, `Master`), `sign_payload`, `seal`/`open`, `check_payload` → `Accept` (`ClaimOffer`, `KeepMaster`, `Stale`), `PreInboxAuth` (`sign_pre_auth`, `verify_pre_auth`), `check_sealed` (the store's shape check), the limits (`InboxBody::ttl_s`: `MASTER_TTL_S` 24 hours, `JOINED_TTL_S` 30 days) |
-| `src/record.rs` | the private details record: `SealedRecord`, `PrivateRecord`, `DeviceEntry`, `DeviceKind`, `Place`, `HoldsMaster`, `PendingRevocation`, `RevocationReason`; `readers` (who a record is wrapped to), `seal_record` (signs the envelope), `open_record` (verifies the receipt and the envelope first), `verify_envelope` → `Writer` (at the head), `envelope_signing_bytes`, `check_sealed` (the store's check), the store's `RecordReceipt` (`sign_receipt`, `verify_receipt` → `Writer` at the receipt's seq, `envelope_hash`, `RECEIPT_DOMAIN`), `record_aad`, `wrap_info`; the recovery key's `RecoveryAttestation`, `Recovery`, `attest_recovery_key`, `verify_attestation`, `recovery_of`, `attestation_signing_bytes` |
+| `src/record.rs` | the private details record: `SealedRecord`, `PrivateRecord`, `DeviceEntry`, `DeviceKind`, `Place`, `HoldsMaster`, `PendingRevocation`, `RevocationReason`; a device's own word on its custody, `HolderFact`, `HOLDER_FACT_DOMAIN`, `own_fact`, `held_master`; `readers` (who a record is wrapped to), `seal_record` (signs the envelope), `open_record` (verifies the receipt and the envelope first), `verify_envelope` → `Writer` (at the head), `envelope_signing_bytes`, `check_sealed` (the store's check), the store's `RecordReceipt` (`sign_receipt`, `verify_receipt` → `Writer` at the receipt's seq, `envelope_hash`, `RECEIPT_DOMAIN`), `record_aad`, `wrap_info`; the recovery key's `RecoveryAttestation`, `Recovery`, `attest_recovery_key`, `verify_attestation`, `recovery_of`, `attestation_signing_bytes` |
 | `src/requests.rs` | the request box: `DeviceRequestBody` (`SendMaster`, `ConfirmRevoke`), `PostedRequest`, `check_post`, `posted_bytes`, `verify_posted` (a reader's check of the poster, on `BoxedRequest`/`SignedStoreRequest`), `REQUEST_TTL_S`, `MAX_OPEN_REQUESTS`, `MAX_OPEN_REQUESTS_PER_KEY` |
 | `src/document.rs` | `did_document(chain, version, also_known_as)`: `DidDocument`, `VerificationMethod`, `DocumentMetadata`, `DocumentError` (spec section 9); the contexts `DID_CONTEXT`, `MULTIKEY_CONTEXT`, `COASYS_CONTEXT` |
 | `src/domain.rs` | the signing-domain registry and labels (spec sections 7 and 16); `signing_bytes`, `verify_signed`, `check_domain`; `LINK_DOMAIN`, `AGENT_RECORD_DOMAIN`, `HEAD_DOMAIN`, `REQUEST_DOMAIN`, `SESSION_DOMAIN` (key statements: a device key's login on an executor); `HeadStatement` (what the store signs for a head; the store signs it, executors verify it) |
@@ -67,26 +67,45 @@ request box), is informative.
   the record key) makes every reader of one envelope read one plaintext: `open_record` refuses a
   wrap that holds another key.
 - **A reader trusts the store's receipt for the seq** (`record::RecordReceipt`,
-  `coasys:record-receipt` over `{scid, version, envelope, seq, time, store}`, signed by the store's
+  `coasys:record-receipt` over `{scid, version, envelope, seq, kelHash, time, store}`, signed by the store's
   head key; `sign_receipt`, `verify_receipt`). `open_record` takes the receipt and the trusted
   store multikeys, checks that the receipt names this scid, version and envelope
   (`envelope_hash`, the signed envelope with `sig`) and that its seq is at or below the
-  reader's head, then checks the writer at the receipt's seq, not at the head: a record
+  reader's head and that its log holds `kelHash` there (`KelHash`), then checks the writer at the receipt's seq, not at the head: a record
   written before its writer's revocation or a rotation still opens, unless the revoke's `since`
-  is at or before the receipt's `time` (spec K17). A new write is checked at
-  the head (`seal_record`, `check_sealed`), so a revoked key cannot write again. A store can
-  serve back an older envelope with its receipt, so a reader keeps the highest version it has
-  read per identity and passes it as `open_record`'s `min_version`, which refuses a lower one
-  (`Rollback`); that high-water mark is the client's state, not the core's.
+  is at or before the receipt's `time` (spec K17, `RecordError::Distrusted`; every other refused
+  writer is `RecordError::Signer`). A new write is checked at
+  the head (`seal_record`, `check_sealed`), so a revoked key cannot write again.
+- **The reader's marks are `record::Seen`** (`{version, seq, attestations, holderFacts}`, one
+  per identity), because a store can serve back an older envelope whole and picks the `seq` it
+  signs, and a writer can put an older holder fact back. `open_record`, and `decrypt_record` for
+  a record key unwrapped elsewhere, take `&mut Seen` and refuse a lower version (`Rollback`), a
+  receipt seq below `seen.seq` for a writer that cannot write at the head (`Backdated`), a lower
+  attestation `n` of a master (`StaleAttestation`) and a verified holder fact with an `n` below
+  its device's mark (`StaleHolderFact`). `Seen::check` is the one rule for the envelope;
+  `Seen::check_facts` is the one rule for the facts, which are encrypted, so it runs on the
+  opened record. Both functions raise the marks only when the record opens. A writer checks the
+  receipt for its write (`verify_receipt`), then raises its own with `Seen::of(sealed, receipt)`
+  (version, receipt seq, `n`), `Seen::of_facts` (the verified facts of the plaintext) and
+  `Seen::raise`, which never lowers one. An unverified fact raises no mark. Storing the marks is
+  the client's work, not the core's.
 - **A recovery key counts only with the current master's attestation**
-  (`record::RecoveryAttestation`, `coasys:recovery-key` over `{scid, recoveryKey, keyId}`;
+  (`record::RecoveryAttestation`, `coasys:recovery-key` over `{scid, recoveryKey, keyId, n}`;
   `attest_recovery_key`, `verify_attestation`, `recovery_of`). A device writer passes
   `recovery_of(old record)` to `seal_record` unchanged. A master writer installs or replaces
-  the key with `attest_recovery_key`. After a rotation the old attestation no longer counts:
+  the key with `attest_recovery_key`, which takes the writer's `Seen` and gives `n` one above the
+  highest seen of that master, so open the current record first. After a rotation the old attestation no longer counts:
   `recovery_of` gives `None`, and `check_sealed` and `seal_record` refuse it. `open_record`
   still opens such a record, and refuses an attestation no master of the log signed. The store
   lets only a master-signed write change the recovery key. So after a rotation the master's
   holder attests the recovery key with the new master and rewrites the record promptly.
+- **A device's custody is its own word** (`record::HolderFact` in `DeviceEntry::holder_fact`,
+  `coasys:holder-fact` over `{scid, keyId, holdsMaster, masterIndex, n}`). Any writer can rewrite
+  every entry, so `holdsMaster` alone proves nothing: `own_fact` answers only a fact the entry's
+  own device key signed, naming this identity and key id, that key valid at the head and without
+  the bot mark, and `held_master` the index such a fact says the device keeps. `n` orders one
+  device's facts: the signer takes it above the entry's fact and the writer's mark, and a reader
+  that saw it refuses a lower one (`Seen`, above).
 - An internally tagged unit variant ignores extra fields under `deny_unknown_fields`; a kind
   with no fields is an empty struct variant (`DeviceRequestBody::SendMaster {}`).
 - The executor and the store enable `build`, never `words`: no node can make the words. Only
@@ -152,7 +171,7 @@ spend a claim.
 of `check_payload` (a payload older than its TTL included), offer tickets and pre-join reads;
 `tests/record.rs` the wrapping (device
 keys and the recovery key, never a bot key), a revoked device and the next version, the AAD,
-the key hash, the reader's `min_version`, a revoke's `since` against the receipt's time,
+the key hash, the reader's `Seen` marks (version, backdated receipt, older attestation, older holder fact), the receipt's `kelHash`, a revoke's `since` against the receipt's time,
 the store's check and the record JSON; `tests/requests.rs` expiry, `confirm-revoke` keys and `verify_posted`.
 `vectors/devices.json` pins them with fixed X25519 secrets and the RNG stream of
 `tests/common::TestRng`.

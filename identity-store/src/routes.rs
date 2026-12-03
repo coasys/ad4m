@@ -21,7 +21,7 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::db::{from_sql, to_sql};
 use crate::error::ApiError;
-use crate::inbox::{joined_address, pre_text, PRE_INBOX_HEADER};
+use crate::inbox::{joined_address, PRE_INBOX_HEADER};
 use crate::offers::ClaimAnswer;
 use crate::request::{Incoming, Signer, REQUEST_HEADER};
 use crate::{Store, Topic, MAX_WAIT_S};
@@ -435,8 +435,9 @@ async fn inbox_list_pre(
 ) -> Answer {
     let wait = wait_of(&q)?;
     let after = number(&q, "after")?.unwrap_or(0);
-    store.check_pre_reader(&address, pre_header(&headers), method.as_str(), uri.path())?;
-    messages(&store, &pre_text(&address), after, wait).await
+    let text =
+        store.check_pre_reader(&address, pre_header(&headers), method.as_str(), uri.path())?;
+    messages(&store, &text, after, wait).await
 }
 
 async fn inbox_list_joined(

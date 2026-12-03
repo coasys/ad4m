@@ -355,10 +355,8 @@ export type InboxAddress = { pre: string } | { scid: string; keyId: string };
 export interface InboxBind {
     scid: string;
     offerId: string;
-    /** The device string's signing key, the offer's bound key. */
+    /** The device string's signing key, the offer's bound key. No `r`: it enters the seal, never the store. */
     sign: string;
-    /** The device string's `r`. */
-    r: string;
 }
 
 /** The body of an inbox write; only a pre-join write carries `bind`. */
@@ -394,10 +392,10 @@ export interface InboxMessage {
  * A pre-join read or acknowledgement (header `X-Coasys-Inbox`), signed by the device
  * string's key under `coasys:inbox-read` over every field but `sig`.
  */
+/** A pre-join read; it carries no `r`, and the store serves only the messages bound to `sign`. */
 export interface PreInboxAuth {
     address: string;
     sign: string;
-    r: string;
     /** did:key of the store the read is for, as a `SignedRequest`'s `store`: a store refuses a read for another (`403 store`). */
     store: string;
     method: string;
@@ -425,19 +423,22 @@ export interface SealedRecord {
     sig: string;
 }
 
-/** A master key over `{scid, recoveryKey, keyId}` (`coasys:recovery-key`). */
+/** A master key over `{scid, recoveryKey, keyId, n}` (`coasys:recovery-key`). */
 export interface RecoveryAttestation {
     /** The master key's id ("m0"). */
     keyId: string;
+    /** The master's counter for its attestations; a reader refuses a lower one than it has seen. */
+    n: number;
     sig: string;
 }
 
 /**
  * The store's word that it accepted a record write: its head key (`store`, a did:key) over
- * `{scid, version, envelope, seq, time, store}` (`coasys:record-receipt`). `envelope` is the hash
- * of the signed envelope, `seq` the log's head the write was checked against, `time` the store's
- * clock then; a reader checks the record's writer at `seq`, so a record outlives its writer's
- * revocation unless the revoke's `since` is at or before `time`.
+ * `{scid, version, envelope, seq, kelHash, time, store}` (`coasys:record-receipt`). `envelope` is
+ * the hash of the signed envelope, `seq` and `kelHash` the log's head the write was checked
+ * against, `time` the store's clock then; a reader checks that its log holds `kelHash` at `seq`
+ * and the record's writer there, so a record outlives its writer's revocation unless the revoke's
+ * `since` is at or before `time`.
  */
 export interface RecordReceipt {
     scid: string;
@@ -445,6 +446,8 @@ export interface RecordReceipt {
     /** sha2-256 multihash of the signed envelope, base58btc. */
     envelope: string;
     seq: number;
+    /** sha2-256 multihash of the log's event at `seq`, base58btc. */
+    kelHash: string;
     /** When the store accepted the write, in seconds since the Unix epoch. */
     time: number;
     /** did:key of the store. */

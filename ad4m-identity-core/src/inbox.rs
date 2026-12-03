@@ -319,15 +319,35 @@ pub fn sign_payload(
     })
 }
 
-/// The seal's `info`: `"coasys:inbox" ‖ 0x00 ‖ address`.
-pub fn seal_info(address: &InboxAddress) -> Vec<u8> {
-    seal::info(INBOX_DOMAIN, &address.text())
+/// The seal's `info`: `"coasys:inbox" ‖ 0x00 ‖ address` for a joined address, and
+/// `"coasys:inbox" ‖ 0x00 ‖ "pre:" address ‖ 0x00 ‖ r` for a pre-join address. `r` is the
+/// device string's `r`, the secret the QR code carries: the store sees the address and `sign`
+/// but never `r`, so only a holder that scanned the code seals a pre-join message that opens.
+/// `None` for a pre-join address, or `Some` for a joined one, is refused.
+pub fn seal_info(address: &InboxAddress, r: Option<&str>) -> Result<Vec<u8>, InboxError> {
+    match (address, r) {
+        (InboxAddress::Joined { .. }, None) => Ok(seal::info(INBOX_DOMAIN, &address.text())),
+        (InboxAddress::Pre(_), Some(r)) if is_device_r(r) => {
+            let mut info = seal::info(INBOX_DOMAIN, &address.text());
+            info.push(0);
+            info.extend_from_slice(r.as_bytes());
+            Ok(info)
+        }
+        (InboxAddress::Pre(_), _) => Err(malformed(
+            "a pre-join seal needs the device string's r (16 bytes of base58btc)",
+        )),
+        (InboxAddress::Joined { .. }, Some(_)) => {
+            Err(malformed("a joined seal carries no device string's r"))
+        }
+    }
 }
 
-/// Seals `payload` (its canonical JSON) to the X25519 key `to_enc` for `address`.
+/// Seals `payload` (its canonical JSON) to the X25519 key `to_enc` for `address`; `r` is the
+/// device string's `r` for a pre-join address and `None` for a joined one ([`seal_info`]).
 pub fn seal<R: CryptoRng + RngCore>(
     to_enc: &str,
     address: &InboxAddress,
+    r: Option<&str>,
     payload: &InboxPayload,
     rng: &mut R,
 ) -> Result<String, InboxError> {
@@ -336,7 +356,8 @@ pub fn seal<R: CryptoRng + RngCore>(
     let value = WipedJson::of(payload).map_err(|e| malformed(e.to_string()))?;
     let text =
         Zeroizing::new(canonical_json_exact(&value.0).map_err(|e| malformed(e.to_string()))?);
-    let sealed = seal::seal(to_enc, &seal_info(address), text.as_bytes(), rng)
+    let info = seal_info(address, r)?;
+    let sealed = seal::seal(to_enc, &info, text.as_bytes(), rng)
         .map_err(|_| malformed("the recipient is an X25519 multikey"))?;
     if sealed.len() > MAX_SEALED_BYTES {
         return Err(malformed(format!(
@@ -346,17 +367,20 @@ pub fn seal<R: CryptoRng + RngCore>(
     Ok(sealed)
 }
 
-/// Opens a message sealed for `address` with the device's X25519 `secret`. It does not check
-/// the payload: [`check_payload`] does, against the log.
+/// Opens a message sealed for `address` (and, for a pre-join address, the device string's
+/// `r`) with the device's X25519 `secret`. It does not check the payload: [`check_payload`]
+/// does, against the log. A wrong or missing `r` reads as "does not open".
 pub fn open(
     secret: &X25519Secret,
     address: &InboxAddress,
+    r: Option<&str>,
     sealed: &str,
 ) -> Result<InboxPayload, InboxError> {
     if sealed.len() > MAX_SEALED_BYTES {
         return Err(InboxError::Open);
     }
-    let bytes = seal::open(secret, &seal_info(address), sealed).map_err(|_| InboxError::Open)?;
+    let info = seal_info(address, r).map_err(|_| InboxError::Open)?;
+    let bytes = seal::open(secret, &info, sealed).map_err(|_| InboxError::Open)?;
     serde_json::from_slice(&bytes).map_err(|e| malformed(e.to_string()))
 }
 
@@ -476,8 +500,10 @@ fn check_ticket(
 }
 
 /// A pre-join read or acknowledgement: header `X-Coasys-Inbox` = base64url(JCS(PreInboxAuth)).
-/// `sig` is the device key `sign` over [`pre_auth_signing_bytes`]; `pre_address(sign, r)` must
-/// be `address`. Like a store request it names the store it is for (`store`, the store key's
+/// `sig` is the device key `sign` over [`pre_auth_signing_bytes`]. It carries no `r`: `r` is
+/// the secret the device string shares with the holder that scans it, and the store must not
+/// learn it. The store cannot check `address` against `sign`, so it serves a pre-join reader
+/// only the messages whose writer bound them to the reader's `sign`. Like a store request it names the store it is for (`store`, the store key's
 /// `did:key`, so a read cannot be replayed to another store), its method and path (without the
 /// query), and its nonce is single use.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -485,7 +511,6 @@ fn check_ticket(
 pub struct PreInboxAuth {
     pub address: String,
     pub sign: Multikey,
-    pub r: String,
     /// did:key of the store the read is for: a store refuses a read for another
     /// (`403 store`), as it refuses a signed request.
     pub store: String,
@@ -501,7 +526,6 @@ fn pre_auth_value(auth: &PreInboxAuth) -> Value {
     json!({
         "address": auth.address,
         "sign": auth.sign,
-        "r": auth.r,
         "store": auth.store,
         "method": auth.method,
         "path": auth.path,
@@ -516,7 +540,7 @@ pub fn pre_auth_signing_bytes(auth: &PreInboxAuth) -> Result<Vec<u8>, InboxError
 }
 
 /// A pre-join read of the inbox of `sign`'s device string with `r`, at the store whose key is
-/// the `did:key` `store`, signed by `device`.
+/// the `did:key` `store`, signed by `device`. `r` gives the address and is not sent.
 #[cfg(feature = "build")]
 pub fn sign_pre_auth(
     r: &str,
@@ -531,7 +555,6 @@ pub fn sign_pre_auth(
     let mut auth = PreInboxAuth {
         address: pre_address(&sign, r)?,
         sign,
-        r: r.to_string(),
         store: store.to_string(),
         method: method.to_string(),
         path: path.to_string(),
@@ -543,11 +566,12 @@ pub fn sign_pre_auth(
     Ok(auth)
 }
 
-/// Checks a pre-join read's address and signature. The store checks `store`, `method`, `path`,
-/// `expires` and the nonce against the request it serves.
+/// Checks a pre-join read's signature and the shape of its key. The store checks `store`,
+/// `method`, `path`, `expires` and the nonce against the request it serves; without `r` it
+/// cannot check `address`, so it serves only the messages bound to `sign`.
 pub fn verify_pre_auth(auth: &PreInboxAuth) -> Result<(), InboxError> {
-    if pre_address(&auth.sign, &auth.r)? != auth.address {
-        return Err(malformed("address is not pre_address(sign, r)"));
+    if !is_ed25519_multikey(&auth.sign) {
+        return Err(malformed("sign is an Ed25519 multikey"));
     }
     let sig = decode_proof_value(&auth.sig).ok_or(InboxError::Signature)?;
     if !verify_signed(INBOX_READ_DOMAIN, &pre_auth_value(auth), &auth.sign, &sig) {

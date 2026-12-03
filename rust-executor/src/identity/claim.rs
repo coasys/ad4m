@@ -12,7 +12,8 @@
 //! and the `link-ticket` event) until the person at this computer accepts it
 //! (`identity.acceptJoin`, local only). While held, `join_status` binds nothing and answers
 //! `awaiting-accept`, even once the offer is spent: whoever sees the device string and delivers
-//! a ticket first does not take the desktop. Once accepted, the identity the main agent joins
+//! a ticket first does not take the desktop. Accepting one ends the pre-join read and cancels
+//! the other held claims it made. Once accepted, the identity the main agent joins
 //! (`join_status` binds it once the holder's add lists the key) becomes the operator
 //! (`OperatorSetBy::FirstRun`). Until then the desktop may claim again, for any identity.
 //! A claim that sets no operator record needs no accept. Any claim not yet bound may be
@@ -90,6 +91,21 @@ impl ClaimService<'_> {
         custody_enc: Option<&str>,
         hint: Option<String>,
     ) -> Result<ClaimOfferResult, WsRpcError> {
+        self.claim_for_main_with_r(offer, custody_enc, hint, None)
+            .await
+    }
+
+    /// [`ClaimService::claim_for_main`] for a ticket of the device-string path: `r` is the
+    /// device string's `r`, and the match code covers it, so a ticket sender without the QR
+    /// code cannot grind a code equal to the one the person's other device shows (1635-N1).
+    /// `None` on the offer-string path.
+    pub async fn claim_for_main_with_r(
+        &self,
+        offer: &OfferString,
+        custody_enc: Option<&str>,
+        hint: Option<String>,
+        r: Option<&str>,
+    ) -> Result<ClaimOfferResult, WsRpcError> {
         let main = AgentContext::main_agent();
         let (_, key) = device_key(&main).map_err(WsRpcError::internal)?;
         if let Some(enc) = custody_enc {
@@ -118,7 +134,7 @@ impl ClaimService<'_> {
         // identity only.
         let first_run = first_link == FirstLink::FirstRun;
         let claimed = self
-            .claim_for_agent(&main, offer, custody_enc, hint, || {
+            .claim_for_agent(&main, offer, custody_enc, hint, r, || {
                 let added = db(|db| {
                     db.add_join(&JoinRow {
                         offer_id: offer.offer_id.clone(),
@@ -157,7 +173,8 @@ impl ClaimService<'_> {
     /// Claims `offer` with the wallet key of `agent` and, as `enc`, the custody service's key
     /// (`custody_enc`, checked by the caller; the claim then says `canKeepMaster`) or else the
     /// wallet key's X25519 form: the steps every claim takes, whoever it is for (the main
-    /// agent, a bot agent). `before_store` runs after
+    /// agent, a bot agent). `r` is the device string's `r` the match code covers on the
+    /// device-string path, else `None`. `before_store` runs after
     /// the claim is signed and before the store sees it: the caller records what lets it
     /// follow the offer when the store's answer is lost, may refuse the claim there (nothing
     /// reaches the store), and answers whether the claim is held for accept (`needs_accept`).
@@ -169,6 +186,7 @@ impl ClaimService<'_> {
         offer: &OfferString,
         custody_enc: Option<&str>,
         hint: Option<String>,
+        r: Option<&str>,
         before_store: impl FnOnce() -> Result<bool, WsRpcError>,
     ) -> Result<ClaimOfferResult, WsRpcError> {
         self.identity.refuse_without_store_keys()?;
@@ -211,7 +229,9 @@ impl ClaimService<'_> {
             .map_err(backend_error)?;
         Ok(ClaimOfferResult {
             did: offer_did,
-            match_code: link::match_code(&offer.scid, &offer.offer_id, signer.key().as_str()),
+            // On the offer-string paths (`identity.claimOffer`, `bot.createAgent`) this device
+            // got the holder's offer, so the offer id was fixed first and `r` is `None`.
+            match_code: link::match_code(&offer.scid, &offer.offer_id, signer.key().as_str(), r),
             offer_id: offer.offer_id.clone(),
             kind: convert(&receipt.kind).map_err(|e| WsRpcError::internal(e.to_string()))?,
             expires: receipt.expires,
@@ -304,7 +324,9 @@ impl ClaimService<'_> {
     /// the next `join_status` that reads `spent` binds the main agent and records the operator.
     /// Before or after the offer is spent; again once accepted is a no-op. `not-found` for no
     /// claim of the main agent, or one that needs no accept; `cancelled` once cancelled.
-    pub fn accept_join(
+    /// Accepting ends the pre-join read and cancels the other held claims it made
+    /// (`IdentityService::end_reads_for_accept`).
+    pub async fn accept_join(
         &self,
         agent: &AgentContext,
         offer_id: &str,
@@ -332,6 +354,7 @@ impl ClaimService<'_> {
             ));
         }
         log::info!("identity: the claim of offer {offer_id} is accepted; the main agent joins once the holder confirms");
+        self.identity.end_reads_for_accept(offer_id).await?;
         Ok(JoinAccepted { accepted: true })
     }
 
