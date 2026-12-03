@@ -253,12 +253,10 @@ maybe_setup_agent() {
 # rewrite takes effect while the executor runs.
 stamp_bootstrap_language_authors() {
     local did
-    if [ ! -f /opt/ad4m/language-language-store/address.txt ]; then
+    # LL_STORE: the store the seeding above chose (a configured storagePath, or the default).
+    if [ -z "${LL_STORE:-}" ]; then
         return 0
     fi
-    local ll_addr ll_store
-    ll_addr=$(cat /opt/ad4m/language-language-store/address.txt)
-    ll_store="/data/ad4m/languages/${ll_addr}/store"
 
     local status_output
     status_output=$(run_ad4m_cli agent status 2>&1 || true)
@@ -272,7 +270,7 @@ stamp_bootstrap_language_authors() {
     # keeps the author that signed it.
     local seed_meta target
     for seed_meta in /opt/ad4m/language-language-store/meta-*.json; do
-        target="${ll_store}/$(basename "${seed_meta}")"
+        target="${LL_STORE}/$(basename "${seed_meta}")"
         if ! jq -c --arg did "${did}" '.author = $did | .data.author = $did' \
             "${seed_meta}" > "${target}.tmp"; then
             echo "ERROR: jq failed to stamp ${target} with ${did}" >&2
