@@ -1653,6 +1653,104 @@ async fn a_link_removed_during_the_push_after_publish_is_not_queued_after_a_fail
     assert_eq!(fake.committed().len() + unsent.len(), 2_999);
 }
 
+/// A link removed while a failed push after publish queues the rest stays
+/// removed. A removal (`remove_link`) writes the store under `persist_lock`,
+/// then queues its removal; when that lands between the push's store check and
+/// its queue write, the removal is queued before the addition, the queue keeps
+/// the newest operation, and the link comes back for every member. The step
+/// between the check and the write removes the link at once when it can, else
+/// as soon as it can.
+#[tokio::test(start_paused = true)]
+async fn a_link_removed_while_a_failed_push_queues_the_rest_stays_removed() {
+    fn remove(perspective: &PerspectiveInstance, link: &LinkExpression) {
+        perspective.sparql_store.remove_link(link).unwrap();
+        enqueue(
+            perspective,
+            &PerspectiveDiff::from_removals(vec![link.clone()]),
+        );
+    }
+
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    let shared = store_many_shared(&perspective, "shared-", 3);
+    fake.fail_next.store(1, Ordering::SeqCst);
+    *perspective.link_language.write().await = Some(rendering_language(&fake, vec![]));
+    let removing = Arc::new(std::sync::Mutex::new(None));
+    let (p, removed, removing_in) = (perspective.clone(), shared[1].clone(), removing.clone());
+    crate::perspectives::fallback_sync::test_hooks::between_check_and_queue(move || {
+        if let Ok(_persisting) = p.persist_lock.try_lock() {
+            remove(&p, &removed);
+        } else {
+            let p = p.clone();
+            *removing_in.lock().unwrap() = Some(std::thread::spawn(move || {
+                let _persisting = p.persist_lock.lock().unwrap();
+                remove(&p, &removed);
+            }));
+        }
+    });
+
+    assert!(perspective.share_links_after_publish().await);
+    if let Some(removal) = removing.lock().unwrap().take() {
+        removal.join().unwrap();
+    }
+
+    let mut queued = queued_targets(&perspective);
+    queued.sort();
+    assert_eq!(
+        queued,
+        vec![shared[0].data.target.clone(), shared[2].data.target.clone()],
+        "the removed link is queued to be sent again"
+    );
+}
+
+/// A push after publish whose second commit fails, and whose queue write
+/// fails after some of the rest is queued, returns false and queues nothing
+/// more: queueing every unsent shared link is for a push that sent nothing,
+/// and would queue the batch the room took again.
+#[tokio::test(start_paused = true)]
+async fn a_failed_queue_write_after_a_partial_push_does_not_queue_the_sent_batch() {
+    let prefix = format!("{}-", "p".repeat(1_000));
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    store_many_shared(&perspective, &prefix, 4_000);
+    fake.fail_attempt.store(2, Ordering::SeqCst);
+    *perspective.link_language.write().await = Some(rendering_language(&fake, vec![]));
+    // The last link in the push's order is in its last batch: the queue write
+    // of that batch fails, after the ones before it are queued.
+    let last = perspective
+        .sparql_store
+        .get_all_links(&EvalStop::none())
+        .unwrap()
+        .pop()
+        .map(|l| LinkExpression::from(l).data.target)
+        .unwrap();
+    Ad4mDb::with_global_instance(|db| {
+        db.execute_batch(&format!(
+            "CREATE TEMP TRIGGER fail_queue BEFORE INSERT ON perspective_diff \
+             WHEN instr(NEW.additions, '\"{last}\"') > 0 \
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;"
+        ))
+    })
+    .unwrap();
+
+    assert!(!perspective.share_links_after_publish().await);
+    let committed: HashSet<String> = fake
+        .committed()
+        .iter()
+        .map(|c| c.trim_start_matches('+').to_string())
+        .collect();
+    let queued: HashSet<String> = queued_targets(&perspective).into_iter().collect();
+    assert!(!committed.is_empty(), "the first batch is sent");
+    assert!(
+        !queued.is_empty(),
+        "the batches before the failed write are queued"
+    );
+    assert!(
+        committed.is_disjoint(&queued),
+        "a committed link is queued again"
+    );
+}
+
 /// The push after publish can fail: the language refuses the commit, or does
 /// not know the room yet (`render()` null while its first render is stored).
 /// The background fallback refuses a push of the whole set, so the creator's

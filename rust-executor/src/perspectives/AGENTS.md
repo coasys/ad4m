@@ -157,16 +157,22 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   `NeighbourhoodCreationInitiated`) sends the whole set: the links made before the
   neighbourhood existed were never sent. When a commit of that push fails, it queues that
   batch and the ones after it (the batches the room took are not sent again); when
-  `render()` or `missing` is null while the language's first render runs, it queues every
-  shared link no queued diff holds. So the queue, not the refusing fallback, delivers them.
+  `render()` or `missing` is null while the language's first render runs (or the push fails
+  before a batch went), it queues every shared link no queued diff holds. So the queue, not
+  the refusing fallback, delivers them. When queueing fails after a batch went, it returns
+  false and queues nothing more (`Pass::PartlySent`): queueing every unsent link would queue
+  the batches the room took.
   The push holds `share_links_mutex` until its links are queued too: a pass between would find
   them neither sent nor queued and ask the language about the whole set while the commit loop
   waits for the lock (`share_links_missing_remotely` takes the guard). The push and the queued rows go in batches
-  of at most `MAX_COMMIT_BYTES` (`crate::db::commit_batches`): no commit and no row holds a
+  of at most `MAX_COMMIT_BYTES`, a larger link alone (`crate::db::commit_batches`): no commit and no row holds a
   large set whole. Each batch, and the rest before it is queued, drops the links the store no
   longer holds as Shared (`still_shared`, one `holds_shared` lookup per link, so the check costs
   the batch, not the store): a removed link sent or queued after its removal comes back for
-  every member. The queue is read once, before the first batch; a link queued during the push
+  every member. The check and the queue write of the queued rows hold `persist_lock`
+  (`queue_still_shared`): a local removal writes the store under that lock and queues its
+  removal after it, so it lands before the check (the link is dropped) or after the write
+  (its removal is the newest queued operation). The queue is read once, before the first batch; a link queued during the push
   is sent twice, which the link server takes once.
 - Background loops (`nh_sync_loop`, `pending_diffs_loop`, `fallback_sync_loop`,
   `subscribed_queries_loop`, `notification_check_loop`, auto-processor supervisor) exit on

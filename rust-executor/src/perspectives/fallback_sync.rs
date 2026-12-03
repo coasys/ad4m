@@ -15,7 +15,20 @@ use crate::languages::capability::Capability;
 use crate::languages::language::Language;
 use crate::types::{LinkExpression, LinkStatus, PerspectiveDiff};
 use std::collections::HashSet;
+use std::sync::PoisonError;
 use tokio::sync::MutexGuard;
+
+/// How a pass of `share_links_missing_remotely` ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pass {
+    /// It sent every link it found missing, or queued what it could not send.
+    Done,
+    /// It sent nothing: the remote, the store or the queue could not be read,
+    /// the push was refused, or a failed batch could not be queued.
+    NothingSent,
+    /// It sent some batches; the rest could not be sent and checked, or queued.
+    PartlySent,
+}
 
 /// Who asks for the shared links the remote lacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,6 +150,7 @@ impl PerspectiveInstance {
         let sharing = self.share_links_mutex.lock().await;
         self.share_links_missing_remotely(ShareScope::Fallback, &sharing)
             .await
+            == Pass::Done
     }
 
     /// The creator's first push after publishing a perspective as a
@@ -149,11 +163,18 @@ impl PerspectiveInstance {
     /// The lock covers the queueing too: a fallback pass between the push and
     /// the queueing would find the links neither sent nor queued, and ask the
     /// language about the whole set while the commit loop waits for the lock.
+    /// Every unsent link is queued only after a push that sent nothing: after
+    /// one that sent some batches, it would queue those again.
     pub async fn share_links_after_publish(&self) -> bool {
         let sharing = self.share_links_mutex.lock().await;
-        self.share_links_missing_remotely(ShareScope::Publish, &sharing)
+        match self
+            .share_links_missing_remotely(ShareScope::Publish, &sharing)
             .await
-            || self.queue_unsent_shared_links()
+        {
+            Pass::Done => true,
+            Pass::NothingSent => self.queue_unsent_shared_links(),
+            Pass::PartlySent => false,
+        }
     }
 
     /// Commits the Shared links the link language lacks. Callers:
@@ -168,19 +189,19 @@ impl PerspectiveInstance {
         &self,
         scope: ShareScope,
         _sharing: &MutexGuard<'_, ()>,
-    ) -> bool {
+    ) -> Pass {
         let uuid = self.uuid.clone();
 
         // Clone link_language without holding the lock
         let Some(mut link_language) = self.link_language.read().await.clone() else {
-            return false;
+            return Pass::NothingSent;
         };
         let Some(local_links) = self.shared_links("ensure_public_links_are_shared") else {
-            return false;
+            return Pass::NothingSent;
         };
 
         let Some(unsent) = self.unsent_additions("ensure_public_links_are_shared") else {
-            return false;
+            return Pass::NothingSent;
         };
 
         let asks_missing = link_language.has(Capability::PerspectiveMissing);
@@ -193,10 +214,10 @@ impl PerspectiveInstance {
                 .map(|remote| links_missing_remotely(&local_links, &remote, &unsent))
         };
         let Some(mut links_to_commit) = missing else {
-            return false;
+            return Pass::NothingSent;
         };
         if links_to_commit.is_empty() {
-            return true;
+            return Pass::Done;
         }
 
         // A fallback sync catches up the few links a commit missed. Most of
@@ -208,7 +229,7 @@ impl PerspectiveInstance {
                 "ensure_public_links_are_shared: refusing to commit {} of {} local shared links for perspective {}: the link language lacks most of them, so its view of the remote is incomplete, not the remote",
                 links_to_commit.len(), local_links.len(), uuid
             );
-            return false;
+            return Pass::NothingSent;
         }
 
         // The scan took many calls: ask again about the links it found, so a
@@ -220,7 +241,7 @@ impl PerspectiveInstance {
             let Some(still_missing) =
                 ask_missing(&mut link_language, &links_to_commit, &uuid).await
             else {
-                return false;
+                return Pass::NothingSent;
             };
             links_to_commit = still_missing;
         }
@@ -229,21 +250,22 @@ impl PerspectiveInstance {
         // commit queued meanwhile is the queue's to send. One queued during the
         // commits below is sent twice, which the link server takes once.
         let Some(unsent_now) = self.unsent_additions("ensure_public_links_are_shared") else {
-            return false;
+            return Pass::NothingSent;
         };
         let unsent_now: HashSet<_> = unsent_now.iter().map(link_identity).collect();
         links_to_commit.retain(|l| !unsent_now.contains(&link_identity(l)));
         if links_to_commit.is_empty() {
-            return true;
+            return Pass::Done;
         }
 
-        // In batches of at most `MAX_COMMIT_BYTES`: the whole set of a large
-        // perspective is more than one commit carries. A failure leaves the
-        // batches before it sent. A fallback pass asks about the rest again;
-        // at publish the rest goes to the queue, and the batches the room took
-        // are not sent again. Each batch, and the rest before it is queued,
-        // keeps only the links the store still holds as Shared
-        // (`still_shared`): the language was asked, and each commit awaited.
+        // In batches of at most `MAX_COMMIT_BYTES`, a larger link alone: the
+        // whole set of a large perspective is more than one commit carries. A
+        // failure leaves the batches before it sent. A fallback pass asks about
+        // the rest again; at publish the rest goes to the queue, and the
+        // batches the room took are not sent again. Each batch, and the rest
+        // when it is queued, keeps only the links the store still holds as
+        // Shared (`still_shared`): the language was asked, and each commit
+        // awaited.
         let links_count = links_to_commit.len();
         let batches = match commit_batches(
             &PerspectiveDiff::from_additions(links_to_commit),
@@ -255,12 +277,13 @@ impl PerspectiveInstance {
                     "ensure_public_links_are_shared: could not split {} links of perspective {} into commits: {}",
                     links_count, uuid, e
                 );
-                return false;
+                return Pass::NothingSent;
             }
         };
-        for (sent, batch) in batches.iter().enumerate() {
+        let mut on_failure = Pass::NothingSent;
+        for (index, batch) in batches.iter().enumerate() {
             let Some(batch) = self.still_shared(batch) else {
-                return false;
+                return on_failure;
             };
             if batch.additions.is_empty() {
                 continue;
@@ -270,24 +293,18 @@ impl PerspectiveInstance {
                     "Error calling link language's commit in ensure_public_links_are_shared: {:?}",
                     e
                 );
-                if scope != ShareScope::Publish {
-                    return false;
+                if scope == ShareScope::Publish && self.queue_still_shared(&batches[index..]) {
+                    return Pass::Done;
                 }
-                let Some(rest) = batches[sent..]
-                    .iter()
-                    .map(|b| self.still_shared(b))
-                    .collect::<Option<Vec<_>>>()
-                else {
-                    return false;
-                };
-                return self.queue_batches(&rest);
+                return on_failure;
             }
+            on_failure = Pass::PartlySent;
         }
         log::debug!(
             "Successfully committed {} links to link language in fallback sync",
             links_count
         );
-        true
+        Pass::Done
     }
 
     /// `batch` without the links the store no longer holds as Shared: a link
@@ -358,9 +375,11 @@ impl PerspectiveInstance {
     }
 
     /// Queues every Shared link that no queued or parked diff holds, as pending
-    /// diffs of at most `MAX_COMMIT_BYTES` each, so the queue never reads or
-    /// rewrites one row holding the whole set. A link the room already has is sent again; the link
-    /// language drops the duplicate. False when the queue could not be written.
+    /// diffs of at most `MAX_COMMIT_BYTES` each (a larger link alone), so the
+    /// queue never reads or rewrites one row holding the whole set
+    /// (`queue_still_shared`). A link the room already has is sent again; the
+    /// link language drops the duplicate. False when the queue could not be
+    /// written.
     fn queue_unsent_shared_links(&self) -> bool {
         let Some(shared) = self.shared_links("share_links_after_publish") else {
             return false;
@@ -377,7 +396,7 @@ impl PerspectiveInstance {
             &PerspectiveDiff::from_additions(additions),
             MAX_COMMIT_BYTES,
         ) {
-            Ok(batches) => self.queue_batches(&batches),
+            Ok(batches) => self.queue_still_shared(&batches),
             Err(e) => {
                 log::error!(
                     "share_links_after_publish: could not split {} shared links of perspective {} into commits: {}",
@@ -388,10 +407,39 @@ impl PerspectiveInstance {
         }
     }
 
-    /// Queues `batches` for the pending-diffs loop, one row each, after the push
-    /// to a new neighbourhood failed; an empty batch is skipped. False when the
-    /// queue could not be written.
-    fn queue_batches(&self, batches: &[PerspectiveDiff]) -> bool {
+    /// Queues `batches` for the pending-diffs loop, one row each, without the
+    /// links the store no longer holds as Shared (`still_shared`); an emptied
+    /// batch is skipped. False when the store or the queue could not be read
+    /// or written.
+    ///
+    /// The check and the queue write hold `persist_lock`, so a local removal
+    /// of a link lands wholly before the check or wholly after the write.
+    /// Every local store write holds `persist_lock` (`persist_link_diff`,
+    /// `commit_batch_if`), and the outbound commit that sends or queues the
+    /// removal (`spawn_commit_and_handle_error`) starts after its store write,
+    /// or inside the same `persist_lock` section (`commit_batch_if`). A
+    /// removal written before this section: the check drops the link. One
+    /// written after: its commit starts after these rows are queued, so it
+    /// queues the removal behind them (or the loop has sent them), and the
+    /// queue's newest operation on the link is the removal. Without the lock,
+    /// a removal between the check and the write is queued before the
+    /// addition, and the addition, kept as the newest, brings the link back
+    /// for every member. No await happens under the lock; the caller's
+    /// `share_links_mutex` is taken before it, never after.
+    fn queue_still_shared(&self, batches: &[PerspectiveDiff]) -> bool {
+        let _persisting = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(batches) = batches
+            .iter()
+            .map(|b| self.still_shared(b))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        #[cfg(test)]
+        test_hooks::run_between_check_and_queue();
         let db = crate::db_backend::db_backend();
         let count: usize = batches.iter().map(|b| b.additions.len()).sum();
         match batches
@@ -413,6 +461,28 @@ impl PerspectiveInstance {
                 );
                 false
             }
+        }
+    }
+}
+
+/// A test's step between the store check of the links a push queues and their
+/// queue write, where a concurrent write could land.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static BETWEEN_CHECK_AND_QUEUE: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    /// Runs `step` once, the next time this thread is between the check and the write.
+    pub(crate) fn between_check_and_queue(step: impl FnOnce() + 'static) {
+        BETWEEN_CHECK_AND_QUEUE.with(|hook| *hook.borrow_mut() = Some(Box::new(step)));
+    }
+
+    pub(super) fn run_between_check_and_queue() {
+        if let Some(step) = BETWEEN_CHECK_AND_QUEUE.with(|hook| hook.borrow_mut().take()) {
+            step();
         }
     }
 }
