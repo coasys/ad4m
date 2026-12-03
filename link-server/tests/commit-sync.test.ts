@@ -303,7 +303,7 @@ test("sync from an early cursor returns every later diff, past 10,000 commits", 
       let sequence = 0;
       for (let next: number | null = since; next !== null; ) {
         const res = await getJson<{ diffs: PerspectiveDiff[]; sequence: number; next: number | null }>(
-          `${server.url}/rooms/${roomId}/sync?since=${next}&limit=5000`, token,
+          `${server.url}/rooms/${roomId}/sync?since=${next}`, token,
         );
         assert.equal(res.status, 200);
         diffs.push(...res.body.diffs);

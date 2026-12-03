@@ -22,11 +22,10 @@ import { request } from "node:http";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
+import { MAX_PAGE_ITEMS, PAGE_BYTES } from "../src/routes.js";
 import { authenticateAgent, createTestAgent, startTestServer, type TestServerHandle } from "../tests/helpers.js";
 
 const LINKS = Number(process.env.LINKS ?? 30_000);
-const RENDER_PAGE = Number(process.env.RENDER_PAGE ?? 500);
-const SYNC_PAGE = Number(process.env.SYNC_PAGE ?? 100);
 /** Mean decrypted link size in the team room (DEFECTS PERF-48). */
 const PLAINTEXT_BYTES = 575;
 
@@ -115,8 +114,8 @@ async function pagedRender(server: TestServerHandle, roomId: string, token: stri
   let pages = 0, maxBytes = 0, maxMs = 0, totalBytes = 0;
   const started = performance.now();
   do {
-    const q: string = `limit=${RENDER_PAGE}` + (next ? `&next=${encodeURIComponent(next)}` : "");
-    const res = await get(`${server.url}/rooms/${roomId}/render?${q}`, token, acceptEncoding);
+    const q = next ? `?next=${encodeURIComponent(next)}` : "";
+    const res = await get(`${server.url}/rooms/${roomId}/render${q}`, token, acceptEncoding);
     const plain = decoded(res);
     next = (JSON.parse(plain.toString("utf8")) as { next: string | null }).next;
     pages++;
@@ -132,7 +131,7 @@ async function pagedSync(server: TestServerHandle, roomId: string, token: string
   let pages = 0, maxBytes = 0, maxMs = 0, totalBytes = 0;
   const started = performance.now();
   for (;;) {
-    const res = await get(`${server.url}/rooms/${roomId}/sync?since=${since}&limit=${SYNC_PAGE}`, token, acceptEncoding);
+    const res = await get(`${server.url}/rooms/${roomId}/sync?since=${since}`, token, acceptEncoding);
     const plain = decoded(res);
     const next = (JSON.parse(plain.toString("utf8")) as { next: number | null }).next;
     pages++;
@@ -153,7 +152,7 @@ async function main(): Promise<void> {
   try {
     console.log(
       `room: ${LINKS} encrypted links of ${plaintextLink(0).length} plaintext bytes, one per diff; ` +
-      `render page ${RENDER_PAGE} links, sync page ${SYNC_PAGE} diffs\n`,
+      `pages of up to ${PAGE_BYTES} bytes or ${MAX_PAGE_ITEMS} items\n`,
     );
     const rows: string[][] = [];
     const metrics: { metric: string; value: number; unit: string; better: "lower"; params: Record<string, number | string> }[] = [];
