@@ -26,6 +26,21 @@ use crate::types::{LinkExpression, PerspectiveDiff};
 use deno_core::error::AnyError;
 use std::sync::PoisonError;
 
+/// Test-only: perspectives (by uuid) whose next remote-diff writes fail as a
+/// store transaction that cannot start or commit would, so a test can see that
+/// the failure reaches the link language instead of being logged away.
+#[cfg(test)]
+pub(crate) static FAIL_REMOTE_WRITES: std::sync::Mutex<Vec<String>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn induced_store_failure(uuid: &str) -> Result<(), AnyError> {
+    if FAIL_REMOTE_WRITES.lock().unwrap().iter().any(|u| u == uuid) {
+        return Err(deno_core::anyhow::anyhow!("induced store failure"));
+    }
+    Ok(())
+}
+
 /// Drop from a remote diff every addition whose verdict is `invalid`: its
 /// proof does not verify against its own `author`, or the signer's key log
 /// rules the key out. A `cantCheck` link stays (its signer's log is not
@@ -92,13 +107,13 @@ impl PerspectiveInstance {
         let removals = diff
             .removals
             .into_iter()
-            .filter(|l| applied("removal", l, self.sparql_store.remove_remote_link(l)))
+            .filter(|l| applied("removal", l, self.remote_write(|| self.sparql_store.remove_remote_link(l))))
             .collect();
         let additions = diff
             .additions
             .into_iter()
             .filter(|l| !effects.covers(l))
-            .filter(|l| applied("addition", l, self.sparql_store.add_remote_link(l)))
+            .filter(|l| applied("addition", l, self.remote_write(|| self.sparql_store.add_remote_link(l))))
             .collect();
         let applied = PerspectiveDiff {
             additions,
@@ -119,5 +134,14 @@ impl PerspectiveInstance {
             self.clear_shape_cache();
         }
         Ok((applied, effects))
+    }
+
+    fn remote_write(
+        &self,
+        write: impl FnOnce() -> Result<bool, AnyError>,
+    ) -> Result<bool, AnyError> {
+        #[cfg(test)]
+        induced_store_failure(&self.uuid)?;
+        write()
     }
 }
