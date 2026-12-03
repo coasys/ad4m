@@ -708,10 +708,11 @@ impl LayerSelector {
         let short = traffic > 0 && (estimate as f64) < traffic as f64;
         let collapsed = traffic > 0 && (estimate as f64) <= traffic as f64 * STEP_DOWN_IMMEDIATE;
         if short {
-            // A dip keeps the upgrade hold. A collapse ends it, and so does its
-            // end finding the estimate under the traffic: nothing is granted.
+            // A dip keeps the upgrade hold. A collapse ends it, so does an
+            // estimator that cannot probe, and so does its end finding the
+            // estimate under the traffic: nothing is granted.
             let hold_end = state.hold_since.map(|since| since + UPGRADE_HOLD);
-            let hold_end = hold_end.filter(|&end| !collapsed && now < end);
+            let hold_end = hold_end.filter(|&end| can_probe && !collapsed && now < end);
             if hold_end.is_none() {
                 state.hold_since = None;
             }
@@ -1662,6 +1663,26 @@ mod tests {
         // It can again.
         sim.estimate(3_000_000, true);
         assert_eq!(sim.s.next_wake(), Some(sim.now + UPGRADE_HOLD));
+    }
+
+    #[test]
+    fn a_dip_that_cannot_probe_ends_the_hold() {
+        // One low: 200k of traffic, 600k with the step, 750k with headroom.
+        let mut sim = Sim::new(&[[200_000, 600_000, 1_500_000]]);
+        sim.estimate(3_000_000, true);
+        let start = sim.now;
+        sim.advance(500);
+        // Under the traffic, over half of it: a dip, not a collapse.
+        sim.estimate(150_000, false);
+        assert!(sim.s.receivers[&RECEIVER].hold_since.is_none());
+        // It can probe again, under the headroom line: no new hold, and the
+        // 3M read before buys nothing.
+        sim.advance(1_000);
+        sim.estimate(700_000, true);
+        sim.advance(UPGRADE_HOLD.as_millis() as u64 - 1_500);
+        assert_eq!(sim.now, start + UPGRADE_HOLD);
+        sim.s.run_due(sim.now);
+        assert_eq!(sim.caps(), [0]);
     }
 
     #[test]

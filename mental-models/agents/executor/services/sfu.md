@@ -30,6 +30,8 @@ Two checks decide who controls calls:
 
 `sfu.ensureMembership` lets the operator register any DID as a neighbourhood member, for tests and bridges.
 
+A simulcast sender sends one video as up to three layers, and the SFU forwards one of them to each receiver, within the receiver's bandwidth estimate. A step to a higher layer needs a 2 s hold. The hold starts when the estimate is at least 1.25 times the traffic with that step, and a dip does not restart it. At its end, the highest estimate of the hold must be at least 1.25 times that traffic, and the latest estimate must be at least that traffic. A collapse of the estimate, or an estimator that cannot probe, ends the hold (`LayerSelector` in [simulcast.rs](../../../../rust-executor/src/sfu/simulcast.rs)).
+
 | Limit | Value |
 |---|---|
 | rooms per executor | 256 |
