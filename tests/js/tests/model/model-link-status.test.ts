@@ -13,14 +13,12 @@
  * pre-#1116 read returns both, whoever asks.
  *
  * A typed relation is read from links of the same status. `remarks` below is a
- * `@HasMany` to a flagged class, so the SDK gives it a generated conformance
- * getter, and the relation is filled by that getter rather than by the
- * filtered hydration read. Its only link is Local.
+ * `@HasMany` to a flagged class: the read takes the relation links of the
+ * status, and keeps the targets that are instances of the class. Its only link
+ * is Local.
  *
- * The last case pins how `linkStatus` combines with #1113's
- * `includeUnverified`: both apply to the same link, so a Local link whose
- * signature does not verify is read only with `includeUnverified`, and never
- * under `linkStatus: 'shared'`.
+ * The last case pins that a Local link whose signature does not verify is not
+ * read under any `linkStatus` (issue #1113).
  *
  * `where` follows the same rule: a Shared-only `where` on the Local note does
  * not return the card, nor count it. Class membership is different: it comes
@@ -70,7 +68,7 @@ class LinkStatusCard extends Ad4mModel {
   @Property({ through: "lsc://note" })
   note: string = "";
 
-  /** Typed relation: filled by its generated conformance getter. */
+  /** Typed relation: its targets are instances of the class. */
   @HasMany(() => LinkStatusRemark, { through: "lsc://remark" })
   remarks: string[] = [];
 }
@@ -130,8 +128,7 @@ describe("Ad4mModel — linkStatus reads", function () {
     remark.body = "shared body";
     await remark.save();
     remarkId = remark.id;
-    // Flagged Local as well: the typed relation's generated getter checks the
-    // target's flag under the same status.
+    // Flagged Local as well.
     await perspective.add(
       new Link({ source: remarkId, predicate: "lsc://type", target: "lsc://remark" }),
       "local"
@@ -272,7 +269,7 @@ describe("Ad4mModel — linkStatus reads", function () {
   });
 
   // Runs last: it adds a forged Local `note` link the cases above must not see.
-  it("combines with includeUnverified on the same link", async () => {
+  it("does not read an unverified link under any linkStatus", async () => {
     // The agent's own signed Local note, with its target swapped after signing
     // and its timestamp moved later, written Local. It does not verify.
     const [signed] = await perspective.get(
@@ -289,33 +286,25 @@ describe("Ad4mModel — linkStatus reads", function () {
       proof: { key: signed.proof.key, signature: signed.proof.signature },
     } as LinkExpression;
     await perspective.addLinkExpression(forged, "local");
-    // A display read never returns a link whose verdict is invalid. The
-    // `includeUnverified` cases below read the stored link and its status.
+    // A display read never returns a link whose verdict is invalid.
     const shown = (
       await perspective.get(new LinkQuery({ source: cardId, predicate: "lsc://note" }))
     ).find((l) => l.data.target === forged.data.target);
     expect(shown, "perspective.get hides the forged link").to.not.exist;
 
-    const unverified = forged.data.target;
-    const cases: [object, boolean][] = [
-      [{}, false],
-      [{ includeUnverified: true }, true],
-      [{ linkStatus: "local" }, false],
-      [{ linkStatus: "local", includeUnverified: true }, true],
-      [{ linkStatus: "shared" }, false],
-      [{ linkStatus: "shared", includeUnverified: true }, false],
-    ];
-    for (const [flags, read] of cases) {
+    // Precondition: the forged link is stored.
+    const stored = await ad4m.perspective.queryLinks(
+      perspective.uuid,
+      new LinkQuery({ source: cardId, predicate: "lsc://note", includeUnverified: true })
+    );
+    expect(stored.map((l) => l.data.target)).to.include(forged.data.target);
+
+    for (const flags of [{}, { linkStatus: "local" }, { linkStatus: "shared" }]) {
       const card = await find({ ...flags, links: ["note"] });
       const rows = (card.__links?.note ?? []).map((l) => l.data.target);
       const label = JSON.stringify(flags);
-      if (read) {
-        expect(card.note, label).to.equal("unverified local note");
-        expect(rows, label).to.include(unverified);
-      } else {
-        expect(card.note, label).to.not.equal("unverified local note");
-        expect(rows, label).to.not.include(unverified);
-      }
+      expect(card.note, label).to.not.equal("unverified local note");
+      expect(rows, label).to.not.include(forged.data.target);
     }
   });
 });

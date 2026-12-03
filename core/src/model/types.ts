@@ -2,7 +2,7 @@
  * Shared type definitions for the Ad4mModel system.
  *
  * Extracted into a standalone module so that utility files
- * (`decorators.ts`, `query-common.ts`, etc.) can import types without
+ * (`decorators.ts`, `parent.ts`, etc.) can import types without
  * creating circular runtime dependencies on `Ad4mModel.ts`.
  */
 
@@ -66,13 +66,15 @@ export type Where = {
    * Only instances that are valid outputs of a completed run of `flow`
    * (optionally: of a run settled into terminal state `state`).
    *
-   * Decided executor-side by cryptographic receipt verification, not by a
+   * The executor decides this by cryptographic receipt verification, not by a
    * property: an instance passes only when a verified receipt of the flow
    * names it among the outputs its quorum committed to AND its live content
    * still matches that commitment. Fail-closed — a forged, unverifiable or
    * stale receipt excludes the instance — and applied BEFORE `limit`/
-   * `offset`, so a page of N is N valid outputs. Only supported as a
-   * top-level key on the queried class; anywhere else the query errors.
+   * `offset`, so a page of N is N valid outputs. It is a top-level key of
+   * `where` on the queried class; a nested `where` is refused. A live query
+   * asks the executor again when the receipt links change, and when a link of
+   * an instance that was a valid output changes.
    */
   producedByFlow?: ProducedByFlowFilter;
   [propertyName: string]: WhereCondition | undefined;
@@ -108,8 +110,8 @@ export type Order = { [propertyName: string]: "ASC" | "DESC" };
  * the built-in `Container`. That is the targets of `id`'s `ad4m://has_child`
  * links, whatever `id` is, and the targets of the `children` relation (by name,
  * or aliased to `children`) of every class `id` is an instance of. The caller
- * names no class and no predicate; the executor resolves them from the
- * installed classes. See {@link ContainedScope}.
+ * names no class and no predicate; the read takes them from the registered
+ * classes (the shape catalog of the query compiler). See {@link ContainedScope}.
  */
 export type Scope =
   | { model: typeof Ad4mModel; id: string; field?: string }
@@ -119,8 +121,8 @@ export type Scope =
 
 /**
  * Contained in `id`, through `Container`: `{ id }` and nothing else. A
- * misspelt extra field (`{ id, predicat }`) is an error in the executor,
- * never a containment read.
+ * misspelt extra field (`{ id, predicat }`) is refused, never a containment
+ * read.
  */
 export interface ContainedScope {
   id: string;
@@ -157,9 +159,9 @@ export type TraverseScope = TraverseByPredicate | TraverseByModel | TraverseByCo
 
 /**
  * A traversal over containment, through the built-in `Container`: it names no
- * predicate, and follows every edge the executor resolves from the installed
- * classes — `ad4m://has_child` on any node, and each class's own `children`
- * relation on its instances. `direction: 'in'` from a record reaches whatever
+ * predicate, and follows every containment edge of the registered classes —
+ * `ad4m://has_child` on any node, and each class's own `children` relation on
+ * its instances. `direction: 'in'` from a record reaches whatever
  * holds it: `Container.findAll(p, { parent: { ids: [x], direction: 'in' } })`.
  *
  * The rows are the queried class; the nodes a transitive walk passes through
@@ -205,11 +207,10 @@ export interface TraverseOptions {
    * rebuild a tree, read the inverse relation (`@BelongsToOne`) alongside it and
    * assemble from the parent each row reports.
    *
-   * Excludes every named anchor, not just the one a given row was reached through — a caller
-   * naming two anchors where one sits below the other gets neither back, exactly as with `levels`.
-   * An anchor is where the read started, not something it found, and that holds in a cycle too.
+   * The result never has an anchor of the walk, also when a cycle reaches one, and also when one
+   * anchor is below another. An anchor is where the read started, not something it found.
    *
-   * Refused alongside `levels`, which is the bounded form of the same walk.
+   * Refused with `levels`, which is the bounded form of the same walk.
    */
   transitive?: boolean;
   /**
@@ -220,65 +221,42 @@ export interface TraverseOptions {
    */
   direction?: 'out' | 'in';
   /**
-   * Keep at most this many results per anchor — "the top 5 replies under each
-   * of these 20 comments" in one query.
+   * Keep at most this number of results for each anchor — "the top 5 replies under each of these
+   * 20 comments".
    *
-   * The store applies it while it selects ids (a SPARQL 1.2 `LATERAL`
-   * subquery for each anchor), before hydration: a branch with 3,000 replies
-   * hydrates 5.
+   * The store applies `where`, then `order`, then this limit, in the query that selects the ids
+   * (a SPARQL 1.2 `LATERAL` subquery for each anchor). Thus a branch with 3,000 replies reads 5.
+   * The walk is one step, so an anchor that another anchor holds can be a result.
    *
-   * Pair it with `order` — without one the "top" N is whatever the store
-   * happened to return first. A global `limit`/`offset` is applied to the
-   * sliced union afterwards, not before it.
+   * Give an `order`. With none, each anchor keeps its oldest instances. A `limit` or `offset` of
+   * the query applies to the union after this limit.
    *
-   * A `where` the store cannot evaluate (a bare `author` condition, for one)
-   * is applied after hydration, so after the slice: a row it removes has
-   * still taken one of its anchor's places, and that anchor comes back with
-   * fewer than N even when more matching rows exist. Filtering first would
-   * mean fetching every anchor's rows whole, which is what the limit avoids.
-   *
-   * Refused alongside `levels`, which applies its own per-anchor limit at
-   * every depth.
+   * Refused with `levels` (which has a limit for each depth) and with `transitive`.
    */
   limitPerAnchor?: number;
   /**
-   * With `transitive`, stop the walk after this many hops (`1` is the direct
-   * neighbours). Refused without `transitive` and alongside `levels`.
+   * With `transitive`, stop the walk after this number of steps (`1` is the direct neighbours).
+   * Refused without `transitive`.
    */
   maxDepth?: number;
   /**
-   * Walk the relation level by level, keeping this many results per anchor at each depth —
-   * `[10, 5, 3]` is "ten replies, five under each of those, three under each of *those*".
+   * Walk the relation depth by depth, and keep this number of results for each node of a depth —
+   * `[10, 5, 3]` is "ten replies, five under each of those, three under each of those".
    *
-   * The walk happens in the executor, which is the point of it. A caller can drive the same walk by
-   * asking for one level and using the ids as the next level's anchors, but each step is then a
-   * network round trip, and a UI that draws as each answer lands shows the tree assembling itself a
-   * level at a time. Inside the executor the levels are sequential queries against a local store
-   * with nothing serialised between them, and the records are hydrated once for the union — so
-   * three levels cost one request and one hydration rather than three of each.
+   * The SDK asks one query for each depth, and then reads the rows of all the results together.
    *
-   * Results come back flat and breadth-first; read the inverse relation alongside to rebuild the
-   * tree, exactly as with `transitive`. The anchors are excluded from their own result, also as
-   * with `transitive` — a walk that reaches an anchor again, through a cycle or because one anchor
-   * was named below another, reports it at neither place.
+   * The results are one flat list, nearest first when there is no `order`. Read the inverse
+   * relation also to make the tree again, as with `transitive`. The result never has an anchor of
+   * the walk: a walk that reaches an anchor again, through a cycle or because one anchor is below
+   * another, does not give it.
    *
-   * Each record appears once, under whichever anchor the ordering reaches first — a reply to two
-   * of the anchors is one reply, not two. It does not spend a place in the other anchors' breadth
-   * either: they fill theirs with replies of their own, so a breadth of five means five distinct
-   * records wherever five exist.
+   * Each instance is there one time, under the first anchor that the order reaches. It does not
+   * use a place of another anchor: that anchor fills its limit with other instances.
    *
-   * A global `limit`/`offset` applies to that flat union once, after every level has been cut to
-   * its own breadth — not to each level.
+   * `where` applies at each depth before the limit, so the walk continues only from instances
+   * that agree with it. A `limit` or `offset` of the query applies one time to the flat list.
    *
-   * As with `limitPerAnchor`, each level is cut before any `where` the store cannot evaluate, so a
-   * row that filter removes still took a place at its level. The walk has already descended below
-   * that row by then, so its own replies can come back without it.
-   *
-   * Combining this with `transitive` or `limitPerAnchor` is an **error**, not a preference the
-   * executor resolves: `transitive` is the unbounded form of the same walk, and `limitPerAnchor`
-   * has no place to act when the walk sets a per-anchor limit at every depth itself. (It is not a
-   * substitute either — with a single anchor at the top there is one group, so it caps the total
-   * rather than the breadth at each level.) Put the first level's breadth in `levels[0]`.
+   * Refused with `transitive` and with `limitPerAnchor`.
    */
   levels?: number[];
 }
@@ -297,7 +275,7 @@ export function isTraverseScope(scope: Scope): scope is TraverseScope {
  * Describes which relations to eager-load when querying.
  *
  * Each value is either:
- * - `true` — hydrate the relation one level deep
+ * - `true` — read the relation one level deep
  * - A `RelationSubQuery` — scoped sub-query (filter / sort / paginate / nested include)
  *
  * @example
@@ -319,7 +297,7 @@ export interface IncludeMap {
 
 /**
  * A lightweight projection that computes a scalar or list value from a relation
- * without fully hydrating the linked instances.
+ * without reading the linked instances in full.
  *
  * Keys in `IncludeMap` that begin with `$` are treated as projections.
  * Results are attached directly to each queried instance under the same key.
@@ -334,8 +312,10 @@ export interface IncludeMap {
  *   }
  * });
  * posts[0].$likeCount  // number
- * posts[0].$myLike     // string ID or null
+ * posts[0].$myLike     // the record, or null
  * ```
+ *
+ * A relation that names no target class and is not `polymorphic` gives IDs.
  */
 export interface IncludeProjection {
   /** The relation name on the parent model to project over. */
@@ -351,29 +331,16 @@ export interface IncludeProjection {
    * query is already grouped per parent and already asked of every row at once,
    * so this adds no round trip.
    *
-   * Cannot be combined with a filter on the link's author or timestamp: those
-   * read the reification of one link, and a path has none. Such a projection is
-   * skipped with a warning rather than silently answering a different question.
+   * A transitive projection is a count. It cannot be combined with a filter on
+   * the link's author: that reads one link, and a path has none.
    */
   transitive?: boolean;
-  /**
-   * Bare class name of the projection target.  Set automatically by
-   * `prepareModelQueryParams`; the executor resolves the target's shape
-   * through its in-memory cache when applying projection where filters.
-   * @internal
-   */
-  targetClassName?: string;
-  /** Post-hydration where clause applied to the target instances. */
+  /** Which target instances to keep. */
   where?: Where;
   /** Limit results (when 1, the attached value is unwrapped to a scalar). */
   limit?: number;
   /** Order results before applying limit. */
   order?: Order;
-}
-
-/** Type guard for IncludeProjection objects. */
-export function isIncludeProjection(val: unknown): val is IncludeProjection {
-  return typeof val === 'object' && val !== null && 'from' in val;
 }
 
 export type Query = {
@@ -401,81 +368,44 @@ export type Query = {
   limit?: number;
   /**
    * Keyset cursor: `""` for the first page, then the previous result's
-   * `nextCursor`. Needs the timestamp order (no `order`, or one of
-   * `timestamp` / `createdAt` / `updatedAt`, either direction), a `limit`, and
-   * no non-zero `offset`; the executor refuses it on any other query. Unlike
-   * `offset`, a row added before the cursor does not shift the next page.
-   * The subscribe RPC rejects a cursor, so `Ad4mModel.query` and `queryOf` drop it before sending.
+   * `nextCursor`. Needs the order of creation (no `order`, or `createdAt` /
+   * `timestamp`, either direction), a `limit`, and no non-zero `offset`; any
+   * other query is refused. Unlike `offset`, a row added before the cursor does
+   * not shift the next page. A live query has no cursor, so `Ad4mModel.query`
+   * and `queryOf` drop it.
    */
   after?: string;
-  /** Ask for `totalCount`. Without it the result has none and the executor runs no COUNT query. */
+  /** Ask for `totalCount`. Without it the result has none and no count query runs. */
   count?: boolean;
-  /**
-   * When true, SPARQL property getters (@Property with `getter`) ARE evaluated
-   * during collection hydration.  Defaults to true — getters run post-pagination
-   * via batched VALUES queries so the cost is O(getters), not O(instances × getters).
-   *
-   * Set to false to explicitly skip getter evaluation for performance-sensitive
-   * queries where getter-backed properties are not needed.
-   */
-  deepQuery?: boolean;
   /**
    * Read instances as they exist in links of one status only.
    *
-   * `'shared'` hydrates from Shared links only: every property, relation,
+   * `'shared'` reads Shared links only: every property, relation,
    * `author` and `updatedAt` comes from links that are gossiped to the
    * neighbourhood, and none from this executor's Local links. That is the
    * read to use when showing data to another user (#1024). `'local'` is the
    * converse. Unset or `null` (the default) reads both, and a property
    * declared `local: true` still reads only its Local links.
    *
-   * Relations include typed `@HasMany` / `@HasOne` relations, which are filled
-   * by the conformance getter the SDK generates: the executor adds the status
-   * check to that getter's relation link. A hand-written `getter` runs on the
-   * dataset of the read: under `'shared'` it reads admitted Shared links
-   * only. Under `'local'` it reads admitted links of both statuses, unless
-   * it names `GRAPH <ad4m://graph/local>` itself.
+   * A getter is SPARQL on all the links that the caller can see, so it cannot read
+   * the Shared links alone. Under `'shared'` a read that needs a getter is refused:
+   * a field with a hand-written `getter`, and a relation with a `where`. Under
+   * `'local'` a getter reads admitted links of both statuses, unless it names
+   * `GRAPH <ad4m://graph/local>` itself.
    *
-   * Included relations and the instances a `$` projection hydrates inherit
-   * the setting, unless an include's sub-query sets its own. The `__links`
-   * rows (see {@link Query.links}) are restricted the same way.
+   * One query has one link status: included relations and `$` projections have
+   * it too, and an include that asks for another one is refused. The `__links`
+   * rows (see {@link Query.links}) are restricted the same way. A read never
+   * gives a link whose signature did not verify.
    *
-   * Combines with {@link Query.includeUnverified}: a link must have the
-   * requested status **and** pass the signature check, both on the same link.
-   * So a Local link whose signature did not verify is withheld under
-   * `linkStatus: 'local'` too, and comes back only with
-   * `linkStatus: 'local', includeUnverified: true` (or with no `linkStatus`
-   * and `includeUnverified: true`).
-   *
-   * Scope: this restricts the links that hydrate an instance and the links
-   * that select it by value (`where`, `count`/`totalCount`, `$` projections,
+   * Scope: this restricts the links that fill an instance and the links that
+   * select it by value (`where`, `count`/`totalCount`, `$` projections,
    * `parent` scopes and the order behind `limit`/`offset`). Class membership
    * is read from the executor's type index, not from links of the read: under
    * `'shared'` an instance must be a member through Shared links only; under
    * `'local'` and with no status it is a member through Shared or Local links.
    */
   linkStatus?: LinkStatus;
-  /**
-   * Also hydrate from links whose signature did not verify.
-   *
-   * By default the executor withholds every link whose stored signature
-   * verdict is not valid, so a forged or tampered link never becomes a
-   * property value, a relation target, `author` or `updatedAt`. That
-   * includes every `getter`, generated or hand-written. Set this to
-   * `true` only to *display* an unverified claim, e.g. a UI that marks a value
-   * as unverified. Anything that acts on the data, such as a vote counter or a
-   * role check, must leave it off.
-   *
-   * Included relations inherit the setting unless their sub-query sets its own.
-   *
-   * The same applies to the rows under `__links` and to what selects an
-   * instance by value: `where` (including a per-link `author`),
-   * `count`/`totalCount`, the order behind `limit`/`offset`, `parent` scopes
-   * and `$` projections, `transitive` ones included. With `true`, these read
-   * unverified links too. It does not change class membership: an instance is
-   * a member of a class only through links with a valid signature.
-   */
-  includeUnverified?: boolean;
   /**
    * Return the individual links behind each instance, with their own author,
    * timestamp, signature and signature verdict, under `instance.__links`. For
@@ -490,8 +420,8 @@ export type Query = {
    * or that names a reverse relation (`@BelongsToOne` / `@BelongsToMany`),
    * makes the query fail rather than answer `[]`.
    *
-   * The rows are read by a second query after the instances are hydrated, so
-   * asking for them never changes `createdAt`, `updatedAt` or any property.
+   * The links are read by a query of their own, so asking for them never
+   * changes `createdAt`, `updatedAt` or any property.
    * See {@link LinkRow}.
    */
   links?: string[];
@@ -518,7 +448,9 @@ export interface LinkRow {
   author: string;
   timestamp: string;
   data: { source: string; predicate: string; target: string };
-  proof: { key: string; signature: string; valid: boolean; invalid: boolean };
+  proof: { key: string; signature: string; valid: boolean; invalid: boolean; anchor?: number };
+  /** The person whose device key signed the link, on a valid row. As `perspective.get()` gives it. */
+  person?: string;
   /**
    * Where this executor holds the link, spelled as `perspective.get()` spells
    * it. Absent only when the store recorded none. Not signed: it says nothing
@@ -542,7 +474,10 @@ export type LinksMap = Record<string, LinkRow[]>;
  * await post.get({ include: { comments: { order: { createdAt: 'DESC' }, limit: 5 } } });
  * ```
  */
-export type RelationSubQuery = Omit<Query, 'parent' | 'count' | 'after'>;
+export type RelationSubQuery = Omit<Query, 'parent' | 'count' | 'after'> & {
+  /** Read each member as a record of its own class, not of the target class of the relation. */
+  polymorphic?: boolean;
+};
 
 // ---------------------------------------------------------------------------
 // Typed Query DSL — Phase 1 of PLAN_6_TYPED_QUERIES.md
@@ -692,11 +627,11 @@ export type TypedRelationSubQuery<U extends Ad4mModel> = {
   include?: TypedIncludeMap<U>;
   limit?: number;
   offset?: number;
-  /** See {@link Query.linkStatus}. Inherited from the parent query when unset. */
+  /** See {@link Query.linkStatus}. An include has the status of its query. */
   linkStatus?: LinkStatus;
-  /** See {@link Query.includeUnverified}. Inherited from the parent query when unset. */
-  includeUnverified?: boolean;
   links?: string[];
+  /** See {@link RelationSubQuery.polymorphic}. */
+  polymorphic?: boolean;
 };
 
 /** Projection — `from` must be a real relation on T; `where`/`order` constrained to that target.
@@ -759,11 +694,8 @@ type StrictTypedQuery<T extends Ad4mModel> = {
   /** See {@link Query.after}. */
   after?: string;
   count?: boolean;
-  deepQuery?: boolean;
   /** See {@link Query.linkStatus}. */
   linkStatus?: LinkStatus;
-  /** See {@link Query.includeUnverified}. */
-  includeUnverified?: boolean;
   links?: string[];
 };
 

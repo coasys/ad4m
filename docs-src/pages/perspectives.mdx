@@ -209,7 +209,7 @@ For comprehensive examples and graph traversal patterns, see the [SPARQL Queries
 
 ### Live Queries
 
-A live query is a SPARQL query (or a model query, see [Model Classes](/developer-guides/model-classes)) whose result follows the perspective's links:
+A live query is a SPARQL query (or a read of a model class, see [Model Classes](/developer-guides/model-classes)) whose result follows the perspective's links:
 
 ```typescript
 const live = perspective.liveSparql(
@@ -230,7 +230,7 @@ stop();
 live.dispose();
 ```
 
-`liveSparql()` returns a `LiveQuery`, the one handle for every live query (`Model.query()` returns the same type for a model query). It has `first` (a promise of the opening result), `getSnapshot()` (the current `{ status, data, initial, ... }`, the same object until something changes), `subscribe(fn)` (calls `fn` at once when a value exists, then once per change, and returns an unsubscribe function), `onStatus(fn)` and `dispose()`. A result equal to the last one emits nothing: a resync or a re-open that finds the same rows is silent.
+`liveSparql()` returns a `LiveQuery`, the one handle for every live query (`Model.query()` returns the same type for the read of a model class). It has `first` (a promise of the opening result), `getSnapshot()` (the current `{ status, data, initial, ... }`, the same object until something changes), `subscribe(fn)` (calls `fn` at once when a value exists, then once per change, and returns an unsubscribe function), `onStatus(fn)` and `dispose()`. A result equal to the last one emits nothing: a resync or a re-open that finds the same rows is silent.
 
 The query reads what `querySparql()` reads. The executor runs it again after a write of a predicate that the query reads, and sends the rows that were added and removed. Writes that arrive close together give one update.
 

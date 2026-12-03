@@ -279,7 +279,7 @@ const replies = await perspective.querySparql(`
 `);
 ```
 
-`limitPerAnchor` of a model query uses the same form. A `LATERAL` subquery is also how a query computes
+`limitPerAnchor` of a model class read uses the same form. A `LATERAL` subquery is also how a query computes
 one value for each instance, which a `getter` of a model class does for model reads.
 
 ## ADAM's SPARQL Extensions
@@ -364,9 +364,9 @@ const reactions = await perspective.querySparql(`
 `);
 ```
 
-## SPARQL vs. the Model Query Engine
+## SPARQL and the Model Classes
 
-For most application development, you won't write raw SPARQL. The **model query engine** (accessed via `Ad4mModel` or `perspective.modelQuery()`) handles query generation, hydration, filtering, sorting, and pagination automatically:
+For most applications, you do not write SPARQL. The reads of `Ad4mModel` write it for you, make instances from the rows, and filter, sort and page ([Query Engine](/developer-guides/model-classes#query-engine)):
 
 ```typescript
 // These are equivalent:
@@ -377,7 +377,7 @@ const results = await perspective.querySparql(`
   }
 `);
 
-// Model query (recommended for application code)
+// A model class read (use this in application code)
 const doneTodos = await Todo.findAll(perspective, {
   where: { state: "todo://done" }
 });
@@ -385,12 +385,12 @@ const doneTodos = await Todo.findAll(perspective, {
 
 **Use raw SPARQL when you need:**
 - Custom aggregations (COUNT, SUM, AVG)
-- Complex multi-hop traversals not expressible via the model query DSL
+- Multi-hop traversals that a model class query cannot express
 - Analytics and reporting queries
 - Direct access to link metadata
 - OPTIONAL patterns and UNION queries
 
-**Use the model query engine when you need:**
+**Use the model classes when you need:**
 - CRUD operations on model instances
 - Type-safe queries with `findAll` and the typed query object
 - Automatic hydration of related models
@@ -403,7 +403,7 @@ const doneTodos = await Todo.findAll(perspective, {
 - The Oxigraph store maintains indexes on subjects, predicates, and objects for fast lookups
 - Use specific patterns (filter on predicate, source, or target) rather than unbounded `?s ?p ?o` for best performance
 - `LIMIT` and `OFFSET` are handled efficiently by the query engine
-- For paginated model data, prefer `perspective.modelQuery()` which combines SPARQL with server-side hydration
+- For pages of model data, use the reads of the model classes (`Model.page`, `Model.paginate`)
 
 ## Security Note
 

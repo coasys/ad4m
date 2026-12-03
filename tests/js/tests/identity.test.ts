@@ -366,10 +366,6 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         };
         /** The notes that a logic read on the reader counts. */
         const counted = async () => (await RevocationNote.findAll(readerProxy)).map((n) => n.id).sort();
-        /** The notes that a model read with the opt-in returns. Class membership reads
-         *  verified links only, so the opt-in does not add a note. */
-        const optedIn = async () =>
-            (await RevocationNote.findAll(readerProxy, { includeUnverified: true })).map((n) => n.id).sort();
 
         // 1. d2 signs L1 before the revocation. The reader counts it, for the person.
         bOldKey = (await b.client.identity.status()).deviceKey;
@@ -442,10 +438,9 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         expect(l3.person).to.equal(did);
 
         // 7. At the end, the logic read counts L1 and L3, not the late link. L1 is still
-        // valid. The late link is not evidence of class membership, also with includeUnverified.
+        // valid. The late link is not evidence of class membership.
         expect((await onReaderLink("l1"))!.verdict).to.deep.equal({ kind: "valid" });
         expect(await counted()).to.deep.equal(["rev://l1", "rev://l3"]);
-        expect(await optedIn()).to.deep.equal(["rev://l1", "rev://l3"]);
         expect((await onReaderLink("late"))!.verdict).to.deep.equal({ kind: "flagged" });
     });
 

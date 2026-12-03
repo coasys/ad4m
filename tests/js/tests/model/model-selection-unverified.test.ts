@@ -1,18 +1,18 @@
 /**
  * Ad4mModel — an unverified link does not select an instance (issue #1120)
  *
- * `model_query` withholds links whose signature does not verify from the values
+ * A model read withholds links whose signature does not verify from the values
  * it returns. The same rule applies to what decides *which* instances are
- * returned: `where` (including a per-link `author`), `count` / `totalCount` and
- * the page behind `limit`. `includeUnverified: true` lifts it for those. It does
- * not lift it for class membership: a forged flag never makes an instance.
+ * returned: `where` (including a per-link `author`), `count` / `totalCount`, the
+ * page behind `limit` and class membership: a forged flag never makes an
+ * instance.
  *
  * The role check the flow engine builds on is "admin wrote an `agent -> X`
  * link": `where: { agent: { eq: X, author: admin } }`. Each forged link here
  * claims this agent (the admin) as its author and carries the agent's
  * signature over a different target, which is what a peer without the key can
- * produce. Where the opt-in applies, `includeUnverified: true` must see the
- * forged link, so no case can pass because the link never mattered.
+ * produce. A raw `queryLinks` with `includeUnverified` shows that the forged
+ * link is stored, so no case can pass because the link was never there.
  *
  * Run with:
  *   pnpm ts-mocha -p tsconfig.json --timeout 120000 --exit tests/model/model-selection-unverified.test.ts
@@ -25,6 +25,7 @@ import {
   Flag,
   Link,
   LinkExpression,
+  LinkQuery,
   Literal,
   Model,
   PerspectiveProxy,
@@ -63,6 +64,11 @@ describe("Ad4mModel — unverified links do not select instances", function () {
       data: { source, predicate, target },
       proof: { key: signed.proof.key, signature: signed.proof.signature },
     } as LinkExpression);
+    const stored = await ad4m.perspective.queryLinks(
+      perspective.uuid,
+      new LinkQuery({ source, predicate, includeUnverified: true }),
+    );
+    expect(stored.map((l) => l.data.target), "the forged link is stored").to.include(target);
     return signed;
   };
 
@@ -109,22 +115,17 @@ describe("Ad4mModel — unverified links do not select instances", function () {
     expect(await ids({ ...byMallory, limit: 10 })).to.deep.equal([]);
     expect(await SelectionGrant.count(perspective, byMallory)).to.equal(0);
 
-    expect(await ids({ ...byMallory, includeUnverified: true })).to.deep.equal([forgedGrant]);
-    expect(await SelectionGrant.count(perspective, { ...byMallory, includeUnverified: true })).to.equal(1);
-
     // The signed value still selects.
     expect(await ids({ where: { agent: { eq: "carol", author: admin } } })).to.deep.equal([forgedGrant]);
   });
 
-  it("a forged flag does not make a node an instance, with or without the opt-in", async () => {
+  it("a forged flag does not make a node an instance", async () => {
     const real = await grant("sgt://grant/real");
     const node = "sgt://node/retyped";
     await forge(node, "sgt://type", "sgt://other", "sgt://grant");
 
     expect(await ids({})).to.deep.equal([real]);
     expect(await SelectionGrant.count(perspective)).to.equal(1);
-    expect(await ids({ includeUnverified: true })).to.deep.equal([real]);
-    expect(await SelectionGrant.count(perspective, { includeUnverified: true })).to.equal(1);
   });
 
   it("a forged value does not take a slot on a page or in totalCount", async () => {
@@ -137,19 +138,11 @@ describe("Ad4mModel — unverified links do not select instances", function () {
     const b = await grant("sgt://grant/b");
     await perspective.add(new Link({ source: b, predicate: "sgt://name", target: Literal.from("x").toUrl() }));
 
-    const page = (includeUnverified?: boolean) =>
-      SelectionGrant.findAllAndCount(perspective, {
-        where: { name: "x" },
-        limit: 2,
-        includeUnverified,
-      });
-
-    const first = await page();
+    const first = await SelectionGrant.findAllAndCount(perspective, {
+      where: { name: "x" },
+      limit: 2,
+    });
     expect(first.results.map((g) => g.id)).to.deep.equal([a, b]);
     expect(first.totalCount).to.equal(2);
-
-    const opted = await page(true);
-    expect(opted.results.map((g) => g.id), "the opt-in selects c onto page 1").to.deep.equal([c, a]);
-    expect(opted.totalCount).to.equal(3);
   });
 });

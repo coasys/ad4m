@@ -1,6 +1,6 @@
 {
   "include": ["./src/**/*.ts", "./src/*.ts"],
-  "exclude": ["./src/*.test.ts", "./src/**/*.test.ts"],
+  "exclude": ["./src/*.test.ts", "./src/**/*.test.ts", "./src/query/testSpace.ts"],
   "compilerOptions": {
     /* Visit https://aka.ms/tsconfig.json to read more about this file */
     /* Basic Options */

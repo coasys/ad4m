@@ -18,9 +18,9 @@
  *      predicate the model does not declare (a subscribed revocation check
  *      must not keep reporting `[]` after the tombstone is written).
  *   6. Per-item provenance for a collection (#1115): each member's row carries
- *      its author, timestamp and the stored signature verdict, so a member
+ *      its author, timestamp and the stored signature verdict. A member link
  *      written under someone else's name with a signature that does not verify
- *      reads `valid: false` next to a genuine one.
+ *      is not a member and has no row.
  *   7. Each row carries its link's status (`"SHARED"` / `"LOCAL"`), spelled as
  *      `perspective.get()` spells it, so a reader can tell its own Local
  *      bookkeeping from a Shared link (#1103).
@@ -269,35 +269,22 @@ describe("Ad4mModel — links option (per-link rows)", function () {
       proof: { key: `${forgedAuthor}#key`, signature: "00".repeat(64) },
     } as any);
 
-    // The forged member link does not verify, so it is withheld unless the
-    // query opts in (#1113); this test is about the row's verdict.
+    // The forged member link does not verify, so a model read does not give it:
+    // not as a member, and not as a row.
     const [found] = await TestPost.findAll(perspective, {
       where: { id: post.id },
       links: ["comments"],
-      includeUnverified: true,
     });
 
-    // The plain array stays as it is.
-    expect([...found.comments].sort()).to.deep.equal([mine.id, theirs.id].sort());
+    expect(found.comments).to.deep.equal([mine.id]);
 
     const rows = found.__links!.comments;
-    expect(rows.map((r) => r.data.target)).to.deep.equal([mine.id, theirs.id]);
-    const [own, forged] = rows;
+    expect(rows.map((r) => r.data.target)).to.deep.equal([mine.id]);
+    const [own] = rows;
 
     expect(own.author).to.equal(me);
     expect(own.proof.valid).to.equal(true);
     expect(own.proof.invalid).to.equal(false);
-
-    expect(forged.author).to.equal(forgedAuthor);
-    expect(new Date(forged.timestamp).getTime()).to.equal(new Date(forgedAt).getTime());
-    expect(new Date(forged.timestamp).getTime()).to.be.above(
-      new Date(own.timestamp).getTime(),
-    );
-    expect(forged.proof.valid).to.equal(false);
-    expect(forged.proof.invalid).to.equal(true);
-    // A failed signature is told apart from an unsigned link by its non-empty
-    // signature, since `invalid` alone covers both.
-    expect(forged.proof.signature).to.equal("00".repeat(64));
 
     // Same verdict perspective.get() reports for the stored link.
     const stored = await perspective.get(

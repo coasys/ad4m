@@ -2,7 +2,7 @@
 
 A **model query** asks for instances of one or more subject classes: `perspective.modelQuery(className, queryJson)`. The executor loads each class's SHACL shape, builds SPARQL from it, runs that on the store, and returns JSON instances with their properties, relations and a total count.
 
-**Why:** The executor builds and filters the queries of the SDK's model classes (`Ad4mModel`), so only instances cross the socket and no client repeats the logic. With the engine in the executor, MCP tools, live queries, flows and interpretation use the same reader. The shape comes from SHACL stored in the perspective, so the executor needs no client code to read a class.
+**Why:** With the engine in the executor, MCP tools, the CLI, flows and interpretation use the same reader, and only instances cross the socket. The model classes of the SDK do not use it: they compile their reads to SPARQL ([Query compiler](../../agents/interfaces/typescript-sdk/query-compiler.md)). The shape comes from SHACL stored in the perspective, so the executor needs no client code to read a class.
 
 **Parent:** [Querying](README.md)
 
@@ -28,7 +28,7 @@ By default only `valid` links are read ([Link verdicts](../links/verdicts.md)). 
 
 - [perspectives/model_query/](../../../rust-executor/src/perspectives/model_query): [query.rs](../../../rust-executor/src/perspectives/model_query/query.rs) (`execute_model_query`), [shape.rs](../../../rust-executor/src/perspectives/model_query/shape.rs), [sparql_builder.rs](../../../rust-executor/src/perspectives/model_query/sparql_builder.rs) (`LinkGuard`), [hydration.rs](../../../rust-executor/src/perspectives/model_query/hydration.rs), [filtering.rs](../../../rust-executor/src/perspectives/model_query/filtering.rs), [types.rs](../../../rust-executor/src/perspectives/model_query/types.rs), [union.rs](../../../rust-executor/src/perspectives/model_query/union.rs), [abstract_classes.rs](../../../rust-executor/src/perspectives/model_query/abstract_classes.rs).
 - [perspectives/perspective_instance.rs](../../../rust-executor/src/perspectives/perspective_instance.rs): `model_query`, `model_query_classes`, `get_shape`, `get_shape_or_wait`, `evaluate_getters`; [perspective_instance/runner.rs](../../../rust-executor/src/perspectives/perspective_instance/runner.rs): `run_model_query`; [perspective_instance/abstract_classes.rs](../../../rust-executor/src/perspectives/perspective_instance/abstract_classes.rs): `clear_shape_cache`, `shapes_generation`.
-- SDK: [core/src/model/Ad4mModel.ts](../../../core/src/model/Ad4mModel.ts) (`findAll`, `query`); see [Model classes](../../agents/interfaces/typescript-sdk/model-classes.md).
+- SDK: `PerspectiveProxy.modelQuery` in [core/src/perspectives/PerspectiveProxy.ts](../../../core/src/perspectives/PerspectiveProxy.ts).
 - Guide: [docs-src/pages/developer-guides/model-classes.mdx](../../../docs-src/pages/developer-guides/model-classes.mdx).
 
 </details>

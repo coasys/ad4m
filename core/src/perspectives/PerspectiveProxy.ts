@@ -511,7 +511,8 @@ export class PerspectiveProxy {
     }
 
     /**
-     * Execute a model query — the executor-side replacement for SPARQL query building + JS hydration.
+     * Execute a model query of the executor. The reads of `Ad4mModel` do not use it: they compile to
+     * SPARQL (`../query`).
      *
      * The executor resolves the model's shape from the perspective's SHACL
      * triples (written by `registerShapes`).  Callers no longer ship shape

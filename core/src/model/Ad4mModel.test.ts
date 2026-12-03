@@ -1,9 +1,10 @@
 import { Ad4mModel } from "./Ad4mModel";
-import { isIncludeProjection } from "./types";
 import { Model, Property, Optional, ReadOnly, HasMany, HasOne, Flag } from "./decorators";
 import { path } from "../shacl/builders";
-import { PerspectiveClient } from "../perspectives/PerspectiveClient";
-import { Mirror } from "../mirror/Mirror";
+import { getPropertiesMetadata, getRelationsMetadata, getMemoizedSHACL } from "./decorators";
+import * as mapper from "./sparql-mapper";
+import { lowerQuery } from "./sparql-mapper";
+import { space } from "../query/testSpace";
 
 describe("Ad4mModel.getModelMetadata()", () => {
   it("should extract basic model metadata with className", () => {
@@ -418,375 +419,6 @@ describe("Ad4mModel.fromJSONSchema() with getModelMetadata()", () => {
 
 
 
-describe("Ad4mModel query methods (modelQuery integration)", () => {
-  // Test Recipe model
-  @Model({ name: "Recipe" })
-  class Recipe extends Ad4mModel {
-    @Property({ through: "recipe://name" })
-    name: string = "";
-    
-    @Property({ through: "recipe://rating" })
-    rating: number = 0;
-    
-    @HasMany({ through: "recipe://ingredient" })
-    ingredients: string[] = [];
-  }
-
-  // Mock perspective with querySparql, modelQuery, and infer methods
-  const mockPerspective = {
-    querySparql: jest.fn(),
-    modelQuery: jest.fn(),
-    infer: jest.fn(),
-    uuid: 'test-perspective-uuid',
-  } as any;
-
-  beforeEach(() => {
-    jest.clearAllMocks();
-  });
-
-  it("routes findAll() through modelQuery", async () => {
-    mockPerspective.modelQuery.mockResolvedValue({
-      instances: [
-        { id: "literal:recipe1", name: "Pasta", rating: 5, ingredients: ["pasta"] }
-      ],
-      totalCount: 1
-    });
-
-    const results = await Recipe.findAll(mockPerspective);
-
-    expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
-    expect(mockPerspective.infer).not.toHaveBeenCalled();
-    expect(results).toHaveLength(1);
-    expect(results[0].name).toBe("Pasta");
-  });
-
-  it("should use SPARQL when engine is 'sparql' in findAllAndCount()", async () => {
-    mockPerspective.modelQuery.mockResolvedValue({
-      instances: [
-        { id: "literal:recipe1", name: "Pasta", rating: 5, ingredients: ["pasta"] }
-      ],
-      totalCount: 1
-    });
-
-    const { results, totalCount } = await Recipe.findAllAndCount(mockPerspective, {});
-
-    expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
-    expect(mockPerspective.infer).not.toHaveBeenCalled();
-    expect(results).toHaveLength(1);
-    expect(totalCount).toBe(1);
-  });
-
-  it("should use SPARQL when engine is 'sparql' in paginate()", async () => {
-    mockPerspective.modelQuery.mockResolvedValue({
-      instances: [
-        { id: "literal:recipe1", name: "Pasta", rating: 5, ingredients: ["pasta"] }
-      ],
-      totalCount: 1
-    });
-
-    const page = await Recipe.paginate(mockPerspective, 10, 1, {});
-
-    expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
-    expect(mockPerspective.infer).not.toHaveBeenCalled();
-    expect(page.results).toHaveLength(1);
-    expect(page.pageSize).toBe(10);
-    expect(page.pageNumber).toBe(1);
-    expect(page.totalCount).toBe(1);
-  });
-
-  it("should use SPARQL in count()", async () => {
-    mockPerspective.modelQuery.mockResolvedValue({
-      instances: [],
-      totalCount: 5
-    });
-
-    const count = await Recipe.count(mockPerspective, {});
-
-    expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
-    expect(mockPerspective.infer).not.toHaveBeenCalled();
-    expect(count).toBe(5);
-  });
-
-  it("should return count from modelQuery", async () => {
-    mockPerspective.modelQuery.mockResolvedValue({
-      instances: [],
-      totalCount: 10
-    });
-
-    const count = await Recipe.count(mockPerspective, {});
-    
-    expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
-    expect(mockPerspective.querySparql).not.toHaveBeenCalled();
-    expect(count).toBe(10);
-  });
-
-  it("routes findAll() with a where through modelQuery", async () => {
-    mockPerspective.modelQuery.mockResolvedValue({
-      instances: [
-        { id: "literal:recipe1", name: "Pasta", rating: 5, ingredients: ["pasta"] }
-      ],
-      totalCount: 1
-    });
-
-    const results = await Recipe.findAll(mockPerspective, { where: { name: "Pasta" } });
-
-    expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
-    expect(mockPerspective.infer).not.toHaveBeenCalled();
-    expect(results).toHaveLength(1);
-    expect(results[0].name).toBe("Pasta");
-  });
-
-  it("routes count() with a where through modelQuery", async () => {
-    mockPerspective.modelQuery.mockResolvedValue({
-      instances: [],
-      totalCount: 3
-    });
-
-    const count = await Recipe.count(mockPerspective, { where: { rating: { gt: 4 } } });
-
-    expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
-    expect(mockPerspective.infer).not.toHaveBeenCalled();
-    expect(count).toBe(3);
-  });
-
-  it("routes paginate() with a where through modelQuery", async () => {
-    mockPerspective.modelQuery.mockResolvedValue({
-      instances: [
-        { id: "literal:recipe1", name: "Pasta", rating: 5, ingredients: ["pasta"] }
-      ],
-      totalCount: 1
-    });
-
-    const page = await Recipe.paginate(mockPerspective, 10, 1, { where: { rating: { gt: 3 } } });
-
-    expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
-    expect(mockPerspective.infer).not.toHaveBeenCalled();
-    expect(page.results).toHaveLength(1);
-    expect(page.pageSize).toBe(10);
-    expect(page.pageNumber).toBe(1);
-  });
-
-  describe("cursor pages (P8)", () => {
-    const sentQuery = (call = 0) => JSON.parse(mockPerspective.modelQuery.mock.calls[call][1]);
-
-    it("Ad4mModel.page() asks for the first page with an empty cursor and no offset", async () => {
-      mockPerspective.modelQuery.mockResolvedValue({
-        instances: [{ id: "literal:recipe1", name: "Pasta" }],
-        nextCursor: "c1",
-      });
-
-      const page = await Recipe.page(mockPerspective, 10);
-
-      expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
-      const q = sentQuery();
-      expect(q.after).toBe("");
-      expect(q.limit).toBe(10);
-      expect(q.offset).toBeUndefined();
-      expect(q.count).toBeUndefined();
-      expect(page.results).toHaveLength(1);
-      expect(page.nextCursor).toBe("c1");
-      expect(page.pageSize).toBe(10);
-    });
-
-    it("Ad4mModel.page() continues from the cursor it is given and keeps the query", async () => {
-      mockPerspective.modelQuery.mockResolvedValue({ instances: [] });
-
-      const page = await Recipe.page(mockPerspective, 5, "c1", {
-        where: { name: "Pasta" },
-        order: { createdAt: "DESC" },
-      });
-
-      const q = sentQuery();
-      expect(q.after).toBe("c1");
-      expect(q.limit).toBe(5);
-      expect(q.where).toEqual({ name: "Pasta" });
-      expect(q.order).toEqual([["createdAt", "DESC"]]);
-      expect(page.nextCursor).toBeUndefined();
-    });
-
-    it("Ad4mModel.page() asks for no count: a cursor page returns no total", async () => {
-      mockPerspective.modelQuery.mockResolvedValue({ instances: [] });
-
-      await Recipe.page(mockPerspective, 5, "c1", { count: true } as any);
-
-      const q = sentQuery();
-      expect(q.after).toBe("c1");
-      expect(q.count).toBeUndefined();
-    });
-
-    it("page() sends the cursor instead of an offset", async () => {
-      mockPerspective.modelQuery.mockResolvedValue({ instances: [], nextCursor: "c2" });
-
-      const page = await Recipe.page(mockPerspective, 10, "c1", { where: { rating: { gt: 3 } }, offset: 30 });
-
-      const q = sentQuery();
-      expect(q.after).toBe("c1");
-      expect(q.limit).toBe(10);
-      expect(q.offset).toBeUndefined();
-      expect(page.nextCursor).toBe("c2");
-    });
-
-    it("paginate() pages by offset and drops a cursor from the starting query", async () => {
-      mockPerspective.modelQuery.mockResolvedValue({ instances: [], totalCount: 0 });
-
-      await Recipe.paginate(mockPerspective, 10, 3, { after: "c1" } as any);
-
-      const q = sentQuery();
-      expect(q.after).toBeUndefined();
-      expect(q.offset).toBe(20);
-    });
-
-    it("count() drops a cursor from the query", async () => {
-      mockPerspective.modelQuery.mockResolvedValue({ instances: [], totalCount: 7 });
-
-      const count = await Recipe.count(mockPerspective, { after: "c1" } as any);
-
-      const q = sentQuery();
-      expect(q.after).toBeUndefined();
-      expect(q.limit).toBe(0);
-      expect(q.count).toBe(true);
-      expect(count).toBe(7);
-    });
-
-    it("findAll forwards `after` and executeModelQuery returns nextCursor", async () => {
-      mockPerspective.modelQuery.mockResolvedValue({ instances: [], nextCursor: "c3" });
-
-      const { nextCursor } = await (Recipe as any).executeModelQuery(mockPerspective, { after: "", limit: 2 });
-
-      expect(sentQuery().after).toBe("");
-      expect(nextCursor).toBe("c3");
-    });
-  });
-});
-
-describe("Ad4mModel.count() with advanced where conditions", () => {
-  // Test Recipe model
-  @Model({ name: "Recipe" })
-  class Recipe extends Ad4mModel {
-    @Property({ through: "recipe://name" })
-    name: string = "";
-    
-    @Property({ through: "recipe://rating" })
-    rating: number = 0;
-    
-    @HasMany({ through: "recipe://ingredient" })
-    ingredients: string[] = [];
-  }
-
-  // Mock perspective
-  const mockPerspective = {
-    querySparql: jest.fn(),
-    modelQuery: jest.fn(),
-    infer: jest.fn(),
-    uuid: 'test-perspective-uuid',
-  } as any;
-
-  beforeEach(() => {
-    jest.clearAllMocks();
-  });
-
-  it("should apply filtering for gt operator on properties in SPARQL count()", async () => {
-    // With the new modelQuery endpoint, filtering happens server-side in Rust
-    mockPerspective.modelQuery.mockResolvedValue({
-      instances: [],
-      totalCount: 2
-    });
-
-    // Count recipes with rating > 3 (should match 2 recipes: rating 4 and 5)
-    const count = await Recipe.count(mockPerspective, { where: { rating: { gt: 3 } } });
-    
-    expect(count).toBe(2);
-    expect(mockPerspective.modelQuery).toHaveBeenCalled();
-  });
-
-  it("should apply filtering for between operator on properties in SPARQL count()", async () => {
-    mockPerspective.modelQuery.mockResolvedValue({
-      instances: [],
-      totalCount: 3
-    });
-
-    // Count recipes with rating between 2 and 4 (should match 3 recipes: rating 2, 3, 4)
-    const count = await Recipe.count(mockPerspective, { where: { rating: { between: [2, 4] } } });
-    
-    expect(count).toBe(3);
-    expect(mockPerspective.modelQuery).toHaveBeenCalled();
-  });
-
-  it("should apply filtering for timestamp gt operator in SPARQL count()", async () => {
-    mockPerspective.modelQuery.mockResolvedValue({
-      instances: [],
-      totalCount: 2
-    });
-
-    const targetTimestamp = new Date("2023-01-03T00:00:00Z").getTime();
-    const count = await Recipe.count(mockPerspective, { where: { timestamp: { gt: targetTimestamp } } });
-    
-    expect(count).toBe(2);
-    expect(mockPerspective.modelQuery).toHaveBeenCalled();
-  });
-
-  it("should apply filtering for timestamp between operator in SPARQL count()", async () => {
-    mockPerspective.modelQuery.mockResolvedValue({
-      instances: [],
-      totalCount: 3
-    });
-
-    const startTimestamp = new Date("2023-01-02T00:00:00Z").getTime();
-    const endTimestamp = new Date("2023-01-04T00:00:00Z").getTime();
-    const count = await Recipe.count(mockPerspective, { 
-      where: { timestamp: { between: [startTimestamp, endTimestamp] } } 
-    });
-    
-    expect(count).toBe(3);
-    expect(mockPerspective.modelQuery).toHaveBeenCalled();
-  });
-
-  it("should apply filtering for author filtering in SPARQL count()", async () => {
-    mockPerspective.modelQuery.mockResolvedValue({
-      instances: [],
-      totalCount: 3
-    });
-
-    // Count recipes by Alice (should match 3 recipes)
-    const count = await Recipe.count(mockPerspective, { where: { author: "did:key:alice" } });
-    
-    expect(count).toBe(3);
-    expect(mockPerspective.modelQuery).toHaveBeenCalled();
-  });
-
-  it("should apply filtering in count() with gt operator", async () => {
-    mockPerspective.modelQuery.mockResolvedValue({
-      instances: [],
-      totalCount: 2
-    });
-
-    // Count recipes with rating > 3
-    const count = await Recipe.count(mockPerspective, { where: { rating: { gt: 3 } } });
-    
-    expect(count).toBe(2);
-    expect(mockPerspective.modelQuery).toHaveBeenCalled();
-  });
-
-  it("should apply filtering in count() with timestamp between", async () => {
-    mockPerspective.modelQuery.mockResolvedValue({
-      instances: [],
-      totalCount: 3
-    });
-
-    const startTimestamp = new Date("2023-01-02T00:00:00Z").getTime();
-    const endTimestamp = new Date("2023-01-04T00:00:00Z").getTime();
-    
-    const count = await Recipe.count(mockPerspective, {
-      where: { timestamp: { between: [startTimestamp, endTimestamp] } },
-    });
-    
-    expect(count).toBe(3);
-    expect(mockPerspective.modelQuery).toHaveBeenCalled();
-  });
-
-});
-
-
 import { SHACLShape } from "../shacl/SHACLShape";
 
 // ── Batch hydration for reverse relations (3.4) ─────────────────────────────
@@ -885,355 +517,6 @@ describe("Batch hydration for reverse relations", () => {
     expect(level1Map.get("mid:b")).toEqual(["leaf:y"]);
   });
 });
-
-// ── Push-down FILTER for literal equality (3.5) ──────────────────────────────
-// ── Model.query (live) ───────────────────────────────────────────────────────────────
-
-/** A perspective whose client answers `subscribe` with `initial` and keeps the
- *  update and reconnect listeners, so a test can push updates and reconnect. */
-function liveHarness(initial: any = { instances: [], totalCount: 0 }) {
-  let opens = 0;
-  let listener: ((update: any) => void) | null = null;
-  let revision = 0;
-  const reconnectListeners = new Set<() => void>();
-  // The real client over a bare mirror: it opens and shares live queries; its calls are the fakes below.
-  const client = Object.assign(new PerspectiveClient("http://localhost:0", undefined, { mirror: new Mirror(() => '', () => {}, () => null) } as any), {
-    subscribe: jest.fn().mockImplementation(async () => {
-      opens++;
-      revision = 0;
-      return { subscriptionId: `sub-${opens}`, revision: 0, result: typeof initial === "function" ? initial(opens) : initial };
-    }),
-    onQueryUpdate: jest.fn().mockImplementation((cb: any) => {
-      listener = cb;
-      return () => { if (listener === cb) listener = null; };
-    }),
-    onReconnect: jest.fn((cb: () => void) => {
-      reconnectListeners.add(cb);
-      return () => reconnectListeners.delete(cb);
-    }),
-    disposeQuerySubscription: jest.fn().mockResolvedValue(true),
-    resyncSubscription: jest.fn(),
-  });
-  const perspective = {
-    uuid: "test-uuid",
-    client,
-    modelQuery: jest.fn().mockResolvedValue({ instances: [{ id: "from-query" }], totalCount: 99 }),
-  } as any;
-  if (typeof initial !== "function") perspective.modelQuery.mockResolvedValue(initial);
-  /** Push the next revision of the open subscription; `update` is `{ result }` or a model delta. */
-  const push = (update: any) => listener?.({ subscriptionId: `sub-${opens}`, revision: ++revision, ...update });
-  const reconnect = async () => {
-    reconnectListeners.forEach(cb => cb());
-    await new Promise(r => setTimeout(r, 0));
-  };
-  const sent = () => client.subscribe.mock.calls.map((c: any[]) => JSON.parse(c[1].queryJson));
-  return { client, perspective, push, reconnect, sent, opens: () => opens };
-}
-
-function testModel(name: string) {
-  const { Ad4mModel, Model, Flag, Property } = require("./index");
-  @Model({ name })
-  class M extends Ad4mModel {
-    @Flag({ through: "test://type", value: `test://${name}` })
-    type: string = `test://${name}`;
-    @Property({ through: "test://name" })
-    name: string = "";
-  }
-  return M;
-}
-
-const ids = (page: any) => page.results.map((r: any) => r.id);
-const settle = () => new Promise(r => setTimeout(r, 10));
-
-describe("Model.query (live)", () => {
-  it("opens through perspective.subscribe with the model's query and returns the first page", async () => {
-    const { perspective, client } = liveHarness({ instances: [{ id: "p2a" }, { id: "p2b" }], totalCount: 12 });
-    const live = testModel("LiveFirst").query(perspective, { limit: 10, offset: 10, count: true });
-
-    const page = await live.first;
-
-    expect(ids(page)).toEqual(["p2a", "p2b"]);
-    expect(page.totalCount).toBe(12);
-    expect(client.subscribe).toHaveBeenCalledTimes(1);
-    const [uuid, params] = client.subscribe.mock.calls[0];
-    expect(uuid).toBe("test-uuid");
-    expect(params.className).toBeTruthy();
-    expect(JSON.parse(params.queryJson)).toMatchObject({ limit: 10, offset: 10, count: true });
-    // The subscription's first result is the page: no separate read.
-    expect(perspective.modelQuery).not.toHaveBeenCalled();
-    live.dispose();
-  });
-
-  it("marks the opening value initial and a change not", async () => {
-    const { perspective, push } = liveHarness({ instances: [{ id: "a" }], totalCount: 1 });
-    const live = testModel("LiveInitial").query(perspective);
-    await live.first;
-    expect(live.getSnapshot().initial).toBe(true);
-
-    push({ ids: ["a", "b"], upsert: [{ id: "b" }] });
-
-    expect(live.getSnapshot().initial).toBe(false);
-    expect(ids(live.getSnapshot().data)).toEqual(["a", "b"]);
-    live.dispose();
-  });
-
-  it("does not invoke a listener before the first value, then once at the opening value", async () => {
-    const { perspective } = liveHarness();
-    const live = testModel("LiveTiming").query(perspective);
-    const seen: any[] = [];
-    live.subscribe(s => seen.push(s));
-    expect(seen).toHaveLength(0);
-
-    await live.first;
-
-    expect(seen).toHaveLength(1);
-    expect(seen[0]).toMatchObject({ status: "ready", initial: true });
-    live.dispose();
-  });
-
-  it("delivers each page from the pushed rows without a second query", async () => {
-    const { perspective, push } = liveHarness();
-    const live = testModel("LivePush").query(perspective, { limit: 10 });
-    await live.first;
-    const pages: any[] = [];
-    live.subscribe(s => pages.push(s.data));
-    pages.length = 0;
-
-    push({ result: { instances: [{ id: "a" }, { id: "b" }], totalCount: 5 } });
-
-    expect(perspective.modelQuery).not.toHaveBeenCalled();
-    expect(pages).toHaveLength(1);
-    expect(ids(pages[0])).toEqual(["a", "b"]);
-    expect(pages[0].totalCount).toBe(5);
-    live.dispose();
-  });
-
-  it("delivers a change outside the page through totalCount", async () => {
-    // A create past the page leaves the rows as they were and moves the
-    // count; the executor pushes that as a delta with no upserts.
-    const { perspective, push } = liveHarness({ instances: [{ id: "a" }], totalCount: 1 });
-    const live = testModel("LiveOutside").query(perspective, { limit: 1, count: true });
-    await live.first;
-
-    push({ ids: ["a"], upsert: [], totalCount: 2 });
-
-    expect(ids(live.getSnapshot().data)).toEqual(["a"]);
-    expect(live.getSnapshot().data!.totalCount).toBe(2);
-    live.dispose();
-  });
-
-  it("emits nothing for a page equal to the last one", async () => {
-    // A resync or a reconnect re-open replaces the result wholesale.
-    const { perspective, push } = liveHarness({ instances: [{ id: "a" }], totalCount: 1 });
-    const live = testModel("LiveUnchanged").query(perspective, { limit: 1, count: true });
-    await live.first;
-    const seen: any[] = [];
-    live.subscribe(s => seen.push(s));
-    seen.length = 0;
-
-    push({ result: { instances: [{ id: "a" }], totalCount: 1 } });
-    expect(seen).toHaveLength(0);
-
-    push({ result: { instances: [{ id: "a" }], totalCount: 2 } });
-    push({ result: { instances: [{ id: "a" }], totalCount: 2 } });
-    expect(seen.map(s => s.data.totalCount)).toEqual([2]);
-    live.dispose();
-  });
-
-  it("ends on the latest state after back-to-back changes (#1051)", async () => {
-    // The pushes carry the rows, in revision order, so the last snapshot is
-    // the last push.
-    const { perspective, push } = liveHarness();
-    const live = testModel("LiveLatest").query(perspective, { limit: 10, count: true });
-    await live.first;
-    const pages: any[] = [];
-    live.subscribe(s => pages.push(s.data));
-    pages.length = 0;
-
-    push({ ids: ["m1"], upsert: [{ id: "m1" }], totalCount: 1 });
-    push({ ids: ["m1", "m2"], upsert: [{ id: "m2" }], totalCount: 2 });
-
-    expect(pages.map(ids)).toEqual([["m1"], ["m1", "m2"]]);
-    expect(pages[pages.length - 1].totalCount).toBe(2);
-    live.dispose();
-  });
-
-  it("delivers nothing after dispose", async () => {
-    const { client, perspective, push } = liveHarness();
-    const live = testModel("LiveDispose").query(perspective, {}, { keepAliveMs: 0 });
-    await live.first;
-    const callback = jest.fn();
-    live.subscribe(callback);
-    callback.mockClear();
-
-    live.dispose();
-    push({ result: { instances: [{ id: "late" }], totalCount: 1 } });
-    await settle();
-
-    expect(callback).not.toHaveBeenCalled();
-    expect(client.disposeQuerySubscription).toHaveBeenCalledWith("test-uuid", "sub-1");
-  });
-
-  it("keeps delivering after a listener throws", async () => {
-    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
-    try {
-      const { perspective, push } = liveHarness();
-      const live = testModel("LiveThrow").query(perspective);
-      await live.first;
-      const pages: any[] = [];
-      live.subscribe(s => {
-        pages.push(s.data);
-        if (pages.length === 2) throw new Error("consumer failed");
-      });
-
-      push({ result: { instances: [{ id: "a" }], totalCount: 1 } });
-      push({ result: { instances: [{ id: "a" }, { id: "b" }], totalCount: 2 } });
-
-      expect(pages.map(ids)).toEqual([[], ["a"], ["a", "b"]]);
-      live.dispose();
-    } finally {
-      errorSpy.mockRestore();
-    }
-  });
-
-  it("rejects `first` when the open fails", async () => {
-    const { perspective, client } = liveHarness();
-    client.subscribe.mockRejectedValueOnce(new Error("boom"));
-    const live = testModel("LiveOpenFails").query(perspective);
-
-    await expect(live.first).rejects.toThrow("boom");
-    expect(live.getSnapshot()).toMatchObject({ status: "error" });
-  });
-});
-
-describe("totalCount is asked for only by the readers of it (P3)", () => {
-  const { Ad4mModel, Model, Flag, Property } = require("./index");
-
-  @Model({ name: "CountedThing" })
-  class CountedThing extends Ad4mModel {
-    @Flag({ through: "test://type", value: "test://counted" })
-    type: string = "test://counted";
-    @Property({ through: "test://name" })
-    name: string = "";
-  }
-
-  const sentQuery = (fn: jest.Mock) => JSON.parse(fn.mock.calls[0][1]);
-  const perspective = () => liveHarness({ instances: [], totalCount: 4 }).perspective;
-
-  it("findAll() sends no count", async () => {
-    const p = perspective();
-    await CountedThing.findAll(p, { limit: 5 });
-    expect(sentQuery(p.modelQuery)).not.toHaveProperty("count");
-  });
-
-  it("findAllAndCount() and count() send count: true", async () => {
-    for (const run of [
-      (p: any) => CountedThing.findAllAndCount(p, { limit: 5 }),
-      (p: any) => CountedThing.count(p),
-    ]) {
-      const p = perspective();
-      await run(p);
-      expect(sentQuery(p.modelQuery).count).toBe(true);
-    }
-  });
-
-  it("query() with count: true opens its subscription with count: true", async () => {
-    const h = liveHarness({ instances: [], totalCount: 4 });
-    const live = CountedThing.query(h.perspective, { limit: 0, count: true });
-    expect((await live.first).totalCount).toBe(4);
-    expect(h.sent()[0]).toMatchObject({ limit: 0, count: true });
-    live.dispose();
-  });
-});
-
-describe("live queries never send a cursor (P8)", () => {
-  const withCursor = { limit: 5, after: "c1" };
-
-  it("query() drops the query's `after`", async () => {
-    const h = liveHarness();
-    const live = testModel("CursorlessThing").query(h.perspective, withCursor);
-    await live.first;
-    expect(h.sent()).toHaveLength(1);
-    expect(h.sent()[0]).not.toHaveProperty("after");
-    expect(h.sent()[0].limit).toBe(5);
-    live.dispose();
-  });
-
-  it("an offset page is the subscription itself, without `after`", async () => {
-    const h = liveHarness();
-    const live = testModel("CursorlessPage").query(h.perspective, { ...withCursor, limit: 10, offset: 10, count: true });
-    await live.first;
-    const [sub] = h.sent();
-    expect(sub).not.toHaveProperty("after");
-    expect(sub.offset).toBe(10);
-    expect(sub.limit).toBe(10);
-    expect(h.perspective.modelQuery).not.toHaveBeenCalled();
-    live.dispose();
-  });
-});
-
-// ============================================================================
-// Live queries after a reconnect (the executor ends a socket's subscriptions
-// when it closes; there is no keepalive)
-// ============================================================================
-
-describe("Model.query reconnect", () => {
-  it("re-opens after a reconnect", async () => {
-    const h = liveHarness();
-    const live = testModel("ReconnectLive").query(h.perspective, {}, { keepAliveMs: 0 });
-    await live.first;
-    await h.reconnect();
-    expect(h.opens()).toBe(2);
-    live.dispose();
-    await settle();
-    expect(h.client.disposeQuerySubscription).toHaveBeenCalledWith("test-uuid", "sub-2");
-  });
-
-  it("delivers the count from the re-opened subscription, not marked initial", async () => {
-    const h = liveHarness((n: number) => ({ instances: [], totalCount: n }));
-    const live = testModel("ReconnectCount").query(h.perspective, { limit: 0, count: true });
-    expect((await live.first).totalCount).toBe(1);
-    const counts: any[] = [];
-    live.subscribe(s => counts.push([s.data!.totalCount, s.initial]));
-    counts.length = 0;
-
-    await h.reconnect();
-
-    expect(counts).toEqual([[2, false]]);
-    live.dispose();
-  });
-
-  it("a re-open with an equal page emits nothing", async () => {
-    const h = liveHarness({ instances: [{ id: "a" }], totalCount: 1 });
-    const live = testModel("ReconnectEqual").query(h.perspective, { limit: 10, count: true });
-    await live.first;
-    const seen = jest.fn();
-    live.subscribe(seen);
-    seen.mockClear();
-
-    await h.reconnect();
-
-    expect(h.opens()).toBe(2);
-    expect(seen).not.toHaveBeenCalled();
-    live.dispose();
-  });
-
-  it("a disposed live query does not re-open", async () => {
-    const h = liveHarness();
-    const live = testModel("ReconnectDisposed").query(h.perspective, {}, { keepAliveMs: 0 });
-    await live.first;
-    live.dispose();
-    await settle();
-    await h.reconnect();
-    expect(h.opens()).toBe(1);
-  });
-});
-
-// ============================================================================
-// Performance Optimisation Tests
-// ============================================================================
-
-import { getPropertiesMetadata, getRelationsMetadata, getMemoizedSHACL } from "./decorators";
 
 describe("SHACL Memoisation", () => {
   it("should memoise generateSHACL() per class", () => {
@@ -1452,18 +735,6 @@ describe("deepQuery — getter evaluation", () => {
   let sparqlCalls: string[];
   const mockPerspective: any = {
     uuid: "test-uuid",
-    modelQuery: jest.fn(async (className: string, queryJson: string) => {
-      // Return a basic result for the single-instance getData() path
-      const query = JSON.parse(queryJson);
-      const id = query?.where?.id;
-      if (id) {
-        return {
-          instances: [{ id, body: "Hello" }],
-          totalCount: 1,
-        };
-      }
-      return { instances: [], totalCount: 0 };
-    }),
     evaluateGetters: jest.fn(async (className: string, instanceIds: string[], propertyNames?: string[]) => {
       // Return empty results by default — tests can override this mock
       const result: Record<string, Record<string, any>> = {};
@@ -1481,7 +752,6 @@ describe("deepQuery — getter evaluation", () => {
     sparqlCalls = [];
     mockPerspective.querySparql.mockClear();
     mockPerspective.evaluateGetters.mockClear();
-    mockPerspective.modelQuery.mockClear();
     mockPerspective.get.mockClear();
   });
 
@@ -1560,27 +830,6 @@ describe("deepQuery — getter evaluation", () => {
     });
   });
 
-  describe("deepQuery in the query", () => {
-    it("deepQuery defaults to true when not explicitly set", async () => {
-      mockPerspective.modelQuery.mockResolvedValueOnce({ instances: [], totalCount: 0 });
-      await DeepQueryTestMessage.findAll(mockPerspective);
-
-      expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
-      const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-      const qi = JSON.parse(queryJson);
-      expect(qi.deepQuery).toBe(true);
-    });
-
-    it("deepQuery can be explicitly set to false", async () => {
-      mockPerspective.modelQuery.mockResolvedValueOnce({ instances: [], totalCount: 0 });
-      await DeepQueryTestMessage.findAll(mockPerspective, { deepQuery: false });
-
-      expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
-      const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-      const qi = JSON.parse(queryJson);
-      expect(qi.deepQuery).toBe(false);
-    });
-  });
 });
 
 // ─── Ad4mModel.fromSHACL() ───────────────────────────────────────────────────
@@ -1740,372 +989,6 @@ describe("Ad4mModel.fromSHACL()", () => {
 // ---------------------------------------------------------------------------
 // IncludeProjection — key splitting and query routing
 // ---------------------------------------------------------------------------
-
-describe("IncludeProjection type guard and key splitting", () => {
-  // Shared test models
-  @Model({ name: "Signal" })
-  class Signal extends Ad4mModel {
-    @Property({ through: "signal://type" })
-    signalTypeId: string = "";
-
-    @Property({ through: "signal://author" })
-    author: string = "";
-  }
-
-  @Model({ name: "Post" })
-  class Post extends Ad4mModel {
-    @Property({ through: "post://title" })
-    title: string = "";
-
-    @HasMany({ through: "post://signal", target: () => Signal })
-    signals: Signal[] = [];
-
-    @HasMany({ through: "post://comment" })
-    comments: string[] = [];
-  }
-
-  const mockPerspective = {
-    querySparql: jest.fn(),
-    modelQuery: jest.fn(),
-    infer: jest.fn(),
-    uuid: "test-perspective-uuid",
-  } as any;
-
-  beforeEach(() => {
-    jest.clearAllMocks();
-    mockPerspective.modelQuery.mockResolvedValue({
-      instances: [{ id: "post://1", title: "Hello", $signalCount: 3 }],
-      totalCount: 1,
-    });
-  });
-
-  // --- isIncludeProjection type guard ---
-
-  it("isIncludeProjection returns true for objects with a 'from' field", () => {
-    expect(isIncludeProjection({ from: "signals", count: true })).toBe(true);
-    expect(isIncludeProjection({ from: "comments", limit: 1 })).toBe(true);
-  });
-
-  it("isIncludeProjection returns false for non-projection values", () => {
-    expect(isIncludeProjection(true)).toBe(false);
-    expect(isIncludeProjection(false)).toBe(false);
-    expect(isIncludeProjection(null)).toBe(false);
-    expect(isIncludeProjection(undefined)).toBe(false);
-    expect(isIncludeProjection(42)).toBe(false);
-    // RelationSubQuery (has no 'from' key)
-    expect(isIncludeProjection({ limit: 5, order: { timestamp: "DESC" } })).toBe(false);
-  });
-
-  // --- $-key splitting ---
-
-  it("routes $-prefixed keys to queryInput.projections, not queryInput.include", async () => {
-    await Post.findAll(mockPerspective, {
-      include: {
-        $signalCount: { from: "signals", count: true },
-        comments: true,
-      },
-    });
-
-    const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-    const qi = JSON.parse(queryJson);
-
-    // Normal relation goes to include
-    expect(qi.include?.comments).toBe(true);
-    expect(qi.include?.$signalCount).toBeUndefined();
-
-    // Projection goes to projections
-    expect(qi.projections?.$signalCount).toMatchObject({ from: "signals", count: true });
-    expect(qi.projections?.comments).toBeUndefined();
-  });
-
-  it("routes $-prefixed IncludeProjection values to projections ($ prefix required)", async () => {
-    await Post.findAll(mockPerspective, {
-      include: {
-        $mySignals: { from: "signals", limit: 1 },
-        comments: true,
-      },
-    });
-
-    const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-    const qi = JSON.parse(queryJson);
-
-    expect(qi.projections?.$mySignals).toMatchObject({ from: "signals", limit: 1 });
-    expect(qi.include?.comments).toBe(true);
-  });
-
-  it("does NOT route non-$ keys to projections even if value has 'from' shape", async () => {
-    // $ prefix is required — a key without it goes to include, not projections
-    await Post.findAll(mockPerspective, {
-      include: {
-        mySignals: { from: "signals", limit: 1 } as any,
-        comments: true,
-      },
-    });
-
-    const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-    const qi = JSON.parse(queryJson);
-
-    // Without $ prefix it stays in include (behaviour is undefined/broken but not silently rerouted)
-    expect(qi.projections?.mySignals).toBeUndefined();
-    expect(qi.include?.mySignals).toBeDefined();
-  });
-
-  it("omits queryInput.include when all keys are projections", async () => {
-    await Post.findAll(mockPerspective, {
-      include: {
-        $count: { from: "signals", count: true },
-      },
-    });
-
-    const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-    const qi = JSON.parse(queryJson);
-
-    expect(qi.include).toBeUndefined();
-    expect(qi.projections?.$count).toMatchObject({ from: "signals", count: true });
-  });
-
-  it("omits queryInput.projections when all keys are normal includes", async () => {
-    await Post.findAll(mockPerspective, {
-      include: { comments: true },
-    });
-
-    const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-    const qi = JSON.parse(queryJson);
-
-    expect(qi.projections).toBeUndefined();
-    expect(qi.include?.comments).toBe(true);
-  });
-
-  it("tags projection with targetClassName when relation target is registered", async () => {
-    await Post.findAll(mockPerspective, {
-      include: {
-        $signalCount: { from: "signals", count: true },
-      },
-    });
-
-    const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-    const qi = JSON.parse(queryJson);
-
-    // targetClassName drives the executor's cache lookup for the target shape.
-    expect(qi.projections?.$signalCount?.targetClassName).toBe("signal://Signal");
-  });
-
-  it("leaves targetClassName absent when relation has no target decorator", async () => {
-    await Post.findAll(mockPerspective, {
-      include: {
-        $commentCount: { from: "comments", count: true },
-      },
-    });
-
-    const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-    const qi = JSON.parse(queryJson);
-
-    // 'comments' HasMany has no target() thunk → no targetClassName
-    expect(qi.projections?.$commentCount?.targetClassName).toBeUndefined();
-  });
-
-  // --- $-keys inside a nested include ---
-  //
-  // The executor reads a sub-query as it reads a top-level query, so a nested
-  // projection belongs in the sub-query's own `projections`. Left in `include`
-  // it named no relation and was skipped: no error, and no field.
-
-  @Model({ name: "Thread" })
-  class Thread extends Ad4mModel {
-    @HasMany({ through: "thread://post", target: () => Post })
-    posts: Post[] = [];
-  }
-
-  @Model({ name: "Board" })
-  class Board extends Ad4mModel {
-    @HasMany({ through: "board://post", target: () => Post })
-    posts: Post[] = [];
-
-    @HasMany({ through: "board://thread", target: () => Thread })
-    threads: Thread[] = [];
-
-    @HasMany({ through: "board://item", polymorphic: true })
-    items: string[] = [];
-
-    // Polymorphic, but with a declared target: members may still be of other classes.
-    @HasMany({ through: "board://pinned", target: () => Post, polymorphic: true })
-    pinned: Post[] = [];
-  }
-
-  it("moves a $-key inside a nested include into that sub-query's projections", async () => {
-    await Board.findAll(mockPerspective, {
-      include: { posts: { include: { $signalCount: { from: "signals", count: true } } } },
-    });
-
-    const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-    const posts = JSON.parse(queryJson).include.posts;
-
-    expect(posts.projections?.$signalCount).toMatchObject({ from: "signals", count: true });
-    expect(posts.include).toBeUndefined();
-    // Read against the relation's target, so it is tagged as a top-level one would be.
-    expect(posts.projections.$signalCount.targetClassName).toBe("signal://Signal");
-  });
-
-  it("keeps the nested relations beside the projections it moves", async () => {
-    await Board.findAll(mockPerspective, {
-      include: {
-        posts: { include: { signals: true, $signalCount: { from: "signals", count: true } } },
-      },
-    });
-
-    const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-    const posts = JSON.parse(queryJson).include.posts;
-
-    expect(posts.include).toEqual({ signals: true });
-    expect(posts.projections?.$signalCount).toMatchObject({ from: "signals", count: true });
-  });
-
-  it("moves a $-key two include levels down into the innermost sub-query's projections", async () => {
-    await Board.findAll(mockPerspective, {
-      include: {
-        threads: { include: { posts: { include: { $signalCount: { from: "signals", count: true } } } } },
-      },
-    });
-
-    const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-    const posts = JSON.parse(queryJson).include.threads.include.posts;
-
-    expect(posts.projections?.$signalCount).toMatchObject({ from: "signals", count: true });
-    expect(posts.include).toBeUndefined();
-    // Tagged against Post, the class two relations down.
-    expect(posts.projections.$signalCount.targetClassName).toBe("signal://Signal");
-  });
-
-  it("leaves a projection untagged under a polymorphic relation that declares a target", async () => {
-    await Board.findAll(mockPerspective, {
-      include: { pinned: { include: { $signalCount: { from: "signals", count: true } } } },
-    });
-
-    const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-    const pinned = JSON.parse(queryJson).include.pinned;
-
-    expect(pinned.polymorphic).toBe(true);
-    expect(pinned.projections?.$signalCount).toMatchObject({ from: "signals", count: true });
-    // Tagging from the declared target (Post → Signal) would name one class for
-    // members of several; the executor reads each member's own class instead.
-    expect(pinned.projections.$signalCount.targetClassName).toBeUndefined();
-  });
-
-  it("moves it under a polymorphic relation too, untagged, for the executor to read per class", async () => {
-    await Board.findAll(mockPerspective, {
-      include: { items: { include: { $signalCount: { from: "signals", count: true } } } },
-    });
-
-    const [, queryJson] = mockPerspective.modelQuery.mock.calls[0];
-    const items = JSON.parse(queryJson).include.items;
-
-    expect(items.polymorphic).toBe(true);
-    expect(items.projections?.$signalCount).toMatchObject({ from: "signals", count: true });
-    // The members are of several classes, so there is no one target to name.
-    expect(items.projections.$signalCount.targetClassName).toBeUndefined();
-  });
-
-  it("leaves the projections in the caller's query where the caller wrote them", async () => {
-    const query = {
-      include: {
-        $postCount: { from: "posts", count: true },
-        posts: { include: { $signalCount: { from: "signals", count: true } } },
-      },
-    } as const;
-    const before = JSON.stringify(query);
-
-    await Board.findAll(mockPerspective, query);
-
-    expect(JSON.stringify(query)).toBe(before);
-  });
-
-  // --- result passthrough ---
-
-  it("returns $-keyed projection values attached by Rust on instances", async () => {
-    mockPerspective.modelQuery.mockResolvedValue({
-      instances: [{ id: "post://1", title: "Hello", $signalCount: 7 }],
-      totalCount: 1,
-    });
-
-    const results = await Post.findAll(mockPerspective, {
-      include: { $signalCount: { from: "signals", count: true } },
-    });
-
-    expect((results[0] as any).$signalCount).toBe(7);
-  });
-
-  // --- hydration of non-count projections ---
-
-  it("passes through scalar non-count projection value hydrated by Rust", async () => {
-    // Rust hydrates projection targets in-process and returns full JSON objects.
-    // The TS layer receives an already-hydrated object and passes it through.
-    mockPerspective.modelQuery.mockResolvedValueOnce({
-      instances: [{ id: "post://1", title: "Hello", $mySignal: { id: "signal://abc", signalTypeId: "type1" } }],
-      totalCount: 1,
-    });
-
-    const results = await Post.findAll(mockPerspective, {
-      include: { $mySignal: { from: "signals", limit: 1 } },
-    });
-
-    const mySignal = (results[0] as any).$mySignal;
-    expect(mySignal).toMatchObject({ id: "signal://abc", signalTypeId: "type1" });
-  });
-
-  it("passes through array non-count projection values hydrated by Rust", async () => {
-    // Rust hydrates all IRIs in the list and returns full JSON objects.
-    mockPerspective.modelQuery.mockResolvedValueOnce({
-      instances: [{
-        id: "post://1", title: "Hello",
-        $recentSignals: [
-          { id: "signal://a", signalTypeId: "type1" },
-          { id: "signal://b", signalTypeId: "type2" },
-        ],
-      }],
-      totalCount: 1,
-    });
-
-    const results = await Post.findAll(mockPerspective, {
-      include: { $recentSignals: { from: "signals" } },
-    });
-
-    const sigs = (results[0] as any).$recentSignals;
-    expect(Array.isArray(sigs)).toBe(true);
-    expect(sigs).toHaveLength(2);
-    expect(sigs[0]).toMatchObject({ id: "signal://a", signalTypeId: "type1" });
-    expect(sigs[1]).toMatchObject({ id: "signal://b", signalTypeId: "type2" });
-  });
-
-  it("passes through raw IRI when Rust cannot hydrate the projection target", async () => {
-    // When the target cannot be resolved, Rust keeps the raw IRI string.
-    mockPerspective.modelQuery.mockResolvedValueOnce({
-      instances: [{ id: "post://1", title: "Hello", $mySignal: "signal://unknown" }],
-      totalCount: 1,
-    });
-
-    const results = await Post.findAll(mockPerspective, {
-      include: { $mySignal: { from: "signals", limit: 1 } },
-    });
-
-    // Raw IRI preserved when no matching target instance exists in the store.
-    expect((results[0] as any).$mySignal).toBe("signal://unknown");
-  });
-
-  it("does NOT attempt hydration for count projections (they return numbers)", async () => {
-    mockPerspective.modelQuery.mockResolvedValueOnce({
-      instances: [{ id: "post://1", $signalCount: 5 }],
-      totalCount: 1,
-    });
-
-    const results = await Post.findAll(mockPerspective, {
-      include: { $signalCount: { from: "signals", count: true } },
-    });
-
-    // Only one modelQuery call — no follow-up findAll for count projections.
-    expect(mockPerspective.modelQuery).toHaveBeenCalledTimes(1);
-    expect((results[0] as any).$signalCount).toBe(5);
-  });
-});
 
 describe("Ad4mModel instance identity (uniqueness without envelopes)", () => {
   // Without a signed envelope, the only thing that keeps two instances from
@@ -2700,102 +1583,44 @@ describe("Polymorphic relations", () => {
     expect(collection.children[0]).toBeInstanceOf(PolyTextBlock);
   });
 
-  it("asks the executor for polymorphic hydration without the caller repeating it", () => {
-    // The relation being heterogeneous is a fact about the data, so declaring it
-    // on the model should be enough — `include: { children: true }` must still
-    // arrive at the executor as a polymorphic read.
-    const { queryJson } = (PolyCollection as any).prepareModelQueryParams({
-      include: { children: true },
-    });
+  /** A text block, an image block, and one block that is both, in one collection. */
+  const stored = () => {
+    const s = space();
+    s.create(PolyTextBlock, "we://t/1", { text: "hello" });
+    s.create(PolyImageBlock, "we://i/1", { src: "pic" });
+    s.create(PolyTextBlock, "we://b/1", { text: "both" });
+    s.create(PolyImageBlock, "we://b/1", { src: "both" });
+    s.create(PolyCollection, "we://c/1", { children: ["we://t/1", "we://i/1", "we://b/1"] });
+    return s;
+  };
+  const classesOf = async (children: any) => {
+    const [collection] = await PolyCollection.findAll(stored().perspective, { include: { children } });
+    return (collection.children as any[]).map((child) => child.constructor.name ?? child);
+  };
 
-    expect(JSON.parse(queryJson).include.children).toEqual({
-      polymorphic: true,
-      preferClasses: ["we://PolyTextBlock", "we://PolyImageBlock"],
-    });
+  it("reads each member as its own class, with the declared classes in their order", async () => {
+    expect(await classesOf(true)).toEqual(["PolyTextBlock", "PolyImageBlock", "PolyTextBlock"]);
   });
 
-  it("sends the classes it can build as the classes it wants, in declaration order", () => {
-    // The two questions have one answer: what this call site can construct is
-    // what it wants its targets read as. Sent with the query rather than applied
-    // to the results, so the same request gives the same reading to anyone.
-    const { queryJson } = (PolyCollection as any).prepareModelQueryParams({
-      include: { children: true },
-    });
-
-    // Declaration order is the preference order — a target conforming to two of
-    // them is read as whichever was named first.
-    expect(JSON.parse(queryJson).include.children.preferClasses).toEqual([
-      "we://PolyTextBlock",
-      "we://PolyImageBlock",
+  it("lets an explicit preference at the call site win over the declaration", async () => {
+    expect(await classesOf({ preferClasses: ["PolyImageBlock"] })).toEqual([
+      "PolyTextBlock",
+      "PolyImageBlock",
+      "PolyImageBlock",
     ]);
   });
 
-  it("lets an explicit preference at the call site win over the declaration", () => {
-    const { queryJson } = (PolyCollection as any).prepareModelQueryParams({
-      include: { children: { preferClasses: ["we://PolyBookmark"] } },
-    });
-
-    expect(JSON.parse(queryJson).include.children.preferClasses).toEqual(["we://PolyBookmark"]);
-  });
-
-  it("sends no preference for a polymorphic relation that names no classes", () => {
-    @Model({ name: "PolyCollectionUndeclared" })
-    class PolyCollectionUndeclared extends Ad4mModel {
-      @HasMany({ through: "we://children", polymorphic: true })
-      children: string[] = [];
-    }
-
-    const { queryJson } = (PolyCollectionUndeclared as any).prepareModelQueryParams({
-      include: { children: true },
-    });
-
-    // Nothing to prefer, so nothing is sent and the executor ranks by
-    // specificity exactly as it did before any of this existed.
-    expect(JSON.parse(queryJson).include.children).toEqual({ polymorphic: true });
-  });
-
-  it("lets an explicit false at the call site win", () => {
-    const { queryJson } = (PolyCollection as any).prepareModelQueryParams({
-      include: { children: { polymorphic: false } },
-    });
-
-    expect(JSON.parse(queryJson).include.children.polymorphic).toBe(false);
-  });
-
-  it("applies the default at every depth of a nested include", () => {
-    // `sections` is a plain typed relation, so the nested `children` is read off
-    // PolyCollection rather than off the class being queried. Left to the top
-    // level, the default would never reach it and the include would arrive at
-    // the executor with no shape to resolve — the query fails outright.
+  it("applies the declaration at every depth of a nested include", async () => {
     @Model({ name: "PolyPage" })
     class PolyPage extends Ad4mModel {
       @HasMany(() => PolyCollection, { through: "we://sections" })
       sections: any[] = [];
     }
-
-    const { queryJson } = (PolyPage as any).prepareModelQueryParams({
-      include: { sections: { include: { children: true } } },
-    });
-
-    const include = JSON.parse(queryJson).include;
-    expect(include.sections.include.children).toEqual({
-      polymorphic: true,
-      preferClasses: ["we://PolyTextBlock", "we://PolyImageBlock"],
-    });
-  });
-
-  it("lets an explicit false win at depth too", () => {
-    @Model({ name: "PolyPageExplicit" })
-    class PolyPageExplicit extends Ad4mModel {
-      @HasMany(() => PolyCollection, { through: "we://sections" })
-      sections: any[] = [];
-    }
-
-    const { queryJson } = (PolyPageExplicit as any).prepareModelQueryParams({
-      include: { sections: { include: { children: { polymorphic: false } } } },
-    });
-
-    expect(JSON.parse(queryJson).include.sections.include.children.polymorphic).toBe(false);
+    const s = stored();
+    s.create(PolyPage, "we://p/1", { sections: ["we://c/1"] });
+    const [page] = await PolyPage.findAll(s.perspective, { include: { sections: { include: { children: true } } } });
+    expect(page.sections[0].children[0]).toBeInstanceOf(PolyTextBlock);
+    expect(page.sections[0].children[1]).toBeInstanceOf(PolyImageBlock);
   });
 });
 
@@ -2873,465 +1698,6 @@ describe("Ordered relations", () => {
     const reconstructed = SHACLShape.fromLinks(links as any, shape.nodeShapeUri);
     const tasks = reconstructed.properties.find((p: any) => p.name === "tasks");
     expect(tasks!.ordering).toBe("linkedList");
-  });
-});
-
-/**
- * A traversal names its predicate the same two ways every other scope does.
- *
- * The feature shipped with only the raw spelling, so every caller reading a
- * thread wrote `'test://has_comment'` by hand — the literal `resolveParentPredicate`
- * exists to keep out of call sites, reintroduced by the newest scope.
- */
-describe("Ad4mModel.prepareModelQueryParams() — traverse scope", () => {
-  @Model({ name: "TraverseComment" })
-  class TraverseComment extends Ad4mModel {
-    @Property({ through: "test://body" })
-    body: string = "";
-  }
-
-  @Model({ name: "TraversePost" })
-  class TraversePost extends Ad4mModel {
-    @HasMany(() => TraverseComment, { through: "test://has_comment" })
-    comments: TraverseComment[] = [];
-
-    @HasOne(() => TraverseComment, { through: "test://pinned_comment" })
-    pinned: TraverseComment | null = null;
-  }
-
-  const parentOf = (query: any) =>
-    JSON.parse((TraverseComment as any).prepareModelQueryParams(query).queryJson).parent;
-
-  it("keeps the raw spelling exactly as written", () => {
-    expect(
-      parentOf({ parent: { ids: ["we://a", "we://b"], predicate: "test://has_comment" } }),
-    ).toEqual({ ids: ["we://a", "we://b"], predicate: "test://has_comment" });
-  });
-
-  it("resolves the predicate from the model that declares the relation", () => {
-    expect(parentOf({ parent: { ids: "we://a", model: TraversePost } })).toEqual({
-      ids: "we://a",
-      predicate: "test://has_comment",
-    });
-  });
-
-  it("takes `field` when one parent has two relations to the same child", () => {
-    // Without it the scan finds `comments` first and a request for the pinned
-    // comment's subtree would quietly read the wrong edge.
-    expect(
-      parentOf({ parent: { ids: "we://a", model: TraversePost, field: "pinned" } }),
-    ).toEqual({ ids: "we://a", predicate: "test://pinned_comment" });
-  });
-
-  it("sends the traversal's own options and nothing else", () => {
-    // `model` is a constructor; spreading the scope would put a class into a
-    // query variable. What travels is the resolved predicate and the options.
-    expect(
-      parentOf({
-        parent: {
-          ids: ["we://a"],
-          model: TraversePost,
-          field: "comments",
-          transitive: true,
-          direction: "in",
-          limitPerAnchor: 5,
-        },
-      }),
-    ).toEqual({
-      ids: ["we://a"],
-      predicate: "test://has_comment",
-      transitive: true,
-      direction: "in",
-      limitPerAnchor: 5,
-    });
-  });
-
-  it("omits the options the caller did not set rather than sending defaults", () => {
-    // An absent `transitive` is not `false` on the wire: the executor's serde
-    // defaults own that, and sending our own would be a second opinion.
-    const parent = parentOf({ parent: { ids: "we://a", model: TraversePost, levels: [10, 5] } });
-    expect(parent).toEqual({ ids: "we://a", predicate: "test://has_comment", levels: [10, 5] });
-    expect(parent).not.toHaveProperty("transitive");
-    expect(parent).not.toHaveProperty("limitPerAnchor");
-  });
-});
-
-// ──────────────────────────────────────────────────────────
-// linkStatus — read from links of one status only (#1116)
-// ──────────────────────────────────────────────────────────
-
-describe("linkStatus — wire format", () => {
-  @Model({ name: "LinkStatusWireCard" })
-  class LinkStatusWireCard extends Ad4mModel {
-    @Flag({ through: "lsw://type", value: "lsw://card" })
-    type: string = "";
-
-    @Property({ through: "lsw://title" })
-    title: string = "";
-  }
-
-  it("is omitted unless the caller sets it, so both statuses are read", () => {
-    const { queryJson } = (LinkStatusWireCard as any).prepareModelQueryParams({});
-    expect(JSON.parse(queryJson)).not.toHaveProperty("linkStatus");
-  });
-
-  it("drops `linkStatus: null`, which reads both statuses like unset", () => {
-    const { queryJson } = (LinkStatusWireCard as any).prepareModelQueryParams({
-      linkStatus: null,
-    });
-    expect(JSON.parse(queryJson)).not.toHaveProperty("linkStatus");
-  });
-
-  it("travels as `linkStatus` when set, from the query", () => {
-    const { queryJson } = (LinkStatusWireCard as any).prepareModelQueryParams({
-      linkStatus: "shared",
-    });
-    expect(JSON.parse(queryJson).linkStatus).toBe("shared");
-  });
-});
-
-// ──────────────────────────────────────────────────────────
-// includeUnverified — opt-in to links whose signature did not verify (#1113)
-// ──────────────────────────────────────────────────────────
-
-describe("includeUnverified — wire format", () => {
-  @Model({ name: "UnverifiedWireRecipe" })
-  class UnverifiedWireRecipe extends Ad4mModel {
-    @Flag({ through: "uv://type", value: "uv://recipe" })
-    type: string = "";
-
-    @Property({ through: "uv://name" })
-    name: string = "";
-  }
-
-  it("is omitted unless the caller sets it, so the executor's default applies", () => {
-    const { queryJson } = (UnverifiedWireRecipe as any).prepareModelQueryParams({});
-    expect(JSON.parse(queryJson)).not.toHaveProperty("includeUnverified");
-  });
-
-  it("travels as `includeUnverified` when set, from the query", () => {
-    const { queryJson } = (UnverifiedWireRecipe as any).prepareModelQueryParams({
-      includeUnverified: true,
-    });
-    expect(JSON.parse(queryJson).includeUnverified).toBe(true);
-  });
-});
-
-// ── One subscription per live query ───────────────────────────────────
-describe("Model.query ownership", () => {
-  it("a failed open ends no other live query's subscription", async () => {
-    const h = liveHarness();
-    h.client.subscribe.mockRejectedValueOnce(new Error("refused"));
-    // Two queries with one key share a subscription, so these differ.
-    const failing = testModel("OwnershipFail").query(h.perspective, { limit: 1 });
-    const working = testModel("OwnershipFail").query(h.perspective, { limit: 2 }, { keepAliveMs: 0 });
-
-    await expect(failing.first).rejects.toThrow("refused");
-    await working.first;
-
-    expect(h.client.disposeQuerySubscription).not.toHaveBeenCalledWith("test-uuid", "sub-1");
-    working.dispose();
-    await settle();
-    expect(h.client.disposeQuerySubscription).toHaveBeenCalledWith("test-uuid", "sub-1");
-  });
-
-  it("dispose() before the first value ends the subscription once it arrives and rejects `first`", async () => {
-    const h = liveHarness();
-    let resolveOpen!: (v: any) => void;
-    h.client.subscribe.mockImplementationOnce(() => new Promise(resolve => { resolveOpen = resolve; }));
-    const callback = jest.fn();
-    const live = testModel("OwnershipEarly").query(h.perspective, {}, { keepAliveMs: 0 });
-    live.subscribe(callback);
-
-    live.dispose();
-    resolveOpen({ subscriptionId: "sub-p", revision: 0, result: { instances: [], totalCount: 0 } });
-
-    await expect(live.first).rejects.toThrow();
-    await settle();
-    expect(h.client.disposeQuerySubscription).toHaveBeenCalledTimes(1);
-    expect(h.client.disposeQuerySubscription).toHaveBeenCalledWith("test-uuid", "sub-p");
-    expect(() => live.dispose()).not.toThrow();
-    expect(callback).not.toHaveBeenCalled();
-  });
-
-  it("dispose() ends the subscription once, however often it is called", async () => {
-    const h = liveHarness();
-    const live = testModel("OwnershipOnce").query(h.perspective, {}, { keepAliveMs: 0 });
-    await live.first;
-
-    live.dispose();
-    live.dispose();
-    await settle();
-
-    expect(h.client.disposeQuerySubscription).toHaveBeenCalledTimes(1);
-    expect(h.client.disposeQuerySubscription).toHaveBeenCalledWith("test-uuid", "sub-1");
-  });
-});
-
-describe("Ad4mModel.findAllOf / queryOf (one query over several classes, #1238)", () => {
-  @Model({ name: "UnionTaskU" })
-  class UnionTaskU extends Ad4mModel {
-    @Flag({ through: "u://kind", value: "u://task" })
-    kind: string = "";
-    @Property({ through: "u://status" })
-    status: string = "";
-  }
-
-  @Model({ name: "UnionNoteU" })
-  class UnionNoteU extends Ad4mModel {
-    @Flag({ through: "u://kind", value: "u://note" })
-    kind: string = "";
-    @Property({ through: "u://body" })
-    body: string = "";
-  }
-
-  const rows = {
-    instances: [
-      { id: "u://t1", status: "open", __subjectClass: "u://UnionTaskU", __subjectClasses: ["u://UnionTaskU"] },
-      { id: "u://n1", body: "hi", __subjectClass: "u://UnionNoteU", __subjectClasses: ["u://UnionNoteU"] },
-      { id: "u://x", __subjectClass: "o://Other", __subjectClasses: ["o://Other"] },
-    ],
-    totalCount: 7,
-  };
-
-  it("sends every class's target class IRI and builds each row as its own class", async () => {
-    const perspective = { modelQuery: jest.fn().mockResolvedValue(rows), uuid: "p" } as any;
-    const results = await Ad4mModel.findAllOf(perspective, [UnionTaskU, UnionNoteU], {
-      where: { status: "open" },
-      order: { status: "DESC" },
-      limit: 2,
-      preferClasses: ["UnionNoteU"],
-    });
-
-    const [classNames, queryJson] = perspective.modelQuery.mock.calls[0];
-    expect(classNames).toEqual(["u://UnionTaskU", "u://UnionNoteU"]);
-    const sent = JSON.parse(queryJson);
-    expect(sent.where).toEqual({ status: "open" });
-    expect(sent.order).toEqual([["status", "DESC"]]);
-    expect(sent.limit).toBe(2);
-    expect(sent.preferClasses).toEqual(["UnionNoteU"]);
-
-    expect(results[0]).toBeInstanceOf(UnionTaskU);
-    expect((results[0] as UnionTaskU).status).toBe("open");
-    expect(results[1]).toBeInstanceOf(UnionNoteU);
-    // A class the caller did not list stays plain JSON.
-    expect(results[2]).not.toBeInstanceOf(Ad4mModel);
-  });
-
-  it("refuses a projection key the classes tag with different target classes", () => {
-    @Model({ name: "UnionCardU" })
-    class UnionCardU extends Ad4mModel {
-      @Property({ through: "u://title" })
-      title: string = "";
-    }
-    @Model({ name: "UnionWaypointU" })
-    class UnionWaypointU extends Ad4mModel {
-      @Property({ through: "u://x" })
-      x: string = "";
-    }
-    @Model({ name: "UnionPlacementU" })
-    class UnionPlacementU extends Ad4mModel {
-      @HasMany(() => UnionCardU, { through: "u://items" })
-      items: string[] = [];
-    }
-    @Model({ name: "UnionRouteU" })
-    class UnionRouteU extends Ad4mModel {
-      @HasMany(() => UnionWaypointU, { through: "u://items" })
-      items: string[] = [];
-    }
-    const include = { $items: { from: "items", where: { title: "a" } } } as any;
-    expect(() =>
-      Ad4mModel.prepareUnionQueryParams([UnionPlacementU, UnionRouteU], { include }),
-    ).toThrow(/different target classes/);
-    // Same target on both: accepted.
-    expect(() =>
-      Ad4mModel.prepareUnionQueryParams([UnionPlacementU, UnionPlacementU], { include }),
-    ).not.toThrow();
-  });
-
-  it("keeps a raw parent predicate and refuses a scope the classes resolve differently", () => {
-    const { queryJson } = Ad4mModel.prepareUnionQueryParams([UnionTaskU, UnionNoteU], {
-      parent: { id: "u://canvas", predicate: "u://item" },
-    });
-    expect(JSON.parse(queryJson).parent).toEqual({ id: "u://canvas", predicate: "u://item" });
-
-    @Model({ name: "UnionBoardU" })
-    class UnionBoardU extends Ad4mModel {
-      @HasMany(() => UnionTaskU, { through: "u://tasks" })
-      tasks: string[] = [];
-      @HasMany(() => UnionNoteU, { through: "u://notes" })
-      notes: string[] = [];
-    }
-    expect(() =>
-      Ad4mModel.prepareUnionQueryParams([UnionTaskU, UnionNoteU], {
-        parent: { id: "u://board", model: UnionBoardU },
-      }),
-    ).toThrow(/different predicates/);
-  });
-});
-
-describe("save() on an instance pushed by a subscription", () => {
-  @Model({ name: "PushedTask" })
-  class PushedTask extends Ad4mModel {
-    @Flag({ through: "push://kind", value: "push://task" })
-    kind: string = "";
-    @Property({ through: "push://title" })
-    title: string = "";
-  }
-
-  @Model({ name: "PushedNote" })
-  class PushedNote extends Ad4mModel {
-    @Flag({ through: "push://kind", value: "push://note" })
-    kind: string = "";
-    @Property({ through: "push://body" })
-    body: string = "";
-  }
-
-  const makePerspective = (initial: any[]) => {
-    const h = liveHarness({ instances: initial, totalCount: initial.length });
-    const perspective = {
-      ...h.perspective,
-      mutate: jest.fn().mockResolvedValue({ ids: [] }),
-      createBatch: jest.fn().mockResolvedValue("batch-1"),
-      commitBatch: jest.fn().mockResolvedValue(undefined),
-      stringOrTemplateObjectToSubjectClassName: jest.fn().mockResolvedValue("PushedTask"),
-    } as any;
-    return { perspective, push: (instances: any[]) => h.push({ result: { instances, totalCount: instances.length } }) };
-  };
-
-  /** The ops each `mutate` call sent. */
-  const written = (perspective: any) =>
-    perspective.mutate.mock.calls.map((call: any[]) => call[0]);
-
-  it("updates the instance rather than creating a second one", async () => {
-    const { perspective, push } = makePerspective([{ id: "push://t1", kind: "push://task", title: "v1" }]);
-    let pushed: PushedTask[] = [];
-    const live = PushedTask.query(perspective);
-    live.subscribe((s) => { pushed = s.data!.results; });
-    await live.first;
-
-    // The record changes elsewhere; the subscription pushes the new state.
-    push([{ id: "push://t1", kind: "push://task", title: "v2" }]);
-    expect(pushed).toHaveLength(1);
-
-    const task = pushed[0];
-    expect(task.isDirty()).toBe(false);
-    task.title = "v3";
-    expect(task.changedFields()).toEqual(["title"]);
-    await task.save("batch-1");
-
-    expect(written(perspective)).toEqual([
-      [{ op: "update", class: "push://PushedTask", id: "push://t1", set: { title: "v3" } }],
-    ]);
-  });
-
-  it("updates an instance pushed to a queryOf() live query", async () => {
-    const { perspective, push } = makePerspective([]);
-    let pushed: Ad4mModel[] = [];
-    const live = Ad4mModel.queryOf(perspective, [PushedTask, PushedNote]);
-    live.subscribe((s) => { pushed = s.data!.results; });
-    await live.first;
-
-    push([
-      { id: "push://t1", kind: "push://task", title: "v2", __subjectClass: "push://PushedTask" },
-      { id: "push://n1", kind: "push://note", body: "b", __subjectClass: "push://PushedNote" },
-    ]);
-    const note = pushed[1] as PushedNote;
-    expect(note).toBeInstanceOf(PushedNote);
-    note.body = "b2";
-    await note.save("batch-1");
-
-    expect(written(perspective)).toEqual([
-      [{ op: "update", class: "push://PushedNote", id: "push://n1", set: { body: "b2" } }],
-    ]);
-  });
-});
-
-describe("includeAll", () => {
-  const { BelongsToOne, BelongsToMany } = require("./decorators");
-
-  @Model({ name: "IncAllItem" })
-  class IncAllItem extends Ad4mModel {
-    @Property({ through: "inc://name" })
-    name: string = "";
-  }
-
-  @Model({ name: "IncAllList" })
-  class IncAllList extends Ad4mModel {
-    @Property({ through: "inc://title" })
-    title: string = "";
-    @HasMany(() => IncAllItem, { through: "inc://item" })
-    items: string[] = [];
-    @HasOne(() => IncAllItem, { through: "inc://pinned" })
-    pinned: string = "";
-    @BelongsToOne(() => IncAllList, { through: "inc://sublist" })
-    owner: string = "";
-    @BelongsToMany(() => IncAllList, { through: "inc://linked" })
-    linkedFrom: string[] = [];
-  }
-
-  @Model({ name: "IncAllOther" })
-  class IncAllOther extends Ad4mModel {
-    @Property({ through: "inc://other" })
-    other: string = "";
-  }
-
-  const row = {
-    id: "inc://l1",
-    title: "groceries",
-    items: [{ id: "inc://i1", name: "milk" }],
-    pinned: { id: "inc://i2", name: "eggs" },
-    owner: "inc://parent",
-    linkedFrom: ["inc://l0"],
-    __subjectClass: "inc://IncAllList",
-  };
-  const perspectiveReturning = (instances: any[]) =>
-    ({ uuid: "p", modelQuery: jest.fn().mockResolvedValue({ instances, totalCount: instances.length }) }) as any;
-  const sentInclude = (perspective: any) => JSON.parse(perspective.modelQuery.mock.calls[0][1]).include;
-
-  it("asks for the forward relations only", () => {
-    const { queryJson } = (IncAllList as any).prepareModelQueryParams({ includeAll: true });
-    expect(Object.keys(JSON.parse(queryJson).include).sort()).toEqual(["items", "pinned"]);
-  });
-
-  it("hydrates the forward relations and leaves belongs-to ones as ids", async () => {
-    const perspective = perspectiveReturning([row]);
-    const [list] = await IncAllList.findAll(perspective, { includeAll: true });
-
-    expect(Object.keys(sentInclude(perspective)).sort()).toEqual(["items", "pinned"]);
-    expect(list.items[0]).toBeInstanceOf(IncAllItem);
-    expect(list.pinned).toBeInstanceOf(IncAllItem);
-    expect(list.owner).toBe("inc://parent");
-    expect(list.linkedFrom).toEqual(["inc://l0"]);
-  });
-
-  it("keeps an explicit include entry over the expansion", () => {
-    const { queryJson } = (IncAllList as any).prepareModelQueryParams({
-      includeAll: true,
-      include: { owner: true, items: false },
-    });
-    expect(JSON.parse(queryJson).include).toEqual({ items: false, pinned: true, owner: true });
-  });
-
-  it("hydrates the forward relations of a live query's result", async () => {
-    const h = liveHarness({ instances: [row], totalCount: 1 });
-    const live = IncAllList.query(h.perspective, { includeAll: true });
-    const [list] = (await live.first).results;
-    live.dispose();
-
-    expect(Object.keys(h.sent()[0].include).sort()).toEqual(["items", "pinned"]);
-    expect(list.items[0]).toBeInstanceOf(IncAllItem);
-    expect(list.owner).toBe("inc://parent");
-  });
-
-  it("applies to each class of a findAllOf() union", async () => {
-    const perspective = perspectiveReturning([row, { id: "inc://o1", other: "x", __subjectClass: "inc://IncAllOther" }]);
-    const [list, other] = await Ad4mModel.findAllOf(perspective, [IncAllList, IncAllOther], { includeAll: true });
-
-    expect(Object.keys(sentInclude(perspective)).sort()).toEqual(["items", "pinned"]);
-    expect((list as IncAllList).items[0]).toBeInstanceOf(IncAllItem);
-    expect((list as IncAllList).owner).toBe("inc://parent");
-    expect(other).toBeInstanceOf(IncAllOther);
   });
 });
 
@@ -3578,7 +1944,7 @@ describe("Ad4mModel.transaction()", () => {
     const { perspective } = makePerspective();
     const note = new TxNote(perspective, "tx://n9");
     // The store still holds title "A" when the outside save reads back.
-    jest.spyOn(TxNote as any, "executeModelQuery").mockResolvedValue({
+    const read = jest.spyOn(mapper, "findBySparql").mockResolvedValue({
       results: [{ id: "tx://n9", title: "A", body: "Y" }],
     });
     note.title = "A";
@@ -3593,6 +1959,7 @@ describe("Ad4mModel.transaction()", () => {
       expect(note.title).toBe("B");
     });
 
+    read.mockRestore();
     // The commit wrote "B": going back to "A" is a change.
     note.title = "A";
     expect(note.changedFields()).toEqual(["title"]);
@@ -3609,10 +1976,11 @@ describe("Ad4mModel.transaction()", () => {
       }
     }
     const { perspective } = makePerspective();
-    const read = jest.spyOn(TxOverride as any, "executeModelQuery").mockResolvedValue({ results: [] });
+    const read = jest.spyOn(mapper, "findBySparql");
     await TxOverride.create(perspective, { title: "x" });
     expect(perspective.mutate).toHaveBeenCalledTimes(1);
     expect(read).not.toHaveBeenCalled();
+    read.mockRestore();
   });
 
   it("a save of another field during a failed transaction does not keep the transaction's relation in the snapshot", async () => {
@@ -4143,13 +2511,13 @@ describe("save() create path and its own batch", () => {
   });
 
   it("create() goes through save(), the one entry a write check wraps, and the parent still reaches the one create op", async () => {
-    const perspective = { uuid: "p", mutate: jest.fn(async () => ({ ids: [] })), modelQuery: jest.fn() } as any;
+    const perspective = { uuid: "p", mutate: jest.fn(async () => ({ ids: [] })), querySparql: jest.fn() } as any;
     const save = jest.spyOn(Ad4mModel.prototype, "save");
     try {
       await SaveBatchCard.create(perspective, {}, { parent: { id: "sb://parent", predicate: "sb://child" } });
       expect(save).toHaveBeenCalledTimes(1);
       // Without a batch the create has no read of its own.
-      expect(perspective.modelQuery).not.toHaveBeenCalled();
+      expect(perspective.querySparql).not.toHaveBeenCalled();
       expect(perspective.mutate).toHaveBeenCalledTimes(1);
       expect(perspective.mutate).toHaveBeenCalledWith(
         [expect.objectContaining({ op: "create", parent: { id: "sb://parent", predicate: "sb://child" } })],
@@ -4190,7 +2558,7 @@ describe("save() create path and its own batch", () => {
   });
 
   it("create() in a caller's batch with a parent sends the parent in the op and returns without a read", async () => {
-    const perspective = { uuid: "p", mutate: jest.fn(async () => ({ ids: [] })), modelQuery: jest.fn() } as any;
+    const perspective = { uuid: "p", mutate: jest.fn(async () => ({ ids: [] })), querySparql: jest.fn() } as any;
 
     await SaveBatchCard.create(perspective, {}, { parent: { id: "sb://parent" }, batchId: "caller-batch" });
 
@@ -4198,7 +2566,7 @@ describe("save() create path and its own batch", () => {
       [expect.objectContaining({ op: "create", parent: { id: "sb://parent" } })],
       { batch: "caller-batch" },
     );
-    expect(perspective.modelQuery).not.toHaveBeenCalled();
+    expect(perspective.querySparql).not.toHaveBeenCalled();
   });
 
   // create() returns what it wrote and reads nothing after the commit, unless
@@ -4218,7 +2586,7 @@ describe("save() create path and its own batch", () => {
       mutate: jest.fn(async () => ({ ids: [] })),
       createBatch: jest.fn(async () => "batch-1"),
       commitBatch: jest.fn(async () => ({})),
-      modelQuery: jest.fn(async () => { throw reread; }),
+      querySparql: jest.fn(async () => { throw reread; }),
     }) as any;
 
     it("sends no read after the commit by default", async () => {
@@ -4227,7 +2595,7 @@ describe("save() create path and its own batch", () => {
       const card = await ReadBackCard.create(perspective, { title: "written" });
 
       expect(perspective.mutate).toHaveBeenCalledTimes(1);
-      expect(perspective.modelQuery).not.toHaveBeenCalled();
+      expect(perspective.querySparql).not.toHaveBeenCalled();
       expect(card.id).toBeTruthy();
       expect(card.title).toBe("written");
       expect((card as any).author).toBeUndefined();
@@ -4236,17 +2604,20 @@ describe("save() create path and its own batch", () => {
 
     it("reads the row after the commit with returns: 'row', and fills author and createdAt", async () => {
       const perspective = makePerspective();
-      perspective.modelQuery.mockImplementation(async () => ({
-        instances: [{ id: "rb://row", author: "did:key:alice", createdAt: 1700000000000, title: "stored" }],
-        totalCount: 1,
-      }));
+      // The row that the executor holds after the commit.
+      const store = space();
+      perspective.mutate.mockImplementation(async (ops: any[]) => {
+        store.create(ReadBackCard, ops[0].id, { title: "stored" }, { author: "did:key:alice" });
+        return { ids: [] };
+      });
+      perspective.querySparql = jest.fn(store.perspective.querySparql);
 
       const card = await ReadBackCard.create(perspective, { title: "written" }, { returns: "row" });
 
       expect(perspective.mutate.mock.invocationCallOrder[0])
-        .toBeLessThan(perspective.modelQuery.mock.invocationCallOrder[0]);
+        .toBeLessThan(perspective.querySparql.mock.invocationCallOrder[0]);
       expect(card.author).toBe("did:key:alice");
-      expect(card.createdAt).toBe(1700000000000);
+      expect(card.createdAt).toBe(Date.UTC(2026, 0, 1));
       expect(card.title).toBe("stored");
     });
 
@@ -4295,7 +2666,7 @@ describe("save() create path and its own batch", () => {
         [expect.objectContaining({ op: "create", parent: { id: "rb://parent", predicate: "rb://child" } })],
         {},
       );
-      expect(perspective.modelQuery).not.toHaveBeenCalled();
+      expect(perspective.querySparql).not.toHaveBeenCalled();
     });
 
     it("rejects with the executor's refusal and does not read", async () => {
@@ -4304,7 +2675,7 @@ describe("save() create path and its own batch", () => {
       perspective.mutate.mockRejectedValue(failure);
 
       await expect(ReadBackCard.create(perspective, { title: "written" })).rejects.toBe(failure);
-      expect(perspective.modelQuery).not.toHaveBeenCalled();
+      expect(perspective.querySparql).not.toHaveBeenCalled();
     });
   });
 });
@@ -4318,37 +2689,40 @@ describe("get() and update() on a missing instance", () => {
     title: string = "";
   }
 
-  const makePerspective = (instances: any[]) => ({
-    uuid: "p",
-    modelQuery: jest.fn().mockResolvedValue({ instances, totalCount: instances.length }),
-    mutate: jest.fn(async () => ({ ids: [] })),
-    createBatch: jest.fn(async () => "batch-1"),
-    commitBatch: jest.fn(async () => ({})),
-    add: jest.fn(async () => {}),
-  }) as any;
+  /** A perspective that reads from a store and records its writes. */
+  const makePerspective = () => {
+    const store = space();
+    const perspective = Object.assign(store.perspective, {
+      mutate: jest.fn(async () => ({ ids: [] })),
+      createBatch: jest.fn(async () => "batch-1"),
+      commitBatch: jest.fn(async () => ({})),
+      add: jest.fn(async () => {}),
+    }) as any;
+    return { store, perspective };
+  };
 
   it("get() returns the hydrated instance when it exists", async () => {
-    const perspective = makePerspective([{ id: "miss://1", kind: "miss://card", title: "found" }]);
+    const { store, perspective } = makePerspective();
+    store.create(MissCard, "miss://1", { title: "found" });
     const card = new MissCard(perspective, "miss://1");
-    const result = await card.get();
-    expect(result).toBe(card);
+    expect(await card.get()).toBe(card);
     expect(card.title).toBe("found");
   });
 
   it("get() returns null for a missing instance", async () => {
-    const perspective = makePerspective([]);
+    const { perspective } = makePerspective();
     expect(await new MissCard(perspective, "miss://none").get()).toBeNull();
   });
 
   it("get() rejects when the read fails", async () => {
-    const perspective = makePerspective([]);
+    const { perspective } = makePerspective();
     const failure = new Error("query failed");
-    perspective.modelQuery.mockRejectedValue(failure);
+    perspective.querySparql = jest.fn().mockRejectedValue(failure);
     await expect(new MissCard(perspective, "miss://1").get()).rejects.toBe(failure);
   });
 
   it("update() rejects for a missing ID and writes nothing", async () => {
-    const perspective = makePerspective([]);
+    const { perspective } = makePerspective();
     await expect(MissCard.update(perspective, "miss://none", { title: "x" })).rejects.toThrow(/not found/);
     for (const write of ["createBatch", "mutate", "add"]) {
       expect(perspective[write]).not.toHaveBeenCalled();
@@ -4356,79 +2730,18 @@ describe("get() and update() on a missing instance", () => {
   });
 
   it("save() re-snapshots an instance that reads back as missing after the write", async () => {
-    @Model({ name: "MissOptional" })
-    class MissOptional extends Ad4mModel {
-      @Property({ through: "miss://note" })
-      note?: string;
-    }
-    // An all-optional model: the re-read after the update finds no row.
-    const perspective = makePerspective([]);
-    perspective.modelQuery
-      .mockResolvedValueOnce({ instances: [{ id: "miss://o1", note: "old" }], totalCount: 1 })
-      .mockResolvedValue({ instances: [], totalCount: 0 });
-    const note = new MissOptional(perspective, "miss://o1");
-    await note.get();
+    const { store, perspective } = makePerspective();
+    store.create(MissCard, "miss://o1", { title: "old" });
+    const card = new MissCard(perspective, "miss://o1");
+    await card.get();
 
-    note.note = "new";
-    await note.save();
+    // The re-read after the update finds no row.
+    store.destroy("miss://o1");
+    card.title = "new";
+    await card.save();
 
     expect(perspective.mutate).toHaveBeenCalledTimes(1);
-    expect(note.isDirty()).toBe(false);
-  });
-});
-
-describe("live query by class name", () => {
-  @Model({ name: "ByNameCard" })
-  class ByNameCard extends Ad4mModel {
-    @Flag({ through: "byname://kind", value: "byname://card" })
-    kind: string = "";
-    @Property({ through: "byname://title" })
-    title: string = "";
-  }
-
-  const rows = [
-    { id: "byname://c1", kind: "byname://card", title: "one" },
-    { id: "byname://c2", kind: "byname://card", title: "two" },
-  ];
-  const makeHarness = () => liveHarness({ instances: rows, totalCount: rows.length });
-  const data = (results: any[]) => results.map((r) => ({ id: r.id, title: r.title }));
-  const query = { where: { title: "one" }, order: { title: "ASC" as const }, limit: 5 };
-
-  it("sends the same query body and returns the same rows as a query by class", async () => {
-    const byClass = makeHarness();
-    const byName = makeHarness();
-    const liveClass = ByNameCard.query(byClass.perspective, query);
-    const liveName = Ad4mModel.query(byName.perspective, query, { className: "ByNameCard" });
-    const viaClass = (await liveClass.first).results;
-    const viaName = (await liveName.first).results;
-    liveClass.dispose();
-    liveName.dispose();
-
-    // The class name travels as given; the class query names it by its target
-    // class IRI. The executor reads both as the same class (a bare name reads
-    // the least IRI), so the query body is identical.
-    expect(byName.perspective.client.subscribe.mock.calls[0][1].className).toBe("ByNameCard");
-    expect(byName.perspective.client.subscribe.mock.calls[0][1].queryJson)
-      .toBe(byClass.perspective.client.subscribe.mock.calls[0][1].queryJson);
-    expect(data(viaName)).toEqual(data(viaClass));
-  });
-
-  it("opens a subscription named by the class name", async () => {
-    const perspective = makeHarness().perspective;
-    const live = Ad4mModel.query(perspective, undefined, { className: "ByNameCard" });
-    const { results } = await live.first;
-    live.dispose();
-
-    expect(perspective.client.subscribe.mock.calls[0][1].className).toBe("ByNameCard");
-    expect(data(results)).toEqual(data(rows));
-  });
-
-  it("rejects includeAll with a clear error (the client does not know the named model's relations)", () => {
-    const perspective = makeHarness().perspective;
-    expect(() =>
-      Ad4mModel.query(perspective, { includeAll: true }, { className: "ByNameCard" }),
-    ).toThrow(/includeAll needs a decorated model class/);
-    expect(perspective.client.subscribe).not.toHaveBeenCalled();
+    expect(card.isDirty()).toBe(false);
   });
 });
 

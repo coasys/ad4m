@@ -172,7 +172,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Method guard** (`Guard` in `api/guards.rs`): The rule that each RPC method registers for who may call it. Dispatch checks the method's capability, then this rule, before the handler runs. The word "guard" alone means this. Example: "The method guard `Owns` checks that the session's agent owns the perspective." [Access checks](agents/access/checks.md)
 
-**Model class** (SDK `Ad4mModel`, `@Model` in `core/src/model/decorators.ts`): A TypeScript class whose decorators generate a subject class and whose methods run model queries. Example: "`Message` is a model class, so `Message.findAll()` runs a model query." [Model classes](agents/interfaces/typescript-sdk/model-classes.md)
+**Model class** (SDK `Ad4mModel`, `@Model` in `core/src/model/decorators.ts`): A TypeScript class whose decorators generate a subject class and whose read methods the query compiler turns into SPARQL. Example: "`Message` is a model class, so `Message.findAll()` runs SPARQL queries." [Model classes](agents/interfaces/typescript-sdk/model-classes.md)
 
 **Model query** (`execute_model_query`, `ModelQueryInput`, `ModelShape`): A query for the instances of subject classes, which the executor builds from their SHACL shapes and runs. Example: "The model query returns all `Message` instances with `author` equal to Alice." [Model queries](perspectives/querying/model-queries.md)
 
@@ -217,6 +217,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **Publishing (a language)** (`publish_language`, `apply_template`): Storing a bundle and its signed language meta in the language language. Example: "Publishing the language gives its address." [Installing languages](languages/runtime/installing/README.md)
 
 **Publishing (a neighbourhood)** (`neighbourhood.publish`, `neighbourhood_publish_from_perspective_with_context`): Storing a neighbourhood expression for a perspective and recording its URL on that perspective. The perspective is then a neighbourhood. Example: "`neighbourhood.publish` turns Alice's perspective into a neighbourhood." [Publishing and joining](perspectives/neighbourhoods/publishing-and-joining.md)
+
+**Query compiler** (`core/src/query`): The SDK code that turns a query object into SPARQL and rows into records. Example: "The query compiler refuses a sum." [Query compiler](agents/interfaces/typescript-sdk/query-compiler.md)
 
 **Remote peers** (`Language::others`, `peersRemote`): The other agents that a link language reports. Example: "`peersRemote` returns `[]` in the local link language." [Link languages](languages/link-languages/README.md)
 

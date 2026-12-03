@@ -27,7 +27,7 @@ describe("Container", () => {
   });
 
   it("is queried by its URI", () => {
-    expect((Container as any).prepareModelQueryParams({}).className).toBe("ad4m://Container");
+    expect(Container.queriedAs()).toBe("ad4m://Container");
   });
 
   it("is implemented through a class's own relation, aliased to children", () => {

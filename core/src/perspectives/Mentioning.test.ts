@@ -27,7 +27,7 @@ describe("Mentioning", () => {
   });
 
   it("is queried by its URI", () => {
-    expect((Mentioning as any).prepareModelQueryParams({}).className).toBe("ad4m://Mentioning");
+    expect(Mentioning.queriedAs()).toBe("ad4m://Mentioning");
   });
 
   it("is implemented by a relation named mentions, with text or without", () => {

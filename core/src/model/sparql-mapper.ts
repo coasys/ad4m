@@ -1,463 +1,473 @@
 /**
- * Reads of a model class as plain SPARQL.
+ * The reads of `Ad4mModel`, on the query compiler (`../query`).
  *
- * `findBySparql` builds the queries from the decorators of the class and sends them with
- * `perspective.querySparql`. The dataset of the executor applies the rules (which links are
- * admitted, which value of a property is current, which records are members of a class), so the
- * queries hold no guard patterns. A page takes two queries: one SELECT for the ids, in order,
- * and one SELECT for the links and current values of those ids.
+ * `lowerQuery` makes the query object of the compiler from a {@link Query}. `findBySparql` reads it
+ * once and `watchBySparql` keeps it up to date. Each of them makes an instance of a model class from
+ * each row.
  *
- * It reads a part of what `Ad4mModel.findAll` reads, and it refuses the rest with an error:
- * see {@link SparqlRead}.
+ * A part of a {@link Query} that the compiler cannot answer correctly fails with an error.
  */
+import type { CallOptions } from '../apiClient';
+import type { LiveOptions, LiveQuery } from '../perspectives/LiveQuery';
+import type { PerspectiveProxy } from '../perspectives/PerspectiveProxy';
+import type { Aggregation, AuthorTest, Edge, Filter, IncludeSpec, ReadIncludeMap, ReadQuery, SortKey, Walk } from '../query/ir';
+import { instancesOf, type ReadPerspective, type ReadResult, readRows, watchRows } from '../query/read';
+import { catalog as decorators, type ShapeCatalog } from '../query/shape';
+import { isIriText, refuse, values } from '../query/terms';
+import type { Ad4mModel } from './Ad4mModel';
+import { getRelationsMetadata, registeredModels } from './decorators';
+import { resolveParentPredicate } from './parent';
+import type {
+  AuthorCondition,
+  IncludeMap,
+  IncludeProjection,
+  Page,
+  Query,
+  RelationSubQuery,
+  Scope,
+  TraverseScope,
+  Where,
+} from './types';
+import { isContainedScope, isContainmentTraversal, isTraverseScope } from './types';
 
-import type { CallOptions } from "../apiClient";
-import { Literal } from "../Literal";
-import type { PerspectiveProxy } from "../perspectives/PerspectiveProxy";
-import type { Ad4mModel } from "./Ad4mModel";
-import { getPropertiesMetadata, getRelationsMetadata } from "./decorators";
-import type { PropertyMetadataEntry, RelationMetadataEntry } from "./decorators";
-import { resolveParentPredicate } from "./query-common";
-import { isTraverseScope } from "./types";
-import type { IncludeMap, Query } from "./types";
+type ModelClass = typeof Ad4mModel;
 
 /**
- * The part of a {@link Query} the mapper reads.
+ * What an app adds to the reads of its model classes. An app sets it on `Ad4mModel.readHooks`, or on
+ * one class. A read of several classes uses the hooks of the first class.
  *
- * - `parent`: one parent, `{ id, predicate }` or `{ model, id, field? }`.
- * - `where`: `id` or a property, equal to one value or to one of a list. It matches the current
- *   value.
- * - `order`: one key, `createdAt` or a property. Without it, `createdAt` ascending.
- * - `include`: relations with a target class, `true` or `{ include }`.
- * - `linkStatus`: `"shared"`, or none for all admitted links.
+ * The hooks apply to each read of `Ad4mModel`: the one-time reads, the live reads, `get()` and the
+ * read after `save()`.
  */
-export type SparqlRead = Pick<Query, "parent" | "where" | "order" | "limit" | "offset" | "include" | "linkStatus">;
-
-const SUPPORTED_KEYS = ["parent", "where", "order", "limit", "offset", "include", "linkStatus"];
-
-const REIFIES = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>";
-const TIMESTAMP = "<ad4m://ontology/timestamp>";
-const AUTHOR = "<ad4m://ontology/author>";
-const XSD = "http://www.w3.org/2001/XMLSchema#";
-const RDF_JSON = "http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON";
-
-type ModelClass = typeof Ad4mModel & (new (...args: any[]) => Ad4mModel);
-
-interface Term {
-  value: string;
-  /** Set for a literal: its datatype IRI. */
-  datatype?: string;
+export interface ReadHooks {
+  /** The shapes of the model classes. With none, the shapes are what the decorators say. */
+  catalog?: ShapeCatalog;
+  /** Make the `parent` of a caller into a {@link Scope}. An app uses this for a form of its own. */
+  parent?: (parent: unknown) => Scope;
+  /** Change the instances of a read before the caller gets them. */
+  instances?: (instances: unknown[], perspective: PerspectiveProxy) => void;
 }
 
-/** The fields of a class, by the way a read gets their values. */
-interface Fields {
-  /** Single-valued properties and to-one relations: the current-value graph holds them. */
-  current: { name: string; predicate: string }[];
-  /** Values read from the links themselves: flags and to-many relations. */
-  linked: { name: string; predicate: string; many: boolean; datatype?: string }[];
-  /** Relations held by the other end. */
-  reverse: { name: string; predicate: string; many: boolean }[];
-  /** Typed relations: a target counts only when it is a member of the target class. */
-  targets: { name: string; predicate: string; targetClass: string; many: boolean }[];
-  /** Every predicate of a link the record holds itself. */
-  predicates: string[];
-  /**
-   * The predicates whose links give `createdAt`, `updatedAt` and `author`: those of the
-   * record's own data, not those of typed relations.
-   */
-  timed: string[];
+const QUANTIFIERS = ['some', 'none'] as const;
+const CONDITIONS = ['not', 'between', 'lt', 'lte', 'gt', 'gte', 'contains', 'eq', 'author', ...QUANTIFIERS];
+const TIME_ORDERS = ['createdAt', 'updatedAt'];
+
+/** The keys of a {@link Query} that a relation sub-query cannot have. */
+const TOP_ONLY = ['parent', 'count', 'after'];
+const QUERY_KEYS = [
+  ...TOP_ONLY,
+  'properties',
+  'include',
+  'includeAll',
+  'preferClasses',
+  'where',
+  'order',
+  'offset',
+  'limit',
+  'linkStatus',
+  'links',
+];
+
+function checkKeys(query: object, allowed: readonly string[], where: string): void {
+  const unknown = Object.entries(query).filter(([key, value]) => value !== undefined && !allowed.includes(key));
+  if (unknown.length) refuse(`${unknown.map(([key]) => key).join(', ')} in ${where}`);
 }
 
-function isIri(value: string): boolean {
-  return /^[a-zA-Z][a-zA-Z0-9+.-]*:[^<>"{}|^`\\\x00-\x20]*$/.test(value);
+/** `timestamp` is the name that a query can also use for the time of creation. */
+const fieldName = (name: string): string => (name === 'timestamp' ? 'createdAt' : name);
+
+const list = <T>(value: T | T[]): T[] => (Array.isArray(value) ? value : [value]);
+
+function authorTest(author: AuthorCondition): AuthorTest {
+  if (typeof author === 'string' || Array.isArray(author)) return { in: list(author) };
+  checkKeys(author, ['not', 'contains'], 'an author condition');
+  return {
+    ...(author.not !== undefined ? { notIn: list(author.not) } : {}),
+    ...(author.contains !== undefined ? { contains: author.contains } : {}),
+  };
 }
 
-function iri(value: string): string {
-  if (!isIri(value)) {
-    throw new Error(`sparql-mapper: "${value}" is not an IRI`);
-  }
-  return `<${value}>`;
-}
-
-/** The class is in the type index when a flag or a required property marks its instances. */
-function isIndexed(cls: Function): boolean {
-  return Object.values(getPropertiesMetadata(cls)).some((p) => p.flag || p.required);
-}
-
-function refuse(cls: Function, name: string, what: string): never {
-  throw new Error(`sparql-mapper: ${cls.name}.${name} has ${what}; read this class with findAll`);
-}
-
-function fieldsOf(cls: Function): Fields {
-  const fields: Fields = { current: [], linked: [], reverse: [], targets: [], predicates: [], timed: [] };
-  const relations: [string, RelationMetadataEntry][] = Object.entries(getRelationsMetadata(cls));
-  // A to-one relation has a property entry too. The relation entry says what it is.
-  const properties: [string, PropertyMetadataEntry][] = Object.entries(getPropertiesMetadata(cls)).filter(
-    ([name]) => !relations.some(([relation]) => relation === name),
-  );
-  const many = new Set(relations.filter(([, r]) => r.kind === "hasMany").map(([, r]) => r.predicate));
-  const own = new Set<string>();
-  const timed = new Set<string>();
-
-  for (const [name, p] of properties) {
-    if (p.getter) refuse(cls, name, "a getter");
-    if (p.resolveLanguage) refuse(cls, name, "a resolve language");
-    if (p.transform) refuse(cls, name, "a transform");
-    if (p.collection) refuse(cls, name, "a collection property");
-    if (!p.through) refuse(cls, name, "no predicate");
-    own.add(p.through);
-    timed.add(p.through);
-    if (p.flag) fields.linked.push({ name, predicate: p.through, many: false });
-    else if (many.has(p.through)) refuse(cls, name, "a predicate that a to-many relation also uses");
-    else fields.current.push({ name, predicate: p.through });
-  }
-
-  for (const [name, r] of relations) {
-    if (r.getter) refuse(cls, name, "a getter");
-    if (r.where) refuse(cls, name, "a relation filter");
-    if (r.ordering) refuse(cls, name, "an ordering");
-    const reverse = r.kind === "belongsToOne" || r.kind === "belongsToMany";
-    if (reverse) {
-      fields.reverse.push({ name, predicate: r.predicate, many: r.kind === "belongsToMany" });
-    } else {
-      own.add(r.predicate);
-      if (r.kind === "hasMany") {
-        fields.linked.push({ name, predicate: r.predicate, many: true, datatype: r.datatype });
-      } else {
-        fields.current.push({ name, predicate: r.predicate });
-      }
-    }
-    if (reverse) continue;
-    const target = r.filter === false ? undefined : (r.target?.() as Function | undefined);
-    if (target && isIndexed(target)) {
-      const targetClass = (target as any).queriedAs();
-      fields.targets.push({ name, predicate: r.predicate, targetClass, many: r.kind === "hasMany" });
-    } else {
-      timed.add(r.predicate);
-    }
-  }
-  fields.predicates = [...own];
-  fields.timed = [...timed];
-  return fields;
-}
-
-const NUMERIC = ["integer", "decimal", "double", "float", "long", "int"].map((t) => XSD + t);
-
-/** The value of a term, as the executor's hydration gives it. */
-function valueOf(term: Term): unknown {
-  if (term.datatype === undefined) return term.value;
-  if (term.datatype === `${XSD}boolean`) return term.value === "true";
-  if (NUMERIC.includes(term.datatype)) return Number(term.value);
-  if (term.datatype === RDF_JSON) {
-    const json = JSON.parse(term.value);
-    // A signed expression reads as its data.
-    return json && json.data !== undefined && json.author !== undefined && json.proof !== undefined
-      ? json.data
-      : json;
-  }
-  return term.value;
-}
-
-/** A member of a relation: decoded when the relation has a datatype, else in link-target form. */
-function memberOf(term: Term, datatype: string | undefined): unknown {
-  if (term.datatype === undefined) return term.value;
-  return datatype ? valueOf(term) : Literal.from(valueOf(term)).toUrl();
-}
-
-function equalsFilter(variable: string, expected: unknown): string {
-  const values = Array.isArray(expected) ? expected : [expected];
-  if (values.length === 0) return "FILTER(false)";
-  const tests = values.map((v) => {
-    if (typeof v === "string") return `STR(${variable}) = ${JSON.stringify(v)}`;
-    if (typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v))) return `${variable} = ${v}`;
-    throw new Error("sparql-mapper: `where` takes a value or a list of values");
+/** The test of one field. */
+function condition(field: string, value: unknown): Filter {
+  if (Array.isArray(value)) return { field, op: 'in', value };
+  if (value === null || typeof value !== 'object') return { field, op: 'eq', value: value as string };
+  checkKeys(value, CONDITIONS, `the condition on ${field}`);
+  const ops = value as Record<string, any>;
+  const author = ops.author === undefined ? {} : { author: authorTest(ops.author) };
+  const leaf = (op: Extract<Filter, { field: string }>['op'], operand: any): Filter => ({
+    field,
+    op,
+    value: operand,
+    ...author,
   });
-  return `FILTER(${tests.join(" || ")})`;
+  const tests: Filter[] = [];
+  if (QUANTIFIERS.some((op) => ops[op] !== undefined)) {
+    const other = Object.keys(ops).find((key) => ![...QUANTIFIERS, 'author'].includes(key));
+    if (other) refuse(`\`some\` or \`none\` with \`${other}\` on ${field}`);
+    for (const op of QUANTIFIERS) {
+      const where = ops[op];
+      if (where === undefined) continue;
+      tests.push({ rel: field, op, ...(Object.keys(where).length ? { where: filterOf(where) } : {}), ...author });
+    }
+    return tests.length === 1 ? tests[0] : { and: tests };
+  }
+  if (ops.eq !== undefined) {
+    if (['not', 'between', 'lt', 'lte', 'gt', 'gte', 'contains'].some((op) => ops[op] !== undefined)) {
+      refuse(`eq with another operator on ${field}`);
+    }
+    tests.push(leaf(Array.isArray(ops.eq) ? 'in' : 'eq', ops.eq));
+  }
+  if (ops.not !== undefined) tests.push(leaf(Array.isArray(ops.not) ? 'nin' : 'ne', ops.not));
+  if (ops.between !== undefined) tests.push(leaf('gte', ops.between[0]), leaf('lte', ops.between[1]));
+  for (const op of ['lt', 'lte', 'gt', 'gte'] as const) {
+    if (ops[op] !== undefined) tests.push(leaf(op, ops[op]));
+  }
+  if (ops.contains !== undefined) {
+    tests.push({ field, op: 'contains', value: ops.contains, caseSensitive: true, ...author });
+  }
+  // An author alone asks that this author wrote a link of the field.
+  if (!tests.length) return ops.author === undefined ? { and: [] } : leaf('exists', true);
+  return tests.length === 1 ? tests[0] : { and: tests };
+}
+
+/** The keys of a `where` object that are not a field of the class. */
+const NOT_A_FIELD = ['id', 'author', 'createdAt', 'updatedAt', 'OR', 'AND', 'NOT'];
+
+/** One test of an author that holds when each of the two holds. */
+function bothAuthors(a: AuthorTest, b: AuthorTest): AuthorTest {
+  if (a.contains !== undefined && b.contains !== undefined && a.contains !== b.contains) {
+    refuse('two `contains` conditions on the author of one link');
+  }
+  const allowed = a.in && b.in ? a.in.filter((did) => b.in!.includes(did)) : (a.in ?? b.in);
+  const barred = [...(a.notIn ?? []), ...(b.notIn ?? [])];
+  const contains = a.contains ?? b.contains;
+  return {
+    ...(allowed ? { in: allowed } : {}),
+    ...(barred.length ? { notIn: barred } : {}),
+    ...(contains !== undefined ? { contains } : {}),
+  };
 }
 
 /**
- * The link that gives a record its `createdAt` order, as `model_query` selects it: the flag
- * link, else the links of a required property.
+ * `filter`, with `author` as one more condition on the author of the link that each test reads.
+ * `none` stays as it is: "this agent linked none" holds for more instances than "there is none".
  */
-function orderPattern(cls: Function): string {
-  const properties = Object.values(getPropertiesMetadata(cls));
-  // A flag value in `literal:` form is stored as a literal, so it cannot be written as an IRI.
-  const flag = properties.find((p) => p.flag && p.initial && isIri(p.initial) && !p.initial.startsWith("literal:"));
-  const marker = flag ?? properties.find((p) => p.required)!;
-  const object = flag ? iri(flag.initial!) : "?marked";
-  const triple = `?source ${iri(marker.through!)} ${object}`;
-  return `${triple} . ?r ${REIFIES} <<( ${triple} )>> ; ${TIMESTAMP} ?at .`;
+function writtenBy(filter: Filter, author: AuthorTest): Filter {
+  if ('and' in filter) return { and: filter.and.map((f) => writtenBy(f, author)) };
+  if (!('field' in filter) && !('rel' in filter && filter.op !== 'none')) return filter;
+  return { ...filter, author: filter.author ? bothAuthors(filter.author, author) : author };
 }
 
-/** The graphs a read uses, and the way it writes a link pattern. */
-function datasetOf(perspective: PerspectiveProxy, read: SparqlRead) {
-  const shared = read.linkStatus === "shared";
-  if (read.linkStatus && !shared) {
-    throw new Error(`sparql-mapper: linkStatus "${read.linkStatus}" is not supported`);
+/**
+ * An `author` beside a condition on a field means two things together: that agent made the instance,
+ * and that agent wrote the link that agrees with the condition. Without the second, an agent can put
+ * a link on the instance of a different agent and the query accepts it. The `author` of one object
+ * does not go into its `AND`, `OR` and `NOT` objects.
+ */
+function filterOf(where: Where): Filter {
+  const author = where.author;
+  const tests = Object.entries(where).flatMap(([key, value]): Filter[] => {
+    if (value === undefined) return [];
+    if (key === 'OR') return [{ or: (value as Where[]).map(filterOf) }];
+    if (key === 'AND') return [{ and: (value as Where[]).map(filterOf) }];
+    if (key === 'NOT') return [{ not: filterOf(value as Where) }];
+    if (key === 'producedByFlow') return refuse('producedByFlow below the top level of `where`');
+    const field = fieldName(key);
+    const test = condition(field, value);
+    if (author === undefined || NOT_A_FIELD.includes(field)) return [test];
+    return [writtenBy(test, authorTest(author as AuthorCondition))];
+  });
+  return tests.length === 1 ? tests[0] : { and: tests };
+}
+
+function sortOf(order: Query['order']): SortKey[] | undefined {
+  if (!order) return undefined;
+  return Object.entries(order).map(([key, direction]) => {
+    const by = fieldName(key);
+    const dir = String(direction).toUpperCase() === 'DESC' ? 'desc' : 'asc';
+    // An instance with no value comes last, in each direction. Each instance has its times.
+    return TIME_ORDERS.includes(by) ? { by, dir } : { by, dir, nulls: 'last' };
+  });
+}
+
+function statusOf(linkStatus: Query['linkStatus']): ReadQuery['linkStatus'] {
+  return linkStatus ? (linkStatus.toLowerCase() as 'shared' | 'local') : undefined;
+}
+
+/** The first of `classes` that declares `relation`, with the metadata of the relation. */
+function relationOf(classes: readonly ModelClass[], relation: string) {
+  for (const cls of classes) {
+    const metadata = getRelationsMetadata(cls)[relation];
+    if (metadata) return metadata;
   }
-  // On a perspective with more than one owner, the dataset of a client has no derived graph
-  // that holds `Local` evidence.
-  if (!shared && (perspective.owners?.length ?? 0) > 1) {
-    throw new Error('sparql-mapper: a perspective with more than one owner needs linkStatus "shared"');
+  return undefined;
+}
+
+interface Includes {
+  include?: ReadIncludeMap;
+  aggregate?: Aggregation[];
+}
+
+/** One query has one link status. */
+function sameStatus(sub: Query, status: ReadQuery['linkStatus'], key: string): void {
+  if (sub.linkStatus != null && statusOf(sub.linkStatus) !== status) {
+    refuse(`a linkStatus on the include ${key} that is not the linkStatus of the query`);
+  }
+}
+
+/** The relations and the `$` projections of an include map, against the classes that hold them. */
+function includesOf(
+  classes: readonly ModelClass[],
+  map: IncludeMap | undefined,
+  status: ReadQuery['linkStatus'],
+): Includes {
+  const include: ReadIncludeMap = {};
+  const aggregate: Aggregation[] = [];
+  for (const [key, value] of Object.entries(map ?? {})) {
+    if (!value) continue;
+    if (key.startsWith('$')) {
+      const projection = value as IncludeProjection;
+      checkKeys(projection, ['from', 'count', 'transitive', 'where', 'limit', 'order'], `the projection ${key}`);
+      const filter = projection.where ? filterOf(projection.where) : undefined;
+      if (projection.count) {
+        aggregate.push({ as: key, over: projection.from, fn: 'count', filter, transitive: projection.transitive });
+        continue;
+      }
+      if (projection.transitive) refuse(`the projection ${key}, which is transitive and not a count`);
+      const relation = relationOf(classes, projection.from);
+      include[key] = {
+        over: projection.from,
+        filter,
+        sort: sortOf(projection.order),
+        page: projection.limit === undefined ? undefined : { limit: projection.limit },
+        first: projection.limit === 1,
+        // With no target class and no `polymorphic`, there is no class to read the members as.
+        ids: !relation?.target && !relation?.polymorphic,
+      };
+      continue;
+    }
+    if (value === true) {
+      include[key] = true;
+      continue;
+    }
+    include[key] = includeSpec(classes, key, value as RelationSubQuery, status);
   }
   return {
-    types: shared ? "<ad4m://derived/shared>" : "<ad4m://derived/all>",
-    current: shared ? "<ad4m://derived/current-shared>" : "<ad4m://derived/current>",
-    links: (patterns: string) => (shared ? `GRAPH <ad4m://graph/shared> { ${patterns} }` : patterns),
+    ...(Object.keys(include).length ? { include } : {}),
+    ...(aggregate.length ? { aggregate } : {}),
   };
 }
 
-/** The included relations of a read, with the nested include of each. Refuses the other forms. */
-function includesOf(cls: Function, include: IncludeMap | undefined) {
-  return Object.entries(include ?? {})
-    .filter(([, sub]) => sub)
-    .map(([name, sub]) => {
-      const relation = getRelationsMetadata(cls)[name];
-      if (!relation?.target || relation.polymorphic) {
-        throw new Error(`sparql-mapper: include "${name}" needs a relation with one target class`);
-      }
-      if (typeof sub === "object" && Object.keys(sub as object).some((k) => k !== "include")) {
-        throw new Error(`sparql-mapper: include "${name}" takes only a nested \`include\``);
-      }
-      const nested = typeof sub === "object" ? (sub as { include?: IncludeMap }).include : undefined;
-      return { name, target: relation.target() as unknown as ModelClass, nested };
-    });
+function includeSpec(
+  classes: readonly ModelClass[],
+  key: string,
+  sub: RelationSubQuery,
+  status: ReadQuery['linkStatus'],
+): IncludeSpec {
+  checkKeys(sub, [...QUERY_KEYS.filter((k) => !TOP_ONLY.includes(k)), 'polymorphic'], `the include ${key}`);
+  sameStatus(sub, status, key);
+  const target = relationOf(classes, key)?.target?.() as ModelClass | undefined;
+  const targets = target ? [target] : [];
+  const nested = sub.includeAll ? (target?.withIncludeAll([target], sub) ?? sub) : sub;
+  if (sub.includeAll && !target) refuse(`includeAll on the include ${key}, which names no target class`);
+  return {
+    filter: sub.where ? filterOf(sub.where) : undefined,
+    sort: sortOf(sub.order),
+    page: sub.limit === undefined && sub.offset === undefined ? undefined : { limit: sub.limit, offset: sub.offset },
+    select: sub.properties,
+    ...includesOf(targets, nested.include, status),
+    links: sub.links,
+    polymorphic: sub.polymorphic,
+    preferClasses: sub.preferClasses?.map(classIri),
+  };
 }
 
-/** The ids query of a read: members of the class, filtered, in order, paged. */
-export function idsQuery(cls: ModelClass, perspective: PerspectiveProxy, read: SparqlRead): string {
-  const unknown = Object.keys(read).filter((k) => !SUPPORTED_KEYS.includes(k));
-  if (unknown.length > 0) {
-    throw new Error(`sparql-mapper: unsupported query keys: ${unknown.join(", ")}`);
+/** The IRI of a class that a query names by its class name or by its IRI. */
+function classIri(name: string): string {
+  const named = (registeredModels() as ModelClass[]).find((cls) => (cls as { className?: string }).className === name);
+  return named ? named.queriedAs() : name;
+}
+
+/** The walk of a `parent` scope, for one class. */
+function walkOf(model: ModelClass, parent: Scope): Walk {
+  const containment = isContainedScope(parent) || isContainmentTraversal(parent);
+  const edges = (): Edge[] =>
+    containment
+      ? (model.readHooks.catalog ?? decorators).containment()
+      : [{ predicate: resolveParentPredicate(parent, model) }];
+  if (!isTraverseScope(parent)) {
+    checkKeys(parent, containment ? ['id'] : ['id', 'predicate', 'model', 'field'], '`parent`');
+    return { ids: [(parent as { id: string }).id], edges: edges() };
   }
-  // The records of an abstract class use the predicates of their own classes.
-  if ((cls as any).isAbstract) {
-    throw new Error(`sparql-mapper: ${cls.name} is an abstract class; read this class with findAll`);
-  }
-  if (!isIndexed(cls)) {
-    throw new Error(`sparql-mapper: ${cls.name} has no flag and no required property`);
-  }
-  includesOf(cls, read.include);
-  const graphs = datasetOf(perspective, read);
-  const fields = fieldsOf(cls);
-  const propertyPredicate = (name: string): string => {
-    const found = fields.current.find((f) => f.name === name);
-    if (!found) throw new Error(`sparql-mapper: ${cls.name}.${name} is not a single-valued property`);
-    return iri(found.predicate);
+  const walk = parent as TraverseScope;
+  checkKeys(
+    walk,
+    ['ids', 'predicate', 'model', 'field', 'transitive', 'direction', 'limitPerAnchor', 'maxDepth', 'levels'],
+    '`parent`',
+  );
+  return {
+    ids: list(walk.ids),
+    edges: edges(),
+    inbound: walk.direction === 'in',
+    transitive: walk.transitive,
+    maxDepth: walk.maxDepth,
+    limitPerAnchor: walk.limitPerAnchor,
+    levels: walk.levels,
   };
+}
 
-  const order = Object.entries(read.order ?? { createdAt: "ASC" });
-  if (order.length !== 1) throw new Error("sparql-mapper: `order` takes one key");
-  const [key, direction] = order[0];
-  const dir = String(direction).toUpperCase() === "DESC" ? "DESC" : "ASC";
-
-  // The order link goes first: the join planner of the store starts from it.
-  const patterns = key === "createdAt" ? [graphs.links(orderPattern(cls))] : [];
-  patterns.push(`GRAPH ${graphs.types} { ?source a ${iri((cls as any).queriedAs())} }`);
-  if (read.parent) {
-    if (isTraverseScope(read.parent) || !("predicate" in read.parent || "model" in read.parent)) {
-      throw new Error("sparql-mapper: `parent` must name one id and one predicate");
+/** One query has one walk, so all the classes must resolve the `parent` scope in the same way. */
+function sharedWalk(classes: readonly ModelClass[], parent: Scope): Walk {
+  const walks: Walk[] = [];
+  let failure: unknown;
+  for (const cls of classes) {
+    try {
+      walks.push(walkOf(cls, parent));
+    } catch (error) {
+      failure ??= error;
     }
-    const predicate = iri(resolveParentPredicate(read.parent, cls));
-    patterns.push(graphs.links(`${iri(read.parent.id)} ${predicate} ?source .`));
   }
-  Object.entries(read.where ?? {}).forEach(([name, expected], i) => {
-    if (name === "id") {
-      const ids = (Array.isArray(expected) ? expected : [expected]) as string[];
-      patterns.push(`VALUES ?source { ${ids.map(iri).join(" ")} }`);
-      return;
-    }
-    const variable = `?where${i}`;
-    patterns.push(`GRAPH ${graphs.current} { ?source ${propertyPredicate(name)} ${variable} }`);
-    patterns.push(equalsFilter(variable, expected));
-  });
-
-  let select = "?source (MIN(?at) AS ?created)";
-  let orderBy = `${dir}(?created)`;
-  if (key !== "createdAt") {
-    const predicate = propertyPredicate(key);
-    patterns.push(`OPTIONAL { GRAPH ${graphs.current} { ?source ${predicate} ?key } }`);
-    select = "?source (SAMPLE(?key) AS ?sortKey)";
-    orderBy = `ASC(IF(BOUND(?sortKey), 0, 1)) ${dir}(?sortKey)`;
+  if (!walks.length) throw failure;
+  if (new Set(walks.map((walk) => JSON.stringify(walk))).size > 1) {
+    throw new Error(
+      'parent(): the classes resolve the parent scope to different predicates; ' +
+        'pass the predicate itself (or a `field`) so they share one scope',
+    );
   }
-  const page =
-    (read.offset ? ` OFFSET ${Math.trunc(read.offset)}` : "") +
-    (read.limit !== undefined ? ` LIMIT ${Math.trunc(read.limit)}` : "");
-  return `SELECT ${select} WHERE {\n  ${patterns.join("\n  ")}\n} GROUP BY ?source ORDER BY ${orderBy} ASC(?source)${page}`;
+  return walks[0];
 }
 
 /**
- * The data query of a page: the links and the current values of `ids`. `?k` says what a row is:
- * a link of the record (`l`), a current value (`c`), a link that another record holds to it
- * (`h`), or a target that is a member of the class of a typed relation (`m`).
+ * The query object of the compiler for a query of `classes`. `where.producedByFlow` is not part of
+ * it: the executor decides which instances are outputs of a flow, so the read asks it.
  */
-export function dataQuery(cls: ModelClass, perspective: PerspectiveProxy, read: SparqlRead, ids: string[]): string {
-  const graphs = datasetOf(perspective, read);
-  const fields = fieldsOf(cls);
-  const values = (variable: string, items: string[]) => `VALUES ${variable} { ${items.map(iri).join(" ")} }`;
-  const branches = [
-    `${values("?p", fields.predicates)} ` +
-      graphs.links(`?source ?p ?v . ?r ${REIFIES} <<( ?source ?p ?v )>> ; ${TIMESTAMP} ?at ; ${AUTHOR} ?by .`) +
-      ` BIND("l" AS ?k)`,
-  ];
-  if (fields.current.length > 0) {
-    branches.push(
-      `${values("?p", fields.current.map((f) => f.predicate))} GRAPH ${graphs.current} { ?source ?p ?v } BIND("c" AS ?k)`,
+export function lowerQuery(classes: readonly ModelClass[], query: Query): ReadQuery {
+  if (!classes.length) throw new Error('A query over several classes needs at least one class');
+  checkKeys(query, QUERY_KEYS, 'the query');
+  const status = statusOf(query.linkStatus);
+  const expanded = classes[0].withIncludeAll([...classes], query);
+  const translate = classes[0].readHooks.parent;
+  return {
+    filter: query.where ? filterOf(query.where) : undefined,
+    sort: sortOf(query.order),
+    limit: query.limit,
+    offset: query.offset,
+    select: query.properties,
+    ...includesOf(classes, expanded.include, status),
+    walk: query.parent ? sharedWalk(classes, translate ? translate(query.parent) : query.parent) : undefined,
+    linkStatus: status,
+    preferClasses: query.preferClasses?.map(classIri),
+    links: query.links,
+    after: query.after,
+    count: query.count,
+  };
+}
+
+/** The model class that an app registered under `className`. */
+export function modelByName(className: string): ModelClass {
+  const found = (registeredModels() as ModelClass[]).filter(
+    (cls) => (cls as { className?: string }).className === className,
+  );
+  if (found.length !== 1) {
+    throw new Error(
+      found.length
+        ? `Several registered model classes have the name ${className}; read with the class itself`
+        : `No registered model class has the name ${className}`,
     );
   }
-  if (fields.reverse.length > 0) {
-    branches.push(
-      `${values("?p", fields.reverse.map((f) => f.predicate))} ` +
-        graphs.links(`?v ?p ?source . ?r ${REIFIES} <<( ?v ?p ?source )>> ; ${TIMESTAMP} ?at .`) +
-        ` BIND("h" AS ?k)`,
-    );
-  }
-  if (fields.targets.length > 0) {
-    const pairs = fields.targets.map((t) => `(${iri(t.predicate)} ${iri(t.targetClass)})`).join(" ");
-    branches.push(
-      `VALUES (?p ?tc) { ${pairs} } ${graphs.links("?source ?p ?v .")} GRAPH ${graphs.types} { ?v a ?tc } BIND("m" AS ?k)`,
-    );
-  }
-  // Each branch binds the ids itself, so the store reads only the links of the page.
-  const page = values("?source", ids);
-  return `SELECT ?source ?k ?p ?v (DATATYPE(?v) AS ?dt) ?at ?by ?tc WHERE {
-  { ${branches.map((branch) => `${page} ${branch}`).join(" }\n  UNION { ")} }
+  return found[0];
+}
+
+/** The page of a result, with an instance of its class for each row. */
+function pageOf<T>(
+  classes: readonly ModelClass[],
+  perspective: PerspectiveProxy,
+  result: ReadResult,
+  query: ReadQuery,
+): Page<T> {
+  const { instances: _instances, ...rest } = result;
+  const results = instancesOf<T>(perspective, result, query);
+  classes[0].readHooks.instances?.(results, perspective);
+  return { ...rest, results } as Page<T>;
+}
+
+/** The query without `where.producedByFlow`, and the ids that the flow names. */
+async function flowOutputs(
+  perspective: PerspectiveProxy,
+  query: Query,
+): Promise<{ query: Query; ids?: string[] }> {
+  const { producedByFlow, ...where } = query.where ?? {};
+  if (!producedByFlow) return { query };
+  const { flow, state } = producedByFlow as { flow: string; state?: string };
+  const outputs = await perspective.flowValidOutputs(flow, state);
+  return { query: { ...query, where: where as Where }, ids: outputs.map((valid) => valid.output.id) };
+}
+
+/** The links that the mint of a flow receipt writes (`flow_instance/produced.rs` of the executor). */
+const RECEIPT_LINKS = `SELECT ?s ?p ?o WHERE {
+  VALUES ?p { <ad4m://flow/flow_receipt> <ad4m://flow/receipt> <ad4m://flow/receipt_content> }
+  ?s ?p ?o
 }`;
-}
 
-/** A row of {@link dataQuery}: the lexical form of each bound variable. */
-interface Row {
-  source: string;
-  k: "l" | "c" | "h" | "m";
-  p: string;
-  v: string;
-  /** Set when `v` is a literal. */
-  dt?: string;
-  at?: string;
-  by?: string;
-  tc?: string;
-}
-
-interface Link {
-  predicate: string;
-  target: Term;
-  at: string;
-  by?: string;
-}
-
-/** Builds the instance objects of a page from the rows of {@link dataQuery}, in the order of `ids`. */
-export function mapRows(cls: ModelClass, ids: string[], rows: Row[]): Record<string, any>[] {
-  const fields = fieldsOf(cls);
-  const current = new Map<string, Term>();
-  const members = new Set<string>();
-  const links = new Map<string, Link[]>();
-  const held = new Map<string, Link[]>();
-  for (const row of rows) {
-    const term: Term = { value: row.v, datatype: row.dt };
-    if (row.k === "m") {
-      members.add(`${row.v} ${row.tc}`);
-    } else if (row.k === "c") {
-      current.set(`${row.source} ${row.p}`, term);
-    } else {
-      const into = row.k === "l" ? links : held;
-      const list = into.get(row.source) ?? [];
-      list.push({ predicate: row.p, target: term, at: row.at!, by: row.by });
-      into.set(row.source, list);
+/**
+ * The ids of the valid outputs of a flow, for a live read. A change of them is not a change of the
+ * queried instances, so this also watches what can change them: the receipt links, and the links of
+ * each instance that was a valid output during this read (an edit makes an output not valid, and an
+ * edit back makes it valid again).
+ */
+function watchedOutputs(perspective: PerspectiveProxy, asked: Query): (source: ReadPerspective) => Promise<string[]> {
+  const seen = new Set<string>();
+  return async (source) => {
+    await source.querySparql(RECEIPT_LINKS);
+    const ids = (await flowOutputs(perspective, asked)).ids!;
+    ids.filter(isIriText).forEach((id) => seen.add(id));
+    if (seen.size) {
+      await source.querySparql(`SELECT ?s ?p ?o WHERE { ${values('?s', [...seen])} ?s ?p ?o }`);
     }
-  }
-
-  const byTime = (a: Link, b: Link) => a.at.localeCompare(b.at) || a.target.value.localeCompare(b.target.value);
-  return ids.map((id) => {
-    const own = (links.get(id) ?? []).sort(byTime);
-    const reverse = (held.get(id) ?? []).sort(byTime);
-    const instance: Record<string, any> = { id, baseExpression: id };
-    const counts = (name: string, target: string) => {
-      const typed = fields.targets.find((t) => t.name === name);
-      return !typed || members.has(`${target} ${typed.targetClass}`);
-    };
-    // A typed to-one relation with no member as its target reads as `null`.
-    for (const field of fields.targets) {
-      if (!field.many) instance[field.name] = null;
-    }
-    for (const field of fields.current) {
-      const term = current.get(`${id} ${field.predicate}`);
-      if (term && counts(field.name, term.value)) instance[field.name] = valueOf(term);
-    }
-    for (const field of fields.linked) {
-      const targets = own.filter((l) => l.predicate === field.predicate && counts(field.name, l.target.value));
-      if (field.many) {
-        instance[field.name] = [...new Set(targets.map((l) => memberOf(l.target, field.datatype)))];
-      } else if (targets.length > 0) {
-        instance[field.name] = valueOf(targets[targets.length - 1].target);
-      }
-    }
-    for (const field of fields.reverse) {
-      const holders = [...new Set(reverse.filter((l) => l.predicate === field.predicate).map((l) => l.target.value))];
-      if (field.many) instance[field.name] = holders;
-      else if (holders.length > 0) instance[field.name] = holders[holders.length - 1];
-    }
-    const timed = own.filter((l) => fields.timed.includes(l.predicate));
-    if (timed.length > 0) {
-      instance.createdAt = timed[0].at;
-      instance.timestamp = timed[0].at;
-      instance.author = timed[0].by;
-      instance.updatedAt = timed[timed.length - 1].at;
-    }
-    return instance;
-  });
-}
-
-async function readObjects(
-  cls: ModelClass,
-  perspective: PerspectiveProxy,
-  read: SparqlRead,
-  options?: CallOptions,
-): Promise<Record<string, any>[]> {
-  const rows = await perspective.querySparql<{ source: string }[]>(idsQuery(cls, perspective, read), options);
-  const ids = rows.map((r) => r.source);
-  if (ids.length === 0) return [];
-  const data = await perspective.querySparql<Row[]>(dataQuery(cls, perspective, read, ids), options);
-  const objects = mapRows(cls, ids, data);
-  await includeRelations(cls, perspective, read, objects, options);
-  return objects;
-}
-
-/** Replaces the ids of each included relation with the objects of the targets. */
-async function includeRelations(
-  cls: ModelClass,
-  perspective: PerspectiveProxy,
-  read: SparqlRead,
-  objects: Record<string, any>[],
-  options?: CallOptions,
-): Promise<void> {
-  for (const { name, target, nested } of includesOf(cls, read.include)) {
-    const wanted = [...new Set(objects.flatMap((o) => o[name] ?? []))] as string[];
-    if (wanted.length === 0) continue;
-    const found = await readObjects(
-      target,
-      perspective,
-      { where: { id: wanted }, linkStatus: read.linkStatus, include: nested },
-      options,
-    );
-    const byId = new Map(found.map((o) => [o.id, o]));
-    for (const object of objects) {
-      const value = object[name];
-      if (Array.isArray(value)) object[name] = value.map((id) => byId.get(id) ?? id);
-      else if (value !== undefined) object[name] = byId.get(value) ?? value;
-    }
-  }
+    return ids;
+  };
 }
 
 /**
- * Reads instances of `cls` with plain SPARQL. The instances are the same as those of
- * `cls.findAll`, so `save()` and `delete()` work on them.
+ * The classes behind `models`. An app can read through a stand-in of a class: a proxy that gives the
+ * statics and the prototype of the class. The metadata of the decorators is on the class only.
  */
-export async function findBySparql<T extends Ad4mModel>(
-  cls: (new (...args: any[]) => T) & typeof Ad4mModel,
+const classesOf = (models: readonly ModelClass[]): ModelClass[] =>
+  models.map((model) => model.prototype.constructor as ModelClass);
+
+/** One read of `query` over `classes`. */
+export async function findBySparql<T = Ad4mModel>(
+  models: readonly ModelClass[],
   perspective: PerspectiveProxy,
-  read: SparqlRead = {},
+  query: Query = {},
   options?: CallOptions,
-): Promise<T[]> {
-  const instances = await readObjects(cls as unknown as ModelClass, perspective, read, options);
-  return (cls as any).parseModelResult(perspective, { instances }, read.include);
+): Promise<Page<T>> {
+  const classes = classesOf(models);
+  const asked = classes[0]?.withIncludeAll([...classes], query) ?? query;
+  const { query: lowered, ids } = await flowOutputs(perspective, asked);
+  const read = { ...lowerQuery(classes, lowered), ids };
+  const result = await readRows(classes, perspective, read, { ...options, catalog: classes[0].readHooks.catalog });
+  return pageOf<T>(classes, perspective, result, read);
+}
+
+/**
+ * A live read of `query` over `classes`. A cursor is not part of it: a live query keeps one result up
+ * to date, it does not go through pages.
+ */
+export function watchBySparql<T = Ad4mModel>(
+  models: readonly ModelClass[],
+  perspective: PerspectiveProxy,
+  query: Query = {},
+  options: LiveOptions = {},
+): LiveQuery<Page<T>> {
+  const classes = classesOf(models);
+  const { after: _after, ...cursorless } = query;
+  const asked = classes[0]?.withIncludeAll([...classes], cursorless) ?? cursorless;
+  const { producedByFlow, ...where } = asked.where ?? {};
+  const read = lowerQuery(classes, producedByFlow ? { ...asked, where: where as Where } : asked);
+  return watchRows(classes, perspective, read, (result) => pageOf<T>(classes, perspective, result, read), {
+    ...options,
+    catalog: classes[0].readHooks.catalog,
+    ids: producedByFlow ? watchedOutputs(perspective, asked) : undefined,
+  });
 }

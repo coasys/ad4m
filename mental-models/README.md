@@ -89,6 +89,7 @@ Beside agents, languages and perspectives, the executor holds AI, SFU, Holochain
       - [TypeScript SDK](agents/interfaces/typescript-sdk/README.md)
         - [ad4m-connect](agents/interfaces/typescript-sdk/ad4m-connect.md)
         - [Model classes](agents/interfaces/typescript-sdk/model-classes.md)
+        - [Query compiler](agents/interfaces/typescript-sdk/query-compiler.md)
         - [Client data mirror](agents/interfaces/typescript-sdk/client-mirror.md)
       - [Rust client and CLI](agents/interfaces/rust-client-and-cli.md)
   - [Languages](languages/README.md)

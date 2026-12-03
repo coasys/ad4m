@@ -6,6 +6,7 @@ export {
   BOOTSTRAP_SEED,
 } from "./executor.js";
 export { waitUntil } from "./assertions.js";
+export { signingPeer } from "./signing-peer.js";
 export {
   addE2eLlm,
   e2eEndpointKind,

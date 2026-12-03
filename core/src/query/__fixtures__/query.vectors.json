@@ -1,0 +1,3889 @@
+{
+ "invoker": "did:example:invoker",
+ "dataset": [
+  {
+   "entity": "Person",
+   "id": "urn:example:ann",
+   "fields": {
+    "name": "Ann",
+    "age": 34
+   }
+  },
+  {
+   "entity": "Person",
+   "id": "urn:example:bob",
+   "fields": {
+    "name": "Bob",
+    "age": 51
+   }
+  },
+  {
+   "entity": "Person",
+   "id": "urn:example:abe",
+   "fields": {
+    "name": "abe"
+   }
+  },
+  {
+   "entity": "Review",
+   "id": "urn:example:r1",
+   "fields": {
+    "stars": 5,
+    "text": "A classic"
+   }
+  },
+  {
+   "entity": "Review",
+   "id": "urn:example:r2",
+   "fields": {
+    "stars": 2,
+    "text": "Too long"
+   }
+  },
+  {
+   "entity": "Review",
+   "id": "urn:example:r3",
+   "fields": {
+    "stars": 4,
+    "text": "Great world"
+   }
+  },
+  {
+   "entity": "Review",
+   "id": "urn:example:r4",
+   "fields": {
+    "stars": 3,
+    "text": "Witty"
+   }
+  },
+  {
+   "entity": "Book",
+   "id": "urn:example:dune",
+   "fields": {
+    "title": "Dune",
+    "genre": "scifi",
+    "pages": 412,
+    "published": "1965-08-01",
+    "keywords": [
+     "desert",
+     "spice"
+    ],
+    "writtenBy": "urn:example:ann"
+   },
+   "relations": {
+    "reviews": [
+     "urn:example:r1",
+     "urn:example:r2",
+     "urn:example:r3"
+    ]
+   }
+  },
+  {
+   "entity": "Book",
+   "id": "urn:example:emma",
+   "fields": {
+    "title": "Emma",
+    "genre": "classic",
+    "pages": 474,
+    "published": "1815-12-23",
+    "writtenBy": "urn:example:bob"
+   },
+   "relations": {
+    "reviews": [
+     "urn:example:r4"
+    ]
+   }
+  },
+  {
+   "entity": "Book",
+   "id": "urn:example:found",
+   "fields": {
+    "title": "Foundation",
+    "genre": "scifi",
+    "pages": 255,
+    "published": "1951-06-01",
+    "writtenBy": "urn:example:abe"
+   }
+  },
+  {
+   "entity": "Book",
+   "id": "urn:example:zero",
+   "fields": {
+    "title": "Zero",
+    "genre": "poetry",
+    "pages": 0,
+    "published": "2001-01-01"
+   }
+  },
+  {
+   "entity": "Book",
+   "id": "urn:example:draft",
+   "fields": {
+    "title": "Untitled draft",
+    "genre": "",
+    "pages": 12
+   }
+  },
+  {
+   "entity": "Pamphlet",
+   "id": "urn:example:dune-notes",
+   "fields": {
+    "title": "Dune notes",
+    "pages": 8
+   }
+  },
+  {
+   "entity": "Pamphlet",
+   "id": "urn:example:tides",
+   "fields": {
+    "title": "Tide tables",
+    "pages": 30
+   }
+  },
+  {
+   "entity": "Section",
+   "id": "urn:example:a1x",
+   "fields": {
+    "title": "a1x",
+    "rank": 1
+   }
+  },
+  {
+   "entity": "Section",
+   "id": "urn:example:a2",
+   "fields": {
+    "title": "a2",
+    "rank": 2
+   }
+  },
+  {
+   "entity": "Section",
+   "id": "urn:example:a1",
+   "fields": {
+    "title": "a1",
+    "rank": 1
+   },
+   "relations": {
+    "subsections": [
+     "urn:example:a1x"
+    ]
+   }
+  },
+  {
+   "entity": "Section",
+   "id": "urn:example:b1",
+   "fields": {
+    "title": "b1",
+    "rank": 1
+   }
+  },
+  {
+   "entity": "Section",
+   "id": "urn:example:c",
+   "fields": {
+    "title": "c",
+    "rank": 3
+   }
+  },
+  {
+   "entity": "Section",
+   "id": "urn:example:b",
+   "fields": {
+    "title": "b",
+    "rank": 2
+   },
+   "relations": {
+    "subsections": [
+     "urn:example:b1"
+    ]
+   }
+  },
+  {
+   "entity": "Section",
+   "id": "urn:example:a",
+   "fields": {
+    "title": "a",
+    "rank": 1
+   },
+   "relations": {
+    "subsections": [
+     "urn:example:a2",
+     "urn:example:a1"
+    ]
+   }
+  },
+  {
+   "entity": "Section",
+   "id": "urn:example:root",
+   "fields": {
+    "title": "root",
+    "rank": 0
+   },
+   "relations": {
+    "subsections": [
+     "urn:example:c",
+     "urn:example:b",
+     "urn:example:a"
+    ]
+   }
+  },
+  {
+   "entity": "Shelf",
+   "id": "urn:example:home",
+   "fields": {
+    "name": "Home",
+    "featured": "urn:example:dune"
+   },
+   "relations": {
+    "items": [
+     "urn:example:emma",
+     "urn:example:dune-notes",
+     "urn:example:dune"
+    ]
+   }
+  },
+  {
+   "entity": "Shelf",
+   "id": "urn:example:work",
+   "fields": {
+    "name": "Work"
+   }
+  }
+ ],
+ "cases": [
+  {
+   "id": "query.core.where-equal",
+   "level": "core",
+   "note": "a scalar condition is strict equality",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "genre",
+     "op": "eq",
+     "value": "scifi"
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune"
+     },
+     {
+      "id": "urn:example:found"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-equal-number",
+   "level": "core",
+   "note": "a number condition matches the number",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "pages",
+     "op": "eq",
+     "value": 412
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-zero-is-a-value",
+   "level": "core",
+   "note": "0 is a value, not the absent value",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "pages",
+     "op": "eq",
+     "value": 0
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:zero"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-implicit-and",
+   "level": "core",
+   "note": "sibling keys must all hold",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "and": [
+      {
+       "field": "genre",
+       "op": "eq",
+       "value": "scifi"
+      },
+      {
+       "field": "pages",
+       "op": "lt",
+       "value": 300
+      }
+     ]
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:found"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-list",
+   "level": "core",
+   "note": "a bare list matches any of its values",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "genre",
+     "op": "in",
+     "value": [
+      "scifi",
+      "classic"
+     ]
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune"
+     },
+     {
+      "id": "urn:example:emma"
+     },
+     {
+      "id": "urn:example:found"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-list-empty",
+   "level": "core",
+   "note": "an empty list matches nothing",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "genre",
+     "op": "in",
+     "value": []
+    }
+   },
+   "expect": {
+    "rows": []
+   }
+  },
+  {
+   "id": "query.core.where-list-of-ids",
+   "level": "core",
+   "note": "a list of ids fetches a known set; an id no record has is no row",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "id",
+     "op": "in",
+     "value": [
+      "urn:example:dune",
+      "urn:example:emma",
+      "urn:example:missing"
+     ]
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune"
+     },
+     {
+      "id": "urn:example:emma"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-not",
+   "level": "core",
+   "note": "not excludes a value and never matches a record with no value",
+   "entities": [
+    "Person"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "age",
+     "op": "ne",
+     "value": 34
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:bob"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-not-list",
+   "level": "core",
+   "note": "not with a list excludes every value in it",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "genre",
+     "op": "nin",
+     "value": [
+      "scifi",
+      "poetry"
+     ]
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:emma"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-contains",
+   "level": "core",
+   "note": "contains ignores case",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "title",
+     "op": "contains",
+     "value": "DUN"
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-contains-empty-text",
+   "level": "core",
+   "note": "an empty needle matches every value but never the absent value",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "published",
+     "op": "contains",
+     "value": ""
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune"
+     },
+     {
+      "id": "urn:example:emma"
+     },
+     {
+      "id": "urn:example:found"
+     },
+     {
+      "id": "urn:example:zero"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-starts-with",
+   "level": "core",
+   "note": "startsWith matches a prefix",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "title",
+     "op": "startsWith",
+     "value": "Em",
+     "caseSensitive": true
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:emma"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-starts-with-case",
+   "level": "core",
+   "note": "startsWith compares case-sensitively",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "title",
+     "op": "startsWith",
+     "value": "em",
+     "caseSensitive": true
+    }
+   },
+   "expect": {
+    "rows": []
+   }
+  },
+  {
+   "id": "query.core.where-ends-with",
+   "level": "core",
+   "note": "endsWith matches a suffix, case-sensitively",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "title",
+     "op": "endsWith",
+     "value": "tion",
+     "caseSensitive": true
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:found"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-range-number",
+   "level": "core",
+   "note": "several bounds on one field are one range",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "and": [
+      {
+       "field": "pages",
+       "op": "lt",
+       "value": 474
+      },
+      {
+       "field": "pages",
+       "op": "gte",
+       "value": 255
+      }
+     ]
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune"
+     },
+     {
+      "id": "urn:example:found"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-range-gt",
+   "level": "core",
+   "note": "gt is strict",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "pages",
+     "op": "gt",
+     "value": 412
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:emma"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-range-lte",
+   "level": "core",
+   "note": "lte includes the bound",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "pages",
+     "op": "lte",
+     "value": 12
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:draft"
+     },
+     {
+      "id": "urn:example:zero"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-range-absent",
+   "level": "core",
+   "note": "a range never matches a record with no value",
+   "entities": [
+    "Person"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "age",
+     "op": "lt",
+     "value": 100
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:ann"
+     },
+     {
+      "id": "urn:example:bob"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-range-text",
+   "level": "core",
+   "note": "text bounds compare text by code unit, so ISO dates order in time",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "and": [
+      {
+       "field": "published",
+       "op": "lt",
+       "value": "1960"
+      },
+      {
+       "field": "published",
+       "op": "gte",
+       "value": "1900-01-01"
+      }
+     ]
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:found"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-range-mixed",
+   "level": "core",
+   "note": "a text bound against a number field never matches",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "pages",
+     "op": "gt",
+     "value": "100"
+    }
+   },
+   "expect": {
+    "rows": []
+   }
+  },
+  {
+   "id": "query.core.where-exists-false",
+   "level": "core",
+   "note": "exists false matches a field never written",
+   "entities": [
+    "Person"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "age",
+     "op": "exists",
+     "value": false
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:abe"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-exists-true",
+   "level": "core",
+   "note": "exists true matches a field holding a value",
+   "entities": [
+    "Person"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "age",
+     "op": "exists",
+     "value": true
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:ann"
+     },
+     {
+      "id": "urn:example:bob"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-absent-explicitly",
+   "level": "core",
+   "note": "the way to include the absent value is OR with exists false",
+   "entities": [
+    "Person"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "or": [
+      {
+       "field": "age",
+       "op": "ne",
+       "value": 34
+      },
+      {
+       "field": "age",
+       "op": "exists",
+       "value": false
+      }
+     ]
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:bob"
+     },
+     {
+      "id": "urn:example:abe"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-operator-order",
+   "level": "core",
+   "note": "a condition is read by its first operator: a range bound before not",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "pages",
+     "op": "gt",
+     "value": 300
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune"
+     },
+     {
+      "id": "urn:example:emma"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-or",
+   "level": "core",
+   "note": "OR holds when one branch does",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "or": [
+      {
+       "field": "genre",
+       "op": "eq",
+       "value": "classic"
+      },
+      {
+       "field": "pages",
+       "op": "lt",
+       "value": 20
+      }
+     ]
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:emma"
+     },
+     {
+      "id": "urn:example:draft"
+     },
+     {
+      "id": "urn:example:zero"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-and",
+   "level": "core",
+   "note": "AND holds when every branch does",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "and": [
+      {
+       "field": "genre",
+       "op": "eq",
+       "value": "scifi"
+      },
+      {
+       "field": "pages",
+       "op": "gt",
+       "value": 300
+      }
+     ]
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-not-combinator",
+   "level": "core",
+   "note": "NOT negates its clause, so it matches a record with no value",
+   "entities": [
+    "Person"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "not": {
+      "field": "age",
+      "op": "eq",
+      "value": 34
+     }
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:bob"
+     },
+     {
+      "id": "urn:example:abe"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-and-empty",
+   "level": "core",
+   "note": "an empty AND always holds",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {},
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune"
+     },
+     {
+      "id": "urn:example:emma"
+     },
+     {
+      "id": "urn:example:found"
+     },
+     {
+      "id": "urn:example:zero"
+     },
+     {
+      "id": "urn:example:draft"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-or-empty",
+   "level": "core",
+   "note": "an empty OR never holds",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "or": []
+    }
+   },
+   "expect": {
+    "rows": []
+   }
+  },
+  {
+   "id": "query.core.where-some",
+   "level": "core",
+   "note": "some holds when a member matches",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "rel": "reviews",
+     "op": "some",
+     "where": {
+      "field": "stars",
+      "op": "gte",
+      "value": 5
+     }
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-some-any",
+   "level": "core",
+   "note": "some with an empty clause is 'has at least one'",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "rel": "reviews",
+     "op": "some"
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune"
+     },
+     {
+      "id": "urn:example:emma"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-none",
+   "level": "core",
+   "note": "none holds when no member matches",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "rel": "reviews",
+     "op": "none",
+     "where": {
+      "field": "stars",
+      "op": "lt",
+      "value": 3
+     }
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:emma"
+     },
+     {
+      "id": "urn:example:found"
+     },
+     {
+      "id": "urn:example:zero"
+     },
+     {
+      "id": "urn:example:draft"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-none-any",
+   "level": "core",
+   "note": "none with an empty clause is 'has none at all'",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "rel": "reviews",
+     "op": "none"
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:found"
+     },
+     {
+      "id": "urn:example:zero"
+     },
+     {
+      "id": "urn:example:draft"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-some-to-one",
+   "level": "core",
+   "note": "a quantifier reads a to-one relation as a list of at most one",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "rel": "writtenBy",
+     "op": "some",
+     "where": {
+      "field": "name",
+      "op": "eq",
+      "value": "Ann"
+     }
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-some-nested",
+   "level": "core",
+   "note": "quantifiers nest",
+   "entities": [
+    "Shelf"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "rel": "featured",
+     "op": "some",
+     "where": {
+      "rel": "reviews",
+      "op": "some",
+      "where": {
+       "field": "stars",
+       "op": "eq",
+       "value": 5
+      }
+     }
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:home"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-cleared-equal-empty",
+   "level": "core",
+   "note": "a field cleared with '' is matched by no equality, '' included",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "genre",
+     "op": "eq",
+     "value": ""
+    }
+   },
+   "expect": {
+    "rows": []
+   }
+  },
+  {
+   "id": "query.core.where-cleared-not",
+   "level": "core",
+   "note": "not never matches a field cleared with ''",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "genre",
+     "op": "ne",
+     "value": "scifi"
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:emma"
+     },
+     {
+      "id": "urn:example:zero"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-cleared-exists-false",
+   "level": "core",
+   "note": "a field cleared with '' has no value",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "genre",
+     "op": "exists",
+     "value": false
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:draft"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.where-list-valued-equal",
+   "level": "core",
+   "note": "a list held in one field is one value: equality with a member does not match it",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "keywords",
+     "op": "eq",
+     "value": "desert"
+    }
+   },
+   "expect": {
+    "rows": []
+   }
+  },
+  {
+   "id": "query.core.order-number",
+   "level": "core",
+   "note": "a single key orders the whole result, with or without a limit",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "sort": [
+     {
+      "by": "pages",
+      "dir": "asc"
+     }
+    ]
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:zero"
+     },
+     {
+      "id": "urn:example:draft"
+     },
+     {
+      "id": "urn:example:found"
+     },
+     {
+      "id": "urn:example:dune"
+     },
+     {
+      "id": "urn:example:emma"
+     }
+    ],
+    "ordered": true
+   }
+  },
+  {
+   "id": "query.core.order-text-code-point",
+   "level": "core",
+   "note": "text orders by code unit: capitals before small letters",
+   "entities": [
+    "Person"
+   ],
+   "live": false,
+   "query": {
+    "sort": [
+     {
+      "by": "name",
+      "dir": "asc"
+     }
+    ]
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:ann"
+     },
+     {
+      "id": "urn:example:bob"
+     },
+     {
+      "id": "urn:example:abe"
+     }
+    ],
+    "ordered": true
+   }
+  },
+  {
+   "id": "query.core.order-absent-last-asc",
+   "level": "core",
+   "note": "a record with no value for the key comes last ascending",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "sort": [
+     {
+      "by": "published",
+      "dir": "asc"
+     }
+    ]
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:emma"
+     },
+     {
+      "id": "urn:example:found"
+     },
+     {
+      "id": "urn:example:dune"
+     },
+     {
+      "id": "urn:example:zero"
+     },
+     {
+      "id": "urn:example:draft"
+     }
+    ],
+    "ordered": true
+   }
+  },
+  {
+   "id": "query.core.order-absent-last-desc",
+   "level": "core",
+   "note": "a record with no value for the key comes last descending too",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "sort": [
+     {
+      "by": "published",
+      "dir": "desc"
+     }
+    ]
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:zero"
+     },
+     {
+      "id": "urn:example:dune"
+     },
+     {
+      "id": "urn:example:found"
+     },
+     {
+      "id": "urn:example:emma"
+     },
+     {
+      "id": "urn:example:draft"
+     }
+    ],
+    "ordered": true
+   }
+  },
+  {
+   "id": "query.core.order-related-field",
+   "level": "core",
+   "note": "a dotted key orders by a field of a related record, with a limit",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "rel": "writtenBy",
+     "op": "some"
+    },
+    "sort": [
+     {
+      "by": "writtenBy.name",
+      "dir": "desc"
+     }
+    ],
+    "limit": 10
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:found"
+     },
+     {
+      "id": "urn:example:emma"
+     },
+     {
+      "id": "urn:example:dune"
+     }
+    ],
+    "ordered": true
+   }
+  },
+  {
+   "id": "query.core.order-several-keys",
+   "level": "core",
+   "note": "several keys apply in the order written",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "sort": [
+     {
+      "by": "genre",
+      "dir": "asc"
+     },
+     {
+      "by": "pages",
+      "dir": "desc"
+     }
+    ]
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:emma"
+     },
+     {
+      "id": "urn:example:zero"
+     },
+     {
+      "id": "urn:example:dune"
+     },
+     {
+      "id": "urn:example:found"
+     },
+     {
+      "id": "urn:example:draft"
+     }
+    ],
+    "ordered": true
+   }
+  },
+  {
+   "id": "query.core.limit",
+   "level": "core",
+   "note": "limit keeps the first rows of the order",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "sort": [
+     {
+      "by": "pages",
+      "dir": "desc"
+     }
+    ],
+    "limit": 2
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:emma"
+     },
+     {
+      "id": "urn:example:dune"
+     }
+    ],
+    "ordered": true
+   }
+  },
+  {
+   "id": "query.core.limit-offset",
+   "level": "core",
+   "note": "offset skips rows before the limit",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "sort": [
+     {
+      "by": "pages",
+      "dir": "asc"
+     }
+    ],
+    "limit": 2,
+    "offset": 2
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:found"
+     },
+     {
+      "id": "urn:example:dune"
+     }
+    ],
+    "ordered": true
+   }
+  },
+  {
+   "id": "query.core.limit-past-the-end",
+   "level": "core",
+   "note": "a limit larger than the result keeps every row",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "limit": 100
+   },
+   "expect": {
+    "count": 5
+   }
+  },
+  {
+   "id": "query.core.include-to-one",
+   "level": "core",
+   "note": "an included to-one relation is the record",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "id",
+     "op": "eq",
+     "value": "urn:example:dune"
+    },
+    "include": {
+     "writtenBy": true
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune",
+      "writtenBy": {
+       "id": "urn:example:ann",
+       "name": "Ann"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.include-to-one-none",
+   "level": "core",
+   "note": "an included to-one relation with no record is no value",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "id",
+     "op": "eq",
+     "value": "urn:example:draft"
+    },
+    "include": {
+     "writtenBy": true
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:draft",
+      "writtenBy": null
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.include-to-many",
+   "level": "core",
+   "note": "an included to-many relation is the list of records",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "id",
+     "op": "eq",
+     "value": "urn:example:dune"
+    },
+    "include": {
+     "reviews": true
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune",
+      "reviews": [
+       {
+        "id": "urn:example:r1",
+        "stars": 5
+       },
+       {
+        "id": "urn:example:r2",
+        "stars": 2
+       },
+       {
+        "id": "urn:example:r3",
+        "stars": 4
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.include-to-many-empty",
+   "level": "core",
+   "note": "an included to-many relation with no members is an empty list",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "id",
+     "op": "eq",
+     "value": "urn:example:found"
+    },
+    "include": {
+     "reviews": true
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:found",
+      "reviews": []
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.include-filtered-ordered",
+   "level": "core",
+   "note": "an included relation takes where and order",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "id",
+     "op": "eq",
+     "value": "urn:example:dune"
+    },
+    "include": {
+     "reviews": {
+      "filter": {
+       "field": "stars",
+       "op": "gte",
+       "value": 3
+      },
+      "sort": [
+       {
+        "by": "stars",
+        "dir": "asc"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune",
+      "reviews": [
+       {
+        "id": "urn:example:r3"
+       },
+       {
+        "id": "urn:example:r1"
+       }
+      ]
+     }
+    ],
+    "inOrder": [
+     "reviews"
+    ]
+   }
+  },
+  {
+   "id": "query.core.include-limited",
+   "level": "core",
+   "note": "an included relation takes a limit after its order",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "id",
+     "op": "eq",
+     "value": "urn:example:dune"
+    },
+    "include": {
+     "reviews": {
+      "sort": [
+       {
+        "by": "stars",
+        "dir": "desc"
+       }
+      ],
+      "page": {
+       "limit": 1
+      }
+     }
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune",
+      "reviews": [
+       {
+        "id": "urn:example:r1"
+       }
+      ]
+     }
+    ],
+    "inOrder": [
+     "reviews"
+    ]
+   }
+  },
+  {
+   "id": "query.core.include-select",
+   "level": "core",
+   "note": "an included relation takes select",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "id",
+     "op": "eq",
+     "value": "urn:example:dune"
+    },
+    "include": {
+     "reviews": {
+      "select": [
+       "stars"
+      ]
+     }
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune",
+      "reviews": [
+       {
+        "id": "urn:example:r1",
+        "stars": 5,
+        "text": null
+       },
+       {
+        "id": "urn:example:r2",
+        "stars": 2,
+        "text": null
+       },
+       {
+        "id": "urn:example:r3",
+        "stars": 4,
+        "text": null
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.include-nested",
+   "level": "core",
+   "note": "includes nest",
+   "entities": [
+    "Shelf"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "id",
+     "op": "eq",
+     "value": "urn:example:home"
+    },
+    "include": {
+     "featured": {
+      "include": {
+       "writtenBy": true
+      }
+     }
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:home",
+      "featured": {
+       "id": "urn:example:dune",
+       "writtenBy": {
+        "id": "urn:example:ann",
+        "name": "Ann"
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.include-reverse",
+   "level": "core",
+   "note": "a reverse relation includes the record pointing at this one",
+   "entities": [
+    "Review"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "id",
+     "op": "eq",
+     "value": "urn:example:r4"
+    },
+    "include": {
+     "book": true
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:r4",
+      "book": {
+       "id": "urn:example:emma"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.include-untyped",
+   "level": "core",
+   "note": "an untyped relation reads each member as its own entity, in stored order",
+   "entities": [
+    "Shelf"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "id",
+     "op": "eq",
+     "value": "urn:example:home"
+    },
+    "include": {
+     "items": true
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:home",
+      "items": [
+       {
+        "id": "urn:example:emma",
+        "__subjectClass": "Book",
+        "title": "Emma"
+       },
+       {
+        "id": "urn:example:dune-notes",
+        "__subjectClass": "Pamphlet",
+        "title": "Dune notes"
+       },
+       {
+        "id": "urn:example:dune",
+        "__subjectClass": "Book",
+        "title": "Dune"
+       }
+      ]
+     }
+    ],
+    "inOrder": [
+     "items"
+    ]
+   }
+  },
+  {
+   "id": "query.core.include-below-untyped",
+   "level": "core",
+   "note": "below an untyped relation a typed one nests; a member without it has none",
+   "entities": [
+    "Shelf"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "id",
+     "op": "eq",
+     "value": "urn:example:home"
+    },
+    "include": {
+     "items": {
+      "include": {
+       "writtenBy": true
+      }
+     }
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:home",
+      "items": [
+       {
+        "id": "urn:example:emma",
+        "writtenBy": {
+         "id": "urn:example:bob"
+        }
+       },
+       {
+        "id": "urn:example:dune-notes",
+        "writtenBy": null
+       },
+       {
+        "id": "urn:example:dune",
+        "writtenBy": {
+         "id": "urn:example:ann"
+        }
+       }
+      ]
+     }
+    ],
+    "inOrder": [
+     "items"
+    ]
+   }
+  },
+  {
+   "id": "query.core.projection-first",
+   "level": "core",
+   "note": "a projection with limit 1 is the first matching record or no value, and takes an order",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "id",
+     "op": "in",
+     "value": [
+      "urn:example:dune",
+      "urn:example:found"
+     ]
+    },
+    "include": {
+     "$best": {
+      "over": "reviews",
+      "sort": [
+       {
+        "by": "stars",
+        "dir": "desc"
+       }
+      ],
+      "first": true
+     },
+     "$worst": {
+      "over": "reviews",
+      "sort": [
+       {
+        "by": "stars",
+        "dir": "asc"
+       }
+      ],
+      "first": true
+     }
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune",
+      "$best": {
+       "id": "urn:example:r1"
+      },
+      "$worst": {
+       "id": "urn:example:r2"
+      }
+     },
+     {
+      "id": "urn:example:found",
+      "$best": null,
+      "$worst": null
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.projection-list",
+   "level": "core",
+   "note": "a projection without limit 1 is the list of matching records",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "id",
+     "op": "in",
+     "value": [
+      "urn:example:dune",
+      "urn:example:emma"
+     ]
+    },
+    "include": {
+     "$low": {
+      "over": "reviews",
+      "filter": {
+       "field": "stars",
+       "op": "lt",
+       "value": 4
+      }
+     }
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune",
+      "$low": [
+       {
+        "id": "urn:example:r2"
+       }
+      ]
+     },
+     {
+      "id": "urn:example:emma",
+      "$low": [
+       {
+        "id": "urn:example:r4"
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.projection-select",
+   "level": "core",
+   "note": "a projection takes select",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "id",
+     "op": "eq",
+     "value": "urn:example:emma"
+    },
+    "include": {
+     "$low": {
+      "over": "reviews",
+      "filter": {
+       "field": "stars",
+       "op": "lt",
+       "value": 4
+      },
+      "select": [
+       "stars"
+      ]
+     }
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:emma",
+      "$low": [
+       {
+        "id": "urn:example:r4",
+        "stars": 3,
+        "text": null
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.select",
+   "level": "core",
+   "note": "select names the fields a row carries; a field left out reads as no value",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "id",
+     "op": "eq",
+     "value": "urn:example:dune"
+    },
+    "select": [
+     "title"
+    ]
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune",
+      "title": "Dune",
+      "genre": null,
+      "pages": null
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.select-relations",
+   "level": "core",
+   "note": "select carries relations as their members' ids",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "id",
+     "op": "eq",
+     "value": "urn:example:dune"
+    },
+    "select": [
+     "title",
+     "writtenBy",
+     "reviews"
+    ]
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune",
+      "title": "Dune",
+      "writtenBy": "urn:example:ann",
+      "reviews": [
+       "urn:example:r1",
+       "urn:example:r2",
+       "urn:example:r3"
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.entities-list",
+   "level": "core",
+   "note": "a list of entities answers with one list, each row naming its entity",
+   "entities": [
+    "Book",
+    "Pamphlet"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "title",
+     "op": "contains",
+     "value": "dune"
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune",
+      "__subjectClass": "Book"
+     },
+     {
+      "id": "urn:example:dune-notes",
+      "__subjectClass": "Pamphlet"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.entities-order-limit",
+   "level": "core",
+   "note": "order and limit apply to the whole list",
+   "entities": [
+    "Book",
+    "Pamphlet"
+   ],
+   "live": false,
+   "query": {
+    "sort": [
+     {
+      "by": "pages",
+      "dir": "asc"
+     }
+    ],
+    "limit": 3
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:zero"
+     },
+     {
+      "id": "urn:example:dune-notes"
+     },
+     {
+      "id": "urn:example:draft"
+     }
+    ],
+    "ordered": true
+   }
+  },
+  {
+   "id": "query.core.entities-listed-once",
+   "level": "core",
+   "note": "a record is listed once, under the first entity in the list that answers with it",
+   "entities": [
+    "Pamphlet",
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "title",
+     "op": "contains",
+     "value": "dune"
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune",
+      "__subjectClass": "Book"
+     },
+     {
+      "id": "urn:example:dune-notes",
+      "__subjectClass": "Pamphlet"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.core.when-true",
+   "level": "core",
+   "note": "a truthy when asks the query",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "genre",
+     "op": "eq",
+     "value": "scifi"
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune"
+     },
+     {
+      "id": "urn:example:found"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.traversal.scope",
+   "level": "traversal",
+   "note": "a scope reads the records an anchor's relation holds, not the anchor",
+   "entities": [
+    "Section"
+   ],
+   "live": false,
+   "query": {
+    "walk": {
+     "ids": [
+      "urn:example:root"
+     ],
+     "edges": [
+      {
+       "predicate": "we://module/query-vectors/subsections"
+      }
+     ],
+     "inbound": false,
+     "transitive": false
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:a"
+     },
+     {
+      "id": "urn:example:b"
+     },
+     {
+      "id": "urn:example:c"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.traversal.scope-anchor-list",
+   "level": "traversal",
+   "note": "a list of anchors asks the same question of each",
+   "entities": [
+    "Section"
+   ],
+   "live": false,
+   "query": {
+    "walk": {
+     "ids": [
+      "urn:example:a",
+      "urn:example:b"
+     ],
+     "edges": [
+      {
+       "predicate": "we://module/query-vectors/subsections"
+      }
+     ],
+     "inbound": false,
+     "transitive": false
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:a1"
+     },
+     {
+      "id": "urn:example:a2"
+     },
+     {
+      "id": "urn:example:b1"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.traversal.scope-anchor-list-empty",
+   "level": "traversal",
+   "note": "an empty list of anchors is still anchored, and answers with nothing",
+   "entities": [
+    "Section"
+   ],
+   "live": false,
+   "query": {
+    "walk": {
+     "ids": [],
+     "edges": [
+      {
+       "predicate": "we://module/query-vectors/subsections"
+      }
+     ],
+     "inbound": false,
+     "transitive": false
+    }
+   },
+   "expect": {
+    "rows": []
+   }
+  },
+  {
+   "id": "query.traversal.scope-transitive",
+   "level": "traversal",
+   "note": "transitive reaches every record at any depth",
+   "entities": [
+    "Section"
+   ],
+   "live": false,
+   "query": {
+    "walk": {
+     "ids": [
+      "urn:example:root"
+     ],
+     "edges": [
+      {
+       "predicate": "we://module/query-vectors/subsections"
+      }
+     ],
+     "inbound": false,
+     "transitive": true
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:a"
+     },
+     {
+      "id": "urn:example:b"
+     },
+     {
+      "id": "urn:example:c"
+     },
+     {
+      "id": "urn:example:a1"
+     },
+     {
+      "id": "urn:example:a2"
+     },
+     {
+      "id": "urn:example:a1x"
+     },
+     {
+      "id": "urn:example:b1"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.traversal.scope-levels",
+   "level": "traversal",
+   "note": "levels walks depth by depth and stops after the last",
+   "entities": [
+    "Section"
+   ],
+   "live": false,
+   "query": {
+    "walk": {
+     "ids": [
+      "urn:example:root"
+     ],
+     "edges": [
+      {
+       "predicate": "we://module/query-vectors/subsections"
+      }
+     ],
+     "inbound": false,
+     "transitive": false,
+     "levels": [
+      10,
+      10
+     ]
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:a"
+     },
+     {
+      "id": "urn:example:b"
+     },
+     {
+      "id": "urn:example:c"
+     },
+     {
+      "id": "urn:example:a1"
+     },
+     {
+      "id": "urn:example:a2"
+     },
+     {
+      "id": "urn:example:b1"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.traversal.scope-levels-bounded",
+   "level": "traversal",
+   "note": "levels keeps at most that many per record at each depth, order deciding",
+   "entities": [
+    "Section"
+   ],
+   "live": false,
+   "query": {
+    "sort": [
+     {
+      "by": "rank",
+      "dir": "asc"
+     }
+    ],
+    "walk": {
+     "ids": [
+      "urn:example:root"
+     ],
+     "edges": [
+      {
+       "predicate": "we://module/query-vectors/subsections"
+      }
+     ],
+     "inbound": false,
+     "transitive": false,
+     "levels": [
+      2,
+      1
+     ]
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:a"
+     },
+     {
+      "id": "urn:example:b"
+     },
+     {
+      "id": "urn:example:a1"
+     },
+     {
+      "id": "urn:example:b1"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.traversal.scope-levels-bounded-count",
+   "level": "traversal",
+   "note": "without an order a bounded walk keeps that many, whichever they are",
+   "entities": [
+    "Section"
+   ],
+   "live": false,
+   "query": {
+    "walk": {
+     "ids": [
+      "urn:example:root"
+     ],
+     "edges": [
+      {
+       "predicate": "we://module/query-vectors/subsections"
+      }
+     ],
+     "inbound": false,
+     "transitive": false,
+     "levels": [
+      10,
+      1
+     ]
+    }
+   },
+   "expect": {
+    "count": 5,
+    "contains": [
+     "urn:example:a",
+     "urn:example:b",
+     "urn:example:c",
+     "urn:example:b1"
+    ]
+   }
+  },
+  {
+   "id": "query.traversal.scope-limit-per-anchor",
+   "level": "traversal",
+   "note": "limitPerAnchor keeps at most that many per anchor, order deciding",
+   "entities": [
+    "Section"
+   ],
+   "live": false,
+   "query": {
+    "sort": [
+     {
+      "by": "rank",
+      "dir": "asc"
+     }
+    ],
+    "walk": {
+     "ids": [
+      "urn:example:root",
+      "urn:example:a"
+     ],
+     "edges": [
+      {
+       "predicate": "we://module/query-vectors/subsections"
+      }
+     ],
+     "inbound": false,
+     "transitive": false,
+     "limitPerAnchor": 1
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:a"
+     },
+     {
+      "id": "urn:example:a1"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.traversal.scope-direction-in",
+   "level": "traversal",
+   "note": "direction in reads the records whose relation holds the anchor",
+   "entities": [
+    "Section"
+   ],
+   "live": false,
+   "query": {
+    "walk": {
+     "ids": [
+      "urn:example:a1"
+     ],
+     "edges": [
+      {
+       "predicate": "we://module/query-vectors/subsections"
+      }
+     ],
+     "inbound": true,
+     "transitive": false
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:a"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.traversal.scope-direction-in-list",
+   "level": "traversal",
+   "note": "direction in takes a list of anchors",
+   "entities": [
+    "Section"
+   ],
+   "live": false,
+   "query": {
+    "walk": {
+     "ids": [
+      "urn:example:a1",
+      "urn:example:b1"
+     ],
+     "edges": [
+      {
+       "predicate": "we://module/query-vectors/subsections"
+      }
+     ],
+     "inbound": true,
+     "transitive": false
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:a"
+     },
+     {
+      "id": "urn:example:b"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.traversal.scope-in-to-one",
+   "level": "traversal",
+   "note": "direction in through the result's own to-one: what points at these anchors through a single-valued relation",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "walk": {
+     "ids": [
+      "urn:example:ann",
+      "urn:example:bob"
+     ],
+     "edges": [
+      {
+       "predicate": "we://module/query-vectors/written_by"
+      }
+     ],
+     "inbound": true,
+     "transitive": false
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune"
+     },
+     {
+      "id": "urn:example:emma"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.traversal.scope-in-to-one-and-where",
+   "level": "traversal",
+   "note": "direction in and a where on the same field are both applied: the where narrows the anchors, it does not replace them",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "writtenBy",
+     "op": "in",
+     "value": [
+      "urn:example:ann",
+      "urn:example:abe"
+     ]
+    },
+    "walk": {
+     "ids": [
+      "urn:example:ann",
+      "urn:example:bob"
+     ],
+     "edges": [
+      {
+       "predicate": "we://module/query-vectors/written_by"
+      }
+     ],
+     "inbound": true,
+     "transitive": false
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.traversal.scope-where",
+   "level": "traversal",
+   "note": "where narrows a walked result",
+   "entities": [
+    "Section"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "rank",
+     "op": "lte",
+     "value": 1
+    },
+    "walk": {
+     "ids": [
+      "urn:example:root"
+     ],
+     "edges": [
+      {
+       "predicate": "we://module/query-vectors/subsections"
+      }
+     ],
+     "inbound": false,
+     "transitive": true
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:a"
+     },
+     {
+      "id": "urn:example:a1"
+     },
+     {
+      "id": "urn:example:a1x"
+     },
+     {
+      "id": "urn:example:b1"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.traversal.scope-flat-rebuild",
+   "level": "traversal",
+   "note": "a walked result is flat; including the inverse relation says where each row sits",
+   "entities": [
+    "Section"
+   ],
+   "live": false,
+   "query": {
+    "include": {
+     "parent": true
+    },
+    "walk": {
+     "ids": [
+      "urn:example:a"
+     ],
+     "edges": [
+      {
+       "predicate": "we://module/query-vectors/subsections"
+      }
+     ],
+     "inbound": false,
+     "transitive": true
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:a1",
+      "parent": {
+       "id": "urn:example:a"
+      }
+     },
+     {
+      "id": "urn:example:a2",
+      "parent": {
+       "id": "urn:example:a"
+      }
+     },
+     {
+      "id": "urn:example:a1x",
+      "parent": {
+       "id": "urn:example:a1"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.traversal.scope-without-anchor",
+   "level": "traversal",
+   "note": "a scope that does not name the anchors' entity reads the relation of that name which holds this entity",
+   "entities": [
+    "Section"
+   ],
+   "live": false,
+   "query": {
+    "walk": {
+     "ids": [
+      "urn:example:root"
+     ],
+     "edges": [
+      {
+       "predicate": "we://module/query-vectors/subsections"
+      }
+     ],
+     "inbound": false,
+     "transitive": false
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:a"
+     },
+     {
+      "id": "urn:example:b"
+     },
+     {
+      "id": "urn:example:c"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.traversal.scope-untyped",
+   "level": "traversal",
+   "note": "a scope along an untyped relation reads only the query's entity",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "walk": {
+     "ids": [
+      "urn:example:home"
+     ],
+     "edges": [
+      {
+       "predicate": "we://module/query-vectors/items"
+      }
+     ],
+     "inbound": false,
+     "transitive": false
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:emma"
+     },
+     {
+      "id": "urn:example:dune"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.aggregates.count",
+   "level": "aggregates",
+   "note": "a count projection is how many records the relation holds",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "aggregate": [
+     {
+      "as": "$reviews",
+      "over": "reviews",
+      "fn": "count"
+     }
+    ]
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune",
+      "$reviews": 3
+     },
+     {
+      "id": "urn:example:emma",
+      "$reviews": 1
+     },
+     {
+      "id": "urn:example:found",
+      "$reviews": 0
+     },
+     {
+      "id": "urn:example:zero",
+      "$reviews": 0
+     },
+     {
+      "id": "urn:example:draft",
+      "$reviews": 0
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.aggregates.count-where",
+   "level": "aggregates",
+   "note": "a count takes a where",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "id",
+     "op": "in",
+     "value": [
+      "urn:example:dune",
+      "urn:example:emma"
+     ]
+    },
+    "aggregate": [
+     {
+      "as": "$good",
+      "over": "reviews",
+      "fn": "count",
+      "filter": {
+       "field": "stars",
+       "op": "gte",
+       "value": 4
+      }
+     }
+    ]
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune",
+      "$good": 2
+     },
+     {
+      "id": "urn:example:emma",
+      "$good": 0
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.aggregates.count-transitive",
+   "level": "aggregates",
+   "note": "a transitive count counts at any depth along the relation",
+   "entities": [
+    "Section"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "id",
+     "op": "in",
+     "value": [
+      "urn:example:root",
+      "urn:example:a",
+      "urn:example:c"
+     ]
+    },
+    "aggregate": [
+     {
+      "as": "$below",
+      "over": "subsections",
+      "fn": "count",
+      "transitive": true
+     }
+    ]
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:root",
+      "$below": 7
+     },
+     {
+      "id": "urn:example:a",
+      "$below": 3
+     },
+     {
+      "id": "urn:example:c",
+      "$below": 0
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.aggregates.count-below-untyped",
+   "level": "aggregates",
+   "note": "below an untyped relation each member counts for its own entity; one without the relation carries none",
+   "entities": [
+    "Shelf"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "id",
+     "op": "eq",
+     "value": "urn:example:home"
+    },
+    "include": {
+     "items": {
+      "aggregate": [
+       {
+        "as": "$reviews",
+        "over": "reviews",
+        "fn": "count"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:home",
+      "items": [
+       {
+        "id": "urn:example:emma",
+        "$reviews": 1
+       },
+       {
+        "id": "urn:example:dune-notes",
+        "$reviews": null
+       },
+       {
+        "id": "urn:example:dune",
+        "$reviews": 3
+       }
+      ]
+     }
+    ],
+    "inOrder": [
+     "items"
+    ]
+   }
+  },
+  {
+   "id": "query.aggregates.order-by-count",
+   "level": "aggregates",
+   "note": "order may name a count projection, with a limit",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "sort": [
+     {
+      "by": "$reviews",
+      "dir": "desc"
+     }
+    ],
+    "limit": 2,
+    "aggregate": [
+     {
+      "as": "$reviews",
+      "over": "reviews",
+      "fn": "count"
+     }
+    ]
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune",
+      "$reviews": 3
+     },
+     {
+      "id": "urn:example:emma",
+      "$reviews": 1
+     }
+    ],
+    "ordered": true
+   }
+  },
+  {
+   "id": "query.aggregates.order-by-count-no-limit",
+   "level": "aggregates",
+   "note": "without a limit a host may ignore an order by a projection; the rows are the same",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "sort": [
+     {
+      "by": "$reviews",
+      "dir": "desc"
+     }
+    ],
+    "aggregate": [
+     {
+      "as": "$reviews",
+      "over": "reviews",
+      "fn": "count"
+     }
+    ]
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune",
+      "$reviews": 3
+     },
+     {
+      "id": "urn:example:emma",
+      "$reviews": 1
+     },
+     {
+      "id": "urn:example:found",
+      "$reviews": 0
+     },
+     {
+      "id": "urn:example:zero",
+      "$reviews": 0
+     },
+     {
+      "id": "urn:example:draft",
+      "$reviews": 0
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.aggregates.count-in-include",
+   "level": "aggregates",
+   "note": "a count rides on each included record",
+   "entities": [
+    "Shelf"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "id",
+     "op": "eq",
+     "value": "urn:example:home"
+    },
+    "include": {
+     "featured": {
+      "aggregate": [
+       {
+        "as": "$reviews",
+        "over": "reviews",
+        "fn": "count"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:home",
+      "featured": {
+       "id": "urn:example:dune",
+       "$reviews": 3
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.live.create-joins",
+   "level": "live",
+   "note": "opens on the first result, flagged initial; a record created to match joins it",
+   "entities": [
+    "Book"
+   ],
+   "live": true,
+   "query": {
+    "filter": {
+     "field": "genre",
+     "op": "eq",
+     "value": "scifi"
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune"
+     },
+     {
+      "id": "urn:example:found"
+     }
+    ]
+   },
+   "then": {
+    "writes": [
+     {
+      "op": "create",
+      "entity": "Book",
+      "id": "urn:example:hyperion",
+      "fields": {
+       "title": "Hyperion",
+       "genre": "scifi",
+       "pages": 482
+      }
+     }
+    ],
+    "expect": {
+     "rows": [
+      {
+       "id": "urn:example:dune"
+      },
+      {
+       "id": "urn:example:found"
+      },
+      {
+       "id": "urn:example:hyperion"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "query.live.edit-leaves",
+   "level": "live",
+   "note": "a record edited so it no longer matches leaves the result",
+   "entities": [
+    "Book"
+   ],
+   "live": true,
+   "query": {
+    "filter": {
+     "field": "genre",
+     "op": "eq",
+     "value": "scifi"
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune"
+     },
+     {
+      "id": "urn:example:found"
+     }
+    ]
+   },
+   "then": {
+    "writes": [
+     {
+      "op": "update",
+      "entity": "Book",
+      "id": "urn:example:found",
+      "fields": {
+       "genre": "classic"
+      }
+     }
+    ],
+    "expect": {
+     "rows": [
+      {
+       "id": "urn:example:dune"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "query.live.delete-leaves",
+   "level": "live",
+   "note": "a deleted record leaves the result",
+   "entities": [
+    "Book"
+   ],
+   "live": true,
+   "query": {
+    "filter": {
+     "field": "genre",
+     "op": "eq",
+     "value": "scifi"
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune"
+     },
+     {
+      "id": "urn:example:found"
+     }
+    ]
+   },
+   "then": {
+    "writes": [
+     {
+      "op": "delete",
+      "entity": "Book",
+      "id": "urn:example:dune"
+     }
+    ],
+    "expect": {
+     "rows": [
+      {
+       "id": "urn:example:found"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "query.live.included-edit",
+   "level": "live",
+   "note": "an edit to an included record is pushed",
+   "entities": [
+    "Book"
+   ],
+   "live": true,
+   "query": {
+    "filter": {
+     "field": "id",
+     "op": "eq",
+     "value": "urn:example:dune"
+    },
+    "include": {
+     "reviews": true
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune",
+      "reviews": [
+       {
+        "id": "urn:example:r1",
+        "stars": 5
+       },
+       {
+        "id": "urn:example:r2",
+        "stars": 2
+       },
+       {
+        "id": "urn:example:r3",
+        "stars": 4
+       }
+      ]
+     }
+    ]
+   },
+   "then": {
+    "writes": [
+     {
+      "op": "update",
+      "entity": "Review",
+      "id": "urn:example:r2",
+      "fields": {
+       "stars": 1
+      }
+     }
+    ],
+    "expect": {
+     "rows": [
+      {
+       "id": "urn:example:dune",
+       "reviews": [
+        {
+         "id": "urn:example:r1",
+         "stars": 5
+        },
+        {
+         "id": "urn:example:r2",
+         "stars": 1
+        },
+        {
+         "id": "urn:example:r3",
+         "stars": 4
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "query.live.count-follows",
+   "level": "live",
+   "note": "a count follows a member added to the relation",
+   "entities": [
+    "Book"
+   ],
+   "live": true,
+   "query": {
+    "filter": {
+     "field": "id",
+     "op": "eq",
+     "value": "urn:example:emma"
+    },
+    "aggregate": [
+     {
+      "as": "$reviews",
+      "over": "reviews",
+      "fn": "count"
+     }
+    ]
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:emma",
+      "$reviews": 1
+     }
+    ]
+   },
+   "then": {
+    "writes": [
+     {
+      "op": "create",
+      "entity": "Review",
+      "id": "urn:example:r5",
+      "fields": {
+       "stars": 1
+      }
+     },
+     {
+      "op": "add",
+      "entity": "Book",
+      "id": "urn:example:emma",
+      "relation": "reviews",
+      "target": "urn:example:r5"
+     }
+    ],
+    "expect": {
+     "rows": [
+      {
+       "id": "urn:example:emma",
+       "$reviews": 2
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "query.live.scope-follows",
+   "level": "live",
+   "note": "a walked result follows a record added under the anchor",
+   "entities": [
+    "Section"
+   ],
+   "live": true,
+   "query": {
+    "walk": {
+     "ids": [
+      "urn:example:c"
+     ],
+     "edges": [
+      {
+       "predicate": "we://module/query-vectors/subsections"
+      }
+     ],
+     "inbound": false,
+     "transitive": false
+    }
+   },
+   "expect": {
+    "rows": []
+   },
+   "then": {
+    "writes": [
+     {
+      "op": "create",
+      "entity": "Section",
+      "id": "urn:example:c1",
+      "fields": {
+       "title": "c1",
+       "rank": 1
+      }
+     },
+     {
+      "op": "add",
+      "entity": "Section",
+      "id": "urn:example:c",
+      "relation": "subsections",
+      "target": "urn:example:c1"
+     }
+    ],
+    "expect": {
+     "rows": [
+      {
+       "id": "urn:example:c1"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "query.live.scope-anchor-list-follows",
+   "level": "live",
+   "note": "a scope from several anchors follows a record added under any of them",
+   "entities": [
+    "Section"
+   ],
+   "live": true,
+   "query": {
+    "walk": {
+     "ids": [
+      "urn:example:b",
+      "urn:example:c"
+     ],
+     "edges": [
+      {
+       "predicate": "we://module/query-vectors/subsections"
+      }
+     ],
+     "inbound": false,
+     "transitive": false
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:b1"
+     }
+    ]
+   },
+   "then": {
+    "writes": [
+     {
+      "op": "create",
+      "entity": "Section",
+      "id": "urn:example:c9",
+      "fields": {
+       "title": "c9",
+       "rank": 9
+      }
+     },
+     {
+      "op": "add",
+      "entity": "Section",
+      "id": "urn:example:c",
+      "relation": "subsections",
+      "target": "urn:example:c9"
+     }
+    ],
+    "expect": {
+     "rows": [
+      {
+       "id": "urn:example:b1"
+      },
+      {
+       "id": "urn:example:c9"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "query.live.scope-in-follows",
+   "level": "live",
+   "note": "a direction-in scope follows a record added that points at an anchor",
+   "entities": [
+    "Book"
+   ],
+   "live": true,
+   "query": {
+    "walk": {
+     "ids": [
+      "urn:example:ann",
+      "urn:example:bob"
+     ],
+     "edges": [
+      {
+       "predicate": "we://module/query-vectors/written_by"
+      }
+     ],
+     "inbound": true,
+     "transitive": false
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune"
+     },
+     {
+      "id": "urn:example:emma"
+     }
+    ]
+   },
+   "then": {
+    "writes": [
+     {
+      "op": "create",
+      "entity": "Book",
+      "id": "urn:example:sequel",
+      "fields": {
+       "title": "Sequel",
+       "writtenBy": "urn:example:bob"
+      }
+     }
+    ],
+    "expect": {
+     "rows": [
+      {
+       "id": "urn:example:dune"
+      },
+      {
+       "id": "urn:example:emma"
+      },
+      {
+       "id": "urn:example:sequel"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "query.live.scope-levels-follows",
+   "level": "live",
+   "note": "a walk by levels follows a record added below a record it reached",
+   "entities": [
+    "Section"
+   ],
+   "live": true,
+   "query": {
+    "walk": {
+     "ids": [
+      "urn:example:c"
+     ],
+     "edges": [
+      {
+       "predicate": "we://module/query-vectors/subsections"
+      }
+     ],
+     "inbound": false,
+     "transitive": false,
+     "levels": [
+      10,
+      10
+     ]
+    }
+   },
+   "expect": {
+    "rows": []
+   },
+   "then": {
+    "writes": [
+     {
+      "op": "create",
+      "entity": "Section",
+      "id": "urn:example:c7",
+      "fields": {
+       "title": "c7",
+       "rank": 7
+      }
+     },
+     {
+      "op": "add",
+      "entity": "Section",
+      "id": "urn:example:c",
+      "relation": "subsections",
+      "target": "urn:example:c7"
+     },
+     {
+      "op": "create",
+      "entity": "Section",
+      "id": "urn:example:c7a",
+      "fields": {
+       "title": "c7a",
+       "rank": 1
+      }
+     },
+     {
+      "op": "add",
+      "entity": "Section",
+      "id": "urn:example:c7",
+      "relation": "subsections",
+      "target": "urn:example:c7a"
+     }
+    ],
+    "expect": {
+     "rows": [
+      {
+       "id": "urn:example:c7"
+      },
+      {
+       "id": "urn:example:c7a"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "query.live.read-once",
+   "level": "live",
+   "note": "subscribe false reads once: the answer stays what it was",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "genre",
+     "op": "eq",
+     "value": "scifi"
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune"
+     },
+     {
+      "id": "urn:example:found"
+     }
+    ]
+   },
+   "then": {
+    "writes": [
+     {
+      "op": "create",
+      "entity": "Book",
+      "id": "urn:example:hyperion",
+      "fields": {
+       "title": "Hyperion",
+       "genre": "scifi",
+       "pages": 482
+      }
+     }
+    ],
+    "expect": {
+     "rows": [
+      {
+       "id": "urn:example:dune"
+      },
+      {
+       "id": "urn:example:found"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "query.provenance.author",
+   "level": "provenance",
+   "note": "author is a condition like any field: the agent that wrote the record",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "author",
+     "op": "eq",
+     "value": "did:example:invoker"
+    }
+   },
+   "expect": {
+    "rows": [
+     {
+      "id": "urn:example:dune"
+     },
+     {
+      "id": "urn:example:emma"
+     },
+     {
+      "id": "urn:example:found"
+     },
+     {
+      "id": "urn:example:zero"
+     },
+     {
+      "id": "urn:example:draft"
+     }
+    ]
+   }
+  },
+  {
+   "id": "query.provenance.author-not",
+   "level": "provenance",
+   "note": "not on author leaves out an agent's records",
+   "entities": [
+    "Book"
+   ],
+   "live": false,
+   "query": {
+    "filter": {
+     "field": "author",
+     "op": "nin",
+     "value": [
+      "did:example:invoker"
+     ]
+    }
+   },
+   "expect": {
+    "rows": []
+   }
+  }
+ ]
+}

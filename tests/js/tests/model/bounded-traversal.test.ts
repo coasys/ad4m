@@ -1,14 +1,13 @@
 /**
- * Bounded traversal — client ↔ executor round-trip.
+ * Bounded traversal against a real executor.
  *
- * Bounded traversal is a new shape for the `parent` field that `findAll`,
- * `findOne`, `count` and `findAllAndCount` already take. Nothing else about them
- * changes; what changes is that the scope can name several anchors and say how
- * far to walk from them:
+ * Bounded traversal is a shape of the `parent` field that `findAll`,
+ * `findOne`, `count` and `findAllAndCount` take: the scope can name several
+ * anchors and say how far to walk from them.
  *
  * ```typescript
  * // "Ten replies to this post, five under each of those, two under each of
- * //  those" — one request, whatever the width of the thread.
+ * //  those".
  * await TestComment.findAll(perspective, {
  *   parent: { ids: post.id, predicate: "test://has_comment", levels: [10, 5, 2] },
  *   order: { body: "ASC" },
@@ -17,34 +16,21 @@
  *
  * The scope is `{ ids } & (predicate | model) & options`:
  *
- *   ids            one anchor or many; many is the point, since a level of a
- *                  tree is then one query and one subscription rather than one
- *                  of each per parent
- *   predicate      the link to follow, literally…
- *   model, field   …or named through the model that declares the relation
+ *   ids            one anchor or many
+ *   predicate      the link to follow, literally...
+ *   model, field   ...or named through the model that declares the relation
  *   levels         breadth at each depth; its length is how deep to go
  *   transitive     everything below the anchors, any depth, in one path query
  *   limitPerAnchor top N under *each* anchor, rather than N overall
  *   direction      'out' (default) or 'in', to search what points *at* them
  *
- * Results come back flat and breadth-first in every mode, and the anchors are
- * excluded from their own results. A tree is rebuilt from an inverse relation
- * read alongside — see `reaches the whole subtree transitively` below.
+ * Results come back flat. With `levels` or `transitive` the anchors are not
+ * part of the result. A tree is rebuilt from an inverse relation read
+ * alongside - see `reaches the whole subtree transitively` below.
  *
- * ---
- *
- * Why this file exists: the Rust suite pins the query engine against a seeded
- * store, and the SDK's unit tests pin what TypeScript emits. Both sit on one
- * side of the wire, which is how `limitPerAnchor` came to be dropped in transit
- * by a missing `rename_all` and stayed green in 300-odd tests — the field was
- * written on one side and read on the other, and nothing crossed.
- *
- * So the job here is the crossing. Every case is one the Rust suite already
- * proves, asked again through the public API against a real executor and a real
- * store, so that a field arriving under the wrong name, a refusal that turns
- * into an empty result, or a count that means something else on the way back,
- * fails here. Each one is written out in full for that reason: a helper taking
- * the scope as a parameter would hide the very thing under test.
+ * The SDK compiles the walk to SPARQL (`core/src/query/`). Its unit tests run
+ * on an in-process store, so these cases prove the same answers against the
+ * executor's dataset. Each case is written out in full.
  *
  * Picked up by `pnpm run test-model` via the tests/model/*.test.ts glob.
  */
@@ -126,7 +112,7 @@ describe("Ad4mModel — bounded traversal round-trip", function () {
   /** Bodies rather than ids, so a failure reads as a tree rather than as UUIDs. */
   const bodies = (results: TestComment[]) => results.map((c) => c.body);
 
-  // ── levels: a bounded tree in one request ─────────────────────────────────
+  // ── levels: a bounded tree ────────────────────────────────────────────────
 
   it("takes the given breadth at each depth, for as many depths as it is given", async () => {
     // `[2, 1]` is two of the post's replies, then one reply under each of those.
@@ -150,10 +136,9 @@ describe("Ad4mModel — bounded traversal round-trip", function () {
   });
 
   it("totals a walk by the walk, whether or not rows were asked for", async () => {
-    // `count()` is `limit: 0`, which takes a different path through the
-    // executor than `findAllAndCount`. Both are asked the same question here,
-    // because a walk that reports two rows and a total of three is a client
-    // paging for a row that does not exist.
+    // `count()` and `findAllAndCount` take different paths. Both are asked the
+    // same question here, because a walk that reports two rows and a total of
+    // three is a client paging for a row that does not exist.
     const { results, totalCount } = await TestComment.findAllAndCount(perspective, {
       parent: { ids: post.id, predicate: PREDICATE, levels: [1, 1] },
       order: { body: "ASC" },
@@ -172,12 +157,8 @@ describe("Ad4mModel — bounded traversal round-trip", function () {
 
   it("applies limitPerAnchor per anchor, not to the result as a whole", async () => {
     // Two anchors and a limit of one: a plain `limit: 1` would answer with r1
-    // alone. Scale it to twenty rendered comments and this is one query and one
-    // subscription instead of twenty of each.
-    //
-    // It is also the shape the field was silently dropped in — and with a single
-    // anchor a per-anchor limit and a global one are indistinguishable, so the
-    // case that catches a broken slice needs two.
+    // alone. With a single anchor a per-anchor limit and a global one are
+    // indistinguishable, so the case that catches a broken slice needs two.
     const replies = await TestComment.findAll(perspective, {
       parent: {
         ids: [comment.c1.id, comment.c2.id],
@@ -193,9 +174,7 @@ describe("Ad4mModel — bounded traversal round-trip", function () {
   // ── the anchors ───────────────────────────────────────────────────────────
 
   it("answers for several anchors in one query", async () => {
-    // The list spelling of `ids`, which is the whole reason the scope exists —
-    // and a different branch of the executor's deserializer from a bare string,
-    // so a query that works for one anchor proves nothing about twenty.
+    // The list spelling of `ids`, which is the whole reason the scope exists.
     const replies = await TestComment.findAll(perspective, {
       parent: { ids: [comment.c1.id, comment.c2.id], predicate: PREDICATE },
       order: { body: "ASC" },
@@ -296,8 +275,7 @@ describe("Ad4mModel — bounded traversal round-trip", function () {
 
   it("refuses a walk asked to be transitive as well", async () => {
     // `levels` and `transitive` are two forms of the same walk — one bounded,
-    // one not — so asking for both is a contradiction rather than a preference
-    // the executor resolves. What matters on this side of the wire is that the
+    // one not — so asking for both is a contradiction. What matters is that the
     // refusal arrives as one: an error swallowed into an empty array reads as
     // "no replies", which is a wrong answer wearing the shape of a right one.
     let message: string | null = null;
@@ -311,7 +289,7 @@ describe("Ad4mModel — bounded traversal round-trip", function () {
     }
 
     expect(message, "the combination is refused, not silently resolved").to.be.a("string");
-    expect(message!).to.contain("mutually exclusive");
+    expect(message!).to.contain("`levels` with `transitive`");
   });
 
   it("refuses a per-anchor slice alongside a walk", async () => {
@@ -328,6 +306,6 @@ describe("Ad4mModel — bounded traversal round-trip", function () {
     }
 
     expect(message, "the combination is refused, not silently resolved").to.be.a("string");
-    expect(message!).to.contain("mutually exclusive");
+    expect(message!).to.contain("`levels` with `limitPerAnchor`");
   });
 });

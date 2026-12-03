@@ -148,7 +148,7 @@ Each of these values has this one getter.
   `LiveQuery` view (own `first`, own projection, own listeners; `dispose()` releases only that
   view). A `LiveQuery` is not a `Live` and cannot be awaited: its owner must dispose it, and
   `first` is the promise of its result. The subscription holds the executor's raw result; each view applies its own `project`
-  (model hydration) to it, so views with one key and different projections share one executor
+  to it, so views with one key and different projections share one executor
   subscription. A `project` that throws fails only its view: before the view had data its
   status is `error` and its `first` rejects; after, the view keeps its old data and logs
   'Live query result could not be read:'. A view's `first` is the current result when the view opens,
