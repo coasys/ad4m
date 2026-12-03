@@ -352,10 +352,17 @@ the offer's state).
   signed is judged as a peer's is — `addLinkExpression`, `import_perspective`, the
   rusqlite migration and the boot rebuild, a link language's diff, a re-check — whichever
   key signed it: the same key, copied and revoked, may have signed it elsewhere. The bulk
-  import (`runtime.importData`) is offline and prepares no signers, so it judges with
-  `check_signed_import`: an unanchored link from a signer the key map has not been asked
-  about is `cantCheck`, not `valid`, and the 60 s re-check (`Recheck::CantCheck`) fetches
-  the log and judges it. A restart confirms nothing until each log is read again. `ADMIT_FRESHNESS` is
+  import (`runtime.importData`) reads its file's signers before the load, under no lock
+  (`import_file_signers`: each `(did:key, anchor)` whose signature holds;
+  `Resolver::read_import_signers`: `prepare` in batches of `DISCOVERY_PER_BATCH`, so every
+  signer is asked about — one key index call per unknown signer, not per link), and judges
+  with `check_signed_import` by those answers (`ImportSigners`). A load outlasts
+  `ADMIT_FRESHNESS`, so a head confirmed since the reading began admits a key until the last
+  link, and a "no log" answer holds as long: the exposure after a revocation is the length
+  of that import, unless the revocation reaches the key map meanwhile. An unanchored link
+  from a signer with no answer (key index down) is `cantCheck`, not `valid`, and the 60 s
+  re-check (`Recheck::CantCheck`) reads the log and judges it. A restart confirms nothing
+  until each log is read again. `ADMIT_FRESHNESS` is
   the exposure after a revocation: for up to 60 s after the store holds a `revoke`, this
   executor may still count new links by the revoked key. A link admitted in that window
   stays counted (stored `valid`, so the re-check keeps it): without the store's append
