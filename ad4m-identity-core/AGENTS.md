@@ -66,22 +66,26 @@ request box), is informative.
   the record key) makes every reader of one envelope read one plaintext: `open_record` refuses a
   wrap that holds another key.
 - **A reader trusts the store's receipt for the seq** (`record::RecordReceipt`,
-  `coasys:record-receipt` over `{scid, version, envelope, seq, time, store}`, signed by the store's
+  `coasys:record-receipt` over `{scid, version, envelope, seq, kelHash, time, store}`, signed by the store's
   head key; `sign_receipt`, `verify_receipt`). `open_record` takes the receipt and the trusted
   store multikeys, checks that the receipt names this scid, version and envelope
   (`envelope_hash`, the signed envelope with `sig`) and that its seq is at or below the
-  reader's head, then checks the writer at the receipt's seq, not at the head: a record
+  reader's head and that its log holds `kelHash` there (`KelHash`), then checks the writer at the receipt's seq, not at the head: a record
   written before its writer's revocation or a rotation still opens, unless the revoke's `since`
   is at or before the receipt's `time` (spec K17). A new write is checked at
-  the head (`seal_record`, `check_sealed`), so a revoked key cannot write again. A store can
-  serve back an older envelope with its receipt, so a reader keeps the highest version it has
-  read per identity and passes it as `open_record`'s `min_version`, which refuses a lower one
-  (`Rollback`); that high-water mark is the client's state, not the core's.
+  the head (`seal_record`, `check_sealed`), so a revoked key cannot write again.
+- **The reader's marks are `record::Seen`** (`{version, seq, attestations}`, one per identity),
+  because a store can serve back an older envelope whole and picks the `seq` it signs.
+  `open_record` takes `&mut Seen` and refuses a lower version (`Rollback`), a receipt seq below
+  `seen.seq` for a writer that cannot write at the head (`Backdated`) and a lower attestation `n`
+  of a master (`StaleAttestation`). It raises the marks only when the record opens. Storing them
+  is the client's work, not the core's.
 - **A recovery key counts only with the current master's attestation**
-  (`record::RecoveryAttestation`, `coasys:recovery-key` over `{scid, recoveryKey, keyId}`;
+  (`record::RecoveryAttestation`, `coasys:recovery-key` over `{scid, recoveryKey, keyId, n}`;
   `attest_recovery_key`, `verify_attestation`, `recovery_of`). A device writer passes
   `recovery_of(old record)` to `seal_record` unchanged. A master writer installs or replaces
-  the key with `attest_recovery_key`. After a rotation the old attestation no longer counts:
+  the key with `attest_recovery_key`, which takes the writer's `Seen` and gives `n` one above the
+  highest seen of that master, so open the current record first. After a rotation the old attestation no longer counts:
   `recovery_of` gives `None`, and `check_sealed` and `seal_record` refuse it. `open_record`
   still opens such a record, and refuses an attestation no master of the log signed. The store
   lets only a master-signed write change the recovery key. So after a rotation the master's
@@ -151,7 +155,7 @@ spend a claim.
 of `check_payload` (a payload older than its TTL included), offer tickets and pre-join reads;
 `tests/record.rs` the wrapping (device
 keys and the recovery key, never a bot key), a revoked device and the next version, the AAD,
-the key hash, the reader's `min_version`, a revoke's `since` against the receipt's time,
+the key hash, the reader's `Seen` marks (version, backdated receipt, older attestation), the receipt's `kelHash`, a revoke's `since` against the receipt's time,
 the store's check and the record JSON; `tests/requests.rs` expiry, `confirm-revoke` keys and `verify_posted`.
 `vectors/devices.json` pins them with fixed X25519 secrets and the RNG stream of
 `tests/common::TestRng`.

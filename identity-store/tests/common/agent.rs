@@ -18,7 +18,7 @@ use ad4m_identity_core::link::{
 };
 use ad4m_identity_core::record::{
     attest_recovery_key, seal_record, DeviceEntry, DeviceKind, HoldsMaster, Place, PrivateRecord,
-    Recovery, SealedRecord,
+    Recovery, SealedRecord, Seen,
 };
 use ad4m_identity_core::REQUEST_DOMAIN;
 use ad4m_identity_core::{
@@ -555,7 +555,7 @@ impl Person {
 
     /// `key` attested as the recovery key by the current master.
     pub fn attest_recovery(&self, key: String) -> Recovery {
-        attest_recovery_key(&self.chain, key, &self.current_master()).unwrap()
+        attest_recovery_key(&self.chain, key, &Seen::default(), &self.current_master()).unwrap()
     }
 
     /// [`Person::sealed_record`] carrying `recovery` as given, signed by `signer`, a device key

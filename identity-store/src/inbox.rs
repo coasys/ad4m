@@ -26,12 +26,12 @@ use ad4m_identity_core::inbox::{
 };
 use ad4m_identity_core::KeyState;
 use ad4m_ldk::identity::{InboxMessage, InboxWrite, InboxWriter, MAX_INBOX_PAGE_BYTES};
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
 use crate::db::{self, from_sql, to_sql};
 use crate::error::ApiError;
-use crate::request::{decode_json_header, percent_decode, take_nonce, Incoming, Signer};
+use crate::request::{decode_json_header, percent_decode, take_nonce, Incoming, SignedTx, Signer};
 use crate::{limits, offers, Store, Topic};
 
 /// The header of a pre-join read: base64url(JCS(PreInboxAuth)).
@@ -218,7 +218,7 @@ impl Store {
         })?;
         let did = ad4m_identity_core::did_of(&bind.scid);
         let mut conn = self.db.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = SignedTx::begin(&mut conn)?;
         // The clock is read once the write lock is held: the offer's expiry is judged at the
         // time the message is stored.
         let now = self.now();
@@ -287,7 +287,7 @@ impl Store {
         }
         let did = ad4m_identity_core::did_of(scid);
         let mut conn = self.db.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = SignedTx::begin(&mut conn)?;
         let now = self.now();
         // The writer and the receiver are checked against the log as this transaction sees it.
         let verified = self.verify_request_in(&tx, incoming, Some(&did), Signer::AnyKey)?;
@@ -334,7 +334,7 @@ impl Store {
         incoming: &Incoming<'_>,
     ) -> Result<(), ApiError> {
         let mut conn = self.db.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = SignedTx::begin(&mut conn)?;
         self.check_joined_reader_in(&tx, scid, key_id, incoming)?;
         tx.commit()?;
         Ok(())
@@ -343,7 +343,7 @@ impl Store {
     /// [`Store::check_joined_reader`] inside the caller's transaction, nonce included.
     fn check_joined_reader_in(
         &self,
-        conn: &Connection,
+        conn: &SignedTx<'_>,
         scid: &str,
         key_id: &str,
         incoming: &Incoming<'_>,
@@ -367,7 +367,7 @@ impl Store {
         path: &str,
     ) -> Result<String, ApiError> {
         let mut conn = self.db.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = SignedTx::begin(&mut conn)?;
         let text = self.check_pre_reader_in(&tx, address, header, method, path)?;
         tx.commit()?;
         Ok(text)
@@ -377,7 +377,7 @@ impl Store {
     /// where the reader's messages are kept ([`pre_text`] of the address and its key).
     fn check_pre_reader_in(
         &self,
-        conn: &Connection,
+        conn: &SignedTx<'_>,
         address: &str,
         header: Option<&str>,
         method: &str,
@@ -466,8 +466,8 @@ impl Store {
         Ok(page)
     }
 
-    /// `DELETE` of message `id` of the pre-join inbox `address`: the reader's check, its nonce
-    /// and the delete commit together, so a refused or missing message spends no nonce.
+    /// `DELETE` of message `id` of the pre-join inbox `address`: the reader's check and the
+    /// delete run in one transaction.
     pub fn inbox_ack_pre(
         &self,
         address: &str,
@@ -477,15 +477,15 @@ impl Store {
         id: &str,
     ) -> Result<(), ApiError> {
         let mut conn = self.db.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = SignedTx::begin(&mut conn)?;
         let text = self.check_pre_reader_in(&tx, address, header, method, path)?;
         self.ack_in(&tx, &text, id)?;
         tx.commit()?;
         Ok(())
     }
 
-    /// `DELETE` of message `id` of the joined inbox `<scid>/<keyId>`: the reader's check, its
-    /// nonce and the delete commit together.
+    /// `DELETE` of message `id` of the joined inbox `<scid>/<keyId>`: the reader's check and
+    /// the delete run in one transaction.
     pub fn inbox_ack_joined(
         &self,
         scid: &str,
@@ -494,7 +494,7 @@ impl Store {
         id: &str,
     ) -> Result<(), ApiError> {
         let mut conn = self.db.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = SignedTx::begin(&mut conn)?;
         self.check_joined_reader_in(&tx, scid, key_id, incoming)?;
         self.ack_in(&tx, &joined_address(scid, key_id), id)?;
         tx.commit()?;

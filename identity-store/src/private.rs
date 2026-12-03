@@ -16,9 +16,9 @@
 //! attests again.
 //!
 //! An accepted write gets the store's receipt (`record::RecordReceipt`, domain
-//! `coasys:record-receipt`, by the head key): `{scid, version, envelope, seq, time, store}`,
-//! where `envelope` is the hash of the signed envelope, `seq` the log's head the write was
-//! checked against and `time` the store's clock then. The store keeps it beside the record and
+//! `coasys:record-receipt`, by the head key): `{scid, version, envelope, seq, kelHash, time,
+//! store}`, where `envelope` is the hash of the signed envelope, `seq` and `kelHash` the log's head
+//! the write was checked against and `time` the store's clock then. The store keeps it beside the record and
 //! answers it with the write and with every read (`{record, receipt}`), so a reader checks the
 //! writer at `seq` (`record::open_record`) and a record stays readable after its writer is
 //! revoked (with no `since` at or before `time`) or its master rotated.
@@ -26,12 +26,12 @@
 use ad4m_identity_core::record::{
     check_sealed, envelope_hash, recovery_of, RecordReceipt, SealedRecord, Writer,
 };
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
 use crate::db::{from_sql, to_sql};
 use crate::error::ApiError;
-use crate::request::{Incoming, Signer};
+use crate::request::{Incoming, SignedTx, Signer};
 use crate::{limits, Store};
 
 impl Store {
@@ -44,7 +44,7 @@ impl Store {
     ) -> Result<Option<Value>, ApiError> {
         let did = ad4m_identity_core::did_of(scid);
         let mut conn = self.db.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = SignedTx::begin(&mut conn)?;
         // The reader is checked and the record is selected in one transaction: a revoke that
         // commits after the check cannot let the reader take a version written after it.
         self.verify_request_in(&tx, incoming, Some(&did), Signer::AnyKey)?;
@@ -78,7 +78,7 @@ impl Store {
     ) -> Result<Value, ApiError> {
         let did = ad4m_identity_core::did_of(scid);
         let mut conn = self.db.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = SignedTx::begin(&mut conn)?;
         // The clock is read once the write lock is held, so the bucket refills to the time of
         // this write.
         let now = self.now();
@@ -142,10 +142,10 @@ impl Store {
             }
         }
         limits::take_identity_write(&tx, &self.settings, scid, &verified.key_id, now)?;
-        // The seq the write was checked against: the transaction holds the log there.
+        // The head the write was checked against: the transaction holds the log there.
         let receipt = self
             .key
-            .sign_receipt(scid, record, chain.head().seq, now)
+            .sign_receipt(scid, record, &chain.head(), now)
             .map_err(|e| ApiError::invalid(e.name(), e.to_string()))?;
         let text = serde_json::to_string(record).map_err(|e| ApiError::internal(e.to_string()))?;
         let receipt_text =
