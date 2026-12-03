@@ -728,7 +728,8 @@ pub struct PerspectiveInstance {
     pub(crate) sparql_store: Arc<crate::perspectives::sparql_store::SparqlStore>,
     /// Held by every write to `sparql_store` ([`Self::persist_link_diff`]), and by
     /// [`Self::commit_batch_if`] from checking what it expects through its write, so no other
-    /// write lands in between. A std mutex: held for store calls, never across an await.
+    /// write lands in between; and by `queue_still_shared` from its store check through its
+    /// queue write. A std mutex: held for store and queue calls, never across an await.
     pub(super) persist_lock: Arc<std::sync::Mutex<()>>,
     /// In-memory cache of parsed `ModelShape` instances keyed by class name.
     /// Populated lazily from SHACL triples in `sparql_store`; invalidated by
@@ -1760,21 +1761,32 @@ impl PerspectiveInstance {
         let _commit_order = self.commit_order.lock().await;
 
         // Seeing if we already have pending diffs, to not overtake older commits but instead add this one to the queue
-        let pending_ids = crate::db_backend::db_backend()
-            .pending_diff_ids(&handle.uuid, 1)
-            .unwrap_or_default();
+        let queued = self.has_queued_diffs();
 
         log::debug!(
-            "commit({}): state={:?} link_language={} pending_ids={} adds={} removes={}",
+            "commit({}): state={:?} link_language={} queued={} adds={} removes={}",
             handle.uuid,
             handle.state,
             self.has_link_language().await,
-            pending_ids.len(),
+            queued,
             diff.additions.len(),
             diff.removals.len(),
         );
 
-        let commit_result = if pending_ids.is_empty() {
+        // A diff queued by choice, not after a failure: logged at debug.
+        let mut queue_reason = if queued {
+            Some("older diffs are queued")
+        } else if crate::db::split_off_commit_batch(diff, MAX_COMMIT_BYTES)?.is_some() {
+            // Only the queue splits a diff into commits of at most
+            // `MAX_COMMIT_BYTES` (a larger link alone): queue it at once.
+            Some("the diff is above MAX_COMMIT_BYTES, the queue splits it")
+        } else {
+            None
+        };
+
+        let commit_result = if queue_reason.is_some() {
+            Ok(None)
+        } else {
             // No pending diffs, let's try
             // Clone link_language without holding the lock
             let link_language_clone = {
@@ -1814,17 +1826,20 @@ impl PerspectiveInstance {
                 if immediate {
                     link_language.commit(diff.clone()).await
                 } else {
-                    Err(anyhow!("Debouncing commit burst"))
+                    queue_reason = Some("a commit burst is debounced");
+                    Ok(None)
                 }
             } else {
                 Err(anyhow!("LinkLanguage not available"))
             }
-        } else {
-            Err(anyhow!("Other pending diffs already in queue"))
         };
 
-        let ok = match commit_result {
-            Ok(Some(rev)) => {
+        let ok = match (queue_reason, commit_result) {
+            (Some(reason), _) => {
+                log::debug!("commit({}): queued, {}", handle.uuid, reason);
+                false
+            }
+            (None, Ok(Some(rev))) => {
                 if rev.trim().is_empty() {
                     log::warn!("LinkLanguage.commit returned an empty revision string; treating as success");
                     true
@@ -1833,8 +1848,8 @@ impl PerspectiveInstance {
                     true
                 }
             }
-            Ok(None) => true,
-            Err(e) => {
+            (None, Ok(None)) => true,
+            (None, Err(e)) => {
                 log::warn!(
                     "Error trying to commit diff: {:?}\nStoring in pending diffs for later",
                     e
@@ -6874,7 +6889,12 @@ impl PerspectiveInstance {
                         result
                     };
 
-                    if !link_lang_available {
+                    if !link_lang_available || self.has_queued_diffs() {
+                        // While the queue drains, it sends its own links. A
+                        // pass then would ask the language about every link
+                        // sent so far and hold `share_links_mutex`, which the
+                        // queue needs for each commit. The first check that
+                        // finds the queue empty runs the pass.
                         false
                     } else {
                         // Check timing conditions
