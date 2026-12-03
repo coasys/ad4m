@@ -1,8 +1,8 @@
 # rust-executor — agent guide
 
-Crate `ad4m-executor` (lib `rust_executor`). The AD4M runtime. Refactoring plan and
-conventions: `../planning/rust-executor-refactoring-spec-2026-09-04.md`. Read the
-"Conventions" section there before adding files.
+Crate `ad4m-executor` (lib `rust_executor`). The AD4M runtime. The "spec item" notes in
+the `AGENTS.md` files under `src/` refer to the refactoring spec
+(`planning/rust-executor-refactoring-spec-2026-09-04.md`) in open PR #970, which has not reached `dev`.
 
 ## Build and test
 
@@ -18,7 +18,8 @@ cargo test --release -- --test-threads=1 <name>   # one test
 cd .. && pnpm run test-main                        # JS integration suites against built binary; pkill -9 ad4m-executor first
 ```
 
-`--release` and `--test-threads=1` are required (see `.claude/skills/rust-executor-testing.md`).
+`--release` and `--test-threads=1` are required: the tests share global singletons, and some
+are time-sensitive and expect a release build.
 
 **Where a create or join spends its time:** `grep 'timing:'` in the executor log. Each line is
 `timing: <step> [address] <ms>ms` (`logging::span`), logged when the step ends. `applyTemplate`,
@@ -89,6 +90,10 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   network listener gets 403 `local-only`. It is on `agent.unlock`,
   `identity.rekey`, `identity.custodyStatus`, `runtime.quit` and `runtime.restart`, and `runtime.setConfig`
   refuses its `machine` keys the same way (the guard table in `api/AGENTS.md` marks them).
+  An operator from a key login is never on this machine, so these refuse it too; it calls
+  every other method as the operator, `agent.generate`, `agent.import`, `agent.lock`,
+  `runtime.exportData` and `runtime.importData` included (a remote operator may move the
+  whole data folder).
   An executor on `--localhost false` without TLS has no loopback listener, so these calls
   answer on no listener there.
 - **Prolog is off.** `prolog_service::PROLOG_MODE` is `Disabled`; Prolog query paths return empty.
@@ -136,6 +141,39 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   session watches through `Session::ended()`. Start-up drops expired rows. The app registry of
   executors before grants (`apps_data.json`) is not read: no migration exists. Tests mint with
   `test_utils::granted_token(auth)`; a token signed without a grant is refused.
+- **Key sessions** (`identity/key_login.rs`, `grants::mint_key_grant`): a login signed by a
+  person's device key (`user.sessionChallenge`, `user.loginWithKey`; the statement names the
+  origin it was signed for, accepted only from `public_origins` or, without them on a
+  loopback-only listener, this executor's own loopback origins; a network listener with
+  `public_origins` unset accepts no audience: `src/identity/AGENTS.md`) mints a grant bound to that
+  key (`KeyBinding`: the `did:scid`, the multikey, its key id; columns `scid`, `signing_key`,
+  `key_id`, `head_seq`, `checked_at`) for one hour. Its role (`GrantRole`, column `role`) is
+  `Operator` for the operator record's identity (`Session::open` opens `Principal::Operator`,
+  `OperatorSource::Key`, within the grant) or `Agent` on the local agent that speaks for the
+  identity. Its expiry is atomic: `user.renewSession` moves it and `Session::over` follows it,
+  so open sockets stay open. `Grants::revoke_key` ends a key's grants on the key-log cache's
+  `VerdictChange` and on the 5-minute re-check, which reads the store whatever the cache's
+  age, so a revocation the change missed ends its sessions within 5 minutes (it also ends
+  grants whose key could not be read for an hour). A definitive invalid verdict of the re-check (the
+  store's, or the cache's) goes through `revoke_key` too, so a grant made while the read was
+  pending ends with it; outage grace and the selected-agent check end grants one by one.
+  `checked_at` is the time recorded for the last successful read. Login stamps the admission
+  verdict's `SessionKey::checked_at` (taken before the waits on the chains lock). A live
+  renewal and a periodic re-check record the caller's `now`. A renewal the cache admits keeps
+  the grant's existing `checked_at`. A renewal on the cached log checks the grace again at the commit,
+  after its last wait (the agent's lookup included). The outage fallback of the re-check judges the grace the same way: after the agents' lookups, and in the same step as the end (`Grants::end_if`, under the lock `Grants::renew` publishes under): a renewal that races the end is refused (`NotFound`), never published on an ended grant. A failed clear of a pending write's note queues the op again and starts the retry loop. `user.logout` ends any grant. `user.endAllSessions` from a key session ends that identity's key sessions and needs no capability; ending a managed agent's password logins and approved apps needs `agent/UPDATE`. A grant `agent.generateJwt` mints on an approval a
+  key-bound session made inherits that session's binding as it is at the redemption, delegated (`KeyBinding::delegated`,
+  column `delegated`): `revoke_key` and `revoke_identity` reach it, but it is no key session —
+  `Session::key_binding()`, `user.renewSession`, `end_all_sessions` and the renewal-challenge
+  slot treat it as any other grant. An approval still waiting for its code is no grant yet, so
+  it carries the approving session's binding and grant id (`pending::Approval`): `revoke_key`,
+  `revoke_identity` and `revoke_agent_except` first drop the approvals they would end
+  (`PendingRequests::drop_*`, same selection as the grants, `keep`/`before` on the approval's
+  time), and select and end the grants (in memory) under the lock an approval and a redemption
+  take, so a redemption lands before the selection (its grant is in it) or finds the approver ended. The selection takes
+  expired grants too: a renewal writes its later expiry before it publishes it, so a grant
+  whose old expiry passed is still ended, and the renewal then finds it ended. `generate_capability_token` also refuses an
+  approval whose session's grant no longer holds. An approval from a session with no key binding (the admin credential) carries none and stays. An approval from a key-bound session, a key-login operator included, carries that binding and drops with the grant.
 - **Managed agents' wallet keys** are named by the DID (`KEY_NAME_MAIN` for the main agent):
   `AgentService::create_managed_agent_key` creates one under its DID,
   `AgentService::wallet_key_for_did` finds it (cached). A shared wallet cannot name keys, so there
@@ -218,6 +256,19 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   that is not open at the time keeps the retired DID as owner until a later unlock moves it.
   `identity.custodyStatus` is the custody channel (`identity/custody.rs`).
 
+- **The SFU media loop has no tick** (`sfu/server.rs`, `SfuServer::event_loop`). A packet,
+  a command, a due timer or written media drives only the peers it touches: the loop keeps a
+  `to_poll` set, and polls each peer in it until str0m returns `Output::Timeout`
+  (recorded in `PeerTimers`). A packet finds its peer through `PeerRoutes`, a
+  `(local, remote)` address map that is only a hint: the peer it names must still `accepts`
+  the packet, else the peers are searched. The loop sleeps until the earliest of the peers'
+  str0m timeouts, `LayerSelector::next_wake`, and `SfuPeer::next_sweep_at` (offer resend,
+  establishment window, disconnect grace); with none it waits for a packet or a command.
+  New code that gives a peer's `Rtc` an input outside those paths must add the peer to
+  `to_poll`. A wake for another peer does not poll it: its output waits for its own next
+  input or recorded timeout, and with neither it waits forever. A new time-based sweep over
+  peers needs its deadline in `next_sweep_at`.
+
 ## Do / don't
 
 - Don't add to `perspective_instance.rs`, `db.rs`, `languages/mod.rs`, `ai_service/mod.rs`: they are
@@ -225,7 +276,6 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 - New directory ⇒ add an `AGENTS.md` (≤ 40 lines: purpose, files, entry points, invariants,
   "do not"). No `CLAUDE.md` (see the root `AGENTS.md`).
 - Mechanical moves and behaviour changes in separate commits.
-- Stale docs in this dir: `LOGGING.md` is current. Anything named `PHASE1_*` is obsolete.
 
 ## Lib-test prerequisites and target dirs
 

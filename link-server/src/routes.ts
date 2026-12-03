@@ -5,8 +5,13 @@ import type { SealedBox } from "./encryption.js";
 import type { SlidingWindowLimiter } from "./rate-limit.js";
 import type { TelepresenceManager } from "./telepresence.js";
 import {
+  isBatchCommit,
   isEncryptedLinkData,
+  type BatchCommit,
+  type CommitEntry,
+  type EncryptedBatch,
   type LinkExpression,
+  type PerspectiveDiff,
   type RoomParams,
 } from "./types.js";
 import type { WsManager } from "./ws.js";
@@ -116,18 +121,92 @@ function jwtRateLimit(limiter: SlidingWindowLimiter) {
   return rateLimitHook(limiter, (request) => request.authClaims?.token ?? request.ip);
 }
 
-/** The most links (`/render`) or diffs (`/sync`) one page may carry. */
-export const MAX_PAGE_LIMIT = 5000;
+/**
+ * The JSON one `/render` or `/sync` page carries, in UTF-8 bytes of the
+ * stored rows. A page is about 3 s at the 0.36 MB/s one connection to a far
+ * server gets, before compression. The server sizes pages; a client's `limit` is ignored. A page stops before the
+ * diff, link or batch that would cross it, unless the page is empty: a diff
+ * or batch larger than this goes alone, never split. A batch counts with
+ * all its hashes.
+ */
+export const PAGE_BYTES = 1_000_000;
 
-/** The page size of a `/render` or `/sync` request that names no `limit`. */
-export const DEFAULT_PAGE_LIMIT = 500;
+/**
+ * The most links (`/render`) or diffs (`/sync`) one page carries, however
+ * small they are. A batch counts one item per hash; a batch with more
+ * hashes than this goes alone on a page, never split.
+ */
+export const MAX_PAGE_ITEMS = 5000;
 
-/** The page size a request asks for; null when `limit` is not an integer from 1 to MAX_PAGE_LIMIT. */
-function parsePageLimit(raw: string | undefined): number | null {
-  if (raw === undefined) return DEFAULT_PAGE_LIMIT;
-  if (!/^\d+$/.test(raw)) return null;
-  const limit = Number(raw);
-  return limit >= 1 && limit <= MAX_PAGE_LIMIT ? limit : null;
+/** Whether a page holding `items` items and `bytes` bytes is full before `count` more items of `size` bytes. */
+function pageFull(items: number, bytes: number, count: number, size: number): boolean {
+  return items > 0 && (items + count > MAX_PAGE_ITEMS || bytes + size > PAGE_BYTES);
+}
+
+const LINK_HASH = /^[0-9a-f]{64}$/;
+
+/** A batch commit's body, or an error message. Only the batch fields: anything beside them would be stored in the clear. */
+function parseBatchCommit(body: Record<string, unknown>): BatchCommit | string {
+  const { batch, added, removed } = body as Partial<BatchCommit>;
+  if (Object.keys(body).some((key) => key !== "batch" && key !== "added" && key !== "removed")) {
+    return "a batch commit carries only batch, added and removed";
+  }
+  if (
+    !batch || typeof batch !== "object" || Object.keys(batch).length !== 3 ||
+    typeof batch.ciphertext !== "string" || typeof batch.nonce !== "string" ||
+    !(Number.isSafeInteger(batch.key_version) && batch.key_version > 0)
+  ) {
+    return "batch must be exactly {ciphertext, nonce, key_version} with a positive integer key_version";
+  }
+  for (const hashes of [added, removed]) {
+    if (!Array.isArray(hashes) || !hashes.every((h) => typeof h === "string" && LINK_HASH.test(h))) {
+      return "added and removed must be arrays of link hashes (64 lowercase hex characters)";
+    }
+  }
+  if (added!.length === 0 && removed!.length === 0) {
+    return "commit must contain at least one addition or removal";
+  }
+  return { batch, added: added!, removed: removed! };
+}
+
+/** A per-link commit's body (rooms made before batches), or an error message. */
+function parsePerLinkCommit(body: Record<string, unknown>): PerspectiveDiff | string {
+  if (body.additions !== undefined && !Array.isArray(body.additions)) return "additions must be an array";
+  if (body.removals !== undefined && !Array.isArray(body.removals)) return "removals must be an array";
+  const additions = (body.additions as LinkExpression[] | undefined) ?? [];
+  const removals = (body.removals as LinkExpression[] | undefined) ?? [];
+  if (additions.length === 0 && removals.length === 0) {
+    return "commit must contain at least one addition or removal";
+  }
+  // Every room is end-to-end encrypted from creation: refuse plaintext links.
+  for (const link of [...additions, ...removals]) {
+    if (!link || typeof link !== "object") return "each link must be an object";
+    if (!link.data || typeof link.data !== "object") return "each link must have a data object";
+    // Only ciphertext and nonce: a plaintext key beside them would be stored and served in the clear.
+    if (!isEncryptedLinkData(link.data) || Object.keys(link.data).length !== 2) {
+      return "this room requires end-to-end encryption; link data must be exactly {ciphertext, nonce}";
+    }
+    if (!link.link_hash || typeof link.link_hash !== "string") return "encrypted links must include a link_hash";
+    if (link.key_version !== undefined && !(Number.isSafeInteger(link.key_version) && link.key_version > 0)) {
+      return "key_version must be a positive integer";
+    }
+  }
+  return { additions, removals };
+}
+
+/** Whether `did` lacks a version of the room's key, so a member holding it has to grant it. */
+function lacksRoomKey(ctx: Pick<RouteContext, "db">, roomId: string, did: string): boolean {
+  return ctx.db.getAllRoomKeys(roomId, did).length < ctx.db.getLatestKeyVersion(roomId);
+}
+
+/** The batch of the batch commit at `sequence`, from the diff log. */
+function batchAt(ctx: Pick<RouteContext, "db">, roomId: string, sequence: number): EncryptedBatch {
+  const row = ctx.db.getDiff(roomId, sequence);
+  const entry = row ? (JSON.parse(row.diff_data) as CommitEntry) : null;
+  if (!entry || !isBatchCommit(entry)) {
+    throw new Error(`room ${roomId}: links without data at sequence ${sequence}, which holds no batch`);
+  }
+  return entry.batch;
 }
 
 /** Where a paged `/render` resumes: the snapshot's `upto` and the last `(sequence, link_hash)` sent. */
@@ -221,6 +300,13 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
       }
 
       const { token, expiresAt } = await ctx.auth.issueSession(body.did, roomId);
+      // A member joins without the room's keys, and its WebSocket may never
+      // connect (the joiner's catch-up can fail first). `key-needed` tells the
+      // members online to grant them; it is not presence, so a sign-in does
+      // not make the DID an online peer.
+      if (lacksRoomKey(ctx, roomId, body.did)) {
+        ctx.ws.broadcast(roomId, { type: "key-needed", did: body.did }, { excludeDid: body.did });
+      }
       return reply.send({ token, expiresAt });
     }
   );
@@ -238,54 +324,23 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
     },
     async (request, reply) => {
       const claims = request.authClaims!;
-      const body = request.body as { additions?: unknown; removals?: unknown } | null;
-      if (!body || typeof body !== "object") {
-        return reply.code(400).send({ error: "request body must be an object with additions and/or removals" });
+      const body = request.body as Record<string, unknown> | null;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return reply.code(400).send({ error: "request body must be a commit object" });
       }
-      if (body.additions !== undefined && !Array.isArray(body.additions)) {
-        return reply.code(400).send({ error: "additions must be an array" });
-      }
-      if (body.removals !== undefined && !Array.isArray(body.removals)) {
-        return reply.code(400).send({ error: "removals must be an array" });
-      }
-      const additions = (body.additions as LinkExpression[] | undefined) ?? [];
-      const removals = (body.removals as LinkExpression[] | undefined) ?? [];
+      const commit = "batch" in body ? parseBatchCommit(body) : parsePerLinkCommit(body);
+      if (typeof commit === "string") return reply.code(400).send({ error: commit });
 
-      if (additions.length === 0 && removals.length === 0) {
-        return reply.code(400).send({ error: "commit must contain at least one addition or removal" });
-      }
-
-      // Every room is end-to-end encrypted from creation: refuse plaintext links.
-      for (const link of [...additions, ...removals]) {
-        if (!link || typeof link !== "object") {
-          return reply.code(400).send({ error: "each link must be an object" });
-        }
-        if (!link.data || typeof link.data !== "object") {
-          return reply.code(400).send({ error: "each link must have a data object" });
-        }
-        // Only ciphertext and nonce: a plaintext key beside them would be stored and served in the clear.
-        if (!isEncryptedLinkData(link.data) || Object.keys(link.data).length !== 2) {
-          return reply.code(400).send({
-            error: "this room requires end-to-end encryption; link data must be exactly {ciphertext, nonce}",
-          });
-        }
-        if (!link.link_hash || typeof link.link_hash !== "string") {
-          return reply.code(400).send({ error: "encrypted links must include a link_hash" });
-        }
-        if (link.key_version !== undefined && !(Number.isSafeInteger(link.key_version) && link.key_version > 0)) {
-          return reply.code(400).send({ error: "key_version must be a positive integer" });
-        }
-      }
-
-      const { sequence, revision } = ctx.db.applyDiffAndAppend(
-        claims.roomId,
-        { additions, removals },
-        claims.did
-      );
+      const { sequence, revision, entry } = ctx.db.applyDiffAndAppend(claims.roomId, commit, claims.did);
+      // A commit that changed nothing (a resend) has no place in the log. Its
+      // answer names no sequence: a member's cursor moves to a commit's
+      // sequence when it is the next one, and the room's latest could be
+      // another member's diff it has not applied yet.
+      if (!entry) return reply.send({ revision });
 
       ctx.ws.broadcast(
         claims.roomId,
-        { type: "diff", payload: { additions, removals }, revision, sequence },
+        { type: "diff", payload: entry, revision, sequence },
         { excludeDid: claims.did }
       );
 
@@ -301,19 +356,24 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
     { preHandler: [requireAuth(ctx), jwtRateLimit(ctx.rateLimits.roomJwt)] },
     async (request, reply) => {
       const claims = request.authClaims!;
-      const query = request.query as { since?: string; limit?: string };
+      const query = request.query as { since?: string };
       const parsedSince = query.since !== undefined ? Number.parseInt(query.since, 10) : 0;
       const since = Number.isFinite(parsedSince) ? Math.max(parsedSince, 0) : 0;
-      const limit = parsePageLimit(query.limit);
-      if (limit === null) return reply.code(400).send({ error: `limit must be an integer from 1 to ${MAX_PAGE_LIMIT}` });
       const revision = ctx.db.getRoomRevision(claims.roomId);
       const sequence = ctx.db.getMaxSequence(claims.roomId);
-      // One row past the page tells whether another page follows.
-      const rows = ctx.db.getDiffPageSince(claims.roomId, since, limit + 1);
-      const page = rows.slice(0, limit);
-      const next = rows.length > limit ? page[page.length - 1].sequence : null;
       // Each entry names its sequence, so a client's cursor never runs ahead of what it applied.
-      const diffs = page.map((row) => ({ ...(JSON.parse(row.diff_data) as object), sequence: row.sequence }));
+      const diffs: Array<CommitEntry & { sequence: number }> = [];
+      let bytes = 0;
+      let next: number | null = null;
+      for (const row of ctx.db.diffsSince(claims.roomId, since)) {
+        const size = Buffer.byteLength(row.diff_data, "utf8");
+        if (pageFull(diffs.length, bytes, 1, size)) {
+          next = diffs[diffs.length - 1].sequence;
+          break;
+        }
+        bytes += size;
+        diffs.push({ ...(JSON.parse(row.diff_data) as CommitEntry), sequence: row.sequence });
+      }
       return reply.send({ diffs, revision, sequence, next });
     }
   );
@@ -323,9 +383,7 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
     { preHandler: [requireAuth(ctx), jwtRateLimit(ctx.rateLimits.roomJwt)] },
     async (request, reply) => {
       const claims = request.authClaims!;
-      const query = request.query as { limit?: string; next?: string };
-      const limit = parsePageLimit(query.limit);
-      if (limit === null) return reply.code(400).send({ error: `limit must be an integer from 1 to ${MAX_PAGE_LIMIT}` });
+      const query = request.query as { next?: string };
       const revision = ctx.db.getRoomRevision(claims.roomId);
       const sequence = ctx.db.getMaxSequence(claims.roomId);
       // The first page pins the snapshot at the room's current sequence; the
@@ -336,14 +394,39 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
         if (!decoded) return reply.code(400).send({ error: "malformed next cursor" });
         cursor = decoded;
       }
-      const rows = ctx.db.getActiveLinkPage(claims.roomId, cursor.upto, cursor, limit + 1);
-      const page = rows.slice(0, limit);
-      const last = page[page.length - 1];
-      const next = rows.length > limit
-        ? encodeRenderCursor({ upto: cursor.upto, sequence: last.sequence, hash: last.link_hash })
-        : null;
-      const links = page.map((row) => JSON.parse(row.link_data) as LinkExpression);
-      return reply.send({ links, revision, sequence, upto: cursor.upto, next });
+      // Per-link rows carry their link. A batch commit's rows share its batch:
+      // the page sends the batch once with the hashes of its links still
+      // active, all in one page.
+      const links: LinkExpression[] = [];
+      const batches: Array<{ sequence: number; batch: EncryptedBatch; hashes: string[] }> = [];
+      let items = 0;
+      let bytes = 0;
+      let last: { sequence: number; hash: string } | null = null;
+      let next: string | null = null;
+      for (const row of ctx.db.activeLinksAfter(claims.roomId, cursor.upto, cursor)) {
+        const open = batches[batches.length - 1];
+        if (row.link_data === null && open?.sequence === row.sequence) {
+          // The batch already on this page, counted whole when it was admitted.
+          open.hashes.push(row.link_hash);
+        } else {
+          const batch = row.link_data === null ? batchAt(ctx, claims.roomId, row.sequence) : null;
+          // A batch is admitted with all its active hashes (each quoted, with a comma).
+          const count = batch ? ctx.db.countLinksAt(claims.roomId, row.sequence) : 1;
+          const size = batch
+            ? Buffer.byteLength(JSON.stringify(batch), "utf8") + count * (row.link_hash.length + 3)
+            : Buffer.byteLength(row.link_data!, "utf8");
+          if (pageFull(items, bytes, count, size)) {
+            next = encodeRenderCursor({ upto: cursor.upto, ...last! });
+            break;
+          }
+          items += count;
+          bytes += size;
+          if (batch) batches.push({ sequence: row.sequence, batch, hashes: [row.link_hash] });
+          else links.push(JSON.parse(row.link_data!) as LinkExpression);
+        }
+        last = { sequence: row.sequence, hash: row.link_hash };
+      }
+      return reply.send({ links, batches, revision, sequence, upto: cursor.upto, next });
     }
   );
 

@@ -100,6 +100,7 @@ thinks your Language can do.
 
 - **Capability traits** (`Language`, `ExpressionCapability`,
   `PerspectiveCommitCapability`, `PerspectiveSyncCapability`,
+  `PerspectiveMissingCapability`,
   `PerspectiveQueryCapability`, `PeersCapability`,
   `TelepresenceCapability`, `LanguageSourceCapability`,
   `MountCapability`, `HolochainSignalHandler`). Implement only the ones
@@ -231,7 +232,7 @@ Ok(Some(serde_json::json!({
 ```
 
 The executor applies it at once. For a create, `address` is the new
-record, and `createSubject` returns `<language address>://t2`.
+record, and the create returns `<language address>://t2`.
 
 ### Pushing changes
 

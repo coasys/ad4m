@@ -15,9 +15,9 @@ or writes the graph. Split plan: spec items 3, 7, 8.
 | `model_query/` | Typed queries over SHACL shapes: `shape.rs` loads `ModelShape` from SHACL triples → `sparql_builder.rs` → `SparqlStore` → `hydration.rs` → `filtering.rs` → `getters.rs`/`relations.rs`/`projection.rs`. Entry: `execute_model_query` (`query.rs`). `mod.rs` has the pipeline diagram |
 | `shacl_parser.rs` | Writer side: a class's links (`shape_links`; `parse_shacl_to_links` from JSON), which links on a class node are its own (`is_own_link`), links → shape (`shape_from_links`), `canonical_json`; flow JSON ↔ links (`parse_flow_to_links`, `parse_flow_from_links`). Types `SHACLShape`, `SHACLFlow`, `AD4MAction` |
 | `perspective_instance/shapes.rs` | Class registration: `register_shapes` (all-unchanged fast path over the cached registry link sets, otherwise a diff under `sdna_change_mutex`) and `shapes` / `class_names` over the cached registry |
-| `instances/` | Validated instance writes (create, update, remove, collection items) against a class's SHACL shape: the shared core of the MCP `instance_*` tools and the `perspective.instance*` RPC methods. See `instances/AGENTS.md` |
+| `instances/` | Validated instance writes (create, update, remove, collection items) against a class's SHACL shape: the shared core of the MCP `instance_*` tools and the `perspective.mutate` RPC method. See `instances/AGENTS.md` |
 | `subject_classes_of.rs` | Which classes a URI conforms to (SPARQL) |
-| `sdna.rs`, `shacl_to_prolog.rs` | Prolog fact generation from links/SHACL. Only used when Prolog mode ≠ Disabled |
+| `sdna.rs` | Prolog fact generation from links. Only used when Prolog mode ≠ Disabled |
 | `flow_classes.rs`, `flow_evaluator.rs`, `flow_spawn.rs`, `flow_semantic_check.rs`, `flow_context/` | SHACLFlow state machines: hard-wired classes, deterministic transition evaluation, spawn candidates, LLM flow context. Moving to `agentic/` (spec item 7) |
 | `interpretation/` | LLM interpretation: text → typed subjects. `run.rs` orchestrates, `prompt.rs`, `parse.rs`, `dedup.rs`, `graph/{read,write}.rs`, `overlay/` (provenance + human accept). Depends on `ai_service::harness` |
 | `agent_session.rs` | `perspective.runAgent`: a conversation with a model in one perspective over the static MCP tools in `SESSION_READS`, plus the writes the caller names from `SESSION_WRITES`. Both lists are explicit and perspective-scoped (a tool joins only by being added there), and `perspective_id` is forced. Same harness as interpretation, neutral prompt. Tests with a scripted model in `agent_session_tests.rs` |
@@ -52,6 +52,12 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   after its write (`register_shapes`, `import_perspective`, the publish path); a reload that
   rebuilds the store clears too. So an IRI key and a name key never hold a stale or crossed shape.
   `get_shape(class)` → `Arc<ModelShape>`, `class` a target class IRI or a name.
+- An action link (`ad4m://constructor` and `ad4m://destructor` on the shape, `ad4m://setter`,
+  `ad4m://adder` and `ad4m://remover` on a property shape) targets a literal that holds a JSON
+  array of `Command` (`perspective_instance.rs`, read by `parse_actions_from_literal`):
+  `action` (`addLink`, `removeLink`, `setSingleTarget`, `collectionSetter`), `source`,
+  `predicate`, `target`, optional `local`. `execute_commands` puts the instance address in
+  place of `this` and each parameter's value in place of its name (`value`).
 - `register_shapes` compares the own links a shape gives with the own links stored, as
   triples. Equal sets write nothing (`unchanged`); otherwise one Shared diff adds what is
   missing and removes every copy of each stale own link. Copies of an expected triple stay
@@ -91,7 +97,7 @@ or writes the graph. Split plan: spec items 3, 7, 8.
 - Hard-wired classes (`hardwired_class::ensure_subject_classes`) are upgrade-only: written when
   missing or when the stored shape lacks the newest path / declares a removed one
   (`HardwiredClass`), never over a newer stored shape. Only the executor registers them:
-  `create_subject` registers one not stored yet before its first instance
+  `create_subject_raw` registers one not stored yet before its first instance
   (`hardwired_class::ensure_before_write`), and a model query of one not stored yet reads as
   empty without waiting or writing. A stored revision of it (an app's `@Model` copy, a
   newer executor's) is used as it is. The SDK's `@Model` copies (`FlowModels.ts`,
@@ -112,8 +118,12 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   earlier removal; a repeated `+x` or `-x` is sent once.
   One commit per batch still.
   When a batch of several diffs fails, the oldest diff is sent alone, then the rest, merged from
-  the rest's own rows (`get_pending_diffs_among`). A diff that
-  fails while the language accepts the rest is parked: its `perspective_diff` row stays with
+  the rest's own rows (`get_pending_diffs_among`). A row the size cap selects alone (above
+  `MAX_COMMIT_BYTES`, or too large to go with the next) that fails is sent once more, then
+  followed by the next row alone (`send_pending_row`, a batch of it when it is above the cap
+  too). A failed database write after the language accepted is not a failure of the row: the
+  tick stops there. The older row is parked before the next row's checkpoint (`checkpoint_pending_row`). A diff that
+  fails while the language accepts the rest or the next row is parked: its `perspective_diff` row stays with
   `is_pending = 0` (`Ad4mDb::park_pending_diffs`; the export lists it), logged at
   error level by row id (its links stay local). The failure may have been transient, so the row
   is kept, but it is never sent again after its successors: that would reorder it behind newer diffs.
@@ -126,15 +136,25 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   `ensure_public_links_are_shared` and the fallback pass. Immediate sends from `commit` are
   outside this lock, so a fallback sync can run while an immediate send is in flight and submit
   the same link again.
+- The fallback sync asks a language with `perspectiveSyncMissing` (`Capability::PerspectiveMissing`)
+  which Shared links it lacks, in calls of `MISSING_BATCH` (500) links, leaving out the queued
+  and parked ones (`ask_missing` in `share_links_missing_remotely`, `fallback_sync.rs`). A null
+  or failed answer to any call commits nothing and returns false. Before the commit it asks
+  again about the links it found and commits only those still missing. It never calls
+  `current_revision` or `render` then. A language without the capability is compared with its
+  whole `render()`. On both paths, a link no longer Shared in the store when the answers are in
+  (removed during the asks) is not committed: the link server keeps no tombstone, so a commit
+  would bring it back for every member. Nor is a link that a commit queued during the asks: the
+  queue sends it.
 - The fallback sync never pushes most of the shared set (`fallback_sync.rs`,
-  `fallback_push_refused`): more than 20 links and more than half of the Shared links missing
-  from `render()` means the language's view of the remote is short (a partial or empty
-  mirror), so it logs an error, commits nothing and returns false. A language that does not
-  know the remote returns null from `render()` (skip). Only the creator's push at publish
+  `fallback_push_refused`, over the whole answer, not per call): more than 20 links and more
+  than half of the Shared links missing remotely means the language's view of the remote is
+  short (a partial or empty mirror), so it logs an error, commits nothing and returns false.
+  A language that does not know the remote returns null from `render()` or `missing` (skip). Only the creator's push at publish
   (`share_links_after_publish`: `publish` and `attach_link_language` in
   `NeighbourhoodCreationInitiated`) sends the whole set: the links made before the
-  neighbourhood existed were never sent. When that push fails (commit error, or `render()`
-  null while the language's first render runs), it queues them as one pending diff, so the
+  neighbourhood existed were never sent. When that push fails (commit error, or `render()` or
+  `missing` null while the language's first render runs), it queues them as one pending diff, so the
   queue, not the refusing fallback, delivers them.
 - Background loops (`nh_sync_loop`, `pending_diffs_loop`, `fallback_sync_loop`,
   `subscribed_queries_loop`, `notification_check_loop`, auto-processor supervisor) exit on
@@ -167,7 +187,9 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   instead of finishing a catalogue or receipt-index scan nobody waits on. Receipt verification
   (`valid_outputs`, `produced_by_flow`, `first_produced_at`) takes the stop too and ends at the
   next receipt once it fires, leaving a partial result, so `flow_valid_outputs_reading` returns
-  the stop error right after `valid_outputs` instead of a partial list. Callers with no
+  the stop error right after `valid_outputs` instead of a partial list. The carried signers'
+  key-index and log reads (`prepare_receipt_signers`) race the stop through `EvalStop::race`
+  (polled every 25 ms): a stalled store ends the run at the stop, not when it answers. Callers with no
   eval bound (flow passes, role gates, `flow_valid_outputs`, `mint_flow_receipt`,
   `verify_flow_receipt`) pass `EvalStop::none()`.
 - `SparqlStore` bumps a write generation after every committed write (`write_generation`,

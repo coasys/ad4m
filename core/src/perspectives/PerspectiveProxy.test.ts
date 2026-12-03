@@ -1,4 +1,6 @@
 import { PerspectiveProxy } from './PerspectiveProxy';
+import { PerspectiveClient } from './PerspectiveClient';
+import { Mirror } from '../mirror/Mirror';
 import { Link, LinkExpression } from '../links/Links';
 import { LinkQuery } from './LinkQuery';
 import { Literal } from '../Literal';
@@ -15,23 +17,25 @@ function createProxy(client: any): PerspectiveProxy {
 describe('perspective.liveSparql', () => {
   function liveClient(subscribe: jest.Mock) {
     const reconnects = new Set<() => void>();
-    const client = {
+    // The real client over a bare mirror: it opens and shares live queries; its calls are the fakes below.
+    const client = Object.assign(new PerspectiveClient('http://localhost:0', undefined, { mirror: new Mirror(() => '', () => {}, () => null) } as any), {
       subscribe,
-      onQueryUpdate: () => () => {},
+      onQueryUpdate: (_cb: any) => () => {},
       onReconnect: (cb: () => void) => { reconnects.add(cb); return () => reconnects.delete(cb); },
       disposeQuerySubscription: jest.fn().mockResolvedValue(true),
-    } as any;
+    }) as any;
     return { client, reconnects };
   }
 
   it('opens through perspective.subscribe and resolves `first` with the rows, marked initial', async () => {
     const { client } = liveClient(jest.fn().mockResolvedValue({ subscriptionId: 'sub-1', result: [{ s: 'a' }], revision: 0 }));
-    const live = createProxy(client).liveSparql('SELECT * WHERE { ?s ?p ?o }');
+    const live = createProxy(client).liveSparql('SELECT * WHERE { ?s ?p ?o }', { keepAliveMs: 0 });
     await expect(live.first).resolves.toEqual([{ s: 'a' }]);
     expect(live.getSnapshot()).toMatchObject({ status: 'ready', data: [{ s: 'a' }], initial: true });
     expect(client.subscribe).toHaveBeenCalledWith(
       'test-uuid', { sparql: 'SELECT * WHERE { ?s ?p ?o }' }, { signal: expect.any(AbortSignal), timeoutMs: undefined });
     live.dispose();
+    await new Promise(r => setTimeout(r, 10));
     expect(client.disposeQuerySubscription).toHaveBeenCalledWith('test-uuid', 'sub-1');
   });
 
@@ -104,7 +108,7 @@ describe('PerspectiveProxy resolves a template object to a registered class', ()
   function proxyWithShapes(shapes: any[]) {
     const client: any = {
       shapes: jest.fn().mockResolvedValue(shapes),
-      createSubject: jest.fn().mockResolvedValue(undefined),
+      getSubjectData: jest.fn().mockResolvedValue('{}'),
     };
     return { client, proxy: createProxy(client) };
   }
@@ -123,17 +127,17 @@ describe('PerspectiveProxy resolves a template object to a registered class', ()
       ]) },
     ]);
 
-    await proxy.createSubject({ 'geo.title': '', tags: [] }, 'expr://1', undefined, 'batch-1');
+    await proxy.getSubjectData({ 'geo.title': '', tags: [] }, 'expr://1');
 
-    expect(client.createSubject).toHaveBeenCalledWith(
-      'test-uuid', JSON.stringify({ className: 'Post' }), 'expr://1', undefined, 'batch-1');
+    expect(client.getSubjectData).toHaveBeenCalledWith(
+      'test-uuid', JSON.stringify({ className: 'Post' }), 'expr://1');
   });
 
   it('refuses a template object no registered class fits', async () => {
     const { client, proxy } = proxyWithShapes([]);
 
-    await expect(proxy.createSubject({ title: '' }, 'expr://1')).rejects.toThrow('Could not resolve subject class name');
-    expect(client.createSubject).not.toHaveBeenCalled();
+    await expect(proxy.getSubjectData({ title: '' }, 'expr://1')).rejects.toThrow('Could not resolve subject class name');
+    expect(client.getSubjectData).not.toHaveBeenCalled();
   });
 });
 
@@ -246,6 +250,69 @@ describe('PerspectiveProxy.interpretationOverlays coalescing', () => {
     resolvers[1]([]);
     expect(await after).toEqual([]);
     expect(await joiner).toEqual([]);
+  });
+
+  describe('scope', () => {
+    const parentA = { id: 'soa://parent-a', predicate: 'ad4m://has_child' };
+    const parentB = { id: 'soa://parent-b', predicate: 'ad4m://has_child' };
+
+    function deferredClient() {
+      const resolvers: Array<(v: any) => void> = [];
+      const client: any = {
+        interpretationOverlays: jest.fn(() => new Promise(r => { resolvers.push(r); })),
+      };
+      return { client, resolvers };
+    }
+
+    it('passes the scope to the client, and none when omitted', async () => {
+      const client: any = { interpretationOverlays: jest.fn(async () => overlayA) };
+      const proxy = createProxy(client);
+      await proxy.interpretationOverlays(parentA);
+      await proxy.interpretationOverlays();
+      expect(client.interpretationOverlays).toHaveBeenNthCalledWith(1, 'test-uuid', parentA);
+      expect(client.interpretationOverlays).toHaveBeenNthCalledWith(2, 'test-uuid', undefined);
+    });
+
+    it('sends one request per scope: different scopes, and a scoped and an unscoped call, do not share', async () => {
+      const { client, resolvers } = deferredClient();
+      const proxy = createProxy(client);
+      const a = proxy.interpretationOverlays(parentA);
+      const b = proxy.interpretationOverlays(parentB);
+      const all = proxy.interpretationOverlays();
+      expect(resolvers.length).toBe(3);
+      resolvers[0](overlayA);
+      resolvers[1](overlayB);
+      resolvers[2]([...overlayA, ...overlayB]);
+      expect(await a).toEqual(overlayA);
+      expect(await b).toEqual(overlayB);
+      expect(await all).toHaveLength(2);
+    });
+
+    it('shares one request between concurrent calls with the same scope', async () => {
+      const { client, resolvers } = deferredClient();
+      const proxy = createProxy(client);
+      const first = proxy.interpretationOverlays(parentA);
+      const second = proxy.interpretationOverlays({ ...parentA });
+      expect(resolvers.length).toBe(1);
+      resolvers[0](overlayA);
+      expect(await first).toEqual(overlayA);
+      expect(await second).toEqual(overlayA);
+      expect(client.interpretationOverlays).toHaveBeenCalledTimes(1);
+    });
+
+    it('a read after acceptInterpretation does not join an older scoped request', async () => {
+      const { client, resolvers } = deferredClient();
+      client.acceptInterpretation = jest.fn(async () => true);
+      const proxy = createProxy(client);
+      const before = proxy.interpretationOverlays(parentA);
+      await proxy.acceptInterpretation('a');
+      const after = proxy.interpretationOverlays(parentA);
+      expect(resolvers.length).toBe(2);
+      resolvers[0](overlayA);
+      resolvers[1]([]);
+      expect(await before).toEqual(overlayA);
+      expect(await after).toEqual([]);
+    });
   });
 });
 
@@ -471,9 +538,8 @@ describe('PerspectiveProxy.getSingleTarget', () => {
   });
 });
 
-// A read right after an awaited write sees the write: `updateSubject` and
-// `removeSubject` through an abstract class (#1435) write in the executor,
-// and querySparql keeps no result once its call settles.
+// A read right after an awaited write sees the write: `mutate` writes in the
+// executor, and querySparql keeps no result once its call settles.
 describe('PerspectiveProxy reads after write RPCs are fresh', () => {
   const query = 'SELECT ?v WHERE { <ad4m://m/1> <test://text> ?v }';
 
@@ -484,25 +550,18 @@ describe('PerspectiveProxy reads after write RPCs are fresh', () => {
       querySparql: jest.fn()
         .mockResolvedValueOnce([{ v: 'old' }])
         .mockResolvedValueOnce([{ v: 'new' }]),
-      updateSubject: jest.fn().mockResolvedValue(true),
-      removeSubject: jest.fn().mockResolvedValue(true),
+      mutate: jest.fn().mockResolvedValue({ ids: [] }),
       queryLinks: jest.fn().mockResolvedValue([marker]),
     } as any;
   }
 
-  it('after updateSubject', async () => {
-    const proxy = createProxy(client());
-    expect(await proxy.querySparql(query)).toEqual([{ v: 'old' }]);
-    await proxy.updateSubject('Readable', 'ad4m://m/1', { text: 'new' });
-    expect(await proxy.querySparql(query)).toEqual([{ v: 'new' }]);
-  });
-
-  it('after removeSubject through an abstract class', async () => {
+  it('after an update op', async () => {
     const c = client();
     const proxy = createProxy(c);
     expect(await proxy.querySparql(query)).toEqual([{ v: 'old' }]);
-    await proxy.removeSubject('Readable', 'ad4m://m/1');
-    expect(c.removeSubject).toHaveBeenCalledWith('test-uuid', 'Readable', 'ad4m://m/1', undefined);
+    await proxy.mutate([{ op: 'update', class: 'Readable', id: 'ad4m://m/1', set: { text: 'new' } }]);
+    expect(c.mutate).toHaveBeenCalledWith(
+      'test-uuid', [{ op: 'update', class: 'Readable', id: 'ad4m://m/1', set: { text: 'new' } }], {});
     expect(await proxy.querySparql(query)).toEqual([{ v: 'new' }]);
   });
 
@@ -510,14 +569,14 @@ describe('PerspectiveProxy reads after write RPCs are fresh', () => {
     const c = client();
     const proxy = createProxy(c);
     expect(await proxy.querySparql(query)).toEqual([{ v: 'old' }]);
-    await proxy.removeSubject(new TextContent(proxy, 'ad4m://m/1'), 'ad4m://m/1');
-    expect(c.removeSubject).toHaveBeenCalledWith('test-uuid', 'ad4m://TextContent', 'ad4m://m/1', undefined);
+    await new TextContent(proxy, 'ad4m://m/1').delete();
+    expect(c.mutate).toHaveBeenCalledWith(
+      'test-uuid', [{ op: 'delete', class: 'ad4m://TextContent', id: 'ad4m://m/1' }], {});
     expect(await proxy.querySparql(query)).toEqual([{ v: 'new' }]);
   });
 });
 
-// Outside a batch, instanceRemove and instanceRemoveFromCollection remove
-// links one by one: a failure part-way rejects the call after some links are
+// A failure part-way through a write can reject the call after some links are
 // already gone. A read right after must reach the executor.
 describe('PerspectiveProxy reads after a rejected instance write are fresh', () => {
   const query = 'SELECT ?v WHERE { <ad4m://m/1> <test://text> ?v }';
@@ -528,22 +587,14 @@ describe('PerspectiveProxy reads after a rejected instance write are fresh', () 
       querySparql: jest.fn()
         .mockResolvedValueOnce([{ v: 'old' }])
         .mockResolvedValueOnce([]),
-      instanceRemove: jest.fn().mockRejectedValue(partial),
-      instanceRemoveFromCollection: jest.fn().mockRejectedValue(partial),
+      mutate: jest.fn().mockRejectedValue(partial),
     } as any;
   }
 
-  it('after instanceRemove rejects', async () => {
+  it('after mutate rejects', async () => {
     const proxy = createProxy(client());
     expect(await proxy.querySparql(query)).toEqual([{ v: 'old' }]);
-    await expect(proxy.instanceRemove({ className: 'Note', baseUri: 'ad4m://m/1' } as any)).rejects.toBe(partial);
-    expect(await proxy.querySparql(query)).toEqual([]);
-  });
-
-  it('after instanceRemoveFromCollection rejects', async () => {
-    const proxy = createProxy(client());
-    expect(await proxy.querySparql(query)).toEqual([{ v: 'old' }]);
-    await expect(proxy.instanceRemoveFromCollection({ className: 'Note', baseUri: 'ad4m://m/1', collection: 'tags', itemUri: 'x' } as any)).rejects.toBe(partial);
+    await expect(proxy.mutate([{ op: 'delete', class: 'Note', id: 'ad4m://m/1' }])).rejects.toBe(partial);
     expect(await proxy.querySparql(query)).toEqual([]);
   });
 });
