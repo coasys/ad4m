@@ -17,8 +17,8 @@ use ad4m_identity_client::flows::revoke::{key_id_of, revoke};
 use ad4m_identity_client::flows::unlink::{unlink_key, unlink_self};
 use ad4m_identity_client::record::{self, Change};
 use ad4m_identity_client::{
-    ClientError, Clock, EncKey, ExecutorRpc, MasterUse, MemoryVault, OsRandom, PendingPush, Random,
-    RpcError, SoftEncKey, SystemClock, Vault, ViaExecutor, WithEncKey,
+    ClientError, Clock, EncKey, ExecutorRpc, Head, MasterUse, MemoryVault, OsRandom, PendingPush,
+    Random, RpcError, SoftEncKey, SystemClock, Vault, ViaExecutor, WithEncKey,
 };
 use ad4m_identity_core::build::{cosign, Signer};
 use ad4m_identity_core::inbox::{
@@ -1086,12 +1086,16 @@ impl Vault for RefusingVault {
         self.0.record_seen_reset(scid)
     }
 
-    fn head_used(
+    fn head_used(&self, scid: &str) -> Result<Option<Head>, ad4m_identity_client::VaultError> {
+        self.0.head_used(scid)
+    }
+
+    fn mark_head_used(
         &self,
         scid: &str,
-        seq: u64,
-    ) -> Result<Option<u64>, ad4m_identity_client::VaultError> {
-        self.0.head_used(scid, seq)
+        head: &Head,
+    ) -> Result<(), ad4m_identity_client::VaultError> {
+        self.0.mark_head_used(scid, head)
     }
 
     fn keep_publish(&self, _event: &Event) -> Result<(), ad4m_identity_client::VaultError> {
@@ -4430,6 +4434,86 @@ async fn an_ended_key_whose_publish_answer_was_lost_gets_no_master_key_on_the_ol
     }
 }
 
+/// Forwards to `inner`, but `identity.log` serves `branch` as the log's events: another branch
+/// of the log.
+struct ForkedOff<'a, R> {
+    inner: &'a R,
+    branch: Vec<Event>,
+}
+
+#[async_trait(?Send)]
+impl<R: ExecutorRpc> ExecutorRpc for ForkedOff<'_, R> {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let mut answer = self.inner.call(method, params).await?;
+        if method == "identity.log" {
+            answer["events"] = serde_json::to_value(&self.branch).expect("events serialise");
+        }
+        Ok(answer)
+    }
+}
+
+/// The executor holds a device key, so it can serve the log from before a revoke with its own
+/// self-`unlink` at the revoke's seq: long enough, and the revoked desktop still valid in it.
+/// The master key signs and seals nothing on that branch, whether the revoke's answer arrived
+/// (the vault's mark names the event) or was lost (the kept event does, and stays kept).
+#[tokio::test]
+async fn an_ended_key_gets_no_master_key_on_a_fork_with_the_executors_own_unlink() {
+    for answer_lost in [false, true] {
+        let store = TestStore::new();
+        let a = custody(&store, 1);
+        let desk = custody(&store, 2);
+        let vault = MemoryVault::new();
+        let (did, d2, before) = with_a_keeper(&a, &desk, &vault, 51).await;
+        let scid = ad4m_identity_core::scid_of(&did).unwrap();
+        let mut branch = a.events(&did).await.unwrap();
+        a.fake().lose_publish_answer.set(answer_lost);
+        let revoked = revoke(
+            &a,
+            &vault,
+            &did,
+            std::slice::from_ref(&d2),
+            None,
+            &SystemClock,
+            &OsRandom,
+        )
+        .await;
+        assert_eq!(revoked.is_err(), answer_lost);
+        let kept = vault.pending_publish(scid).unwrap();
+        assert_eq!(kept.is_some(), answer_lost);
+
+        let chain = ad4m_identity_core::fold(&branch).unwrap();
+        let own = ad4m_identity_core::build::unlink_self(
+            &chain,
+            &"d1".to_string(),
+            &SigningKey::from_bytes(&[1; 32]),
+        )
+        .unwrap();
+        branch.push(own);
+        assert_eq!(branch.len(), before + 1);
+        ad4m_identity_core::fold(&branch).expect("the branch is a valid log");
+        let host = ViaExecutor::new(ForkedOff {
+            inner: a.rpc(),
+            branch,
+        });
+
+        let unlocks = vault.unlocks();
+        let calls = a.fake().methods().len();
+        let refused = send_master(&host, &vault, &did, &d2, &SystemClock, &OsRandom).await;
+        let sent = a.fake().methods()[calls..].to_vec();
+        assert!(
+            sent.iter().all(|m| m == "identity.log"),
+            "answer lost {answer_lost}: called past the log: {sent:?}"
+        );
+        assert_eq!(vault.unlocks(), unlocks);
+        assert!(vault.pending_pushes().unwrap().is_empty());
+        assert!(
+            matches!(refused, Err(ClientError::ForkedLog { seq }) if seq == before as u64),
+            "answer lost {answer_lost}: {refused:?}"
+        );
+        assert_eq!(vault.pending_publish(scid).unwrap(), kept);
+    }
+}
+
 /// A revoke whose publish never reached the store is published again by the next use of the
 /// master key, which then judges the log with it.
 #[tokio::test]
@@ -4655,7 +4739,11 @@ struct MarkDuringPush<'a> {
 impl ExecutorRpc for MarkDuringPush<'_> {
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         if method == "identity.log" && params["fresh"] == false {
-            self.vault.head_used(&self.scid, 99).unwrap();
+            let later = Head {
+                seq: 99,
+                hash: hash_bytes(b"a later head"),
+            };
+            self.vault.mark_head_used(&self.scid, &later).unwrap();
         }
         self.a.rpc().call(method, params).await
     }

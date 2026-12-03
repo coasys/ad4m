@@ -6,6 +6,7 @@
 //! Implementations: `DesktopVault` (the desktop shell), `PhoneVault` and `WebVault` (neither
 //! written yet), and [`MemoryVault`] for tests (feature `test-vault`, never in a release build).
 
+use ad4m_hash_chain::Head;
 use ad4m_identity_core::build::Signer;
 use ad4m_identity_core::inbox::{seal, sign_payload, InboxAddress, InboxBody, InboxError};
 use ad4m_identity_core::link::SignedBy;
@@ -155,19 +156,24 @@ pub trait Vault: Send + Sync {
     /// Forgets the versions of `scid`'s record seen so far: a caller that means to read an
     /// older version on purpose resets the mark first.
     fn record_seen_reset(&self, scid: &str) -> Result<(), VaultError>;
-    /// Notes `seq` as a head of `scid`'s key log served for a use of the master key and answers
-    /// the highest one noted before it (`None` before the first use). An executor can serve an
-    /// older log that is still valid, with a since-revoked device in it, so a flow refuses to
-    /// use the master key on a log whose head is under the answer (`crate::request`).
-    fn head_used(&self, scid: &str, seq: u64) -> Result<Option<u64>, VaultError>;
+    /// The mark of `scid`: of the heads noted with [`Vault::mark_head_used`], the one with the
+    /// highest seq (`None` before the first use). An executor can serve an older log that is
+    /// still valid, with a since-revoked device in it, also one it made long enough again with
+    /// an event of its own, so a flow refuses to use the master key on a log that does not hold
+    /// the mark's hash at the mark's seq (`crate::request`).
+    fn head_used(&self, scid: &str) -> Result<Option<Head>, VaultError>;
+    /// Notes `head`, an event of `scid`'s key log (its seq and hash), as served or published for
+    /// a use of the master key. The mark only rises: a head at or below its seq leaves it.
+    fn mark_head_used(&self, scid: &str, head: &Head) -> Result<(), VaultError>;
     /// Keeps `event`, which the master key signed, before it is published; replaces the one kept
     /// for the same identity. A publish can land while its answer is an error or lost, so until a
-    /// served log reaches the event's seq the master key is not used under it, and the event is
-    /// published again (`crate::request`). It holds public data only, no secret.
+    /// served log holds the event at its seq the master key is not used on that log, and a log
+    /// that ends under that seq gets it published again (`crate::request`). It holds public data
+    /// only, no secret.
     fn keep_publish(&self, event: &Event) -> Result<(), VaultError>;
     /// The event of `scid` kept and not yet seen in a served log.
     fn pending_publish(&self, scid: &str) -> Result<Option<Event>, VaultError>;
-    /// A served log reached `scid`'s kept event, or the event can never matter: the vault
+    /// A served log holds `scid`'s kept event, or the event can never matter: the vault
     /// forgets it (no error when it holds none).
     fn publish_done(&self, scid: &str) -> Result<(), VaultError>;
 }
@@ -252,7 +258,7 @@ mod memory {
         pushes: Mutex<Vec<PendingPush>>,
         unlocks: Mutex<Vec<MasterUse>>,
         record_seen: Mutex<HashMap<String, u64>>,
-        head_used: Mutex<HashMap<String, u64>>,
+        head_used: Mutex<HashMap<String, Head>>,
         publishes: Mutex<HashMap<String, Event>>,
     }
 
@@ -351,8 +357,16 @@ mod memory {
             Ok(())
         }
 
-        fn head_used(&self, scid: &str, seq: u64) -> Result<Option<u64>, VaultError> {
-            raise(&self.head_used, scid, seq)
+        fn head_used(&self, scid: &str) -> Result<Option<Head>, VaultError> {
+            Ok(self.head_used.lock().map_err(poisoned)?.get(scid).cloned())
+        }
+
+        fn mark_head_used(&self, scid: &str, head: &Head) -> Result<(), VaultError> {
+            let mut marks = self.head_used.lock().map_err(poisoned)?;
+            if marks.get(scid).is_none_or(|mark| mark.seq < head.seq) {
+                marks.insert(scid.to_string(), head.clone());
+            }
+            Ok(())
         }
 
         fn keep_publish(&self, event: &Event) -> Result<(), VaultError> {

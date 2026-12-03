@@ -33,6 +33,8 @@ mod request;
 pub mod secret;
 pub mod vault;
 
+/// A key log's seq and the event hash there: what [`Vault::head_used`] answers.
+pub use ad4m_hash_chain::Head;
 pub use enc::{EncKey, EncOpenError, SealedInboxMessage, SoftEncKey, WithEncKey};
 pub use executor::{ExecutorRpc, RpcError, ViaExecutor};
 pub use secret::Secret;
@@ -162,6 +164,11 @@ pub enum ClientError {
     /// yet: an older log, refused before the master key signs or seals anything.
     #[error("the executor served the log up to seq {served}, under seq {used} the master key was used at")]
     ServedLog { served: u64, used: u64 },
+    /// The executor served a log that reaches `seq` with another event there than the head this
+    /// vault used the master key at, or than an event the master key signed that no log showed
+    /// yet: another branch of the log, refused as [`ClientError::ServedLog`] is.
+    #[error("the executor served another event at seq {seq} than the one the master key was used at or signed")]
+    ForkedLog { seq: u64 },
     /// The record's version moved under every write tried.
     #[error("the private record kept changing; try again")]
     RecordBusy,

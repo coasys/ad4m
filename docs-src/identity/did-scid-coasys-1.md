@@ -963,14 +963,19 @@ a new string ends the read of the last one.
 
 - *Uses the master key only on a log that is not behind.* The log it reads comes from an
   executor that may be a host's, which can serve an older, valid prefix in which a key revoked
-  since still stands. The app keeps, per identity, the highest log head seq it was served for a
-  use of the master key, and does not use the key on a log whose head is below that. Before it
-  publishes an event the master key signed, it keeps that event, whose seq counts the same way
-  until a served log reaches it: an answer that is lost does not lower the mark. A served log
-  that lacks the kept event gets it published again first. If the executor refuses that publish
-  for good, an `add` is forgotten (it ends no key), and a `revoke` or `unlink` may be replaced
-  by one the master key signs that ends all the same keys; until then the key stays unused on
-  that log. An app that has not used the key has no such mark, and a
+  since still stands, and, holding a device key, can add an event of its own after that prefix
+  (that key's `unlink` of itself) so that it is as long as the log with the revoke. The app
+  keeps, per identity, a mark: the seq and event hash of the highest log head it was served or
+  published for a use of the master key. It does not use the key on a log whose head is below
+  the mark's seq, or whose event at that seq has another hash. Before it publishes an event the
+  master key signed, it keeps that event, which counts the same way until a served log holds it
+  at its seq: an answer that is lost does not lower the mark. A served log that ends under the
+  kept event's seq gets it published again first. If the executor refuses that publish for good,
+  an `add` is forgotten (it ends no key), and a `revoke` or `unlink` may be replaced by one the
+  master key signs that ends all the same keys; until then the key stays unused on that log. A
+  served log with another event at the kept event's seq is refused and the event stays kept,
+  also when an honest log took that seq before the kept event reached it. An app that has not
+  used the key has no such mark, and a
   revocation made elsewhere is unknown to it until it is served. A revocation that races a push
   cannot be closed beyond the `since` rule (K17).
 - *Links with the holder scanning.* It reads a device string, refuses one past its `exp` or

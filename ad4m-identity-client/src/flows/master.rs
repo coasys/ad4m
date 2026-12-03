@@ -69,10 +69,13 @@ pub struct Taken {
 }
 
 /// A refusal that a later try may pass: the store or the executor unreachable or busy, or a
-/// log read before the master key was used at a later head.
+/// served log without what the master key was used at or signed (`request::check_used`).
 fn transient(e: &ClientError) -> bool {
     matches!(e, ClientError::Rpc(RpcError { code, .. }) if *code >= 500 || *code == 429)
-        || matches!(e, ClientError::ServedLog { .. })
+        || matches!(
+            e,
+            ClientError::ServedLog { .. } | ClientError::ForkedLog { .. }
+        )
 }
 
 /// The device key `key_id` of `chain` that may be sent the master key: valid at the head,
