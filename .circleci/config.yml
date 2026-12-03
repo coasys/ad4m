@@ -1031,9 +1031,14 @@ jobs:
       - setup_env
       - restore_rust_compile_inputs
       - run:
-          # The WASM language the runtime's ordering tests load; without the bundle they skip.
+          # test-wasm-language: ordering tests skip without its bundle. The centralized
+          # agent language: concurrent-call tests panic without its bundle.
           name: Build test WASM language
-          command: bash tests/rust-languages/build.sh && test -f tests/rust-languages/test-wasm-language/build/bundle.js
+          command: >-
+            bash tests/rust-languages/build.sh
+            && test -f tests/rust-languages/test-wasm-language/build/bundle.js
+            && env -u CARGO_TARGET_DIR bash bootstrap-languages/centralized-agent-language/rust-impl/build.sh
+            && test -f bootstrap-languages/centralized-agent-language/rust-impl/build/bundle.js
       - install_nextest
       - run:
           # The report is removed first: the workdir keeps the last job's, and a run that
