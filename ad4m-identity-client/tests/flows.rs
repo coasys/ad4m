@@ -6,6 +6,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use ad4m_hash_chain::{canonical_json, encode_proof_value, hash_bytes};
@@ -73,6 +74,8 @@ fn fold_page(page: &Value) -> KelChain {
 
 struct TestStore {
     router: Router,
+    /// Seconds the store's clock runs ahead of the system clock.
+    ahead_s: Arc<AtomicU64>,
     _dir: tempfile::TempDir,
 }
 
@@ -80,10 +83,12 @@ impl TestStore {
     fn new() -> Arc<TestStore> {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(dir.path().join("store.sqlite")).unwrap();
+        let ahead_s = Arc::new(AtomicU64::new(0));
+        let (system, ahead) = (system_clock(), ahead_s.clone());
         let store = Store::new(
             db,
             StoreKey::from_secret(STORE_SECRET),
-            system_clock(),
+            Arc::new(move || system() + ahead.load(Ordering::SeqCst)),
             Settings {
                 pow_bits: 8,
                 // A test makes an identity's writes (offers, inbox puts, record writes, posts)
@@ -94,6 +99,7 @@ impl TestStore {
         );
         Arc::new(TestStore {
             router: router(store),
+            ahead_s,
             _dir: dir,
         })
     }
@@ -1218,15 +1224,22 @@ async fn create_makes_an_identity_that_lists_the_executor_as_d1() {
 struct RefusingVault(MemoryVault, &'static [&'static str]);
 
 /// What a broken vault cannot write, of what a flow writes before and after it signs.
-const NO_WRITES: &[&str] = &["mark_head_used", "keep_publish", "publish_done"];
+const NO_WRITES: &[&str] = &[
+    "mark_head_used",
+    "keep_publish",
+    "publish_done",
+    "mark_publish_refused",
+];
 
 /// [`NO_WRITES`], and the mark and the kept event cannot be read either.
 const NO_WRITES_OR_READS: &[&str] = &[
     "mark_head_used",
     "keep_publish",
     "publish_done",
+    "mark_publish_refused",
     "head_used",
     "pending_publish",
+    "publish_refused",
 ];
 
 impl RefusingVault {
@@ -1389,6 +1402,24 @@ impl Vault for RefusingVault {
     ) -> Result<(), ad4m_identity_client::VaultError> {
         self.allows("publish_done")?;
         self.0.publish_done(scid, done)
+    }
+
+    fn mark_publish_refused(
+        &self,
+        scid: &str,
+        refused: &Head,
+    ) -> Result<(), ad4m_identity_client::VaultError> {
+        self.allows("mark_publish_refused")?;
+        self.0.mark_publish_refused(scid, refused)
+    }
+
+    fn publish_refused(
+        &self,
+        scid: &str,
+        place: &Head,
+    ) -> Result<bool, ad4m_identity_client::VaultError> {
+        self.allows("publish_refused")?;
+        self.0.publish_refused(scid, place)
     }
 }
 
@@ -2365,6 +2396,96 @@ async fn a_revoke_carries_its_since_and_the_store_refuses_one_before_the_key_was
     .unwrap();
     let events = a.events(&did).await.unwrap();
     assert!(matches!(events.last().unwrap().op, Op::Revoke { since: Some(s), .. } if s == now_ms));
+}
+
+/// A `since` ahead of the store's clock is refused. Once that clock passed it the store would
+/// take the refused `revoke` at the same seq, so the client must not send it again: the log gets
+/// the `since` the person corrected it to.
+#[tokio::test]
+async fn a_corrected_since_is_not_overtaken_by_the_refused_one() {
+    let (a, _b, _c, vault, did) = three_executors().await;
+    let ends = ["d2".to_string()];
+    let now_ms = SystemClock.now() * 1000;
+    let early_ms = now_ms + 20_000;
+    let refused = revoke(
+        &a,
+        &vault,
+        &did,
+        &ends,
+        Some(early_ms),
+        &SystemClock,
+        &OsRandom,
+    )
+    .await;
+    assert!(
+        matches!(&refused, Err(ClientError::Rpc(e)) if e.code == 400),
+        "{refused:?}"
+    );
+
+    a.fake().store.ahead_s.store(30, Ordering::SeqCst);
+    revoke(
+        &a,
+        &vault,
+        &did,
+        &ends,
+        Some(now_ms),
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    let events = a.events(&did).await.unwrap();
+    assert!(
+        matches!(events.last().unwrap().op, Op::Revoke { since: Some(s), .. } if s == now_ms),
+        "{:?}",
+        events.last().unwrap().op
+    );
+}
+
+/// A refused `revoke` stays kept, so it still shuts the master key on a log without it, but no
+/// later use sends it again: not one the store refused when it was signed, and not one the store
+/// refused when it was sent again after a failed publish.
+#[tokio::test]
+async fn a_refused_revoke_is_never_sent_again() {
+    for first_publish_failed in [false, true] {
+        let (a, _b, _c, vault, did) = three_executors().await;
+        let scid = ad4m_identity_core::scid_of(&did).unwrap();
+        let since = Some(SystemClock.now() * 1000 + 20_000);
+        let seqs = a.events(&did).await.unwrap().len();
+        let other = "d3".to_string();
+        a.fake().refuse_publish.set(first_publish_failed);
+        revoke(
+            &a,
+            &vault,
+            &did,
+            &["d2".to_string()],
+            since,
+            &SystemClock,
+            &OsRandom,
+        )
+        .await
+        .expect_err("refused or failed");
+        let kept = vault.pending_publish(scid).unwrap().expect("kept");
+        if first_publish_failed {
+            // Sent again here, while the store's clock is still behind the `since`: refused.
+            let shut = unlink_key(&a, &vault, &did, &other, &SystemClock, &OsRandom).await;
+            assert!(
+                matches!(shut, Err(ClientError::ServedLog { .. })),
+                "{shut:?}"
+            );
+        }
+
+        a.fake().store.ahead_s.store(30, Ordering::SeqCst);
+        let publishes = a.fake().publishes.get();
+        let shut = unlink_key(&a, &vault, &did, &other, &SystemClock, &OsRandom).await;
+        assert!(
+            matches!(shut, Err(ClientError::ServedLog { .. })),
+            "first publish failed: {first_publish_failed}: {shut:?}"
+        );
+        assert_eq!(a.fake().publishes.get(), publishes);
+        assert_eq!(a.events(&did).await.unwrap().len(), seqs);
+        assert_eq!(vault.pending_publish(scid).unwrap(), Some(kept));
+    }
 }
 
 /// A claim view the store changed after the device signed it: the holder refuses it in
@@ -5779,16 +5900,20 @@ async fn finish_revoke_resumes_one_rotation_and_takes_a_corrected_since() {
 
     let revoked = resume(Some(now_ms), same()).await.unwrap();
     revoked.record.as_ref().unwrap();
-    // The refused `revoke` is kept in the vault, so it is sent once more (and refused) before
-    // the corrected one.
-    assert_eq!(a.fake().publishes.get(), publishes + 2, "only revokes");
+    // The refused `revoke` is kept in the vault, marked refused: it is not sent again, so only
+    // the corrected one goes out.
+    assert_eq!(
+        a.fake().publishes.get(),
+        publishes + 1,
+        "only the corrected revoke"
+    );
     let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
     assert_eq!(chain.state().masters.len(), 2, "no second rotation");
     assert_eq!(chain.state().keys[&d2].revoked, Some(revoked.head.seq));
     assert_eq!(chain.state().keys[&d2].revoked_since, Some(now_ms));
     // The key is revoked meanwhile: the resume publishes nothing more.
     resume(None, same()).await.unwrap();
-    assert_eq!(a.fake().publishes.get(), publishes + 2);
+    assert_eq!(a.fake().publishes.get(), publishes + 1);
 
     // The log moves on to another master: a resume of the earlier rotation is refused.
     let phone = custody(&store, 3);
@@ -6533,6 +6658,21 @@ impl Vault for PromotedFirst {
     ) -> Result<(), ad4m_identity_client::VaultError> {
         self.0.publish_done(scid, done)
     }
+
+    fn mark_publish_refused(
+        &self,
+        scid: &str,
+        refused: &Head,
+    ) -> Result<(), ad4m_identity_client::VaultError> {
+        self.0.mark_publish_refused(scid, refused)
+    }
+    fn publish_refused(
+        &self,
+        scid: &str,
+        place: &Head,
+    ) -> Result<bool, ad4m_identity_client::VaultError> {
+        self.0.publish_refused(scid, place)
+    }
 }
 
 /// A restore whose staged key another app promoted first: the enrolment still keeps #1.
@@ -6922,6 +7062,21 @@ impl Vault for LaggingIndex {
     ) -> Result<(), ad4m_identity_client::VaultError> {
         self.inner.publish_done(scid, done)
     }
+
+    fn mark_publish_refused(
+        &self,
+        scid: &str,
+        refused: &Head,
+    ) -> Result<(), ad4m_identity_client::VaultError> {
+        self.inner.mark_publish_refused(scid, refused)
+    }
+    fn publish_refused(
+        &self,
+        scid: &str,
+        place: &Head,
+    ) -> Result<bool, ad4m_identity_client::VaultError> {
+        self.inner.publish_refused(scid, place)
+    }
 }
 
 /// From the review of #1667, adapted: after a rotation whose promote failed half way, the
@@ -7188,6 +7343,21 @@ impl Vault for SharedVault {
         done: &Head,
     ) -> Result<(), ad4m_identity_client::VaultError> {
         self.0.publish_done(scid, done)
+    }
+
+    fn mark_publish_refused(
+        &self,
+        scid: &str,
+        refused: &Head,
+    ) -> Result<(), ad4m_identity_client::VaultError> {
+        self.0.mark_publish_refused(scid, refused)
+    }
+    fn publish_refused(
+        &self,
+        scid: &str,
+        place: &Head,
+    ) -> Result<bool, ad4m_identity_client::VaultError> {
+        self.0.publish_refused(scid, place)
     }
 }
 
@@ -8179,6 +8349,21 @@ impl Vault for InstallBeforeForget {
         done: &Head,
     ) -> Result<(), ad4m_identity_client::VaultError> {
         self.inner.publish_done(scid, done)
+    }
+
+    fn mark_publish_refused(
+        &self,
+        scid: &str,
+        refused: &Head,
+    ) -> Result<(), ad4m_identity_client::VaultError> {
+        self.inner.mark_publish_refused(scid, refused)
+    }
+    fn publish_refused(
+        &self,
+        scid: &str,
+        place: &Head,
+    ) -> Result<bool, ad4m_identity_client::VaultError> {
+        self.inner.publish_refused(scid, place)
     }
 }
 
