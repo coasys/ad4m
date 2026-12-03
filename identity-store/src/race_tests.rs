@@ -160,7 +160,6 @@ fn no_rotate_commits_between_a_pre_join_writes_check_and_its_write() {
             scid: scid.clone(),
             offer_id: offer.offer.offer_id.clone(),
             sign: phone.sign_key(),
-            r: phone.r(),
         }),
         ttl: None,
     };

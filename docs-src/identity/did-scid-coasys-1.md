@@ -696,7 +696,10 @@ binds the recipient's bytes, so its holder could not open a seal to another enco
 **Inbox addresses.** Before a device joins, its device string gives the pre-join address
 `base58btc(sha256(JCS({"domain": "coasys:inbox-address", "r": r, "sign": sign})))` (raw digest), written
 `pre:<address>`; after, the device's key id: `<scid>/<keyId>`. A key with the bot mark has no
-inbox.
+inbox. The device string's `r` (16 random bytes) is the secret that the QR code carries from the
+device to the holder that scans it: it enters the pre-join seal (below) and, on this path, the match code
+both devices show (`match_input` adds `"r"`; vector `link.json` `matchDeviceString`), and a
+device never sends it to a host.
 
 **Inbox payloads.** The plaintext of a message is `JCS(InboxPayload)`:
 
@@ -708,7 +711,10 @@ sig  = a master key over signing_bytes("coasys:inbox", {to, body, sentAt, by})
 ```
 
 It is sealed to the receiving key with `info = "coasys:inbox" ‖ 0x00 ‖ address` (the address
-text above), so a message sealed for one inbox does not open at another. The receiver accepts
+text above) for a joined inbox, and `info = "coasys:inbox" ‖ 0x00 ‖ "pre:" address ‖ 0x00 ‖ r`
+for a pre-join inbox, so a message sealed for one inbox does not open at another, and only a
+sender that has the device string's `r` (the holder that scanned it, not the host nor anyone who
+saw only the address or the device key) makes a pre-join message that opens. The receiver accepts
 it only when `to` is its own signing key; `by.keyId` names a master key of the identity that is
 valid at `by.kelSeq`, a position its log holds with hash `by.kelHash`; and the signature
 verifies. An offer ticket's `signedOffer` must verify against the log at the head, name the
@@ -725,9 +731,11 @@ message with that `ttl` (below), and the receiver refuses a payload whose `sentA
 kind's time to live is before its own clock, whatever the host kept.
 
 **Pre-join reads.** A device whose key is in no log yet reads its pre-join inbox with
-`PreInboxAuth { address, sign, r, store, method, path, nonce, expires, sig }`, `sig` by `sign`
-over `signing_bytes("coasys:inbox-read", every field but sig)`; `address` must be the pre-join address
-of `sign` and `r`. `store` is the `did:key` of the host's store key, as in a signed store
+`PreInboxAuth { address, sign, store, method, path, nonce, expires, sig }`, `sig` by `sign`
+over `signing_bytes("coasys:inbox-read", every field but sig)`. It carries no `r`, so a host
+cannot check that `address` is the pre-join address of `sign`: it keeps each pre-join message
+under the key its writer's offer is bound to (`bind.sign`) and serves and acknowledges to a
+reader only the messages bound to the reader's `sign`. `store` is the `did:key` of the host's store key, as in a signed store
 request: a host refuses a read signed for another store (`403 store`), so a read cannot be
 replayed to a second host. A host checks the store, the method, the path (without the query),
 `expires` (at most 5 minutes ahead) and that the nonce is new.
@@ -745,9 +753,9 @@ lives until its offer leaves `open` (at most 5 minutes), or for a shorter `ttl`.
 at most 2 pre-join messages over every address. The room at an address is counted per identity
 because any identity with an open offer bound to the device key may write there: the holder
 that scanned the device string delivers its ticket while its offer is open, whatever another
-identity that learned the string writes, and the device string need not be kept secret. The
+identity that learned the string writes (such a write does not open without `r`). The
 room is counted per offer as well because an offer binds only the device key `sign`, while the
-address also depends on `r`: one offer could otherwise back 2 messages at each of many
+address also depends on `r`, which the host never sees: one offer could otherwise back 2 messages at each of many
 addresses. An identity holds at most 5 open offers, so it holds at most 10 pre-join messages
 (80 KiB) at a time over every address; one address holds 2 per identity with an open offer
 bound to its key.
