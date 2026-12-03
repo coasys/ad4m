@@ -11,13 +11,13 @@ import type {
     AclResponse,
     AuthChallengeResponse,
     AuthTokenResponse,
+    BatchCommit,
     MissingKeysResponse,
     KeysResponse,
     PeersResponse,
     RenderResponse,
     SealedBox,
     SyncResponse,
-    WirePerspectiveDiff,
 } from "./types.js";
 
 export class ApiError extends Error {
@@ -103,13 +103,14 @@ export async function verifyChallenge(
 // ---------------------------------------------------------------------------
 
 /** Where the server put an accepted commit in the room's diff log. A field
- *  the answer does not carry is absent. */
+ *  the answer does not carry is absent: a commit that changed nothing (a
+ *  resend) has no sequence. */
 export interface CommitResult {
     sequence?: number;
     revision?: string;
 }
 
-export async function commitDiff(config: RoomConfig, token: string, diff: WirePerspectiveDiff): Promise<CommitResult> {
+export async function commitDiff(config: RoomConfig, token: string, diff: BatchCommit): Promise<CommitResult> {
     const res = await request<unknown>(roomUrl(config, "/commit"), "POST", jsonHeaders(token), JSON.stringify(diff));
     if (!res || typeof res !== "object") return {};
     const { sequence, revision } = res as { sequence?: unknown; revision?: unknown };
@@ -124,9 +125,9 @@ function expectPage(ok: boolean, path: string): void {
     if (!ok) throw new Error(`link server answered GET ${path} without a paged body`);
 }
 
-/** One page of the diff log after `since`: at most `limit` diffs, each with its sequence. */
-export async function fetchSync(config: RoomConfig, token: string, since: number, limit: number): Promise<SyncResponse> {
-    const path = `/sync?since=${encodeURIComponent(String(since))}&limit=${limit}`;
+/** One page of the diff log after `since`, each diff with its sequence. The server sizes the page. */
+export async function fetchSync(config: RoomConfig, token: string, since: number): Promise<SyncResponse> {
+    const path = `/sync?since=${encodeURIComponent(String(since))}`;
     const res = await request<SyncResponse>(roomUrl(config, path), "GET", jsonHeaders(token));
     expectPage(
         Array.isArray(res?.diffs) &&
@@ -139,16 +140,12 @@ export async function fetchSync(config: RoomConfig, token: string, since: number
     return res;
 }
 
-/** One page of the room's snapshot: the first when `next` is null. */
-export async function fetchRender(
-    config: RoomConfig,
-    token: string,
-    page: { limit: number; next: string | null },
-): Promise<RenderResponse> {
-    const path = `/render?limit=${page.limit}` + (page.next !== null ? `&next=${encodeURIComponent(page.next)}` : "");
+/** One page of the room's snapshot: the first when `next` is null. The server sizes the page. */
+export async function fetchRender(config: RoomConfig, token: string, next: string | null): Promise<RenderResponse> {
+    const path = "/render" + (next !== null ? `?next=${encodeURIComponent(next)}` : "");
     const res = await request<RenderResponse>(roomUrl(config, path), "GET", jsonHeaders(token));
     expectPage(
-        Array.isArray(res?.links) &&
+        Array.isArray(res?.batches) &&
             typeof res.revision === "string" &&
             typeof res.sequence === "number" &&
             typeof res.upto === "number" &&
