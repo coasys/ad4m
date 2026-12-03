@@ -1109,8 +1109,13 @@ current master key:
   the mark's seq, or whose event at that seq has another hash. Before it publishes an event the
   master key signed, it keeps that event, which counts the same way until a served log holds it
   at its seq: an answer that is lost does not lower the mark. A served log that ends under the
-  kept event's seq gets it published again first. The kept event cannot land when the executor
-  refuses that publish for good, or when the served log holds another event at its seq (a
+  kept event's seq gets it published again first, unless a publish of it was answered with a
+  refusal of the event itself (400). The app records that with the kept event and does not send
+  it again: the store takes later some of what it refused once (a `since` ahead of its clock),
+  and the refused event would then take the seq of the one the person signs instead. It stays
+  kept, since the refusal comes from the executor and does not prove the event never landed.
+  The kept event cannot land when it was refused so, when the executor refuses that publish for
+  good, or when the served log holds another event at its seq (a
   device's `unlink` of itself, or another holder of the master key, was first; the event hash
   leaves out the proof, so a device's `unlink` of itself is the same event as a kept `unlink`
   of its key, which then counts as shown). Then a kept event with nothing left to do is

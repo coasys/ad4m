@@ -399,10 +399,13 @@ pub trait Vault: Send + Sync {
     /// and sign at the same time can overwrite each other's event; both sign at the same seq, so
     /// the log takes at most one of them, and the mark only rises. A publish can land while its
     /// answer is an error or lost, so until a served log holds the event at its seq the master
-    /// key is not used on that log, and a log that ends under that seq gets it published again
+    /// key is not used on that log, and a log that ends under that seq gets it published again,
+    /// unless it is marked refused (a kept `rotate` also only while [`crate::request`] lets it go
+    /// out)
     /// (`crate::request`). It holds public data
     /// only, no secret. An error here, or from the mark's calls, stops every flow that hands out
-    /// trust; a `revoke` or `unlink` goes on without it.
+    /// trust; a `revoke` or `unlink` goes on without it. The event kept is not marked refused
+    /// ([`Vault::mark_publish_refused`]), also when it is the one the slot held.
     fn keep_publish(&self, event: &Event) -> Result<(), VaultError>;
     /// The event of `scid` kept and not yet seen in a served log.
     fn pending_publish(&self, scid: &str) -> Result<Option<Event>, VaultError>;
@@ -410,6 +413,14 @@ pub trait Vault: Send + Sync {
     /// can never matter: the vault forgets it. A kept event at another place stays (a late
     /// answer must not drop a newer one), and it is no error when the vault holds none.
     fn publish_done(&self, scid: &str, done: &Head) -> Result<(), VaultError>;
+    /// The publish of the event of `scid` at `refused` answered a refusal of the event itself
+    /// (400): the vault keeps that with the event, which stays kept, and no flow sends it again.
+    /// The store may take later what it refused once (a `revoke` whose `since` was ahead of its
+    /// clock), over what the person signs instead. A kept event at another place is not marked,
+    /// and it is no error when the vault holds none.
+    fn mark_publish_refused(&self, scid: &str, refused: &Head) -> Result<(), VaultError>;
+    /// Whether the event of `scid` kept at `place` is marked refused.
+    fn publish_refused(&self, scid: &str, place: &Head) -> Result<bool, VaultError>;
 }
 
 /// What one device has decided about its custody of an identity's master key, kept in the vault
@@ -747,7 +758,8 @@ mod memory {
         /// Each identity's vault id, drawn at its first ask.
         ids: Mutex<HashMap<String, VaultId>>,
         head_used: Mutex<HashMap<String, Head>>,
-        publishes: Mutex<HashMap<String, Event>>,
+        /// The kept event per identity, and whether its publish was refused.
+        publishes: Mutex<HashMap<String, (Event, bool)>>,
     }
 
     impl MemoryVault {
@@ -771,6 +783,11 @@ mod memory {
                 .or_default() += 1;
             Ok(())
         }
+    }
+
+    /// Whether `event` is the one at `place`.
+    fn is_at(event: &Event, place: &Head) -> bool {
+        place_of(event).is_ok_and(|at| at == *place)
     }
 
     fn poisoned<T>(_: T) -> VaultError {
@@ -1022,23 +1039,39 @@ mod memory {
 
         fn keep_publish(&self, event: &Event) -> Result<(), VaultError> {
             let mut publishes = self.publishes.lock().map_err(poisoned)?;
-            publishes.insert(event.scid.clone(), event.clone());
+            publishes.insert(event.scid.clone(), (event.clone(), false));
             Ok(())
         }
 
         fn pending_publish(&self, scid: &str) -> Result<Option<Event>, VaultError> {
-            Ok(self.publishes.lock().map_err(poisoned)?.get(scid).cloned())
+            let publishes = self.publishes.lock().map_err(poisoned)?;
+            Ok(publishes.get(scid).map(|(event, _)| event.clone()))
         }
 
         fn publish_done(&self, scid: &str, done: &Head) -> Result<(), VaultError> {
             let mut publishes = self.publishes.lock().map_err(poisoned)?;
             if publishes
                 .get(scid)
-                .is_some_and(|kept| place_of(kept).is_ok_and(|place| place == *done))
+                .is_some_and(|(kept, _)| is_at(kept, done))
             {
                 publishes.remove(scid);
             }
             Ok(())
+        }
+
+        fn mark_publish_refused(&self, scid: &str, refused: &Head) -> Result<(), VaultError> {
+            let mut publishes = self.publishes.lock().map_err(poisoned)?;
+            if let Some((kept, marked)) = publishes.get_mut(scid) {
+                *marked |= is_at(kept, refused);
+            }
+            Ok(())
+        }
+
+        fn publish_refused(&self, scid: &str, place: &Head) -> Result<bool, VaultError> {
+            let publishes = self.publishes.lock().map_err(poisoned)?;
+            Ok(publishes
+                .get(scid)
+                .is_some_and(|(kept, marked)| *marked && is_at(kept, place)))
         }
     }
 
