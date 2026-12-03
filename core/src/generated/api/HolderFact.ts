@@ -3,7 +3,7 @@
 /**
  * `identity.signHolderFact`: this device's word on whether it keeps the master key, for its
  * entry of the private record (`ad4m_identity_core::record::HolderFact`, domain
- * `coasys:holder-fact`).
+ * `coasys:holder-fact`). Signed for the custody channel only.
  */
 export type HolderFact = { scid: string, 
 /**

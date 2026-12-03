@@ -280,7 +280,7 @@ export class IdentityClient {
     /**
      * This device's signed word on the master key it keeps (`masterIndex`; none without it),
      * for its entry of the private record. The executor takes the identity and the key id from
-     * the device itself.
+     * the device itself, and signs for the custody channel only: every other caller gets 403.
      */
     async signHolderFact(masterIndex?: number): Promise<HolderFact> {
         return this.#apiClient.call("identity.signHolderFact", { masterIndex });

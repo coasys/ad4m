@@ -197,7 +197,7 @@ pub async fn create_from_seed<R: ExecutorRpc>(
                 entry: DeviceEntry {
                     holds_master: HoldsMaster::Yes,
                     master_index: Some(0),
-                    holder_fact: Some(fact),
+                    holder_fact: fact,
                     ..this_device
                 },
             };

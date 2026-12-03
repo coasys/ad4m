@@ -22,7 +22,8 @@
 //! — under the vault's never-go-back rule, so an older key taken late never replaces a newer
 //! one already kept — acknowledges the message, and marks itself `holdsMaster: true` with
 //! the `masterIndex` the vault keeps in the record, with its signed holder fact
-//! ([`ad4m_identity_core::record::HolderFact`]; [`hold_mark`], fenced by the custody
+//! ([`ad4m_identity_core::record::HolderFact`], which the executor signs for the custody
+//! service only, so another caller's entry has none; [`hold_mark`], fenced by the custody
 //! epoch, so the mark never stands for a copy a `remove_master` on the shared vault already
 //! took). When that write is refused because the
 //! record's recovery pair is stale after a rotation ([`ClientError::RecoveryNeedsReattest`]),
@@ -475,7 +476,8 @@ pub async fn take_master<R: ExecutorRpc>(
 /// operation won in between — a removal the record may not advertise past, or another
 /// app's store — and the entry is written again from what the vault keeps then, so a
 /// `true` never stands for a copy a `remove_master` already took. Each write carries the
-/// device's holder fact for the same index, signed by its device key.
+/// device's holder fact for the same index, signed by its device key, when the caller is
+/// the custody service ([`ViaExecutor::sign_holder_fact`]).
 pub(crate) async fn hold_mark<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -502,7 +504,12 @@ pub(crate) async fn hold_mark<R: ExecutorRpc>(
             });
         }
         // The device's own signed word, the one another device acts on.
-        changes.push(Change::HolderFact(executor.sign_holder_fact(held).await?));
+        changes.extend(
+            executor
+                .sign_holder_fact(held)
+                .await?
+                .map(Change::HolderFact),
+        );
         let written =
             record::write_as(executor, vault, did, reader, &changes, None, random).await?;
         if vault.custody_epoch(scid)? == fenced {
@@ -748,8 +755,9 @@ pub async fn refresh_master<R: ExecutorRpc>(
 /// record version the write builds on, again after each stale version ([`record::write_if`]),
 /// so of two holders removing it at once at most one does. Writes the record (this device
 /// `holdsMaster: false`) before the vault forgets the key, so a failed write leaves the key
-/// where it was; the same write carries this device's holder fact that it keeps none, so a
-/// later writer that lists it as a holder again gets it no master key. The forget is [`Vault::forget_master_at`] the custody epoch read before the
+/// where it was; from the custody service, the same write carries this device's holder fact
+/// that it keeps none, so a later writer that lists it as a holder again gets it no master
+/// key. The forget is [`Vault::forget_master_at`] the custody epoch read before the
 /// check, so a key another app sharing the vault installed in between, the same one
 /// included, is never removed. Answers the
 /// record version written.
@@ -776,22 +784,17 @@ pub async fn remove_master<R: ExecutorRpc>(
         }
     };
     // The device's own word goes with the mark: no writer can make it a holder again.
-    let removed = executor.sign_holder_fact(None).await?;
-    let version = record::write_if(
-        executor,
-        vault,
-        did,
-        &[
-            Change::HoldsMaster {
-                key_id: own.clone(),
-                holds: HoldsMaster::No,
-            },
-            Change::HolderFact(removed),
-        ],
-        &check,
-        random,
-    )
-    .await?;
+    let mut changes = vec![Change::HoldsMaster {
+        key_id: own.clone(),
+        holds: HoldsMaster::No,
+    }];
+    changes.extend(
+        executor
+            .sign_holder_fact(None)
+            .await?
+            .map(Change::HolderFact),
+    );
+    let version = record::write_if(executor, vault, did, &changes, &check, random).await?;
     // Compare-and-delete on the custody epoch read before the only-copy check: a key another
     // app sharing the vault installed since (a duplicate delivery of the same master taken, a
     // promote) is never removed, whatever its index, since the check did not see it; an

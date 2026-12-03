@@ -416,10 +416,22 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
     }
 
     /// The executor's device key signs its own holder fact for its record entry: it keeps
-    /// master `kept`, or none. The executor takes the identity and the key id from the device.
-    pub async fn sign_holder_fact(&self, kept: Option<u32>) -> Result<HolderFact, RpcError> {
-        self.call("identity.signHolderFact", json!({ "masterIndex": kept }))
+    /// master `kept`, or none. The executor takes the identity and the key id from the device,
+    /// and signs for the custody service only: `None` when it answers 403 (this caller is not
+    /// custody), so the entry carries no fact, which gets the device no master key and counts
+    /// as no copy.
+    pub async fn sign_holder_fact(
+        &self,
+        kept: Option<u32>,
+    ) -> Result<Option<HolderFact>, RpcError> {
+        match self
+            .call("identity.signHolderFact", json!({ "masterIndex": kept }))
             .await
+        {
+            Ok(fact) => Ok(Some(fact)),
+            Err(RpcError { code: 403, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// The request box since `since` (unix seconds), read with the executor's device key.

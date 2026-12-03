@@ -3,7 +3,7 @@
 //! is this executor (the desktop's custody service) has no `enc` key of its own, so the operator
 //! may have the executor unwrap the record key of its entry (`identity.unwrapRecordKey`), in
 //! the wallet, and decrypts the record with it. The device signs its own holder fact for its
-//! record entry (`identity.signHolderFact`). A read, a
+//! record entry (`identity.signHolderFact`, for the custody channel only). A read, a
 //! record write and a deletion pass the request the caller signed with the identity's master
 //! key (the custody service, a restoring app), or, when the caller gives none, sign one with
 //! this agent's device key at its [`DevicePosition`]. A post is the device key's only: the
@@ -259,8 +259,8 @@ impl IdentityService {
         })
     }
 
-    /// `identity.signHolderFact`: `agent`'s device key signs, about itself, which master key it
-    /// keeps (none without `masterIndex`). The scid and the key id are the device's own position,
+    /// `identity.signHolderFact` (the custody channel admitted the caller): `agent`'s device key
+    /// signs, about itself, which master key it keeps (none without `masterIndex`). The scid and the key id are the device's own position,
     /// never the caller's, so a device speaks for no other.
     pub async fn sign_holder_fact(
         &self,

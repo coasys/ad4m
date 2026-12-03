@@ -16,10 +16,11 @@
 //! and dispatch lets it call only [`CUSTODY_METHODS`] ([`admit_call`]), whatever the methods'
 //! own guards say. The admin credential never opens the channel: an app's window may hold that one, and must not
 //! take a master key. [`admit`] is the channel's own guard, for `identity.custodyStatus`,
-//! `identity.inboxSealed`, a claim that keeps the master key (`identity.claimOffer` with
-//! `canKeepMaster` and `enc`, `identity.prepareDevice` with `enc`), the custody service's key
-//! in an incept (`identity.cosignIncept`) and, on a `--custody-channel` executor,
-//! `identity.inboxAck`.
+//! `identity.inboxSealed`, `identity.signHolderFact` (only the service that keeps the master
+//! key says whether this device holds it), a claim that keeps the master key
+//! (`identity.claimOffer` with `canKeepMaster` and `enc`, `identity.prepareDevice` with
+//! `enc`), the custody service's key in an incept (`identity.cosignIncept`) and, on a
+//! `--custody-channel` executor, `identity.inboxAck`.
 //!
 //! [`Principal::Custody`]: crate::agent::session::Principal::Custody
 

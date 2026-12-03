@@ -875,7 +875,11 @@ key, the key is valid at the head and has no bot mark, `holdsMaster` is `true`, 
 `masterIndex` names a master the log lists. A device signs it when it marks what it keeps: at
 creation, when it takes or promotes a master key, in a rotation it makes, and when it removes
 the key. A refresh that only forgets a replaced key signs nothing. Other writers copy the fact
-unchanged. So a device can lie only about itself. A fact names no time: a writer can put an older fact of the same device back. A pending revocation's `reason` is `left-host` or
+unchanged. So a device can lie only about itself. An executor signs the fact
+(`identity.signHolderFact`) for its custody channel only: the custody service keeps the master
+key, so only it says whether this device holds it. The admin credential, an app, a user and an
+operator without a credential get 403. A caller that gets 403 writes the entry without a fact
+and goes on with its flow, so the device is sent no master key and counts as no copy. A fact names no time: a writer can put an older fact of the same device back. A pending revocation's `reason` is `left-host` or
 `account-deleted`. A device entry's `operator` is absent, `null` or a bare `did:scid`, never a
 DID URL: a writer seals no record with another value, and a reader refuses to open one.
 

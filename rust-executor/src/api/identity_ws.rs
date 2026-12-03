@@ -327,11 +327,15 @@ async fn unwrap_record_key(params: Value, _ctx: Arc<RequestContext>) -> Result<V
     )
 }
 
+/// `identity.signHolderFact`: the custody channel's call. This device's word on whether it
+/// keeps the master key decides where the next one is sent and what counts as a copy, so only
+/// the custody service, which keeps that key, has the main agent's device key sign it.
 async fn sign_holder_fact(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    crate::identity::custody::admit(&ctx.session, crate::config::custody_channel_on())?;
     let p: SignHolderFactParams = parse(params)?;
     answer(
         crate::identity::service()?
-            .sign_holder_fact(&ctx.acts_as(), &p)
+            .sign_holder_fact(&AgentContext::main_agent(), &p)
             .await?,
     )
 }
@@ -482,10 +486,12 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<UnwrapRecordKeyParams, RecordKey>("identity.unwrapRecordKey", unwrap_record_key)
         .local_only()
         .guard(Guard::Operator);
-    // The device key's own word on the master key it keeps, for its record entry: it speaks for
-    // this device, as a record write does.
+    // The device key's own word on the master key it keeps, for its record entry: the custody
+    // channel only (`identity::custody::admit`), since only the custody service keeps that key.
+    // Another caller's entry carries no fact, so it is sent no master and counts as no copy.
     map.method::<SignHolderFactParams, HolderFact>("identity.signHolderFact", sign_holder_fact)
-        .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+        .local_only()
+        .guard(Guard::Operator);
     map.method::<RequestsParams, Vec<DeviceRequest>>("identity.requests", requests)
         .read()
         .guard(Guard::UserOrOperator(AGENT_READ_CAPABILITY.clone()));
@@ -634,10 +640,7 @@ mod tests {
             ),
             ("identity.resetLog", format!("{:?}", Guard::Operator)),
             ("identity.resolve", cap(&AGENT_READ_CAPABILITY)),
-            (
-                "identity.signHolderFact",
-                user_or_operator(&AGENT_UPDATE_CAPABILITY),
-            ),
+            ("identity.signHolderFact", format!("{:?}", Guard::Operator)),
             ("identity.status", cap(&AGENT_READ_CAPABILITY)),
             (
                 "identity.unlinkSelf",
@@ -679,7 +682,6 @@ mod tests {
                 serde_json::json!({ "body": { "kind": "send-master" } }),
             ),
             ("identity.deleteRequest", serde_json::json!({ "id": "r" })),
-            ("identity.signHolderFact", serde_json::json!({})),
             ("identity.requests", serde_json::json!({})),
             ("identity.record", serde_json::json!({})),
             (
@@ -764,6 +766,7 @@ mod tests {
             ("identity.rekey", serde_json::json!({})),
             ("identity.custodyStatus", serde_json::json!({})),
             ("identity.inboxSealed", serde_json::json!({})),
+            ("identity.signHolderFact", serde_json::json!({})),
             ("identity.prepareDevice", serde_json::json!({})),
             ("identity.endPrepared", serde_json::json!({ "device": "d" })),
             ("identity.inbox", serde_json::json!({})),
@@ -913,6 +916,68 @@ mod tests {
                 refused.message
             );
         }
+    }
+
+    /// This device's holder fact decides where a rotation sends the new master key and what
+    /// counts as a copy of it, so only the custody service has it signed: not an operator
+    /// session (an app's window may hold the admin credential), not an operator without a
+    /// credential, not a user. The custody service gets it on a `--custody-channel` executor
+    /// only.
+    #[tokio::test]
+    async fn only_the_custody_channel_has_a_holder_fact_signed() {
+        use crate::agent::session::{Principal, Session};
+        let mut map = HandlerMap::new();
+        register_ws_handlers(&mut map);
+        let call = |ctx: RequestContext| {
+            map.dispatch(
+                "identity.signHolderFact",
+                serde_json::json!({ "masterIndex": 0 }),
+                Arc::new(ctx),
+            )
+        };
+        let custody =
+            || RequestContext::for_session(Session::for_test(Principal::Operator).as_custody());
+        let defaults = crate::agent::capabilities::get_user_default_capabilities();
+
+        let channel = crate::config::CustodyChannelForTest::on();
+        let others = [
+            call(RequestContext::operator_for_test()).await,
+            call(RequestContext::for_session(
+                Session::for_test(Principal::Operator).without_credential(),
+            ))
+            .await,
+            call(RequestContext::user_for_test("did:key:alice", defaults)).await,
+        ];
+        // Past the guard and the channel, the custody session reaches the handler: this test's
+        // executor runs no identity service, which is what answers it.
+        let admitted = call(custody()).await;
+        drop(channel);
+        for answer in others {
+            let refused = answer.expect_err("only custody has a holder fact signed");
+            assert_eq!(refused.code, 403, "{}", refused.message);
+        }
+        if let Err(e) = admitted {
+            assert_ne!(e.code, 403, "{}", e.message);
+        }
+
+        let saved = crate::config::GLOBAL_AD4M_CONFIG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        crate::config::set_global_config(crate::Ad4mConfig::default());
+        let off = call(custody()).await;
+        *crate::config::GLOBAL_AD4M_CONFIG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = saved;
+        let refused = off.expect_err("no custody channel, no holder fact");
+        assert_eq!(refused.code, 403);
+        assert!(
+            refused
+                .message
+                .starts_with(crate::identity::custody::NO_CUSTODY_CHANNEL),
+            "{}",
+            refused.message
+        );
     }
 
     /// The WE main renderer's socket is the admin credential on a loopback listener: an operator

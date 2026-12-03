@@ -216,6 +216,9 @@ struct TestExecutor {
     swap_incept: Cell<bool>,
     /// `identity.openOffer` answers another offer id.
     other_offer_id: Cell<bool>,
+    /// `identity.signHolderFact` answers 403, as to a caller that is not the custody service
+    /// (a holder app on an executor without the custody channel).
+    not_custody: Cell<bool>,
     /// Each call that reached this executor: its method, params and answer, as JSON text.
     seen: RefCell<Vec<String>>,
 }
@@ -242,6 +245,7 @@ impl TestExecutor {
             tamper_claim: Cell::new(None),
             swap_incept: Cell::new(false),
             other_offer_id: Cell::new(false),
+            not_custody: Cell::new(false),
             seen: RefCell::new(Vec::new()),
         }
     }
@@ -906,6 +910,12 @@ impl TestExecutor {
             }
             // As `IdentityService::sign_holder_fact`: this device's key about its own id.
             "identity.signHolderFact" => {
+                if self.not_custody.get() {
+                    return Err(RpcError {
+                        code: 403,
+                        message: "no-custody-channel: only the custody credential".into(),
+                    });
+                }
                 let (scid, key_id, ..) = self.position().await?;
                 let kept = p["masterIndex"].as_u64().map(|n| u32::try_from(n).unwrap());
                 let mut fact = record_core::HolderFact::unsigned(&scid, &key_id, kept);
@@ -3877,6 +3887,106 @@ async fn a_device_that_removed_its_master_key_gets_no_new_one_although_the_entry
         .unwrap();
     let pushed: Vec<&String> = rotated.pushes.iter().map(|(id, _)| id).collect();
     assert_eq!(pushed, vec![&d2]);
+}
+
+/// Only the custody service has this device's holder fact signed. A holder app that is not it
+/// still creates the identity and its record: its entry carries no fact, so no other device
+/// counts it as a copy of the master key.
+#[tokio::test]
+async fn a_holder_that_is_not_custody_creates_the_record_without_a_holder_fact() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let desk_vault = MemoryVault::new();
+    a.fake().not_custody.set(true);
+    let created = confirmed(163)
+        .finish(&a, &vault, this_computer(), &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(
+        matches!(created.record, Some(Ok(_))),
+        "{:?}",
+        created.record
+    );
+    let did = created.did;
+    let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
+    let d1 = &opened.record.devices["d1"];
+    assert_eq!(
+        (d1.holds_master, &d1.holder_fact),
+        (HoldsMaster::Yes, &None)
+    );
+    holding_app(
+        &a,
+        &vault,
+        &did,
+        &desk,
+        &desk_vault,
+        entry("Desk", DeviceKind::DesktopApp),
+    )
+    .await;
+    assert!(matches!(
+        remove_master(&desk, &desk_vault, &did, &OsRandom).await,
+        Err(ClientError::OnlyCopy)
+    ));
+}
+
+/// The refusal of this device's holder fact stops no rotation: the record is re-attested and
+/// the holders are sent the new master key.
+#[tokio::test]
+async fn a_rotation_by_a_holder_that_is_not_custody_still_pushes_the_new_master() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let desk_vault = MemoryVault::new();
+    let did = create(&a, &vault, 164).await;
+    let d2 = holding_app(
+        &a,
+        &vault,
+        &did,
+        &desk,
+        &desk_vault,
+        entry("Desk", DeviceKind::DesktopApp),
+    )
+    .await;
+    a.fake().not_custody.set(true);
+    let words = words::from_entropy(&[164; 16]);
+    let rotated = rotate(&a, &vault, &did, &words, &[], &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(rotated.record.is_ok(), "{:?}", rotated.record);
+    let pushed: Vec<&String> = rotated.pushes.iter().map(|(id, _)| id).collect();
+    assert_eq!(pushed, vec![&d2]);
+}
+
+/// A holder app that is not custody still removes its copy of the master key.
+#[tokio::test]
+async fn a_holder_that_is_not_custody_removes_its_master_key() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let desk_vault = MemoryVault::new();
+    let did = create(&a, &vault, 165).await;
+    holding_app(
+        &a,
+        &vault,
+        &did,
+        &desk,
+        &desk_vault,
+        entry("Desk", DeviceKind::DesktopApp),
+    )
+    .await;
+    a.fake().not_custody.set(true);
+    remove_master(&a, &vault, &did, &OsRandom).await.unwrap();
+    let scid = did.rsplit(':').next().unwrap();
+    assert_eq!(vault.master_index(scid).unwrap(), None);
+    let opened = record::read(&desk, &desk_vault, &did)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(opened.record.devices["d1"].holds_master, HoldsMaster::No);
 }
 
 /// The record's kind is a label any device can write, so it ticks no device off the lock-out.
