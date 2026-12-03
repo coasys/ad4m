@@ -392,6 +392,7 @@ macro_rules! ad4m_db_methods {
             ) -> Ad4mDbResult<(PerspectiveDiff, Vec<u64>)>;
             fn get_pending_diffs_among(&self, perspective_uuid: &str, ids: &[u64]) -> Ad4mDbResult<PerspectiveDiff>;
             fn clear_pending_diffs(&self, perspective_uuid: &str, ids: Vec<u64>) -> Ad4mDbResult<()>;
+            fn replace_pending_diff(&self, perspective_uuid: &str, id: u64, diff: &PerspectiveDiff) -> Ad4mDbResult<()>;
             fn park_pending_diffs(&self, perspective_uuid: &str, ids: Vec<u64>) -> Ad4mDbResult<()>;
             fn get_unsent_additions(&self, perspective_uuid: &str) -> Ad4mDbResult<Vec<LinkExpression>>;
 
@@ -479,7 +480,7 @@ macro_rules! ad4m_db_methods {
             fn interrupt_running_ai_messages(
                 &self,
                 session_id: Option<&str>
-            ) -> Result<u64, rusqlite::Error>;
+            ) -> Result<(u64, Vec<AiSessionMessage>), rusqlite::Error>;
 
             // Expression cache
             fn _add_expression(&self, url: &str, expression: &Expression<Value>) -> Ad4mDbResult<()>;

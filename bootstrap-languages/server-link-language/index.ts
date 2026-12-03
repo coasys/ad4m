@@ -95,6 +95,26 @@ function isPlaceholder(value: string): boolean {
     return !value || value === "<to-be-filled>";
 }
 
+/** Open room-key versions, low to high. Empty when this agent holds none. */
+function openKeyVersions(): number[] {
+    return keyRing ? [...keyRing.keys()].sort((a, b) => a - b) : [];
+}
+
+/**
+ * A successful refresh. Info when the status or the open versions changed
+ * since `before` (a `keyRingState()`); debug when this cycle saw the same
+ * ring, as catch-up refreshes on every cycle while a link is held. Errors
+ * stay on `console.error`.
+ */
+function logKeyRingRefresh(before: string, message: string): void {
+    (keyRingState() === before ? console.debug : console.info)(message);
+}
+
+/** The key ring as one comparable value: its status and its open versions. */
+function keyRingState(): string {
+    return `${keyRingStatus}:${openKeyVersions().join(",")}`;
+}
+
 function setupKeyRingCoalesced(): Promise<void> {
     if (!keyRingInflight) {
         const p = setupKeyRing().finally(() => {
@@ -111,6 +131,7 @@ function setupKeyRingCoalesced(): Promise<void> {
 
 async function setupKeyRing(): Promise<void> {
     const gen = lifecycleGen;
+    const before = keyRingState();
     const config = getConfig();
     try {
         const token = await auth.getValidToken();
@@ -119,7 +140,8 @@ async function setupKeyRing(): Promise<void> {
         if (keysRes.keys.length === 0) {
             keyRingStatus = "pending";
             keyRing = null;
-            console.log(
+            logKeyRingRefresh(
+                before,
                 "[server-link-language] this agent holds no room key yet — commits wait until the admin " +
                 "rotates one in or a member holding one grants it",
             );
@@ -145,12 +167,18 @@ async function setupKeyRing(): Promise<void> {
             // the same as holding none.
             keyRingStatus = "pending";
             keyRing = null;
-            console.log("[server-link-language] no room key version opens for this agent — waiting for a new one");
+            logKeyRingRefresh(
+                before,
+                "[server-link-language] no room key version opens for this agent — waiting for a new one",
+            );
             return;
         }
         keyRingStatus = "ready";
-        const versions = [...keyRing.keys()].sort((a, b) => a - b);
-        console.log(`[server-link-language] E2E key ring acquired (${versions.length} version(s): ${versions.join(", ")})`);
+        const versions = openKeyVersions();
+        logKeyRingRefresh(
+            before,
+            `[server-link-language] E2E key ring acquired (${versions.length} version(s): ${versions.join(", ")})`,
+        );
     } catch (err) {
         if (gen !== lifecycleGen) return;
         ({ status: keyRingStatus, ring: keyRing } = afterFailedKeyRead(keyRingStatus, keyRing));
@@ -165,7 +193,7 @@ async function setupKeyRing(): Promise<void> {
     }
     // Links that arrived before this key are held, not lost: open them now.
     try {
-        syncModule.retryHeld();
+        await syncModule.retryHeld();
     } catch (err) {
         console.error("[server-link-language] opening held links failed:", err);
     }
@@ -193,7 +221,10 @@ async function rotateIfAdminWithoutKey(): Promise<void> {
         roomRole = await readRoomRole();
     }
     if (adminRotationStep(keyRingStatus, rotatedThisRun, roomRole) !== "rotate") return;
-    console.log(`[server-link-language] admin holds no room key (${keyRingStatus}) — generating a new one`);
+    // Debug: a commit retry reaches this again while the key stays pending.
+    console.debug(
+        `[server-link-language] admin holds no room key (${keyRingStatus}) — generating a new one`,
+    );
     await performRotation();
 }
 
@@ -202,7 +233,7 @@ async function rotateIfAdminWithoutKey(): Promise<void> {
  * lacking them. Any member does this, not only the admin: a member's key
  * follows from its DID, so a joiner gets the room's history from whichever
  * member holding it is online first. Runs after setupKeyRing, after every
- * sync and on peer-joined events; the server rate-limits the calls.
+ * sync and on peer-joined and key-needed events; the server rate-limits the calls.
  */
 async function performKeyGrants(): Promise<void> {
     if (!keyRing || keyRing.size === 0) return;
@@ -210,7 +241,7 @@ async function performKeyGrants(): Promise<void> {
         const token = await auth.getValidToken();
         const grants = await grantMissingRoomKeys(getConfig(), token, keyRing, myDid);
         for (const grant of grants) {
-            console.log(
+            console.info(
                 `[server-link-language] granted key versions [${grant.versions.join(", ")}] to ${grant.did}`,
             );
         }
@@ -231,11 +262,12 @@ async function performRotation(): Promise<void> {
         const token = await auth.getValidToken();
         const result = await rotateRoomKey(getConfig(), token);
         if (!result) {
-            console.log("[server-link-language] no ACL member to seal a room key to — skipping rotation");
+            // Debug: a skip leaves `rotatedThisRun` unset, so it repeats.
+            console.debug("[server-link-language] no ACL member to seal a room key to — skipping rotation");
             return;
         }
         rotatedThisRun = true;
-        console.log(
+        console.info(
             `[server-link-language] client-side key rotation complete: version ${result.version}, ` +
             `${result.recipients.length} recipient(s)`,
         );
@@ -270,7 +302,7 @@ const language = defineLanguage({
 
         configured = !isPlaceholder(SERVER_URL) && !isPlaceholder(UID);
         if (!configured) {
-            console.log(
+            console.info(
                 `[server-link-language] init: did=${myDid}, template variables not filled in — ` +
                 "running inert until published with SERVER_URL/UID.",
             );
@@ -289,7 +321,7 @@ const language = defineLanguage({
             getKeyRing: () => keyRing,
             refreshKeyRing: () => setupKeyRingCoalesced(),
             // Periodic key grants — fallback for when the WS
-            // `peer-joined` event never fires (WS down, CI, firewalls).
+            // `peer-joined` and `key-needed` events never fire (WS down, CI, firewalls).
             // Each successful HTTP sync triggers a check so a member
             // holding keys discovers members who lack them.
             onPostSync: () => performKeyGrants(),
@@ -301,9 +333,11 @@ const language = defineLanguage({
             invalidateToken: () => auth.invalidateSession(),
             handlers: {
                 onDiff(msg) {
-                    // A link no key opens yet is held, and the next catch-up
+                    // A batch no key opens yet is held, and the next catch-up
                     // re-reads the key ring for it.
-                    syncModule.applyInboundWireDiff(msg.payload, msg.sequence, msg.revision);
+                    syncModule.applyInboundCommit(msg.payload, msg.sequence, msg.revision).catch((err) => {
+                        console.error("[server-link-language] applying a pushed diff failed:", err);
+                    });
                 },
                 onTelepresenceSignal(msg) {
                     // Directed at us specifically — this connection is
@@ -326,6 +360,13 @@ const language = defineLanguage({
                     // or explicit admin action.
                     void performKeyGrants().catch((err) => {
                         console.error("[server-link-language] peer-joined key grant failed:", err);
+                    });
+                },
+                onKeyNeeded() {
+                    // A member signed in without the room's keys; it may
+                    // never open a WebSocket, so this is not presence.
+                    void performKeyGrants().catch((err) => {
+                        console.error("[server-link-language] key-needed key grant failed:", err);
                     });
                 },
                 onPeerLeft(msg) {
@@ -359,7 +400,7 @@ const language = defineLanguage({
                     getRuntime().emitSyncStateChange("LinkLanguageInstalledButNotSynced");
                 },
                 onReconnecting(attempt, delayMs) {
-                    console.log(
+                    console.debug(
                         `[server-link-language] websocket reconnecting (attempt ${attempt}) in ${Math.round(delayMs)}ms`,
                     );
                 },
@@ -414,7 +455,7 @@ const language = defineLanguage({
             console.error("[server-link-language] initial websocket connect failed:", err);
         });
 
-        console.log(`[server-link-language] init complete: did=${myDid}, uid=${UID}`);
+        console.info(`[server-link-language] init complete: did=${myDid}, uid=${UID}`);
     },
 
     async teardown() {
@@ -433,7 +474,7 @@ const language = defineLanguage({
         keyRingInflight = null;
         auth.resetAuth();
         resetAdapters();
-        console.log("[server-link-language] teardown");
+        console.info("[server-link-language] teardown");
     },
 
     interactions() {
@@ -472,7 +513,7 @@ const language = defineLanguage({
                 );
             }
 
-            console.log(
+            console.debug(
                 `[server-link-language] commit: ${diff.additions.length} adds, ` +
                 `${diff.removals.length} removes (keyRingStatus=${keyRingStatus})`,
             );

@@ -24,12 +24,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 mod ai_sessions;
+mod commit_batches;
 mod endpoints;
 pub(crate) mod grants;
 mod identity;
 mod model_migration;
 mod rekey;
 mod tasks;
+pub use commit_batches::split_off_commit_batch;
 pub use endpoints::InvalidEndpoint;
 pub use grants::{GrantKeyRow, GrantRow};
 #[cfg(test)]
@@ -4439,7 +4441,7 @@ mod tests {
     use fake::{Fake, Faker};
     use uuid::Uuid;
 
-    fn construct_dummy_link_expression(status: LinkStatus) -> LinkExpression {
+    pub(super) fn construct_dummy_link_expression(status: LinkStatus) -> LinkExpression {
         LinkExpression {
             data: Link {
                 source: Faker.fake::<String>(),

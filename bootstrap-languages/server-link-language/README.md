@@ -20,7 +20,7 @@ for the skeleton this project extends.
 ## Prerequisites
 
 - **[Deno](https://deno.land/)** (v1.32+) — the executor runtime and the build script
-- **[Node.js](https://nodejs.org/)** (v20+) + npm/pnpm — dev dependencies and tests
+- **[Node.js](https://nodejs.org/)** (v22.20+ on 22.x or v24.7+, for brotli in `CompressionStream`) + npm/pnpm — dev dependencies and tests
 - **`@coasys/ad4m-ldk`** cloned at a sibling path (`../ad4m/ad4m-ldk/js/`), or set `AD4M_LDK_ENTRY` to the compiled `lib/index.js`
 
 ## Quick start
@@ -114,9 +114,9 @@ self-hosted HTTP+WebSocket server. One "room" = one AD4M neighbourhood.
 | Method & path | Purpose |
 |---|---|
 | `POST /rooms/:roomId/auth` | DID challenge-response. Step 1: `{did}` → `{challenge}`. Step 2: `{did, challenge, signature}` → `{token}`; the call that creates the room makes the caller its admin |
-| `POST /rooms/:roomId/commit` | Push a `{additions, removals}` diff of encrypted links (base64 `{ciphertext, nonce}`); the server refuses a plaintext link (400) in every room |
-| `GET /rooms/:roomId/sync?since=<sequence>&limit=100` | Pull up to 100 diffs newer than `sequence` → `{diffs[] (each with its sequence), revision, sequence, next}` |
-| `GET /rooms/:roomId/render?limit=500[&next=<cursor>]` | One page of the snapshot pinned at `upto` → `{links[], revision, sequence, upto, next}` |
+| `POST /rooms/:roomId/commit` | Push one sealed batch `{batch: {ciphertext, nonce, key_version}, added, removed}`, the link hashes in the clear → `{sequence, revision}`, or `{revision}` alone when the commit changed nothing |
+| `GET /rooms/:roomId/sync?since=<sequence>` | One page (about 1 MB) of the diffs newer than `sequence` → `{diffs[] (each with its sequence), revision, sequence, next}` |
+| `GET /rooms/:roomId/render[?next=<cursor>]` | One page (about 1 MB) of the snapshot pinned at `upto` → `{links[], batches[] ({sequence, batch, hashes}), revision, sequence, upto, next}` |
 | `GET /rooms/:roomId/peers` | Connected agent DIDs → `{peers: string[]}` |
 | `GET /rooms/:roomId/revision` | `{revision, sequence}` |
 | `GET /rooms/:roomId/acl` | `{admin, members: [{did}]}` |
@@ -130,7 +130,8 @@ self-hosted HTTP+WebSocket server. One "room" = one AD4M neighbourhood.
 
 Server → client: `diff`, `telepresence-signal`, `telepresence-broadcast`,
 `online-agents`, `peer-joined`, `peer-left`, `status-changed`,
-`keys-granted {versions}` (to the grantee's sockets after a stored grant: the
+`key-needed {did}` (a member signed in without every room key version: the
+language grants it the keys; not presence), `keys-granted {versions}` (to the grantee's sockets after a stored grant: the
 language refreshes its key ring and catches up), `auth-error`.
 Client → server: `telepresence-signal`, `telepresence-broadcast`,
 `set-online-status`.
@@ -163,7 +164,7 @@ executor's language sandbox runs a full `deno_runtime` worker (not a bare
 | `src/ws-client.ts` | WebSocket lifecycle: connect, typed message dispatch, send queue, exponential-backoff reconnect |
 | `src/sync.ts` | Commit (stored locally once the server accepted it, not echoed back) / catch-up sync / cold-start bootstrap; the single inbound path |
 | `src/telepresence.ts` | Online-agent roster + outbound signal/broadcast/status |
-| `src/encryption.ts` | Room keys sealed to DIDs (through the executor), key ring, AES-256-GCM link encryption |
+| `src/encryption.ts` | Room keys sealed to DIDs (through the executor), key ring, commit batches (brotli, then AES-256-GCM) |
 | `src/room-keys.ts` | Room admin's rotation and any member's grants of the versions it holds |
 | `index.ts` | Wires it all together behind `defineLanguage()` |
 
@@ -173,8 +174,9 @@ The AD4M executor **discards the return value of `perspectiveSyncSync()`**.
 The only way an inbound link becomes queryable is calling
 `emitPerspectiveDiff(diff)`. Every inbound link in this language — HTTP
 catch-up entries, WebSocket `"diff"` pushes and the startup `/render`
-snapshot alike — goes through one path in `src/sync.ts`: `openOrHold`, then
-`applyAndEmit`, the only place that calls it. `applyAndEmit` emits what
+snapshot alike — goes through one path in `src/sync.ts`: `openedOrHeld`, then
+`applyAndEmit`, the only place that calls it. It runs one item at a time in
+arrival order, since opening a batch is async. `applyAndEmit` emits what
 changed in the language's store (additions it did not hold, removals of
 links it held), so each link reaches the executor once, however many paths
 deliver it. See the module doc comment there before adding a second
@@ -184,15 +186,16 @@ inbound-diff path.
 
 A member can receive links encrypted with a room key version it does not
 hold yet: it joined before a member holding the key granted it. Such a link
-is **held** in the store (`held/<link_hash>`), never dropped, so the sequence
-cursor moves on safely. `retryHeld` opens every held link the key ring opens,
+is **held** in the store (`held/<link_hash>`, its batch under
+`held-batch/<sequence>`), never dropped, so the sequence cursor moves on
+safely. `retryHeld` opens every held batch the key ring opens,
 and runs whenever the key ring loads (init, a `keys-granted` push, a commit)
 and at the end of every catch-up; while links are held, each catch-up
 re-reads `/keys` first. A later operation on the same link replaces its held
-one, so a link added and then removed before the key arrived is never
-emitted. A link the key it names does not open (malformed ciphertext or
+one (this agent's own accepted commit too), so a link added and then removed before the key arrived is never
+emitted. A batch the key it names does not open (malformed ciphertext or
 payload) is logged and skipped, inbound or held: no key ever opens it, and it
-costs that one link, not the rest of its batch or the other held links.
+costs that one batch, not the rest of its catch-up page or the other held links.
 
 ### Sync strategy
 
@@ -202,7 +205,7 @@ costs that one link, not the rest of its batch or the other held links.
   room's current state as a paged `/render` snapshot pinned at `upto`, then
   tails `/sync?since=upto` (link-server README, "Paged snapshot, then
   tail"), far cheaper than replaying the room's entire diff history. Each
-  page (500 links) is applied and emitted as its own diff and the cursor is
+  page (about 1 MB, sized by the server) is applied and emitted as its own diff and the cursor is
   stored after it (`render/progress`), so a restart resumes at the next
   page. Nothing is removed after the last page: a fresh store held nothing
   the server does not have. Once per start, a store at the room's head that
@@ -223,7 +226,7 @@ costs that one link, not the rest of its batch or the other held links.
   `upto`.
 - The WebSocket pushes live diffs. On every (re)connect, `ws-client.ts`'s
   `onOpen` handler also triggers an HTTP catch-up (`GET /sync?since=<cursor>`,
-  100 diffs a page)
+  about 1 MB a page)
   as a belt-and-braces gap-fill for whatever happened while offline.
 - `sync.sync()` (called by the runtime on its own timer) always performs the
   same HTTP catch-up. This is deliberately unconditional rather than
@@ -249,19 +252,26 @@ summary:
   member, including members that never connected. Any member holding a
   version grants it to an ACL member lacking it (`src/room-keys.ts`); the
   server accepts a grant only of versions the granter holds.
-- **Link confidentiality.** `encryptLinkForWire` / `decryptLinkFromWire`
-  protect the whole link (`author`, `timestamp`, `proof`, `data`) with
-  AES-256-GCM (fresh nonce per link); the server sees only
-  `{data: {ciphertext, nonce}, link_hash, key_version}`, `link_hash` being a
-  SHA-256 of the canonical plaintext fields for OR-Set matching. **The
+- **Link confidentiality.** A commit is one batch: `sealBatch` brotli-compresses
+  the JSON `{additions, removals}` of whole links (`author`, `timestamp`,
+  `proof`, `data`) and seals it once with AES-256-GCM (fresh nonce per
+  batch); `openBatch` reverses it. Neither handles a batch whose JSON passes
+  `MAX_BATCH_BYTES` (10 MiB of diff JSON, before compression): `sealBatch` throws,
+  and `openBatch` stops decompressing there, so a small brotli bomb fails
+  instead of filling the memory. The server sees only
+  `{batch: {ciphertext, nonce, key_version}, added, removed}`, the hash lists
+  holding each link's `link_hash`, a SHA-256 of its canonical plaintext
+  fields, for OR-Set matching. The server's request limit (10 MiB by
+  default) counts this whole body, base64 ciphertext and hash lists included.
+  This language reads only batches, so it
+  serves rooms made with it. **The
   local store always holds decrypted links; only the wire representation is
   ciphertext.**
 - **No plaintext mode.** A link leaves only encrypted: without a room key it
   can open (none granted yet, a network error, a corrupt envelope) the agent
   is `pending` or `error` and `commit()` throws, so the executor keeps the
-  diff and retries; `toWireLink` throws without a key ring. Inbound, a
-  plaintext link is skipped: no member can commit one, so only a server could
-  have put it there.
+  diff and retries; `commit` throws without a key ring. Inbound, an entry
+  that is not a sealed batch is skipped with a log line.
 
 The `encryptedKey` wire framing (JSON `SealedBox`) is the executor's sealed
 box; `link-server` only checks its shape.
@@ -290,7 +300,7 @@ every room, before any key exists. The agent that creates the room (its
 admin: it is the first to sign in) mints key version 1 in its `init()`,
 before its first commit; the commit path rotates too, if `init()` could not,
 and reads the ACL again first only if the read at `init()` failed. Members receive keys from any member
-holding them (grants run on `peer-joined`, at init and after every sync); a
+holding them (grants run on `peer-joined` and `key-needed`, at init and after every sync); a
 member without a key commits nothing until it has one, re-checks `/keys` on
 every commit and on every sync while it holds links it cannot open, and a
 `keys-granted` push re-checks at once. There is no plaintext mode.
@@ -308,6 +318,9 @@ every commit and on every sync while it holds links it cannot open, and a
     }
 }
 ```
+
+A new bundle is a new template address. Existing neighbourhoods keep the
+bundle they were published with.
 
 ## License
 
