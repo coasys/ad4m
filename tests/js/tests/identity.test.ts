@@ -1347,6 +1347,12 @@ describe("Identity: a bot acts for its owner in the spaces of its grant, gives i
         const links = await bot.perspective.queryLinks(botSpace, { predicate: "test://note" } as any);
         expect(links.map((l: any) => l.data.target).sort()).to.deep.equal(["literal://string:note-1", "literal://string:note-2"]);
 
+        // An expression answers through a space that links to it, and no other way.
+        const linked = await bot.perspective.getLinkedExpression(botSpace, note(1).target);
+        expect(linked!.language.address).to.equal("literal");
+        expect(await refused(bot.perspective.getLinkedExpression(botSpace, note(9).target))).to.contain("No link");
+        expect(await refused(bot.expression.get(note(1).target))).to.contain("bot-grant");
+
         const third = await refused(bot.neighbourhood.joinFromUrl(spaces[2].url));
         expect(third).to.contain("bot-grant");
         // The owner's work outside any space is no bot's either.

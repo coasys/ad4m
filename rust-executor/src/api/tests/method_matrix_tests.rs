@@ -547,6 +547,7 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         "perspective.getSubjectData",
         || json!({ "subjectClass": "C", "expressionAddress": "e" }),
     ),
+    ("perspective.getLinkedExpression", || json!({ "url": "u" })),
     (
         "perspective.modelQuery",
         || json!({ "class_name": "C", "query_json": "{}" }),
@@ -1991,14 +1992,6 @@ const BOT_DID: &str = "did:key:matrix-bot";
 
 /// The methods on a bot's own agent and session, beside the `Guard::Open` ones.
 const BOT_OWN: [&str; 2] = ["agent.get", "agent.status"];
-/// The reads of public data that name no space.
-const BOT_READS: [&str; 4] = [
-    "expression.get",
-    "expression.getMany",
-    "expression.getRaw",
-    "expression.interactions",
-];
-
 fn register_bot(world: &World, state: &str, can: &[&str]) {
     crate::bots::remember(crate::db::BotRow {
         did: BOT_DID.to_string(),
@@ -2055,9 +2048,9 @@ fn bot_refusal(answer: &Result<(), WsRpcError>) -> bool {
 }
 
 /// A bot calls every method outside its grant and gets 403 `bot-grant`, whatever its token
-/// holds: every method but those on its own session, reading public expressions, and reading
-/// and writing the content of a perspective. Here each perspective method names a perspective
-/// outside the grant, so those answer `bot-grant` too.
+/// holds: every method but those on its own session, and reading and writing the content of a
+/// perspective. Here each perspective method names a perspective outside the grant, so those
+/// answer `bot-grant` too.
 #[tokio::test]
 async fn every_method_outside_a_bots_grant_answers_bot_grant() {
     let world = World::new().await;
@@ -2068,9 +2061,7 @@ async fn every_method_outside_a_bots_grant_answers_bot_grant() {
     let mut failures = Vec::new();
     let mut refused = 0;
     for (method, guard, answer) in &calls {
-        let inside = matches!(guard, Guard::Open)
-            || BOT_OWN.contains(&method.as_str())
-            || BOT_READS.contains(&method.as_str());
+        let inside = matches!(guard, Guard::Open) || BOT_OWN.contains(&method.as_str());
         if inside {
             if bot_refusal(answer) {
                 failures.push(format!("{method}: inside the grant, got {answer:?}"));
@@ -2107,6 +2098,7 @@ async fn a_bots_grant_pauses_narrows_and_revokes_every_method_in_its_space() {
         .collect();
     for method in [
         "perspective.addLink",
+        "perspective.getLinkedExpression",
         "perspective.queryLinks",
         "perspective.removeLink",
     ] {

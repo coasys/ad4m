@@ -212,6 +212,9 @@ fn params(method: &str, fx: &Fixture) -> Value {
         | "perspective.flowStates"
         | "perspective.subjectClassesOf" => json!({ "uuid": uuid }),
         "perspective.flowFired" => json!({ "uuid": uuid, "instances": ["test://leak"] }),
+        "perspective.getLinkedExpression" => {
+            json!({ "uuid": uuid, "url": "literal://string:leak" })
+        }
         "perspective.getSubjectData" => {
             json!({ "uuid": uuid, "subjectClass": "Leak", "expressionAddress": "test://leak" })
         }

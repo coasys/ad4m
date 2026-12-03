@@ -156,6 +156,7 @@ import type { PerspectiveGetSubjectDataParams } from "./PerspectiveGetSubjectDat
 import type { PerspectiveHandle } from "./PerspectiveHandle";
 import type { PerspectiveLinkDiff } from "./PerspectiveLinkDiff";
 import type { PerspectiveLinkMutationsParams } from "./PerspectiveLinkMutationsParams";
+import type { PerspectiveLinkedExpressionRequest } from "./PerspectiveLinkedExpressionRequest";
 import type { PerspectiveMintFlowReceiptParams } from "./PerspectiveMintFlowReceiptParams";
 import type { PerspectiveMintFlowReceiptResult } from "./PerspectiveMintFlowReceiptResult";
 import type { PerspectiveModelQueryParams } from "./PerspectiveModelQueryParams";
@@ -423,6 +424,7 @@ export interface RpcMethods {
   "perspective.flowStates": { params: PerspectiveFlowStatesParams; result: Array<FlowStateEntry> };
   "perspective.flowValidOutputs": { params: PerspectiveFlowValidOutputsParams; result: Array<ValidOutput> };
   "perspective.get": { params: PerspectiveUuidParams; result: PerspectiveHandle | null };
+  "perspective.getLinkedExpression": { params: PerspectiveLinkedExpressionRequest; result: ExpressionRendered | null };
   "perspective.getSubjectData": { params: PerspectiveGetSubjectDataParams; result: string };
   "perspective.interpretationOverlays": { params: PerspectiveUuidParams; result: Array<OverlayView> };
   "perspective.linkMutations": { params: PerspectiveLinkMutationsParams; result: PerspectiveLinkDiff };
@@ -598,6 +600,7 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "perspective.flowStates",
   "perspective.flowValidOutputs",
   "perspective.get",
+  "perspective.getLinkedExpression",
   "perspective.getSubjectData",
   "perspective.interpretationOverlays",
   "perspective.modelQuery",
