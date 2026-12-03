@@ -11,8 +11,9 @@
 //! (`flows::unlink`): its older links stay valid.
 //!
 //! The vault keeps the `revoke` before it is published (`request::publish_by_master`): no later
-//! use of the master key accepts a log without it. Where it can no longer land (refused for
-//! good, or another event took its seq), it is forgotten if the log already revokes all its
+//! use of the master key accepts a log without it. One the store refused (a `since` ahead of its
+//! clock) is not sent again, so the corrected `since` is what the log gets. Where it can no
+//! longer land (refused, or another event took its seq), it is forgotten if the log already revokes all its
 //! keys, and else revoking the keys it does not yet revoke replaces it
 //! (`request::master_log_ending`). A broken vault does not stop a revocation: it is published
 //! also when the vault cannot keep it or raise the mark.

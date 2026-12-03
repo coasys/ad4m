@@ -8,7 +8,7 @@ use ad4m_identity_core::{event_hash, signing_bytes, Event, KelChain, KeyId, Op, 
 use ad4m_ldk::identity::{RequestBody, SignedHead, SignedRequest};
 use serde::Serialize;
 
-use crate::executor::{ExecutorRpc, ViaExecutor};
+use crate::executor::{ExecutorRpc, RpcError, ViaExecutor};
 use crate::vault::{MasterSigner, Vault, VaultError};
 use crate::{fold, ClientError, Random};
 
@@ -143,9 +143,10 @@ pub(crate) async fn master_log_of<R: ExecutorRpc>(
 /// not hold what the vault does answer is refused on every path ([`check_used`]).
 ///
 /// A log that ends under the kept event's seq ([`Vault::pending_publish`]) gets that event
-/// published again and is read again: the way on after a publish that really failed. The kept
-/// event cannot land when the executor refuses that publish for good, or when the log holds
-/// another event at its seq (a device's self-`unlink`, or another holder of the master key, was
+/// published again and is read again: the way on after a publish that really failed. One whose
+/// publish was refused as an event ([`publish_marking_refusal`]) is not sent again. The kept event cannot
+/// land when it was refused so, when the executor refuses that publish for good, or when the log
+/// holds another event at its seq (a device's self-`unlink`, or another holder of the master key, was
 /// first). Then a kept event with no key left to end ([`still_to_end`]) is forgotten: its work
 /// is done, and a kept `add` ends no key, so a log without it holds no key that a log with it
 /// revoked. A kept event is forgotten only after the log passed [`check_used`] and the mark was
@@ -166,12 +167,15 @@ pub(crate) async fn master_log_ending<R: ExecutorRpc>(
     let mut done = None;
     if let Some(kept) = unless_narrowing(vault.pending_publish(chain.id()), narrows)? {
         let mut refused = false;
-        if chain.head().seq < kept.seq {
-            let sent = executor.publish(std::slice::from_ref(&kept)).await;
-            refused = matches!(&sent, Err(e) if (400..500).contains(&e.code) && e.code != 429);
-            (events, chain) = log_of(executor, did).await?;
-        }
         let place = place_of(&kept)?;
+        if chain.head().seq < kept.seq {
+            refused = unless_narrowing(vault.publish_refused(chain.id(), &place), narrows)?;
+            if !refused {
+                let sent = publish_marking_refusal(executor, vault, &kept, &place).await;
+                refused = matches!(&sent, Err(e) if (400..500).contains(&e.code) && e.code != 429);
+                (events, chain) = log_of(executor, did).await?;
+            }
+        }
         let taken = chain
             .hash_at(place.seq)
             .is_some_and(|hash| *hash != place.hash);
@@ -205,6 +209,24 @@ pub(crate) async fn master_log_ending<R: ExecutorRpc>(
     Ok((events, chain))
 }
 
+/// Sends `event`, kept at `place`, to the executor. A 400 refuses the event itself, so the vault
+/// marks it ([`Vault::mark_publish_refused`]) and no flow sends it again: what was refused once
+/// (a `since` ahead of the store's clock) may pass later and take the seq from what the person
+/// signed instead. It stays kept, since an executor's refusal does not prove the event never
+/// landed. A vault that cannot mark it leaves it to be sent again.
+async fn publish_marking_refusal<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    event: &Event,
+    place: &Head,
+) -> Result<SignedHead, RpcError> {
+    let sent = executor.publish(std::slice::from_ref(event)).await;
+    if matches!(&sent, Err(e) if e.code == 400) {
+        let _ = vault.mark_publish_refused(&event.scid, place);
+    }
+    sent
+}
+
 /// Publishes `event`, which the master key signed: kept in the vault first
 /// ([`Vault::keep_publish`]), so the mark stands whatever the executor answers. Once the
 /// executor takes it, the head mark holds it instead. A `revoke` or `unlink` is published also
@@ -217,7 +239,7 @@ pub(crate) async fn publish_by_master<R: ExecutorRpc>(
     let place = place_of(event)?;
     let narrows = matches!(event.op, Op::Revoke { .. } | Op::Unlink { .. });
     unless_narrowing(vault.keep_publish(event), narrows)?;
-    let head = executor.publish(std::slice::from_ref(event)).await?;
+    let head = publish_marking_refusal(executor, vault, event, &place).await?;
     // The event is published: a vault that fails now keeps it, which holds the mark as well.
     if vault.mark_head_used(&event.scid, &place).is_ok() {
         // Names this event: another flow may have kept a newer one while the answer was out.
