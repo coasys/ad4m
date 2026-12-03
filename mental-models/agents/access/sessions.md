@@ -1,6 +1,6 @@
 # Sessions
 
-A **session** (`Session`) is one connection's identity. `Session::open(token, admin_credential, reach)` turns the connection's token into a **principal** (`Operator`, `Agent(AgentContext)` or `Anonymous`) with its capabilities; no other code turns a token into a principal. `Session::in_process` is a session without a token, which the executor opens for its own work as one agent. `Session::check()` runs again on every request and every delivered event, so a revoked or expired token ends an open connection. Handlers read identity only from the session (`acts_as()`, `managed_did()`, `is_operator()`) and never decode the token again.
+A **session** (`Session`) is one connection's identity. `Session::open(token, admin_credential, reach)` turns the connection's token into a **principal** (`Operator`, `Agent(AgentContext)` or `Anonymous`) with its capabilities; no other code turns a token into a principal. `Session::in_process` is a session without a token, which the executor opens for its own work as one agent. `Session::check()` runs again on every request and every delivered event, so a revoked or expired grant ends an open connection. Handlers read identity only from the session (`acts_as()`, `managed_did()`, `is_operator()`) and never decode the token again.
 
 **Why:** Identity is decided once per connection. A token that opens no session is refused at the door, so a token that stops working cannot fall back to the main agent. Three principals (operator, agent, anonymous) cover every caller.
 
@@ -15,7 +15,8 @@ A **session** (`Session`) is one connection's identity. `Session::open(token, ad
 3. Wallet locked → `AuthError::Locked`.
 4. JWT does not decode or is past `exp` → `Invalid` / `Expired`.
 5. `grant_for`: no active, unexpired grant for the token's `nonce` ([App grants](app-grants.md)), or a `sub` that does not name the grant's agent → `AuthError::Revoked`. A signed token that no grant records opens nothing.
-6. The grant's agent: a managed agent by its DID (its wallet key must load, else `AuthError::NoIdentity`), or `AgentContext::Main`. The capabilities are the grant's.
+6. An operator-role grant (from a [key login](../identity/key-login.md)) → `Operator`, `ALL_CAPABILITY`.
+7. Any other grant gives its agent: a managed agent by its DID (its wallet key must load, else `AuthError::NoIdentity`), or `AgentContext::Main`. The capabilities are the grant's.
 
 Refusal at the door, by transport:
 
@@ -32,17 +33,17 @@ On the RPC WebSocket, the inline control messages `events.watch`, `events.unwatc
 |---|---|
 | `principal` | operator, agent or anonymous |
 | `caps` | the grant's capabilities; every capability for the operator |
-| `grant` | the `LiveGrant` the token acts within; `None` for the operator and anonymous callers |
+| `grant` | the `LiveGrant` the token acts within; `None` for anonymous callers and for an operator without a JWT |
 | `did` | set at open for a managed agent; unset for the main agent |
 | `main_did` | the main agent's DID as last read, with the main key's generation; read again after `identity.rekey` changes the DID |
 | `reach` | who can connect to the listener the session arrived on (loopback or network); an in-process session reads as network |
-| `operator_source` | how the operator proved it: `Credential` or `Loopback`; `None` for other callers |
+| `operator_source` | how the operator proved it: `Credential`, `Loopback` or `Key`; `None` for other callers |
 
-`is_operator_on_this_machine()` (the operator on a loopback listener) is the one test of a `.local_only()` method ([Access checks](checks.md)).
+`is_operator_on_this_machine()` (the operator on a loopback listener, not from a key login) is the one test of a `.local_only()` method ([Access checks](checks.md)).
 
-The request context (`RequestContext`) wraps one `Arc<Session>`, a per-request cancel token and the RPC connection id. It carries no token. Interpretation hands the caller's `Session` to its in-process MCP client, or an in-process session for a pass without a caller.
+The request context (`RequestContext`) wraps one `Arc<Session>`, a per-request cancel token, the RPC connection id and the caller's address. It carries no token. Interpretation hands the caller's `Session` to its in-process MCP client, or an in-process session for a pass without a caller.
 
-Revocation: `Session::check()` asks the session's grant (`LiveGrant::holds`: not revoked or removed, not expired) on every request and event; it takes no lock and needs no wallet. Revoking or removing the grant also cancels its `ended` token. Each socket of the session watches `Session::ended()` and `Session::over()` (which also completes at expiry) and then closes at once with 1008, also when idle.
+Revocation: `Session::check()` asks the session's grant (`LiveGrant::holds`: not revoked or removed, not expired) on every request and event; it takes no lock and needs no wallet. Revoking or removing the grant also cancels its `ended` token. Each socket of the session watches `Session::ended()` and `Session::over()` (which also completes at the grant's expiry; a renewal moves it) and then closes at once with 1008, also when idle.
 
 The MCP server opens one `Session` per MCP session with `Session::open`, and checks it again on every tool call ([MCP server](../interfaces/mcp-server.md)).
 
