@@ -38,7 +38,7 @@ function hashToHex(hash: any): string | null {
 }
 
 let myDid: string = "";
-let linkCallback: ((diff: any) => void) | null = null;
+let linkCallback: ((diff: any) => void | Promise<void>) | null = null;
 let syncStateChangeCallback: ((state: string) => void) | null = null;
 const telepresenceSignalCallbacks: ((signal: any, recipientDid?: string) => void)[] = [];
 let myRevision: string | null = null;
@@ -172,12 +172,7 @@ async function gossip(): Promise<void> {
             const pullHash = revisionMap.get(hex) || hex;
             try {
                 const result: any = await holochainCall(dnaRole, zomeName, "pull", { hash: pullHash, is_scribe: isScribe });
-                if (result?.current_revision) {
-                    myRevision = hashToHex(result.current_revision);
-                }
-                if (result?.diff && linkCallback) {
-                    linkCallback(result.diff);
-                }
+                await storeAndConfirm(result);
             } catch (e) {
                 console.error("[p-diff-sync] pull error:", e);
             }
@@ -190,6 +185,29 @@ async function gossip(): Promise<void> {
     } finally {
         release();
     }
+}
+
+/**
+ * Hands a pull's links to the executor, and only once it has stored them moves
+ * the DNA's revision (`confirm_revision`). The DNA does not move the revision
+ * in `pull`: if the executor drops or fails the diff, this throws before the
+ * confirm, and the next gossip pulls the same links again.
+ */
+async function storeAndConfirm(result: any): Promise<void> {
+    if (!result?.current_revision) return;
+    const revision = hashToHex(result.current_revision);
+    const diff = result.diff;
+    const hasLinks = diff && ((diff.additions?.length ?? 0) > 0 || (diff.removals?.length ?? 0) > 0);
+    if (hasLinks) {
+        if (!linkCallback) return;
+        await linkCallback(diff);
+    }
+    if (revision === hashToHex(result.base_revision)) return;
+    const moved: any = await holochainCall(dnaRole, zomeName, "confirm_revision", {
+        base: result.base_revision ?? null,
+        revision: result.current_revision,
+    });
+    if (moved) myRevision = revision;
 }
 
 function gossipSummary(peersList: string[], isScribe: boolean, revisions: Set<string>): string {
@@ -416,7 +434,7 @@ export const {
 // read directly by the runtime.
 // =============================================================================
 
-export function linkSyncAddCallback(callback: (diff: PerspectiveDiff) => void): number {
+export function linkSyncAddCallback(callback: (diff: PerspectiveDiff) => void | Promise<void>): number {
     linkCallback = callback;
     return 1;
 }

@@ -56,6 +56,21 @@ fn perspective_diff_received(
     Ok(())
 }
 
+/// Like `perspective_diff_received`, but resolves once the diff is stored, and
+/// rejects if it was not. A link language that moves its own revision past a
+/// diff awaits this first.
+#[op2(async(lazy))]
+async fn perspective_diff_applied(
+    #[serde] diff: PerspectiveDiff,
+    #[string] language_address: String,
+) -> Result<(), AnyhowWrapperError> {
+    let own = own_language(&language_address)?;
+    crate::perspectives::apply_perspective_diff_from_link_language(diff, own)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(())
+}
+
 #[op2]
 fn sync_state_changed(
     #[serde] state: PerspectiveState,
@@ -249,6 +264,7 @@ deno_core::extension!(
     language_service,
     ops = [
         perspective_diff_received,
+        perspective_diff_applied,
         sync_state_changed,
         telepresence_signal_received,
         register_holochain_signal_handler,

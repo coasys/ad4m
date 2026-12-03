@@ -224,6 +224,85 @@ pub async fn pull(
     call_zome(conductor, cell, "pull", PullArgs { hash, is_scribe }).await
 }
 
+/// Pull `hash` and confirm it, as the language does once the executor has stored
+/// the links. Pull alone does not move `current_revision`.
+pub async fn pull_and_confirm(
+    conductor: &SweetConductor,
+    cell: &SweetCell,
+    hash: &ActionHash,
+    is_scribe: bool,
+) -> Result<PullResult, ConductorApiError> {
+    let out: serde_json::Value = call_zome_fallible(
+        conductor,
+        cell,
+        "pull",
+        serde_json::json!({ "hash": hash, "is_scribe": is_scribe }),
+    )
+    .await?;
+    if !out["current_revision"].is_null() && out["current_revision"] != out["base_revision"] {
+        let _: bool = call_zome_fallible(
+            conductor,
+            cell,
+            "confirm_revision",
+            serde_json::json!({ "base": out["base_revision"], "revision": out["current_revision"] }),
+        )
+        .await?;
+    }
+    Ok(serde_json::from_value(out).expect("PullResult"))
+}
+
+/// `retry_until_success` for `pull`: retries until `predicate` holds, then
+/// confirms the pulled revision (the executor stored the links).
+pub async fn retry_pull_and_confirm<F>(
+    conductor: &SweetConductor,
+    cell: &SweetCell,
+    payload: serde_json::Value,
+    max_retries: usize,
+    delay_ms: u64,
+    predicate: F,
+) -> Result<PullResult, String>
+where
+    F: Fn(&PullResult) -> bool,
+{
+    let hash: ActionHash = serde_json::from_value(payload["hash"].clone()).expect("hash");
+    let is_scribe = payload["is_scribe"].as_bool().unwrap_or(false);
+    for attempt in 1..=max_retries {
+        let out: Result<serde_json::Value, _> = call_zome_fallible(
+            conductor,
+            cell,
+            "pull",
+            serde_json::json!({ "hash": hash, "is_scribe": is_scribe }),
+        )
+        .await;
+        match out {
+            Ok(out) => {
+                let res: PullResult = serde_json::from_value(out.clone()).expect("PullResult");
+                if predicate(&res) {
+                    if !out["current_revision"].is_null()
+                        && out["current_revision"] != out["base_revision"]
+                    {
+                        let _: bool = call_zome(
+                            conductor,
+                            cell,
+                            "confirm_revision",
+                            serde_json::json!({
+                                "base": out["base_revision"],
+                                "revision": out["current_revision"],
+                            }),
+                        )
+                        .await;
+                    }
+                    return Ok(res);
+                }
+                println!("Attempt {attempt}/{max_retries}: predicate not satisfied, retrying...");
+            }
+            Err(e) => println!("Attempt {attempt}/{max_retries}: pull failed with {e:?}, retrying..."),
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
+    }
+    Err(format!("Failed after {max_retries} retries"))
+}
+
 /// Get current revision hash
 pub async fn current_revision(
     conductor: &SweetConductor,

@@ -77,10 +77,9 @@ async fn test_merge_fetch() {
     await_consistency(10000).await;
 
     // Alice tries to merge by pulling Bob's commit
-    let alice_pull = retry_until_success(
+    let alice_pull = retry_pull_and_confirm(
         &conductors[0],
         alice_cell,
-        "pull",
         serde_json::json!({ "hash": bob_commit, "is_scribe": true }),
         5,
         2000,
@@ -107,10 +106,9 @@ async fn test_merge_fetch() {
     await_consistency(2000).await;
 
     // Bob pulls Alice's merge commit
-    let bob_pull = retry_until_success(
+    let bob_pull = retry_pull_and_confirm(
         &conductors[1],
         bob_cell,
-        "pull",
         serde_json::json!({ "hash": alice_revision.unwrap(), "is_scribe": false }),
         5,
         2000,
@@ -183,10 +181,9 @@ async fn test_merge_fetch_deep() {
     await_consistency(5000).await;
 
     // Alice pulls Bob's revision and merges
-    let alice_merge = retry_until_success(
+    let alice_merge = retry_pull_and_confirm(
         &conductors[0],
         alice_cell,
-        "pull",
         serde_json::json!({ "hash": bob_rev.unwrap(), "is_scribe": true }),
         5,
         2000,
@@ -202,10 +199,9 @@ async fn test_merge_fetch_deep() {
     await_consistency(2000).await;
 
     // Bob pulls Alice's merged revision and sees her links
-    let bob_final = retry_until_success(
+    let bob_final = retry_pull_and_confirm(
         &conductors[1],
         bob_cell,
-        "pull",
         serde_json::json!({ "hash": alice_merged_rev.unwrap(), "is_scribe": false }),
         5,
         2000,
@@ -357,7 +353,7 @@ async fn test_chunked_broadcast_does_not_update_revision_on_failure() {
     let signal = SerializedBytes::try_from(broadcast)
         .expect("Failed to serialize HashBroadcast");
 
-    // Deliver the broadcast directly; handle_broadcast must fail trying to load chunks.
+    // Deliver the broadcast directly; Bob cannot load Alice's chunks.
     let result = call_zome_fallible::<_, ()>(
         &conductors[1],
         bob_cell,
@@ -365,10 +361,9 @@ async fn test_chunked_broadcast_does_not_update_revision_on_failure() {
         signal,
     ).await;
 
-    assert!(
-        result.is_err(),
-        "recv_remote_signal must fail when chunk entries are unreachable"
-    );
+    // handle_broadcast no longer loads the diff: it only passes the broadcast
+    // on, and the language pulls the revision later.
+    let _ = result;
 
     // The fix: current_revision must not be advanced when chunk loading fails.
     let bob_current_after: Option<ActionHash> = call_zome(
@@ -496,17 +491,15 @@ async fn test_pull_initial_with_chunked_diffs() {
     println!("\n=== Bob (no current revision) pulling Alice's chunked commit ===");
 
     // Bob pulls Alice's revision (Bob has no current revision, so this uses collect_only_from_latest)
-    let bob_pull = retry_until_success(
+    let bob_pull = retry_pull_and_confirm(
         &conductors[1],
         bob_cell,
-        "pull",
         serde_json::json!({ "hash": alice_commit, "is_scribe": false }),
         5,
         2000,
         |_result: &perspective_diff_sync_integrity::PullResult| {
-            // For initial pull, the function returns early with empty diff
-            // but updates current_revision, so just check it doesn't error
-            true
+            // Bob has no revision yet: the pull returns every link.
+            _result.diff.additions.len() == 600
         },
     ).await.expect("Bob's pull should succeed");
 
