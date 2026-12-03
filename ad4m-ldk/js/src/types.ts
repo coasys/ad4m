@@ -420,19 +420,22 @@ export interface SealedRecord {
     sig: string;
 }
 
-/** A master key over `{scid, recoveryKey, keyId}` (`coasys:recovery-key`). */
+/** A master key over `{scid, recoveryKey, keyId, n}` (`coasys:recovery-key`). */
 export interface RecoveryAttestation {
     /** The master key's id ("m0"). */
     keyId: string;
+    /** The master's counter for its attestations; a reader refuses a lower one than it has seen. */
+    n: number;
     sig: string;
 }
 
 /**
  * The store's word that it accepted a record write: its head key (`store`, a did:key) over
- * `{scid, version, envelope, seq, time, store}` (`coasys:record-receipt`). `envelope` is the hash
- * of the signed envelope, `seq` the log's head the write was checked against, `time` the store's
- * clock then; a reader checks the record's writer at `seq`, so a record outlives its writer's
- * revocation unless the revoke's `since` is at or before `time`.
+ * `{scid, version, envelope, seq, kelHash, time, store}` (`coasys:record-receipt`). `envelope` is
+ * the hash of the signed envelope, `seq` and `kelHash` the log's head the write was checked
+ * against, `time` the store's clock then; a reader checks that its log holds `kelHash` at `seq`
+ * and the record's writer there, so a record outlives its writer's revocation unless the revoke's
+ * `since` is at or before `time`.
  */
 export interface RecordReceipt {
     scid: string;
@@ -440,6 +443,8 @@ export interface RecordReceipt {
     /** sha2-256 multihash of the signed envelope, base58btc. */
     envelope: string;
     seq: number;
+    /** sha2-256 multihash of the log's event at `seq`, base58btc. */
+    kelHash: string;
     /** When the store accepted the write, in seconds since the Unix epoch. */
     time: number;
     /** did:key of the store. */

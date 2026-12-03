@@ -190,7 +190,7 @@ independently exported. A Language exports whichever subset it supports:
 |---|---|---|
 | `perspective-commit` | Write diffs into the shared state | `perspectiveCommit(diff)` |
 | `perspective-query` | Answer reads without requiring a full local replica | `perspectiveQueryRun(request)`, `perspectiveQuerySupportedKinds()` |
-| `perspective-sync` | Bidirectional full-replica CRDT convergence | `perspectiveSyncSync()`, `perspectiveSyncRender()`, `perspectiveSyncCurrentRevision()` |
+| `perspective-sync` | Bidirectional full-replica CRDT convergence | `perspectiveSyncSync()`, `perspectiveSyncRender()`, `perspectiveSyncCurrentRevision()`; optional `perspectiveSyncMissing(links)` |
 
 And one peer-fabric interface the first and third usually pair with:
 
@@ -283,6 +283,13 @@ queries are first-class; Prolog is supported for back-compat.
 | `perspectiveSyncSync()` | — | `Promise<PerspectiveDiff>` |
 | `perspectiveSyncRender()` | — | `Promise<Perspective>` |
 | `perspectiveSyncCurrentRevision()` | — | `Promise<string \| null>` |
+| `perspectiveSyncMissing(links)` (optional) | `LinkExpression[]` | `Promise<LinkExpression[] \| null>` |
+
+`perspectiveSyncMissing` returns the links of `links` the shared state
+lacks, or null when the Language cannot say yet. The runtime's fallback
+sync asks it in batches of 500 links instead of comparing with
+`perspectiveSyncRender()`, and uses `render()` only for a Language
+without it.
 
 The runtime calls `perspectiveSyncSync` on a timer; the Language
 fetches new diffs from its underlying transport (Holochain or
@@ -440,13 +447,14 @@ path makes these calls.
 
 An `InboxAddress` is `{pre}` (a device's pre-join address, before it joins) or `{scid, keyId}`.
 A write may carry `ttl`, seconds the message lives (the store cuts a longer one to its limit).
-A pre-join write carries `bind` `{scid, offerId, sign}` (never the device string's `r`, which
-only enters the seal); a pre-join read authenticates with a `PreInboxAuth` (no `r` either), which names the store it is for (`store`, as a `SignedRequest` does) and
+A pre-join write carries `bind` `{scid, offerId, sign}`, never the device string's `r`. The
+device string's `r` enters the pre-join address, the pre-join seal and the match code, and a
+device never sends it to a store or host; a pre-join read authenticates with a `PreInboxAuth` (no `r` either), which names the store it is for (`store`, as a `SignedRequest` does) and
 travels in the `X-Coasys-Inbox` header (base64url of its JCS), and a
 joined read with the device key's `SignedRequest`. The language opens nothing: messages and
 records are sealed (`docs-src/identity/did-scid-coasys-1.md`, section 17), and it passes
 `sealed`, `wrapped` and `ciphertext` through as they are. A record read and a record write
-carry the store's `RecordReceipt` (`{scid, version, envelope, seq, time, store, sig}`, section 17),
+carry the store's `RecordReceipt` (`{scid, version, envelope, seq, kelHash, time, store, sig}`, section 17),
 which the language passes through unchecked; the reader checks it.
 
 Every call goes to the language's own store. A did:scid `src` hint (a DID URL's `?src=`,

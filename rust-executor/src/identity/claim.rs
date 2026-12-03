@@ -12,7 +12,8 @@
 //! and the `link-ticket` event) until the person at this computer accepts it
 //! (`identity.acceptJoin`, local only). While held, `join_status` binds nothing and answers
 //! `awaiting-accept`, even once the offer is spent: whoever sees the device string and delivers
-//! a ticket first does not take the desktop. Once accepted, the identity the main agent joins
+//! a ticket first does not take the desktop. Accepting one ends the pre-join read and cancels
+//! the other held claims it made. Once accepted, the identity the main agent joins
 //! (`join_status` binds it once the holder's add lists the key) becomes the operator
 //! (`OperatorSetBy::FirstRun`). Until then the desktop may claim again, for any identity.
 //! A claim that sets no operator record needs no accept. Any claim not yet bound may be
@@ -290,7 +291,9 @@ impl ClaimService<'_> {
     /// the next `join_status` that reads `spent` binds the main agent and records the operator.
     /// Before or after the offer is spent; again once accepted is a no-op. `not-found` for no
     /// claim of the main agent, or one that needs no accept; `cancelled` once cancelled.
-    pub fn accept_join(
+    /// Accepting ends the pre-join read and cancels the other held claims it made
+    /// (`IdentityService::end_reads_for_accept`).
+    pub async fn accept_join(
         &self,
         agent: &AgentContext,
         offer_id: &str,
@@ -318,6 +321,7 @@ impl ClaimService<'_> {
             ));
         }
         log::info!("identity: the claim of offer {offer_id} is accepted; the main agent joins once the holder confirms");
+        self.identity.end_reads_for_accept(offer_id).await?;
         Ok(JoinAccepted { accepted: true })
     }
 

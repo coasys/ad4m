@@ -749,6 +749,11 @@ request: a host refuses a read signed for another store (`403 store`), so a read
 replayed to a second host. A host checks the store, the method, the path (without the query),
 `expires` (at most 5 minutes ahead) and that the nonce is new.
 
+**Spent nonces.** A signed store request or pre-join read whose checks pass, the nonce's included,
+spends its nonce, whatever the host then answers: a write refused for room, rate or version, an
+acknowledgement of a message that is not there (`404`). The refused request changes nothing else,
+and a host refuses the same nonce for 10 minutes (`403 signer`), so a client signs again to retry.
+
 **Inbox reads.** A host answers a read with messages in a rising `seq` order after the
 `after` cursor (query, not signed), within a 4 MiB serialized page and with at least one
 message. The reader acknowledges what it handled and continues from the last `seq` until a page
@@ -792,16 +797,17 @@ one whose canonical JSON exceeds the 64 KiB event limit: a record with many devi
 too large to seal (`too-large`).
 
 When a host keeps a write it signs a receipt with its store key, the key that signs its heads:
-`RecordReceipt { scid, version, envelope, seq, time, store, sig }`, where `envelope` is the hash
+`RecordReceipt { scid, version, envelope, seq, kelHash, time, store, sig }`, where `envelope` is the hash
 (section 4) of `JCS({scid, version, wrapped, keyHash, recoveryKey, recoveryAttestation, nonce,
 ciphertext, signer, sig})` (the signed envelope with its signature), `seq` is the log's head
-the host checked the write against, `time` is the host's clock when it accepted the write (unix
+the host checked the write against, `kelHash` is the hash of the log's event at `seq`, `time` is the host's clock when it accepted the write (unix
 seconds), `store` is the `did:key` of the store key, and `sig` (base58btc multibase) is that key
-over `signing_bytes("coasys:record-receipt", {scid, version, envelope, seq, time, store})`. The host keeps the receipt beside the record, answers a write with
+over `signing_bytes("coasys:record-receipt", {scid, version, envelope, seq, kelHash, time, store})`. The host keeps the receipt beside the record, answers a write with
 `{version, receipt}` and a read with `{record, receipt}`. A reader checks, before it uses any
 field, that the receipt names this identity, the record's version and this envelope, that a
-store key it trusts for heads signed it, and that its log has reached `seq` (else it reads
-the log first); then that the envelope's `signer` was a device key without the bot mark or the
+store key it trusts for heads signed it, that its log has reached `seq` (else it reads
+the log first) and that its log's event at `seq` has the hash `kelHash` (else the store admitted
+the write on another branch of the log, and the reader refuses it); then that the envelope's `signer` was a device key without the bot mark or the
 master key valid at `seq`, and signed it, and that no `revoke` of a writing device key names a
 `since` (K17, in ms) with `floor(since / 1000) <= time`: from `since` on the person does not
 trust the key, so what the host accepted from it then does not count. A `revoke` that omits
@@ -811,13 +817,19 @@ revoked at or before `seq` does not count. A new write is always checked at the 
 revoked key cannot write again by naming an old seq: the host names the seq. The receipt is a
 statement by the store about when it admitted a record that is not in the log, so it extends
 the trust a reader already gives the store for heads: a dishonest trusted store could sign an
-older `seq` and `time` for a fresh envelope signed by a key revoked since. It carries a `seq` and no head
-hash, so a reader relies on its own fork policy for the log at `seq`, and it does not replace
-the reader's high-water version for the record.
+older `seq` and `time` for a fresh envelope signed by a key revoked since. A reader limits this
+with the highest receipt `seq` it has accepted for the record: when the `signer` is not a writer
+at the reader's head (revoked, unlinked, replaced, or a rotated master) and the receipt's `seq`
+is below that mark, the reader refuses the record. A reader with no mark, or with a mark at or
+below the signed `seq`, cannot tell such a receipt from a true one.
 
 The recovery key needs the master's authority, since a device key can sign an envelope:
-`recoveryAttestation = {keyId, sig}` is present exactly when `recoveryKey` is, and `sig` is master
-key `keyId` over `signing_bytes("coasys:recovery-key", {scid, recoveryKey, keyId})`. A recovery
+`recoveryAttestation = {keyId, n, sig}` is present exactly when `recoveryKey` is, and `sig` is master
+key `keyId` over `signing_bytes("coasys:recovery-key", {scid, recoveryKey, keyId, n})`. `n` is the
+master's counter: each new attestation by one master takes a higher `n` than the last (the first
+is 1). A reader keeps the highest `n` it has accepted per identity and master, and refuses a record
+whose attestation by that master has a lower one, so a host cannot put an earlier recovery key of
+the same master back. A copy of an attestation keeps its `n`. A recovery
 key counts only while `keyId` is the log's current master and the signature verifies. A host
 refuses a write whose attestation does not (`400 attestation`). A device-signed write copies the
 stored record's counting recovery key and attestation unchanged, or carries none when it has
@@ -838,9 +850,12 @@ counts. `version` rises by one with each write (a host refuses any
 other than the stored version plus one; with no record stored the version is 0, so the first write
 is version 1; a write of the envelope the host already holds, a retry after a lost response, is
 answered `200` with the stored receipt); a reader refuses a version lower than one it has read. A host can serve back an
-older version with its valid receipt, so that high-water mark is the reader's own state: the
-client keeps the highest version it has read per identity and passes it to every open
-(`open_record`'s `min_version`), which refuses a lower one; the core functions keep none.
+older version with its valid receipt, so the high-water marks are the reader's own state: per
+identity the client keeps the highest version it has read and passes it to every open
+(`decrypt_record`'s `min_version`), which refuses a lower one. `open_record` takes a `Seen`: the
+highest version and receipt `seq` the reader has accepted and the highest attestation `n` per
+master; it refuses what falls below them and raises them only when the record opens. The core
+functions store none.
 
 When the newest version's writer is refused (a `since` at or before its receipt's `time`), no
 reader uses it. A writer still writes the version after it: the host keeps only the newest
@@ -882,7 +897,8 @@ the refill rate.
 reads its joined inbox when it starts, when its wallet unlocks, when its key joins an
 identity, and every 15 minutes, one read at a time. It reads a pre-join inbox only while a
 device string it showed is valid (until `exp`, five minutes), at most once a second; showing
-a new string ends the read of the last one.
+a new string, `identity.endPrepared`, `identity.acceptJoin` or a claim that needs no accept
+ends the read. A claim held for accept (below) does not end it.
 
 - A master key is the only body a joined inbox carries. An executor started without the
   custody channel (a server, a host) keeps no master key: it deletes each message of its
@@ -934,7 +950,11 @@ a new string ends the read of the last one.
   `{accepted: true}`, before or after the holder confirms; the next `joinStatus` that reads
   `spent` binds the main agent and records `FirstRun`. A claim that sets no operator record
   (the record already names the identity) has `needsAccept: false` and binds on `spent`
-  without accept. `identity.cancelJoin {offerId}` → `{cancelled: true}` cancels any claim:
+  without accept. So that a ticket from someone else who saw the device string does not stop
+  the person's own, the read goes on after a held claim, with at most 3 of its claims held at
+  once: each is announced with its own match code, and further tickets wait at the host until
+  a held claim is cancelled or its offer ends unspent. `acceptJoin` ends the read and cancels
+  every other held claim the executor's reads made. `identity.cancelJoin {offerId}` → `{cancelled: true}` cancels any claim:
   it never binds, even if the holder confirms later, `joinStatus` answers `cancelled`, and a
   later accept is refused (409 `cancelled`). Both calls are the operator's on this machine
   (Operator, local only: an app, a network listener and a device-key login get 403), the

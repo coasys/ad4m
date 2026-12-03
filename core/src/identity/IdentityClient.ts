@@ -157,7 +157,8 @@ export class IdentityClient {
      * Accepts a claim with `needsAccept` (a desktop's first link, which makes the identity
      * this executor's operator): the next `joinStatus` that reads `spent` joins. Before or
      * after the holder confirms; again is a no-op. 404 when no claim on `offerId` awaits
-     * accept, 409 `cancelled` once cancelled. The operator on this machine only.
+     * accept, 409 `cancelled` once cancelled. Accepting ends the device string's read and
+     * cancels the other claims it holds for accept. The operator on this machine only.
      */
     async acceptJoin(offerId: string): Promise<JoinAccepted> {
         return this.#apiClient.call("identity.acceptJoin", { offerId });
@@ -183,7 +184,10 @@ export class IdentityClient {
     /**
      * This executor's device string (`coasys:device:1:…`), to show as a QR code. Until it
      * expires (5 minutes) the executor reads its pre-join inbox; a holder's ticket raises
-     * `link-ticket` (the device string, the identity and the match code) once the executor claimed it. The operator
+     * `link-ticket` (the device string, the identity and the match code) once the executor claimed it. The read
+     * ends at a claim that needs no accept, at `acceptJoin` or at `endPrepared`. While claims
+     * wait for accept it goes on, with at most 3 held at once; a held claim that is cancelled,
+     * or whose offer ends unspent, frees its place. The operator
      * on this machine only. With `enc`, the custody service's own X25519 key (custody channel
      * only, 403 otherwise), the claim says `canKeepMaster` and carries that key.
      */
@@ -249,8 +253,9 @@ export class IdentityClient {
 
     /**
      * The identity's sealed private details record with the store's receipt for it
-     * (`{record, receipt}`, `null` before the first write); a reader checks the record's writer
-     * at `receipt.seq` (`open_record` in `ad4m-identity-core`). Here and
+     * (`{record, receipt}`, `null` before the first write); a reader checks that its log holds
+     * `receipt.kelHash` at `receipt.seq`, and the record's writer there (`open_record` in
+     * `ad4m-identity-core`). Here and
      * in `recordPut`, `requests` and `deleteRequest`, `request` is a store request the
      * identity's master key signed (a custody service, a restoring app); without one the
      * executor signs with this agent's device key. A post is signed by the device key only.

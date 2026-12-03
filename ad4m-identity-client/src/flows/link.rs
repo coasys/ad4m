@@ -10,7 +10,8 @@
 //!    key, goes into the device's pre-join inbox (`identity.inboxPut` with `bind`).
 //! 3. [`LinkFlow::wait_for_claim`]: master-signed list requests (`identity.offers`) until the
 //!    offer is claimed; the device's co-signature must cover the claim the store answered
-//!    (`link::verify_claim_view`); the claim's device key gives the match code both sides show.
+//!    (`link::verify_claim_view`); the claim's device key gives the match code both sides show
+//!    (with a scanned device string, its `r` too).
 //! 4. [`LinkFlow::confirm`] after the person sees the same code: the `add` that spends the
 //!    claim, signed by the current master key (`identity.publish`); then the device's entry in
 //!    the private record (`holdsMaster: false`); then, when the person ticked "Keep my master
@@ -91,26 +92,27 @@ pub struct LinkFlow<'a, R: ExecutorRpc> {
     signed: SignedOffer,
     offer_string: OfferString,
     _secret: Secret<[u8; 32]>,
-    /// The scanned device string's `r` ([`LinkFlow::scan`]): the match code covers it, so a
+    /// The `r` of the device string the offer is bound to: the match code covers it, so a
     /// ticket sender without the QR code cannot grind the code the device shows. `None` on
     /// the offer-string path.
-    device_r: Option<String>,
+    r: Option<zeroize::Zeroizing<String>>,
     /// `confirm` got past the add and ran the steps after it (the push, the record write).
     followed_up: Cell<bool>,
 }
 
 impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
     /// Opens an offer of `kind` (`Node` for an executor) for the identity `did`, whose store
-    /// is at `store_url`, and makes its link. With `device_key` (the signing key of a device
-    /// string the holder scanned) the offer is bound to it: only that key may claim it, and its
-    /// [`LinkFlow::ticket`] goes to the device's pre-join inbox ([`LinkFlow::scan`] does both).
+    /// is at `store_url`, and makes its link. With `device` (a device string the holder scanned)
+    /// the offer is bound to its signing key: only that key may claim it, its
+    /// [`LinkFlow::ticket`] goes to the device's pre-join inbox ([`LinkFlow::scan`] does both),
+    /// and the match code covers the string's `r`.
     #[allow(clippy::too_many_arguments)]
     pub async fn open(
         executor: &'a ViaExecutor<R>,
         vault: &'a dyn Vault,
         did: &str,
         kind: OfferKind,
-        device_key: Option<&str>,
+        device: Option<&DeviceString>,
         store_url: &str,
         clock: &'a dyn Clock,
         random: &'a dyn Random,
@@ -131,7 +133,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
             kind,
             commit: link::offer_commit(secret.expose()),
             expires: now + link::OFFER_TTL_S,
-            device_key: device_key.map(str::to_string),
+            device_key: device.map(|device| device.sign.clone()),
             bot: None,
         };
         let signer = unlocked.signer(clock.now())?;
@@ -164,8 +166,8 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
             offer,
             signed,
             offer_string,
+            r: device.map(|device| zeroize::Zeroizing::new(device.r.clone())),
             _secret: secret,
-            device_r: None,
             followed_up: Cell::new(false),
         })
     }
@@ -196,18 +198,17 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
                 device.store
             )));
         }
-        let mut flow = Self::open(
+        let flow = Self::open(
             executor,
             vault,
             did,
             kind,
-            Some(&device.sign),
+            Some(device),
             store_url,
             clock,
             random,
         )
         .await?;
-        flow.device_r = Some(device.r.clone());
         flow.put_ticket(device).await?;
         Ok(flow)
     }
@@ -345,14 +346,14 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
                     // and `canKeepMaster` too) before the master can sign it into the log.
                     link::verify_claim_view(&self.offer, &view)?;
                     return Ok(Claimed {
-                        // On the device-string path the code covers the scanned string's
-                        // `r`; on the offer-string path the device scanned this offer, so its
-                        // id was fixed before the device key was known, and `r` is `None`.
+                        // `r` enters the code on the device-string path only: on the
+                        // offer-string path the device scanned this offer, so its id was
+                        // fixed before the device key was known.
                         match_code: link::match_code(
                             &self.offer.scid,
                             &self.offer.offer_id,
                             &view.device_key,
-                            self.device_r.as_deref(),
+                            self.r.as_ref().map(|r| r.as_str()),
                         ),
                         device_key: view.device_key.clone(),
                         hint: view.hint.clone(),
