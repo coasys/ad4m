@@ -10,6 +10,8 @@
 //! | 79 | `DataFolderBusy` | another executor holds the data folder's lock |
 //! | 80 | `BindFailed` | the API listener cannot bind its port |
 //!
+//! Every stop ends the process through [`end_process`], which runs no exit handler.
+//!
 //! Any other code, or a stop by a signal, is a crash. A stop by a signal or by the parent going
 //! whose cleanup a second signal or the 4 s deadline cuts short ends with 1: the stop was asked
 //! for, but nothing was cleaned up.
@@ -81,6 +83,24 @@ pub fn exit_code_of(error: &AnyError) -> i32 {
 pub(crate) static SHUTDOWN_TX: Mutex<Option<tokio::sync::oneshot::Sender<ExitReason>>> =
     Mutex::new(None);
 
+/// Ends the process with `code`. Runs no `atexit` handler and no static destructor.
+///
+/// A stop ends the process while its other threads still run: a start it interrupts, requests,
+/// services. `std::process::exit` would free what they use under them: OpenSSL's handler frees
+/// its global tables, and a thread inside OpenSSL then segfaults, so the process ends by that
+/// signal and not with `code`. Nothing here flushes, so a forced end never waits on a pipe
+/// nobody drains; log lines are written as they are logged.
+pub(crate) fn end_process(code: i32) -> ! {
+    // SAFETY: _exit takes a plain value and does not return.
+    #[cfg(unix)]
+    unsafe {
+        libc::_exit(code)
+    }
+    // Windows ends the other threads before it unloads the libraries.
+    #[cfg(not(unix))]
+    std::process::exit(code)
+}
+
 /// Starts the graceful stop (Holochain shut down, PID file removed), which then exits with
 /// `reason`'s code. A second request while one runs changes nothing. Before `run` set up the
 /// stop, the process exits at once.
@@ -95,7 +115,7 @@ pub fn request_shutdown(reason: ExitReason) {
         }
         // Set up, and its sender taken: a stop runs already.
         None if STOP_SET_UP.load(std::sync::atomic::Ordering::SeqCst) => {}
-        None => std::process::exit(reason.code()),
+        None => end_process(reason.code()),
     }
 }
 
@@ -292,5 +312,69 @@ mod tests {
         };
         assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut limit) }, 0);
         assert_eq!((limit.rlim_cur, limit.rlim_max), (0, 0));
+    }
+
+    /// Names the stop that the child of `a_stop_ends_with_its_code_and_runs_no_exit_handler`
+    /// runs, and its data folder.
+    #[cfg(unix)]
+    const STOPPING_CHILD: &str = "AD4M_TEST_STOPPING_CHILD";
+    #[cfg(unix)]
+    const STOPPING_CHILD_FOLDER: &str = "AD4M_TEST_STOPPING_CHILD_FOLDER";
+
+    #[cfg(unix)]
+    extern "C" fn crash_in_exit_handler() {
+        // SAFETY: abort takes nothing and does not return.
+        unsafe { libc::abort() }
+    }
+
+    /// A stop ends the process while other threads run, so it must run no exit handler. The
+    /// child registers one that aborts, as a handler does that crashes a running thread, and
+    /// must still end with the reason's code.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_ends_with_its_code_and_runs_no_exit_handler() {
+        let reason = ExitReason::RestartRequested;
+        if let Ok(stop) = std::env::var(STOPPING_CHILD) {
+            // SAFETY: the handler is a plain function that lives as long as the process.
+            assert_eq!(unsafe { libc::atexit(crash_in_exit_handler) }, 0);
+            match stop.as_str() {
+                "before-set-up" => request_shutdown(reason),
+                "graceful" => {
+                    // The cleanup reads the folders of local AI from the config.
+                    let folder = std::env::var(STOPPING_CHILD_FOLDER).unwrap();
+                    crate::config::set_global_config(crate::config::Ad4mConfig {
+                        app_data_path: Some(folder.clone()),
+                        local_ai_dir: Some(folder),
+                        ..crate::config::Ad4mConfig::unprepared()
+                    });
+                    let requested = graceful_stop_channel();
+                    request_shutdown(reason);
+                    tokio::runtime::Runtime::new()
+                        .unwrap()
+                        .block_on(crate::exit_on_stop_request(requested, None));
+                }
+                other => panic!("unknown stop {other}"),
+            }
+            panic!("the {stop} stop did not end the process");
+        }
+        // libtest names a test by its path without the crate.
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let this_test = format!("{module}::a_stop_ends_with_its_code_and_runs_no_exit_handler");
+        let folder = tempfile::tempdir().unwrap();
+        for stop in ["before-set-up", "graceful"] {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &this_test, "--nocapture"])
+                .env(STOPPING_CHILD, stop)
+                .env(STOPPING_CHILD_FOLDER, folder.path())
+                .output()
+                .expect("run this test binary again");
+            assert_eq!(
+                child.status.code(),
+                Some(reason.code()),
+                "{stop}: {}\n{}",
+                child.status,
+                String::from_utf8_lossy(&child.stderr)
+            );
+        }
     }
 }
