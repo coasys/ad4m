@@ -46,7 +46,7 @@ const SETTLE_MS = 45_000;
 const STEADY_MS = 20_000;
 /** A video that gets no new frame for this long has stalled: a sender's encoder pauses for up to 1.6 s when it starts, whatever the SFU does. */
 const STALL_MS = 5_000;
-/** From the cap's end to full size again: the estimate climbs, then an upgrade holds 4 s per layer. */
+/** From the cap's end to full size again: the estimate climbs, then an upgrade holds 2 s per layer. */
 const RECOVERY_MS = 90_000;
 
 export const e24ReceiverBandwidth = e2eScenario({
