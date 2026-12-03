@@ -24,8 +24,13 @@
 import { Scenario, ScenarioContext, ScenarioResult } from "../scenario.js";
 import { WebRtcPeer } from "../peer.js";
 import { startCluster } from "../cascade.js";
-import { provisionClusterPeers, disconnectClusterPeers, registerClusterSfuMembers } from "../users.js";
-import { wireRenegotiation, RenegotiationWire } from "../renegotiation.js";
+import {
+  provisionClusterPeers,
+  disconnectClusterPeers,
+  registerClusterSfuMembers,
+  clusterJoinNode,
+} from "../users.js";
+import { joinWithRenegotiation, RenegotiationWire } from "../renegotiation.js";
 
 const ROOM_NAME = "t6-pipe-handshake";
 const NEIGHBOURHOOD = `windtunnel://t6`;
@@ -95,39 +100,16 @@ export const t6PipeHandshake: Scenario = {
       for (let i = 0; i < cluster.nodes.length; i++) {
         const node = cluster.nodes[i];
         const session = sessions[i];
-        const entry = session.byNode.get(node.id);
-        if (!entry) {
-          throw new Error(`T6: missing cluster auth for node ${node.id}`);
-        }
         const peer = new WebRtcPeer(session.label, { audioToneHz: 440 + i * 80 });
         await peer.attachSyntheticStream();
         peers.push(peer);
-        const wire = await wireRenegotiation({
-          client: entry.client,
+        const { wire } = await joinWithRenegotiation({
           peer,
-          token: entry.token,
-          port: node.port,
+          node: clusterJoinNode(session, node, node.id),
           neighbourhoodUrl: NEIGHBOURHOOD,
           roomName: ROOM_NAME,
         });
         wires.push(wire);
-        const offer = await peer.createOffer();
-        const joinResp = await entry.client.call<{
-          sdpAnswer: string;
-          participantId: string;
-          redirectTo?: string;
-          streamMapping: string[];
-        }>("sfu.callJoin", {
-          neighbourhoodUrl: NEIGHBOURHOOD,
-          roomName: ROOM_NAME,
-          sdpOffer: JSON.stringify(offer),
-        });
-        if (joinResp.redirectTo) {
-          throw new Error(
-            `T6 unexpected cascade redirect to ${joinResp.redirectTo} on join ${i}`,
-          );
-        }
-        await peer.acceptAnswer(JSON.parse(joinResp.sdpAnswer));
       }
 
       // Poll cascadeStatus on each node — the gossip-driven handshake

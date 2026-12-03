@@ -25,8 +25,9 @@ import {
   disconnectClusterPeers,
   ClusterPeerSession,
   registerClusterSfuMembers,
+  clusterJoinNode,
 } from "../users.js";
-import { wireRenegotiation, RenegotiationWire } from "../renegotiation.js";
+import { joinWithRenegotiation, RenegotiationWire } from "../renegotiation.js";
 
 const ROOM_NAME = "f9-crash-cleanup";
 const NEIGHBOURHOOD = `windtunnel://f9`;
@@ -98,45 +99,18 @@ export const f9CascadeNodeCrashCleanup: Scenario = {
       for (let i = 0; i < 4; i++) {
         const targetNode = i < 2 ? nodeA : nodeB;
         const session = sessions[i];
-        const entry = session.byNode.get(targetNode.id);
-        if (!entry) {
-          throw new Error(
-            `F9: missing cluster auth for node ${targetNode.id}`,
-          );
-        }
-
         const peer = new WebRtcPeer(session.label, {
           audioToneHz: 440 + i * 40,
         });
         await peer.attachSyntheticStream();
 
-        const wire = await wireRenegotiation({
-          client: entry.client,
+        // No redirect targets: a redirect fails the forced assignment.
+        const { wire } = await joinWithRenegotiation({
           peer,
-          token: entry.token,
-          port: targetNode.port,
+          node: clusterJoinNode(session, targetNode, targetNode.id),
           neighbourhoodUrl: NEIGHBOURHOOD,
           roomName: ROOM_NAME,
         });
-
-        const offer = await peer.createOffer();
-        const joinResp = await entry.client.call<{
-          sdpAnswer: string;
-          participantId: string;
-          redirectTo?: string;
-          streamMapping: string[];
-        }>("sfu.callJoin", {
-          neighbourhoodUrl: NEIGHBOURHOOD,
-          roomName: ROOM_NAME,
-          sdpOffer: JSON.stringify(offer),
-        });
-
-        if (joinResp.redirectTo) {
-          throw new Error(
-            `F9: peer ${i} got unexpected redirect — force-assignment required`,
-          );
-        }
-        await peer.acceptAnswer(JSON.parse(joinResp.sdpAnswer));
 
         if (i < 2) {
           peersA.push({ peer, wire });
