@@ -63,7 +63,7 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `DELETE /offers/{scid}/{offerId}` master-signed | `204` · `403 signer`/`store` · `404` |
 | `POST /offers/{scid}/{offerId}/claim` `Claim` | `201`/`200` repeat `{state, kind, expires}` · `403 secret`/`bound`/`cosig` · `404` · `409 key-taken` · `410 {state}` |
 | `GET /offers/{scid}/{offerId}/state?key=&wait=` | `200 {state, seq?}` for the claiming key only · `404` |
-| `PUT /inbox/pre/{a}` `{sealed, bind:{scid, offerId, sign, r}, ttl?}` + master-signed request | `201 {id, expires}` (expires = the offer's, or `ttl` from now when sooner) · `400` (`ttl` 0 included) · `403 writer` · `413` · `429 identity` (2 messages per writing identity at the address, 2 per offer over every address, or the bucket) |
+| `PUT /inbox/pre/{a}` `{sealed, bind:{scid, offerId, sign}, ttl?}` (no `r`: a body with it is `400`) + master-signed request | `201 {id, expires}` (expires = the offer's, or `ttl` from now when sooner) · `400` (`ttl` 0 included) · `403 writer` · `413` · `429 identity` (2 messages per writing identity at the address, 2 per offer over every address, or the bucket) |
 | `GET /inbox/pre/{a}?after=&wait=` `X-Coasys-Inbox` | `200 [InboxMessage]` by `seq`, one page · `403 signer`/`store` |
 | `DELETE /inbox/pre/{a}/{id}` `X-Coasys-Inbox` | `204` · `403 signer`/`store` · `404` |
 | `PUT /inbox/{scid}/{keyId}` `{sealed, ttl?}` + master-signed request | `201 {id, expires}` (`ttl` seconds, at most and by default 30 days) · `400` (`ttl` 0 included) · `403 writer` · `404` no such key valid at the head without the bot mark · `413` · `429 identity` (16 messages, or the bucket) |
@@ -385,8 +385,10 @@ tests name them by these names.
   read runs its signed request and its row selection in one transaction
   (`Store::verify_request_in`), so a revoke that lands first drops the posts it would show.
 - **Inbox rules.** A `sealed` text is at most 8 KiB (`413`) of base64url that decodes to more
-  than a seal's 48 bytes of framing (`inbox::check_sealed`, `400`). A pre-join write needs an `open` offer bound to `bind.sign`,
-  `pre_address(sign, r)` equal to the route's address, and a request by the current master that
+  than a seal's 48 bytes of framing (`inbox::check_sealed`, `400`). A pre-join write needs an `open` offer bound to `bind.sign`
+  (the store never sees `r`, so it keeps the message under `pre:<a>#<sign>` and serves it only
+  to a pre-join read signed by `sign`),
+  and a request by the current master that
   signed the offer (`403 writer` otherwise); its message expires with the offer, or sooner by the
   write's `ttl`; a joined message lives for `ttl`, at most and by default 30 days (a `Master`
   message is sent with 24 hours, `InboxBody::ttl_s`; the store cannot see the kind). A joined write

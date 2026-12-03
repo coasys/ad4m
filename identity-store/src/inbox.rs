@@ -3,12 +3,14 @@
 //!
 //! Who may write and read:
 //! - **Pre-join** `pre:<a>`: written by the current master key that opened an `open` offer
-//!   bound to the device string's `sign`, with `pre_address(sign, r) == a` (`403 writer`
-//!   otherwise); at most 2 messages per writing identity at the address, so another identity
+//!   bound to the device string's `sign` (`403 writer` otherwise). The store never learns the
+//!   device string's `r` (the secret the QR code shares; it enters the seal), so it cannot tie
+//!   `a` to `sign`: it keeps the message under `pre:<a>#<sign>`, and only a read by `sign` sees
+//!   it. At most 2 messages per writing identity at the address, so another identity
 //!   that learned the device string cannot fill the room of the holder that scanned it, and
 //!   at most 2 per offer over every address, so an identity holds at most 2 × its open offers;
 //!   each lives until the offer's `expires`, or the writer's shorter `ttl`. Read and
-//!   acknowledged with a pre-join read (`X-Coasys-Inbox`) by `sign` for this store.
+//!   acknowledged with a pre-join read (`X-Coasys-Inbox`, no `r`) by `sign` for this store.
 //! - **Joined** `<scid>/<keyId>`: written by the current master key of `scid` (`403 writer`
 //!   otherwise) to a device key valid at the head without the bot mark (`404` otherwise); at
 //!   most 16 messages; each lives 30 days, or the writer's shorter `ttl` (a longer one is cut
@@ -19,8 +21,8 @@
 //! `rotate` replaces the master key that wrote them.
 
 use ad4m_identity_core::inbox::{
-    check_sealed, pre_address, verify_pre_auth, InboxAddress, PreInboxAuth, JOINED_TTL_S,
-    MAX_JOINED_MESSAGES, MAX_PRE_MESSAGES, MAX_SEALED_BYTES, PRE_AUTH_MAX_AHEAD_S,
+    check_sealed, verify_pre_auth, InboxAddress, PreInboxAuth, JOINED_TTL_S, MAX_JOINED_MESSAGES,
+    MAX_PRE_MESSAGES, MAX_SEALED_BYTES, PRE_AUTH_MAX_AHEAD_S,
 };
 use ad4m_identity_core::KeyState;
 use ad4m_ldk::identity::{InboxMessage, InboxWrite, InboxWriter, MAX_INBOX_PAGE_BYTES};
@@ -114,9 +116,13 @@ pub fn joined_address(scid: &str, key_id: &str) -> String {
     .text()
 }
 
-/// The pre-join address text of `a` (`pre:<a>`), as the core writes it.
-pub fn pre_text(a: &str) -> String {
-    InboxAddress::Pre(a.to_string()).text()
+/// Where the store keeps the pre-join messages at address `a` bound to the device key `sign`:
+/// `pre:<a>#<sign>`. A pre-join read carries no `r` (it is the secret the device string shares
+/// with the holder that scans it), so the store cannot check that a reader's key is the
+/// address's; it keeps each message under the key its writer's offer is bound to, and a reader
+/// reads, waits on and acknowledges only the messages under its own key.
+pub fn pre_text(a: &str, sign: &str) -> String {
+    format!("{}#{sign}", InboxAddress::Pre(a.to_string()).text())
 }
 
 /// Deletes the pre-join messages of `scid` whose offer is no longer `open`.
@@ -220,8 +226,13 @@ impl Store {
         // this transaction sees them.
         let verified = self.verify_request_in(&tx, incoming, Some(&did), Signer::AnyKey)?;
         self.checked();
-        if pre_address(&bind.sign, &bind.r).ok().as_deref() != Some(address) {
-            return Err(writer_refused("the address is not the device string's"));
+        // Without `r` the store cannot tie the address to `sign`; it keeps the message under the
+        // bound key, so only that key's reads see it (`pre_text`).
+        if !ad4m_identity_core::is_ed25519_multikey(&bind.sign) {
+            return Err(ApiError::invalid(
+                "malformed",
+                "bind.sign is an Ed25519 multikey",
+            ));
         }
         let offer = offers::open_offer_at(&tx, &bind.scid, &bind.offer_id, now)?
             .ok_or_else(|| writer_refused("no open offer of that id"))?;
@@ -236,7 +247,7 @@ impl Store {
                 "only the current master key that opened the offer writes",
             ));
         }
-        let text = pre_text(address);
+        let text = pre_text(address, &bind.sign);
         check_room(&tx, &text, &bind.scid, MAX_PRE_MESSAGES, now)?;
         check_offer_room(&tx, &bind.scid, &bind.offer_id, MAX_PRE_MESSAGES, now)?;
         limits::take_identity_write(&tx, &self.settings, &bind.scid, &verified.key_id, now)?;
@@ -354,15 +365,16 @@ impl Store {
         header: Option<&str>,
         method: &str,
         path: &str,
-    ) -> Result<(), ApiError> {
+    ) -> Result<String, ApiError> {
         let mut conn = self.db.lock()?;
         let tx = SignedTx::begin(&mut conn)?;
-        self.check_pre_reader_in(&tx, address, header, method, path)?;
+        let text = self.check_pre_reader_in(&tx, address, header, method, path)?;
         tx.commit()?;
-        Ok(())
+        Ok(text)
     }
 
-    /// [`Store::check_pre_reader`] inside the caller's transaction, nonce included.
+    /// [`Store::check_pre_reader`] inside the caller's transaction, nonce included. Answers
+    /// where the reader's messages are kept ([`pre_text`] of the address and its key).
     fn check_pre_reader_in(
         &self,
         conn: &SignedTx<'_>,
@@ -370,7 +382,7 @@ impl Store {
         header: Option<&str>,
         method: &str,
         path: &str,
-    ) -> Result<(), ApiError> {
+    ) -> Result<String, ApiError> {
         let header =
             header.ok_or_else(|| reader_refused("a pre-join read carries X-Coasys-Inbox"))?;
         let auth: PreInboxAuth = decode_json_header(header, "X-Coasys-Inbox")?;
@@ -393,7 +405,7 @@ impl Store {
             ));
         }
         take_nonce(conn, &auth.nonce, now)?;
-        Ok(())
+        Ok(pre_text(address, &auth.sign))
     }
 
     /// One page of the live messages at `address` (`pre:<a>` or `<scid>/<keyId>`) with `seq`
@@ -466,8 +478,8 @@ impl Store {
     ) -> Result<(), ApiError> {
         let mut conn = self.db.lock()?;
         let tx = SignedTx::begin(&mut conn)?;
-        self.check_pre_reader_in(&tx, address, header, method, path)?;
-        self.ack_in(&tx, &pre_text(address), id)?;
+        let text = self.check_pre_reader_in(&tx, address, header, method, path)?;
+        self.ack_in(&tx, &text, id)?;
         tx.commit()?;
         Ok(())
     }
