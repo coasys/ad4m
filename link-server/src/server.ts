@@ -34,13 +34,16 @@ export interface ServerOptions {
   /**
    * Override the sliding-window rate limiter thresholds. Defaults match the
    * project brief exactly (100/min per-IP auth, 300/min per-JWT room
-   * endpoints, 60/min per-JWT commits); tests use small windows here to
+   * endpoints, 60/min per-JWT commits, 2000/min per-JWT `/missing` calls:
+   * a member's fallback sync of a large room asks about 500 links a call);
+   * tests use small windows here to
    * exercise 429 behavior in milliseconds instead of real minutes.
    */
   rateLimits?: {
     authIp?: { limit: number; windowMs: number };
     roomJwt?: { limit: number; windowMs: number };
     commitJwt?: { limit: number; windowMs: number };
+    missingJwt?: { limit: number; windowMs: number };
   };
   /** Maximum HTTP request body size. Default "10mb". */
   bodyLimit?: number;
@@ -120,6 +123,10 @@ export async function buildServer(opts: ServerOptions): Promise<BuiltServer> {
       opts.rateLimits?.commitJwt?.limit ?? 60,
       opts.rateLimits?.commitJwt?.windowMs ?? 60_000
     ),
+    missingJwt: new SlidingWindowLimiter(
+      opts.rateLimits?.missingJwt?.limit ?? 2000,
+      opts.rateLimits?.missingJwt?.windowMs ?? 60_000
+    ),
   };
 
   const ctx: RouteContext = {
@@ -152,6 +159,7 @@ export async function buildServer(opts: ServerOptions): Promise<BuiltServer> {
     rateLimits.authIp.close();
     rateLimits.roomJwt.close();
     rateLimits.commitJwt.close();
+    rateLimits.missingJwt.close();
     ws.closeAll();
     db.close();
   });

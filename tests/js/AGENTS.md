@@ -118,7 +118,11 @@ query, to all N links, and the end-to-end latency of a small language call made 
 during the render), 20 small commits in turn, then Bob stops while Alice commits N/4 links and
 the test times his catch-up after the restart. A last case per profile ramps diffs added in one
 call (`LINK_SCALE_RAMP`, default 2000,5000,10000,15000 links, a room each that Bob joined) for
-the largest Bob holds whole within the deadline (`max_received_diff_links`).
+the largest Bob holds whole within the deadline (`max_received_diff_links`). With
+`LINK_SCALE_LARGE` set (the nightly job sets 100000), a large room over loopback with a third
+executor: Bob and Carol join together, Bob restarts and catches up an N/10 diff, and each
+member's peak memory (VmHWM) and language directory size are recorded. The case fails when an
+executor exits or a language directory reaches 1 MB: the language keeps a cursor, not links.
 
 - The ramp expects the executor to commit a large diff in batches (coasys/ad4m#2043). Without
   that, a diff past the server's 10 MiB body limit can fail the job.
@@ -127,7 +131,8 @@ the largest Bob holds whole within the deadline (`max_received_diff_links`).
   `mobile`: 150 ms, 64 KiB/s). Its timing test (`throttle-proxy.timing.test.ts`) runs first.
 - Run it: `pnpm run prepare-test-local` once, then `pnpm run test:link-scale` in `tests/js`.
   `LINK_SCALE_COUNTS` (default 1000,5000,20000), `LINK_SCALE_PROFILES` (loopback,wan),
-  `LINK_SCALE_RAMP`; `PERF_RESULTS_DIR` writes `link-scale.json`. It needs
+  `LINK_SCALE_RAMP`, `LINK_SCALE_LARGE` (unset: no large room); `PERF_RESULTS_DIR` writes
+  `link-scale.json`. It needs
   `link-server/dist` and its native modules (`pnpm --filter @coasys/link-server install`).
 - The test fails only on a functional error: a room key that never comes, a link that never
   arrives, a count off after the catch-up, a ramp step Bob does not hold in time (only a clean

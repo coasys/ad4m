@@ -171,14 +171,14 @@ export function formatTable(readings: Readings): string {
   return lines.map((l) => l.map((cell, col) => (col < 2 ? cell.padEnd(widths[col]) : cell.padStart(widths[col]))).join("  ").trimEnd()).join("\n");
 }
 
-/** VmRSS (MiB) and threads of a `/proc/<pid>/status` text. */
-export function parseStatus(text: string): { rssMib: number; threads: number } {
+/** VmRSS, its peak VmHWM (both MiB) and threads of a `/proc/<pid>/status` text. */
+export function parseStatus(text: string): { rssMib: number; peakRssMib: number; threads: number } {
   const num = (key: string): number => {
     const m = new RegExp(`^${key}:\\s+(\\d+)`, "m").exec(text);
     if (!m) throw new Error(`no ${key} in /proc status`);
     return Number(m[1]);
   };
-  return { rssMib: num("VmRSS") / 1024, threads: num("Threads") };
+  return { rssMib: num("VmRSS") / 1024, peakRssMib: num("VmHWM") / 1024, threads: num("Threads") };
 }
 
 /** utime + stime (clock ticks) of a `/proc/<pid>/stat` text. The command is in parentheses and may hold spaces. */

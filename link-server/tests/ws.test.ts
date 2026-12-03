@@ -6,13 +6,15 @@ import {
   authenticateAgent,
   clientSideRotate,
   collectMessages,
-  createSignedLink,
   createTestAgent,
   getJson,
+  makeBatchCommit,
   openAuthenticatedWs,
   openWs,
   postJson,
+  randomLinkHash,
   startTestServer,
+  type CommitReply,
   waitFor,
   waitForOpen,
   type TestServerHandle,
@@ -177,21 +179,19 @@ test("committing a diff over HTTP broadcasts it to other WS-connected agents, ex
     const collectorA = collectMessages(wsA);
     const collectorB = collectMessages(wsB);
 
-    const link = await createSignedLink(agentA, { source: "a", predicate: "rel", target: "b" });
-    const commitRes = await postJson<{ sequence: number; revision: string }>(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: [link], removals: [] },
-      tokenA
-    );
+    const commit = makeBatchCommit([randomLinkHash()]);
+    const commitRes = await postJson<CommitReply>(`${server.url}/rooms/${roomId}/commit`, commit, tokenA);
     assert.equal(commitRes.status, 200);
 
     const diffMsg = await collectorB.waitForType("diff");
-    assert.equal(diffMsg.sequence, commitRes.body.sequence);
-    assert.equal(diffMsg.revision, commitRes.body.revision);
-    assert.equal((diffMsg.payload as { additions: unknown[] }).additions.length, 1);
+    assert.deepEqual(diffMsg, { type: "diff", entry: { ...commit, sequence: commitRes.body.sequence, revision: commitRes.body.revision } });
 
-    assert.ok(
-      !collectorA.messages.some((m) => m.type === "diff"),
+    // A sentinel from B on A's socket: pushes keep their order, so A would have had its own entry first.
+    const sentinel = await postJson<CommitReply>(`${server.url}/rooms/${roomId}/commit`, makeBatchCommit([randomLinkHash()]), tokenB);
+    await collectorA.waitForType("diff");
+    assert.deepEqual(
+      collectorA.messages.filter((m) => m.type === "diff").map((m) => (m.entry as { sequence: number }).sequence),
+      [sentinel.body.sequence],
       "the committer's own socket should not receive its own diff"
     );
 
@@ -388,54 +388,6 @@ test("ws rate limiting: excess messages are silently dropped", async () => {
   }
 });
 
-test("commit rejects links missing required structural fields", async () => {
-  await withServer(async (server) => {
-    const roomId = randomUUID();
-    const agent = await createTestAgent();
-    const token = await authenticateAgent(server.url, roomId, agent);
-
-    // Missing data
-    const res1 = await postJson(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: [{ author: agent.did, timestamp: new Date().toISOString() }], removals: [] },
-      token
-    );
-    assert.equal(res1.status, 400);
-
-    // Plaintext data: refused in every room
-    const res2 = await postJson(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: [{ author: agent.did, data: { source: "a", target: "b" } }], removals: [] },
-      token
-    );
-    assert.equal(res2.status, 400);
-
-    // Non-object data
-    const res3 = await postJson(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: [{ author: agent.did, timestamp: new Date().toISOString(), data: "not-an-object" }], removals: [] },
-      token
-    );
-    assert.equal(res3.status, 400);
-
-    // Empty diff (both additions and removals empty)
-    const res4 = await postJson(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: [], removals: [] },
-      token
-    );
-    assert.equal(res4.status, 400);
-
-    // Non-array additions
-    const res5 = await postJson(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: "not-an-array", removals: [] },
-      token
-    );
-    assert.equal(res5.status, 400);
-  });
-});
-
 test("session sweep removes expired sessions from the database", async () => {
   const server = await startTestServer({
     jwtExpirySeconds: 1, // 1s expiry
@@ -462,27 +414,4 @@ test("session sweep removes expired sessions from the database", async () => {
   } finally {
     await server.close();
   }
-});
-
-test("render response includes sequence number", async () => {
-  await withServer(async (server) => {
-    const roomId = randomUUID();
-    const agent = await createTestAgent();
-    const token = await authenticateAgent(server.url, roomId, agent);
-
-    const link = await createSignedLink(agent, { source: "a", predicate: "p", target: "b" });
-    await postJson(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: [link], removals: [] },
-      token
-    );
-
-    const res = await getJson<{ links: unknown[]; revision: string; sequence: number }>(
-      `${server.url}/rooms/${roomId}/render`,
-      token
-    );
-    assert.equal(res.status, 200);
-    assert.equal(typeof res.body.sequence, "number");
-    assert.ok(res.body.sequence > 0, "sequence should be positive after a commit");
-  });
 });

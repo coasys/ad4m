@@ -9,9 +9,9 @@ of truth reloaded on every session in this tree.
 An AD4M link language (`@coasys/ad4m-ldk`, modern `defineLanguage()`
 pattern) that syncs a perspective through a self-hosted `link-server`
 instance: HTTP for auth/commit/catch-up-sync/peers/ACL/E2E-key-fetch, native
-WebSocket for real-time diff push and telepresence. Implements all five
+WebSocket for real-time diff push and telepresence. Implements four
 link-language capabilities: `perspective-commit`, `perspective-sync`,
-`perspective-query`, `peers`, `telepresence`.
+`peers`, `telepresence`. It has no `perspective-query`: it holds no link.
 
 Scaffolded from `ad4m-link-language-template` (pure/impure adapter
 separation, esbuild + Deno bundling, Node/tsx unit tests). See `README.md`
@@ -51,11 +51,11 @@ esbuild.ts             — Deno build script; bundles @noble/* IN, externalizes 
 src/types.ts            — AD4M types + server wire types (WireLinkExpression, WS message unions, ...)
 src/adapters.ts          — pure interfaces + init/get singletons: Transport, StorageAdapter, AgentAdapter, RuntimeAdapter, WebSocketFactory, RoomConfig
 src/adapters-deno.ts      — ad4m:host + native WebSocket implementations of the above (only imported from index.ts)
-src/store.ts               — local link store (indexed) + sync cursor (revision, sequence)
+src/store.ts               — the cursor (sequence, revision) and the entries held for a key; no link
 src/api.ts                  — typed HTTP client, one function per server endpoint
 src/auth.ts                  — DID challenge-response + JWT-expiry-driven token refresh
 src/ws-client.ts               — WebSocket lifecycle: typed dispatch, send queue, exponential-backoff reconnect
-src/sync.ts                     — commit / catch-up / bootstrap; the ONE inbound path (applyInboundCommit → openedOrHeld → applyAndEmit), held links (retryHeld)
+src/sync.ts                     — commit / the pull (render, tail) / missing; the ONE inbound path (receive → emit), held entries (retryHeld)
 src/telepresence.ts              — online-agent roster + outbound signal/broadcast/status
 src/encryption.ts                 — room keys sealed to DIDs via the executor, key ring, commit batches (sealBatch/openBatch)
 src/room-keys.ts                   — admin rotation (seals to every ACL member) and any member's grants
@@ -77,108 +77,89 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   does not break the swappable-adapter guarantee. Pure library
   imports (`@noble/curves`, `@noble/ciphers`, `@noble/hashes`) are fine
   anywhere — they contain no runtime coupling.
-- **`applyAndEmit` (src/sync.ts) is the only place that calls `emitDiff`.**
-  The AD4M executor discards `perspectiveSyncSync()`'s return value —
-  `emitPerspectiveDiff` is the only thing that makes an inbound link
-  queryable. HTTP catch-up (`catchUp()` → `applyInboundCommit`), the
-  WebSocket `"diff"` handler (wired in `index.ts`), the startup snapshot
-  (`bootstrap()`) and `retryHeld()` all go through `openedOrHeld` and
-  `applyAndEmit`. Opening a batch is async, so this work runs one item at a
+- **The language holds no link.** The executor keeps the perspective. The
+  language's store (src/store.ts) holds two kinds of key: `cursor`
+  (`{sequence, revision}`: the last log entry applied and the room's
+  revision just after it) and `held/<sequence>` (the key version of an entry
+  no key this agent holds opens yet). Its size does not grow with the room.
+- **`receive` (src/sync.ts) is the one inbound path; `emit` is the only
+  caller of `emitDiff`.** The AD4M executor discards
+  `perspectiveSyncSync()`'s return value: `emitPerspectiveDiff` is the only
+  thing that makes an inbound link queryable. A WebSocket push
+  (`receivePush`), a `/sync` page entry and a `/render` page entry all go
+  through `receive`; links a held entry gives later go through
+  `retryHeld`. Opening a batch is async, so `receive` runs one entry at a
   time in arrival order (`inOrder`): a small push must not overtake a large
-  batch before it. It emits the change to the store (additions it lacked,
-  removals of links it held), so every link that enters the store is
-  emitted once and repeats emit nothing. If you add a new inbound-diff
-  source, route it through these — do not call `store.applyDiff` + emit
-  separately.
-- **A link no key opens yet is held, never dropped.** `openedOrHeld` stores
-  the batch under `held-batch/<sequence>` and each hash it names under
-  `held/<link_hash>` with its op and that sequence; a later op on the same
-  link replaces it (an accepted local `commit` too: it releases the held ops
-  of older batches on its links), and a batch no held link names any more is
-  dropped. `retryHeld()` opens what the key ring opens, then releases each
-  record still held and applies its op with no `await` between them, so the host never
-  stores one without the other: `setupKeyRing` calls it
-  after every successful load, `catchUp` at the end of every cycle (re-reading
-  `/keys` first while anything is held). Because nothing is lost the cursor
-  may move past held links; there is no recovery re-bootstrap, key-ring-size
-  trigger or refresh cooldown. Never make delivery depend on a one-shot
-  request succeeding (BUG-103: a single `/render` timeout after a key grant
-  lost a member's history).
-- **A fresh member's render is retried until its last page.** Only a fresh
-  member renders: cursor 0 and no render stored. A member whose cursor is
-  above 0 never renders again; it tails `/sync` from its cursor, which brings
-  every change because the link server keeps the whole diff log. The stored
-  `render/progress` is the "render needed" state; there is no in-memory flag.
-  `init` calls `needRender()` before authenticating: at cursor 0 it stores
-  the first page's cursor unless a previous run left a render unfinished, so
-  a render that never ran (authentication failed first) is retried too. While it is
-  stored, `catchUp` ends with `retryRenderIfDue()`, the same shape as the
-  `/keys` re-read above. It resumes the render in the background (one at a
-  time, `_rendering`, which `bootstrap` joins; catch-up does not wait for
-  it), after a 10 s backoff that doubles per failure up to 5 min and resets
-  on the last page; `bootstrap` itself ignores the backoff. This is not the
-  deleted key-ring re-bootstrap: it runs only while a render is stored, and
-  stops at the last page. Without it a fresh member whose first render
-  failed would never load the room (BUG-115). One exception: a store that
-  does not hash to the room's revision renders again (below). The host's
-  `httpFetch` deadline is a fixed 10 s for every call, and the language
-  cannot raise it for `/render`.
+  batch before it. It checks the cursor before and after the open and, in
+  one synchronous step, holds the entry if no key opens it, moves the
+  cursor to it and emits its links as the batch has them, removals
+  included (only the links whose hash `added`/`removed` names: `named`).
+  The executor's store is idempotent, so a link that arrives twice changes
+  nothing. If you add a new inbound source, route it through `receive`.
+- **An entry is applied once, in log order.** A `/sync` or WebSocket entry
+  is applied only when its sequence is cursor + 1: one at or below the
+  cursor is applied already (applying it again could undo a later entry),
+  one further ahead waits for the pull. A push further ahead starts a pull
+  (`catchUp`), which brings the entries in between. A `/render` entry is
+  applied when it is past the cursor: the snapshot leaves out entries whose
+  links the room no longer holds.
+- **The pull (`catchUp`): a render once, then the log from the cursor.**
+  A member without a cursor renders: `/render` pages pinned at the room's
+  head (`upto`), each entry through `receive`, and after the last page the
+  cursor is `upto` with the room's revision there. Each entry moves the
+  cursor, so a render cut off after its first entry resumes from `/sync`
+  like any member with a cursor: no render state is stored and there is no
+  retry backoff. Then `/sync?since=<cursor>` a page at a time. When the
+  room's head is below the cursor (the server lost entries: a data reset),
+  the pull drops the cursor and held entries and renders once again; a
+  second time fails the pull. One pull runs at a time (`Rerun`): a call
+  while one runs makes it run once more, so every caller waits for a pull
+  that started after its call. The host's `httpFetch` deadline is a fixed
+  10 s for every call. Never make delivery depend on a one-shot request
+  succeeding (BUG-103, BUG-115).
+- **An entry no key opens yet is held, never dropped.** `receive` stores
+  `held/<sequence>` with the key version and moves the cursor past it.
+  `retryHeld()` (`setupKeyRing` calls it after every load; every pull ends
+  with it, after re-reading `/keys` while anything is held) reads the held
+  entries the ring now opens again from the log (`/sync` from the lowest
+  held sequence − 1, a page at a time) and emits what each still decides
+  in the room's present state, which later entries already set: its
+  additions the room still holds and its removals the room still lacks
+  (`POST /missing`). It releases each entry and emits its links with no
+  `await` between them, so two runs at once emit an entry once. When the
+  cursor is past an answer's sequence (an entry applied while `/missing`
+  answered may change a link the answer decides), it emits nothing and the
+  entries stay held for the next retry. An entry the log no longer has, or
+  one no key will open, is released without links.
 - **A batch the key it names does not open costs that batch only.** Its
   ciphertext or payload is malformed, and a key version is fixed by its
   rotation's commitment, so no key ever opens it: `openWireBatch` logs it and
-  returns `UNOPENABLE`, inbound skips it and `retryHeld` releases its links.
-  It must never throw: a throw aborts the rest of a catch-up page whose
-  cursor has already moved, and the held links `retryHeld` released before
-  it. An entry that is not a batch commit (a per-link diff) is skipped the
-  same way, with a log line.
-- **Commit: the store follows the server, nothing is echoed.**
-  `sync.commit()` writes a diff to the language's store only after the
-  server accepted the POST, so a failed commit leaves no local-only links.
-  It does NOT emit the diff back to the executor: the executor committed
-  those links and already holds them (the echo made it re-persist,
-  re-index and re-publish every link). When the server's answer puts the
-  commit at exactly cursor + 1 the cursor moves past it, so catch-up does
-  not fetch our own links back; otherwise another agent's diff is in
-  between and the cursor stays. A commit that changed nothing on the
-  server (a resend) gets a reply with no sequence and leaves the cursor.
-- **The first-load snapshot is paged and resumable.** `bootstrap()` stores
-  `render/progress` before the first `/render` page and after each one.
-  While a render is stored, `catchUp()` does not tail `/sync`: the snapshot
-  replaces the log up to its `upto`. `applyInboundCommit` applies nothing then either: a WebSocket
-  push before the first page is inside the snapshot, one after it is in the
-  tail. The render's last page is followed by the tail from `upto`, inside
-  the same single flight. Nothing is removed after the last page: a fresh
-  store holds only the pages and its own commits, which the server has, in
-  the snapshot or the tail. A resumed render keeps its `upto`, so the tail
-  needs the log after it, which the server keeps.
-- **`render()` and `missing(links)` answer only a store that is the room.** The link server's
-  revision is the XOR of the active links' `link_hash`, and a member computes
-  each `link_hash` (`wireLinkHash`). So a store with its held ops applied
-  (`linksRevision`, src/store.ts) must hash to the revision stored with the
-  cursor. `render()` and `missing()` return null (unknown) while a render is stored or when
-  the store does not hash to it: the executor's fallback sync pushes every
-  shared link the language lacks, so a short store made it push most of the
-  room again (12,303 of 12,803 links on staging, 2026-11-10).
-  The store keeps that XOR as it changes (`links-xor`: `putLink` of a link it
-  lacked, `removeLink` of one it held; a store without the key computes it
-  once from `allLinks()`), and the held ops in memory. With no link held, the
-  check lists no keys. While any link is held, `linksRevision` reads the wire
-  hashes of all stored links from `allLinks()` once and keeps them until the
-  held set is empty again. The executor asks `missing` (export
-  `perspectiveSyncMissing`) in batches of 500 links instead of reading
-  `render()`; it answers the links of the batch the store lacks with one
-  `hasLink` lookup each, or two for a link whose predicate is empty or absent:
-  such a link matches the same link stored with the other form. `currentRevision()` stays the stored revision, never null:
-  the executor reads a null revision as "nothing committed yet".
-  `healIfShort`: once per start, after a catch-up that reached the room's
-  head, a store that does not hash to the room's revision stores a render
-  (the same paged, resumable one) and loads the room again. Builds before
-  #1641 left such stores: every WebSocket push moved the cursor to its own
-  sequence, so a member whose `/render` had failed held only the pushes and
-  its own commits at a cursor near the head, and since #1644 a cursor above
-  0 never rendered again. The render only adds, so a link the store holds
-  and the room does not (or one no key opens) keeps it unknown until the
-  next start's heal.
+  returns `UNOPENABLE`; `receive` moves the cursor past it and `retryHeld`
+  releases it. It must never throw: a throw stops the pull at that entry.
+  An entry that is not a batch commit is skipped the same way, with a log
+  line.
+- **Commit: nothing is stored, nothing is echoed.** `sync.commit()` posts
+  the diff and does NOT emit it back to the executor: the executor
+  committed those links and already holds them. When the server's answer
+  puts the commit at exactly cursor + 1 the cursor moves past it, so the
+  pull does not fetch our own links back; otherwise another agent's entry
+  is in between, and the pull brings our entry too (idempotent). A commit
+  that changed nothing on the server (a resend) gets `{}` and leaves the
+  cursor. A commit the server rate-limits (429) waits the `retryAfterSec`
+  it asks for (at most 30 s, under the host's 60 s call deadline) and is
+  sent once more: a rejection would make the executor's pending-diffs queue
+  send the next diff and park this one as refused.
+- **`render()` is null; `missing(links)` asks the server.** The language
+  holds no link, so `render()` always returns null (unknown).
+  `currentRevision()` is the revision stored with the cursor, `""` before
+  the first render. The executor's fallback sync asks `missing` (export
+  `perspectiveSyncMissing`) in batches of 500 links and pushes every link
+  it returns, so `missing` must never name a link the room removed: it asks
+  `POST /missing` (at most 10000 hashes a call) and returns null before the
+  first render, while an entry is held, or when an answer's `sequence` is
+  not the cursor (an entry not applied yet may remove a link). A link with
+  an empty predicate is missing only when both its wire forms (predicate
+  absent and `""`) are.
 - **A commit is one sealed batch.** `sealBatch` brotli-compresses the JSON
   `{additions, removals}` (the `CompressionStream` the runtime provides:
   Deno's runs at quality 6, Node's in the tests at 11, which is slower),
@@ -208,31 +189,28 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   the diff makes the executor drop its copy (53ff23f11 lost links that way
   through the old in-memory `enqueueCommitBatched` queue), and a durable
   one would send each diff twice.
-- **A 401 replaces the session.** `commit`, `bootstrap` and `catchUp` run
-  their request through `withToken` (src/sync.ts): on a 401 it drops the
+- **A 401 replaces the session.** Every request of `commit`, the pull and
+  `missing` runs through `withToken` (src/sync.ts): on a 401 it drops the
   cached token (`invalidateToken` → `auth.invalidateSession()`),
   re-authenticates and retries once. A WebSocket `auth-error` drops the
   token before the reconnect for the same reason.
 - **The KV write cost is the host's.** `ad4m:host`'s KV
   (rust-executor/src/js_core/host.js) keeps the store in memory and
-  rewrites its file once at the end of the turn that changed it, so the
-  store's one key per link is cheap within one synchronous `applyDiff`.
-  Keep store writes for a diff in one turn (no `await` between them).
-- **`sync.sync()` always does an HTTP catch-up**, regardless of WebSocket
-  connection state. This is deliberate, not a missing optimization: because
-  `since` only advances after a diff is actually applied, a live WebSocket
-  that already pushed everything makes the catch-up a no-op (empty
-  `diffs[]`) by construction. Do not add an `if (wsConnected) return early`
-  branch — it duplicates state that's already correctly tracked by the
-  sequence cursor and is an easy place to reintroduce a missed-diff bug.
-- **Local store is always plaintext.** E2E encryption operates only at the
-  wire boundary (`sealBatch`/`openBatch` in `src/encryption.ts`, called from
+  rewrites its file once at the end of the turn that changed it. The store
+  is a cursor and the held entries, so each `receive` writes one or two
+  small keys.
+- **`sync.sync()` always pulls over HTTP**, regardless of WebSocket
+  connection state. This is deliberate, not a missing optimization: the
+  cursor moves only when an entry is applied, so after a live WebSocket
+  pushed everything the pull gets an empty page by construction. Do not add
+  an `if (wsConnected) return early` branch: it duplicates state the cursor
+  already tracks and is an easy place to reintroduce a missed-diff bug.
+- **Ciphertext stays at the wire boundary.** E2E encryption operates only
+  there (`sealBatch`/`openBatch` in `src/encryption.ts`, called from
   `src/sync.ts`'s `commit` and `openWireBatch`). Every room is E2E: `commit`
   throws without a key ring and inbound skips an entry that is not a sealed
-  batch. `render()`/`queryLinks()`
-  never deal with ciphertext — if you're touching decryption logic outside
-  `sync.ts`'s wire-translation functions, you're probably in the wrong
-  place.
+  batch. If you're touching decryption logic outside `sync.ts`'s
+  wire-translation functions, you're probably in the wrong place.
 - **Module state resets are almost free.** Per the AD4M language-interface
   spec, the runtime loads a fresh module instance per perspective (cache-
   busted import), so `let` bindings at module scope are naturally
@@ -315,8 +293,12 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
 
 Every `src/*.ts` module except `index.ts` and `adapters-deno.ts` is pure
 (no `ad4m:host`, no real network, no real WebSocket) and has a corresponding
-`tests/*.test.ts` using hand-rolled mock adapters (`MockStorage`,
-`MockTransport`, `MockAgent` — defined locally per test file, not shared,
-matching the template's convention). `tests/encryption.test.ts` runs the
+`tests/*.test.ts` using hand-rolled mock adapters. `tests/fake-link-server.ts`
+holds the shared ones: `MockStorage`, `MockTransport` (routes; a later route
+wins) and `FakeLinkServer`, an in-memory server with the link server's log
+rules (dense log, OR-Set of hashes, XOR revision, `/render`, `/sync`,
+`/missing`, `/commit`); `sync.test.ts` and `store.test.ts` use them.
+`tests/integration.test.ts` runs the language against the real link server
+(`link-server/src`) in-process. `tests/encryption.test.ts` runs the
 real `@noble/*` primitives end-to-end (no mocking crypto) so a broken wire
 format or swapped key genuinely fails the round trip.

@@ -6,13 +6,17 @@ import {
   clientSideRotate,
   createTestAgent,
   getJson,
+  makeBatchCommit,
   postJson,
+  randomLinkHash,
   startTestServer,
+  type CommitReply,
+  type RenderReply,
+  type SyncReply,
   type TestServerHandle,
 } from "./helpers.js";
 import type { SealedBox } from "../src/encryption.js";
 import { generateRoomKey, openSealed, roomKeyCommitment, sealToDid } from "./sealed-box.js";
-import type { EncryptedLinkData, LinkExpression } from "../src/types.js";
 
 async function withServer(fn: (server: TestServerHandle) => Promise<void>): Promise<void> {
   const server = await startTestServer();
@@ -119,90 +123,7 @@ test("member added after a rotation has no key until the next rotation", async (
   });
 });
 
-test("commit accepts fully-encrypted links (no author/timestamp/proof, only data+link_hash)", async () => {
-  await withServer(async (server) => {
-    const roomId = randomUUID();
-    const agent = await createTestAgent();
-    const token = await authenticateAgent(server.url, roomId, agent);
-
-    const wireLink = {
-      data: { ciphertext: "deadbeef1234", nonce: "cafebabe5678" },
-      link_hash: "abc123def456",
-    };
-
-    const commitRes = await postJson<{ sequence: number; revision: string }>(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: [wireLink], removals: [] },
-      token
-    );
-    assert.equal(commitRes.status, 200);
-    assert.equal(commitRes.body.sequence, 1);
-
-    const renderRes = await getJson<{ links: LinkExpression[] }>(`${server.url}/rooms/${roomId}/render`, token);
-    assert.equal(renderRes.status, 200);
-    assert.equal(renderRes.body.links.length, 1);
-    const stored = renderRes.body.links[0].data as EncryptedLinkData;
-    assert.equal(stored.ciphertext, "deadbeef1234");
-    assert.equal(stored.nonce, "cafebabe5678");
-  });
-});
-
-test("commit rejects encrypted links that lack a link_hash", async () => {
-  await withServer(async (server) => {
-    const roomId = randomUUID();
-    const agent = await createTestAgent();
-    const token = await authenticateAgent(server.url, roomId, agent);
-
-    const wireLink = {
-      data: { ciphertext: "deadbeef", nonce: "cafebabe" },
-    };
-
-    const res = await postJson<{ error: string }>(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: [wireLink], removals: [] },
-      token
-    );
-    assert.equal(res.status, 400);
-    assert.match(res.body.error, /link_hash/);
-  });
-});
-
-test("encrypted link removal by link_hash removes the correct link from the active set", async () => {
-  await withServer(async (server) => {
-    const roomId = randomUUID();
-    const agent = await createTestAgent();
-    const token = await authenticateAgent(server.url, roomId, agent);
-
-    const hash = "e2e-removal-test-hash";
-    const wireAdd = {
-      data: { ciphertext: "aabbccdd", nonce: "11223344" },
-      link_hash: hash,
-    };
-
-    await postJson(`${server.url}/rooms/${roomId}/commit`, { additions: [wireAdd], removals: [] }, token);
-
-    const renderBefore = await getJson<{ links: LinkExpression[] }>(`${server.url}/rooms/${roomId}/render`, token);
-    assert.equal(renderBefore.body.links.length, 1);
-
-    // Removal uses a DIFFERENT ciphertext (re-encrypted after key rotation)
-    // but the SAME link_hash — the server must match by link_hash.
-    const wireRemove = {
-      data: { ciphertext: "eeff0011", nonce: "55667788" },
-      link_hash: hash,
-    };
-    const removeRes = await postJson<{ sequence: number }>(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: [], removals: [wireRemove] },
-      token
-    );
-    assert.equal(removeRes.status, 200);
-
-    const renderAfter = await getJson<{ links: LinkExpression[] }>(`${server.url}/rooms/${roomId}/render`, token);
-    assert.equal(renderAfter.body.links.length, 0, "link must be removed by link_hash match");
-  });
-});
-
-test("any authenticated member can remove an encrypted link", async () => {
+test("any member can remove a link another member added: the server matches the hash only", async () => {
   await withServer(async (server) => {
     const roomId = randomUUID();
     const alice = await createTestAgent();
@@ -211,32 +132,16 @@ test("any authenticated member can remove an encrypted link", async () => {
     await postJson(`${server.url}/rooms/${roomId}/acl`, { action: "add", did: bob.did }, aliceToken);
     const bobToken = await authenticateAgent(server.url, roomId, bob);
 
-    // Alice adds an encrypted link
-    const hash = "cross-member-removal-hash";
-    const wireAdd = {
-      data: { ciphertext: "alice-data", nonce: "alice-nonce" },
-      link_hash: hash,
-    };
-    await postJson(`${server.url}/rooms/${roomId}/commit`, { additions: [wireAdd], removals: [] }, aliceToken);
+    const hash = randomLinkHash();
+    await postJson(`${server.url}/rooms/${roomId}/commit`, makeBatchCommit([hash]), aliceToken);
+    const before = await getJson<RenderReply>(`${server.url}/rooms/${roomId}/render`, bobToken);
+    assert.deepEqual(before.body.entries.map((e) => e.added), [[hash]]);
 
-    const renderBefore = await getJson<{ links: LinkExpression[] }>(`${server.url}/rooms/${roomId}/render`, bobToken);
-    assert.equal(renderBefore.body.links.length, 1);
-
-    // Bob removes it using the same link_hash: the server holds no
-    // cleartext author to check, only the link_hash.
-    const wireRemove = {
-      data: { ciphertext: "bob-reencrypted", nonce: "bob-nonce" },
-      link_hash: hash,
-    };
-    const removeRes = await postJson<{ sequence: number }>(
-      `${server.url}/rooms/${roomId}/commit`,
-      { additions: [], removals: [wireRemove] },
-      bobToken
-    );
+    // Bob's removal is a batch of his own: the server holds no author to check.
+    const removeRes = await postJson<CommitReply>(`${server.url}/rooms/${roomId}/commit`, makeBatchCommit([], [hash]), bobToken);
     assert.equal(removeRes.status, 200);
-
-    const renderAfter = await getJson<{ links: LinkExpression[] }>(`${server.url}/rooms/${roomId}/render`, bobToken);
-    assert.equal(renderAfter.body.links.length, 0, "Bob must be able to remove Alice's encrypted link");
+    const after = await getJson<RenderReply>(`${server.url}/rooms/${roomId}/render`, bobToken);
+    assert.deepEqual(after.body.entries, [], "Bob removed Alice's link");
   });
 });
 
@@ -544,29 +449,18 @@ test("GET /keys/missing returns empty when no members have missing keys", async 
   });
 });
 
-test("encrypted links with key_version round-trip through sync unchanged", async () => {
+test("a batch's key_version, nonce and ciphertext round-trip through sync unchanged", async () => {
   await withServer(async (server) => {
     const roomId = randomUUID();
     const agent = await createTestAgent();
     const token = await authenticateAgent(server.url, roomId, agent);
 
-    const wireLink = {
-      data: { ciphertext: "versioned-ct", nonce: "versioned-nonce" },
-      link_hash: "versioned-hash",
-      key_version: 3,
-    };
+    const commit = makeBatchCommit([randomLinkHash()]);
+    commit.batch.key_version = 3;
+    await postJson(`${server.url}/rooms/${roomId}/commit`, commit, token);
 
-    await postJson(`${server.url}/rooms/${roomId}/commit`, { additions: [wireLink], removals: [] }, token);
-
-    const syncRes = await getJson<{ diffs: Array<{ additions: LinkExpression[] }> }>(
-      `${server.url}/rooms/${roomId}/sync?since=0`,
-      token
-    );
+    const syncRes = await getJson<SyncReply>(`${server.url}/rooms/${roomId}/sync?since=0`, token);
     assert.equal(syncRes.status, 200);
-    assert.equal(syncRes.body.diffs.length, 1);
-    const synced = syncRes.body.diffs[0].additions[0];
-    assert.equal((synced.data as EncryptedLinkData).ciphertext, "versioned-ct");
-    assert.equal(synced.key_version, 3, "key_version must survive the commit → sync round-trip");
-    assert.equal(synced.link_hash, "versioned-hash", "link_hash must survive the round-trip");
+    assert.deepEqual(syncRes.body.entries.map((e) => e.batch), [commit.batch]);
   });
 });

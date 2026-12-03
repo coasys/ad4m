@@ -20,9 +20,7 @@
  * the whole diff (every LinkExpression with its author, timestamp, proof and
  * data) and encrypts it with one AES-256-GCM under the room's latest key.
  * Beside the batch go only the link hashes it adds and removes, in the
- * clear, for the server's OR-Set. `openBatch` reverses it. The local store
- * always holds decrypted links (see src/sync.ts); only the wire
- * representation is ciphertext.
+ * clear, for the server's OR-Set. `openBatch` reverses it.
  */
 
 import { ed25519, x25519 } from "@noble/curves/ed25519";
