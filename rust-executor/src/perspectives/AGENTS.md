@@ -110,6 +110,8 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   counter has its own short lock: `set_immediate_commits` never waits for a language call.
 - `pending_diffs_loop`: a failed `commit_pending_diffs` is logged at warn and retried after
   100 ms doubling to 30 s, reset on success (tests: `perspective_instance_pending_diffs_tests.rs`).
+  A tick reads only row ids (`pending_diff_ids`), and `get_pending_diffs_by_size` picks the rows
+  by their stored length, so a commit parses only the rows it sends, not the whole queue.
   A batch is one diff, and a receiver applies its removals before its additions, so the rows are
   never concatenated: `merge_pending_diffs` (db.rs) keeps only the last operation on each link
   expression (`link_identity`: author, timestamp, source, target, and the predicate normalised
@@ -153,9 +155,15 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   A language that does not know the remote returns null from `render()` or `missing` (skip). Only the creator's push at publish
   (`share_links_after_publish`: `publish` and `attach_link_language` in
   `NeighbourhoodCreationInitiated`) sends the whole set: the links made before the
-  neighbourhood existed were never sent. When that push fails (commit error, or `render()` or
-  `missing` null while the language's first render runs), it queues them as one pending diff, so the
-  queue, not the refusing fallback, delivers them.
+  neighbourhood existed were never sent. When a commit of that push fails, it queues that
+  batch and the ones after it (the batches the room took are not sent again); when
+  `render()` or `missing` is null while the language's first render runs, it queues every
+  shared link no queued diff holds. So the queue, not the refusing fallback, delivers them.
+  The push holds `share_links_mutex` until its links are queued too: a pass between would find
+  them neither sent nor queued and ask the language about the whole set while the commit loop
+  waits for the lock (`share_links_missing_remotely` takes the guard). The push and the queued rows go in batches
+  of at most `MAX_COMMIT_BYTES` (`crate::db::commit_batches`): no commit and no row holds a
+  large set whole.
 - Background loops (`nh_sync_loop`, `pending_diffs_loop`, `fallback_sync_loop`,
   `subscribed_queries_loop`, `notification_check_loop`, auto-processor supervisor) exit on
   `is_teardown`; `teardown_background_tasks` must be called on remove.

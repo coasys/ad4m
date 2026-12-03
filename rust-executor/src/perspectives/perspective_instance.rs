@@ -140,10 +140,11 @@ mod import_tests;
 #[path = "perspective_instance_telepresence_tests.rs"]
 mod telepresence_tests;
 
-/// The most one commit from the pending-diff queue carries, serialized: about 3 s of upload
-/// at 0.36 MB/s, so a failed commit loses little and the language's queue frees soon. A
-/// single link above it goes alone. An immediate commit (empty queue) is not split.
-static MAX_COMMIT_BYTES: usize = 1_000_000;
+/// The most one commit from the pending-diff queue, or of the shared links sent after a
+/// publish or by the fallback sync, carries, serialized: about 3 s of upload at 0.36 MB/s,
+/// so a failed commit loses little and the language's queue frees soon. A single link above
+/// it goes alone. An immediate commit (empty queue) is not split.
+pub(crate) static MAX_COMMIT_BYTES: usize = 1_000_000;
 static MAX_PENDING_DIFFS_COUNT: usize = 150;
 static MAX_PENDING_SECONDS: u64 = 3;
 static IMMEDIATE_COMMITS_COUNT: usize = 20;
@@ -1475,9 +1476,9 @@ impl PerspectiveInstance {
             interval.tick().await;
 
             if Instant::now() >= retry_at && self.has_link_language().await {
-                let (_, ids) = crate::db_backend::db_backend()
-                    .get_pending_diffs(&uuid, Some(MAX_PENDING_DIFFS_COUNT))
-                    .unwrap_or((PerspectiveDiff::empty(), Vec::new()));
+                let ids = crate::db_backend::db_backend()
+                    .pending_diff_ids(&uuid, MAX_PENDING_DIFFS_COUNT)
+                    .unwrap_or_default();
 
                 if ids.is_empty() {
                     continue;
@@ -1568,8 +1569,7 @@ impl PerspectiveInstance {
                     match Self::send_pending_row(&mut link_language, id, &pending_diffs).await {
                         Ok(rest) => Self::checkpoint_pending_row(&uuid, id, rest)?,
                         Err(failure) => {
-                            let (_, ids) = crate::db_backend::db_backend()
-                                .get_pending_diffs(&uuid, Some(2))?;
+                            let ids = crate::db_backend::db_backend().pending_diff_ids(&uuid, 2)?;
                             let Some(&next) = ids.iter().find(|&&other| other != id) else {
                                 return Err(failure);
                             };
@@ -1760,9 +1760,9 @@ impl PerspectiveInstance {
         let _commit_order = self.commit_order.lock().await;
 
         // Seeing if we already have pending diffs, to not overtake older commits but instead add this one to the queue
-        let (_, pending_ids) = crate::db_backend::db_backend()
-            .get_pending_diffs(&handle.uuid, Some(1))
-            .unwrap_or((PerspectiveDiff::empty(), Vec::new()));
+        let pending_ids = crate::db_backend::db_backend()
+            .pending_diff_ids(&handle.uuid, 1)
+            .unwrap_or_default();
 
         log::debug!(
             "commit({}): state={:?} link_language={} pending_ids={} adds={} removes={}",

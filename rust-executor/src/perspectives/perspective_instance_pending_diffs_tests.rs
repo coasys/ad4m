@@ -1494,6 +1494,74 @@ async fn the_push_after_publish_sends_the_whole_shared_set() {
     assert_eq!(fake.committed().len(), 100);
 }
 
+/// A shared set above `MAX_COMMIT_BYTES` goes after a publish in commits of at
+/// most the cap, and when that push fails it is queued in rows of at most the
+/// cap: no commit and no queued row holds the whole set.
+#[tokio::test(start_paused = true)]
+async fn a_large_shared_set_goes_and_queues_in_batches_of_the_cap() {
+    let prefix = format!("{}-", "p".repeat(1_000));
+
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    store_many_shared(&perspective, &prefix, 3_000);
+    *perspective.link_language.write().await = Some(rendering_language(&fake, vec![]));
+    assert!(perspective.share_links_after_publish().await);
+    assert_eq!(fake.committed().len(), 3_000);
+    let bytes = fake.bytes.lock().unwrap().clone();
+    assert!(bytes.len() >= 3, "{bytes:?}");
+    assert!(bytes.iter().all(|b| *b <= MAX_COMMIT_BYTES), "{bytes:?}");
+
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    store_many_shared(&perspective, &prefix, 3_000);
+    fake.fail_next.store(1, Ordering::SeqCst);
+    *perspective.link_language.write().await = Some(rendering_language(&fake, vec![]));
+    assert!(perspective.share_links_after_publish().await);
+    assert!(fake.committed().is_empty());
+    let (_, ids) =
+        Ad4mDb::with_global_instance(|db| db.get_pending_diffs(&perspective.uuid, None)).unwrap();
+    assert!(ids.len() >= 3, "{ids:?}");
+    for id in &ids {
+        let row = Ad4mDb::with_global_instance(|db| {
+            db.get_pending_diffs_among(&perspective.uuid, &[*id])
+        })
+        .unwrap();
+        assert!(serde_json::to_string(&row).unwrap().len() <= MAX_COMMIT_BYTES);
+    }
+    assert_eq!(queued_targets(&perspective).len(), 3_000);
+}
+
+/// A push after publish whose second commit fails (a link server's rate
+/// limit) queues that batch and the ones after it, not the batch the room
+/// took: a large publish does not send its first commits twice.
+#[tokio::test(start_paused = true)]
+async fn a_push_after_publish_that_fails_midway_queues_only_the_batches_not_sent() {
+    let prefix = format!("{}-", "p".repeat(1_000));
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    store_many_shared(&perspective, &prefix, 3_000);
+    fake.fail_attempt.store(2, Ordering::SeqCst);
+    *perspective.link_language.write().await = Some(rendering_language(&fake, vec![]));
+
+    assert!(perspective.share_links_after_publish().await);
+    let committed: HashSet<String> = fake
+        .committed()
+        .iter()
+        .map(|c| c.trim_start_matches('+').to_string())
+        .collect();
+    let queued: HashSet<String> = queued_targets(&perspective).into_iter().collect();
+    assert!(
+        !committed.is_empty() && committed.len() < 3_000,
+        "{}",
+        committed.len()
+    );
+    assert!(
+        committed.is_disjoint(&queued),
+        "a committed link is queued again"
+    );
+    assert_eq!(committed.len() + queued.len(), 3_000);
+}
+
 /// The push after publish can fail: the language refuses the commit, or does
 /// not know the room yet (`render()` null while its first render is stored).
 /// The background fallback refuses a push of the whole set, so the creator's

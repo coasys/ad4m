@@ -8,13 +8,14 @@
 //! (`ask_missing`); one without it renders the whole room
 //! (`rendered_remote_links`).
 
-use super::perspective_instance::{links_missing_remotely, PerspectiveInstance};
+use super::perspective_instance::{links_missing_remotely, PerspectiveInstance, MAX_COMMIT_BYTES};
 use super::sparql_store::EvalStop;
-use crate::db::link_identity;
+use crate::db::{commit_batches, link_identity};
 use crate::languages::capability::Capability;
 use crate::languages::language::Language;
 use crate::types::{LinkExpression, LinkStatus, PerspectiveDiff};
 use std::collections::HashSet;
+use tokio::sync::MutexGuard;
 
 /// Who asks for the shared links the remote lacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,18 +134,25 @@ impl PerspectiveInstance {
     /// (`fallback_push_refused`). False when it sent nothing it should have,
     /// so the caller's backoff retries.
     pub async fn ensure_public_links_are_shared(&self) -> bool {
-        self.share_links_missing_remotely(ShareScope::Fallback)
+        let sharing = self.share_links_mutex.lock().await;
+        self.share_links_missing_remotely(ShareScope::Fallback, &sharing)
             .await
     }
 
     /// The creator's first push after publishing a perspective as a
     /// neighbourhood: every shared link the new room lacks, however many.
-    /// When that push fails (the language refuses the commit, or cannot say
-    /// yet what the room holds), the links go to the pending-diffs queue: the
+    /// When a commit of that push fails, it and the commits after it go to the
+    /// pending-diffs queue; when the language cannot say yet what the room
+    /// holds, every shared link no queued diff holds goes there. The
     /// background fallback refuses a push of the whole set, and the queue
     /// retries with backoff, across restarts, until the language takes them.
+    /// The lock covers the queueing too: a fallback pass between the push and
+    /// the queueing would find the links neither sent nor queued, and ask the
+    /// language about the whole set while the commit loop waits for the lock.
     pub async fn share_links_after_publish(&self) -> bool {
-        self.share_links_missing_remotely(ShareScope::Publish).await
+        let sharing = self.share_links_mutex.lock().await;
+        self.share_links_missing_remotely(ShareScope::Publish, &sharing)
+            .await
             || self.queue_unsent_shared_links()
     }
 
@@ -153,9 +161,13 @@ impl PerspectiveInstance {
     /// `scope` says how many it may send. A language with
     /// `perspectiveSyncMissing` is asked which links it lacks, in batches
     /// (`ask_missing`), and asked again before the commit; one without it is
-    /// compared with its whole `render()` (`rendered_remote_links`).
-    pub(crate) async fn share_links_missing_remotely(&self, scope: ShareScope) -> bool {
-        let _sharing = self.share_links_mutex.lock().await;
+    /// compared with its whole `render()` (`rendered_remote_links`). The caller
+    /// holds `share_links_mutex` (`_sharing`).
+    pub(crate) async fn share_links_missing_remotely(
+        &self,
+        scope: ShareScope,
+        _sharing: &MutexGuard<'_, ()>,
+    ) -> bool {
         let uuid = self.uuid.clone();
 
         // Clone link_language without holding the lock
@@ -200,10 +212,9 @@ impl PerspectiveInstance {
 
         // The scan took many calls: ask again about the links it found, so a
         // link the room got meanwhile is not sent twice. An immediate commit
-        // (outside `share_links_mutex`) that lands after this ask still makes
-        // a duplicate. The link server keeps one row and one revision for it
-        // (`applyDiffAndAppend`, `INSERT OR IGNORE`), but appends and
-        // broadcasts a second diff, which every member drops.
+        // (outside `share_links_mutex`) that lands after this ask still sends
+        // a duplicate. The link server takes a live link's hash once: a
+        // commit of only links the room holds appends and broadcasts nothing.
         if asks_missing {
             let Some(still_missing) =
                 ask_missing(&mut link_language, &links_to_commit, &uuid).await
@@ -234,19 +245,33 @@ impl PerspectiveInstance {
             return true;
         }
 
+        // In batches of at most `MAX_COMMIT_BYTES`: the whole set of a large
+        // perspective is more than one commit carries. A failure leaves the
+        // batches before it sent. A fallback pass asks about the rest again;
+        // at publish the rest goes to the queue, and the batches the room took
+        // are not sent again.
         let links_count = links_to_commit.len();
-        if let Err(e) = link_language
-            .commit(PerspectiveDiff {
-                additions: links_to_commit,
-                removals: vec![],
-            })
-            .await
-        {
-            log::error!(
-                "Error calling link language's commit in ensure_public_links_are_shared: {:?}",
-                e
-            );
-            return false;
+        let batches = match commit_batches(
+            &PerspectiveDiff::from_additions(links_to_commit),
+            MAX_COMMIT_BYTES,
+        ) {
+            Ok(batches) => batches,
+            Err(e) => {
+                log::error!(
+                    "ensure_public_links_are_shared: could not split {} links of perspective {} into commits: {}",
+                    links_count, uuid, e
+                );
+                return false;
+            }
+        };
+        for (sent, batch) in batches.iter().enumerate() {
+            if let Err(e) = link_language.commit(batch.clone()).await {
+                log::error!(
+                    "Error calling link language's commit in ensure_public_links_are_shared: {:?}",
+                    e
+                );
+                return scope == ShareScope::Publish && self.queue_batches(&batches[sent..]);
+            }
         }
         log::debug!(
             "Successfully committed {} links to link language in fallback sync",
@@ -297,14 +322,14 @@ impl PerspectiveInstance {
         }
     }
 
-    /// Queues, as one pending diff, every Shared link that no queued or parked
-    /// diff holds. A link the room already has is sent again; the link
+    /// Queues every Shared link that no queued or parked diff holds, as pending
+    /// diffs of at most `MAX_COMMIT_BYTES` each, so the queue never reads or
+    /// rewrites one row holding the whole set. A link the room already has is sent again; the link
     /// language drops the duplicate. False when the queue could not be written.
     fn queue_unsent_shared_links(&self) -> bool {
         let Some(shared) = self.shared_links("share_links_after_publish") else {
             return false;
         };
-        let db = crate::db_backend::db_backend();
         let Some(unsent) = self.unsent_additions("share_links_after_publish") else {
             return false;
         };
@@ -313,13 +338,30 @@ impl PerspectiveInstance {
             return true;
         }
         let count = additions.len();
-        match db.add_pending_diff(
-            &self.uuid,
-            &PerspectiveDiff {
-                additions,
-                removals: vec![],
-            },
+        match commit_batches(
+            &PerspectiveDiff::from_additions(additions),
+            MAX_COMMIT_BYTES,
         ) {
+            Ok(batches) => self.queue_batches(&batches),
+            Err(e) => {
+                log::error!(
+                    "share_links_after_publish: could not split {} shared links of perspective {} into commits: {}",
+                    count, self.uuid, e
+                );
+                false
+            }
+        }
+    }
+
+    /// Queues `batches` for the pending-diffs loop, one row each, after the push
+    /// to a new neighbourhood failed. False when the queue could not be written.
+    fn queue_batches(&self, batches: &[PerspectiveDiff]) -> bool {
+        let db = crate::db_backend::db_backend();
+        let count: usize = batches.iter().map(|b| b.additions.len()).sum();
+        match batches
+            .iter()
+            .try_for_each(|batch| db.add_pending_diff(&self.uuid, batch))
+        {
             Ok(()) => {
                 log::warn!(
                     "share_links_after_publish: the push to the new neighbourhood failed; queued {} shared links of perspective {} for the pending-diffs loop",
