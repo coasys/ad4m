@@ -713,8 +713,11 @@ impl LayerSelector {
             // estimate under the traffic: nothing is granted.
             let hold_end = state.hold_since.map(|since| since + UPGRADE_HOLD);
             let hold_end = hold_end.filter(|&end| can_probe && !collapsed && now < end);
-            if hold_end.is_none() {
-                state.hold_since = None;
+            match hold_end {
+                None => state.hold_since = None,
+                // The traffic is a rolling rate: during a hold it can rise
+                // past an estimate that is still the highest seen.
+                Some(_) => state.hold_peak = state.hold_peak.max(estimate),
             }
             let since = if collapsed {
                 now.checked_sub(STEP_DOWN_CONFIRM).unwrap_or(now)
@@ -1663,6 +1666,23 @@ mod tests {
         // It can again.
         sim.estimate(3_000_000, true);
         assert_eq!(sim.s.next_wake(), Some(sim.now + UPGRADE_HOLD));
+    }
+
+    #[test]
+    fn a_dip_over_the_holds_peak_raises_it() {
+        // 200k of traffic, 600k with the step, 750k with headroom.
+        let mut sim = Sim::new(&[[200_000, 600_000, 1_500_000]]);
+        sim.estimate(1_000_000, true);
+        assert_eq!(sim.s.receivers[&RECEIVER].hold_peak, 1_000_000);
+        // The forwarded layer bursts: its rolling rate rises to about 1.9M,
+        // so 1.5M is a dip (under the traffic, over half of it), yet over
+        // the peak.
+        sim.tracks[0].1[0] = 6_000_000;
+        sim.advance(600);
+        sim.estimate(1_500_000, true);
+        let receiver = &sim.s.receivers[&RECEIVER];
+        assert!(receiver.hold_since.is_some());
+        assert_eq!(receiver.hold_peak, 1_500_000);
     }
 
     #[test]
