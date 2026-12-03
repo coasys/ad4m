@@ -1,10 +1,13 @@
 /**
- * The containment scope `{ id }` (#1446): sent to the executor as the id
- * alone, which resolves the predicates through the built-in `Container`.
+ * The containment scope `{ id }`: a read follows the relations of the classes that implement the
+ * built-in `Container`, and a create puts the record under the parent through it.
  */
+import { Container } from "../perspectives/Container";
+import { space } from "../query/testSpace";
 import { Ad4mModel } from "./Ad4mModel";
-import { Model, Property } from "./decorators";
-import { resolveParentPredicate } from "./query-common";
+import { HasMany, Model, Property } from "./decorators";
+import { resolveParentPredicate } from "./parent";
+import { lowerQuery } from "./sparql-mapper";
 import { isContainedScope } from "./types";
 
 @Model({ name: "ScopedNote" })
@@ -19,24 +22,43 @@ class ScopedTask extends Ad4mModel {
   title: string = "";
 }
 
+@Model({ name: "ScopedFolder", implements: [Container] })
+class ScopedFolder extends Ad4mModel {
+  @HasMany({ through: "test://holds", alias: { Container: "children" } })
+  entries: string[] = [];
+}
+
+/** A folder that holds a note through its own relation, and a note under that note by `has_child`. */
+function nested() {
+  const s = space();
+  s.create(ScopedNote, "test://n/1", { body: "in the folder" });
+  s.create(ScopedNote, "test://n/2", { body: "below it" });
+  s.create(ScopedNote, "test://n/3", { body: "elsewhere" });
+  s.create(ScopedFolder, "test://f/1", { entries: ["test://n/1"] });
+  s.link("test://n/1", "ad4m://has_child", "<test://n/2>");
+  return s;
+}
+const bodies = async (parent: any) =>
+  (await ScopedNote.findAll(nested().perspective, { parent })).map((note) => note.body);
+
 describe("containment scope { id }", () => {
-  it("travels as the id alone", () => {
-    const { queryJson } = (ScopedNote as any).prepareModelQueryParams({ parent: { id: "ad4m://p" } });
-    expect(JSON.parse(queryJson).parent).toEqual({ id: "ad4m://p" });
+  it("reads the children through the relations of each Container class", async () => {
+    expect(await bodies({ id: "test://f/1" })).toEqual(["in the folder"]);
+    expect(await bodies({ id: "test://n/1" })).toEqual(["below it"]);
   });
 
   it("is the scope with an id and nothing else", () => {
     expect(isContainedScope({ id: "ad4m://p" })).toBe(true);
   });
 
-  it("is one scope over a union: every class sends the same", () => {
-    const { queryJson } = Ad4mModel.prepareUnionQueryParams([ScopedNote, ScopedTask] as any, {
-      parent: { id: "ad4m://p" },
+  it("is one scope over a union", () => {
+    expect(lowerQuery([ScopedNote, ScopedTask], { parent: { id: "ad4m://p" } }).walk).toEqual({
+      ids: ["ad4m://p"],
+      edges: lowerQuery([ScopedNote], { parent: { id: "ad4m://p" } }).walk!.edges,
     });
-    expect(JSON.parse(queryJson).parent).toEqual({ id: "ad4m://p" });
   });
 
-  it("names no single predicate, so the client-side resolver refuses it", () => {
+  it("names no single predicate, so the resolver for writes refuses it", () => {
     expect(() => resolveParentPredicate({ id: "ad4m://p" }, ScopedNote)).toThrow(
       "containment scope",
     );
@@ -73,27 +95,18 @@ describe("create({ parent: { id } })", () => {
 });
 
 describe("containment traversal { ids } with no predicate", () => {
-  it("travels without a predicate, with maxDepth", () => {
-    const { queryJson } = (ScopedNote as any).prepareModelQueryParams({
-      parent: { ids: ["ad4m://m"], direction: "in", transitive: true, maxDepth: 3 },
+  it("walks up through the containment relations", async () => {
+    const s = nested();
+    const found = await ScopedFolder.findAll(s.perspective, {
+      parent: { ids: ["test://n/2"], direction: "in", transitive: true, maxDepth: 3 },
     });
-    expect(JSON.parse(queryJson).parent).toEqual({
-      ids: ["ad4m://m"],
-      direction: "in",
-      transitive: true,
-      maxDepth: 3,
-    });
+    expect(found.map((folder) => folder.id)).toEqual(["test://f/1"]);
   });
 
-  it("a traversal over a predicate still sends it", () => {
-    const { queryJson } = (ScopedNote as any).prepareModelQueryParams({
-      parent: { ids: ["ad4m://m"], predicate: "test://p", transitive: true, maxDepth: 2 },
-    });
-    expect(JSON.parse(queryJson).parent).toEqual({
-      ids: ["ad4m://m"],
-      predicate: "test://p",
-      transitive: true,
-      maxDepth: 2,
-    });
+  it("a traversal over a predicate reads only that predicate", async () => {
+    expect(await bodies({ ids: ["test://f/1"], predicate: "ad4m://has_child", transitive: true })).toEqual([]);
+    expect(await bodies({ ids: ["test://n/1"], predicate: "ad4m://has_child", transitive: true })).toEqual([
+      "below it",
+    ]);
   });
 });

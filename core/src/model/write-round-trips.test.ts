@@ -53,7 +53,7 @@ function countingProxy(rttMs = 0) {
   const sent: any[][] = [];
   const answers: Record<string, (...args: any[]) => any> = {
     mutate: () => ({ ids: [] }),
-    modelQuery: () => ({ instances: [], totalCount: 0 }),
+    querySparql: () => [],
   };
   const client = new Proxy({} as any, {
     get: (_target, method: string) => {
@@ -89,7 +89,7 @@ describe("RPCs per write", () => {
   it("create of a decorated model is one mutate, then the refresh read", async () => {
     const { proxy, calls, sent } = countingProxy();
     await createNote(proxy);
-    expect(calls).toEqual(["mutate", "modelQuery"]);
+    expect(calls).toEqual(["mutate", "querySparql"]);
     expect(sent[0]).toEqual([
       "mutate",
       "rt-uuid",
@@ -103,7 +103,7 @@ describe("RPCs per write", () => {
     const call = new RoundTripCall(proxy);
     call.title = "standup";
     await call.save();
-    expect(calls).toEqual(["mutate", "modelQuery"]);
+    expect(calls).toEqual(["mutate", "querySparql"]);
     expect(opsSent(sent)).toEqual([
       expect.objectContaining({ op: "create", values: { title: "standup" } }),
     ]);
@@ -121,7 +121,7 @@ describe("RPCs per write", () => {
     // cannot be read is an error, not a silent half-filled instance.
     await expect(RoundTripCall.create(proxy, { title: "standup" }, { returns: "row" }))
       .rejects.toThrow(/was created, but reading it back failed/);
-    expect(calls).toEqual(["mutate", "modelQuery"]);
+    expect(calls).toEqual(["mutate", "querySparql"]);
   });
 
   it("create writes a non-empty relation in the same op, and only that one", async () => {

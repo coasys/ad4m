@@ -49,7 +49,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
-use super::sparql_builder::{link_status_filter, local_status_filter, proof_valid_filter};
+use super::sparql_builder::{local_status_filter, LinkGuard};
 use super::types::{IncludeValue, ModelQueryInput, ModelShape, ShapeResolver};
 use super::utils::{emittable_iri, predicate_in_filter, values_or_str_filter};
 use crate::perspectives::sparql_store::{status_from_str, EvalStop, SparqlStore};
@@ -164,11 +164,11 @@ pub(super) fn resolve_link_keys(
 /// reintroduced through this side door. The query's `linkStatus` (#1116)
 /// applies here too, so a Shared-only read lists only Shared links.
 ///
-/// Links whose signature did not verify are withheld by default, the same
-/// [`proof_valid_filter`] the instance query applies (#1113), so a forged
-/// annotation or member link is not reintroduced here either. With
-/// `include_unverified` they are returned, and the consumer gates on the
-/// verdict below or verifies `proof` itself.
+/// Links whose signature did not verify are withheld by default, by the same
+/// [`LinkGuard::view`] the instance query reads, so a forged annotation or
+/// member link is not reintroduced here either. With `include_unverified`
+/// they are returned, and the consumer gates on the verdict below or verifies
+/// `proof` itself.
 ///
 /// Each row's `proof` carries the store's signature verdict as `valid` /
 /// `invalid` (#1115), recorded at insert time from the signature itself, so a
@@ -225,27 +225,37 @@ pub(super) async fn attach_links(
         // A filter, not `VALUES`: see `predicate_in_filter`.
         let predicate_filter = predicate_in_filter(&predicates);
         let local_status = local_status_filter(shape);
-        let link_status = link_status_filter(link_status);
-        let proof_valid = proof_valid_filter(include_unverified);
+        let guard = LinkGuard {
+            status: link_status,
+            include_unverified,
+        };
+        let checks = guard.on_reifier("?_reifier");
         // Required patterns before the first OPTIONAL: oxigraph does not reorder joins inside
         // an OPTIONAL chain that a required pattern follows, so they run as cartesian products.
         let sparql = format!(
-            r#"SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proofSig ?proofAnchor ?proofValid ?person ?rowStatus WHERE {{
+            r#"SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?wireTimestamp ?proofKey ?proofSig ?proofAnchor ?proofValid ?person ?rowStatus WHERE {{
     {source_constraint}
 {predicate_filter}    ?source ?predicate ?target .
     ?_reifier <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?predicate ?target )>> .
     ?_reifier <ad4m://ontology/author> ?author .
     ?_reifier <ad4m://ontology/timestamp> ?timestamp .
-{link_status}{proof_valid}    OPTIONAL {{ ?_reifier <ad4m://ontology/proofKey> ?proofKey . }}
+  {checks}
+    OPTIONAL {{ ?_reifier <ad4m://ontology/proofKey> ?proofKey . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/proofSignature> ?proofSig . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/proofAnchor> ?proofAnchor . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/proofValid> ?proofValid . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/wireTarget> ?wireTarget . }}
+    OPTIONAL {{ ?_reifier <ad4m://ontology/wireTimestamp> ?wireTimestamp . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/person> ?person . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/status> ?rowStatus . }}
 {local_status}}}"#
         );
-        let rows: Vec<Value> = serde_json::from_str(&store.query_async(stop, &sparql).await?)?;
+        let rows: Vec<Value> = serde_json::from_str(
+            &store
+                .viewing(guard.view())
+                .query_async(stop, &sparql)
+                .await?,
+        )?;
         for row in &rows {
             let s = |var: &str| row[var].as_str().unwrap_or("").to_string();
             let source = s("source");
@@ -291,8 +301,8 @@ pub(super) async fn attach_links(
 }
 
 /// One `__links` row from a result row binding `source`, `predicate`,
-/// `target`, `wireTarget`, `author`, `timestamp`, `proofKey`, `proofSig`,
-/// `proofAnchor` and `proofValid`, shaped as a `DecoratedLinkExpression`.
+/// `target`, `wireTarget`, `author`, `timestamp`, `wireTimestamp`, `proofKey`,
+/// `proofSig`, `proofAnchor` and `proofValid`, shaped as a `DecoratedLinkExpression`.
 pub(super) fn decorated_link(row: &Value) -> Value {
     let s = |var: &str| row[var].as_str().unwrap_or("").to_string();
     // Same decoding as `sparql_store::decode_proof_valid`: only a
@@ -303,7 +313,11 @@ pub(super) fn decorated_link(row: &Value) -> Value {
     let valid = s("proofValid") == "true";
     let mut row = json!({
         "author": s("author"),
-        "timestamp": s("timestamp"),
+        // The signed text of the time when the store keeps it apart from its own.
+        "timestamp": match s("wireTimestamp") {
+            w if w.is_empty() => s("timestamp"),
+            w => w,
+        },
         "data": {
             "source": s("source"),
             "predicate": s("predicate"),

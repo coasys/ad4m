@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use crate::{
     subject_proxy::SubjectProxy,
+    subscription::{open_query, LiveResults},
     types::{LinkExpression, LinkExpressionInput, LinkInput},
     ws_rpc::WsRpcClient,
 };
@@ -77,6 +78,24 @@ impl PerspectiveProxy {
             params["limit"] = serde_json::json!(v as i64);
         }
         self.ws.call("perspective.queryLinks", params).await
+    }
+
+    /// `perspective.subscribe` with a SPARQL query: its result, then each new result as the
+    /// links that it reads change. The query reads what `perspective.querySparql` reads.
+    pub async fn subscribe_sparql(&self, sparql: impl Into<String>) -> Result<LiveResults> {
+        let open = open_query(
+            self.ws.clone(),
+            self.perspective_uuid.clone(),
+            "sparql",
+            Value::String(sparql.into()),
+        );
+        LiveResults::start(
+            self.ws.clone(),
+            &self.perspective_uuid,
+            open,
+            Value::to_string,
+        )
+        .await
     }
 
     pub async fn infer(&self, prolog_query: String) -> Result<Value> {
@@ -421,8 +440,55 @@ pub fn class_keys(shapes: &[Value]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::class_keys;
+    use super::{class_keys, PerspectiveProxy};
+    use crate::{testkit::FakeExecutor, ws_rpc::WsRpcClient};
     use serde_json::json;
+    use std::{sync::Arc, time::Duration};
+
+    #[tokio::test]
+    async fn a_sparql_live_query_yields_its_result_and_then_each_changed_result() {
+        let fake = FakeExecutor::start().await;
+        let ws = Arc::new(WsRpcClient::connect(fake.url(), "").await.unwrap());
+        let proxy = PerspectiveProxy::new(ws.clone(), "p1".into());
+        let query = "SELECT ?s WHERE { ?s <test://p> ?o }";
+        let subscribe = tokio::spawn(async move { proxy.subscribe_sparql(query).await });
+
+        let request = loop {
+            let request = fake.next_request().await;
+            if request["type"] == "perspective.subscribe" {
+                break request;
+            }
+            if request["type"] == "events.watch" {
+                fake.reply(&request, json!(true)).await;
+            }
+        };
+        assert_eq!(request["params"]["sparql"], query);
+        assert_eq!(request["params"]["uuid"], "p1");
+        assert!(request["params"].get("model").is_none());
+        let id = request["params"]["subscriptionId"].as_str().unwrap();
+        fake.reply(
+            &request,
+            json!({"subscriptionId": id, "result": [{"s": "test://a"}], "revision": 0}),
+        )
+        .await;
+
+        let mut results = subscribe.await.unwrap().unwrap();
+        assert_eq!(results.next().await.unwrap(), json!([{"s": "test://a"}]));
+        fake.send(json!({
+            "type": "query-subscription-update",
+            "subscriptionId": id,
+            "revision": 1,
+            "added": [{"s": "test://b"}],
+            "removed": [],
+        }))
+        .await;
+        let next = tokio::time::timeout(Duration::from_secs(2), results.next())
+            .await
+            .expect("the update must reach the subscriber")
+            .unwrap();
+        assert_eq!(next, json!([{"s": "test://a"}, {"s": "test://b"}]));
+        ws.close().await;
+    }
 
     #[test]
     fn class_keys_name_a_shared_name_by_iri() {

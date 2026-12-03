@@ -100,7 +100,7 @@ A minimal shape's JSON form looks like this:
     }
   ],
   "constructor_actions": [
-    { "action": "addLink", "source": "this", "predicate": "rdf://type", "target": "recipe://Recipe" }
+    { "action": "addLink", "source": "this", "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": "recipe://Recipe" }
   ]
 }
 ```
@@ -260,7 +260,7 @@ class Recipe extends Ad4mModel {
 | `initial` | `any` | — | Default value written on creation. When `required: true` with no `initial`, the framework uses a sentinel value (`"literal:string:uninitialized"`) |
 | `local` | `boolean` | `false` | Store locally only — not synced to the network. Useful for user preferences or draft state |
 | `getter` | `string` | — | SPARQL SELECT expression for computed values. `<Base>` is replaced with the instance's URI at query time. Mutually exclusive with regular storage |
-| `transform` | `NodeExpression` | — | Declarative post-retrieval transform expressed as a SHACL-AF Node Expression. Evaluated in the Rust model query engine, not in JavaScript. See [Transforms](#the-transform-option) |
+| `transform` | `NodeExpression` | — | A transform of the value that a read gives, written as a SHACL-AF Node Expression. See [Transforms](#the-transform-option) |
 
 You can also use the `@Optional` decorator as an alias for `@Property` with `required: false` (the default), if you want to be explicit:
 
@@ -285,11 +285,12 @@ averageRating: number = 0;
 
 #### The `transform` option
 
-`transform` declares a post-hydration transformation as a **SHACL-AF Node
-Expression** — a small JSON-serialisable DSL that the Rust model query engine
-evaluates server-side. Transforms are part of the model's SHACL shape, so
-every consumer (JS, Rust, MCP, CLI) sees the same shape applied the same way
-and pays no per-instance JS lambda cost during query hydration.
+`transform` declares a change of the value that a read gives. It is a **SHACL-AF
+Node Expression**: a small language that you can write as JSON. The transform is
+a part of the SHACL shape of the model, so the SDK reads and the model query of
+the executor (MCP, CLI, Rust) apply it with the same rules.
+
+A comparison and a sort in a query use the stored value, not the transformed one.
 
 Compose transforms with builder functions exported from the package root:
 
@@ -304,8 +305,8 @@ import {
 
 @Model({ name: "Avatar" })
 class Avatar extends Ad4mModel {
-  // FileData stored via the file-storage language → decoded to a `data:` URI
-  // server-side using the shipped `fileToDataUri` built-in.
+  // FileData that the file-storage language holds. The built-in `fileToDataUri`
+  // gives it as a `data:` URI.
   @Property({
     through: "we://image",
     resolveLanguage: FILE_STORAGE_LANGUAGE,
@@ -335,12 +336,12 @@ class Avatar extends Ad4mModel {
 | :--- | :--- | :--- |
 | `focus()` | The current node's value | The input being transformed. Useful as a base case. |
 | `literal(v)` | A constant value | Strings, numbers, booleans. |
-| `path('predicate://uri')` | Value reached by traversing a predicate from the focus node | One hop. |
+| `path('predicate://uri')` | The value of one key of the focus value | The key is the last part of the URI, after `#`, `/` or `://`. |
 | `exists(expr)` | Boolean | Whether `expr` resolves to a non-empty value. |
 | `ifExpr(cond).then(a).else(b)` | `a` if `cond` is truthy, otherwise `b` | All three are themselves NodeExpressions. |
 | `concat(a, b, …)` | String concatenation of the arguments | Each argument is a NodeExpression. |
 | `coalesce(a, b, …)` | First non-null argument | Argument-order fallback. |
-| `fn('name', …args)` | Server-side function call | Used by built-ins like `fileToDataUri` (using `ad4m://fn/defaultFileDecode` fn) |
+| `fn(iri, [args])` | A built-in function | The only one is `ad4m://fn/defaultFileDecode`. An unknown function gives the focus value. |
 
 ##### When to use transforms
 
@@ -860,20 +861,19 @@ const first = await Message.page(perspective, 50, undefined, {
 - A cursor is opaque. Pass it back as it came; do not build one.
 - A cursor page has no `totalCount`; `page()` drops `count` along with `offset`. Use `paginate()` or `count()` for the total.
 
-**Supported orders.** No `order`, or one of `timestamp`, `createdAt` or `updatedAt`, `ASC` or `DESC`. Rows are ordered by their first link's timestamp, for `updatedAt` too. The instance id breaks ties, so no row is repeated or skipped. That holds while the link the timestamp is read from stays put: a class with a flag is probed on its flag link, which never moves; a class without one is probed on its first required property's link — or any link — so replacing that link moves the row, and an `ASC` walk can repeat it while a `DESC` walk skips it.
+**Supported orders.** No `order`, or `timestamp` or `createdAt`, `ASC` or `DESC`. Rows are in the order of the time of creation. The instance id breaks ties, so no row is repeated or skipped. That holds while the link that gives the time stays: a class with a flag takes the time of its flag link, which does not move. A class with no flag takes the time of the link of its first required property, so a new value of that property moves the row.
 
-**Refused.** The executor returns an error, rather than a wrong page, for a query that sends `after` (even `""`) and has:
+**Refused.** The SDK gives an error, not a wrong page, for a query that has `after` (also `""`) and one of these:
 
-- an order on a property, or more than one order key,
-- no `limit` above zero (`limit: 0` is a count, not a page — `count()` drops `after` for you),
-- a non-zero `offset` (`page()` drops `offset` for you),
-- a cursor taken from a page in the other direction, or a malformed cursor,
-- several classes (`Ad4mModel.findAllOf`), or an abstract class (it reads every class that has its properties); page those with `limit`/`offset`,
-- a `where` the store cannot evaluate,
+- an order that is not the time of creation, or more than one order key,
+- no `limit` (`count()` removes `after` for you),
+- an `offset` that is not zero (`page()` removes `offset` for you),
+- a cursor from a page in the other direction, or a cursor that no page gave,
+- a class that has no flag and no required property, or that has its own `createdAt` field,
 - a `parent` scope with `limitPerAnchor` or `levels`,
-- `after` inside an `include` sub-query (page a relation with `limit`/`offset`), on one class or over several.
+- `after` inside an `include` sub-query (page a relation with `limit` and `offset`).
 
-Subscriptions refuse `after` too: a subscription re-runs one query, so it would re-read the same page forever. `Model.query()` leaves it out.
+A live query gives no cursor page: `Model.query()` leaves `after` out.
 
 Use `paginate()` when you need page numbers, a total count, or another order.
 
@@ -941,13 +941,13 @@ This matters wherever `author` works as an authority check, such as role gating.
 - Author values: a DID, an array of DIDs (any of them), `{ not: did }` or `{ not: [dids] }`, and `{ contains: "..." }`.
 - Negation is explicit. `NOT: { agent: { eq: did, author: admin } }` means admin wrote no `agent -> did` link. `agent: { eq: did, author: { not: admin } }` means someone other than admin wrote one. If both admin and a peer wrote it, the first fails and the second passes.
 
-**Bare: ask who created the instance.** `{ author: me }` with no link-backed property beside it matches instances whose earliest link I wrote, the same value as the built-in `.author`. Mute lists (`{ author: { not: [...] } }`) work this way. Beside only a getter property or `timestamp` the `author` is bare too, because those have no link.
+**Bare: ask who created the instance.** `{ author: me }` with no link-backed property beside it matches instances whose earliest link I wrote, the same value as the built-in `.author`. Mute lists (`{ author: { not: [...] } }`) work this way. Beside only `createdAt`, `updatedAt` or `timestamp` the `author` is bare too, because a time is not a link of a field.
 
 **Side by side: both.** A top-level `author` beside property or relation conditions in the same object is short for the bare `author` plus the same `author` nested under each of those properties. `{ agent: did, note: "x", author: admin }` needs admin to have created the instance and written both links; `author: { not: admin }` negates both halves. For an instance one agent created and wrote alone, this gives the same answer as the bare reading. It is narrower otherwise, so it never matches more than either reading. A `none` quantifier beside it is not scoped, since "admin linked none" would be wider than "none".
 
 **Scope stays in its object.** A top-level `author` does not reach into `AND`/`OR`/`NOT` sub-clauses, and an `author` inside a sub-clause applies only to its own object's properties. `{ agent: did, OR: [{ author: admin }, { author: lead }] }` is a bare `agent` condition and a bare `author`. Write `{ agent: { eq: did, author: [admin, lead] } }` for "admin or lead wrote the `agent` link".
 
-**Where it runs, and when it is refused.** A per-link `author` (nested, or the per-link half of side by side) is checked in the store, on each link's own author, so `findAll`, `count` and paginated queries agree. If any part of the query can only be evaluated after it runs (`timestamp`, a getter property, a relation `some`/`none` whose clause the store cannot express, or an operator the store cannot express), a per-link `author` makes the query fail with an error. At that stage each instance has only its single `.author`, and the engine refuses rather than check the wrong author. `author` nested under a getter property, `timestamp` or `id` is an error too, since there is no link to check.
+**Where it runs, and when it is refused.** The query checks the author of each link in the store, so `findAll`, `count` and pages agree. The query is refused when an `author` is nested under `id`, `createdAt`, `updatedAt`, `timestamp` or a getter property, because there is no link to check. A getter property beside a top-level `author` is refused for the same cause. Two different `contains` conditions on the author of one link are refused. A class that does not have the field matches nothing.
 
 A condition on the value alone, such as `{ agent: did }`, accepts a link from any author. The instance JSON does not change: `.author` is still the author of the earliest link, and a property still reads its latest value.
 
@@ -1015,9 +1015,9 @@ const recipes = await Recipe.findAll(perspective, {
 });
 ```
 
-The sub-query accepts: `where`, `order`, `limit`, `offset`, `include`, and `properties`.
+The sub-query accepts: `where`, `order`, `limit`, `offset`, `include`, `includeAll`, `properties`, `links`, `preferClasses`, `polymorphic`, and a `linkStatus` equal to that of the query.
 
-`limit` and `offset` apply to **each parent** on its own: `include: { comments: { limit: 5 } }` on a page of twenty recipes gives every recipe its own five comments (chosen by the include's `order`, or oldest first without one). A comment linked from two recipes counts toward each. A `polymorphic` include refuses both.
+`limit` and `offset` apply to **each parent** on its own: `include: { comments: { limit: 5 } }` on a page of twenty recipes gives every recipe its own five comments (chosen by the include's `order`, or oldest first without one). A comment linked from two recipes counts toward each.
 
 ### Sparse Fieldsets with `properties`
 
@@ -1056,10 +1056,10 @@ post.__links["app://revoked"]; // [] when there is no such link
 ```
 
 - **Entries** are property or relation names the model declares, or absolute predicate IRIs. An IRI may be one the model does not declare. If an entry matches both, the name wins.
-- **Rows** have the shape of the `LinkExpression` that `perspective.get()` returns (`LinkRow` in the SDK). That includes `proof.valid` / `proof.invalid`, the signature verdict the executor recorded when it stored the link. `valid` is `true` only when the signature verifies against `author`. Links whose signature did not verify are left out unless the query sets `includeUnverified` (see [Unverified Links](#unverified-links)), so by default every row reads `valid: true`. With `includeUnverified`, a link stored without a proof arrives with an empty `key` and `signature` and `valid: false`. `invalid` is always `!valid` (never `null`), as in `perspective.get()`, so `invalid: true` covers both a failed signature and a link nobody signed; to tell them apart, check whether `proof.signature` is empty. Anything that acts on a row, such as counting a vote or honouring a grant, should still require `proof.valid`, so it stays correct when the query sets `includeUnverified`. `data.target` is the target exactly as it was signed (a literal written in another encoding than `Literal.from(v).toUrl()` keeps its original bytes), and the verdict was computed over those bytes, so verifying `proof` yourself gives the same answer. Each row also carries the link's `status` (`"SHARED"` or `"LOCAL"`, as `perspective.get()` spells it). It is not signed: it says where this executor holds the link, not who wrote it. Rows are sorted oldest first, and ties have a fixed order, so every replica returns the same array.
+- **Rows** have the shape of the `LinkExpression` that `perspective.get()` returns (`LinkRow` in the SDK). That includes `proof.valid` / `proof.invalid`, the signature verdict that the executor recorded when it stored the link, and `proof.anchor` when the link has one (it is a part of the signed bytes). A read sees only the links whose signature verified against `author` (see [Unverified Links](#unverified-links)), so each row has `valid: true` and `invalid: false`. `person` is there when ADAM knows the person of the signing key. `data.target` is the target exactly as it was signed (a literal written in another encoding than `Literal.from(v).toUrl()` keeps its original bytes), and the verdict was computed over those bytes, so verifying `proof` yourself gives the same answer. Each row also carries the link's `status` (`"SHARED"` or `"LOCAL"`, as `perspective.get()` spells it). It is not signed: it says where this executor holds the link, not who wrote it. Rows are sorted oldest first, and ties have a fixed order, so every replica returns the same array.
 - **Per-item provenance for collections:** `links: ["members"]` answers "who added each member, when, and does their signature hold". The plain `members` array stays as it is.
 - **Every requested entry is present** on every returned instance, as `[]` when it has no such link. A query that doesn't ask has no `__links` key.
-- **Errors instead of `[]`:** the query fails for an entry that is neither a declared name nor an absolute IRI, such as a typo. It also fails for a reverse relation (`@BelongsToOne` / `@BelongsToMany`). Those links point *at* the instance, and `links` reads outgoing links only, so ask for the relation on the class at the other end.
+- **Errors instead of `[]`:** the query fails for an entry that is neither a declared name nor an absolute IRI, such as a typo. It also fails for a getter property and for a reverse relation (`@BelongsToOne` / `@BelongsToMany`). Those links point *at* the instance, and `links` reads outgoing links only, so ask for the relation on the class at the other end.
 - **Additive:** the rows are read by a separate query over the returned page. Asking for them never changes `createdAt`, `updatedAt` or any property value. `links` works with `where`, `order`, pagination, `properties` and inside an `include` sub-query (`include: { comments: { links: ["app://flag"] } }`).
 - **Subscriptions:** `subscribe()` re-runs when a link on any requested entry is added or removed, including an IRI the class does not declare and entries inside an `include` sub-query. A subscribed revocation check therefore updates when the tombstone is written.
 - **Local properties:** for a property declared `local: true`, only the agent's own local links are returned, the same rule hydration applies.
@@ -1113,16 +1113,16 @@ Each result is an instance of the class it was read as, and carries `__subjectCl
 
 | Situation | Result |
 |---|---|
-| A record conforms to several of the classes | Returned once, when any of its readings passes the query (`where`, `linkStatus`, `includeUnverified`), the same answer a query per class gives. It is read as a class whose reading passes: the first such `preferClasses` entry (a target class IRI or a name; by default the classes given, in order), otherwise the most specific of them. A reading the query cannot see, such as a Local flag under `linkStatus: "shared"`, is never chosen. |
+| A record conforms to several of the classes | Returned once, when any of its readings passes the query (`where`, `linkStatus`), the same answer a query per class gives. It is read as a class whose reading passes: the first such `preferClasses` entry (a target class IRI or a name; by default the classes given, in order), otherwise the most specific of them. A reading the query cannot see, such as a Local flag under `linkStatus: "shared"`, is never chosen. |
 | `where` on a property a class does not declare | That class's rows are excluded. `{ status: "open" }` returns only records that have an open status. |
 | `order` on a property a class does not declare, or a record with no value | Those rows sort last in both directions. Ties are broken by id. |
 | `limit` / `offset` | Applied once, over the union, after `where` and `order`. `totalCount` counts the union after `where`. Without `order`, paging uses `createdAt` ascending, then id. |
 | `include` or a `$` projection over a relation a class does not declare | Skipped for that class's rows. |
-| `Ad4mModel.queryOf(...)` | One executor subscription per handle, over all the classes. It re-runs when a write could change the record of any of the classes, and sends the change as an update. The same classes in another order give the same result; each handle still holds its own subscription. |
+| `Ad4mModel.queryOf(...)` | One live handle over all the classes. It watches the SPARQL queries of the read, and reads again when an answer changes. The same classes in another order give the same result. |
 
-These are refused with an error rather than approximated: a `parent` scope with `limitPerAnchor` or `levels` (each class would slice its own rows per anchor), and an `order` key on a related record (`"author.name"`), which needs every class to declare the relation. A `parent` given as a model class must resolve to the same predicate for every class; otherwise pass the predicate itself. Likewise a `$` projection that two classes declare over relations to different target classes is refused; query those classes separately.
+A `parent` given as a model class must resolve to the same predicate for every class. If it does not, the query is refused: give the predicate itself.
 
-The raw RPC takes the classes as an array: `perspective.modelQuery(["Placement", "EdgeRoute"], JSON.stringify({ limit: 50 }))`.
+The raw RPC of the executor takes the classes as an array: `perspective.modelQuery(["Placement", "EdgeRoute"], JSON.stringify({ limit: 50 }))`.
 
 ### Abstract Classes
 
@@ -1146,7 +1146,7 @@ const everything = await Readable.findAll(perspective);
 const mentions = await Readable.findAll(perspective, { where: { text: { contains: "@data" } } });
 ```
 
-A query over an abstract class is a [union query](#querying-several-classes-at-once) over the classes it matches, with the same rules and limits. `modelQuery("Readable", …)` and `Ad4mModel.query(perspective, …, { className: "Readable" })` work the same way.
+A query over an abstract class is a [union query](#querying-several-classes-at-once) over the classes it matches, with the same rules and limits. The raw `modelQuery("Readable", …)` works the same way. `Ad4mModel.query(perspective, …, { className: "Readable" })` does too, if the application declared a model class with that name.
 
 | Rule | Detail |
 |---|---|
@@ -1220,41 +1220,37 @@ The rules:
 
 ### Unverified Links
 
-Every link carries its author's signature, and the executor checks it when the link is stored. Queries only hydrate from links whose signature verified. A link that fails the check is withheld, for example a gossiped link whose data was changed after signing. Such a link never becomes a property value, a relation target, the instance's `author` or its `updatedAt`, even when it is newer than the signed value. Last-write-wins would otherwise let it win. It is also left out of the rows under [`__links`](#per-link-rows-with-links) and of the sort keys behind `order` with `limit`/`offset`.
+Every link carries its author's signature, and the executor checks it when the link is stored. A read of a model class uses only the links whose signature verified. A link that fails the check is withheld, for example a gossiped link whose data was changed after signing. Such a link never becomes a property value, a relation target, the instance's `author` or its `updatedAt`, even when it is newer than the signed value. Last-write-wins would otherwise let it win. It is also left out of the rows under [`__links`](#per-link-rows-with-links) and of the sort keys behind `order` with `limit`/`offset`.
 
-A link that arrives from a Neighbourhood is checked before it is stored. If its signature does not verify against its `author`, the executor drops it, so no query returns it, not even with `includeUnverified`. A copy of a link this agent holds as Local is dropped too, and so is a removal of one. Once a link is stored with a signature that verifies, a later copy of it (same author, source, predicate, target and timestamp) does not replace its signature, key or signed target bytes, whichever way it arrives ([#1146](https://github.com/coasys/ad4m/issues/1146)).
+A link that arrives from a Neighbourhood is checked before it is stored. If its signature does not verify against its `author`, the executor drops it, so no query returns it, not even one that asks for unverified links. A copy of a link this agent holds as Local is dropped too, and so is a removal of one. Once a link is stored with a signature that verifies, a later copy of it (same author, source, predicate, target and timestamp) does not replace its signature, key or signed target bytes, whichever way it arrives ([#1146](https://github.com/coasys/ad4m/issues/1146)).
 
-This includes a typed relation such as `@HasMany(() => Comment, { through: "recipe://comment" })`, whose generated conformance getter the executor filters too. A relation `where`, as in `@HasMany(() => Comment, { through: "recipe://comment", where: { status: "approved" } })`, reads each target's values through the same filter, so an unverified `status` link neither admits a comment nor drops one. A `getter` you write yourself is different: the executor runs it as written, so `includeUnverified` does not apply to it and it reads unverified links too. To skip them, join the link's verdict in the getter:
+This includes a typed relation such as `@HasMany(() => Comment, { through: "recipe://comment" })`: its targets are the ids that the type index holds as a `Comment`. A relation `where`, as in `@HasMany(() => Comment, { through: "recipe://comment", where: { status: "approved" } })`, reads the values of each target from admitted links, so an unverified `status` link neither admits a comment nor drops one. A `getter` that you write obeys the same rule without a pattern of its own: its SPARQL runs on the [dataset](/developer-guides/sparql-queries#what-a-query-sees) of the read, which holds admitted links only. A read with `linkStatus: "shared"` refuses a getter.
 
 ```typescript
 @HasMany({
-  getter: `SELECT ?target WHERE {
-    <Base> <recipe://comment> ?target .
-    ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <Base> <recipe://comment> ?target )>> ;
-       <ad4m://ontology/proofValid> "true" .
-  }`,
+  getter: `SELECT ?target WHERE { <Base> <recipe://comment> ?target . }`,
 })
 comments: string[] = [];
 ```
 
-To *show* an unverified claim, for example a UI that marks a value as unverified, opt in:
+The reads of a model class have no option that changes this rule. To *show* an unverified claim, for example a user interface that marks a value as unverified, read the links with `perspective.queryLinks` and set `includeUnverified` on the `LinkQuery`:
 
 ```typescript
-const recipes = await Recipe.findAll(perspective, { includeUnverified: true });
+const links = await perspective.queryLinks(new LinkQuery({ source: recipeId, includeUnverified: true }));
 ```
 
-Included relations inherit the setting unless their own sub-query sets `includeUnverified`. Never use the opt-in for data you act on, such as vote counts or role checks.
+Never act on such a link, for example in a vote count or a role check.
 
-**Selection follows the same rule.** Unverified links are skipped both by what *hydrates* an instance and by what decides *which* instances match: `where` conditions (a nested or side-by-side `author`, relation membership, `NOT`), the class's flags, `count`/`totalCount`, the sort order behind `limit`/`offset`, a `parent` scope's link, and what a `$` projection counts or lists, `transitive` projections included. So a forged link cannot:
+**Selection follows the same rule.** Unverified links give no value to an instance and take no part in the choice of instances: `where` conditions (a nested or side-by-side `author`, relation membership, `NOT`), `count` and `totalCount`, the order behind `limit` and `offset`, the link of a `parent` scope, and what a `$` projection counts or lists, `transitive` projections included. So a forged link cannot:
 
 - make an existing node an instance of a class it was never flagged as,
 - select an instance by a value it does not hydrate with, or satisfy `{ agent: { eq: did, author: admin } }` by claiming admin as its author,
 - exclude an instance through `NOT`,
 - change a count, reorder a page or push a genuine instance off it.
 
-With `includeUnverified: true`, selection reads unverified links as well, the same as hydration. The one exception is a hand-written `getter` (see above).
+An instance is a member of a class only through links with a valid signature.
 
-> **Links stored before [#1141](https://github.com/coasys/ad4m/pull/1141):** a link whose literal target was not encoded the way the SDK encodes it (a raw space as in `literal:string:Write the guide`, raw `literal:json:{"a":1}`, or `-_.~` escaped by `expression.create(_, "literal")`) and that was stored before #1141 reads back in the canonical encoding. The node that signed it still returns it, but the copy it publishes to a Neighbourhood does not verify, so joiners drop it when it arrives and do not return it even with `includeUnverified`. Literals written by the SDK (`Literal.from(v).toUrl()`) and links written after #1141 are not affected.
+> **Links stored before [#1141](https://github.com/coasys/ad4m/pull/1141):** a link whose literal target was not encoded the way the SDK encodes it (a raw space as in `literal:string:Write the guide`, raw `literal:json:{"a":1}`, or `-_.~` escaped by `expression.create(_, "literal")`) and that was stored before #1141 reads back in the canonical encoding. The node that signed it still returns it, but the copy it publishes to a Neighbourhood does not verify, so joiners drop it when it arrives and do not return it. Literals written by the SDK (`Literal.from(v).toUrl()`) and links written after #1141 are not affected.
 
 ### Reading by Link Status
 
@@ -1268,36 +1264,46 @@ const cards = await Card.findAll(perspective, { linkStatus: "shared" });
 const drafts = await Card.findAll(perspective, { linkStatus: "local" });
 ```
 
-Use `linkStatus: "shared"` when the result is shown to another user: no Local link is used for the values returned or to decide which instances are returned (`where`, the class's flags, `count`/`totalCount`, the order behind `limit`/`offset`, `parent` scopes and `$` projections). An instance whose flag links are all Local is not an instance under `"shared"`, and under `"local"` an instance needs a Local flag link to be returned at all. The same holds for the targets of a typed relation: under `"local"` it lists only targets flagged in a Local link. Under `"shared"`, a `local: true` property always comes back empty. Typed relations are filtered too, including the ones filled by the SDK's generated conformance getter; a hand-written `getter` runs as written and reads links of any status. Included relations and `$` projection targets inherit the setting, unless an include's own sub-query sets `linkStatus`. The [`__links` rows](#per-link-rows-with-links) are restricted the same way: under `"shared"` they list only Shared links.
+Use `linkStatus: "shared"` when the result is shown to another user: no Local link is used for the values returned or to decide which instances are returned (`where`, `count`/`totalCount`, the order behind `limit`/`offset`, `parent` scopes and `$` projections). An instance whose flag links are all Local is not an instance under `"shared"`. Under `"local"` and with no status, an instance is a member of its class through Shared or Local links, and `"local"` only restricts the links that give its values. Under `"shared"`, a `local: true` property always comes back empty. Typed relations are filtered too. A getter is SPARQL on all the links of the dataset, so a read with `linkStatus: "shared"` refuses a class that has one (this includes a relation with a `where`). Included relations and `$` projection targets use the same setting. The [`__links` rows](#per-link-rows-with-links) are restricted the same way: under `"shared"` they list only Shared links.
 
-`linkStatus` and [`includeUnverified`](#unverified-links) are independent and both apply to the same link: a link is read only when it has the requested status **and** its signature verified (or the query sets `includeUnverified`). For a Local link whose signature did not verify:
+`linkStatus` does not change the signature rule: a link is read only when it has the status that you ask for **and** its signature verified (see [Unverified Links](#unverified-links)). An include or a `$` projection reads with the status of the query, so an include whose sub-query sets a different `linkStatus` is refused.
 
-| `linkStatus` | `includeUnverified` | Read? |
-| --- | --- | --- |
-| unset | unset | no (unverified) |
-| unset | `true` | yes |
-| `"local"` | unset | no (unverified) |
-| `"local"` | `true` | yes |
-| `"shared"` | unset or `true` | no (Local) |
+Class membership comes from the type index of the executor, which keeps two answers: one from Shared links only, and one from Shared and Local links. `"shared"` reads the first. A link whose signature did not verify gives no membership.
 
-The class's flag is read the same way, so which status the flag link has decides whether an instance is returned at all. A Local note on an instance flagged only in a Shared link (your private note on a shared card) is read with no `linkStatus`, but the instance is not returned under `"local"`:
+A link makes an instance a member when it is a flag or a required property of the class. A class with no flag value and no required property is not in the index. A query for it tests the links when it runs, and `linkStatus` applies to that test.
 
 | Flag link | `linkStatus` unset | `"local"` | `"shared"` |
 | --- | --- | --- | --- |
-| Shared only | returned | not returned | returned |
+| Shared only | returned | returned | returned |
 | Local only | returned | returned | not returned |
 | both | returned | returned | returned |
 
 ### Query Engine
 
-`Ad4mModel` uses the **SPARQL query engine** for all query operations. The executor compiles queries to SPARQL for Oxigraph to execute, then hydrates results back into model instances.
+The SDK compiles each read of a model class to SPARQL, and sends it with `perspective.querySparql`. The executor runs the SPARQL. The SDK makes model instances from the rows. A page of the newest or the oldest instances, and a count of one class, use shapes that the ordered index of the executor answers.
 
 ```typescript
-// All queries execute server-side via SPARQL
 const recipes = await Recipe.findAll(perspective, { where: { rating: { gt: 4 } } });
 ```
 
-For advanced graph traversal and direct SPARQL access, see the [SPARQL Queries Guide](/developer-guides/sparql-queries).
+A query that the SDK cannot compile is refused with an error that starts with `ad4m query:`. No other path answers it.
+
+For your own SPARQL, see the [SPARQL Queries Guide](/developer-guides/sparql-queries).
+
+### `findBySparql`
+
+`findBySparql(classes, perspective, query?, options?)` is the function that all the reads of the model classes use. It reads one or more classes and gives a page: `results`, and `totalCount` and `nextCursor` when the query asks for them.
+
+```typescript
+import { findBySparql } from "@coasys/ad4m";
+
+const { results } = await findBySparql([Recipe], perspective, {
+  where: { difficulty: "easy" },
+  order: { createdAt: "DESC" },
+  limit: 20,
+  include: { chef: true },
+});
+```
 
 ### PerspectiveProxy Introspection APIs
 
@@ -1348,34 +1354,29 @@ count.dispose();
 page.dispose();
 ```
 
-`Model.query(perspective, query?, options?)` returns a `LiveQuery<Page<T>>` and `perspective.liveSparql(sparql)` a `LiveQuery<SparqlRows>`. `getSnapshot()` returns the same object until the result, the status or `reopening` changes, so it fits `useSyncExternalStore(live.subscribe, live.getSnapshot)`. A result equal to the last emits nothing. Over the wire, `Model.query()` calls the `perspective.subscribe` RPC with `model`, and `liveSparql()` with `sparql`.
+`Model.query(perspective, query?, options?)` returns a `LiveQuery<Page<T>>` and `perspective.liveSparql(sparql)` a `LiveQuery<SparqlRows>`. `getSnapshot()` returns the same object until the result, the status or `reopening` changes, so it fits `useSyncExternalStore(live.subscribe, live.getSnapshot)`. A result equal to the last emits nothing. `Model.query()` opens a `liveSparql` query for each SPARQL query of the read, and `liveSparql()` calls the `perspective.subscribe` RPC with `sparql`.
 
 Always call `dispose()` when you're done with a live query to prevent memory leaks.
 
 #### What re-runs a subscription
 
-The executor re-runs a subscribed query when a write can change its result.
-That covers the records the query reads beyond its own class: an edit to an
-`include`d record (a comment's text under `include: { comments: true }`), and a
-linked record that starts or stops matching a typed relation (`@HasMany(() =>
+The SDK reads again when the answer of one of the SPARQL queries of the read
+changes. That covers the records the read uses beyond its own class: an edit to
+an `include`d record (a comment's text under `include: { comments: true }`), and
+a linked record that starts or stops matching a typed relation (`@HasMany(() =>
 Comment)` lists only targets that carry `Comment`'s flag and required
 properties, so `post.comments` updates when one does, with or without
-`include`). It does not cover a record of another class: creating a `Note` does
-not re-run a `Post` subscription, even when both classes use the same flag
-predicate. A query over several classes (`Ad4mModel.queryOf`) is one
-subscription that re-runs on a write any of its classes would re-run on. When
-the result changes, the executor sends only the change (the records added,
-updated and removed, with the new `totalCount` when the query set `count: true`), and the `LiveQuery` applies it to
-the result it holds before calling your callback.
+`include`). A query over several classes (`Ad4mModel.queryOf`) is one live
+handle. The SDK calls your callback only when the result changes.
 
 #### Subscriptions and `dispose()`
 
-Handles on one client with the same perspective, query and parameters (two
-components showing the same list, for example) share one executor subscription,
-tied to its connection. Each handle has its own listeners and its own result,
-built from the shared one, and its `first` is the result as it is when the handle
-opens. Disposing one never stops the other's updates; the subscription ends 30 s
-(`keepAliveMs`) after the last handle is disposed.
+`liveSparql` handles on one client with the same perspective and query share one
+executor subscription, tied to its connection. So two components that show the
+same list share the executor subscriptions of their reads. Each handle has its
+own listeners and its own result. Disposing one never stops the updates of the
+other. A subscription ends 30 s (`keepAliveMs`) after the last handle is
+disposed.
 
 `dispose()` ends the subscription on the client at once and tells the executor,
 and is valid before the first value. Calling it again does nothing. The executor
@@ -1425,7 +1426,7 @@ For lower-level batch control, see the [Batch Operations Guide](/developer-guide
 | `findOne` | `findOne(perspective, query?)` | First matching instance or `null` |
 | `findAllAndCount` | `findAllAndCount(perspective, query?)` | Results + total count |
 | `paginate` | `paginate(perspective, pageSize, page, query?)` | Paginated results (by offset) |
-| `page` | `page(perspective, pageSize, after?, query?)` | One cursor page in timestamp order, with `nextCursor` |
+| `page` | `page(perspective, pageSize, after?, query?)` | One cursor page in the order of the time of creation, with `nextCursor` |
 | `register` | `register(perspective)` | Install the SHACL schema in the perspective |
 | `transaction` | `transaction(perspective, fn)` | Atomic batch operation |
 | `query` | `query(perspective, query?, options?)` | A live query: a `LiveQuery` of the current page, updated on each change |
@@ -1448,7 +1449,7 @@ console.log(meta.relations);   // [{ name: "comments", predicate: "recipe://comm
 
 ## Relation Filtering
 
-When a relation has a `target` model, AD4M can auto-generate a conformance filter that only returns linked instances matching the target model's shape (checking flags and required properties):
+When a relation has a `target` model, a read gives only the linked nodes that are instances of that model: nodes that have its flags and required properties. A target model with no flag and no required property does not filter.
 
 ```typescript
 @Model({ name: "MainCourse" })
@@ -1485,7 +1486,7 @@ class TaskBoard extends Ad4mModel {
 
 | Option | Effect |
 |--------|--------|
-| `target: () => Model` | Auto-generates conformance filter from model shape |
+| `target: () => Model` | Gives only the instances of the target model |
 | `where: { ... }` | Value-based filtering using query DSL |
 | `filter: false` | Opt out of auto-filtering even when `target` is set |
 | `getter: "..."` | Raw SPARQL getter (escape hatch, mutually exclusive with `target`/`through`) |

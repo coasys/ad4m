@@ -130,12 +130,54 @@ async fn a_cancelled_import_still_queues_its_checks() {
     assert!(perspective.sparql_store.has_data());
 }
 
+/// A link by `signer`, a key of an identity log: anchored at `anchor`, or over the old signed
+/// bytes (no anchor).
+fn device_link(
+    signer: &dyn ad4m_identity_core::build::Signer,
+    anchor: Option<u64>,
+    target: &str,
+) -> crate::types::DecoratedLinkExpression {
+    let key = signer.key();
+    let data = crate::types::Link {
+        source: "ad4m://s".to_string(),
+        predicate: Some("ad4m://p".to_string()),
+        target: target.to_string(),
+    }
+    .normalize();
+    let at = chrono::Utc::now();
+    let timestamp = at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let bytes = match anchor {
+        Some(anchor) => {
+            crate::agent::signatures::anchored_signing_bytes(&data, &timestamp, anchor).unwrap()
+        }
+        None => crate::agent::signatures::hash_data_and_timestamp(&data, &at),
+    };
+    (
+        LinkExpression {
+            author: format!("did:key:{key}"),
+            timestamp,
+            data,
+            proof: crate::types::ExpressionProof {
+                key: format!("did:key:{key}#{key}"),
+                signature: hex::encode(signer.sign(&bytes)),
+                anchor,
+            },
+            status: Some(LinkStatus::Shared),
+        },
+        LinkStatus::Shared,
+    )
+        .into()
+}
+
 /// After an import, a notification whose trigger only the imported links
 /// satisfy is queued for evaluation, subscriptions re-check every query,
 /// and the imported link answers the trigger — all without a published
 /// diff.
 #[tokio::test(flavor = "multi_thread")]
 async fn import_queues_every_derived_state_check_a_diff_would_have() {
+    use crate::identity::cache::tests::TestLog;
+    use crate::identity::cache::{global_key_map, TrustedLog};
+
     let perspective = import_test_perspective();
     let main_did =
         AgentService::with_global_instance(|a| a.did.clone()).expect("the test agent has a DID");
@@ -147,7 +189,7 @@ async fn import_queues_every_derived_state_check_a_diff_would_have() {
                 app_name: "import-test".to_string(),
                 app_url: "https://example.org".to_string(),
                 app_icon_path: String::new(),
-                trigger: "SELECT ?p ?o WHERE { <ad4m://notify/s> ?p ?o }".to_string(),
+                trigger: "SELECT ?p ?o WHERE { <ad4m://s> ?p ?o }".to_string(),
                 perspective_ids: vec![perspective.uuid.clone()],
                 webhook_url: "http://localhost:1/hook".to_string(),
                 webhook_auth: crate::Secret::new(""),
@@ -163,16 +205,25 @@ async fn import_queues_every_derived_state_check_a_diff_would_have() {
         "nothing matches before the import"
     );
 
-    let signer = TestSigner::generate();
-    let file = export_file(vec![(
-        link(&signer, "ad4m://notify/s", "ad4m://p", "ad4m://notify/t"),
-        LinkStatus::Shared,
-    )
-        .into()]);
+    // A trigger reads admitted links only, so the signer's log must be held: the import then
+    // judges the link `valid`.
+    let log = TestLog::new(175);
+    let chain = log.chain();
+    let map = global_key_map();
+    map.publish(
+        &log.scid(),
+        TrustedLog {
+            state: chain.state().clone(),
+            trusted: chain.head().seq,
+        },
+    );
+    map.note_confirmed(&log.scid(), chrono::Utc::now().timestamp() as u64);
+    let file = export_file(vec![device_link(&log.device, Some(0), "ad4m://notify/t")]);
     perspective
         .import_links_file(file.path())
         .await
         .expect("the import succeeds");
+    map.forget(&log.scid());
 
     assert!(
         perspective
@@ -216,47 +267,7 @@ mod verdicts {
     use crate::identity::cache::{global_key_map, TrustedLog};
     use crate::identity::resolver::Resolver;
     use crate::identity::verdict::LinkVerdict;
-    use ad4m_identity_core::build::Signer;
     use std::sync::Arc;
-
-    /// A link by `signer`, a key of `log`: anchored at `anchor`, or over the old signed bytes
-    /// (no anchor).
-    fn device_link(
-        signer: &dyn Signer,
-        anchor: Option<u64>,
-        target: &str,
-    ) -> crate::types::DecoratedLinkExpression {
-        let key = signer.key();
-        let data = crate::types::Link {
-            source: "ad4m://s".to_string(),
-            predicate: Some("ad4m://p".to_string()),
-            target: target.to_string(),
-        }
-        .normalize();
-        let at = chrono::Utc::now();
-        let timestamp = at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let bytes = match anchor {
-            Some(anchor) => {
-                crate::agent::signatures::anchored_signing_bytes(&data, &timestamp, anchor).unwrap()
-            }
-            None => crate::agent::signatures::hash_data_and_timestamp(&data, &at),
-        };
-        (
-            LinkExpression {
-                author: format!("did:key:{key}"),
-                timestamp,
-                data,
-                proof: crate::types::ExpressionProof {
-                    key: format!("did:key:{key}#{key}"),
-                    signature: hex::encode(signer.sign(&bytes)),
-                    anchor,
-                },
-                status: Some(LinkStatus::Shared),
-            },
-            LinkStatus::Shared,
-        )
-            .into()
-    }
 
     /// A resolver on a fake store serving `log`, as the agent language would; `down`: the key
     /// index never answers. Its cache feeds the process-wide key map, which the import and the
@@ -329,6 +340,46 @@ mod verdicts {
         .unwrap();
         assert_eq!(changed, 1, "the sweep rewrites the imported link");
         assert_eq!(stored_verdict(&perspective), Some(LinkVerdict::Flagged));
+        map.forget(&log.scid());
+    }
+
+    /// A plain SPARQL read sees admitted links only: an imported link that is `cantCheck` is
+    /// not in it until the sweep judges the link `valid`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plain_read_sees_an_imported_cant_check_link_once_the_sweep_judges_it() {
+        let perspective = import_test_perspective();
+        let log = TestLog::new(176);
+        let map = global_key_map();
+        map.forget(&log.scid());
+        let read = || {
+            perspective
+                .sparql_store
+                .query_client(
+                    &crate::perspectives::sparql_store::EvalStop::none(),
+                    "SELECT ?o WHERE { <ad4m://s> <ad4m://p> ?o }",
+                    None,
+                )
+                .unwrap()
+        };
+
+        import(
+            &perspective,
+            vec![device_link(&log.device, None, "ad4m://t")],
+        )
+        .await;
+        assert_eq!(stored_verdict(&perspective), Some(LinkVerdict::CantCheck));
+        assert!(!read().contains("ad4m://t"), "{}", read());
+
+        let (resolver, _dir) = resolver_for(&log, false);
+        let changed = crate::identity::with_test_resolver(
+            resolver,
+            perspective.recheck_links(&crate::perspectives::Recheck::CantCheck),
+        )
+        .await
+        .unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(stored_verdict(&perspective), Some(LinkVerdict::Valid));
+        assert!(read().contains("ad4m://t"), "{}", read());
         map.forget(&log.scid());
     }
 

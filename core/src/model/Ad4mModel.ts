@@ -3,7 +3,9 @@ import { CallOptions } from "../apiClient";
 import { makeRandomId } from "./util";
 import { getPropertiesMetadata, getRelationsMetadata, setPropertyRegistryEntry, setRelationRegistryEntry, Model } from "./decorators";
 import type { PropertyOptions, PropertyMetadataEntry, RelationMetadataEntry } from "./decorators";
-import { requireSingleParent, requireTotalCount, resolveParentPredicate, resolveParentRelation } from "./query-common";
+import { requireSingleParent, resolveParentRelation } from "./parent";
+import { findBySparql, modelByName, type ReadHooks, watchBySparql } from "./sparql-mapper";
+import { SUBJECT_CLASS_KEY } from "../query/terms";
 import { isArrayType, determinePredicate, determineNamespace, buildModelFromJSONSchema } from "./json-schema";
 import type { SHACLShape } from "../shacl/SHACLShape";
 import type { RegisterResult } from "../generated/api/RegisterResult";
@@ -19,10 +21,9 @@ import type {
   Scope, IncludeMap, Query,
   GetOptions, Page, ResultsWithTotalCount,
   PaginationResult, CursorPage, PropertyMetadata, RelationMetadata, ModelMetadata,
-  IncludeProjection,
   TypedQuery, IncludeExtras, IncludeOf, LinksMap,
 } from "./types";
-import { isContainedScope, isContainmentTraversal, isTraverseScope } from "./types";
+import { isContainedScope } from "./types";
 
 
 
@@ -30,33 +31,9 @@ import { isContainedScope, isContainmentTraversal, isTraverseScope } from "./typ
 // Helpers for Rust-side include resolution
 // ---------------------------------------------------------------------------
 
-/**
- * Construct a model class instance from a plain JSON object returned by the
- * Rust endpoint.  Recursively converts included relation values (which come
- * back as plain JSON objects) into proper model class instances.
- */
-/**
- * Key under which the executor returns a polymorphically-hydrated instance's
- * concrete class.
- *
- * Half of a wire contract: the writer is `SUBJECT_CLASS_KEY` in
- * `rust-executor/src/perspectives/model_query/relations.rs`, and the two are
- * separate literals in separate languages. Renaming one alone does not fail to
- * compile — it degrades to every instance staying plain JSON, which looks
- * identical to a relation that declared no classes to build.
- * `tests/js/tests/model/model-polymorphic.test.ts` drives both ends against one
- * executor, so the drift fails a test rather than a user's query.
- *
- * The value is the class's target class IRI (two classes may share a name):
- * {@link classKey} of the class it was read as. The executor also returns
- * `__subjectClasses`, the whole set this one names the head of, by target
- * class IRI. Nothing here reads it — it rides onto the instance with every
- * other JSON key, for a caller that wants to know a choice was made.
- */
-const SUBJECT_CLASS_KEY = '__subjectClass';
 
 /**
- * The IRI the executor names `cls` by (`queriedAs`: its target class), or
+ * The IRI a read names `cls` by (`queriedAs`: its target class), or
  * `undefined` for something that is not a declared model class.
  */
 function classKey(cls: unknown): string | undefined {
@@ -81,190 +58,6 @@ function namespaceOf(targetClass: string | undefined): string | undefined {
   return targetClass.slice(0, split + 1);
 }
 
-/**
- * Turn on `polymorphic` for every relation that declares it, at every depth of
- * an include map.
- *
- * A relation being heterogeneous is a fact about the data, not about one query,
- * so the declaration lives on the model and the call site writes
- * `include: { children: true }`. That has to hold just as much one level down:
- * in `include: { posts: { include: { children: true } } }`, `children` is a
- * relation on `Post`, so the walk carries the class it is reading against down
- * with it. Without that, a nested include of an untyped polymorphic relation
- * reaches the executor with no shape to resolve and fails the query outright.
- *
- * An explicit `polymorphic: false` at any level still wins — `undefined` is the
- * only state the default fills in.
- *
- * The walk stops descending *through* a polymorphic relation, because there is
- * nothing to descend into: its targets are of several classes by definition, so
- * no single class's metadata could say what a deeper include means. The
- * executor applies each concrete class's declared default from its shape
- * (`ad4m://polymorphic`) to those nested includes instead.
- */
-function applyPolymorphicIncludeDefaults(includes: IncludeMap, ctor: Function): void {
-  const relMeta = getRelationsMetadata(ctor);
-  for (const [relName, val] of Object.entries(includes)) {
-    // `$`-prefixed keys are projections, not relations.
-    if (relName.startsWith('$')) continue;
-    const meta = relMeta[relName];
-    if (!meta) continue;
-
-    let subQuery = val as any;
-    if (meta.polymorphic) {
-      if (val === true) {
-        subQuery = { polymorphic: true };
-        includes[relName] = subQuery;
-      } else if (typeof val === 'object' && val !== null && subQuery.polymorphic === undefined) {
-        subQuery.polymorphic = true;
-      }
-      // The classes this call site can build are also the classes it wants its
-      // targets read as, so the declaration answers both questions and the call
-      // site repeats neither. Sent as part of the query rather than applied to
-      // the results: a preference in the request is reproducible by anyone who
-      // sends it, where one applied afterwards would make the same data read
-      // differently depending on which classes the caller happened to import.
-      //
-      // It ranks and does not narrow — a target matching none of them still
-      // arrives — so declaring what you can construct never costs you a member
-      // of a relation that is heterogeneous by definition.
-      if (
-        typeof subQuery === 'object' &&
-        subQuery !== null &&
-        subQuery.polymorphic &&
-        subQuery.preferClasses === undefined &&
-        meta.instantiateAs
-      ) {
-        const classes = (meta.instantiateAs() ?? [])
-          .map(classKey)
-          .filter((key): key is string => typeof key === 'string');
-        if (classes.length) subQuery.preferClasses = classes;
-      }
-    }
-
-    if (typeof subQuery !== 'object' || subQuery === null) continue;
-    const nested = subQuery.include as IncludeMap | undefined;
-    if (!nested || subQuery.polymorphic) continue;
-
-    // The thunk is only evaluated here, at query time, so a self-referential or
-    // circularly-imported target that is not yet defined costs the nested
-    // default rather than the whole query.
-    let TargetClass: any;
-    try {
-      TargetClass = meta.target?.();
-    } catch (e) {
-      // A class not yet initialised throws `ReferenceError` from the temporal
-      // dead zone, which is the expected cost of an import cycle and not worth
-      // saying anything about. Anything else — a thunk closing over nothing,
-      // typically — is a broken declaration that would otherwise cost the nested
-      // default in silence, so it gets said out loud.
-      const circularImport = e instanceof ReferenceError;
-      const say = circularImport ? console.debug : console.warn;
-      say(`prepareModelQueryParams: target class unavailable for include '${relName}':`, e);
-      continue;
-    }
-    if (TargetClass) applyPolymorphicIncludeDefaults(nested, TargetClass);
-  }
-}
-
-/**
- * Split an include map into its relations and its `$`-prefixed projections.
- *
- * The two travel in different fields: a relation is hydrated, a projection is
- * computed over one. Both halves are new objects, so the caller's query is left
- * as it was written and can be sent again.
- */
-function splitIncludeProjections(include: IncludeMap): {
-  includes: IncludeMap;
-  projections: Record<string, IncludeProjection>;
-} {
-  const includes: IncludeMap = {};
-  const projections: Record<string, IncludeProjection> = {};
-  for (const [key, val] of Object.entries(include)) {
-    if (key.startsWith('$')) {
-      projections[key] = { ...(val as IncludeProjection) };
-    } else {
-      includes[key] = val;
-    }
-  }
-  return { includes, projections };
-}
-
-/**
- * Tag each projection with its target class IRI, so the executor can resolve
- * the target shape through its in-memory cache when applying a projection's
- * where-clause. `ctor` is the class the projections are read against; without
- * one (the members of a polymorphic relation) nothing is tagged, and the
- * executor resolves each projection against each member's own class.
- */
-function tagProjectionTargets(projections: Record<string, IncludeProjection>, ctor: Function | undefined): void {
-  if (!ctor) return;
-  const allRelMeta = getRelationsMetadata(ctor);
-  for (const proj of Object.values(projections)) {
-    const relMeta = allRelMeta[proj.from];
-    if (!proj.targetClassName && relMeta?.target) {
-      try {
-        const TargetClass = relMeta.target() as any;
-        if (typeof TargetClass?.queriedAs === 'function') {
-          proj.targetClassName = TargetClass.queriedAs();
-        }
-      } catch (e) { console.debug(`prepareModelQueryParams: target class unavailable for projection:`, e); }
-    }
-  }
-}
-
-/**
- * Move the `$`-prefixed keys of every nested include into that sub-query's own
- * `projections`, at every depth.
- *
- * The executor reads a sub-query exactly as it reads a top-level query, so a
- * projection on related records belongs in the sub-query's `projections` field,
- * as it does at the top. Left inside `include` it named a relation that does not
- * exist and was skipped: the query succeeded and the field was simply absent, so
- * `include: { posts: { include: { $likeCount: … } } }` came back without counts
- * and said nothing.
- *
- * Copies every sub-query it changes rather than editing it, so a query object
- * the caller keeps (a subscription re-preparing its query, say) still says what
- * it said.
- */
-function liftNestedProjections(includes: IncludeMap, ctor: Function | undefined): IncludeMap {
-  const relMeta = ctor ? getRelationsMetadata(ctor) : {};
-  const out: IncludeMap = {};
-  for (const [relName, val] of Object.entries(includes)) {
-    if (typeof val !== 'object' || val === null || relName.startsWith('$')) {
-      out[relName] = val;
-      continue;
-    }
-    const subQuery: any = { ...val };
-    // The class the nested keys are read against. A polymorphic relation's
-    // members are of several classes, so there is none to name: its nested
-    // projections go untagged and the executor resolves them per member class.
-    let TargetClass: Function | undefined;
-    if (!subQuery.polymorphic) {
-      try {
-        TargetClass = relMeta[relName]?.target?.();
-      } catch (e) {
-        console.debug(`prepareModelQueryParams: target class unavailable for include '${relName}':`, e);
-      }
-    }
-    if (subQuery.include && typeof subQuery.include === 'object') {
-      const { includes: nestedIncludes, projections } = splitIncludeProjections(subQuery.include);
-      if (Object.keys(nestedIncludes).length > 0) {
-        subQuery.include = liftNestedProjections(nestedIncludes, TargetClass);
-      } else {
-        delete subQuery.include;
-      }
-      if (Object.keys(projections).length > 0) {
-        tagProjectionTargets(projections, TargetClass);
-        subQuery.projections = { ...(subQuery.projections ?? {}), ...projections };
-      }
-    }
-    out[relName] = subQuery;
-  }
-  return out;
-}
-
 /** Snapshot a hydrated instance for dirty tracking, so `save()` on it (a query
  *  row, a union row, a subscription push, or a record an `include` loaded)
  *  takes the update path. Only the included relations (not `$` projections)
@@ -277,6 +70,10 @@ function snapshotHydrated(instance: any, include?: IncludeMap): void {
   (instance as any).takeSnapshot(recorded);
 }
 
+/**
+ * Construct a model class instance from a row of a read. Included relation values, which are rows
+ * themselves, become instances of their model classes too.
+ */
 function jsonToModelInstance<T extends Ad4mModel>(
   ModelClass: typeof Ad4mModel & (new (...args: any[]) => T),
   perspective: PerspectiveProxy,
@@ -313,7 +110,7 @@ function jsonToModelInstance<T extends Ad4mModel>(
     }
     if (isReadonly) continue;
 
-    // Parse ISO timestamps to epoch milliseconds (matches hydrateFromLinks behaviour)
+    // A row gives its times as ISO text. An instance holds epoch milliseconds.
     if ((key === 'createdAt' || key === 'updatedAt') && typeof value === 'string' && value.includes('T')) {
       instance[key] = new Date(value).getTime();
       continue;
@@ -334,12 +131,11 @@ function jsonToModelInstance<T extends Ad4mModel>(
       if (!meta) continue;
       if (!meta.target && !meta.polymorphic) continue;
       const TargetClass = meta.target?.() as any;
-      // For a polymorphic relation the executor sends each child's concrete
-      // class back on the instance, because it had to know it in order to
-      // hydrate against the right shape at all. What it cannot send is the
-      // constructor, so `instantiateAs` names the classes this side can build
-      // and the target class → class map is derived from them: each class
-      // knows its own target class IRI, which the executor names it by (two
+      // For a polymorphic relation each child row carries its concrete class,
+      // because the read had to know it to read the child at all. It cannot
+      // carry the constructor, so `instantiateAs` names the classes this side
+      // can build and the target class → class map is derived from them: each
+      // class knows its own target class IRI, which the row names it by (two
       // classes may share a name).
       //
       // Built on first use rather than at decoration time, because the thunk
@@ -372,12 +168,12 @@ function jsonToModelInstance<T extends Ad4mModel>(
         }
         // The declared target is not a fallback, and having named no classes to
         // build does not make it one. Where a relation both declares a target
-        // and reads polymorphically, a child of some third class was hydrated
+        // and reads polymorphically, a child of some third class was read
         // against *its own* shape, so constructing the declared class over that
-        // JSON produces an instance that answers `instanceof` for a class it is
+        // row produces an instance that answers `instanceof` for a class it is
         // not, carrying fields that class never declared — the exact
         // mislabelling polymorphic reads exist to prevent. It fits only when it
-        // is the class the executor named.
+        // is the class the row names.
         return TargetClass && classKey(TargetClass) === concrete ? TargetClass : undefined;
       };
       const nestedInclude =
@@ -1004,7 +800,7 @@ export class Ad4mModel {
     for (const field of allFields) {
       // Skip fields that were not recorded in the snapshot (e.g. relation
       // fields omitted because the originating query had no `include`).
-      // Without this guard, a relation populated by hydrateFromLinks with
+      // Without this guard, a relation that a read filled with
       // raw string IDs would appear "dirty" against a missing snapshot
       // entry and trigger an unnecessary (and potentially destructive)
       // relation write on save().
@@ -1020,7 +816,7 @@ export class Ad4mModel {
         // support.
         //
         // Everything else compares order-insensitively, because an unordered
-        // relation is a set: the executor returns its members by link timestamp,
+        // relation is a set: a read gives its members by link timestamp,
         // and a caller who assigned the same members in another order has not
         // changed anything.
         const ordered = !!(metadata.relations as any)[field]?.ordering;
@@ -1040,20 +836,17 @@ export class Ad4mModel {
     return changed;
   }
 
-  /** Hydrate this instance from the executor. `null` when no instance has this ID. */
+  /** Read this instance from the perspective. `null` when no instance has this ID. */
   private async getData(opts?: GetOptions): Promise<this | null> {
     const ctor = this.constructor as typeof Ad4mModel;
     const query: Query = {
       where: { id: this._baseExpression },
       limit: 1,
-      deepQuery: true,  // Single-instance get() always evaluates property getters
     };
     if (opts?.properties) query.properties = opts.properties;
     if (opts?.include) query.include = opts.include;
 
-    const { results } = await (ctor as any).executeModelQuery(
-      this._perspective, query, null
-    );
+    const { results } = await findBySparql([ctor], this._perspective, query);
     if (results.length === 0) return null;
 
     // A field with a write not settled yet (queued in a transaction, or in flight)
@@ -1061,7 +854,7 @@ export class Ad4mModel {
     // write's claim owns (see `claimFields`).
     const pending = new Set(unsettledFields(this));
     const held = this._snapshot;
-    // Copy all hydrated values from the executor's result onto this instance
+    // Copy all values of the read onto this instance
     for (const [key, value] of Object.entries(results[0] as any)) {
       if (key.startsWith('_') || pending.has(key)) continue;
       // Check for readonly getters
@@ -1082,6 +875,9 @@ export class Ad4mModel {
     }
     return this;
   }
+
+  /** What the app adds to the reads of this class and of the classes that extend it. */
+  static readHooks: ReadHooks = {};
 
   /**
    * `query` with `includeAll` expanded to an `include` of every forward
@@ -1106,13 +902,7 @@ export class Ad4mModel {
   }
 
   /**
-   * Build the JSON parameters needed for a model query/subscription endpoint.
-   * Returns the className and queryJson that the Rust executor expects.
-   * Shape resolution happens server-side from the perspective's SHACL triples.
-   * @internal
-   */
-  /**
-   * The IRI the executor addresses this class by: its target class, or a
+   * The IRI a read names this class by: its target class, or a
    * built-in abstract class's URI (`ad4m://TextContent`, #1446). The URI is
    * the class's own static only: a subclass is a class of its own.
    * @internal
@@ -1122,104 +912,9 @@ export class Ad4mModel {
     return builtinUri || this.getTargetClass();
   }
 
-  static prepareModelQueryParams(
-    query: Query = {},
-    classNameOverride?: string | null,
-  ): { className: string; queryJson: string } {
-    // A query by class name runs on the undecorated base class: no metadata,
-    // so queriedAs() (which may read it) only runs without an override.
-    const className = classNameOverride || this.queriedAs();
-
-    query = Ad4mModel.withIncludeAll([this], query);
-
-    const queryInput: any = {};
-    if (query.parent && isContainedScope(query.parent)) {
-      // Containment: the executor resolves the predicates from the installed
-      // classes, so only the id travels.
-      queryInput.parent = { id: query.parent.id };
-    } else if (query.parent && isContainmentTraversal(query.parent)) {
-      // A traversal over containment: no predicate travels either.
-      const t = query.parent;
-      const traverse: Record<string, unknown> = { ids: t.ids };
-      if (t.transitive !== undefined) traverse.transitive = t.transitive;
-      if (t.direction !== undefined) traverse.direction = t.direction;
-      if (t.limitPerAnchor !== undefined) traverse.limitPerAnchor = t.limitPerAnchor;
-      if (t.levels !== undefined) traverse.levels = t.levels;
-      if (t.maxDepth !== undefined) traverse.maxDepth = t.maxDepth;
-      queryInput.parent = traverse;
-    } else if (query.parent) {
-      const parentPredicate = resolveParentPredicate(query.parent, this);
-      // A traversal keeps its own shape on the wire: the executor reads `ids`,
-      // and flattening it to one `id` here is how a request for a whole level
-      // would quietly become a request for one parent's children.
-      //
-      // Its fields are named rather than spread, because `model` — the class
-      // itself — is how the scope may name its predicate, and that is a
-      // constructor, not something to put in a query variable. The predicate is
-      // resolved above; what travels is the result.
-      if (isTraverseScope(query.parent)) {
-        const t = query.parent;
-        const traverse: Record<string, unknown> = {
-          ids: t.ids,
-          predicate: parentPredicate,
-        };
-        if (t.transitive !== undefined) traverse.transitive = t.transitive;
-        if (t.direction !== undefined) traverse.direction = t.direction;
-        if (t.limitPerAnchor !== undefined) traverse.limitPerAnchor = t.limitPerAnchor;
-        if (t.levels !== undefined) traverse.levels = t.levels;
-        if (t.maxDepth !== undefined) traverse.maxDepth = t.maxDepth;
-        queryInput.parent = traverse;
-      } else {
-        queryInput.parent = { id: query.parent.id, predicate: parentPredicate };
-      }
-    }
-    if (query.properties) queryInput.properties = query.properties;
-    if (query.include) {
-      // $-prefixed keys → queryInput.projections; all other keys (boolean |
-      // RelationSubQuery) → queryInput.include.
-      const { includes: normalIncludes, projections } = splitIncludeProjections(query.include);
-      // A relation declared `polymorphic` reads that way by default, so the
-      // caller writes `include: { children: true }` and still gets each child
-      // hydrated as the class it actually is. Declaring it on the model rather
-      // than repeating it at every call site is the point — the relation being
-      // heterogeneous is a fact about the data, not about one query — but an
-      // explicit `polymorphic: false` at the call site still wins. Applied at
-      // every depth, since a nested include is a fact about the data too.
-      if (Object.keys(normalIncludes).length > 0) {
-        applyPolymorphicIncludeDefaults(normalIncludes, this as any);
-        queryInput.include = liftNestedProjections(normalIncludes, this as any);
-      }
-      if (Object.keys(projections).length > 0) {
-        tagProjectionTargets(projections, this as any);
-        queryInput.projections = projections;
-      }
-    }
-    if (query.where) queryInput.where = query.where;
-    if (query.order) {
-      queryInput.order = Object.entries(query.order).map(([k, v]) => [k, v]);
-    }
-    if (query.offset !== undefined) queryInput.offset = query.offset;
-    if (query.limit !== undefined) queryInput.limit = query.limit;
-    if (query.after !== undefined) queryInput.after = query.after;
-    if (query.count !== undefined) queryInput.count = query.count;
-    if (query.links) queryInput.links = query.links;
-    queryInput.deepQuery = query.deepQuery ?? true;
-    if (query.linkStatus != null) queryInput.linkStatus = query.linkStatus;
-    if (query.includeUnverified !== undefined) queryInput.includeUnverified = query.includeUnverified;
-
-    // Conformance getters, where filters, and target shapes for includes
-    // are all resolved by the executor from the perspective's SHACL triples
-    // — no client-side pre-computation is needed any more.
-
-    return {
-      className,
-      queryJson: JSON.stringify(queryInput),
-    };
-  }
-
   /**
-   * Parse raw model query/subscription result JSON into typed model instances.
-   * Used by live queries to convert subscription updates without circular imports.
+   * Make instances of this class from the rows of a read. The query compiler calls it, so the
+   * compiler does not import this class.
    * @internal
    */
   static parseModelResult<T extends Ad4mModel>(
@@ -1239,126 +934,10 @@ export class Ad4mModel {
   // ── One query over several classes (#1238) ────────────────────────────────
 
   /**
-   * Build the wire parameters for one query over several classes.
-   *
-   * Each class normalises the query as it would for itself — its polymorphic
-   * include defaults, its `$` projections, its parent predicate — and the
-   * results are merged: includes and projections by key (the first class that
-   * declares a key decides its form; a projection two classes tag with
-   * different target classes is refused), the parent scope only when every
-   * class that can resolve it resolves it to the same predicate.
-   * @internal
-   */
-  static prepareUnionQueryParams(
-    classes: (typeof Ad4mModel)[],
-    query: Query = {},
-  ): { classNames: string[]; queryJson: string } {
-    if (!classes.length) throw new Error('A query over several classes needs at least one class');
-    const { parent, preferClasses, ...rest } = query;
-    const inputs = classes.map((c) => JSON.parse(c.prepareModelQueryParams(rest).queryJson));
-    // A projection is tagged with its relation's target class, at every depth,
-    // and the executor hydrates a list projection (and resolves its `where`)
-    // as that class. Two classes that tag the same key differently cannot share
-    // one form of it, so the key is refused rather than read as the first's.
-    const tags = new Map<string, string>();
-    const collectTags = (node: any, path: string) => {
-      if (!node || typeof node !== 'object') return;
-      for (const [k, v] of Object.entries(node)) {
-        if (k === 'targetClassName' && typeof v === 'string') {
-          const seen = tags.get(path);
-          if (seen !== undefined && seen !== v) {
-            throw new Error(
-              `projection '${path}': the classes resolve it to different target classes ` +
-              `(${seen}, ${v}); query those classes separately`,
-            );
-          }
-          tags.set(path, v);
-        } else {
-          collectTags(v, path ? `${path}.${k}` : k);
-        }
-      }
-    };
-    for (const input of inputs) {
-      collectTags(input.include, 'include');
-      collectTags(input.projections, 'projections');
-    }
-    const merged: any = { ...inputs[0] };
-    if (preferClasses) merged.preferClasses = preferClasses;
-    for (const key of ['include', 'projections'] as const) {
-      const combined = Object.assign({}, ...inputs.map((i) => i[key] ?? {}).reverse());
-      if (Object.keys(combined).length) merged[key] = combined;
-      else delete merged[key];
-    }
-    if (parent) {
-      // A model-form scope names its predicate through the relation that
-      // targets the queried class, so each class may resolve it differently
-      // or not at all. One query has one scope.
-      const scopes: string[] = [];
-      let firstError: unknown;
-      for (const c of classes) {
-        try {
-          scopes.push(JSON.stringify(JSON.parse(c.prepareModelQueryParams({ parent }).queryJson).parent));
-        } catch (e) {
-          firstError ??= e;
-        }
-      }
-      if (!scopes.length) throw firstError;
-      if (new Set(scopes).size > 1) {
-        throw new Error(
-          'parent(): the classes resolve the parent scope to different predicates; ' +
-          'pass the predicate itself (or a `field`) so they share one scope',
-        );
-      }
-      merged.parent = JSON.parse(scopes[0]);
-    }
-    return {
-      classNames: classes.map((c) => c.queriedAs()),
-      queryJson: JSON.stringify(merged),
-    };
-  }
-
-  /**
-   * Build each row of a union result as the class the executor hydrated it as
-   * (`__subjectClass`, the key it was asked for: {@link queriedAs}). A row of
-   * a class not in `classes` stays plain JSON.
-   * @internal
-   */
-  static parseUnionResult(
-    classes: (typeof Ad4mModel)[],
-    perspective: PerspectiveProxy,
-    raw: any,
-    include?: IncludeMap,
-    properties?: string[],
-  ): Ad4mModel[] {
-    const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
-    const arr = data.instances || data;
-    if (!Array.isArray(arr)) return [];
-    const byKey = new Map(classes.map((c) => [c.queriedAs(), c]));
-    return arr.map((json: any) => {
-      const cls = byKey.get(json?.[SUBJECT_CLASS_KEY]);
-      return cls ? jsonToModelInstance(cls as any, perspective, json, include, properties) : json;
-    });
-  }
-
-  /** @internal */
-  static async executeUnionQuery(
-    perspective: PerspectiveProxy,
-    classes: (typeof Ad4mModel)[],
-    query: Query = {},
-    options?: CallOptions,
-  ): Promise<Page<Ad4mModel>> {
-    query = Ad4mModel.withIncludeAll(classes, query);
-    const { classNames, queryJson } = Ad4mModel.prepareUnionQueryParams(classes, query);
-    const result = await perspective.modelQuery(classNames, queryJson, options);
-    const results = Ad4mModel.parseUnionResult(classes, perspective, result, query.include, query.properties);
-    return { results, totalCount: result.totalCount };
-  }
-
-  /**
-   * One query over several model classes (#1238).
+   * One query over several model classes.
    *
    * `where`, `order`, `limit` and `offset` apply once, over the union. Each
-   * result is an instance of the class the executor hydrated it as: the first
+   * result is an instance of the class it was read as: the first
    * `preferClasses` entry it conforms to, otherwise the most specific of
    * `classes` it conforms to. A record that is several of them is returned
    * once; `__subjectClasses` on it names every class it conforms to.
@@ -1385,8 +964,8 @@ export class Ad4mModel {
     query?: Query,
     options?: CallOptions,
   ): Promise<InstanceType<C[number]>[]> {
-    const { results } = await Ad4mModel.executeUnionQuery(perspective, classes, query ?? {}, options);
-    return results as InstanceType<C[number]>[];
+    const { results } = await findBySparql<InstanceType<C[number]>>(classes, perspective, query, options);
+    return results;
   }
 
   /**
@@ -1417,18 +996,9 @@ export class Ad4mModel {
     query?: Q,
     options: LiveOptions & { className?: string } = {},
   ): LiveQuery<Page<T & IncludeExtras<T, IncludeOf<Q>>>> {
-    const { after: _after, ...cursorless } = (query ?? {}) as Query;
-    const withAll = Ad4mModel.withIncludeAll([this], cursorless);
-    const { className, queryJson } = this.prepareModelQueryParams(withAll, options.className);
-    return perspective.client.liveQuery<Page<T & IncludeExtras<T, IncludeOf<Q>>>>(
-      perspective.uuid, { className, queryJson },
-      (raw) => ({
-        // A copy: LiveQuery keeps the raw result to apply later diffs to.
-        results: this.parseModelResult(perspective, structuredClone(raw), withAll.include, withAll.properties) as (T & IncludeExtras<T, IncludeOf<Q>>)[],
-        ...(raw?.totalCount !== undefined ? { totalCount: raw.totalCount } : {}),
-      }),
-      options,
-    );
+    const { className, ...live } = options;
+    const model = className ? modelByName(className) : this;
+    return watchBySparql<T & IncludeExtras<T, IncludeOf<Q>>>([model], perspective, query as Query, live);
   }
 
   /** {@link query} over several model classes: one live query that re-runs when any of them changes. */
@@ -1438,52 +1008,8 @@ export class Ad4mModel {
     query?: Query,
     options: LiveOptions = {},
   ): LiveQuery<Page<InstanceType<C[number]>>> {
-    // Copy once, so a caller changing its array later does not change hydration.
-    const classList = [...classes];
-    const { after: _after, ...cursorless } = query ?? {};
-    const withAll = Ad4mModel.withIncludeAll(classList, cursorless);
-    const { classNames, queryJson } = Ad4mModel.prepareUnionQueryParams(classList, withAll);
-    return perspective.client.liveQuery<Page<InstanceType<C[number]>>>(
-      perspective.uuid, { className: classNames, queryJson },
-      (raw) => ({
-        results: Ad4mModel.parseUnionResult(classList, perspective, structuredClone(raw), withAll.include, withAll.properties) as InstanceType<C[number]>[],
-        ...(raw?.totalCount !== undefined ? { totalCount: raw.totalCount } : {}),
-      }),
-      options,
-    );
-  }
-
-  // instancesFromQueryResult — removed (superseded by Rust executeModelQuery pipeline)
-
-  /**
-   * Execute a model query via the executor-side endpoint.
-   * 
-   * This replaces the old SPARQL-build → hydrate → JS-filter → JS-sort → JS-paginate pipeline
-   * with a single RPC to the executor that handles everything in Rust.
-   * 
-   * @internal
-   */
-  private static async executeModelQuery<T extends Ad4mModel>(
-    this: typeof Ad4mModel & (new (...args: any[]) => T),
-    perspective: PerspectiveProxy,
-    query: Query = {},
-    classNameOverride?: string | null,
-    options?: CallOptions,
-  ): Promise<Page<T>> {
-    // Delegate query input building to the shared prepareModelQueryParams
-    // helper.  The executor resolves the shape from SHACL server-side.
-    query = Ad4mModel.withIncludeAll([this], query);
-    const { className, queryJson } = this.prepareModelQueryParams(
-      query, classNameOverride,
-    );
-
-    const result = await perspective.modelQuery(className, queryJson, options);
-
-    return {
-      results: this.parseModelResult(perspective, result, query.include, query.properties),
-      totalCount: result.totalCount,
-      ...(result.nextCursor !== undefined ? { nextCursor: result.nextCursor } : {}),
-    };
+    // Copy once, so a caller changing its array later does not change the read.
+    return watchBySparql<InstanceType<C[number]>>([...classes], perspective, query, options);
   }
 
   /**
@@ -1491,8 +1017,6 @@ export class Ad4mModel {
    * 
    * @param perspective - The perspective to search in
    * @param query - Optional query parameters to filter results
-   * @param _engine - **Deprecated.** Accepted for backward compatibility but ignored.
-   *   All queries now use the Rust SPARQL pipeline.
    * @returns Array of matching models
    *
    * @example
@@ -1520,8 +1044,8 @@ export class Ad4mModel {
       throw new Error("properties[] must not be empty — omit the field to return all properties, or specify at least one field name");
     }
 
-    const { results } = await this.executeModelQuery(perspective, q, undefined, options);
-    return results as (T & IncludeExtras<T, IncludeOf<Q>>)[];
+    const { results } = await findBySparql<T & IncludeExtras<T, IncludeOf<Q>>>([this], perspective, q, options);
+    return results;
   }
 
   /**
@@ -1578,8 +1102,10 @@ export class Ad4mModel {
     query?: Q,
     options?: CallOptions,
   ): Promise<ResultsWithTotalCount<T & IncludeExtras<T, IncludeOf<Q>>>> {
-    const answer = await this.executeModelQuery(perspective, { ...((query ?? {}) as Query), count: true }, undefined, options);
-    return { results: answer.results as (T & IncludeExtras<T, IncludeOf<Q>>)[], totalCount: requireTotalCount(answer) };
+    const counted: Query = { ...((query ?? {}) as Query), count: true };
+    const { results, totalCount } = await findBySparql<T & IncludeExtras<T, IncludeOf<Q>>>([this], perspective, counted, options);
+    // A read that asks for the count always gives it.
+    return { results, totalCount: totalCount! };
   }
 
   /**
@@ -1610,8 +1136,8 @@ export class Ad4mModel {
     // Page numbers page by offset; a cursor from the starting query has no meaning here.
     const { after: _after, ...base } = (query ?? {}) as Query;
     const paginationQuery = { ...base, limit: pageSize, offset: pageSize * (pageNumber - 1), count: true };
-    const answer = await this.executeModelQuery(perspective, paginationQuery, undefined, options);
-    return { results: answer.results as (T & IncludeExtras<T, IncludeOf<Q>>)[], totalCount: requireTotalCount(answer), pageSize, pageNumber };
+    const { results, totalCount } = await findBySparql<T & IncludeExtras<T, IncludeOf<Q>>>([this], perspective, paginationQuery, options);
+    return { results, totalCount: totalCount!, pageSize, pageNumber };
   }
 
   /**
@@ -1619,9 +1145,9 @@ export class Ad4mModel {
    *
    * Pass no `after` (or `""`) for the first page, then each page's
    * `nextCursor`. A row created while you page cannot shift a later page the
-   * way it shifts an `offset` page. The query may order by `timestamp`,
-   * `createdAt` or `updatedAt` (either direction) or not at all; the executor
-   * refuses any other order, and `offset` is dropped. Use `paginate()` for
+   * way it shifts an `offset` page. The query may order by `createdAt`
+   * (also named `timestamp`), in either direction, or not at all. A read with
+   * another order is refused, and `offset` is dropped. Use `paginate()` for
    * page numbers or other orders.
    *
    * `nextCursor` is `undefined` on the last page — and `undefined` (or `""`)
@@ -1649,9 +1175,9 @@ export class Ad4mModel {
     // A cursor page returns no total, so `count` is dropped with `offset`: no COUNT runs for it.
     const { offset: _offset, count: _count, ...rest } = (query ?? {}) as Query;
     const pageQuery: Query = { ...rest, limit: pageSize, after: after ?? '' };
-    const { results, nextCursor } = await this.executeModelQuery(perspective, pageQuery, undefined, options);
+    const { results, nextCursor } = await findBySparql<T & IncludeExtras<T, IncludeOf<Q>>>([this], perspective, pageQuery, options);
     return {
-      results: results as (T & IncludeExtras<T, IncludeOf<Q>>)[],
+      results,
       ...(nextCursor !== undefined ? { nextCursor } : {}),
       pageSize,
     };
@@ -1680,7 +1206,8 @@ export class Ad4mModel {
   ): Promise<number> {
     // A total is one figure over the whole scope; a cursor pages it, so `after` is dropped like `paginate` does.
     const { after: _after, ...countQuery } = (query ?? {}) as Query;
-    return requireTotalCount(await this.executeModelQuery(perspective, { ...countQuery, limit: 0, count: true }, undefined, options));
+    const counted = await findBySparql([this], perspective, { ...countQuery, limit: 0, count: true }, options);
+    return counted.totalCount!;
   }
 
   /** Resolve a relation argument to a plain string ID. Accepts either a raw
@@ -2007,10 +1534,9 @@ export class Ad4mModel {
   /**
    * Evaluate SPARQL getters for a batch of instances on demand.
    *
-   * Since deepQuery defaults to true, property getters are evaluated
-   * automatically during collection queries.  Use this method when
-   * deepQuery was explicitly set to false and you want to lazily
-   * resolve getter-backed properties for a subset of instances.
+   * A read computes the getters of the fields that it reads. Use this method
+   * to compute getter-backed properties again for some instances, or to fill
+   * the ones that a `properties` list left out.
    *
    * @param instances - Array of model instances to evaluate getters on
    * @param perspective - The perspective to query against
@@ -2019,8 +1545,8 @@ export class Ad4mModel {
    *
    * @example
    * ```typescript
-   * const messages = await Message.findAll(perspective, { deepQuery: false, limit: 30 });
-   * // messages[i].replyingTo is undefined (getter skipped)
+   * const messages = await Message.findAll(perspective, { properties: ['body'], limit: 30 });
+   * // messages[i].replyingTo is undefined (not read)
    *
    * // Evaluate getters for the visible subset
    * await Message.evaluateGetters(messages.slice(0, 10), perspective, ['replyingTo']);

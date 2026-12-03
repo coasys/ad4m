@@ -4,7 +4,8 @@
  * `implements` check, and where writes through an abstract class go.
  */
 import { Ad4mModel } from "./Ad4mModel";
-import { Model, Property, HasMany } from "./decorators";
+import { Model, Property, HasMany, registeredModels } from "./decorators";
+import { space } from "../query/testSpace";
 import { SHACLShape } from "../shacl/SHACLShape";
 
 @Model({ name: "Readable", abstract: true })
@@ -75,6 +76,8 @@ describe("abstract classes", () => {
         body: string = "";
       }
     }).toThrow("Mute implements Readable but has no property or alias named `text`");
+    // A refused class is not one that a read can find.
+    expect(registeredModels().map((cls) => cls.name)).not.toContain("Mute");
 
     // An alias for another abstract class does not count.
     expect(() => {
@@ -127,20 +130,34 @@ describe("abstract classes", () => {
     await expect(instance.save()).rejects.toThrow("'Readable' is an abstract class and cannot be created");
   });
 
-  const folderPerspective = (calls: any[][], row: any) => new Proxy({}, {
-    get: (_t, key) => async (...args: any[]) => {
-      calls.push([key, ...args]);
-      if (key === "modelQuery") return { instances: [row], totalCount: 1 };
-      return [];
-    },
-  }) as any;
+  /**
+   * A space with one instance of a class that implements `model`, read through `model`. The reads
+   * run on the store; each other call is recorded.
+   */
+  @Model({ name: "ReadableFolder", implements: [Readable, Folderish] })
+  class ReadableFolder extends Ad4mModel {
+    @Property({ through: "test://text" })
+    text: string = "";
+    @HasMany({ through: "test://child" })
+    children: string[] = [];
+  }
+
+  const readThrough = async (model: typeof Readable | typeof Folderish) => {
+    const s = space();
+    s.create(ReadableFolder, "ad4m://m/1", { text: "hi", children: ["ad4m://child/1"] });
+    const calls: any[][] = [];
+    const perspective = new Proxy(s.perspective as any, {
+      get: (target, key) =>
+        key in target ? target[key] : async (...args: any[]) => void calls.push([key, ...args]),
+    });
+    const [row]: any[] = await (model as typeof Ad4mModel).findAll(perspective);
+    calls.length = 0;
+    return { row, calls };
+  };
 
   it("save() and delete() through an abstract class are mutate ops on the abstract class", async () => {
-    const calls: any[][] = [];
-    const perspective = folderPerspective(calls, { id: "ad4m://m/1", __subjectClass: "test://Message", text: "hi" });
-    const [row] = await Readable.findAll(perspective);
+    const { row, calls } = await readThrough(Readable);
     row.text = "edited";
-    calls.length = 0;
     await row.save("batch");
     expect(calls).toEqual([[
       "mutate",
@@ -158,14 +175,11 @@ describe("abstract classes", () => {
   });
 
   it("add/remove/set of a relation through an abstract class are update ops", async () => {
-    const calls: any[][] = [];
-    const perspective = folderPerspective(calls, { id: "ad4m://folder/1", __subjectClass: "test://Folder", children: [] });
-    const [row]: any[] = await Folderish.findAll(perspective);
-    calls.length = 0;
+    const { row, calls } = await readThrough(Folderish);
     await row.addChildren("ad4m://child/1", "batch");
     await row.removeChildren(["ad4m://child/1"], "batch");
     await row.setChildren([{ id: "ad4m://child/2" }, "ad4m://child/3"], "batch");
-    const update = (change: object) => ["mutate", [{ op: "update", class: "test://Folderish", id: "ad4m://folder/1", ...change }], { batch: "batch" }];
+    const update = (change: object) => ["mutate", [{ op: "update", class: "test://Folderish", id: "ad4m://m/1", ...change }], { batch: "batch" }];
     expect(calls).toEqual([
       update({ add: { children: ["ad4m://child/1"] } }),
       update({ remove: { children: ["ad4m://child/1"] } }),
@@ -174,23 +188,18 @@ describe("abstract classes", () => {
   });
 
   it("save() through an abstract class sends a changed relation's members as IDs", async () => {
-    const calls: any[][] = [];
-    const perspective = folderPerspective(calls, { id: "ad4m://folder/1", __subjectClass: "test://Folder", children: [] });
-    const [row]: any[] = await Folderish.findAll(perspective);
+    const { row, calls } = await readThrough(Folderish);
     row.children = [{ id: "ad4m://child/2" }, "ad4m://child/3"];
-    calls.length = 0;
     await row.save("batch");
     expect(calls).toEqual([[
       "mutate",
-      [{ op: "update", class: "test://Folderish", id: "ad4m://folder/1", set: { children: ["ad4m://child/2", "ad4m://child/3"] } }],
+      [{ op: "update", class: "test://Folderish", id: "ad4m://m/1", set: { children: ["ad4m://child/2", "ad4m://child/3"] } }],
       { batch: "batch" },
     ]]);
   });
 
   it("save() through an abstract class keeps a relation's action envelope", async () => {
-    const calls: any[][] = [];
-    const perspective = folderPerspective(calls, { id: "ad4m://folder/1", __subjectClass: "test://Folder", children: ["ad4m://child/1"] });
-    const [row]: any[] = await Folderish.findAll(perspective);
+    const { row, calls } = await readThrough(Folderish);
     const sent = async (children: any) => {
       row.children = children;
       calls.length = 0;

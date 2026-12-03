@@ -396,7 +396,8 @@ export interface PropertyOptions {
 
     /**
      * Optional transform expression to modify the property value.
-     * This is a SHACL-AF Node Expression that runs in the Rust model query engine.
+     * This is a SHACL-AF Node Expression. A read of the SDK applies `fileToDataUri` and refuses another
+     * expression.
      * Examples: `fileToDataUri`, `concat(literal('prefix_'), focus())`, etc.
      * Builders (`focus`, `literal`, `path`, `exists`, `ifExpr`, `concat`,
      * `coalesce`, `fn`) and the `fileToDataUri` built-in are exported from
@@ -451,7 +452,7 @@ export interface PropertyOptions {
      * for properties with a `getter` (see `shacl-gen.ts`) because such
      * getters typically return URIs; setting `datatype` explicitly declares
      * that this getter returns literal values of the given XSD type
-     * (e.g. `"xsd://string"`) and enables the hydration decode gate.
+     * (e.g. `"http://www.w3.org/2001/XMLSchema#string"`) and enables the hydration decode gate.
      */
     datatype?: string;
 
@@ -715,6 +716,16 @@ export interface ModelConfig {
     destructorActions?: CallActionOptions | CallActionOptions[];
 }
 
+const models = new Set<Function>();
+
+/**
+ * Each class that `@Model` declared, in the order of declaration. The query compiler finds the class
+ * of a record, and the implementers of an abstract class, in this list.
+ */
+export function registeredModels(): Function[] {
+    return [...models];
+}
+
 /**
  * `@Model({ implements })`: every property and relation name of
  * `abstractClass` must be a name or an alias (for it) on `target`.
@@ -810,6 +821,7 @@ export function Model(opts: ModelConfig) {
         target.prototype.className = opts.name;
         target.className = opts.name;
         target.isAbstract = !!opts.abstract;
+        target.implementsClasses = [...(target.implementsClasses ?? []), ...(opts.implements ?? [])];
         for (const abstractClass of opts.implements ?? []) {
             checkImplements(opts.name, target, abstractClass);
         }
@@ -835,6 +847,8 @@ export function Model(opts: ModelConfig) {
         }
 
         Object.defineProperty(target, 'type', {configurable: true});
+        // Last, so a class that the decorator refuses is not one that a read can find.
+        models.add(target);
     }
 }
 
@@ -1109,8 +1123,7 @@ export interface RelationOptions {
      * class this relation declares.
      *
      * A heterogeneous relation has no single right target. Declaring the base
-     * class loses every subclass property — the executor hydrates against the
-     * shape it is given, so an `ImagePost` read as a `Post` arrives with its own
+     * class loses every subclass property — a read uses the shape it is given, so an `ImagePost` read as a `Post` arrives with its own
      * fields simply absent, not merely mislabelled. Declaring nothing leaves
      * `include` with no shape to resolve at all.
      *
@@ -1135,9 +1148,8 @@ export interface RelationOptions {
     /**
      * The model classes a `polymorphic` result may be constructed as.
      *
-     * Classification happens in the executor, structurally — there is no
-     * `rdf:type` triple to read, so a target's class is derived from the flags
-     * and required properties it carries. What cannot cross the wire is the
+     * The type index of the executor gives the class of each target, from the
+     * flags and required properties it carries. The index cannot give the
      * TypeScript constructor, so this names the classes this side can build.
      * `@Model` already records each class's name on the class itself, so the
      * name → class mapping is derived from the list rather than restated

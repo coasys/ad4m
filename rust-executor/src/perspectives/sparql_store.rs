@@ -1,14 +1,24 @@
 use super::write_log::{AddedLink, WriteDelta, WriteLog};
+
+pub(crate) mod current;
+pub(crate) mod datasets;
+mod facts;
+pub(crate) mod ordered;
+pub(crate) mod type_index;
+use super::scope_index::writer::{Apply, ScopeChange};
+use super::scope_index::{ClassId, ScopeIndex, ScopeReader};
 use crate::identity::verdict::{replaces, InvalidReason, LinkVerdict};
 use crate::languages::literal::RFC3986_COMPONENT_ENCODE;
+use crate::types::prefixes;
 use crate::types::LinkStatus;
 use crate::types::{
     DecoratedExpressionProof, DecoratedLinkExpression, ExpressionProof, Link, LinkExpression,
 };
 use anyhow::{anyhow, Error};
 use chrono::DateTime as ChronoDateTime;
+use datasets::{is_link_quad, store_link_quads, tx_link_quads, LinkGraph, View, ViewerDataset};
 use oxigraph::model::*;
-use oxigraph::sparql::{QueryResults, SparqlEvaluator};
+use oxigraph::sparql::{QueryResults, QuerySolutionIter, SparqlEvaluator};
 use oxigraph::store::{Store, StoreOptions, Transaction};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -16,6 +26,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use type_index::{ClassRule, TypeRules};
+
+pub(crate) use facts::timestamp_literal;
+use facts::{fact_term, fact_text, signed_timestamp_annotation};
 
 /// `StopInfo::kind`: how the evaluation carrying the stop ended, for the error
 /// it reports. `0` while it may still run; written once, first writer wins.
@@ -423,28 +437,45 @@ const ONT_PERSON: &str = "ad4m://ontology/person";
 /// revoke's `since`. This executor's index only; the link never carries it.
 const ONT_RECEIVED_AT: &str = "ad4m://ontology/receivedAt";
 /// The named graph that holds the receipts, and nothing else. Every read of links, every
-/// SPARQL query and every export reads the default graph, so a receipt is never a link or an
-/// annotation, and [`SparqlStore::clear`] (the wipe) leaves this graph alone.
+/// SPARQL query and every export reads the link graphs ([`datasets`]), so a receipt is
+/// never a link or an annotation, and [`SparqlStore::clear`] (the wipe) leaves this graph
+/// alone.
 const RECEIPTS_GRAPH: &str = "ad4m://receipts";
 const ONT_STATUS: &str = "ad4m://ontology/status";
 /// The target exactly as the link was signed, kept only when it differs from
 /// what [`storage_term_to_target_string`] renders for the stored term. See
 /// [`signed_target_annotation`].
 const ONT_WIRE_TARGET: &str = "ad4m://ontology/wireTarget";
+/// The time exactly as the link was signed, kept only when it differs from the text the
+/// stored `xsd:dateTime` reads back as. See [`facts::signed_timestamp_annotation`].
+const ONT_WIRE_TIMESTAMP: &str = "ad4m://ontology/wireTimestamp";
 const RDF_REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
 /// The vocabulary of the facts the store writes about each link on its
-/// reifier: author, timestamp, proof, verdict, status, signed target.
+/// reifier: author, timestamp, proof, verdict, status, signed target and time.
+/// The terms are typed ([`facts`]).
 const ONT_PREFIX: &str = "ad4m://ontology/";
 /// The vocabulary of the store's own bookkeeping.
 const SYSTEM_PREFIX: &str = "ad4m://system/";
 /// Where the store keeps its own bookkeeping, apart from any link.
 const MIGRATION_SUBJECT: &str = "ad4m://system/migration";
 
+/// `(source, predicate, target, timestamp)` of each link, as [`type_index::refresh`] reads it.
+fn link_keys(links: &[LinkExpression]) -> impl Iterator<Item = (&str, &str, &str, &str)> {
+    links.iter().map(|l| {
+        (
+            l.data.source.as_str(),
+            l.data.predicate.as_deref().unwrap_or(""),
+            l.data.target.as_str(),
+            l.timestamp.as_str(),
+        )
+    })
+}
+
 /// Whether a link with `predicate` would state one of the store's own facts:
 /// an `rdf:reifies`, a fact about a link in the [`ONT_PREFIX`] vocabulary, or
 /// bookkeeping in the [`SYSTEM_PREFIX`] vocabulary.
 ///
-/// The store writes those facts in the same default graph as the link
+/// The store writes those facts in the same graph as the link
 /// triples, on reifier IRIs any peer can compute, so an application link in
 /// that vocabulary would add an author, a time or a "true" verdict to someone
 /// else's link, and its removal would delete one (#1564). The store refuses
@@ -469,14 +500,68 @@ fn refuse_link_metadata(link: &LinkExpression) -> Result<(), Error> {
     Ok(())
 }
 
-/// Datatype IRI for AD4M JSON literals — used when a property holds a JSON
-/// payload (objects/arrays) that should round-trip through the store without
-/// being coerced into `xsd:string`.
-const ONT_JSON: &str = "ad4m://json";
+/// Datatype of a JSON payload (an object or array, or a signed expression): the standard
+/// `rdf:JSON` datatype of RDF 1.1. The lexical form is canonical JSON text.
+const RDF_JSON: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON";
 
 const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 const XSD_DECIMAL: &str = "http://www.w3.org/2001/XMLSchema#decimal";
 const XSD_BOOLEAN: &str = "http://www.w3.org/2001/XMLSchema#boolean";
+const XSD_DOUBLE: &str = "http://www.w3.org/2001/XMLSchema#double";
+
+/// One JSON object for each solution. With `hydrate_target_vars`, a literal bound to `target`
+/// or `t` reads as the link target that stores it.
+fn solution_rows(
+    stop: &EvalStop,
+    hydrate_target_vars: bool,
+    solutions: QuerySolutionIter<'_>,
+) -> Result<Vec<Value>, Error> {
+    let vars: Vec<String> = solutions
+        .variables()
+        .iter()
+        .map(|v| v.as_str().to_string())
+        .collect();
+    let mut rows = Vec::new();
+    for solution in solutions {
+        let solution =
+            solution.map_err(|e| stop.stopped_err("query").unwrap_or_else(|| anyhow!(e)))?;
+        let mut row = serde_json::Map::new();
+        for var in &vars {
+            if let Some(term) = solution.get(var.as_str()) {
+                // Variables named `target` (or `t`) are special:
+                // hydration / relation collection / projection
+                // code consumes them as wire-format `literal:*:`
+                // URLs.  Round-tripping typed literals back
+                // through [`storage_term_to_target_string`]
+                // keeps the JSON shape the SDK expects (an
+                // `xsd:integer 5` becomes `literal:number:5` and
+                // hydrates to a JSON `5`, not the string `"5"`).
+                // All other variables emit the lexical form so
+                // SPARQL `FILTER(STR(?x) = ...)` and `COUNT`
+                // consumers continue to see the raw value. Only
+                // applied for internal callers — see
+                // `query_arbitrary` for external/untrusted queries.
+                let is_target_var = hydrate_target_vars && (var == "target" || var == "t");
+                let val = match term {
+                    Term::NamedNode(n) => Value::String(n.as_str().to_string()),
+                    Term::Literal(l) => {
+                        if is_target_var {
+                            Value::String(storage_term_to_target_string(term))
+                        } else {
+                            // A time reads as links write it ([`facts`]).
+                            Value::String(facts::timestamp_text(l))
+                        }
+                    }
+                    Term::BlankNode(b) => Value::String(format!("_:{}", b.as_str())),
+                    Term::Triple(_) => Value::Null,
+                };
+                row.insert(var.clone(), val);
+            }
+        }
+        rows.push(Value::Object(row));
+    }
+    Ok(rows)
+}
 
 /// Convert a wire-format link target string to the oxigraph [`Term`] that
 /// represents it in storage.
@@ -505,9 +590,15 @@ fn target_to_storage_term(target: &str) -> Term {
                 return Literal::new_typed_literal(rest, NamedNode::new_unchecked(XSD_INTEGER))
                     .into();
             }
-            if rest.parse::<f64>().is_ok() {
-                return Literal::new_typed_literal(rest, NamedNode::new_unchecked(XSD_DECIMAL))
-                    .into();
+            // A plain decimal keeps xsd:decimal. An exponent form (`1e3`) is no valid
+            // xsd:decimal, so it is xsd:double.
+            if rest.parse::<f64>().is_ok_and(f64::is_finite) {
+                let datatype = if rest.contains(['e', 'E']) {
+                    XSD_DOUBLE
+                } else {
+                    XSD_DECIMAL
+                };
+                return Literal::new_typed_literal(rest, NamedNode::new_unchecked(datatype)).into();
             }
             // Unparseable — fall back to a plain string literal rather than
             // polluting the integer/decimal index with junk.
@@ -530,7 +621,7 @@ fn target_to_storage_term(target: &str) -> Term {
             // value at least round-trips even though it's not JSON.
             if let Ok(json_val) = serde_json::from_str::<Value>(&decoded) {
                 let canonical = serde_json::to_string(&json_val).unwrap_or(decoded);
-                return Literal::new_typed_literal(canonical, NamedNode::new_unchecked(ONT_JSON))
+                return Literal::new_typed_literal(canonical, NamedNode::new_unchecked(RDF_JSON))
                     .into();
             }
             return Literal::new_simple_literal(decoded).into();
@@ -571,9 +662,9 @@ fn storage_term_to_target_string(term: &Term) -> String {
             let dt = l.datatype().as_str();
             let val = l.value();
             match dt {
-                XSD_INTEGER | XSD_DECIMAL => format!("literal:number:{val}"),
+                XSD_INTEGER | XSD_DECIMAL | XSD_DOUBLE => format!("literal:number:{val}"),
                 XSD_BOOLEAN => format!("literal:boolean:{val}"),
-                ONT_JSON => {
+                RDF_JSON => {
                     let encoded = utf8_percent_encode(val, &RFC3986_COMPONENT_ENCODE).to_string();
                     format!("literal:json:{encoded}")
                 }
@@ -645,8 +736,8 @@ pub(crate) fn shown(link: &DecoratedLinkExpression) -> bool {
     link.verdict.as_ref().is_none_or(LinkVerdict::shown)
 }
 
-/// The stored spelling of a link's status. `model_query`'s `link_status_filter`
-/// matches with this too, so the read side cannot disagree with the write side.
+/// The stored spelling of a link's status. `model_query`'s guard matches with this too,
+/// so the read side cannot disagree with the write side.
 pub(crate) fn status_str(status: &LinkStatus) -> &'static str {
     match status {
         LinkStatus::Shared => "Shared",
@@ -719,113 +810,36 @@ fn decode_proof(
     (proof, verdict, person)
 }
 
-/// Back-compat SPARQL function for legacy notification triggers and SDNA
-/// queries that still call `<ad4m://fn/parse_literal>(?target)`.
+/// The ADAM extension function `ad4m://fn/expression_data(?term)`: the `data` of a signed
+/// expression, else the lexical form of the term as a simple literal.
 ///
-/// The typed-literal storage layer means callers can usually just use
-/// `STR(?target)` for `xsd:string` / `xsd:integer` / `xsd:decimal` /
-/// `xsd:boolean` values directly, but signed-expression envelopes still
-/// land in the store as `"{author,timestamp,data,proof}"^^ad4m:json` and
-/// `STR` returns the full JSON rather than the inner `data` field. The
-/// shim preserves that envelope-unwrapping behaviour for queries that
-/// depend on it (e.g. Flux mention detection), and also keeps the old
-/// `literal:string:` / `literal:json:` NamedNode forms working in case
-/// any pre-migration link store still feeds them through.
-fn parse_literal_fn(args: &[Term]) -> Option<Term> {
+/// It has no standard form. A property read through the `literal` language is stored as a
+/// signed expression (`{author, timestamp, data, proof}`, an `rdf:JSON` literal), and `STR`
+/// would return the whole envelope, so a comparison or a sort would run on the author and the
+/// time. For every other typed literal (`xsd:string`, `xsd:integer`, `xsd:boolean`, ...) the
+/// result equals `STR(?term)`, which a query may use instead. Mention detection depends on the
+/// unwrap too.
+fn expression_data_fn(args: &[Term]) -> Option<Term> {
     if args.len() != 1 {
         return None;
     }
     match &args[0] {
         Term::Literal(l) => {
-            let raw = l.value();
-            let datatype = l.datatype().as_str();
-            if let Some(parsed) = decode_literal_payload(raw, Some(datatype)) {
-                return Some(Literal::new_simple_literal(parsed).into());
-            }
-            // Typed-literal fallback: convert to a plain xsd:string with the
-            // same lexical form. Model-query WHERE clauses compare the result
-            // of `<ad4m://fn/parse_literal>(?var)` against a string constant
-            // (`"true"`, `"42"`, …) with SPARQL `=`, which is strict about
-            // datatypes — `"true"^^xsd:boolean = "true"` returns false. The
-            // pre-refactor code always did this simple-literal wrap for the
-            // xsd:* datatypes; without it, boolean/integer/decimal WHEREs
-            // silently return zero rows. Regression covered by
-            // model_query::integration_tests::
-            //   test_full_model_query_signed_expression_boolean_where
-            Some(Literal::new_simple_literal(raw).into())
+            let data = expression_data(l.value(), l.datatype().as_str());
+            Some(Literal::new_simple_literal(data).into())
         }
-        Term::NamedNode(n) => {
-            let raw = n.as_str();
-            if let Some(parsed) = decode_literal_payload(raw, None) {
-                return Some(Literal::new_simple_literal(parsed).into());
-            }
-            // Not a `literal:` URI — hand back the NamedNode unchanged so
-            // callers can still work with e.g. `ad4m://` addresses.
-            Some(args[0].clone())
-        }
-        _ => Some(args[0].clone()),
+        other => Some(other.clone()),
     }
 }
 
-/// Extract the "parsed value" from a raw literal payload, mirroring the
-/// production language's own `parseLiteral`. Returns `None` when the payload
-/// isn't in one of the recognised envelope shapes — callers then hand back
-/// the original term unchanged.
-///
-/// Recognised shapes, tried in order:
-///   1. `literal:string:<url-encoded>` — URL-decode the tail
-///   2. `literal:number:<n>` / `literal:boolean:<b>` — return the tail
-///   3. `literal:json:<url-encoded JSON>` — URL-decode + parse; if it's a
-///      signed-expression envelope (`{author,timestamp,data,proof}`), return
-///      only `.data`; otherwise return the decoded JSON
-///   4. `datatype == ad4m:json` — parse the value as JSON; if it's an
-///      envelope with `.data`, return `.data`; otherwise return the value
-///   5. Raw JSON that happens to be an envelope with `.data` — return `.data`
-///      (regression guard: envelope-unwrapping used to fire regardless of
-///      datatype, and the mention-detection path in Flux still depends on
-///      that. See PR #880 CI failure on `fix/agent-harness-findings`.)
-fn decode_literal_payload(raw: &str, datatype: Option<&str>) -> Option<String> {
-    use percent_encoding::percent_decode_str;
-
-    if let Some(body) = raw.strip_prefix("literal:") {
-        if let Some(rest) = body.strip_prefix("string:") {
-            return Some(
-                percent_decode_str(rest)
-                    .decode_utf8()
-                    .map(|c| c.into_owned())
-                    .unwrap_or_else(|_| rest.to_string()),
-            );
-        }
-        if let Some(rest) = body.strip_prefix("number:") {
-            return Some(rest.to_string());
-        }
-        if let Some(rest) = body.strip_prefix("boolean:") {
-            return Some(rest.to_string());
-        }
-        if let Some(rest) = body.strip_prefix("json:") {
-            let decoded = percent_decode_str(rest)
-                .decode_utf8()
-                .map(|c| c.into_owned())
-                .unwrap_or_else(|_| rest.to_string());
-            return Some(unwrap_envelope_or_original(&decoded));
-        }
-        // "literal:" prefix but unknown scheme — return the whole raw string
-        // (matches the pre-refactor "return args[0].clone()" fallback).
-        return None;
+/// The `data` of a signed expression held in a literal: an `rdf:JSON` literal, or any text that
+/// is a JSON envelope with a `data` field. Anything else is its own lexical form. A `data` that
+/// is not a string is written back as JSON.
+fn expression_data(raw: &str, datatype: &str) -> String {
+    if datatype == RDF_JSON {
+        return unwrap_envelope_or_original(raw);
     }
-
-    // No `literal:` prefix — this is the typed-literal storage path. Try
-    // JSON-envelope unwrapping when either the RDF datatype says so or the
-    // raw value happens to be a valid envelope; otherwise the caller keeps
-    // the original term.
-    let is_json_datatype = datatype.map(|d| d == ONT_JSON).unwrap_or(false);
-    if is_json_datatype {
-        return Some(unwrap_envelope_or_original(raw));
-    }
-    if let Some(unwrapped) = try_unwrap_envelope(raw) {
-        return Some(unwrapped);
-    }
-    None
+    try_unwrap_envelope(raw).unwrap_or_else(|| raw.to_string())
 }
 
 /// Parse `raw` as JSON; if it's an object with a `data` field, return the
@@ -872,12 +886,14 @@ fn strip_html_fn(args: &[Term]) -> Option<Term> {
 /// Only SELECT, ASK, CONSTRUCT, and DESCRIBE queries are accepted.
 /// UPDATE operations (INSERT, DELETE, DROP, etc.) will fail to parse as a Query.
 pub fn validate_readonly_query(query: &str) -> Result<(), Error> {
-    let _ = SparqlEvaluator::new().parse_query(query).map_err(|e| {
-        anyhow!(
+    let _ = prefixes::with_prefixes(SparqlEvaluator::new())
+        .parse_query(query)
+        .map_err(|e| {
+            anyhow!(
             "Query is not valid read-only SPARQL (only SELECT/ASK/CONSTRUCT/DESCRIBE allowed): {}",
             e
         )
-    })?;
+        })?;
     Ok(())
 }
 
@@ -1015,14 +1031,8 @@ fn added_delta(tx: &Transaction<'_>, links: &[LinkExpression]) -> Result<WriteDe
     for link in links {
         let reifier = make_reifier_iri(link);
         let stored = tx
-            .quads_for_pattern(
-                Some(reifier.as_ref().into()),
-                None,
-                None,
-                Some(GraphNameRef::DefaultGraph),
-            )
-            .next()
-            .is_some();
+            .quads_for_pattern(Some(reifier.as_ref().into()), None, None, None)
+            .any(|q| is_link_quad(&q));
         if stored || !reifiers.insert(reifier.clone()) {
             return Ok(WriteDelta::Other);
         }
@@ -1102,7 +1112,8 @@ fn proof_write(
     })
 }
 
-/// The literal values stored under `predicate` on `reifier`, as `tx` reads them.
+/// The values stored under `predicate` on `reifier`, as text ([`fact_text`]), as `tx` reads
+/// them.
 fn annotation_values(
     tx: &Transaction<'_>,
     reifier: &NamedNode,
@@ -1112,14 +1123,12 @@ fn annotation_values(
         Some(reifier.as_ref().into()),
         Some(NamedNodeRef::new_unchecked(predicate)),
         None,
-        Some(GraphNameRef::DefaultGraph),
+        None,
     )
+    .filter(is_link_quad)
     .map(|q| {
-        q.map(|quad| match quad.object {
-            Term::Literal(l) => l.value().to_string(),
-            other => other.to_string(),
-        })
-        .map_err(Error::from)
+        q.map(|quad| fact_text(&quad.object).unwrap_or_else(|| quad.object.to_string()))
+            .map_err(Error::from)
     })
     .collect()
 }
@@ -1135,55 +1144,21 @@ fn is_stored_local(tx: &Transaction<'_>, link: &LinkExpression) -> Result<bool, 
 }
 
 /// Remove all quads of `link` in `tx`: its reifier with its annotations,
-/// and the direct triple unless another reifier still references it. The
-/// transaction reads its own removals, so this reifier no longer counts.
+/// and the direct triple unless another reifier still references it
+/// ([`datasets::place`]).
 fn remove_link_quads(tx: &mut Transaction<'_>, link: &LinkExpression) -> Result<(), Error> {
     let reifier_iri = make_reifier_iri(link);
-
-    // 1. Remove all quads where reifier is subject (metadata + rdf:reifies)
-    let quads: Vec<_> = tx
-        .quads_for_pattern(
-            Some(reifier_iri.as_ref().into()),
-            None,
-            None,
-            Some(GraphNameRef::DefaultGraph),
-        )
-        .collect::<Result<Vec<_>, _>>()?;
-    for quad in &quads {
-        tx.remove(quad);
+    let (source, predicate, target) = make_direct_triple(link);
+    let triple = Triple::new(source, predicate, target);
+    // Before the facts go: the link index reads the time of the reifier.
+    datasets::index_reifier(tx, &triple, &reifier_iri, None)?;
+    // The facts of the reifier. A link whose source is this reifier is a link of its own.
+    for quad in tx_link_quads(tx, Some(reifier_iri.as_ref().into()), None, None)? {
+        if is_link_metadata(quad.predicate.as_str()) {
+            tx.remove(&quad);
+        }
     }
-
-    // 2. Remove the direct triple IF no other reifier references it. The
-    //    transaction reads its own removals, so this reifier no longer counts.
-    let (source, predicate, target_term) = make_direct_triple(link);
-    let triple_term = Triple::new(source.clone(), predicate.clone(), target_term.clone());
-    let rdf_reifies = NamedNodeRef::new_unchecked(RDF_REIFIES);
-
-    let still_referenced = tx
-        .quads_for_pattern(
-            None,
-            Some(rdf_reifies),
-            Some(TermRef::Triple(&triple_term)),
-            None,
-        )
-        .next()
-        .is_some();
-
-    if !still_referenced {
-        let target_ref: TermRef = match &target_term {
-            Term::NamedNode(n) => TermRef::NamedNode(n.as_ref()),
-            Term::Literal(l) => TermRef::Literal(l.as_ref()),
-            Term::BlankNode(b) => TermRef::BlankNode(b.as_ref()),
-            Term::Triple(_) => return Ok(()),
-        };
-        tx.remove(QuadRef::new(
-            source.as_ref(),
-            predicate.as_ref(),
-            target_ref,
-            GraphNameRef::DefaultGraph,
-        ));
-    }
-    Ok(())
+    datasets::place(tx, &triple)
 }
 
 /// The storage footprint of a link write: the quads it stores, and the
@@ -1225,10 +1200,11 @@ fn link_quads(
     status: &LinkStatus,
     judgement: &Judgement,
     write: ProofWrite,
+    graph: LinkGraph,
 ) -> Result<LinkWrite, Error> {
     let (source_iri, predicate_iri, target_term) = make_direct_triple(link);
 
-    // 1. Direct triple in default graph. `target_term` may be a typed
+    // 1. Direct triple. `target_term` may be a typed
     //    literal (for `literal:*` wire values) or a NamedNode.
     if matches!(target_term, Term::Triple(_)) {
         return Err(anyhow!(
@@ -1245,7 +1221,7 @@ fn link_quads(
         target_term.clone(),
     );
 
-    // 3. Metadata on the reifier node (all default graph)
+    // 3. Metadata on the reifier node (all in `graph`)
     let proof = &link.proof;
     let valid_str = judgement.valid.to_string();
     let anchor_str = proof.anchor.map(|a| a.to_string());
@@ -1257,6 +1233,10 @@ fn link_quads(
     let mut annotations: Vec<(&str, Option<&str>)> = vec![
         (ONT_AUTHOR, Some(&link.author)),
         (ONT_TIMESTAMP, Some(&link.timestamp)),
+        (
+            ONT_WIRE_TIMESTAMP,
+            signed_timestamp_annotation(&link.timestamp),
+        ),
         (ONT_STATUS, Some(status_str(status))),
     ];
     let judged = if judgement.keep {
@@ -1288,13 +1268,13 @@ fn link_quads(
         source_iri,
         predicate_iri,
         target_term,
-        GraphName::DefaultGraph,
+        graph.graph_name(),
     ));
     quads.push(Quad::new(
         reifier_iri.clone(),
         NamedNode::new_unchecked(RDF_REIFIES),
         triple_term,
-        GraphName::DefaultGraph,
+        graph.graph_name(),
     ));
     let mut clears = Vec::with_capacity(annotations.len());
     for (pred_uri, value) in annotations {
@@ -1303,8 +1283,8 @@ fn link_quads(
             quads.push(Quad::new(
                 reifier_iri.clone(),
                 NamedNode::new_unchecked(pred_uri),
-                literal(value),
-                GraphName::DefaultGraph,
+                fact_term(pred_uri, value),
+                graph.graph_name(),
             ));
         }
     }
@@ -1393,11 +1373,17 @@ fn write_link_quads_proof(
             wire_target.as_deref(),
         )?
     };
+    // The graph of the judgement written here. [`datasets::place`] below reads what the
+    // reifier holds afterwards and moves it when the stored judgement stayed instead.
+    let graph = LinkGraph::of(
+        judgement.keep || judgement.valid,
+        *status == LinkStatus::Local,
+    );
     let LinkWrite {
         reifier,
         quads,
         clears,
-    } = link_quads(link, reifier_iri, status, &judgement, write)?;
+    } = link_quads(link, reifier_iri, status, &judgement, write, graph)?;
 
     // Delete before insert. `make_reifier_iri` hashes author, source,
     // predicate, target and timestamp — not the proof — so an upgraded
@@ -1406,14 +1392,12 @@ fn write_link_quads_proof(
     // the `OPTIONAL { ?reifier <proofValid> ?proofValid }` in
     // `query_links` matches both quads and returns the link twice.
     for pred_uri in clears {
-        let stale: Vec<_> = tx
-            .quads_for_pattern(
-                Some(reifier.as_ref().into()),
-                Some(NamedNodeRef::new_unchecked(pred_uri)),
-                None,
-                Some(GraphNameRef::DefaultGraph),
-            )
-            .collect::<Result<Vec<_>, _>>()?;
+        let stale = tx_link_quads(
+            tx,
+            Some(reifier.as_ref().into()),
+            Some(NamedNodeRef::new_unchecked(pred_uri)),
+            None,
+        )?;
         for quad in &stale {
             tx.remove(quad);
         }
@@ -1421,7 +1405,8 @@ fn write_link_quads_proof(
     for quad in &quads {
         tx.insert(quad.as_ref());
     }
-    Ok(())
+    let (source, predicate, target) = make_direct_triple(link);
+    datasets::place(tx, &Triple::new(source, predicate, target))
 }
 
 /// The link `reifier` stands for, from the facts on it that are the link's own
@@ -1433,13 +1418,8 @@ fn signed_link_of(
 ) -> Result<Option<(LinkExpression, LinkStatus)>, Error> {
     let rdf_reifies = NamedNodeRef::new_unchecked(RDF_REIFIES);
     let mut triple = None;
-    for quad in tx.quads_for_pattern(
-        Some(reifier.as_ref().into()),
-        Some(rdf_reifies),
-        None,
-        Some(GraphNameRef::DefaultGraph),
-    ) {
-        if let Term::Triple(t) = quad?.object {
+    for quad in tx_link_quads(tx, Some(reifier.as_ref().into()), Some(rdf_reifies), None)? {
+        if let Term::Triple(t) = quad.object {
             if !is_link_metadata(t.predicate.as_str()) {
                 triple = Some(*t);
             }
@@ -1453,15 +1433,13 @@ fn signed_link_of(
     };
     let values = |predicate: &str| -> Result<Vec<String>, Error> {
         let mut found = Vec::new();
-        for quad in tx.quads_for_pattern(
+        for quad in tx_link_quads(
+            tx,
             Some(reifier.as_ref().into()),
             Some(NamedNodeRef::new_unchecked(predicate)),
             None,
-            Some(GraphNameRef::DefaultGraph),
-        ) {
-            if let Term::Literal(l) = quad?.object {
-                found.push(l.value().to_string());
-            }
+        )? {
+            found.extend(fact_text(&quad.object));
         }
         Ok(found)
     };
@@ -1485,7 +1463,10 @@ fn signed_link_of(
             }
         };
 
-    let (authors, timestamps) = (values(ONT_AUTHOR)?, values(ONT_TIMESTAMP)?);
+    // The signed time, when the store holds it apart, is the first candidate.
+    let authors = values(ONT_AUTHOR)?;
+    let mut timestamps = values(ONT_WIRE_TIMESTAMP)?;
+    timestamps.extend(values(ONT_TIMESTAMP)?);
     let Some((author, timestamp)) = authors
         .iter()
         .flat_map(|a| timestamps.iter().map(move |t| (a, t)))
@@ -1570,20 +1551,27 @@ pub const SPARQL_STORE_MAX_OPEN_FILES: u32 = 266;
 pub const SPARQL_STORE_FD_BUDGET: usize = 274;
 
 /// Oxigraph-backed SPARQL store for AD4M link data.
-/// Uses RDF 1.2 reifiers: direct triples in default graph with metadata
-/// attached via `rdf:reifies` triple terms.
+/// Uses RDF 1.2 reifiers: a direct triple per link, with metadata attached via
+/// `rdf:reifies` triple terms, in the named graph the link's verdict and status select
+/// ([`datasets`]).
 ///
 /// # Storage Model
 /// Each link is stored as:
-/// 1. Direct triple: `<source> <predicate> <target> .` (default graph)
+/// 1. Direct triple: `<source> <predicate> <target> .`
 /// 2. Reifier: `<link:HASH> rdf:reifies <<( source predicate target )>> .`
-/// 3. Metadata: `<link:HASH> ad4m://ontology/* "value" .` (default graph)
+/// 3. Metadata: `<link:HASH> ad4m://ontology/* value .`
+///
+/// The values are typed, so that plain SPARQL compares and sorts them: `author` is the DID as an
+/// IRI, `timestamp` is an `xsd:dateTime`, `proofValid` is an `xsd:boolean`, and the others are
+/// simple literals ([`facts`]). The store keeps an instant, not its text. When the signed text of
+/// a time differs from the text the store gives back, the reifier also carries
+/// `ad4m://ontology/wireTimestamp`.
 ///
 /// A `literal:*` target is stored as a typed literal, so its wire bytes are
 /// not kept by the triple. When they differ from the canonical rendering, the
 /// reifier also carries `ad4m://ontology/wireTarget`, and every read that
 /// returns links (`get_all_links`, `query_links`, `model_query`'s `__links`)
-/// hands back those signed bytes.
+/// hands back the signed bytes of the target and of the time.
 ///
 /// # Thread Safety
 /// Reads use Oxigraph snapshots. Clones share a writer lock held across each
@@ -1592,8 +1580,21 @@ pub const SPARQL_STORE_FD_BUDGET: usize = 274;
 #[derive(Clone)]
 pub struct SparqlStore {
     store: Arc<Store>,
+    /// The dataset of this handle's SPARQL queries ([`Self::viewing`]).
+    view: View,
     /// Serializes link mutations and clear across every clone of this store.
     writer: Arc<Mutex<()>>,
+    /// The rules of the type index ([`type_index`]). A write recomputes the classes of the
+    /// subjects it touches with them. Empty until the perspective gives its shapes.
+    type_rules: Arc<std::sync::RwLock<Arc<TypeRules>>>,
+    /// The scope index in the store's auxiliary space: the members of each class of the type
+    /// index in time order ([`ScopeIndex`]). Written in the transaction that writes the type
+    /// triples.
+    scope_index: Arc<ScopeIndex>,
+    /// Odd while new type rules are being installed (their index is committed, the rules are
+    /// not set yet), even otherwise. A reader of the index uses its value before and after its
+    /// reads: the same even value means no rule change ran in between.
+    type_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Counts this store as open (`ad4m_sparql_stores_open`) until its last clone drops.
     _open: Arc<crate::metrics::OpenStore>,
     /// The write generation: bumped after every committed write, shared
@@ -1629,7 +1630,7 @@ pub struct SparqlStore {
 pub(crate) fn decorated_links_query(source_constraint: &str, filter: &str) -> String {
     format!(
         r#"PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
-SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proofSig ?proofValid ?proofAnchor ?linkVerdict ?person ?status WHERE {{
+SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?wireTimestamp ?proofKey ?proofSig ?proofValid ?proofAnchor ?linkVerdict ?person ?status WHERE {{
     {source_constraint}
     ?source ?predicate ?target .
     ?reifier rdf:reifies <<( ?source ?predicate ?target )>> .
@@ -1644,6 +1645,7 @@ SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proo
     OPTIONAL {{ ?reifier <ad4m://ontology/person> ?person . }}
     OPTIONAL {{ ?reifier <ad4m://ontology/status> ?status . }}
     OPTIONAL {{ ?reifier <ad4m://ontology/wireTarget> ?wireTarget . }}
+    OPTIONAL {{ ?reifier <ad4m://ontology/wireTimestamp> ?wireTimestamp . }}
 }}"#
     )
 }
@@ -2165,6 +2167,9 @@ enum ImportKind {
         link: LinkExpression,
         quads: Vec<Quad>,
         names_key: Option<u64>,
+        /// The link triple to [`datasets::place`] after the load, when the load alone
+        /// can leave it in more than one graph.
+        place: Option<Triple>,
     },
 }
 
@@ -2225,17 +2230,15 @@ fn build_segment_quads(
                     link.data.target,
                     link.author
                 ));
-            } else if store
-                .store
-                .quads_for_pattern(
-                    Some(reifier.as_ref().into()),
-                    Some(NamedNodeRef::new_unchecked(RDF_REIFIES)),
-                    None,
-                    Some(GraphNameRef::DefaultGraph),
-                )
-                .next()
-                .transpose()?
-                .is_some()
+            } else if store_link_quads(
+                &store.store,
+                Some(reifier.as_ref().into()),
+                Some(NamedNodeRef::new_unchecked(RDF_REIFIES)),
+                None,
+            )
+            .next()
+            .transpose()?
+            .is_some()
             {
                 // The reifier already stands in the store: the import
                 // adds links, it does not re-assert stored ones.
@@ -2273,9 +2276,33 @@ fn build_segment_quads(
                     person: checked.person,
                     keep: false,
                 };
-                let mut write = link_quads(&link, reifier, &status, &judgement, ProofWrite::Whole)?;
+                let graph = LinkGraph::of(judgement.valid, status == LinkStatus::Local);
+                // The direct triple is stored once, in the best graph of its reifiers. A
+                // `Shared` link can need no correction unless the store holds the triple.
+                // Another link of the file in a lower graph asks for the correction itself.
+                let (source, predicate, target) = make_direct_triple(&link);
+                let held = store_link_quads(
+                    &store.store,
+                    Some(source.as_ref().into()),
+                    Some(predicate.as_ref()),
+                    Some(target.as_ref()),
+                )
+                .next()
+                .transpose()?
+                .is_some();
+                let place = (held || graph != LinkGraph::Shared)
+                    .then(|| Triple::new(source, predicate, target));
+                let mut write = link_quads(
+                    &link,
+                    reifier,
+                    &status,
+                    &judgement,
+                    ProofWrite::Whole,
+                    graph,
+                )?;
                 write.quads.extend(receipt);
                 ImportKind::Bulk {
+                    place,
                     names_key: crate::perspectives::monotonic::named_ends_key(&link)
                         .map(|key| crate::perspectives::monotonic::ends_key_hash(&key)),
                     link,
@@ -2304,6 +2331,7 @@ fn consume_segment(
     named: &mut HashMap<u64, String>,
     stats: &mut LinkImportStats,
     loader: &mut oxigraph::store::BulkLoader<'_>,
+    to_place: &mut HashSet<Triple>,
 ) -> Result<(), Error> {
     let mut quads: Vec<Result<Quad, Error>> = Vec::new();
     for element in segment.elements {
@@ -2333,7 +2361,9 @@ fn consume_segment(
                 link,
                 quads: built,
                 names_key,
+                place,
             } => {
+                to_place.extend(place);
                 if !seen.insert(element.key) {
                     return Err(import_refused!(
                         "Perspective import: the link at byte {} repeats a reifier the file already used ({} -[{}]-> {} by {} at {})",
@@ -2408,10 +2438,15 @@ impl SparqlStore {
             }
             None => Store::new()?,
         };
+        let scope_index = Arc::new(ScopeIndex::open(&store)?);
         Ok(SparqlStore {
             store: Arc::new(store),
             writer: Arc::new(Mutex::new(())),
+            type_rules: Arc::new(std::sync::RwLock::new(Arc::new(TypeRules::default()))),
+            scope_index,
+            type_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             _open: Arc::new(crate::metrics::OpenStore::open()),
+            view: View::default(),
             writes: Arc::new(tokio::sync::watch::Sender::new(0)),
             write_log: Arc::new(Mutex::new(WriteLog::default())),
             #[cfg(test)]
@@ -2421,6 +2456,115 @@ impl SparqlStore {
             #[cfg(test)]
             link_scans: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
+    }
+
+    /// Write the type triples and the scope index entries of `changed` links in `tx`, then
+    /// commit it. The caller holds the writer lock. After the commit, head removals go to the
+    /// compactor.
+    fn commit_refreshed<'a>(
+        &self,
+        mut tx: Transaction<'_>,
+        changed: impl IntoIterator<Item = (&'a str, &'a str, &'a str, &'a str)>,
+    ) -> Result<(), Error> {
+        let rules = self.type_rules();
+        let mut aux = Apply::new(&mut tx, &self.store, false);
+        type_index::refresh(&mut aux, &rules, changed)?;
+        let deltas = aux.into_deltas();
+        tx.commit()?;
+        if deltas.iter().any(|d| d.change == ScopeChange::Removed) {
+            self.scope_index.compactor.note(&self.store, &deltas);
+        }
+        Ok(())
+    }
+
+    /// The concrete rule of `class` in the type index.
+    pub(crate) fn type_rule(&self, class: &str) -> Option<ClassRule> {
+        self.type_rules()
+            .classes
+            .iter()
+            .find(|r| r.class == class)
+            .cloned()
+    }
+
+    /// The rule epoch: even when no rule change runs, and the same value before and after a
+    /// read when none ran in between.
+    pub(crate) fn scope_index_epoch(&self) -> Option<u64> {
+        let e = self.type_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        (e % 2 == 0).then_some(e)
+    }
+
+    /// A reader of the scope index.
+    pub fn scope_reader(&self) -> ScopeReader<'_> {
+        ScopeReader::new(&self.store)
+    }
+
+    /// Whether this is the first time `class` is seen with members whose time is not canonical.
+    pub(crate) fn scope_index_first_noncanonical(&self, class: ClassId) -> bool {
+        self.scope_index.first_noncanonical(class)
+    }
+
+    /// The Oxigraph store, for tests that read the auxiliary space.
+    #[cfg(test)]
+    pub(crate) fn raw_store(&self) -> &Store {
+        &self.store
+    }
+
+    /// The compactor of this store's scope index.
+    #[cfg(test)]
+    pub(crate) fn scope_compactor(&self) -> Arc<super::scope_index::compact::Compactor> {
+        self.scope_index.compactor.clone()
+    }
+
+    /// The write generation when no write is in flight, or `None` while one holds the writer
+    /// lock. A write is visible to readers once it commits and raises the generation only after
+    /// that, still under the lock: a generation read here counts every write a reader could
+    /// have seen.
+    pub(crate) fn settled_write_generation(&self) -> Result<Option<u64>, Error> {
+        match self.writer.try_lock() {
+            Ok(_writer) => Ok(Some(self.write_generation())),
+            Err(std::sync::TryLockError::WouldBlock) => Ok(None),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                Err(anyhow!("SPARQL store writer lock poisoned"))
+            }
+        }
+    }
+
+    /// The rules the type index uses now.
+    pub(crate) fn type_rules(&self) -> Arc<TypeRules> {
+        self.type_rules
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Give the type index new rules (a shape was added or changed) and compute the classes of
+    /// every subject again, in one transaction. Returns how many `rdf:type` triples the index
+    /// holds afterwards.
+    pub fn set_type_rules(&self, rules: TypeRules) -> Result<usize, Error> {
+        let _writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+        let held = self.set_type_rules_locked(rules)?;
+        self.note_write(WriteDelta::Other);
+        Ok(held)
+    }
+
+    /// [`Self::set_type_rules`] for a caller that holds the writer lock. It records no write:
+    /// the caller does.
+    fn set_type_rules_locked(&self, rules: TypeRules) -> Result<usize, Error> {
+        let mut tx = self.store.start_transaction()?;
+        // Odd: the index of the new rules is about to commit before the rules are set.
+        self.type_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let rebuilt = type_index::rebuild(&mut tx, &self.store, &rules)
+            .and_then(|held| tx.commit().map(|()| held).map_err(Error::from));
+        if rebuilt.is_ok() {
+            *self.type_rules.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rules);
+        }
+        self.type_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        rebuilt
     }
 
     /// The current write generation. Read it *before* a query whose result
@@ -2457,24 +2601,29 @@ impl SparqlStore {
             .additions_since(from, to)
     }
 
-    /// Returns the number of quads in the store (for diagnostics).
+    /// Returns the number of link quads in the store (for diagnostics).
     pub fn quad_count(&self) -> usize {
-        self.store
-            .quads_for_pattern(None, None, None, Some(GraphNameRef::DefaultGraph))
-            .count()
+        store_link_quads(&self.store, None, None, None).count()
     }
 
-    /// Returns true if the store contains any quads beyond the migration marker. Receipts are
-    /// not data.
+    /// Returns true if the store contains any link quads beyond the migration marker.
+    /// Receipts and the type index are not data.
     pub fn has_data(&self) -> bool {
         let migration_subj = NamedNodeRef::new_unchecked(MIGRATION_SUBJECT);
-        self.store
-            .quads_for_pattern(None, None, None, Some(GraphNameRef::DefaultGraph))
-            .any(|q| {
-                q.as_ref()
-                    .map(|quad| quad.subject != migration_subj.into())
-                    .unwrap_or(false)
-            })
+        store_link_quads(&self.store, None, None, None).any(|q| {
+            q.as_ref()
+                .map(|quad| quad.subject != migration_subj.into())
+                .unwrap_or(false)
+        })
+    }
+
+    /// This store with `view` as the dataset of its SPARQL queries. The link-level reads
+    /// ([`Self::query_links`] and the others that scan the index) do not change.
+    pub(crate) fn viewing(&self, view: View) -> SparqlStore {
+        SparqlStore {
+            view,
+            ..self.clone()
+        }
     }
 
     /// Write all quads of one link in a single transaction: a failure, or a
@@ -2524,7 +2673,7 @@ impl SparqlStore {
         }
         let delta = added_delta(&tx, std::slice::from_ref(link))?;
         write_link_quads(&mut tx, link, status, own)?;
-        tx.commit()?;
+        self.commit_refreshed(tx, link_keys(std::slice::from_ref(link)))?;
         self.note_write(delta);
         Ok(true)
     }
@@ -2613,21 +2762,22 @@ impl SparqlStore {
         predicate: &str,
     ) -> Result<(), Error> {
         let reifier_iri = make_reifier_iri(link);
-        let quads: Vec<_> = self
-            .store
-            .quads_for_pattern(
-                Some(reifier_iri.as_ref().into()),
-                Some(NamedNodeRef::new_unchecked(predicate)),
-                None,
-                Some(GraphNameRef::DefaultGraph),
-            )
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut tx = self.store.start_transaction()?;
+        let quads = tx_link_quads(
+            &tx,
+            Some(reifier_iri.as_ref().into()),
+            Some(NamedNodeRef::new_unchecked(predicate)),
+            None,
+        )?;
         if quads.is_empty() {
             return Err(anyhow!("link has no {predicate} annotation"));
         }
         for quad in &quads {
-            self.store.remove(quad)?;
+            tx.remove(quad);
         }
+        let (source, predicate, target) = make_direct_triple(link);
+        datasets::place(&mut tx, &Triple::new(source, predicate, target))?;
+        self.commit_refreshed(tx, link_keys(std::slice::from_ref(link)))?;
         self.note_write(WriteDelta::Other);
         Ok(())
     }
@@ -2655,7 +2805,7 @@ impl SparqlStore {
             return Ok(false);
         }
         remove_link_quads(&mut tx, link)?;
-        tx.commit()?;
+        self.commit_refreshed(tx, link_keys(std::slice::from_ref(link)))?;
         self.note_write(WriteDelta::Other);
         Ok(true)
     }
@@ -2707,7 +2857,7 @@ impl SparqlStore {
             };
             write_link_quads(&mut tx, link, status, own)?;
         }
-        tx.commit()?;
+        self.commit_refreshed(tx, link_keys(removals).chain(link_keys(additions)))?;
         self.note_write(delta);
         Ok(())
     }
@@ -2737,16 +2887,15 @@ impl SparqlStore {
     ) -> Result<Vec<DecoratedLinkExpression>, Error> {
         #[cfg(test)]
         let _eval_count = eval_count::one();
-        let results = self
+        let mut prepared = self
             .sparql_evaluator(stop)
             .parse_query(query)
-            .map_err(|e| anyhow!("Failed to parse link query: {}", e))?
-            .on_store(&self.store)
-            .execute()
-            .map_err(|e| {
-                stop.stopped_err("link query")
-                    .unwrap_or_else(|| anyhow!("link query failed: {}", e))
-            })?;
+            .map_err(|e| anyhow!("Failed to parse link query: {}", e))?;
+        self.view.apply(prepared.dataset_mut());
+        let results = prepared.on_store(&self.store).execute().map_err(|e| {
+            stop.stopped_err("link query")
+                .unwrap_or_else(|| anyhow!("link query failed: {}", e))
+        })?;
 
         match results {
             QueryResults::Solutions(solutions) => {
@@ -2779,7 +2928,7 @@ impl SparqlStore {
         }
         let values = authors
             .iter()
-            .map(|a| sparql_string(a))
+            .map(|a| fact_term(ONT_AUTHOR, a).to_string())
             .collect::<Vec<_>>()
             .join(" ");
         let query = decorated_links_query(
@@ -2832,25 +2981,12 @@ impl SparqlStore {
         let proof_valid = NamedNodeRef::new_unchecked(ONT_PROOF_VALID);
         let link_verdict = NamedNodeRef::new_unchecked(ONT_LINK_VERDICT);
         let mut tx = self.store.start_transaction()?;
-        let held: Vec<Quad> = tx
-            .quads_for_pattern(
-                None,
-                Some(proof_valid),
-                None,
-                Some(GraphNameRef::DefaultGraph),
-            )
-            .collect::<Result<Vec<_>, _>>()?;
+        let held = tx_link_quads(&tx, None, Some(proof_valid), None)?;
         let mut migrated = 0;
         for quad in held {
-            let has_verdict = tx
-                .quads_for_pattern(
-                    Some(quad.subject.as_ref()),
-                    Some(link_verdict),
-                    None,
-                    Some(GraphNameRef::DefaultGraph),
-                )
-                .next()
-                .is_some();
+            let has_verdict =
+                !tx_link_quads(&tx, Some(quad.subject.as_ref()), Some(link_verdict), None)?
+                    .is_empty();
             if has_verdict {
                 continue;
             }
@@ -2863,7 +2999,7 @@ impl SparqlStore {
                 quad.subject.as_ref(),
                 link_verdict,
                 TermRef::Literal(verdict.as_ref()),
-                GraphNameRef::DefaultGraph,
+                quad.graph_name.as_ref(),
             ));
             migrated += 1;
         }
@@ -2872,7 +3008,7 @@ impl SparqlStore {
     }
 
     /// Query links matching optional filters using index-based pattern matching.
-    /// Scans direct triples in the default graph, then looks up reifiers for metadata.
+    /// Scans direct triples in the link graphs, then looks up reifiers for metadata.
     /// `limit` truncates in iteration order (RocksDB scan order, not timestamp);
     /// callers that need a top-N page by timestamp should use
     /// [`Self::query_links_top_n_by_timestamp`] instead, which bounds memory.
@@ -3101,11 +3237,8 @@ impl SparqlStore {
 
         let rdf_reifies = NamedNodeRef::new_unchecked(RDF_REIFIES);
 
-        // Search direct triples in the default graph
-        for quad_result in
-            self.store
-                .quads_for_pattern(s_ref, p_ref, t_ref, Some(GraphNameRef::DefaultGraph))
-        {
+        // Search direct triples: each is in one link graph.
+        for quad_result in store_link_quads(&self.store, s_ref, p_ref, t_ref) {
             if stop.is_stopped() {
                 return Err(stop
                     .stopped_err("link scan")
@@ -3142,11 +3275,11 @@ impl SparqlStore {
             );
 
             // Find all reifiers for this triple
-            for reifier_quad in self.store.quads_for_pattern(
+            for reifier_quad in store_link_quads(
+                &self.store,
                 None,
                 Some(rdf_reifies),
                 Some(TermRef::Triple(&triple_term)),
-                Some(GraphNameRef::DefaultGraph),
             ) {
                 let rq = reifier_quad?;
                 let reifier_node = match &rq.subject {
@@ -3172,17 +3305,12 @@ impl SparqlStore {
                 let mut person = String::new();
                 let mut status_val = String::new();
                 let mut wire_target = None;
-                for ann_quad in self.store.quads_for_pattern(
-                    Some(reifier_subject),
-                    None,
-                    None,
-                    Some(GraphNameRef::DefaultGraph),
-                ) {
+                let mut wire_timestamp = None;
+                for ann_quad in store_link_quads(&self.store, Some(reifier_subject), None, None) {
                     let aq = ann_quad?;
                     let pred_str = aq.predicate.as_str();
-                    let value = match &aq.object {
-                        Term::Literal(l) => l.value().to_string(),
-                        _ => continue,
+                    let Some(value) = fact_text(&aq.object) else {
+                        continue;
                     };
                     match pred_str {
                         ONT_AUTHOR => author = value,
@@ -3195,6 +3323,7 @@ impl SparqlStore {
                         ONT_PERSON => person = value,
                         ONT_STATUS => status_val = value,
                         ONT_WIRE_TARGET => wire_target = Some(value),
+                        ONT_WIRE_TIMESTAMP => wire_timestamp = Some(value),
                         _ => {}
                     }
                 }
@@ -3255,7 +3384,7 @@ impl SparqlStore {
 
                 let link = DecoratedLinkExpression {
                     author,
-                    timestamp,
+                    timestamp: wire_timestamp.unwrap_or(timestamp),
                     data: Link {
                         source: src.clone(),
                         predicate: if pred.is_empty() {
@@ -3332,12 +3461,15 @@ impl SparqlStore {
         target: &str,
     ) -> Result<bool, Error> {
         let target = target_to_storage_term(target);
-        Ok(self.store.contains(QuadRef::new(
-            NamedNodeRef::new_unchecked(source),
-            NamedNodeRef::new_unchecked(predicate),
-            target.as_ref(),
-            GraphNameRef::DefaultGraph,
-        ))?)
+        Ok(store_link_quads(
+            &self.store,
+            Some(NamedNodeRef::new_unchecked(source).into()),
+            Some(NamedNodeRef::new_unchecked(predicate)),
+            Some(target.as_ref()),
+        )
+        .next()
+        .transpose()?
+        .is_some())
     }
 
     /// `(predicate, other end)` of every link triple with `node` at either
@@ -3353,12 +3485,7 @@ impl SparqlStore {
         let mut out = Vec::new();
         let as_subject = NamedNodeRef::new_unchecked(node);
         let predicate = predicate.map(NamedNodeRef::new_unchecked);
-        for quad in self.store.quads_for_pattern(
-            Some(as_subject.into()),
-            predicate,
-            None,
-            Some(GraphNameRef::DefaultGraph),
-        ) {
+        for quad in store_link_quads(&self.store, Some(as_subject.into()), predicate, None) {
             let quad = quad?;
             out.push((
                 quad.predicate.as_str().to_string(),
@@ -3369,12 +3496,7 @@ impl SparqlStore {
             }
         }
         let as_object = target_to_storage_term(node);
-        for quad in self.store.quads_for_pattern(
-            None,
-            predicate,
-            Some(as_object.as_ref()),
-            Some(GraphNameRef::DefaultGraph),
-        ) {
+        for quad in store_link_quads(&self.store, None, predicate, Some(as_object.as_ref())) {
             let quad = quad?;
             let NamedOrBlankNode::NamedNode(source) = &quad.subject else {
                 continue;
@@ -3405,15 +3527,15 @@ impl SparqlStore {
     }
 
     fn sparql_evaluator(&self, stop: &EvalStop) -> SparqlEvaluator {
-        SparqlEvaluator::new()
+        prefixes::with_prefixes(SparqlEvaluator::new())
             .with_cancellation_token(stop.token.clone())
             .with_custom_function(
                 NamedNode::new_unchecked("ad4m://fn/strip_html"),
                 strip_html_fn,
             )
             .with_custom_function(
-                NamedNode::new_unchecked("ad4m://fn/parse_literal"),
-                parse_literal_fn,
+                NamedNode::new_unchecked("ad4m://fn/expression_data"),
+                expression_data_fn,
             )
     }
 
@@ -3449,19 +3571,14 @@ impl SparqlStore {
             _ => return None,
         };
 
-        let get_str = |var: &str| -> String {
-            solution
-                .get(var)
-                .and_then(|t| match t {
-                    Term::Literal(l) => Some(l.value().to_string()),
-                    Term::NamedNode(n) => Some(n.as_str().to_string()),
-                    _ => None,
-                })
-                .unwrap_or_default()
-        };
+        let get_str =
+            |var: &str| -> String { solution.get(var).and_then(fact_text).unwrap_or_default() };
 
         let author = get_str("author");
-        let timestamp = get_str("timestamp");
+        let timestamp = match get_str("wireTimestamp") {
+            signed if signed.is_empty() => get_str("timestamp"),
+            signed => signed,
+        };
         let proof_key = get_str("proofKey");
         let proof_sig = get_str("proofSig");
         let (proof, verdict, person) = decode_proof(
@@ -3490,14 +3607,14 @@ impl SparqlStore {
     }
 
     /// Execute a read-only SPARQL SELECT query, returning a JSON string.
-    /// All data lives in the default graph — no union graph needed.
+    /// The default graph is the one of this store's view ([`Self::viewing`]).
     ///
     /// Applies wire-format hydration to `?target`/`?t` bindings — this is
     /// the internal convention AD4M's own hydration/relation/projection
     /// query builders rely on. For query text supplied by an external or
     /// untrusted caller (who has no reason to expect — or want — a
     /// same-named variable of their own silently reformatted), use
-    /// [`Self::query_arbitrary`] instead.
+    /// [`Self::query_client`] instead.
     pub fn query(&self, stop: &EvalStop, query_string: &str) -> Result<String, Error> {
         self.query_internal(stop, query_string, true)
     }
@@ -3521,7 +3638,7 @@ impl SparqlStore {
         hydrate_target_vars: bool,
     ) -> Result<String, Error> {
         timed(query_string, || {
-            self.run_query(stop, query_string, hydrate_target_vars)
+            self.run_query(stop, query_string, hydrate_target_vars, None)
         })
     }
 
@@ -3530,6 +3647,7 @@ impl SparqlStore {
         stop: &EvalStop,
         query_string: &str,
         hydrate_target_vars: bool,
+        viewer: Option<&str>,
     ) -> Result<String, Error> {
         // A stop that already fired must fail even on an empty store:
         // Oxigraph consults the token per quad it reads, so a query that
@@ -3546,71 +3664,85 @@ impl SparqlStore {
         #[cfg(test)]
         let _eval_count = eval_count::one();
 
-        let results = self
+        let failed = |e: String| {
+            let truncated = &query_string[..query_string.floor_char_boundary(500)];
+            stop.stopped_err("query")
+                .unwrap_or_else(|| anyhow!("SPARQL query failed: {}\nQuery: {}", e, truncated))
+        };
+        // The ordered index answers some pages and counts. It holds what the store's own
+        // dataset views show, not what one co-owner sees.
+        if viewer.is_none() {
+            let evaluate = |query: spargebra::Query| {
+                let mut prepared = self.sparql_evaluator(stop).for_query(query);
+                self.view.apply(prepared.dataset_mut());
+                match prepared
+                    .on_store(&self.store)
+                    .execute()
+                    .map_err(|e| failed(e.to_string()))?
+                {
+                    QueryResults::Solutions(solutions) => {
+                        solution_rows(stop, hydrate_target_vars, solutions)
+                    }
+                    _ => Err(anyhow!("the ordered index reads SELECT queries only")),
+                }
+            };
+            if let Some(rows) = ordered::answer(self, self.view, query_string, evaluate)? {
+                return self.rows_text(query_string, rows);
+            }
+        }
+        let mut prepared = self
             .sparql_evaluator(stop)
             .parse_query(query_string)
-            .map_err(|e| anyhow!("Failed to parse SPARQL query: {}", e))?
-            .on_store(&self.store)
-            .execute()
-            .map_err(|e| {
-                let truncated = &query_string[..query_string.len().min(500)];
-                stop.stopped_err("query")
-                    .unwrap_or_else(|| anyhow!("SPARQL query failed: {}\nQuery: {}", e, truncated))
-            })?;
-
-        match results {
-            QueryResults::Solutions(solutions) => {
-                let vars: Vec<String> = solutions
-                    .variables()
-                    .iter()
-                    .map(|v| v.as_str().to_string())
-                    .collect();
-                let mut rows = Vec::new();
-                for solution in solutions {
-                    let solution = solution
-                        .map_err(|e| stop.stopped_err("query").unwrap_or_else(|| anyhow!(e)))?;
-                    let mut row = serde_json::Map::new();
-                    for var in &vars {
-                        if let Some(term) = solution.get(var.as_str()) {
-                            // Variables named `target` (or `t`) are special:
-                            // hydration / relation collection / projection
-                            // code consumes them as wire-format `literal:*:`
-                            // URLs.  Round-tripping typed literals back
-                            // through [`storage_term_to_target_string`]
-                            // keeps the JSON shape the SDK expects (an
-                            // `xsd:integer 5` becomes `literal:number:5` and
-                            // hydrates to a JSON `5`, not the string `"5"`).
-                            // All other variables emit the lexical form so
-                            // SPARQL `FILTER(STR(?x) = ...)` and `COUNT`
-                            // consumers continue to see the raw value. Only
-                            // applied for internal callers — see
-                            // `query_arbitrary` for external/untrusted queries.
-                            let is_target_var =
-                                hydrate_target_vars && (var == "target" || var == "t");
-                            let val = match term {
-                                Term::NamedNode(n) => Value::String(n.as_str().to_string()),
-                                Term::Literal(l) => {
-                                    if is_target_var {
-                                        Value::String(storage_term_to_target_string(term))
-                                    } else {
-                                        Value::String(l.value().to_string())
-                                    }
-                                }
-                                Term::BlankNode(b) => Value::String(format!("_:{}", b.as_str())),
-                                Term::Triple(_) => Value::Null,
-                            };
-                            row.insert(var.clone(), val);
-                        }
-                    }
-                    rows.push(Value::Object(row));
-                }
-                #[cfg(test)]
-                self.query_rows
-                    .lock()
-                    .map_err(|_| anyhow!("SPARQL store query log lock poisoned"))?
-                    .push((query_string.to_string(), rows.len()));
-                Ok(serde_json::to_string(&rows)?)
+            .map_err(|e| anyhow!("Failed to parse SPARQL query: {}", e))?;
+        match viewer {
+            None => {
+                self.view.apply(prepared.dataset_mut());
+                let results = prepared
+                    .on_store(&self.store)
+                    .execute()
+                    .map_err(|e| failed(e.to_string()))?;
+                self.render_results(stop, query_string, hydrate_target_vars, results)
             }
+            Some(viewer) => {
+                datasets::apply_viewer(prepared.dataset_mut());
+                // Read-only: the transaction gives one state of the store, and is dropped.
+                let tx = self.store.start_transaction()?;
+                let results = prepared
+                    .on_queryable_dataset(ViewerDataset::new(&tx, viewer))
+                    .execute()
+                    .map_err(|e| failed(e.to_string()))?;
+                self.render_results(stop, query_string, hydrate_target_vars, results)
+            }
+        }
+    }
+
+    /// The JSON text of the rows of `query_string`.
+    fn rows_text(
+        &self,
+        #[cfg_attr(not(test), allow(unused_variables))] query_string: &str,
+        rows: Vec<Value>,
+    ) -> Result<String, Error> {
+        #[cfg(test)]
+        self.query_rows
+            .lock()
+            .map_err(|_| anyhow!("SPARQL store query log lock poisoned"))?
+            .push((query_string.to_string(), rows.len()));
+        Ok(serde_json::to_string(&rows)?)
+    }
+
+    /// The results of `query_string` as the JSON text the callers read.
+    fn render_results(
+        &self,
+        stop: &EvalStop,
+        #[cfg_attr(not(test), allow(unused_variables))] query_string: &str,
+        hydrate_target_vars: bool,
+        results: QueryResults<'_>,
+    ) -> Result<String, Error> {
+        match results {
+            QueryResults::Solutions(solutions) => self.rows_text(
+                query_string,
+                solution_rows(stop, hydrate_target_vars, solutions)?,
+            ),
             QueryResults::Boolean(b) => Ok(serde_json::to_string(&b)?),
             QueryResults::Graph(triples) => {
                 let mut rows: Vec<serde_json::Map<String, Value>> = Vec::new();
@@ -3654,7 +3786,27 @@ impl SparqlStore {
         result
     }
 
-    /// `query_arbitrary` on the blocking pool under `stop` — the eval checks
+    /// A client's query: ad-hoc SPARQL text from a caller. It reads the admitted links
+    /// ([`View::Admitted`]), so it needs no guard pattern. With a `viewer`, the DID of the
+    /// calling agent on a perspective that other agents own too, it reads only the `Local`
+    /// links that agent wrote ([`ViewerDataset`]).
+    ///
+    /// As [`Self::query_arbitrary`], it does no wire-format re-encoding: `query()` re-encodes
+    /// external ?target/?t bindings into AD4M's internal literal:*: wire format, which
+    /// callers of an ad-hoc query string have no reason to expect.
+    pub fn query_client(
+        &self,
+        stop: &EvalStop,
+        query_string: &str,
+        viewer: Option<&str>,
+    ) -> Result<String, Error> {
+        let store = self.viewing(View::Admitted);
+        timed(query_string, || {
+            store.run_query(stop, query_string, false, viewer)
+        })
+    }
+
+    /// [`Self::query_client`] on the blocking pool under `stop` — the eval checks
     /// the token itself, so a stopped eval really ends (the oxigraph
     /// cancellation token fires in its inner quad loop), not merely its
     /// caller stops waiting. The error it reports says why: the deadline
@@ -3668,17 +3820,12 @@ impl SparqlStore {
         &self,
         stop: &EvalStop,
         query_string: &str,
+        viewer: Option<String>,
     ) -> Result<String, Error> {
         let store = self.clone();
         let stop = stop.clone();
         let query = query_string.to_string();
-        // query_arbitrary, not query: this is the arbitrary-caller-supplied-
-        // SPARQL entry point (matches the non-cancellable sparql_query path
-        // one level up in perspective_instance.rs). `query()` re-encodes
-        // external ?target/?t bindings into AD4M's internal literal:*: wire
-        // format, which callers of an ad-hoc query string have no reason to
-        // expect (CodeRabbit review, PR #855).
-        tokio::task::spawn_blocking(move || store.query_arbitrary(&stop, &query))
+        tokio::task::spawn_blocking(move || store.query_client(&stop, &query, viewer.as_deref()))
             .await
             .map_err(|e| anyhow!("spawn_blocking join error: {}", e))?
     }
@@ -3690,10 +3837,63 @@ impl SparqlStore {
             .writer
             .lock()
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
-        let cleared = self.store.clear_graph(GraphNameRef::DefaultGraph);
+        let cleared = self.clear_links_locked();
+        let indexed = self.clear_index_locked();
         self.note_write(WriteDelta::Other);
         cleared?;
+        indexed
+    }
+
+    /// The links and the classes and current values derived from them go; the write generation
+    /// is newer after this, so a reader that saw the index between the two steps of a clear is
+    /// caught.
+    fn clear_links_locked(&self) -> Result<(), Error> {
+        // The store's default graph holds only bookkeeping.
+        let cleared = self
+            .store
+            .clear_graph(GraphNameRef::DefaultGraph)
+            .and_then(|()| {
+                LinkGraph::ALL
+                    .iter()
+                    .try_for_each(|g| self.store.clear_graph(g.graph_ref()))
+            });
+        // The classes and current values are derived from the links: no link, none of them.
+        let derived = [
+            type_index::SHARED_GRAPH,
+            type_index::ALL_GRAPH,
+            current::SHARED_GRAPH,
+            current::ALL_GRAPH,
+        ]
+        .iter()
+        .try_for_each(|g| {
+            self.store
+                .clear_graph(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(g)))
+        });
+        self.note_write(WriteDelta::Other);
+        cleared?;
+        Ok(derived?)
+    }
+
+    fn clear_index_locked(&self) -> Result<(), Error> {
+        let mut tx = self.store.start_transaction()?;
+        ScopeIndex::clear_tx(&self.store, &mut tx)?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// [`Self::clear`] up to the write it records, with the index not yet emptied: a clear
+    /// paused there. [`Self::finish_clear`] ends it.
+    #[cfg(test)]
+    pub(crate) fn begin_clear_for_test(&self) -> Result<(), Error> {
+        let _writer = self.writer.lock().unwrap();
+        self.clear_links_locked()
+    }
+
+    /// The rest of a clear [`Self::begin_clear_for_test`] began.
+    #[cfg(test)]
+    pub(crate) fn finish_clear(&self) -> Result<(), Error> {
+        let _writer = self.writer.lock().unwrap();
+        self.clear_index_locked()
     }
 
     /// Flush pending writes to disk.
@@ -3809,9 +4009,27 @@ impl SparqlStore {
         if stats.imported > 0 {
             // The load wrote no diff: the generation moves here, under the writer lock, so a
             // reader keyed on it (the auto-processor's transcript rows) reads the new links.
+            // It also wrote no type triple and no index entry: derive them all again.
+            let rebuilt = self.set_type_rules_locked((*self.type_rules()).clone());
             self.note_write(WriteDelta::Other);
+            rebuilt?;
         }
         Ok(stats)
+    }
+
+    /// [`datasets::place`] each of `triples`, in transactions of a bounded size. The caller
+    /// holds the writer lock.
+    fn place_all(&self, triples: HashSet<Triple>) -> Result<(), Error> {
+        const PER_TRANSACTION: usize = 10_000;
+        let mut triples = triples.into_iter().peekable();
+        while triples.peek().is_some() {
+            let mut tx = self.store.start_transaction()?;
+            for triple in triples.by_ref().take(PER_TRANSACTION) {
+                datasets::place(&mut tx, &triple)?;
+            }
+            tx.commit()?;
+        }
+        Ok(())
     }
 
     /// The load: scan-segments ‖ worker pool ‖ the bulk loader, consumed
@@ -3874,6 +4092,7 @@ impl SparqlStore {
             // sets the in-file tombstone check intersects: every
             // coverable file link's key, and every valid file tombstone's
             // named key with its description for the refusal.
+            let mut to_place: HashSet<Triple> = HashSet::new();
             let mut seen: HashSet<u64> = HashSet::new();
             let mut coverable: HashSet<u64> = HashSet::new();
             let mut named: HashMap<u64, String> = HashMap::new();
@@ -3889,6 +4108,7 @@ impl SparqlStore {
                             &mut named,
                             &mut stats,
                             &mut loader,
+                            &mut to_place,
                         ) {
                             load_result = Err(e);
                             break;
@@ -3939,6 +4159,7 @@ impl SparqlStore {
             // The commit ingests the staged SSTs into the manifest —
             // durable without a memtable flush.
             loader.commit()?;
+            self.place_all(to_place)?;
             Ok(stats)
         })
     }
@@ -3969,13 +4190,7 @@ impl SparqlStore {
         let mut tx = self.store.start_transaction()?;
         let rdf_reifies = NamedNodeRef::new_unchecked(RDF_REIFIES);
         let mut metadata_links: Vec<(NamedOrBlankNode, Triple)> = Vec::new();
-        for quad in tx.quads_for_pattern(
-            None,
-            Some(rdf_reifies),
-            None,
-            Some(GraphNameRef::DefaultGraph),
-        ) {
-            let quad = quad?;
+        for quad in tx_link_quads(&tx, None, Some(rdf_reifies), None)? {
             if let Term::Triple(triple) = quad.object {
                 if is_link_metadata(triple.predicate.as_str()) {
                     metadata_links.push((quad.subject, *triple));
@@ -4003,29 +4218,27 @@ impl SparqlStore {
         }
 
         for (reifier, triple) in &metadata_links {
-            let own: Vec<_> = tx
-                .quads_for_pattern(
-                    Some(reifier.as_ref()),
-                    None,
-                    None,
-                    Some(GraphNameRef::DefaultGraph),
-                )
-                .collect::<Result<Vec<_>, _>>()?;
+            let own = tx_link_quads(&tx, Some(reifier.as_ref()), None, None)?;
             for quad in &own {
                 tx.remove(quad);
             }
-            tx.remove(QuadRef::new(
-                triple.subject.as_ref(),
-                triple.predicate.as_ref(),
-                triple.object.as_ref(),
-                GraphNameRef::DefaultGraph,
-            ));
+            for graph in LinkGraph::ALL {
+                tx.remove(QuadRef::new(
+                    triple.subject.as_ref(),
+                    triple.predicate.as_ref(),
+                    triple.object.as_ref(),
+                    graph.graph_ref(),
+                ));
+            }
         }
         for (link, status) in &restored {
             write_link_quads_proof(&mut tx, link, status, true, false)?;
         }
         tx.commit()?;
+        // The removed links may have been evidence of a class: derive the classes again.
+        let rebuilt = self.set_type_rules_locked((*self.type_rules()).clone());
         self.note_write(WriteDelta::Other);
+        rebuilt?;
         Ok(metadata_links.len())
     }
 
@@ -4079,7 +4292,7 @@ impl SparqlStore {
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
         let mut tx = self.store.start_transaction()?;
         write_link_quads(&mut tx, link, link.status.as_ref().unwrap(), true)?;
-        tx.commit()?;
+        self.commit_refreshed(tx, link_keys(std::slice::from_ref(link)))?;
         self.note_write(WriteDelta::Other);
         Ok(())
     }
@@ -4285,16 +4498,14 @@ mod tests {
 
         // Reifier should reference the triple term
         let rdf_reifies = NamedNodeRef::new_unchecked(RDF_REIFIES);
-        let reifier_quads: Vec<_> = svc
-            .store
-            .quads_for_pattern(
-                Some(reifier.as_ref().into()),
-                Some(rdf_reifies),
-                None,
-                Some(GraphNameRef::DefaultGraph),
-            )
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        let reifier_quads: Vec<_> = store_link_quads(
+            &svc.store,
+            Some(reifier.as_ref().into()),
+            Some(rdf_reifies),
+            None,
+        )
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
         assert_eq!(reifier_quads.len(), 1, "Expected 1 rdf:reifies triple");
     }
 
@@ -4570,35 +4781,13 @@ mod tests {
     }
 
     #[test]
-    fn test_no_named_graphs_used() {
+    fn a_link_is_stored_once_in_its_link_graph() {
         let signer = TestSigner::generate();
         let svc = new_service();
         let link = make_link(&signer, "ad4m://src", "ad4m://pred", "ad4m://tgt");
         svc.add_link(&link).unwrap();
 
-        // The receipts graph is the only named graph.
-        let named: Vec<_> = svc
-            .store
-            .named_graphs()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert_eq!(
-            named,
-            vec![oxigraph::model::NamedOrBlankNode::from(
-                NamedNode::new_unchecked(RECEIPTS_GRAPH)
-            )],
-            "only the receipts graph is named in the reifier model"
-        );
-    }
-
-    #[test]
-    fn test_all_data_in_default_graph() {
-        let signer = TestSigner::generate();
-        let svc = new_service();
-        let link = make_link(&signer, "ad4m://src", "ad4m://pred", "ad4m://tgt");
-        svc.add_link(&link).unwrap();
-
-        // Every quad is in the default graph, but the one receipt.
+        // Every quad is in the graph of admitted shared links, but the one receipt.
         let all_quads: Vec<_> = svc
             .store
             .quads_for_pattern(None, None, None, None)
@@ -4606,7 +4795,7 @@ mod tests {
             .unwrap();
         let (linked, receipts): (Vec<_>, Vec<_>) = all_quads
             .iter()
-            .partition(|q| q.graph_name == GraphName::DefaultGraph);
+            .partition(|q| LinkGraph::from_graph(&q.graph_name) == Some(LinkGraph::Shared));
         assert_eq!(receipts.len(), 1, "one receipt: {receipts:?}");
         assert_eq!(
             receipts[0].graph_name,
@@ -4615,7 +4804,7 @@ mod tests {
 
         // Should have: 1 direct triple + 1 reifier + 7 metadata (no anchor, no person for a
         // link without an anchor whose key no log lists) = 9 quads
-        assert_eq!(linked.len(), 9, "Expected 9 quads in the default graph");
+        assert_eq!(linked.len(), 9, "Expected 9 quads in the shared graph");
     }
 
     /// The canonical storage model needs no migration: a `literal:*` wire target
@@ -4682,17 +4871,15 @@ mod tests {
         // …while the stored term is a native typed literal (indexed WHERE), not a
         // `literal:*` NamedNode IRI — so no migration is ever needed to reach the
         // indexed shape.
-        let stored = svc
-            .store
-            .quads_for_pattern(
-                Some(NamedNodeRef::new_unchecked("flow://TODO.ready").into()),
-                Some(NamedNodeRef::new_unchecked("ad4m://stateName")),
-                None,
-                Some(GraphNameRef::DefaultGraph),
-            )
-            .next()
-            .unwrap()
-            .unwrap();
+        let stored = store_link_quads(
+            &svc.store,
+            Some(NamedNodeRef::new_unchecked("flow://TODO.ready").into()),
+            Some(NamedNodeRef::new_unchecked("ad4m://stateName")),
+            None,
+        )
+        .next()
+        .unwrap()
+        .unwrap();
         match stored.object {
             Term::Literal(ref l) => {
                 assert_eq!(l.value(), "ready");
@@ -6789,18 +6976,17 @@ mod tests {
     /// behind by a re-insert shows up here as a second quad.
     fn proof_valid_quads(svc: &SparqlStore, link: &LinkExpression) -> Vec<String> {
         let reifier = make_reifier_iri(link);
-        svc.store
-            .quads_for_pattern(
-                Some(reifier.as_ref().into()),
-                Some(NamedNodeRef::new_unchecked(ONT_PROOF_VALID)),
-                None,
-                Some(GraphNameRef::DefaultGraph),
-            )
-            .map(|q| match q.unwrap().object {
-                Term::Literal(l) => l.value().to_string(),
-                other => panic!("proofValid must be a literal, got {other:?}"),
-            })
-            .collect()
+        store_link_quads(
+            &svc.store,
+            Some(reifier.as_ref().into()),
+            Some(NamedNodeRef::new_unchecked(ONT_PROOF_VALID)),
+            None,
+        )
+        .map(|q| match q.unwrap().object {
+            Term::Literal(l) => l.value().to_string(),
+            other => panic!("proofValid must be a literal, got {other:?}"),
+        })
+        .collect()
     }
 
     /// A caller that supplies no verdict gets one computed from the signature,
@@ -7280,7 +7466,8 @@ mod tests {
                 make_reifier_iri(&link).as_ref(),
                 NamedNodeRef::new_unchecked(ONT_LINK_VERDICT),
                 TermRef::Literal(earlier.as_ref()),
-                GraphNameRef::DefaultGraph,
+                // The graph of the reifier: the link is admitted and `Shared`.
+                LinkGraph::Shared.graph_ref(),
             ))
             .unwrap();
         let verdict = |svc: &SparqlStore| {
@@ -7706,7 +7893,7 @@ mod tests {
         let rows: Vec<serde_json::Value> = serde_json::from_str(&result).unwrap();
         assert!(
             !rows.is_empty(),
-            "literal:boolean:true should pass parse_literal filter. Raw: {}",
+            "literal:boolean:true should pass expression_data filter. Raw: {}",
             result
         );
     }
@@ -8030,17 +8217,15 @@ mod tests {
         // The stored object must be a typed literal, not an IRI — proves the
         // POS index entry is shaped for native xsd comparison.
         use oxigraph::model::Term;
-        let any_quad = svc
-            .store
-            .quads_for_pattern(
-                Some(NamedNodeRef::new_unchecked("flux://test").into()),
-                Some(NamedNodeRef::new_unchecked("flux://prop")),
-                None,
-                Some(GraphNameRef::DefaultGraph),
-            )
-            .next()
-            .and_then(|r| r.ok())
-            .expect("triple should exist");
+        let any_quad = store_link_quads(
+            &svc.store,
+            Some(NamedNodeRef::new_unchecked("flux://test").into()),
+            Some(NamedNodeRef::new_unchecked("flux://prop")),
+            None,
+        )
+        .next()
+        .and_then(|r| r.ok())
+        .expect("triple should exist");
         match any_quad.object {
             Term::Literal(ref l) => {
                 assert_eq!(l.value(), "hello");
@@ -8142,7 +8327,11 @@ mod tests {
         svc.add_link(&link).unwrap();
 
         let result = svc
-            .query_cancellable(&EvalStop::none(), "SELECT ?s ?p ?o WHERE { ?s ?p ?o }")
+            .query_cancellable(
+                &EvalStop::none(),
+                "SELECT ?s ?p ?o WHERE { ?s ?p ?o }",
+                None,
+            )
             .await
             .expect("non-cancelled query should succeed");
         let rows: Vec<serde_json::Value> = serde_json::from_str(&result).unwrap();
@@ -8154,7 +8343,11 @@ mod tests {
         let svc = new_service();
         // Cancel up front — the eval never really starts.
         let err = svc
-            .query_cancellable(&EvalStop::cancelled(), "SELECT ?s ?p ?o WHERE { ?s ?p ?o }")
+            .query_cancellable(
+                &EvalStop::cancelled(),
+                "SELECT ?s ?p ?o WHERE { ?s ?p ?o }",
+                None,
+            )
             .await
             .expect_err("pre-cancelled query should error");
         assert!(
@@ -8196,7 +8389,11 @@ mod tests {
         // Cancel before the eval — the token fires the moment the
         // evaluator's first internalize/quads call checks it.
         let err = svc
-            .query_cancellable(&EvalStop::cancelled(), "SELECT ?s ?p ?o WHERE { ?s ?p ?o }")
+            .query_cancellable(
+                &EvalStop::cancelled(),
+                "SELECT ?s ?p ?o WHERE { ?s ?p ?o }",
+                None,
+            )
             .await
             .expect_err("cancelled query should error");
         assert!(err.to_string().contains("query cancelled"));
@@ -8699,6 +8896,28 @@ mod tests {
         let now = svc.write_generation();
         assert_eq!(svc.import_links_file(empty.path()).unwrap().imported, 0);
         assert_eq!(svc.write_generation(), now);
+    }
+
+    /// An import writes no diff: the type index and the ordered member index are derived
+    /// again after the load.
+    #[test]
+    fn an_import_puts_its_members_in_the_index() {
+        use crate::perspectives::scope_index::test_support::{
+            flag_link, message_rules, TestClass, MESSAGE, T0,
+        };
+        let signer = TestSigner::generate();
+        // A signer no log lists, so the import judges the link as counting.
+        crate::identity::cache::global_key_map().note_no_log(&signer.multikey());
+        let svc = new_service();
+        svc.set_type_rules(message_rules()).unwrap();
+        let file = export_file(vec![(
+            flag_link(&signer, "ad4m://m", T0),
+            LinkStatus::Shared,
+        )
+            .into()]);
+        assert_eq!(svc.import_links_file(file.path()).unwrap().imported, 1);
+        let members = TestClass::all(MESSAGE).class_scope();
+        assert_eq!(svc.scope_reader().count(&members).unwrap(), 1);
     }
 
     /// A fact a stored tombstone ends, twice in the file, refuses the file as a
@@ -9232,34 +9451,74 @@ mod tests {
 mod fd_tests;
 
 #[cfg(test)]
-mod parse_literal_tests {
-    use super::parse_literal_fn;
-    use oxigraph::model::{Literal, Term};
+mod expression_data_tests {
+    use super::{expression_data_fn, RDF_JSON};
+    use oxigraph::model::{Literal, NamedNode, Term};
 
-    fn parsed(value: &str) -> String {
-        let term: Term = Literal::new_simple_literal(value).into();
-        match parse_literal_fn(&[term]) {
+    fn data_of(term: Term) -> String {
+        match expression_data_fn(&[term]) {
             Some(Term::Literal(l)) => l.value().to_string(),
             other => panic!("expected a literal, got {other:?}"),
         }
     }
 
     #[test]
-    fn json_literal_returns_only_the_data_field_not_author() {
-        // A signed message expression: parse_literal must return only `.data`, so
-        // a mention query matching on the parsed target never wakes on the author
-        // DID sitting beside the content. Regression guard for the self-wake path.
-        let v = "literal:json:{\"author\":\"did:key:zAgentDID\",\"timestamp\":\"t\",\"data\":\"weekly harvest report\"}";
-        let out = parsed(v);
+    fn a_signed_expression_gives_only_its_data_not_the_author() {
+        // A mention query that matches on the data never wakes on the author DID
+        // that sits beside the content (the self-wake path).
+        let envelope =
+            r#"{"author":"did:key:zAgentDID","timestamp":"t","data":"weekly harvest report"}"#;
+        let term = Literal::new_typed_literal(envelope, NamedNode::new_unchecked(RDF_JSON));
+        let out = data_of(term.into());
         assert_eq!(out, "weekly harvest report");
-        assert!(
-            !out.contains("zAgentDID"),
-            "author DID must not appear in the matched text: {out}"
-        );
+        assert!(!out.contains("zAgentDID"), "{out}");
     }
 
     #[test]
-    fn string_literal_is_url_decoded() {
-        assert_eq!(parsed("literal:string:hello%20world"), "hello world");
+    fn other_json_and_typed_literals_give_their_lexical_form() {
+        let json = Literal::new_typed_literal(r#"{"a":1}"#, NamedNode::new_unchecked(RDF_JSON));
+        assert_eq!(data_of(json.into()), r#"{"a":1}"#);
+        let n = Literal::new_typed_literal(
+            "42",
+            NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#integer"),
+        );
+        assert_eq!(data_of(n.into()), "42");
+        assert_eq!(
+            data_of(Literal::new_simple_literal("hello world").into()),
+            "hello world"
+        );
+    }
+
+    /// Each wire form is stored as the matching standard datatype and reads back as it was.
+    #[test]
+    fn a_target_is_stored_with_its_standard_datatype() {
+        use super::{storage_term_to_target_string, target_to_storage_term};
+        let datatype = |target: &str| match target_to_storage_term(target) {
+            Term::Literal(l) => l.datatype().as_str().to_string(),
+            other => panic!("not a literal: {other:?}"),
+        };
+        let xsd = "http://www.w3.org/2001/XMLSchema#";
+        assert_eq!(datatype("literal:string:hi"), format!("{xsd}string"));
+        assert_eq!(datatype("literal:number:42"), format!("{xsd}integer"));
+        assert_eq!(datatype("literal:number:3.5"), format!("{xsd}decimal"));
+        assert_eq!(datatype("literal:number:1e3"), format!("{xsd}double"));
+        assert_eq!(datatype("literal:boolean:true"), format!("{xsd}boolean"));
+        assert_eq!(datatype("literal:json:%7B%22a%22%3A1%7D"), RDF_JSON);
+        for target in [
+            "literal:number:1e3",
+            "literal:number:3.5",
+            "literal:json:%7B%22a%22%3A1%7D",
+        ] {
+            assert_eq!(
+                storage_term_to_target_string(&target_to_storage_term(target)),
+                target
+            );
+        }
+    }
+
+    #[test]
+    fn a_node_passes_through() {
+        let node: Term = NamedNode::new_unchecked("ad4m://x").into();
+        assert_eq!(expression_data_fn(&[node.clone()]), Some(node));
     }
 }

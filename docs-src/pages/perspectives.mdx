@@ -47,6 +47,25 @@ These Links are stored as LinkExpressions – special Expressions where the `dat
 }
 ```
 
+### Short Forms for IRIs
+
+The executor expands the prefixes below in the source, predicate and target of a link that you write. It does this before it signs the link, so the stored link and the link that peers get have the full IRI.
+
+| Prefix | IRI |
+|---|---|
+| `rdf:` | `http://www.w3.org/1999/02/22-rdf-syntax-ns#` |
+| `rdfs:` | `http://www.w3.org/2000/01/rdf-schema#` |
+| `sh:` | `http://www.w3.org/ns/shacl#` |
+| `xsd:` | `http://www.w3.org/2001/XMLSchema#` |
+| `prov:` | `http://www.w3.org/ns/prov#` |
+| `ldp:` | `http://www.w3.org/ns/ldp#` |
+| `ad4m:` | `ad4m://ontology/` |
+
+- A term is expanded only when it is exactly `<prefix>:<local>`, and the local name has only letters, digits, `_`, `-` and `.`. The executor does not change `literal:...`, `did:...`, `ad4m://...`, `http://...` or another scheme.
+- Link queries, the predicates of model queries and SPARQL queries accept the same short forms. In a SPARQL query, you do not need a `PREFIX` line for them.
+- A link that is already signed, for example from a peer, is not changed.
+- To remove a link, give the link as the executor stored it.
+
 ### Subjective Overlays
 
 Perspectives act as subjective overlays on the objective Expression layer:
@@ -190,7 +209,7 @@ For comprehensive examples and graph traversal patterns, see the [SPARQL Queries
 
 ### Live Queries
 
-A live query is a SPARQL query (or a model query, see [Model Classes](/developer-guides/model-classes)) whose result follows the perspective's links:
+A live query is a SPARQL query (or a read of a model class, see [Model Classes](/developer-guides/model-classes)) whose result follows the perspective's links:
 
 ```typescript
 const live = perspective.liveSparql(
@@ -211,7 +230,13 @@ stop();
 live.dispose();
 ```
 
-`liveSparql()` returns a `LiveQuery`, the one handle for every live query (`Model.query()` returns the same type for a model query). It has `first` (a promise of the opening result), `getSnapshot()` (the current `{ status, data, initial, ... }`, the same object until something changes), `subscribe(fn)` (calls `fn` at once when a value exists, then once per change, and returns an unsubscribe function), `onStatus(fn)` and `dispose()`. A result equal to the last one emits nothing: a resync or a re-open that finds the same rows is silent.
+`liveSparql()` returns a `LiveQuery`, the one handle for every live query (`Model.query()` returns the same type for the read of a model class). It has `first` (a promise of the opening result), `getSnapshot()` (the current `{ status, data, initial, ... }`, the same object until something changes), `subscribe(fn)` (calls `fn` at once when a value exists, then once per change, and returns an unsubscribe function), `onStatus(fn)` and `dispose()`. A result equal to the last one emits nothing: a resync or a re-open that finds the same rows is silent.
+
+The query reads what `querySparql()` reads. The executor runs it again after a write of a predicate that the query reads, and sends the rows that were added and removed. Writes that arrive close together give one update.
+
+Some queries can read more than the predicates that they name. The executor runs them again after every write: a variable predicate (`?s ?p ?o`), a derived graph, or link facts (author, timestamp) of a reifier that no `rdf:reifies` pattern ties to a predicate. Name the predicates to keep the cost low.
+
+In Rust, `PerspectiveProxy::subscribe_sparql(query)` returns the same results as a stream.
 
 Live queries provide real-time updates but require proper cleanup:
 

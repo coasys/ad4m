@@ -1,9 +1,5 @@
 /**
- * hydration.ts — Instance hydration helpers extracted from Ad4mModel.
- *
- * After the Rust model_query pipeline migration, most hydration logic moved
- * to Rust. This file retains:
- *   - normalizeValue() — snapshot dirty-tracking
+ * The helpers of the snapshot that `Ad4mModel` uses to find the changed fields of an instance.
  */
 
 // ──────────────────────────────────────────────────────────

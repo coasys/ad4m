@@ -14,6 +14,7 @@ use crate::agent::capabilities::*;
 use crate::agent::{create_signed_expression, AgentContext};
 use crate::neighbourhoods::{self, install_neighbourhood_with_context};
 use crate::types::domain::Perspective as DomainPerspective;
+use crate::types::prefixes;
 use crate::types::*;
 
 use super::guards::{Guard, IdParam, Owner};
@@ -92,7 +93,7 @@ fn build_signed_perspective(
         let links: Vec<DecoratedLinkExpression> = unsigned
             .links
             .into_iter()
-            .map(|l| Link::from(l).normalize())
+            .map(|l| prefixes::expand_link(Link::from(l)).normalize())
             .map(|l| create_signed_expression(l, agent_context))
             .filter_map(Result::ok)
             .map(LinkExpression::from)

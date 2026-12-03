@@ -14,12 +14,13 @@
 //! the integration test suite, which builds shapes from JSON fixtures
 //! without going through the SHACL writer.
 
-use super::sparql_builder::{shown_link_join, LinkGuard};
+use super::sparql_builder::shown_link_join;
 use super::types::{ModelShape, ShapeProperty, ShapeRelation, WhereCondition};
 use super::utils::escape_sparql_string;
 use crate::perspectives::shacl_parser::{
     class_name_of, current_shape_uri, SHAPE_PREDICATE, SUBJECT_CLASS,
 };
+use crate::perspectives::sparql_store::datasets::View;
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
 use anyhow::Error;
 use serde_json::Value;
@@ -78,28 +79,15 @@ pub(crate) fn find_class(
 /// Every registered class with each shape it points to, as
 /// (target class, shape URI) pairs.
 fn class_index(store: &SparqlStore) -> Result<Vec<(String, String)>, Error> {
-    // The triples themselves, as the rest of `load_shape` reads them, each
-    // joined to a *counting* reifier — the same `proofValid` cut a model query
-    // makes on instance links (`LinkGuard`'s default). A definition link a peer
+    // The admitted dataset, as every definition read: a definition link a peer
     // sent whose stored verdict does not count must not register a class or a
     // shape of it.
-    let guard = LinkGuard::default();
-    let rows: Vec<Value> = serde_json::from_str(&store.query(
+    let rows: Vec<Value> = serde_json::from_str(&store.viewing(View::Admitted).query(
         &EvalStop::none(),
         &format!(
-            "SELECT ?class ?shape WHERE {{ {type_once} {shape_once} }}",
-            type_once = guard.join_once(
-                "?_gr_type",
-                "?class",
-                "<rdf://type>",
-                &format!("<{SUBJECT_CLASS}>")
-            ),
-            shape_once = guard.join_once(
-                "?_gr_shape",
-                "?class",
-                &format!("<{SHAPE_PREDICATE}>"),
-                "?shape"
-            ),
+            "SELECT ?class ?shape WHERE {{ \
+             ?class <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <{SUBJECT_CLASS}> . \
+             ?class <{SHAPE_PREDICATE}> ?shape . }}"
         ),
     )?)?;
     Ok(rows
@@ -143,20 +131,20 @@ fn class_of_shape(index: &[(String, String)], uri: &str) -> Option<String> {
 /// Load a model shape from the SHACL links stored in the Oxigraph store.
 ///
 /// The SHACL links follow this pattern (set up by `parse_shacl_to_links`):
-/// - `<namespace://ClassNameShape> sh://property <namespace://ClassName.propName>`
-/// - `<namespace://ClassName.propName> sh://path <predicate_uri>`
-/// - `<namespace://ClassName.propName> rdf://type sh://PropertyShape | ad4m://CollectionShape`
-/// - `<namespace://ClassName.propName> sh://datatype <xsd://...>`
-/// - `<namespace://ClassName.propName> sh://minCount literal:1^^xsd:integer`
+/// - `<namespace://ClassNameShape> http://www.w3.org/ns/shacl#property <namespace://ClassName.propName>`
+/// - `<namespace://ClassName.propName> http://www.w3.org/ns/shacl#path <predicate_uri>`
+/// - `<namespace://ClassName.propName> http://www.w3.org/1999/02/22-rdf-syntax-ns#type http://www.w3.org/ns/shacl#PropertyShape | ad4m://CollectionShape`
+/// - `<namespace://ClassName.propName> http://www.w3.org/ns/shacl#datatype <http://www.w3.org/2001/XMLSchema#...>`
+/// - `<namespace://ClassName.propName> http://www.w3.org/ns/shacl#minCount literal:1^^xsd:integer`
 /// - `<namespace://ClassName.propName> ad4m://relationKind literal:string:hasMany`
 /// - `<namespace://ClassName.propName> ad4m://targetClassName literal:string:Ingredient`
 /// - etc.
 pub(crate) fn load_shape(store: &SparqlStore, class_name: &str) -> Result<ModelShape, Error> {
-    // Every schema triple is joined to a *counting* reifier — the same
-    // `proofValid` cut a model query makes on instance links (`LinkGuard`'s
-    // default). A definition link a peer sent whose stored verdict does not
-    // count must not register a class, a shape, a property or a field of it.
-    let guard = LinkGuard::default();
+    // Every schema read uses the admitted dataset, the one a model query reads
+    // instance links from by default. A definition link a peer sent whose stored
+    // verdict does not count must not register a class, a shape, a property or a
+    // field of it.
+    let store = &store.viewing(View::Admitted);
     let index = class_index(store)?;
     let Some(ClassShape {
         target_class,
@@ -170,13 +158,13 @@ pub(crate) fn load_shape(store: &SparqlStore, class_name: &str) -> Result<ModelS
     };
 
     // Step 2: Load all property shapes for this shape: one row per property
-    // (per `rdf://type` and shown `local` value), unset fields absent.
-    // `sh://in` arrives the same way as every other field — a counting
+    // (per `http://www.w3.org/1999/02/22-rdf-syntax-ns#type` and shown `local` value), unset fields absent.
+    // `http://www.w3.org/ns/shacl#in` arrives the same way as every other field — a counting
     // triple, pivoted into `inValues` by `property_rows` — so the
     // allowed-values list is read without a second query.
-    let prop_results = property_rows(store, &shape_uri, &guard)?;
+    let prop_results = property_rows(store, &shape_uri)?;
 
-    // Property shapes can fan into multiple rows because their `rdf://type`
+    // Property shapes can fan into multiple rows because their `http://www.w3.org/1999/02/22-rdf-syntax-ns#type`
     // may appear more than once (e.g. both sh:PropertyShape and a marker
     // type).  Group by propUri so we coalesce metadata from all rows
     // belonging to the same property shape before building the final
@@ -276,7 +264,7 @@ pub(crate) fn load_shape(store: &SparqlStore, class_name: &str) -> Result<ModelS
             None => None,
         };
         // A property is a relation only when relation-specific metadata is
-        // present (`ad4m://relationKind`, `sh://class`, or
+        // present (`ad4m://relationKind`, `http://www.w3.org/ns/shacl#class`, or
         // `ad4m://targetClassName`).  `CollectionShape` alone signals
         // multi-valued cardinality, not link-typed semantics.
         let is_relation =
@@ -416,18 +404,7 @@ pub(crate) fn load_shape(store: &SparqlStore, class_name: &str) -> Result<ModelS
 
     // Class-level interpretation hint lives on the shape node itself.
     let class_hint_query = format!(
-        r#"
-        SELECT ?hint WHERE {{
-            <{shape_uri}> <ad4m://interpretation_hint> ?hint .{}
-        }}
-        LIMIT 1
-        "#,
-        guard.join(
-            "?_gr_hint",
-            &format!("<{shape_uri}>"),
-            "<ad4m://interpretation_hint>",
-            "?hint"
-        )
+        "SELECT ?hint WHERE {{ <{shape_uri}> <ad4m://interpretation_hint> ?hint . }} LIMIT 1"
     );
     let class_hint = store
         .query(&EvalStop::none(), &class_hint_query)
@@ -448,22 +425,25 @@ pub(crate) fn load_shape(store: &SparqlStore, class_name: &str) -> Result<ModelS
 }
 
 /// Every field the SHACL writer emits on a property shape, by predicate, with
-/// the name [`load_shape`] reads it under. `sh://path` and `rdf://type` are
+/// the name [`load_shape`] reads it under. `http://www.w3.org/ns/shacl#path` and `http://www.w3.org/1999/02/22-rdf-syntax-ns#type` are
 /// required; `ad4m://local` is read by [`local_sparql`] under its own rule.
 const PROPERTY_FIELDS: &[(&str, &str)] = &[
-    ("sh://path", "path"),
-    ("rdf://type", "propType"),
+    ("http://www.w3.org/ns/shacl#path", "path"),
+    (
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+        "propType",
+    ),
     ("ad4m://interpretation_hint", "interpretationHint"),
     ("ad4m://identity", "identity"),
-    ("sh://datatype", "datatype"),
-    ("sh://minCount", "minCount"),
-    ("sh://maxCount", "maxCount"),
+    ("http://www.w3.org/ns/shacl#datatype", "datatype"),
+    ("http://www.w3.org/ns/shacl#minCount", "minCount"),
+    ("http://www.w3.org/ns/shacl#maxCount", "maxCount"),
     ("ad4m://resolveLanguage", "resolveLanguage"),
     ("ad4m://writable", "writable"),
     ("ad4m://getter", "getter"),
     ("ad4m://ordering", "ordering"),
-    ("sh://hasValue", "hasValue"),
-    ("sh://class", "className"),
+    ("http://www.w3.org/ns/shacl#hasValue", "hasValue"),
+    ("http://www.w3.org/ns/shacl#class", "className"),
     ("ad4m://relationKind", "relationKind"),
     ("ad4m://targetClassName", "targetClassName"),
     ("ad4m://polymorphic", "polymorphic"),
@@ -474,69 +454,64 @@ const PROPERTY_FIELDS: &[(&str, &str)] = &[
     // The allowed-values list WE writes as one JSON array per property
     // (#1753). A counting link only: a definition that does not count must
     // not decide which values a write may take.
-    ("sh://in", "inValues"),
+    ("http://www.w3.org/ns/shacl#in", "inValues"),
 ];
 
-/// Every triple about each of `shape_uri`'s property shapes that a
-/// *counting* link asserts, one row per `?propUri ?p ?o`.
+/// Every triple about each of `shape_uri`'s property shapes, one row per
+/// `?propUri ?p ?o`. It runs on the admitted dataset.
 ///
 /// One basic graph pattern with no `OPTIONAL`: a field a peer sent with a
 /// verdict that does not count is simply absent, exactly as if it had never
 /// been written, and [`property_rows`] pivots the triples into one row per
-/// property. Not one `OPTIONAL` per field: Oxigraph evaluates a reifier
-/// join inside an `OPTIONAL` per property by scanning every reifier in the
-/// store, which made one shape cost about a second in a perspective of a few
-/// thousand links — and the first `include` of a model query loads the shape
-/// of every concrete class (`definition_reads_do_not_scale_with_the_perspectives_links`).
-fn props_sparql(shape_uri: &str, guard: &LinkGuard) -> String {
-    let shape = format!("<{shape_uri}>");
+/// property.
+fn props_sparql(shape_uri: &str) -> String {
     format!(
         r#"
         SELECT DISTINCT ?propUri ?p ?o WHERE {{
-            {shape} <sh://property> ?propUri .{prop_guard}
-            ?propUri ?p ?o .{field_guard}
+            <{shape_uri}> <http://www.w3.org/ns/shacl#property> ?propUri .
+            ?propUri ?p ?o .
         }}
-        "#,
-        prop_guard = guard.join("?_gr_prop", &shape, "<sh://property>", "?propUri"),
-        field_guard = guard.join("?_gr_field", "?propUri", "?p", "?o"),
+        "#
     )
 }
 
-/// The `ad4m://local` values of `shape_uri`'s (counting) property shapes,
-/// under the shown-link rule rather than the counting one. Locality fails
-/// toward Local: a `true` from any link that is not `invalid` — `cantCheck`
-/// included — declares the property private. `proofValid` is not asked;
-/// `invalid` stays out, or a forged `true` could stop the victim's writes
-/// being shared.
-fn local_sparql(shape_uri: &str, guard: &LinkGuard) -> String {
-    let shape = format!("<{shape_uri}>");
+/// The `ad4m://local` values of `shape_uri`'s property shapes, under the
+/// shown-link rule rather than the admitted one. Locality fails toward Local: a
+/// `true` from any link that is not `invalid` - `cantCheck` included - declares
+/// the property private. `proofValid` is not asked; `invalid` stays out, or a
+/// forged `true` could stop the victim's writes being shared. It runs on all
+/// links, because the admitted dataset does not hold a `cantCheck` link.
+fn local_sparql(shape_uri: &str) -> String {
     format!(
         r#"
         SELECT DISTINCT ?propUri ?local WHERE {{
-            {shape} <sh://property> ?propUri .{prop_guard}
+            <{shape_uri}> <http://www.w3.org/ns/shacl#property> ?propUri .
             ?propUri <ad4m://local> ?local .{local_join}
         }}
         "#,
-        prop_guard = guard.join("?_gr_prop", &shape, "<sh://property>", "?propUri"),
         local_join = shown_link_join("?_gr_local", "?propUri", "<ad4m://local>", "?local"),
     )
 }
 
 /// The property rows [`load_shape`] parses, one per property and per
-/// combination of its `sh://path`, `rdf://type` and shown `ad4m://local`
+/// combination of its `http://www.w3.org/ns/shacl#path`, `http://www.w3.org/1999/02/22-rdf-syntax-ns#type` and shown `ad4m://local`
 /// values (the rows the per-field `OPTIONAL` query used to return), every
 /// other field carried as its smallest value (two signers can disagree on
 /// one; the pick must not depend on store order) and absent when unset. A property
-/// without a counting `sh://path` and `rdf://type` yields no row.
-pub(super) fn property_rows(
-    store: &SparqlStore,
-    shape_uri: &str,
-    guard: &LinkGuard,
-) -> Result<Vec<Value>, Error> {
-    let triples: Vec<Value> =
-        serde_json::from_str(&store.query(&EvalStop::none(), &props_sparql(shape_uri, guard))?)?;
-    let locals: Vec<Value> =
-        serde_json::from_str(&store.query(&EvalStop::none(), &local_sparql(shape_uri, guard))?)?;
+/// without a counting `http://www.w3.org/ns/shacl#path` and `http://www.w3.org/1999/02/22-rdf-syntax-ns#type` yields no row.
+pub(super) fn property_rows(store: &SparqlStore, shape_uri: &str) -> Result<Vec<Value>, Error> {
+    let triples: Vec<Value> = serde_json::from_str(
+        &store
+            .viewing(View::Admitted)
+            .query(&EvalStop::none(), &props_sparql(shape_uri))?,
+    )?;
+    // A row needs a path and a type from the admitted read above, so a local
+    // value cannot add a property.
+    let locals: Vec<Value> = serde_json::from_str(
+        &store
+            .viewing(View::Links)
+            .query(&EvalStop::none(), &local_sparql(shape_uri))?,
+    )?;
 
     let mut order: Vec<String> = Vec::new();
     let mut fields: HashMap<String, BTreeMap<&'static str, Vec<String>>> = HashMap::new();
@@ -621,22 +596,9 @@ fn initial_value_from_constructor(
 ) -> Option<String> {
     // The constructor link is anchored to the shape the class reads
     // (`find_class`), not the target class.
-    let guard = LinkGuard::default();
     let safe_shape = escape_sparql_string(shape_uri);
-    let ctor_query = format!(
-        r#"
-        SELECT ?ctor WHERE {{
-            <{safe_shape}> <ad4m://constructor> ?ctor .{}
-        }}
-        LIMIT 1
-        "#,
-        guard.join(
-            "?_gr_ctor",
-            &format!("<{safe_shape}>"),
-            "<ad4m://constructor>",
-            "?ctor"
-        )
-    );
+    let ctor_query =
+        format!("SELECT ?ctor WHERE {{ <{safe_shape}> <ad4m://constructor> ?ctor . }} LIMIT 1");
     let ctor_result_json = store.query(&EvalStop::none(), &ctor_query).ok()?;
     let ctor_rows: Vec<Value> = serde_json::from_str(&ctor_result_json).ok()?;
     let ctor_literal = ctor_rows.first()?["ctor"].as_str()?.to_string();
@@ -694,14 +656,14 @@ pub(crate) fn decode_literal_string_target(raw: &str) -> String {
         .unwrap_or_else(|_| trimmed.to_string())
 }
 
-/// Test-only count of `sh://in` parse warnings: the malformed-target test
+/// Test-only count of `http://www.w3.org/ns/shacl#in` parse warnings: the malformed-target test
 /// cannot rely on `log::set_logger` (a prior test's `try_init` may already
 /// own the global logger), so the count lives next to the `log::warn!`.
 #[cfg(test)]
 pub(crate) static IN_VALUES_WARN_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// Decode the `sh://in` literal into the allowed-values list.  The target
+/// Decode the `http://www.w3.org/ns/shacl#in` literal into the allowed-values list.  The target
 /// must hold a JSON array (`[{value, label?}, …]` or bare values); anything
 /// else is dropped with one warning rather than failing the whole shape —
 /// a malformed `sh:in` leaves the property unconstrained, not unreadable.
@@ -714,7 +676,7 @@ fn parse_in_values_literal(raw: &str, prop_uri: &str, class_name: &str) -> Optio
             IN_VALUES_WARN_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             log::warn!(
                 "SHACL shape for class '{class_name}': property '{prop_uri}' has a \
-                 sh://in target that is not a JSON array ('{raw}'): {e} — ignoring \
+                 http://www.w3.org/ns/shacl#in target that is not a JSON array ('{raw}'): {e} — ignoring \
                  the allowed-values constraint"
             );
             None
@@ -1137,18 +1099,38 @@ mod tests {
 
     /// The minimal SHACL links of a `Task` class with one `status` string
     /// property, plus `extra` links on the property shape — for hand-written
-    /// `sh://in` targets the writer would never emit (malformed payloads).
+    /// `http://www.w3.org/ns/shacl#in` targets the writer would never emit (malformed payloads).
     fn store_with_status_prop(extra: &[(&str, &str, &str)]) -> SparqlStore {
         use crate::agent::signatures::TestSigner;
         use crate::types::{Link, LinkExpression, LinkStatus};
         let store = SparqlStore::new(None).unwrap();
         let mut links = vec![
-            ("todo://Task", "rdf://type", "ad4m://SubjectClass"),
+            (
+                "todo://Task",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+            ),
             ("todo://Task", "ad4m://shape", "todo://TaskShape"),
-            ("todo://TaskShape", "sh://property", "todo://Task.status"),
-            ("todo://Task.status", "sh://path", "todo://status"),
-            ("todo://Task.status", "rdf://type", "sh://PropertyShape"),
-            ("todo://Task.status", "sh://datatype", "xsd://string"),
+            (
+                "todo://TaskShape",
+                "http://www.w3.org/ns/shacl#property",
+                "todo://Task.status",
+            ),
+            (
+                "todo://Task.status",
+                "http://www.w3.org/ns/shacl#path",
+                "todo://status",
+            ),
+            (
+                "todo://Task.status",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "http://www.w3.org/ns/shacl#PropertyShape",
+            ),
+            (
+                "todo://Task.status",
+                "http://www.w3.org/ns/shacl#datatype",
+                "http://www.w3.org/2001/XMLSchema#string",
+            ),
         ];
         links.extend_from_slice(extra);
         let signer = TestSigner::generate();
@@ -1174,7 +1156,7 @@ mod tests {
             .expect("status property")
     }
 
-    /// `sh://in` decodes through the real store round trip: object entries
+    /// `http://www.w3.org/ns/shacl#in` decodes through the real store round trip: object entries
     /// keep `value`/`label`, bare strings and numbers stay as they are, in
     /// declared order.
     #[test]
@@ -1187,7 +1169,11 @@ mod tests {
         ]))
         .unwrap();
         let in_target = format!("literal:string:{payload}");
-        let store = store_with_status_prop(&[("todo://Task.status", "sh://in", &in_target)]);
+        let store = store_with_status_prop(&[(
+            "todo://Task.status",
+            "http://www.w3.org/ns/shacl#in",
+            &in_target,
+        )]);
         let shape = load_shape(&store, "Task").unwrap();
         assert_eq!(
             json!(status_prop(&shape).in_values.as_ref()),
@@ -1199,8 +1185,11 @@ mod tests {
     /// `Some([])`, not collapse into `None` (which would mean unconstrained).
     #[test]
     fn empty_in_list_stays_an_empty_constraint() {
-        let store =
-            store_with_status_prop(&[("todo://Task.status", "sh://in", "literal:string:[]")]);
+        let store = store_with_status_prop(&[(
+            "todo://Task.status",
+            "http://www.w3.org/ns/shacl#in",
+            "literal:string:[]",
+        )]);
         let shape = load_shape(&store, "Task").unwrap();
         assert_eq!(
             status_prop(&shape).in_values,
@@ -1209,14 +1198,14 @@ mod tests {
         );
     }
 
-    /// A malformed `sh://in` target drops the constraint with exactly one
+    /// A malformed `http://www.w3.org/ns/shacl#in` target drops the constraint with exactly one
     /// warning — the class stays readable and the property is unconstrained.
     #[test]
     fn malformed_in_target_warns_once_and_leaves_property_unconstrained() {
         let before = IN_VALUES_WARN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
         let store = store_with_status_prop(&[(
             "todo://Task.status",
-            "sh://in",
+            "http://www.w3.org/ns/shacl#in",
             "literal:string:not-a-json-array",
         )]);
         let shape = load_shape(&store, "Task").expect("class stays readable");

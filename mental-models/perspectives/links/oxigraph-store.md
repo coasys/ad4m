@@ -2,7 +2,9 @@
 
 Each perspective has one **Oxigraph store** (`SparqlStore`): an RDF store on RocksDB at `{data}/perspectives/{uuid}/sparql_store`. The store keeps each link as one direct triple `source predicate target`, plus an RDF 1.2 **reifier** node that carries the link's author, timestamp, proof, [link verdict](verdicts.md) and status.
 
-**Why:** The direct triple lets plain SPARQL and model queries match data as ordinary RDF. The reifier keeps the metadata that makes a link a signed expression, without hiding the triple behind it. One store per perspective keeps perspectives independent: removing a perspective removes a directory. Each store is its own RocksDB instance, so the number of open files grows with the number of perspectives. Each store opens with `max_open_files` 266 (`SPARQL_STORE_MAX_OPEN_FILES`): at most about 274 descriptors, about 70 for a typical store.
+A link's quads are in the named graph its verdict and status select: `ad4m://graph/shared` or `ad4m://graph/local` for a `valid` link, `ad4m://graph/unadmitted` for any other.
+
+**Why:** The direct triple lets plain SPARQL and model queries match data as ordinary RDF. The reifier keeps the metadata that makes a link a signed expression, without hiding the triple behind it. The graphs let a query's dataset hold only the links its reader may see, so queries carry no verdict or status patterns. One store per perspective keeps perspectives independent: removing a perspective removes a directory. Each store is its own RocksDB instance, so the number of open files grows with the number of perspectives. Each store opens with `max_open_files` 266 (`SPARQL_STORE_MAX_OPEN_FILES`): at most about 274 descriptors, about 70 for a typical store.
 
 **Parent:** [Links and store](README.md)
 
@@ -11,17 +13,22 @@ Each perspective has one **Oxigraph store** (`SparqlStore`): an RDF store on Roc
 ```
 <source> <predicate> <target> .                      # the data (target may be a typed literal)
 <link:HASH> rdf:reifies <<( <source> <predicate> <target> )>> .
-<link:HASH> ad4m://ontology/author         "did:key:…" .
-<link:HASH> ad4m://ontology/timestamp      "2026-…" .
+<link:HASH> ad4m://ontology/author         <did:key:…> .
+<link:HASH> ad4m://ontology/timestamp      "2026-…"^^xsd:dateTime .
 <link:HASH> ad4m://ontology/proofKey       "…" .
 <link:HASH> ad4m://ontology/proofSignature "…" .
 <link:HASH> ad4m://ontology/proofAnchor    "3" .   # only when the proof names an anchor
-<link:HASH> ad4m://ontology/proofValid     "true" .  # "true" only when the verdict is valid
+<link:HASH> ad4m://ontology/proofValid     true .    # true only when the verdict is valid
 <link:HASH> ad4m://ontology/linkVerdict    "valid" .
 <link:HASH> ad4m://ontology/person         "did:scid:…" .   # only when the link has a person
 <link:HASH> ad4m://ontology/status         "Shared" .
 <link:HASH> ad4m://ontology/wireTarget     "…" .   # only when the signed target differs from the stored term
+<link:HASH> ad4m://ontology/wireTimestamp  "…" .   # only when the signed time text differs from the usual one
 ```
+
+The facts have the RDF type of their value, so a query compares the time as an instant, the author as an IRI and the verdict as a boolean ([facts.rs](../../../rust-executor/src/perspectives/sparql_store/facts.rs)). The store keeps an instant, not its text: a read gives it as UTC with milliseconds (`…Z`), or gives `wireTimestamp` when the link was signed over another text.
+
+Each reifier's quads are in the graph of its own link. The direct triple is stored once, in the best graph of the reifiers that claim it: `shared`, else `local`, else `unadmitted` (`datasets::place`). A new verdict or status moves the quads.
 
 1. `HASH` is SHA-256 over author, source, predicate, normalized target and timestamp (`make_reifier_iri`). The same link written twice lands on the same reifier. The second write replaces the status and other annotations, but writes the proof (key, signature, anchor, `wireTarget`) only when none is stored or when the stored one is not `valid` and the new one is (`proof_write`). The same proof again writes the judgement (`proofValid`, verdict, person), except that `cantCheck` does not replace a stored `valid`. A `valid` proof is never replaced. A `receipt:HASH` node in the graph `ad4m://receipts` holds when the store first received a proof whose signature holds (`ad4m://ontology/receivedAt`). A removal of the link keeps it.
 2. `literal:string|number|boolean|json:` targets become typed RDF literals (`target_to_storage_term`). `wireTarget` keeps the exact signed string when the stored form differs, so the signature still verifies.
@@ -34,7 +41,9 @@ Each perspective has one **Oxigraph store** (`SparqlStore`): an RDF store on Roc
 
 <details><summary>Where in the code</summary>
 
-- [perspectives/sparql_store.rs](../../../rust-executor/src/perspectives/sparql_store.rs): `SparqlStore::new`, `add_link`, `remove_link`, `add_remote_link`, `remove_remote_link`, `proof_write`, `rejudge_link`, `received_at`, `migrate_link_verdicts`, `is_link_metadata`, `purge_link_metadata_links`, `insert_link_triples`, `query_links`, `query_links_top_n_by_timestamp`, `query_arbitrary`, `validate_readonly_query`, `decorated_links_query`, `backup`, `reload`.
+- [perspectives/sparql_store.rs](../../../rust-executor/src/perspectives/sparql_store.rs): `SparqlStore::new`, `add_link`, `remove_link`, `add_remote_link`, `remove_remote_link`, `proof_write`, `rejudge_link`, `received_at`, `migrate_link_verdicts`, `is_link_metadata`, `purge_link_metadata_links`, `insert_link_triples`, `query_links`, `query_links_top_n_by_timestamp`, `query_client`, `validate_readonly_query`, `decorated_links_query`, `backup`, `reload`.
+- [perspectives/sparql_store/datasets.rs](../../../rust-executor/src/perspectives/sparql_store/datasets.rs): `LinkGraph`, `store_link_quads`, `place`, `View`.
+- [perspectives/sparql_store/facts.rs](../../../rust-executor/src/perspectives/sparql_store/facts.rs): `fact_term`, `fact_text`, `timestamp_literal`, `signed_timestamp_annotation`.
 - [perspectives/migration.rs](../../../rust-executor/src/perspectives/migration.rs): `migrate_links_from_rusqlite_to_sparql`.
 - [perspectives/mod.rs](../../../rust-executor/src/perspectives/mod.rs): `set_app_data_path`, `initialize_from_db`, `sweep_link_metadata`.
 - [perspective_snapshot.rs](../../../rust-executor/src/perspective_snapshot.rs): `create_snapshot`, `restore_perspectives` (startup), `restore_snapshot`, `backup_perspectives`, `spawn_periodic_backup`.

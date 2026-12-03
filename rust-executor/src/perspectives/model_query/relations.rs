@@ -23,7 +23,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
 use super::query::{execute_model_query_inner, order_fully_pushable};
-use super::sparql_builder::{all_where_pushable, verified_link_exists};
+use super::sparql_builder::{all_where_pushable, verified_link_exists, LinkGuard};
 use super::types::{
     IncludeValue, ModelQueryInput, ModelShape, OrderDirection, Scope, ScopeDirection,
     ShapeRelation, ShapeResolver, WhereCondition,
@@ -67,6 +67,13 @@ pub fn resolve_reverse_relations(
     }
 
     let target_constraint = values_or_str_filter("target", &instance_iris);
+    let store = &store.viewing(
+        LinkGuard {
+            status: link_status,
+            include_unverified,
+        }
+        .view(),
+    );
 
     for (rel_name, predicate, is_single) in relations {
         let safe_pred = match validate_iri(predicate) {
@@ -390,9 +397,13 @@ async fn hydrate_polymorphic(
     // `reject_pagination_on_polymorphic`. Nothing to check here.
     // By class IRI: two classes may share a name, and each target hydrates
     // through the class it conforms to.
-    let classes = crate::perspectives::subject_classes_of::subject_class_iris_of(
-        stop, store, resolver, target_ids,
-    )?;
+    let guard = LinkGuard::of(sub_query);
+    let classes = crate::perspectives::subject_classes_of::indexed_class_iris_of(
+        &store.viewing(guard.view()),
+        guard.type_graph(),
+        resolver,
+        target_ids,
+    );
 
     // Group by class, keeping the ids of each group in the order they arrived so
     // a group's own results stay stable.
@@ -402,12 +413,10 @@ async fn hydrate_polymorphic(
     // whichever the caller asked for, falling back to the most specific.
     // The rest are not lost: they ride back on the instance below.
     //
-    // `subject_class_iris_of` reads every link, where the group query reads only
-    // the links `linkStatus` / `includeUnverified` admit. A target classified
-    // through a link the read does not admit (a Local type link under a Shared
-    // read) is not returned by its class's query; it is retried as its next
-    // candidate until a query returns it or none is left, so it is read as the
-    // class the admitted links support rather than dropped.
+    // The index graph is the one the group query's membership reads, so a target is classed
+    // by the evidence its class's query uses. A target that query still does not return (its
+    // property links are withheld) is retried as its next candidate until a query returns it
+    // or none is left.
     let preferred = sub_query.prefer_classes.as_deref().unwrap_or(&[]);
     let mut pending: Vec<(String, Vec<String>)> = Vec::new();
     for id in target_ids {
@@ -881,7 +890,8 @@ async fn resolve_reverse_include(
     let sparql = format!(
         "SELECT ?source ?target WHERE {{ ?source <{safe_pred}> ?target . {target_constraint}{filter} }}"
     );
-    let result_json = store.query(stop, &sparql)?;
+    let view = LinkGuard::of(sub_query).view();
+    let result_json = store.viewing(view).query(stop, &sparql)?;
     let rows: Vec<Value> = serde_json::from_str(&result_json)?;
 
     let mut sources_by_target: HashMap<String, Vec<String>> = HashMap::new();

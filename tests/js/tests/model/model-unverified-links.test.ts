@@ -2,23 +2,24 @@
  * Ad4mModel — links whose signature does not verify are withheld (issue #1113)
  *
  * The store records a signature verdict for every link, computed from the
- * signature when the link is inserted. `model_query` now honours it by
- * default: a link whose signature does not verify does not hydrate. The only
- * way to see it is the explicit `includeUnverified` opt-in.
+ * signature when the link is inserted. A model read reads the admitted links
+ * only: a link whose signature does not verify gives no value, and the read
+ * has no option that changes this.
  *
  * The forged link here is the one a peer without the author's key can produce:
  * a real signed link with its target swapped, stamped *later* than the
  * original. Under last-write-wins that later value would become the property,
- * so it is the case the default exists for. Everything is driven through the
- * public model API (`findAll`, `findOne`, a live query) that a client
- * uses.
+ * so it is the case the rule exists for. Everything is driven through the
+ * public model API (`findAll`, `findOne`) that a client uses. A raw
+ * `queryLinks` with `includeUnverified` shows that the forged link is stored,
+ * so no case can pass because the link was never there.
  *
- * The same default covers the rows under `__links`, the order behind
- * `limit` (a forged link must not reorder a page), and a typed relation, whose
- * generated conformance getter and `where` the executor filters too.
+ * The same rule applies to the rows under `__links`, the order behind
+ * `limit` (a forged link must not reorder a page), and a typed relation, with
+ * or without a `where`.
  *
- * Which instances are *selected* (`where`, the class's flags, `count`) follows
- * the same rule since #1120; that is tested in
+ * Which instances are *selected* (`where`, `count`) follows the same rule, and
+ * class membership reads verified links only; that is tested in
  * `model-selection-unverified.test.ts`.
  *
  * Run with:
@@ -143,20 +144,30 @@ describe("Ad4mModel — unverified links are withheld by default", function () {
     } as LinkExpression;
     await perspective.addLinkExpression(forged);
 
-    // Precondition: a display read hides the forged link (its verdict is
-    // invalid). The `includeUnverified` tests below read it from the store.
+    // A display read hides the forged link (its verdict is invalid).
     const nameLinks = await perspective.get(
       new LinkQuery({ source: recipeId, predicate: "uvr://name" })
     );
     const shown = nameLinks.find((l) => l.data.target.includes("forged"));
     expect(shown, "perspective.get hides the forged link").to.not.exist;
+    // Precondition: the forged link is stored.
+    expect(await storedTargets(recipeId, "uvr://name")).to.include(forged.data.target);
   });
 
   after(async () => {
     if (ownStop) await ownStop();
   });
 
-  it("does not hydrate a forged later value by default", async () => {
+  /** The targets of all stored links, the unverified ones included. */
+  const storedTargets = async (source: string, predicate: string) =>
+    (
+      await ad4m.perspective.queryLinks(
+        perspective.uuid,
+        new LinkQuery({ source, predicate, includeUnverified: true }),
+      )
+    ).map((l) => l.data.target);
+
+  it("does not read a forged later value", async () => {
     const all = await UnverifiedRecipe.findAll(perspective);
     const recipe = all.find((r) => r.id === recipeId);
     expect(recipe, "the recipe is still returned").to.exist;
@@ -170,26 +181,13 @@ describe("Ad4mModel — unverified links are withheld by default", function () {
     expect(one?.name).to.equal("real");
   });
 
-  it("hydrates it with the includeUnverified opt-in", async () => {
-    const all = await UnverifiedRecipe.findAll(perspective, { includeUnverified: true });
-    const recipe = all.find((r) => r.id === recipeId);
-    expect(recipe?.name).to.equal("forged");
-    expect(recipe?.cuisine, "a signed link is present both ways").to.equal("thai");
-  });
-
-  it("leaves the forged link out of __links by default", async () => {
-    const targets = async (includeUnverified?: boolean) => {
-      const [found] = await UnverifiedRecipe.findAll(perspective, {
-        where: { id: recipeId },
-        links: ["name"],
-        includeUnverified,
-      });
-      return found.__links!.name.map((row) => row.data.target);
-    };
-    expect(await targets()).to.deep.equal([Literal.from("real").toUrl()]);
-    expect(await targets(true)).to.deep.equal([
+  it("leaves the forged link out of __links", async () => {
+    const [found] = await UnverifiedRecipe.findAll(perspective, {
+      where: { id: recipeId },
+      links: ["name"],
+    });
+    expect(found.__links!.name.map((row) => row.data.target)).to.deep.equal([
       Literal.from("real").toUrl(),
-      Literal.from("forged").toUrl(),
     ]);
   });
 
@@ -214,17 +212,14 @@ describe("Ad4mModel — unverified links are withheld by default", function () {
       proof: { key: typeLink.proof.key, signature: typeLink.proof.signature },
     } as LinkExpression);
 
-    const page = (includeUnverified?: boolean) =>
-      UnverifiedRecipe.findAll(perspective, {
-        order: { name: "ASC" },
-        limit: 1,
-        includeUnverified,
-      });
-    expect((await page()).map((r) => r.id)).to.deep.equal([recipeId]);
-    expect(
-      (await page(true)).map((r) => r.id),
-      "the opt-in sorts on the forged name"
-    ).to.deep.equal([otherId]);
+    const page = await UnverifiedRecipe.findAll(perspective, {
+      order: { name: "ASC" },
+      limit: 1,
+    });
+    expect(page.map((r) => r.id)).to.deep.equal([recipeId]);
+    expect(await storedTargets(otherId, "uvr://name")).to.deep.equal([
+      Literal.from("aaa").toUrl(),
+    ]);
   });
 
   it("does not let a forged link add a target to a typed relation", async () => {
@@ -251,17 +246,9 @@ describe("Ad4mModel — unverified links are withheld by default", function () {
       proof: { key: signed.proof.key, signature: signed.proof.signature },
     } as LinkExpression);
 
-    const comments = async (includeUnverified?: boolean) => {
-      const [found] = await UnverifiedPost.findAll(perspective, {
-        where: { id: post.id },
-        includeUnverified,
-      });
-      return [...found.comments].sort();
-    };
-    expect(await comments()).to.deep.equal([realId]);
-    expect(await comments(true), "the opt-in returns the unverified target").to.deep.equal(
-      [realId, otherId].sort()
-    );
+    const [found] = await UnverifiedPost.findAll(perspective, { where: { id: post.id } });
+    expect(found.comments).to.deep.equal([realId]);
+    expect(await storedTargets(post.id, "uvp://comment")).to.include(otherId);
   });
 
   it("does not let a forged value pass a typed relation's where", async () => {
@@ -303,21 +290,22 @@ describe("Ad4mModel — unverified links are withheld by default", function () {
       await perspective.add(new Link({ source: post.id, predicate: "uvm://comment", target }));
     }
 
-    const approved = async (includeUnverified?: boolean) => {
-      const [found] = await UnverifiedModeratedPost.findAll(perspective, {
-        where: { id: post.id },
-        includeUnverified,
-      });
-      return [...found.approved].sort();
-    };
-    expect(await approved()).to.deep.equal([signedId]);
-    expect(await approved(true), "the opt-in reads the unverified status").to.deep.equal(
-      [signedId, forgedId].sort()
+    const [found] = await UnverifiedModeratedPost.findAll(perspective, {
+      where: { id: post.id },
+    });
+    expect(found.approved).to.deep.equal([signedId]);
+    expect(await storedTargets(forgedId, "uvc://status")).to.include(
+      Literal.from("approved").toUrl()
     );
   });
 
-  it("an explicit includeUnverified: false is the default", async () => {
-    const all = await UnverifiedRecipe.findAll(perspective, { includeUnverified: false });
-    expect(all.find((r) => r.id === recipeId)?.name).to.equal("real");
+  it("refuses the removed includeUnverified option", async () => {
+    const refused = await UnverifiedRecipe.findAll(perspective, {
+      includeUnverified: true,
+    } as any).then(
+      () => "no error",
+      (e: any) => String(e?.message ?? e),
+    );
+    expect(refused).to.match(/ad4m query: .*includeUnverified/);
   });
 });

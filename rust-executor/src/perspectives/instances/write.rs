@@ -345,8 +345,8 @@ pub(crate) async fn create_with(
     // commit refuses with `ConcurrentWrite`). Read after the check, a winner's links committed
     // in between would be recorded as this call's expectation and both creates would succeed.
     //
-    // `fetch_instance` finds a record by the links of `existence_predicates` (the tiers of
-    // `shape_conformance_patterns` in `model_query::sparql_builder`). Those links are read as
+    // `fetch_instance` finds a record by the links of `existence_predicates` (what membership
+    // reads: `class_member` in `model_query::sparql_builder`). Those links are read as
     // they stand and recorded into the create's batch, so the commit
     // (`commit_batch_if`, which `mutate` runs for its own batch) refuses it as `ConcurrentWrite`
     // when a create of the same id landed in between. A caller's batch commits elsewhere, so the
@@ -354,7 +354,7 @@ pub(crate) async fn create_with(
     for predicate in existence_predicates(&shape) {
         let query = LinkQuery {
             source: Some(base_uri.clone()),
-            predicate: Some(predicate.to_string()),
+            predicate: Some(predicate),
             ..Default::default()
         };
         let held = perspective.get_links(&query).await.map_err(|e| {

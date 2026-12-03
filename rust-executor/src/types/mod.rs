@@ -1,5 +1,6 @@
 pub mod core;
 pub mod domain;
+pub mod prefixes;
 
 pub use core::*;
 

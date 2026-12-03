@@ -3,9 +3,11 @@
 
 use super::super::sparql_builder::verified_link_exists;
 use super::super::types::ModelQueryResult;
-use super::{add, forged, ids, opted_in, run, signed};
+use super::{add, forged, ids, opted_in, run, sg_link, signed};
 use crate::agent::signatures::TestSigner;
+use crate::perspectives::sparql_store::datasets::View;
 use crate::perspectives::sparql_store::SparqlStore;
+use crate::types::LinkStatus;
 use serde_json::{json, Value};
 
 /// A transitive `$` projection walks the relation to any depth. A forged link
@@ -264,72 +266,78 @@ async fn test_perf_guarded_selection_paginated_query() {
     assert!(timings[2].as_secs() < 5, "{:?}", timings[2]);
 }
 
-/// The guard hydration reads use (`LinkGuard::exists`) binds the reifier before
-/// it checks it. Its checks used to sit beside the `rdf:reifies` pattern in one
+/// The guard a `Local` read adds to a pattern (`LinkGuard::exists`) binds the reifier
+/// before it checks it. Its checks used to sit beside the `rdf:reifies` pattern in one
 /// `FILTER EXISTS`, which Oxigraph evaluated as a Cartesian product with every
-/// valid reifier: 1.8 s here for 3000 rows over 9000 signed links, and a full
-/// scan per hydrated relation on staging's 76k-link neighbourhood. Nested, it
-/// is a lookup per row. Same rows as the join form either way.
+/// reifier that passed: a full scan per hydrated relation on a large neighbourhood.
+/// Nested, it is a lookup per row. Same rows as the join form either way.
 ///
 /// Holds a time budget, so it runs in the nightly; the rows are checked on PRs by
-/// `exists_guard_drops_a_forged_link_and_keeps_the_join_rows`.
+/// `exists_guard_keeps_the_join_rows`.
 #[tokio::test]
 async fn test_perf_exists_guard_binds_the_reifier() {
     let store = SparqlStore::new(None).unwrap();
-    let admin = TestSigner::generate();
-    for i in 0..3000u32 {
-        let msg = format!("sg://m-{i}");
-        let second = (i % 50) + 1;
-        add(
-            &store,
-            [
-                signed(&admin, &msg, "ad4m://type", "sg://Grant", second),
-                signed(&admin, &msg, "sg://member", "sg://channel", second),
-                signed(
-                    &admin,
-                    &msg,
-                    "sg://name",
-                    &format!("literal:string:m{i}"),
-                    second,
-                ),
-            ],
-        );
-    }
-    // One forged link: the guard must still drop it.
-    add(
-        &store,
-        [forged(
-            &admin,
-            "sg://forged",
-            "sg://member",
-            "sg://channel",
-            1,
-        )],
-    );
+    seed_members(&store, 3000);
     let start = std::time::Instant::now();
     let got = member_rows(&store, &exists_guarded_members());
     let elapsed = start.elapsed();
-    eprintln!("exists guard over 3000 rows, 9001 signed links: {elapsed:?}");
-    assert_eq!(got.len(), 3000, "the forged link is dropped");
+    eprintln!("exists guard over 3000 rows, 9002 signed links: {elapsed:?}");
+    assert_eq!(
+        got.len(),
+        3000,
+        "the Shared and the forged link are dropped"
+    );
     assert_eq!(got, member_rows(&store, JOINED_MEMBERS));
     assert!(elapsed.as_millis() < 1000, "{elapsed:?}");
 }
 
-/// The `sg://member` subjects whose link passes `LinkGuard::exists`.
+/// `count` `Local` members of one channel, with a `Shared` member and a forged one that
+/// a `Local` read must not give.
+fn seed_members(store: &SparqlStore, count: u32) {
+    let admin = TestSigner::generate();
+    let local = |msg: &str, predicate: &str, target: &str, second: u32| {
+        sg_link(&admin, msg, predicate, target, second, LinkStatus::Local)
+    };
+    for i in 0..count {
+        let msg = format!("sg://m-{i}");
+        let second = (i % 50) + 1;
+        add(
+            store,
+            [
+                local(&msg, "ad4m://type", "sg://Grant", second),
+                local(&msg, "sg://member", "sg://channel", second),
+                local(&msg, "sg://name", &format!("literal:string:m{i}"), second),
+            ],
+        );
+    }
+    let mut unverified = forged(&admin, "sg://forged", "sg://member", "sg://channel", 1);
+    unverified.status = Some(LinkStatus::Local);
+    add(
+        store,
+        [
+            signed(&admin, "sg://shared", "sg://member", "sg://channel", 1),
+            unverified,
+        ],
+    );
+}
+
+/// The `sg://member` subjects whose link passes the guard of a `Local` read.
 fn exists_guarded_members() -> String {
-    let guard = verified_link_exists("?s", "sg://member", "?o", None, None);
+    let guard = verified_link_exists("?s", "sg://member", "?o", Some(&LinkStatus::Local), None);
+    assert!(!guard.is_empty(), "the dataset does not enforce `Local`");
     format!("SELECT ?s WHERE {{ ?s <sg://member> ?o .{guard} }}")
 }
 
-/// The same subjects by the join form: a valid reifier of the link.
+/// The same subjects by the join form: a `Local` reifier of the link.
 const JOINED_MEMBERS: &str = "SELECT DISTINCT ?s WHERE { ?s <sg://member> ?o . \
      ?_r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?s <sg://member> ?o )>> . \
-     ?_r <ad4m://ontology/proofValid> \"true\" . }";
+     ?_r <ad4m://ontology/status> \"Local\" . }";
 
-/// The rows `query` gives on `store`, sorted.
+/// The rows `query` gives on the admitted view of `store`, sorted.
 fn member_rows(store: &SparqlStore, query: &str) -> Vec<String> {
     let mut rows: Vec<String> = serde_json::from_str::<Vec<Value>>(
         &store
+            .viewing(View::Admitted)
             .query_arbitrary(&crate::perspectives::sparql_store::EvalStop::none(), query)
             .unwrap(),
     )
@@ -342,38 +350,20 @@ fn member_rows(store: &SparqlStore, query: &str) -> Vec<String> {
 }
 
 /// The nested guard of `test_perf_exists_guard_binds_the_reifier`, with no time budget:
-/// it drops a forged link, and its rows are the join form's.
+/// the dataset drops the forged link, the guard drops the `Shared` one, and the rows are
+/// the join form's.
 #[tokio::test]
-async fn exists_guard_drops_a_forged_link_and_keeps_the_join_rows() {
+async fn exists_guard_keeps_the_join_rows() {
     let store = SparqlStore::new(None).unwrap();
-    let admin = TestSigner::generate();
-    for i in 0..3u32 {
-        add(
-            &store,
-            [signed(
-                &admin,
-                &format!("sg://m-{i}"),
-                "sg://member",
-                "sg://channel",
-                i + 1,
-            )],
-        );
-    }
-    add(
-        &store,
-        [forged(
-            &admin,
-            "sg://forged",
-            "sg://member",
-            "sg://channel",
-            1,
-        )],
-    );
+    seed_members(&store, 3);
     let got = member_rows(&store, &exists_guarded_members());
-    assert_eq!(got.len(), 3, "the forged link is dropped: {got:?}");
-    assert!(
-        !got.iter().any(|row| row.contains("sg://forged")),
-        "{got:?}"
+    assert_eq!(
+        got,
+        [
+            "{\"s\":\"sg://m-0\"}",
+            "{\"s\":\"sg://m-1\"}",
+            "{\"s\":\"sg://m-2\"}"
+        ]
     );
     assert_eq!(got, member_rows(&store, JOINED_MEMBERS));
 }

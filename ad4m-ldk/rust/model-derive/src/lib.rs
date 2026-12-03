@@ -19,7 +19,7 @@
 //!     destructor = call("delete"),
 //! )]
 //! struct MountThing {
-//!     #[ad4m_property(through = "rdf://type", flag = "mounttest://Thing")]
+//!     #[ad4m_property(through = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", flag = "mounttest://Thing")]
 //!     r#type: String,
 //!     #[ad4m_property(through = "mounttest://title", setter = call("update"))]
 //!     title: String,

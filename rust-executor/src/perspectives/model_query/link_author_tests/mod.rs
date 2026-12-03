@@ -102,8 +102,8 @@ fn role_instance(store: &SparqlStore, id: &str, creator: &str, links: &[(&str, &
 /// `query` as a [`ModelQueryInput`], with the #1113 opt-in set unless the
 /// query sets `includeUnverified` itself.
 ///
-/// [`link`] proofs are `key`/`sig`, so no fixture link verifies and the default
-/// `proof_valid_filter` withholds every row. These suites are about which
+/// [`link`] proofs are `key`/`sig`, so no fixture link verifies, and the admitted
+/// view of the default read holds no row. These suites are about which
 /// link's `author` a `where` reads, not signatures, so they read with
 /// `include_unverified`, the same way `integration_tests.rs` does through
 /// `with_unverified`. The default is tested in `proof_valid_tests.rs`.

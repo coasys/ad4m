@@ -24,7 +24,7 @@ pub struct ShaclClass {
     pub properties: Vec<ShaclProperty>,
     /// The SHACL shape URI (the target of the class's `ad4m://shape` link)
     pub shape_uri: Option<String>,
-    /// All predicate URIs used by this class's properties (derived from sh://path).
+    /// All predicate URIs used by this class's properties (derived from http://www.w3.org/ns/shacl#path).
     /// Useful for constructing targeted subscription queries.
     pub all_predicates: Vec<String>,
 }
@@ -36,15 +36,15 @@ pub struct ShaclProperty {
     pub name: String,
     /// Whether this is a collection (max_count > 1) or a scalar property
     pub is_collection: bool,
-    /// The predicate URI used in links for this property (from sh://path)
+    /// The predicate URI used in links for this property (from http://www.w3.org/ns/shacl#path)
     pub predicate: Option<String>,
-    /// SHACL datatype constraint (e.g., "xsd://string", "xsd://dateTime")
+    /// SHACL datatype constraint (e.g., "http://www.w3.org/2001/XMLSchema#string", "http://www.w3.org/2001/XMLSchema#dateTime")
     pub datatype: Option<String>,
-    /// Minimum cardinality (sh://minCount)
+    /// Minimum cardinality (http://www.w3.org/ns/shacl#minCount)
     pub min_count: Option<u32>,
-    /// Maximum cardinality (sh://maxCount)
+    /// Maximum cardinality (http://www.w3.org/ns/shacl#maxCount)
     pub max_count: Option<u32>,
-    /// Node kind (e.g., "sh://IRI", "sh://Literal")
+    /// Node kind (e.g., "http://www.w3.org/ns/shacl#IRI", "http://www.w3.org/ns/shacl#Literal")
     pub node_kind: Option<String>,
     /// Pre-computed getter expression for reading this property/relation.
     /// For relations with a target model, this encodes conformance filtering.
@@ -104,7 +104,8 @@ impl ShaclProperty {
     /// Human-readable type description for tool documentation
     pub fn type_description(&self) -> String {
         let base = if let Some(ref dt) = self.datatype {
-            dt.replace("xsd://", "").replace("xsd:", "")
+            dt.replace("http://www.w3.org/2001/XMLSchema#", "")
+                .replace("xsd:", "")
         } else if let Some(ref nk) = self.node_kind {
             if nk.contains("IRI") {
                 "URI reference".to_string()
@@ -175,7 +176,7 @@ fn shape_to_shacl_class(class_name: &str, shape: &ModelShape) -> ShaclClass {
             let datatype = p.datatype.clone();
             let is_collection = p.is_collection;
             let node_kind = if shape.include_relations.iter().any(|r| r.name == p.name) {
-                Some("sh://IRI".to_string())
+                Some("http://www.w3.org/ns/shacl#IRI".to_string())
             } else {
                 None
             };

@@ -14,14 +14,14 @@ use super::getters::evaluate_getters;
 use super::hydration::{
     filter_properties, group_results_by_source, hydrate_instances, ALWAYS_KEPT,
 };
+use super::index_path;
 use super::link_author::refuse_unanswerable_link_author;
 use super::links::{attach_links, resolve_link_keys};
 use super::projection::resolve_projections;
 use super::relations::{resolve_includes_recursive, resolve_reverse_relations};
 use super::sparql_builder::{
     all_where_pushable, build_count_sparql, build_instance_sparql, created_at_query, ids_query,
-    level_limits, link_status_filter, local_status_filter, per_anchor_limit, proof_valid_filter,
-    LinkGuard, ANCHOR_VAR,
+    level_limits, local_status_filter, per_anchor_limit, LinkGuard, ANCHOR_VAR,
 };
 use super::types::{
     InstanceQueryPlan, ModelQueryInput, ModelQueryResult, ModelShape, OrderDirection, Scope,
@@ -72,6 +72,7 @@ pub(super) fn guarded_reach(
     guard: LinkGuard,
     max_depth: Option<usize>,
 ) -> Result<Vec<(String, String)>, Error> {
+    let store = &store.viewing(guard.view());
     // `?s` is always the frontier end of the step, `?o` the node it reaches.
     let step = match direction {
         ScopeDirection::Out => contains_patterns(edges, "?s", "?o", guard),
@@ -262,41 +263,6 @@ pub(super) fn order_fully_pushable(
     }
 }
 
-/// Keep the first `n` rows of each anchor, discarding the rest.
-///
-/// SPARQL cannot say this: it has no window functions and its sub-SELECTs are uncorrelated, so
-/// "five replies under each of these twenty comments" has no expression in the query language.
-/// Applied between the phases, the cost stays proportional to rows of one string rather than to
-/// records — the widest branch is over-fetched as ids and never hydrated.
-///
-/// The rows arrive in the order the `ORDER BY` put them, so keeping the first N of each anchor
-/// keeps the *right* N.
-fn slice_per_anchor(rows: &mut Vec<Value>, n: usize) {
-    let before = rows.len();
-    let mut kept: HashMap<String, usize> = HashMap::new();
-    rows.retain(|row| {
-        // A row with no anchor cannot be attributed to one, so it is kept rather than dropped:
-        // losing rows silently is worse than a slice that is occasionally too generous.
-        let Some(anchor) = row[ANCHOR_VAR].as_str() else {
-            return true;
-        };
-        let seen = kept.entry(anchor.to_string()).or_insert(0);
-        if *seen < n {
-            *seen += 1;
-            true
-        } else {
-            false
-        }
-    });
-    log::debug!(
-        "Per-anchor limit {}: kept {} of {} ids across {} anchors",
-        n,
-        rows.len(),
-        before,
-        kept.len()
-    );
-}
-
 /// Walk a relation level by level, keeping `levels[depth]` results per anchor at each depth.
 ///
 /// This is the whole reason the walk belongs in the executor. A caller can drive it — ask for one
@@ -384,8 +350,7 @@ async fn walk_levels(
                 continue;
             }
             // A row with no anchor cannot be attributed to one, so it is kept rather than dropped:
-            // losing rows silently is worse than a slice that is occasionally too generous. (Same
-            // reading as `slice_per_anchor`, which the non-walking path still uses.)
+            // losing rows silently is worse than a slice that is occasionally too generous.
             if let Some(anchor) = row[ANCHOR_VAR].as_str() {
                 let used = kept.entry(anchor.to_string()).or_insert(0);
                 if *used >= *limit {
@@ -565,6 +530,7 @@ pub(super) async fn select_ids(
     property: Option<&str>,
 ) -> Result<Option<Vec<Value>>, Error> {
     refuse_unanswerable_scope(query_input)?;
+    let store = &store.viewing(LinkGuard::of(query_input).view());
     let walked_input = with_walk(stop, store, query_input)?;
     let query_input = walked_input.as_ref().unwrap_or(query_input);
     refuse_unanswerable_link_author(query_input, shape, resolver)?;
@@ -602,6 +568,7 @@ pub(super) async fn select_ids(
         offset: None,
         limit: None,
         keyset: None,
+        per_anchor: None,
     };
     let InstanceQueryPlan::TwoPhase {
         pagination_subquery,
@@ -627,6 +594,11 @@ pub(super) async fn execute_model_query_inner(
     resolver: &dyn ShapeResolver,
     depth: u8,
 ) -> Result<ModelQueryResult, Error> {
+    #[cfg(test)]
+    if depth == 0 {
+        let include_unverified = query_input.include_unverified == Some(true);
+        super::test_helpers::ensure_type_rules(store, &[shape], resolver, include_unverified);
+    }
     if depth > MAX_INCLUDE_DEPTH {
         log::warn!(
             "Include resolution depth {} exceeded for class '{}'; returning empty",
@@ -641,6 +613,9 @@ pub(super) async fn execute_model_query_inner(
     }
 
     refuse_unanswerable_scope(query_input)?;
+
+    // Every read below runs on the dataset of this query's guard: see `LinkGuard::view`.
+    let store = &store.viewing(LinkGuard::of(query_input).view());
 
     // A transitive scope over containment, bounded by `maxDepth`, or under a
     // guard that restricts links is walked here and handed to the builder as
@@ -661,6 +636,53 @@ pub(super) async fn execute_model_query_inner(
         Some(requested) => resolve_link_keys(shape, requested)?,
         None => Vec::new(),
     };
+
+    // A query with `where` can take its candidates from the scope index (see `index_path`).
+    if depth == 0
+        && all_where_pushable(query_input, shape, Some(resolver))
+        && order_fully_pushable(query_input, shape, resolver)
+        && per_anchor_limit(query_input).is_none()
+        && level_limits(query_input).is_none()
+    {
+        // `index_page` declines an order that is not a time.
+        let filtered = index_path::filtered_read(
+            query_input,
+            |unfiltered| {
+                index_path::index_page(
+                    stop,
+                    store,
+                    shape,
+                    unfiltered,
+                    &SparqlPagination {
+                        sort_key: SortKey::Timestamp,
+                        direction: unfiltered
+                            .order
+                            .as_ref()
+                            .and_then(|o| o.first())
+                            .map_or(OrderDirection::ASC, |(_, d)| *d),
+                        offset: unfiltered.offset,
+                        limit: unfiltered.limit,
+                        keyset: None,
+                        per_anchor: None,
+                    },
+                )
+            },
+            |restricted| async move {
+                Box::pin(execute_model_query_inner(
+                    stop,
+                    store,
+                    shape,
+                    &restricted,
+                    resolver,
+                    0,
+                ))
+                .await
+            },
+        );
+        if let Some(result) = filtered.await? {
+            return Ok(result);
+        }
+    }
 
     // Fast path: COUNT-only
     //
@@ -729,11 +751,9 @@ pub(super) async fn execute_model_query_inner(
         all_where_pushable(query_input, shape, Some(resolver)) && order_fully_pushable;
 
     // A per-anchor limit forces the two-phase shape even with no global limit.
-    // The whole value of slicing per anchor is that it happens on the id phase,
-    // before hydration; the single-phase query hydrates as it matches, so
-    // slicing its output would mean having already paid for everything thrown
-    // away. No global LIMIT is emitted in that case — the ordering is what
-    // matters, and the truncation is per anchor.
+    // The store cuts each anchor in the id phase, before hydration; the
+    // single-phase query hydrates as it matches. No global LIMIT is emitted in
+    // that case.
     let anchor_limit = per_anchor_limit(query_input);
     let walk = level_limits(query_input).cloned();
 
@@ -890,6 +910,7 @@ pub(super) async fn execute_model_query_inner(
             },
             limit: if push_window { query_input.limit } else { None },
             keyset: keyset.clone(),
+            per_anchor: anchor_limit,
         })
     } else {
         None
@@ -912,6 +933,8 @@ pub(super) async fn execute_model_query_inner(
     // Captures the source IRI order returned by the phase-1 pagination subquery
     // so we can restore it after hydration (which uses BTreeMap, alphabetical order).
     let mut pagination_source_order: Option<Vec<String>> = None;
+    // The scope's size when the scope index gave the page (see `index_path`).
+    let mut index_total: Option<usize> = None;
     // Cursor mode: size of the id page and its last `(first timestamp, id)`.
     let mut page_tail: Option<(usize, Option<(String, String)>)> = None;
 
@@ -946,24 +969,41 @@ pub(super) async fn execute_model_query_inner(
                     .await?
                 }
                 _ => {
-                    let page_json = store.query_async(stop, &pagination_subquery).await?;
-                    let mut page_results: Vec<Value> = serde_json::from_str(&page_json)?;
-                    if let Some(n) = anchor_limit {
-                        slice_per_anchor(&mut page_results, n);
+                    // The scope index gives the page when the store applies the
+                    // window and the query is one it answers exactly; otherwise
+                    // the SPARQL id phase does. The index does not page by a
+                    // cursor, so a cursor query always takes the id phase.
+                    let indexed = match &sparql_pagination {
+                        Some(pg)
+                            if window_pushed
+                                && anchor_limit.is_none()
+                                && walk.is_none()
+                                && keyset.is_none() =>
+                        {
+                            index_path::index_page(stop, store, shape, query_input, pg)?
+                        }
+                        _ => None,
+                    };
+                    if let Some(page) = indexed {
+                        index_total = page.total;
+                        page.ids
+                    } else {
+                        let page_json = store.query_async(stop, &pagination_subquery).await?;
+                        let page_results: Vec<Value> = serde_json::from_str(&page_json)?;
+                        if keyset.is_some() {
+                            let last = page_results.last().and_then(|r| {
+                                Some((
+                                    r["_first_ts"].as_str()?.to_string(),
+                                    r["source"].as_str()?.to_string(),
+                                ))
+                            });
+                            page_tail = Some((page_results.len(), last));
+                        }
+                        page_results
+                            .iter()
+                            .filter_map(|r| r["source"].as_str().map(|s| s.to_string()))
+                            .collect()
                     }
-                    if keyset.is_some() {
-                        let last = page_results.last().and_then(|r| {
-                            Some((
-                                r["_first_ts"].as_str()?.to_string(),
-                                r["source"].as_str()?.to_string(),
-                            ))
-                        });
-                        page_tail = Some((page_results.len(), last));
-                    }
-                    page_results
-                        .iter()
-                        .filter_map(|r| r["source"].as_str().map(|s| s.to_string()))
-                        .collect()
                 }
             };
 
@@ -976,8 +1016,7 @@ pub(super) async fn execute_model_query_inner(
                 // (a space, a quote) is matched by `STR`, escaped.
                 let source_constraint = values_or_str_filter("source", &ordered_ids);
                 let local_status = local_status_filter(shape);
-                let link_status = link_status_filter(query_input.link_status.as_ref());
-                let proof_valid = proof_valid_filter(query_input.include_unverified);
+                let checks = LinkGuard::of(query_input).on_reifier("?_reifier");
                 let property_sparql = format!(
                     r#"SELECT ?source ?predicate ?target ?author ?timestamp WHERE {{
     {source_constraint}
@@ -986,7 +1025,8 @@ pub(super) async fn execute_model_query_inner(
     FILTER(isIRI(?predicate))
     ?_reifier <ad4m://ontology/author> ?author .
     ?_reifier <ad4m://ontology/timestamp> ?timestamp .
-{link_status}{proof_valid}{local_status}}}"#
+  {checks}
+{local_status}}}"#
                 );
                 let result_json = store.query_async(stop, &property_sparql).await?;
                 serde_json::from_str(&result_json)?
@@ -1102,6 +1142,8 @@ pub(super) async fn execute_model_query_inner(
     } else if walk.is_some() {
         Some(instances.len())
     } else if let Some(total) = page_total {
+        Some(total)
+    } else if let Some(total) = index_total {
         Some(total)
     } else if sparql_pagination.is_some() {
         if let Some(count_sparql) = build_count_sparql(shape, query_input, Some(resolver)) {

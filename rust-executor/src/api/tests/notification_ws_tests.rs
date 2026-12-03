@@ -30,8 +30,8 @@ use crate::perspectives::perspective_instance::PerspectiveInstance;
 use crate::perspectives::{register_perspective, unregister_perspective};
 use crate::test_utils::setup_wallet;
 use crate::types::{
-    ExpressionProof, Link, LinkExpression, LinkStatus, Notification, NotificationInput,
-    PerspectiveHandle, PerspectiveState, RequestContext,
+    Link, LinkStatus, Notification, NotificationInput, PerspectiveHandle, PerspectiveState,
+    RequestContext,
 };
 
 const TRIGGER: &str = "SELECT ?source ?target WHERE { ?source <test://notify> ?target }";
@@ -177,26 +177,19 @@ fn store(perspective_ids: &[&str], user_email: Option<&str>, granted: bool) -> S
     .expect("add notification")
 }
 
+/// A signed link that [`TRIGGER`] matches. A trigger reads admitted links, so a forged one
+/// would never fire.
 async fn add_matching_link(perspective: &mut PerspectiveInstance) {
     perspective
-        .add_link_expression(
-            LinkExpression {
-                author: "did:key:test".to_string(),
-                timestamp: chrono::Utc::now().to_rfc3339(),
-                data: Link {
-                    source: "test://source".to_string(),
-                    predicate: Some("test://notify".to_string()),
-                    target: "test://target".to_string(),
-                },
-                proof: ExpressionProof {
-                    key: "test-key".to_string(),
-                    signature: "test-signature".to_string(),
-                    anchor: None,
-                },
-                status: Some(LinkStatus::Local),
+        .add_link(
+            Link {
+                source: "test://source".to_string(),
+                predicate: Some("test://notify".to_string()),
+                target: "test://target".to_string(),
             },
             LinkStatus::Local,
             None,
+            &AgentContext::main_agent(),
         )
         .await
         .expect("add link");

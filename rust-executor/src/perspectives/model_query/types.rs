@@ -6,6 +6,7 @@
 //! [`ShapeProperty`], [`ShapeRelation`]) and the query execution plan
 //! ([`InstanceQueryPlan`]).
 
+use crate::types::prefixes;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -294,6 +295,7 @@ pub enum Scope {
     },
     Raw {
         id: String,
+        #[serde(deserialize_with = "prefixes::deserialize_term")]
         predicate: String,
     },
     /// Bounded traversal from one or more anchors — see [`Traverse`](Scope::Traverse).
@@ -327,7 +329,7 @@ pub enum Scope {
         /// record reaches whatever holds it. A containment walk's
         /// intermediate nodes are any container, not instances of the queried
         /// class; only the rows are.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "prefixes::deserialize_optional_term")]
         predicate: Option<String>,
         /// Follow the predicate as far as it goes, rather than one step.
         ///
@@ -348,11 +350,9 @@ pub enum Scope {
         /// Keep at most this many results *per anchor*, applied after ordering
         /// and before hydration.
         ///
-        /// SPARQL cannot express a per-group limit — it has no window functions,
-        /// and its sub-SELECTs are uncorrelated — so this is applied in the
-        /// executor between the two phases of the query. That placement is the
-        /// whole point: the id phase over-fetches rows of one string, and the
-        /// hydration phase, which is the expensive half, sees only the survivors.
+        /// The store does the cut: the id phase runs once for each anchor in a
+        /// SPARQL 1.2 `LATERAL` subquery with its own `LIMIT`. Hydration, the
+        /// expensive phase, reads only the kept ids.
         #[serde(default, alias = "limit_per_anchor")]
         limit_per_anchor: Option<usize>,
         /// Walk the relation level by level, keeping this many results per anchor at each depth —
@@ -586,14 +586,14 @@ pub struct ModelQueryInput {
     /// Combines with `include_unverified` on the same link: a link is read
     /// only when it has the status and verified, or the query opted in.
     ///
-    /// See [`link_status_filter`](super::sparql_builder::link_status_filter).
+    /// See [`LinkGuard`](super::sparql_builder::LinkGuard).
     #[serde(default)]
     pub link_status: Option<crate::types::LinkStatus>,
     /// Hydrate from links whose signature did not verify as well.
     ///
-    /// By default a row whose link does not carry a stored `proofValid` of
-    /// `"true"` is withheld (see
-    /// [`proof_valid_filter`](super::sparql_builder::proof_valid_filter)). This
+    /// By default the read uses the admitted dataset, so a link without a
+    /// stored `proofValid` of `"true"` is not there (see
+    /// [`LinkGuard`](super::sparql_builder::LinkGuard)). This
     /// is the opt-out for a caller that wants to *display* an unverified claim —
     /// a UI marking a value "unverified". Anything that acts on the data (a vote
     /// counter, a role check) must leave it off.
@@ -604,7 +604,7 @@ pub struct ModelQueryInput {
     /// [`super::links`]. Reaches predicates the shape does not declare
     /// (annotation links such as revocation tombstones), and dates and
     /// attributes each link separately rather than the instance as a whole.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "prefixes::deserialize_optional_terms")]
     pub links: Option<Vec<String>>,
     /// The `(anchor, node)` pairs a transitive [`Scope::Traverse`] reaches
     /// over links the query's `linkStatus` / `includeUnverified` admit, one
@@ -613,6 +613,12 @@ pub struct ModelQueryInput {
     /// Never on the wire.
     #[serde(skip)]
     pub(super) walked: Option<Vec<(String, String)>>,
+    /// The group around the patterns of this query binds `?_anchor` (the `LATERAL` subquery
+    /// of a per-anchor limit), so the scope must not bind it with `VALUES`: SPARQL does not
+    /// let the right side of `LATERAL` define a variable of the left side. Set by the query
+    /// builder on its own copy. Never on the wire.
+    #[serde(skip)]
+    pub(super) anchor_bound: bool,
     /// The containment edge set a containment scope reads (`{ id }`, or a
     /// `Traverse` naming no predicate), resolved by the perspective from the
     /// installed classes and set before the query runs, on this query and on
@@ -828,6 +834,9 @@ pub(super) struct SparqlPagination {
     /// Cursor mode: order ties by `?source` too, and when set, keep only rows
     /// after this position. Timestamp sort key only.
     pub(super) keyset: Option<Option<super::cursor::KeysetCursor>>,
+    /// The store keeps only the first N rows of each anchor of the scope, in a `LATERAL`
+    /// subquery. `None` for a walk, which cuts each level itself.
+    pub(super) per_anchor: Option<usize>,
 }
 
 /// What to sort by when pagination is pushed to SPARQL.

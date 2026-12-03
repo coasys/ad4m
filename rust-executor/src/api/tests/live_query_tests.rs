@@ -7,9 +7,11 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
+use crate::agent::capabilities::get_user_default_capabilities;
+use crate::agent::AgentContext;
 use crate::api::tests::support::{admin_conn_ctx, admin_ctx, registered_perspective};
 use crate::api::ws_handler::{build_handler_map, WsRpcError};
-use crate::types::RequestContext;
+use crate::types::{Link, LinkStatus, RequestContext};
 
 /// A context that holds no capability at all.
 fn no_cap_ctx() -> Arc<RequestContext> {
@@ -23,7 +25,7 @@ async fn call(method: &str, params: Value, ctx: Arc<RequestContext>) -> Result<V
 const TODO_SDNA: &str = r#"{
   "target_class": "test://Todo",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"test://Todo"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"test://Todo"}
   ],
   "properties": [
     {"path":"test://title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -152,6 +154,73 @@ async fn model_subscribe_refuses_a_cursor() {
     )
     .await
     .expect("no cursor: subscribes");
+}
+
+/// `perspective.querySparql` and a SPARQL subscription of a co-owned perspective read the
+/// caller's own `Local` links, and never the other owner's.
+#[tokio::test]
+async fn a_co_owner_does_not_read_the_other_owners_local_links() {
+    let p = registered_perspective(&[]).await;
+    let mut perspective = crate::perspectives::get_perspective(&p.0).unwrap();
+    let owners =
+        ["alice@local-links.test", "bob@local-links.test"].map(crate::test_utils::create_test_user);
+    perspective
+        .persisted
+        .update(|h| h.owners = Some(owners.to_vec()))
+        .await;
+    for (did, status, target) in [
+        (&owners[0], LinkStatus::Local, "test://alices"),
+        (&owners[1], LinkStatus::Local, "test://bobs"),
+        (&owners[1], LinkStatus::Shared, "test://shared"),
+    ] {
+        let link = Link {
+            source: "test://doc".into(),
+            predicate: Some("test://note".into()),
+            target: target.into(),
+        };
+        perspective
+            .add_link(link, status, None, &AgentContext::managed(did.clone()))
+            .await
+            .unwrap();
+    }
+    let query = "SELECT ?o WHERE { <test://doc> <test://note> ?o } ORDER BY ?o";
+    let seen = |rows: &str| -> Vec<String> {
+        let rows: Vec<Value> = serde_json::from_str(rows).unwrap();
+        rows.iter()
+            .map(|row| row["o"].as_str().unwrap().to_string())
+            .collect()
+    };
+    for (did, own) in [(&owners[0], "test://alices"), (&owners[1], "test://bobs")] {
+        let ctx = Arc::new(
+            RequestContext::user_for_test(did, get_user_default_capabilities()).on_connection(did),
+        );
+        let reply = call(
+            "perspective.querySparql",
+            json!({ "uuid": p.0, "query": query }),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            seen(reply.as_str().unwrap()),
+            [own, "test://shared"],
+            "{did}"
+        );
+
+        let subscribed = call(
+            "perspective.subscribe",
+            json!({
+                "uuid": p.0,
+                "sparql": query,
+                "subscriptionId": own.trim_start_matches("test://"),
+            }),
+            ctx,
+        )
+        .await
+        .unwrap();
+        let result = subscribed["result"].to_string();
+        assert_eq!(seen(&result), [own, "test://shared"], "{did}");
+    }
 }
 
 #[tokio::test]

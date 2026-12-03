@@ -10,6 +10,12 @@
 //! per-class pipeline and the polymorphic-include policy rather than a second
 //! copy of either:
 //!
+//! A page in creation-time order of an abstract class takes its ids from the
+//! scope index ([`super::index_path::union_index_page`]). Then these steps read
+//! those records only. A page with `where` takes candidates from the index in
+//! the same way ([`super::index_path::filtered_read`]). All other queries read
+//! each member of the union:
+//!
 //! ```text
 //!  classes ──▶ 1. per class: select_ids (scope + where, no paging): each id
 //!                      │      and its sort value, nothing hydrated; a class
@@ -17,7 +23,7 @@
 //!                      │      execute_model_query_inner and reads its rows
 //!                      ▼
 //!              2. count; a record one class returned is read as it, one several
-//!                      │      returned goes to subject_class_iris_of ──▶ choose()
+//!                      │      returned goes to indexed_class_iris_of ──▶ choose()
 //!                      │      among those classes; each record is kept once
 //!                      ▼
 //!              3. sort once (nulls last, then id), limit/offset once
@@ -56,15 +62,18 @@
 //!   by target class IRI), as polymorphic members do.
 
 use super::filtering::{compare_values, extract_sort_value};
+use super::index_path::{filtered_read, union_index_page};
 use super::projection::resolve_projections;
 use super::query::{execute_model_query_inner, select_ids, walk_order, with_walk};
 use super::relations::{choose, SUBJECT_CLASSES_KEY, SUBJECT_CLASS_KEY};
+use super::sparql_builder::LinkGuard;
 use super::types::{
     ModelQueryInput, ModelQueryResult, ModelShape, OrderDirection, ProjectionInput, Scope,
     ShapeResolver, WhereCondition,
 };
 use crate::perspectives::shacl_parser::class_name_of;
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
+use crate::perspectives::subject_classes_of::indexed_class_iris_of;
 use anyhow::{anyhow, Error};
 use serde_json::Value;
 use std::cmp::Ordering;
@@ -179,7 +188,7 @@ enum KeySource {
     /// Creation time: `?_first_ts` of `sparql_builder::created_at_query`, the earliest
     /// link hydration reads, so the `timestamp` the class's rows carry.
     CreatedAt,
-    /// A scalar property, as `?_sort_str`: the lexical value `parse_literal`
+    /// A scalar property, as `?_sort_str`: the lexical value `expression_data`
     /// reads, which [`compare_values`] orders as it orders the hydrated one.
     Property(String),
     /// The record's id.
@@ -410,6 +419,11 @@ pub async fn execute_union_query(
 /// instead of its shape: a query over an abstract class (#1435), whose rows
 /// carry the abstract class's names. Records an `include` reaches are read
 /// through `resolver`, as their own class.
+///
+/// A page in creation-time order takes its ids from the scope index when the
+/// index holds these classes as one abstract class
+/// ([`super::index_path::union_index_page`]); then [`read_union`] reads those
+/// records only.
 pub async fn execute_union_query_with_views(
     stop: &EvalStop,
     store: &SparqlStore,
@@ -419,6 +433,67 @@ pub async fn execute_union_query_with_views(
     views: &HashMap<String, Arc<ModelShape>>,
 ) -> Result<ModelQueryResult, Error> {
     refuse_unanswerable(classes, query)?;
+    let shapes = classes
+        .iter()
+        .map(|class| match views.get(class) {
+            Some(view) => Ok(view.clone()),
+            None => resolver.get_shape(class),
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let Some(page) = union_index_page(stop, store, &shapes, query)? else {
+        // A query with `where` can take its candidates from the index.
+        let filtered = filtered_read(
+            query,
+            |unfiltered| union_index_page(stop, store, &shapes, unfiltered),
+            |restricted| async move {
+                read_union(stop, store, classes, &restricted, resolver, views).await
+            },
+        )
+        .await?;
+        return match filtered {
+            Some(result) => Ok(result),
+            None => read_union(stop, store, classes, query, resolver, views).await,
+        };
+    };
+    let total_count = page.total.filter(|_| query.count == Some(true));
+    if page.ids.is_empty() {
+        return Ok(ModelQueryResult {
+            instances: vec![],
+            total_count,
+            next_cursor: None,
+        });
+    }
+    // The scope answered the parent, and the ids are the page.
+    let page_query = ModelQueryInput {
+        parent: None,
+        where_clause: Some(BTreeMap::from([(
+            "id".to_string(),
+            WhereCondition::StringArray(page.ids),
+        )])),
+        limit: None,
+        offset: None,
+        count: None,
+        ..query.clone()
+    };
+    let result = read_union(stop, store, classes, &page_query, resolver, views).await?;
+    Ok(ModelQueryResult {
+        total_count,
+        ..result
+    })
+}
+
+/// The union read from SPARQL: every member in scope, then the page.
+async fn read_union(
+    stop: &EvalStop,
+    store: &SparqlStore,
+    classes: &[String],
+    query: &ModelQueryInput,
+    resolver: &dyn ShapeResolver,
+    views: &HashMap<String, Arc<ModelShape>>,
+) -> Result<ModelQueryResult, Error> {
+    // The walk and the classification read the dataset of this query's guard.
+    let store = &store.viewing(LinkGuard::of(query).view());
+    let type_graph = LinkGuard::of(query).type_graph();
     // A walk is made once for the union, not once per class: every class
     // reads the same reached nodes, and their order is the walk's.
     let walked_query = with_walk(stop, store, query)?;
@@ -433,6 +508,18 @@ pub async fn execute_union_query_with_views(
         if !requested.contains(c) {
             requested.push(c.clone());
         }
+    }
+
+    // The id phase reads the index before any class goes through the read pipeline.
+    #[cfg(test)]
+    {
+        let shapes = requested
+            .iter()
+            .map(|class| shape_of(class))
+            .collect::<Result<Vec<_>, Error>>()?;
+        let roots: Vec<&ModelShape> = shapes.iter().map(Arc::as_ref).collect();
+        let include_unverified = query.include_unverified == Some(true);
+        super::test_helpers::ensure_type_rules(store, &roots, resolver, include_unverified);
     }
 
     let order = effective_order(query);
@@ -543,9 +630,7 @@ pub async fn execute_union_query_with_views(
     let mut classified: HashMap<String, Vec<String>> = if shared.is_empty() {
         HashMap::new()
     } else {
-        crate::perspectives::subject_classes_of::subject_class_iris_of(
-            stop, store, resolver, &shared,
-        )?
+        indexed_class_iris_of(store, type_graph, resolver, &shared)
     };
     let preferred = query.prefer_classes.as_deref().unwrap_or(&[]);
     let mut union: Vec<Member> = Vec::with_capacity(all_ids.len());
@@ -567,9 +652,9 @@ pub async fn execute_union_query_with_views(
                     }
                 }
             }
-            // Classification is structural and skips a class with no required
-            // triples; the store's conformance query still answers for it. Such
-            // a record falls back to the first requested class that returned it.
+            // The type index has no entry for a class with no flag value and no
+            // required property; the id query still answers for it. Such a
+            // record falls back to the first requested class that returned it.
             choose(&conforms, preferred)
                 .cloned()
                 .unwrap_or_else(|| (*first).clone())
@@ -615,14 +700,12 @@ pub async fn execute_union_query_with_views(
         .map(|m| m.id.clone())
         .collect();
     if !unclassified.is_empty() {
-        classified.extend(
-            crate::perspectives::subject_classes_of::subject_class_iris_of(
-                stop,
-                store,
-                resolver,
-                &unclassified,
-            )?,
-        );
+        classified.extend(indexed_class_iris_of(
+            store,
+            type_graph,
+            resolver,
+            &unclassified,
+        ));
     }
 
     // 4. Hydrate the page as the caller asked, one query per chosen class.

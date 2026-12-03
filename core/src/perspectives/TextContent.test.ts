@@ -8,6 +8,7 @@ import * as path from "path";
 import { TextContent } from "./TextContent";
 import { Ad4mModel } from "../model/Ad4mModel";
 import { Model, Property } from "../model/decorators";
+import { space } from "../query/testSpace";
 
 const SDNA = JSON.parse(
   fs.readFileSync(
@@ -15,6 +16,12 @@ const SDNA = JSON.parse(
     "utf-8",
   ),
 );
+
+@Model({ name: "UnionPeer" })
+class UnionPeer extends Ad4mModel {
+  @Property({ through: "app://peer" })
+  peer: string = "";
+}
 
 describe("TextContent", () => {
   it("matches the executor's built-in shape", () => {
@@ -27,35 +34,35 @@ describe("TextContent", () => {
   });
 
   it("is queried by its URI; a class extending it is not", () => {
-    expect((TextContent as any).prepareModelQueryParams({}).className).toBe("ad4m://TextContent");
+    expect(TextContent.queriedAs()).toBe("ad4m://TextContent");
 
     @Model({ name: "OwnText" })
     class OwnText extends TextContent {
       @Property({ through: "app://extra" })
       extra: string = "";
     }
-    expect((OwnText as any).prepareModelQueryParams({}).className).toBe("ad4m://OwnText");
+    expect(OwnText.queriedAs()).toBe("ad4m://OwnText");
   });
 
-  it("is sent by its URI in a union too, so the executor refuses it as abstract", async () => {
-    @Model({ name: "UnionPeer" })
-    class UnionPeer extends Ad4mModel {
-      @Property({ through: "app://peer" })
-      peer: string = "";
+  /** A space with one instance of a class that implements TextContent. */
+  const stored = () => {
+    @Model({ name: "StoredMessage", implements: [TextContent] })
+    class StoredMessage extends Ad4mModel {
+      @Property({ through: "flux://body", alias: { TextContent: "text" } })
+      body: string = "";
     }
-    expect(Ad4mModel.prepareUnionQueryParams([TextContent, UnionPeer] as any, {}).classNames).toEqual([
-      "ad4m://TextContent",
-      "app://UnionPeer",
-    ]);
-    const sent: any[] = [];
-    const perspective: any = {
-      modelQuery: async (classNames: any) => {
-        sent.push(classNames);
-        throw new Error("classNames: 'ad4m://TextContent' is an abstract class.");
-      },
-    };
-    await expect(Ad4mModel.findAllOf(perspective, [TextContent, UnionPeer] as any)).rejects.toThrow("abstract class");
-    expect(sent).toEqual([["ad4m://TextContent", "app://UnionPeer"]]);
+    const s = space();
+    s.create(StoredMessage, "ad4m://m/1", { body: "hi" });
+    return s;
+  };
+
+  it("reads the instances of the classes that implement it, in a union too", async () => {
+    const s = stored();
+    s.create(UnionPeer, "app://peer/1", { peer: "p" });
+    const [alone] = await TextContent.findAll(s.perspective);
+    expect([alone.id, alone.text]).toEqual(["ad4m://m/1", "hi"]);
+    const found = await Ad4mModel.findAllOf(s.perspective, [TextContent, UnionPeer] as any);
+    expect(found.map((row) => row.id)).toEqual(["ad4m://m/1", "app://peer/1"]);
   });
 
   it("is implemented through an alias", () => {
@@ -80,13 +87,13 @@ describe("TextContent", () => {
   });
 
   it("save() and delete() of a row read through it go to the executor by its URI", async () => {
+    const s = stored();
     const calls: any[][] = [];
     const client: any = new Proxy({}, {
       get: (_t, key) => async (...args: any[]) => {
+        // The reads go to the store.
+        if (key === "querySparql") return s.perspective.querySparql(args[1]);
         calls.push([key, ...args]);
-        if (key === "modelQuery") {
-          return { instances: [{ id: "ad4m://m/1", __subjectClass: "flux://Message", text: "hi" }], totalCount: 1 };
-        }
         return true;
       },
     });

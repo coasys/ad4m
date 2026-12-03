@@ -49,7 +49,7 @@ pub struct SpawnCandidate {
 /// 2. no live `FlowInstance` already pairs that flow with that subject.
 ///
 /// `subject_classes` is what
-/// [`subject_classes_of`](super::subject_classes_of::subject_classes_of)
+/// [`PerspectiveInstance::subject_classes_of`]
 /// returns for the item — most-specific first, and *absent* (here: empty) when
 /// the URI matches no registered class. An item of no known class spawns
 /// nothing, which is the same answer as an item whose classes no flow accepts.

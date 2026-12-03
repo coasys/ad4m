@@ -138,7 +138,7 @@ describeIfLLM("InterpretationOverlay / InterpretationRun / AutoProcessorConfig �
 
   it("AutoProcessorConfig.findAll() returns processor configuration nodes", async () => {
     // Simulate what addAutoProcessor writes to the perspective. No
-    // `rdf://type` link needed — the class dropped its type discriminator;
+    // `http://www.w3.org/1999/02/22-rdf-syntax-ns#type` link needed — the class dropped its type discriminator;
     // conformance is by the presence of the required scalars
     // (`processor_id`, `source_scope_query`, `debounce_ms`, `batch_max`,
     // `claim_ttl_ms`, `interpretation_class`).

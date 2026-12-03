@@ -17,9 +17,10 @@ Every stored link has a **link status**: `Shared` (the default) or `Local`. In a
 | SDNA and SHACL links (`register_shapes`) | always `Shared` |
 | Built-in `InterpretationRun.debugPrompt` / `debugResponse` | `Local` ([LinkStatus](../../../rust-executor/src/types/domain.rs)); the setters carry `local` ([hardwired_sdna/interpretation_run.json](../../../rust-executor/src/perspectives/hardwired_sdna/interpretation_run.json)) |
 
-1. The status is stored as the literal `"Local"` or `"Shared"` on the link's reifier (`ad4m://ontology/status`).
+1. The status is stored as the literal `"Local"` or `"Shared"` on the link's reifier (`ad4m://ontology/status`). It also selects the graph that holds an admitted link: `ad4m://graph/shared` or `ad4m://graph/local`.
 2. After the store write, only shared links go to `spawn_commit_and_handle_error`, which commits them to the link language ([Neighbourhood sync](../neighbourhoods/sync.md)). A perspective without a neighbourhood commits nothing.
-3. Reads do not filter by status unless asked: SPARQL must match `ad4m://ontology/status` itself; a model query takes `linkStatus`; a model property declared `local: true` reads only local links.
+3. Reads include both statuses unless asked: SPARQL reads `GRAPH <ad4m://graph/shared>` or `GRAPH <ad4m://graph/local>` for one of them; a model query takes `linkStatus`; a model property declared `local: true` reads only local links.
+4. On a perspective that two or more agents own, a SPARQL query reads only the `Local` links the caller wrote ([SPARQL queries](../querying/sparql.md)).
 
 </details>
 
@@ -29,7 +30,8 @@ Every stored link has a **link status**: `Shared` (the default) or `Local`. In a
 - [api/perspectives_ws.rs](../../../rust-executor/src/api/perspectives_ws.rs): `parse_link_status`, `add_link`, `remove_links_bulk`.
 - [perspectives/perspective_instance.rs](../../../rust-executor/src/perspectives/perspective_instance.rs): `add_link_expression` (the `Shared` check), `link_mutations` (a removal keeps the stored status), `commit_batch`.
 - [perspectives/perspective_instance/expected_links.rs](../../../rust-executor/src/perspectives/perspective_instance/expected_links.rs): `commit_batch_if` (splits a batch into shared and local).
-- [model_query/sparql_builder.rs](../../../rust-executor/src/perspectives/model_query/sparql_builder.rs): `link_status_filter`, `local_status_filter`.
+- [model_query/sparql_builder.rs](../../../rust-executor/src/perspectives/model_query/sparql_builder.rs): `LinkGuard`.
+- [sparql_store/datasets.rs](../../../rust-executor/src/perspectives/sparql_store/datasets.rs): `LinkGraph`.
 - SDK: `local` option in [core/src/model/decorators.ts](../../../core/src/model/decorators.ts).
 
 </details>

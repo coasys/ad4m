@@ -7,8 +7,8 @@
 //!
 //! - Parsing `literal:` URIs into native JSON types (string, number, boolean)
 //! - Collecting collection (relation) values into arrays
-//! - Selecting the latest value for scalar properties (last-write-wins by
-//!   timestamp)
+//! - Selecting the current value for single-valued properties, by the rule of
+//!   the current-value graphs ([`current`](crate::perspectives::sparql_store::current))
 //! - Attaching computed metadata: `createdAt`, `updatedAt`, `author`,
 //!   `timestamp`
 //!
@@ -22,6 +22,7 @@ use super::utils::parse_literal_value;
 use crate::perspectives::ordering::{
     create_strategy, parse_ordering_entries, COLLECTION_ORDER_PREDICATE,
 };
+use crate::perspectives::sparql_store::current::supersedes;
 
 /// Group raw SPARQL result rows by `?source` IRI.
 ///
@@ -133,8 +134,8 @@ pub(super) fn reorder_members(
 /// Hydrate a single instance from its collected links.
 ///
 /// For each link `(predicate, target, author, timestamp)`:
-/// - If the predicate maps to a **scalar property** (or flag), the latest
-///   value by timestamp wins (`parse_literal_value` for typed conversion).
+/// - If the predicate maps to a **scalar property** (or flag), the current
+///   value wins ([`supersedes`]; `parse_literal_value` for typed conversion).
 /// - If the predicate maps to a **collection relation**, the target is
 ///   appended to an array (sorted by timestamp).
 /// - If multiple shape properties share the same predicate (e.g. several
@@ -160,7 +161,8 @@ pub(super) fn hydrate_one(shape: &ModelShape, inst: &InstanceLinks) -> Option<Va
             .push(p);
     }
 
-    let mut prop_timestamps: HashMap<&str, &str> = HashMap::new();
+    // The `(timestamp, target)` that holds each scalar property so far.
+    let mut held: HashMap<&str, (&str, &str)> = HashMap::new();
     let mut collection_values: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
     // Ordering entries are sourced on the parent under one shared predicate, so
     // they arrive with the instance's own links and reconstruction costs no
@@ -206,19 +208,14 @@ pub(super) fn hydrate_one(shape: &ModelShape, inst: &InstanceLinks) -> Option<Va
                         .entry(prop.name.as_str())
                         .or_default()
                         .push((target.as_str(), ts));
-                } else if prop.is_flag {
-                    let current_ts = prop_timestamps.get(prop.name.as_str()).copied();
-                    if current_ts.is_none() || current_ts.map(|t| ts > t).unwrap_or(true) {
-                        prop_timestamps.insert(prop.name.as_str(), ts);
-                        let val = parse_literal_value(target);
-                        obj.insert(prop.name.clone(), val);
-                    }
                 } else {
-                    let current_ts = prop_timestamps.get(prop.name.as_str()).copied();
-                    if current_ts.is_none() || current_ts.map(|t| ts > t).unwrap_or(true) {
-                        prop_timestamps.insert(prop.name.as_str(), ts);
-                        let val = parse_literal_value(target);
-                        obj.insert(prop.name.clone(), val);
+                    let link = (ts, target.as_str());
+                    let wins = held
+                        .get(prop.name.as_str())
+                        .map_or(true, |&current| supersedes(link, current));
+                    if wins {
+                        held.insert(prop.name.as_str(), link);
+                        obj.insert(prop.name.clone(), parse_literal_value(target));
                     }
                 }
             }
@@ -256,26 +253,16 @@ pub(super) fn hydrate_one(shape: &ModelShape, inst: &InstanceLinks) -> Option<Va
             .any(|p| p.name == name && p.is_scalar_relation);
 
         if is_scalar {
-            // A scalar relation (`@HasOne` / `@BelongsToOne`) resolves
-            // last-write-wins, exactly as a scalar property does above.
-            //
-            // It previously took the *earliest* link — the collection was sorted
-            // ascending and the first entry won — so re-pointing a to-one relation
-            // without first removing the old link kept serving the original target
-            // forever, while a scalar property on the same instance updated
-            // normally. Today `collectionSetter` deletes before adding, which
-            // leaves one link and hides this; concurrent writes from two peers do
-            // not, and neither will the incremental diff that replaces it.
-            //
-            // Strict `>` means the first of several links sharing a timestamp
-            // wins, matching the scalar-property branch rather than diverging
-            // from it on ties.
-            let mut winner: Option<(&str, &str)> = None;
-            for &(target, ts) in &values {
-                if winner.map_or(true, |(_, best_ts)| ts > best_ts) {
-                    winner = Some((target, ts));
+            // A scalar relation (`@HasOne` / `@BelongsToOne`) resolves to its
+            // current value, exactly as a scalar property does above. Concurrent
+            // writes from two peers leave more than one link.
+            let winner = values.iter().copied().reduce(|held, (target, ts)| {
+                if supersedes((ts, target), (held.1, held.0)) {
+                    (target, ts)
+                } else {
+                    held
                 }
-            }
+            });
             if let Some((target, _)) = winner {
                 obj.insert(name.to_string(), decode(target));
             }
@@ -637,7 +624,7 @@ mod tests {
             vec![relation_with_datatype(
                 "sources",
                 "ad4m://interp/sources",
-                "xsd://string",
+                "http://www.w3.org/2001/XMLSchema#string",
             )],
         );
         let inst = inst_links(
@@ -738,7 +725,7 @@ mod tests {
             vec![relation_with_datatype(
                 "sources",
                 "ad4m://interp/sources",
-                "xsd://string",
+                "http://www.w3.org/2001/XMLSchema#string",
             )],
         );
         let inst = inst_links_at(
@@ -810,9 +797,8 @@ mod tests {
 
     #[test]
     fn test_hydrate_scalar_relation_tie_matches_scalar_property() {
-        // Two links sharing a timestamp: the scalar-property branch keeps the
-        // first seen (its comparison is strict `>`), and the relation branch
-        // must not diverge from it on ties.
+        // Two links with one timestamp: the greater target wins, in the relation branch as
+        // in the property branch, whatever order the rows come in.
         let s = shape(
             "Space",
             vec![
@@ -820,39 +806,19 @@ mod tests {
                 prop("name", "we://name"),
             ],
         );
-        let inst = inst_links_at(
-            "we://space/1",
-            vec![
-                (
-                    "we://location",
-                    "we://loc/first",
-                    "2026-01-01T00:00:00.000Z",
-                ),
-                (
-                    "we://location",
-                    "we://loc/second",
-                    "2026-01-01T00:00:00.000Z",
-                ),
-                (
-                    "we://name",
-                    "literal:string:first",
-                    "2026-01-01T00:00:00.000Z",
-                ),
-                (
-                    "we://name",
-                    "literal:string:second",
-                    "2026-01-01T00:00:00.000Z",
-                ),
-            ],
-        );
-
-        let result = hydrate_one(&s, &inst).unwrap();
-        assert_eq!(result["location"].as_str().unwrap(), "we://loc/first");
-        assert_eq!(
-            result["name"].as_str().unwrap(),
-            "first",
-            "the relation branch must tiebreak the same way the property branch does",
-        );
+        let at = "2026-01-01T00:00:00.000Z";
+        let mut links = vec![
+            ("we://location", "we://loc/a", at),
+            ("we://location", "we://loc/b", at),
+            ("we://name", "literal:string:a", at),
+            ("we://name", "literal:string:b", at),
+        ];
+        for _ in 0..2 {
+            let result = hydrate_one(&s, &inst_links_at("we://space/1", links.clone())).unwrap();
+            assert_eq!(result["location"].as_str().unwrap(), "we://loc/b");
+            assert_eq!(result["name"].as_str().unwrap(), "b");
+            links.reverse();
+        }
     }
 
     #[test]
@@ -912,7 +878,7 @@ mod tests {
             vec![relation_with_datatype(
                 "targets",
                 "ns://ref",
-                "xsd://string",
+                "http://www.w3.org/2001/XMLSchema#string",
             )],
         );
         let inst = inst_links(

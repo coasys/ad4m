@@ -268,11 +268,11 @@ export function buildSHACL(
                 const initialType = typeof fieldValue(propName);
                 if (initialType === "number") {
                     // decimal, not integer: a `= 0` default must not make 0.5 invalid.
-                    propShape.datatype = "xsd://decimal";
+                    propShape.datatype = "http://www.w3.org/2001/XMLSchema#decimal";
                 } else if (initialType === "boolean") {
-                    propShape.datatype = "xsd://boolean";
+                    propShape.datatype = "http://www.w3.org/2001/XMLSchema#boolean";
                 } else if (initialType === "string" || isLiteral) {
-                    propShape.datatype = "xsd://string";
+                    propShape.datatype = "http://www.w3.org/2001/XMLSchema#string";
                 }
             }
         }

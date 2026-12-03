@@ -688,6 +688,9 @@ importers:
       n3:
         specifier: ^2.7.12
         version: 2.7.12
+      oxigraph:
+        specifier: ^0.5.13
+        version: 0.5.13
       patch-package:
         specifier: ^8.0.0
         version: 8.0.0
@@ -10744,6 +10747,9 @@ packages:
   ow@0.21.0:
     resolution: {integrity: sha512-dlsoDe39g7mhdsdrC1R/YwjT7yjVqE3svWwOlMGvN690waBkgEZBmKBdkmKvSt5/wZ6E0Jn/nIesPqMZOpPKqw==}
     engines: {node: '>=10'}
+
+  oxigraph@0.5.13:
+    resolution: {integrity: sha512-nD9pc9lhwzVUeEIeEc3ds4MyYphOW8fXsOf8Zeu8uKcGNn5KNIVQBHPNNp0jHMNKFVvmZH8BKDGcjVLmTus9DA==}
 
   p-cancelable@1.1.0:
     resolution: {integrity: sha512-s73XxOZ4zpt1edZYZzvhqFa6uvQc1vwUa0K0BdtIZgQMAJj9IbebH+JkgKZc9h+B05PKHLOTl4ajG1BmNrVZlw==}
@@ -26919,6 +26925,8 @@ snapshots:
       lodash.isequal: 4.5.0
       type-fest: 0.20.2
       vali-date: 1.0.0
+
+  oxigraph@0.5.13: {}
 
   p-cancelable@1.1.0: {}
 

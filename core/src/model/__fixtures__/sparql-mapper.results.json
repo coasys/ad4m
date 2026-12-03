@@ -1,0 +1,1858 @@
+{
+  "results": {
+    "SELECT ?source (MIN(?at) AS ?created) WHERE {\n  ?source <ns://kind> <ns://task> . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source <ns://kind> <ns://task> )>> ; <ad4m://ontology/timestamp> ?at .\n  GRAPH <ad4m://derived/all> { ?source a <ns://Task> }\n} GROUP BY ?source ORDER BY ASC(?created) ASC(?source)": [
+      {
+        "source": "ns://t/1",
+        "created": "2023-11-14T22:13:30.002Z"
+      },
+      {
+        "source": "ns://t/2",
+        "created": "2023-11-14T22:13:30.010Z"
+      },
+      {
+        "source": "ns://t/3",
+        "created": "2023-11-14T22:13:30.017Z"
+      },
+      {
+        "source": "ns://t/4",
+        "created": "2023-11-14T22:13:30.019Z"
+      }
+    ],
+    "SELECT ?source ?k ?p ?v (DATATYPE(?v) AS ?dt) ?at ?by ?tc WHERE {\n  { VALUES ?source { <ns://t/1> <ns://t/2> <ns://t/3> <ns://t/4> } VALUES ?p { <ns://kind> <ns://title> <ns://rank> <ns://done> <ns://tag> <ns://owner> <ns://comment> } ?source ?p ?v . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?p ?v )>> ; <ad4m://ontology/timestamp> ?at ; <ad4m://ontology/author> ?by . BIND(\"l\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/1> <ns://t/2> <ns://t/3> <ns://t/4> } VALUES ?p { <ns://title> <ns://rank> <ns://done> <ns://owner> } GRAPH <ad4m://derived/current> { ?source ?p ?v } BIND(\"c\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/1> <ns://t/2> <ns://t/3> <ns://t/4> } VALUES (?p ?tc) { (<ns://owner> <ns://Person>) (<ns://comment> <ns://Comment>) } ?source ?p ?v . GRAPH <ad4m://derived/all> { ?v a ?tc } BIND(\"m\" AS ?k) }\n}": [
+      {
+        "source": "ns://t/1",
+        "k": "c",
+        "p": "ns://done",
+        "v": "true",
+        "dt": "http://www.w3.org/2001/XMLSchema#boolean"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "c",
+        "p": "ns://owner",
+        "v": "ns://p/1"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "c",
+        "p": "ns://rank",
+        "v": "1",
+        "dt": "http://www.w3.org/2001/XMLSchema#integer"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "c",
+        "p": "ns://title",
+        "v": "first \"quoted\"\nline \\ é",
+        "dt": "http://www.w3.org/2001/XMLSchema#string"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://comment",
+        "v": "ns://c/1",
+        "at": "2023-11-14T22:13:30.028Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://comment",
+        "v": "ns://c/2",
+        "at": "2023-11-14T22:13:30.027Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://comment",
+        "v": "ns://not_a_comment",
+        "at": "2023-11-14T22:13:30.029Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://done",
+        "v": "false",
+        "dt": "http://www.w3.org/2001/XMLSchema#boolean",
+        "at": "2023-11-14T22:13:30.005Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://done",
+        "v": "true",
+        "dt": "http://www.w3.org/2001/XMLSchema#boolean",
+        "at": "2023-11-14T22:13:30.016Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://kind",
+        "v": "ns://task",
+        "at": "2023-11-14T22:13:30.002Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://owner",
+        "v": "ns://p/1",
+        "at": "2023-11-14T22:13:30.009Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://rank",
+        "v": "1",
+        "dt": "http://www.w3.org/2001/XMLSchema#integer",
+        "at": "2023-11-14T22:13:30.004Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://tag",
+        "v": "ns://tags/a",
+        "at": "2023-11-14T22:13:30.006Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://tag",
+        "v": "ns://tags/a",
+        "at": "2023-11-14T22:13:30.008Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://tag",
+        "v": "plain text",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.007Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://title",
+        "v": "draft",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.003Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://title",
+        "v": "first \"quoted\"\nline \\ é",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.015Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "m",
+        "p": "ns://comment",
+        "v": "ns://c/1",
+        "tc": "ns://Comment"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "m",
+        "p": "ns://comment",
+        "v": "ns://c/2",
+        "tc": "ns://Comment"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "m",
+        "p": "ns://owner",
+        "v": "ns://p/1",
+        "tc": "ns://Person"
+      },
+      {
+        "source": "ns://t/2",
+        "k": "c",
+        "p": "ns://done",
+        "v": "true",
+        "dt": "http://www.w3.org/2001/XMLSchema#boolean"
+      },
+      {
+        "source": "ns://t/2",
+        "k": "c",
+        "p": "ns://owner",
+        "v": "ns://nobody"
+      },
+      {
+        "source": "ns://t/2",
+        "k": "c",
+        "p": "ns://rank",
+        "v": "3",
+        "dt": "http://www.w3.org/2001/XMLSchema#integer"
+      },
+      {
+        "source": "ns://t/2",
+        "k": "c",
+        "p": "ns://title",
+        "v": "second",
+        "dt": "http://www.w3.org/2001/XMLSchema#string"
+      },
+      {
+        "source": "ns://t/2",
+        "k": "l",
+        "p": "ns://done",
+        "v": "true",
+        "dt": "http://www.w3.org/2001/XMLSchema#boolean",
+        "at": "2023-11-14T22:13:30.013Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/2",
+        "k": "l",
+        "p": "ns://kind",
+        "v": "ns://task",
+        "at": "2023-11-14T22:13:30.010Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/2",
+        "k": "l",
+        "p": "ns://owner",
+        "v": "ns://nobody",
+        "at": "2023-11-14T22:13:30.014Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/2",
+        "k": "l",
+        "p": "ns://rank",
+        "v": "3",
+        "dt": "http://www.w3.org/2001/XMLSchema#integer",
+        "at": "2023-11-14T22:13:30.012Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/2",
+        "k": "l",
+        "p": "ns://title",
+        "v": "second",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.011Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/3",
+        "k": "c",
+        "p": "ns://title",
+        "v": "third",
+        "dt": "http://www.w3.org/2001/XMLSchema#string"
+      },
+      {
+        "source": "ns://t/3",
+        "k": "l",
+        "p": "ns://kind",
+        "v": "ns://task",
+        "at": "2023-11-14T22:13:30.017Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/3",
+        "k": "l",
+        "p": "ns://title",
+        "v": "third",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.018Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/4",
+        "k": "c",
+        "p": "ns://rank",
+        "v": "2.5",
+        "dt": "http://www.w3.org/2001/XMLSchema#decimal"
+      },
+      {
+        "source": "ns://t/4",
+        "k": "c",
+        "p": "ns://title",
+        "v": "fourth",
+        "dt": "http://www.w3.org/2001/XMLSchema#string"
+      },
+      {
+        "source": "ns://t/4",
+        "k": "l",
+        "p": "ns://kind",
+        "v": "ns://task",
+        "at": "2023-11-14T22:13:30.019Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/4",
+        "k": "l",
+        "p": "ns://rank",
+        "v": "2.5",
+        "dt": "http://www.w3.org/2001/XMLSchema#decimal",
+        "at": "2023-11-14T22:13:30.021Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/4",
+        "k": "l",
+        "p": "ns://title",
+        "v": "fourth",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.020Z",
+        "by": "did:test:author"
+      }
+    ],
+    "SELECT ?source (MIN(?at) AS ?created) WHERE {\n  ?source <ns://kind> <ns://task> . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source <ns://kind> <ns://task> )>> ; <ad4m://ontology/timestamp> ?at .\n  GRAPH <ad4m://derived/all> { ?source a <ns://Task> }\n  GRAPH <ad4m://derived/current> { ?source <ns://title> ?where0 }\n  FILTER(STR(?where0) = \"second\")\n} GROUP BY ?source ORDER BY ASC(?created) ASC(?source)": [
+      {
+        "source": "ns://t/2",
+        "created": "2023-11-14T22:13:30.010Z"
+      }
+    ],
+    "SELECT ?source ?k ?p ?v (DATATYPE(?v) AS ?dt) ?at ?by ?tc WHERE {\n  { VALUES ?source { <ns://t/2> } VALUES ?p { <ns://kind> <ns://title> <ns://rank> <ns://done> <ns://tag> <ns://owner> <ns://comment> } ?source ?p ?v . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?p ?v )>> ; <ad4m://ontology/timestamp> ?at ; <ad4m://ontology/author> ?by . BIND(\"l\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/2> } VALUES ?p { <ns://title> <ns://rank> <ns://done> <ns://owner> } GRAPH <ad4m://derived/current> { ?source ?p ?v } BIND(\"c\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/2> } VALUES (?p ?tc) { (<ns://owner> <ns://Person>) (<ns://comment> <ns://Comment>) } ?source ?p ?v . GRAPH <ad4m://derived/all> { ?v a ?tc } BIND(\"m\" AS ?k) }\n}": [
+      {
+        "source": "ns://t/2",
+        "k": "c",
+        "p": "ns://done",
+        "v": "true",
+        "dt": "http://www.w3.org/2001/XMLSchema#boolean"
+      },
+      {
+        "source": "ns://t/2",
+        "k": "c",
+        "p": "ns://owner",
+        "v": "ns://nobody"
+      },
+      {
+        "source": "ns://t/2",
+        "k": "c",
+        "p": "ns://rank",
+        "v": "3",
+        "dt": "http://www.w3.org/2001/XMLSchema#integer"
+      },
+      {
+        "source": "ns://t/2",
+        "k": "c",
+        "p": "ns://title",
+        "v": "second",
+        "dt": "http://www.w3.org/2001/XMLSchema#string"
+      },
+      {
+        "source": "ns://t/2",
+        "k": "l",
+        "p": "ns://done",
+        "v": "true",
+        "dt": "http://www.w3.org/2001/XMLSchema#boolean",
+        "at": "2023-11-14T22:13:30.013Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/2",
+        "k": "l",
+        "p": "ns://kind",
+        "v": "ns://task",
+        "at": "2023-11-14T22:13:30.010Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/2",
+        "k": "l",
+        "p": "ns://owner",
+        "v": "ns://nobody",
+        "at": "2023-11-14T22:13:30.014Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/2",
+        "k": "l",
+        "p": "ns://rank",
+        "v": "3",
+        "dt": "http://www.w3.org/2001/XMLSchema#integer",
+        "at": "2023-11-14T22:13:30.012Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/2",
+        "k": "l",
+        "p": "ns://title",
+        "v": "second",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.011Z",
+        "by": "did:test:author"
+      }
+    ],
+    "SELECT ?source (MIN(?at) AS ?created) WHERE {\n  ?source <ns://kind> <ns://task> . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source <ns://kind> <ns://task> )>> ; <ad4m://ontology/timestamp> ?at .\n  GRAPH <ad4m://derived/all> { ?source a <ns://Task> }\n  GRAPH <ad4m://derived/current> { ?source <ns://rank> ?where0 }\n  FILTER(?where0 = 1 || ?where0 = 3)\n} GROUP BY ?source ORDER BY ASC(?created) ASC(?source)": [
+      {
+        "source": "ns://t/1",
+        "created": "2023-11-14T22:13:30.002Z"
+      },
+      {
+        "source": "ns://t/2",
+        "created": "2023-11-14T22:13:30.010Z"
+      }
+    ],
+    "SELECT ?source ?k ?p ?v (DATATYPE(?v) AS ?dt) ?at ?by ?tc WHERE {\n  { VALUES ?source { <ns://t/1> <ns://t/2> } VALUES ?p { <ns://kind> <ns://title> <ns://rank> <ns://done> <ns://tag> <ns://owner> <ns://comment> } ?source ?p ?v . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?p ?v )>> ; <ad4m://ontology/timestamp> ?at ; <ad4m://ontology/author> ?by . BIND(\"l\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/1> <ns://t/2> } VALUES ?p { <ns://title> <ns://rank> <ns://done> <ns://owner> } GRAPH <ad4m://derived/current> { ?source ?p ?v } BIND(\"c\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/1> <ns://t/2> } VALUES (?p ?tc) { (<ns://owner> <ns://Person>) (<ns://comment> <ns://Comment>) } ?source ?p ?v . GRAPH <ad4m://derived/all> { ?v a ?tc } BIND(\"m\" AS ?k) }\n}": [
+      {
+        "source": "ns://t/1",
+        "k": "c",
+        "p": "ns://done",
+        "v": "true",
+        "dt": "http://www.w3.org/2001/XMLSchema#boolean"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "c",
+        "p": "ns://owner",
+        "v": "ns://p/1"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "c",
+        "p": "ns://rank",
+        "v": "1",
+        "dt": "http://www.w3.org/2001/XMLSchema#integer"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "c",
+        "p": "ns://title",
+        "v": "first \"quoted\"\nline \\ é",
+        "dt": "http://www.w3.org/2001/XMLSchema#string"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://comment",
+        "v": "ns://c/1",
+        "at": "2023-11-14T22:13:30.028Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://comment",
+        "v": "ns://c/2",
+        "at": "2023-11-14T22:13:30.027Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://comment",
+        "v": "ns://not_a_comment",
+        "at": "2023-11-14T22:13:30.029Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://done",
+        "v": "false",
+        "dt": "http://www.w3.org/2001/XMLSchema#boolean",
+        "at": "2023-11-14T22:13:30.005Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://done",
+        "v": "true",
+        "dt": "http://www.w3.org/2001/XMLSchema#boolean",
+        "at": "2023-11-14T22:13:30.016Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://kind",
+        "v": "ns://task",
+        "at": "2023-11-14T22:13:30.002Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://owner",
+        "v": "ns://p/1",
+        "at": "2023-11-14T22:13:30.009Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://rank",
+        "v": "1",
+        "dt": "http://www.w3.org/2001/XMLSchema#integer",
+        "at": "2023-11-14T22:13:30.004Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://tag",
+        "v": "ns://tags/a",
+        "at": "2023-11-14T22:13:30.006Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://tag",
+        "v": "ns://tags/a",
+        "at": "2023-11-14T22:13:30.008Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://tag",
+        "v": "plain text",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.007Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://title",
+        "v": "draft",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.003Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://title",
+        "v": "first \"quoted\"\nline \\ é",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.015Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "m",
+        "p": "ns://comment",
+        "v": "ns://c/1",
+        "tc": "ns://Comment"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "m",
+        "p": "ns://comment",
+        "v": "ns://c/2",
+        "tc": "ns://Comment"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "m",
+        "p": "ns://owner",
+        "v": "ns://p/1",
+        "tc": "ns://Person"
+      },
+      {
+        "source": "ns://t/2",
+        "k": "c",
+        "p": "ns://done",
+        "v": "true",
+        "dt": "http://www.w3.org/2001/XMLSchema#boolean"
+      },
+      {
+        "source": "ns://t/2",
+        "k": "c",
+        "p": "ns://owner",
+        "v": "ns://nobody"
+      },
+      {
+        "source": "ns://t/2",
+        "k": "c",
+        "p": "ns://rank",
+        "v": "3",
+        "dt": "http://www.w3.org/2001/XMLSchema#integer"
+      },
+      {
+        "source": "ns://t/2",
+        "k": "c",
+        "p": "ns://title",
+        "v": "second",
+        "dt": "http://www.w3.org/2001/XMLSchema#string"
+      },
+      {
+        "source": "ns://t/2",
+        "k": "l",
+        "p": "ns://done",
+        "v": "true",
+        "dt": "http://www.w3.org/2001/XMLSchema#boolean",
+        "at": "2023-11-14T22:13:30.013Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/2",
+        "k": "l",
+        "p": "ns://kind",
+        "v": "ns://task",
+        "at": "2023-11-14T22:13:30.010Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/2",
+        "k": "l",
+        "p": "ns://owner",
+        "v": "ns://nobody",
+        "at": "2023-11-14T22:13:30.014Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/2",
+        "k": "l",
+        "p": "ns://rank",
+        "v": "3",
+        "dt": "http://www.w3.org/2001/XMLSchema#integer",
+        "at": "2023-11-14T22:13:30.012Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/2",
+        "k": "l",
+        "p": "ns://title",
+        "v": "second",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.011Z",
+        "by": "did:test:author"
+      }
+    ],
+    "SELECT ?source (MIN(?at) AS ?created) WHERE {\n  ?source <ns://kind> <ns://task> . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source <ns://kind> <ns://task> )>> ; <ad4m://ontology/timestamp> ?at .\n  GRAPH <ad4m://derived/all> { ?source a <ns://Task> }\n  GRAPH <ad4m://derived/current> { ?source <ns://done> ?where0 }\n  FILTER(?where0 = true)\n} GROUP BY ?source ORDER BY ASC(?created) ASC(?source)": [
+      {
+        "source": "ns://t/1",
+        "created": "2023-11-14T22:13:30.002Z"
+      },
+      {
+        "source": "ns://t/2",
+        "created": "2023-11-14T22:13:30.010Z"
+      }
+    ],
+    "SELECT ?source (MIN(?at) AS ?created) WHERE {\n  ?source <ns://kind> <ns://task> . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source <ns://kind> <ns://task> )>> ; <ad4m://ontology/timestamp> ?at .\n  GRAPH <ad4m://derived/all> { ?source a <ns://Task> }\n  VALUES ?source { <ns://t/1> <ns://t/3> }\n} GROUP BY ?source ORDER BY ASC(?created) ASC(?source)": [
+      {
+        "source": "ns://t/1",
+        "created": "2023-11-14T22:13:30.002Z"
+      },
+      {
+        "source": "ns://t/3",
+        "created": "2023-11-14T22:13:30.017Z"
+      }
+    ],
+    "SELECT ?source ?k ?p ?v (DATATYPE(?v) AS ?dt) ?at ?by ?tc WHERE {\n  { VALUES ?source { <ns://t/1> <ns://t/3> } VALUES ?p { <ns://kind> <ns://title> <ns://rank> <ns://done> <ns://tag> <ns://owner> <ns://comment> } ?source ?p ?v . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?p ?v )>> ; <ad4m://ontology/timestamp> ?at ; <ad4m://ontology/author> ?by . BIND(\"l\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/1> <ns://t/3> } VALUES ?p { <ns://title> <ns://rank> <ns://done> <ns://owner> } GRAPH <ad4m://derived/current> { ?source ?p ?v } BIND(\"c\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/1> <ns://t/3> } VALUES (?p ?tc) { (<ns://owner> <ns://Person>) (<ns://comment> <ns://Comment>) } ?source ?p ?v . GRAPH <ad4m://derived/all> { ?v a ?tc } BIND(\"m\" AS ?k) }\n}": [
+      {
+        "source": "ns://t/1",
+        "k": "c",
+        "p": "ns://done",
+        "v": "true",
+        "dt": "http://www.w3.org/2001/XMLSchema#boolean"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "c",
+        "p": "ns://owner",
+        "v": "ns://p/1"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "c",
+        "p": "ns://rank",
+        "v": "1",
+        "dt": "http://www.w3.org/2001/XMLSchema#integer"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "c",
+        "p": "ns://title",
+        "v": "first \"quoted\"\nline \\ é",
+        "dt": "http://www.w3.org/2001/XMLSchema#string"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://comment",
+        "v": "ns://c/1",
+        "at": "2023-11-14T22:13:30.028Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://comment",
+        "v": "ns://c/2",
+        "at": "2023-11-14T22:13:30.027Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://comment",
+        "v": "ns://not_a_comment",
+        "at": "2023-11-14T22:13:30.029Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://done",
+        "v": "false",
+        "dt": "http://www.w3.org/2001/XMLSchema#boolean",
+        "at": "2023-11-14T22:13:30.005Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://done",
+        "v": "true",
+        "dt": "http://www.w3.org/2001/XMLSchema#boolean",
+        "at": "2023-11-14T22:13:30.016Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://kind",
+        "v": "ns://task",
+        "at": "2023-11-14T22:13:30.002Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://owner",
+        "v": "ns://p/1",
+        "at": "2023-11-14T22:13:30.009Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://rank",
+        "v": "1",
+        "dt": "http://www.w3.org/2001/XMLSchema#integer",
+        "at": "2023-11-14T22:13:30.004Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://tag",
+        "v": "ns://tags/a",
+        "at": "2023-11-14T22:13:30.006Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://tag",
+        "v": "ns://tags/a",
+        "at": "2023-11-14T22:13:30.008Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://tag",
+        "v": "plain text",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.007Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://title",
+        "v": "draft",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.003Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://title",
+        "v": "first \"quoted\"\nline \\ é",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.015Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "m",
+        "p": "ns://comment",
+        "v": "ns://c/1",
+        "tc": "ns://Comment"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "m",
+        "p": "ns://comment",
+        "v": "ns://c/2",
+        "tc": "ns://Comment"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "m",
+        "p": "ns://owner",
+        "v": "ns://p/1",
+        "tc": "ns://Person"
+      },
+      {
+        "source": "ns://t/3",
+        "k": "c",
+        "p": "ns://title",
+        "v": "third",
+        "dt": "http://www.w3.org/2001/XMLSchema#string"
+      },
+      {
+        "source": "ns://t/3",
+        "k": "l",
+        "p": "ns://kind",
+        "v": "ns://task",
+        "at": "2023-11-14T22:13:30.017Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/3",
+        "k": "l",
+        "p": "ns://title",
+        "v": "third",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.018Z",
+        "by": "did:test:author"
+      }
+    ],
+    "SELECT ?source (SAMPLE(?key) AS ?sortKey) WHERE {\n  GRAPH <ad4m://derived/all> { ?source a <ns://Task> }\n  OPTIONAL { GRAPH <ad4m://derived/current> { ?source <ns://rank> ?key } }\n} GROUP BY ?source ORDER BY ASC(IF(BOUND(?sortKey), 0, 1)) DESC(?sortKey) ASC(?source) OFFSET 1 LIMIT 2": [
+      {
+        "source": "ns://t/4",
+        "sortKey": "2.5"
+      },
+      {
+        "source": "ns://t/1",
+        "sortKey": "1"
+      }
+    ],
+    "SELECT ?source ?k ?p ?v (DATATYPE(?v) AS ?dt) ?at ?by ?tc WHERE {\n  { VALUES ?source { <ns://t/4> <ns://t/1> } VALUES ?p { <ns://kind> <ns://title> <ns://rank> <ns://done> <ns://tag> <ns://owner> <ns://comment> } ?source ?p ?v . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?p ?v )>> ; <ad4m://ontology/timestamp> ?at ; <ad4m://ontology/author> ?by . BIND(\"l\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/4> <ns://t/1> } VALUES ?p { <ns://title> <ns://rank> <ns://done> <ns://owner> } GRAPH <ad4m://derived/current> { ?source ?p ?v } BIND(\"c\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/4> <ns://t/1> } VALUES (?p ?tc) { (<ns://owner> <ns://Person>) (<ns://comment> <ns://Comment>) } ?source ?p ?v . GRAPH <ad4m://derived/all> { ?v a ?tc } BIND(\"m\" AS ?k) }\n}": [
+      {
+        "source": "ns://t/1",
+        "k": "c",
+        "p": "ns://done",
+        "v": "true",
+        "dt": "http://www.w3.org/2001/XMLSchema#boolean"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "c",
+        "p": "ns://owner",
+        "v": "ns://p/1"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "c",
+        "p": "ns://rank",
+        "v": "1",
+        "dt": "http://www.w3.org/2001/XMLSchema#integer"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "c",
+        "p": "ns://title",
+        "v": "first \"quoted\"\nline \\ é",
+        "dt": "http://www.w3.org/2001/XMLSchema#string"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://comment",
+        "v": "ns://c/1",
+        "at": "2023-11-14T22:13:30.028Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://comment",
+        "v": "ns://c/2",
+        "at": "2023-11-14T22:13:30.027Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://comment",
+        "v": "ns://not_a_comment",
+        "at": "2023-11-14T22:13:30.029Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://done",
+        "v": "false",
+        "dt": "http://www.w3.org/2001/XMLSchema#boolean",
+        "at": "2023-11-14T22:13:30.005Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://done",
+        "v": "true",
+        "dt": "http://www.w3.org/2001/XMLSchema#boolean",
+        "at": "2023-11-14T22:13:30.016Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://kind",
+        "v": "ns://task",
+        "at": "2023-11-14T22:13:30.002Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://owner",
+        "v": "ns://p/1",
+        "at": "2023-11-14T22:13:30.009Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://rank",
+        "v": "1",
+        "dt": "http://www.w3.org/2001/XMLSchema#integer",
+        "at": "2023-11-14T22:13:30.004Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://tag",
+        "v": "ns://tags/a",
+        "at": "2023-11-14T22:13:30.006Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://tag",
+        "v": "ns://tags/a",
+        "at": "2023-11-14T22:13:30.008Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://tag",
+        "v": "plain text",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.007Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://title",
+        "v": "draft",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.003Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://title",
+        "v": "first \"quoted\"\nline \\ é",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.015Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "m",
+        "p": "ns://comment",
+        "v": "ns://c/1",
+        "tc": "ns://Comment"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "m",
+        "p": "ns://comment",
+        "v": "ns://c/2",
+        "tc": "ns://Comment"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "m",
+        "p": "ns://owner",
+        "v": "ns://p/1",
+        "tc": "ns://Person"
+      },
+      {
+        "source": "ns://t/4",
+        "k": "c",
+        "p": "ns://rank",
+        "v": "2.5",
+        "dt": "http://www.w3.org/2001/XMLSchema#decimal"
+      },
+      {
+        "source": "ns://t/4",
+        "k": "c",
+        "p": "ns://title",
+        "v": "fourth",
+        "dt": "http://www.w3.org/2001/XMLSchema#string"
+      },
+      {
+        "source": "ns://t/4",
+        "k": "l",
+        "p": "ns://kind",
+        "v": "ns://task",
+        "at": "2023-11-14T22:13:30.019Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/4",
+        "k": "l",
+        "p": "ns://rank",
+        "v": "2.5",
+        "dt": "http://www.w3.org/2001/XMLSchema#decimal",
+        "at": "2023-11-14T22:13:30.021Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/4",
+        "k": "l",
+        "p": "ns://title",
+        "v": "fourth",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.020Z",
+        "by": "did:test:author"
+      }
+    ],
+    "SELECT ?source (MIN(?at) AS ?created) WHERE {\n  ?source <ns://kind> <ns://task> . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source <ns://kind> <ns://task> )>> ; <ad4m://ontology/timestamp> ?at .\n  GRAPH <ad4m://derived/all> { ?source a <ns://Task> }\n} GROUP BY ?source ORDER BY DESC(?created) ASC(?source) LIMIT 2": [
+      {
+        "source": "ns://t/4",
+        "created": "2023-11-14T22:13:30.019Z"
+      },
+      {
+        "source": "ns://t/3",
+        "created": "2023-11-14T22:13:30.017Z"
+      }
+    ],
+    "SELECT ?source ?k ?p ?v (DATATYPE(?v) AS ?dt) ?at ?by ?tc WHERE {\n  { VALUES ?source { <ns://t/4> <ns://t/3> } VALUES ?p { <ns://kind> <ns://title> <ns://rank> <ns://done> <ns://tag> <ns://owner> <ns://comment> } ?source ?p ?v . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?p ?v )>> ; <ad4m://ontology/timestamp> ?at ; <ad4m://ontology/author> ?by . BIND(\"l\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/4> <ns://t/3> } VALUES ?p { <ns://title> <ns://rank> <ns://done> <ns://owner> } GRAPH <ad4m://derived/current> { ?source ?p ?v } BIND(\"c\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/4> <ns://t/3> } VALUES (?p ?tc) { (<ns://owner> <ns://Person>) (<ns://comment> <ns://Comment>) } ?source ?p ?v . GRAPH <ad4m://derived/all> { ?v a ?tc } BIND(\"m\" AS ?k) }\n}": [
+      {
+        "source": "ns://t/3",
+        "k": "c",
+        "p": "ns://title",
+        "v": "third",
+        "dt": "http://www.w3.org/2001/XMLSchema#string"
+      },
+      {
+        "source": "ns://t/3",
+        "k": "l",
+        "p": "ns://kind",
+        "v": "ns://task",
+        "at": "2023-11-14T22:13:30.017Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/3",
+        "k": "l",
+        "p": "ns://title",
+        "v": "third",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.018Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/4",
+        "k": "c",
+        "p": "ns://rank",
+        "v": "2.5",
+        "dt": "http://www.w3.org/2001/XMLSchema#decimal"
+      },
+      {
+        "source": "ns://t/4",
+        "k": "c",
+        "p": "ns://title",
+        "v": "fourth",
+        "dt": "http://www.w3.org/2001/XMLSchema#string"
+      },
+      {
+        "source": "ns://t/4",
+        "k": "l",
+        "p": "ns://kind",
+        "v": "ns://task",
+        "at": "2023-11-14T22:13:30.019Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/4",
+        "k": "l",
+        "p": "ns://rank",
+        "v": "2.5",
+        "dt": "http://www.w3.org/2001/XMLSchema#decimal",
+        "at": "2023-11-14T22:13:30.021Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/4",
+        "k": "l",
+        "p": "ns://title",
+        "v": "fourth",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.020Z",
+        "by": "did:test:author"
+      }
+    ],
+    "SELECT ?source (MIN(?at) AS ?created) WHERE {\n  ?source <ns://kind> <ns://task> . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source <ns://kind> <ns://task> )>> ; <ad4m://ontology/timestamp> ?at .\n  GRAPH <ad4m://derived/all> { ?source a <ns://Task> }\n  <ns://project> <ns://has_task> ?source .\n} GROUP BY ?source ORDER BY ASC(?created) ASC(?source)": [
+      {
+        "source": "ns://t/1",
+        "created": "2023-11-14T22:13:30.002Z"
+      },
+      {
+        "source": "ns://t/3",
+        "created": "2023-11-14T22:13:30.017Z"
+      }
+    ],
+    "SELECT ?source (MIN(?at) AS ?created) WHERE {\n  ?source <ns://kind> <ns://person> . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source <ns://kind> <ns://person> )>> ; <ad4m://ontology/timestamp> ?at .\n  GRAPH <ad4m://derived/all> { ?source a <ns://Person> }\n  VALUES ?source { <ns://p/1> }\n} GROUP BY ?source ORDER BY ASC(?created) ASC(?source)": [
+      {
+        "source": "ns://p/1",
+        "created": "2023-11-14T22:13:30.000Z"
+      }
+    ],
+    "SELECT ?source ?k ?p ?v (DATATYPE(?v) AS ?dt) ?at ?by ?tc WHERE {\n  { VALUES ?source { <ns://p/1> } VALUES ?p { <ns://kind> <ns://name> } ?source ?p ?v . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?p ?v )>> ; <ad4m://ontology/timestamp> ?at ; <ad4m://ontology/author> ?by . BIND(\"l\" AS ?k) }\n  UNION { VALUES ?source { <ns://p/1> } VALUES ?p { <ns://name> } GRAPH <ad4m://derived/current> { ?source ?p ?v } BIND(\"c\" AS ?k) }\n}": [
+      {
+        "source": "ns://p/1",
+        "k": "c",
+        "p": "ns://name",
+        "v": "Ada",
+        "dt": "http://www.w3.org/2001/XMLSchema#string"
+      },
+      {
+        "source": "ns://p/1",
+        "k": "l",
+        "p": "ns://kind",
+        "v": "ns://person",
+        "at": "2023-11-14T22:13:30.000Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://p/1",
+        "k": "l",
+        "p": "ns://name",
+        "v": "Ada",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.001Z",
+        "by": "did:test:author"
+      }
+    ],
+    "SELECT ?source (MIN(?at) AS ?created) WHERE {\n  ?source <ns://kind> <ns://comment_kind> . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source <ns://kind> <ns://comment_kind> )>> ; <ad4m://ontology/timestamp> ?at .\n  GRAPH <ad4m://derived/all> { ?source a <ns://Comment> }\n  VALUES ?source { <ns://c/2> <ns://c/1> }\n} GROUP BY ?source ORDER BY ASC(?created) ASC(?source)": [
+      {
+        "source": "ns://c/1",
+        "created": "2023-11-14T22:13:30.023Z"
+      },
+      {
+        "source": "ns://c/2",
+        "created": "2023-11-14T22:13:30.025Z"
+      }
+    ],
+    "SELECT ?source ?k ?p ?v (DATATYPE(?v) AS ?dt) ?at ?by ?tc WHERE {\n  { VALUES ?source { <ns://c/1> <ns://c/2> } VALUES ?p { <ns://kind> <ns://body> } ?source ?p ?v . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?p ?v )>> ; <ad4m://ontology/timestamp> ?at ; <ad4m://ontology/author> ?by . BIND(\"l\" AS ?k) }\n  UNION { VALUES ?source { <ns://c/1> <ns://c/2> } VALUES ?p { <ns://body> } GRAPH <ad4m://derived/current> { ?source ?p ?v } BIND(\"c\" AS ?k) }\n  UNION { VALUES ?source { <ns://c/1> <ns://c/2> } VALUES ?p { <ns://comment> } ?v ?p ?source . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?v ?p ?source )>> ; <ad4m://ontology/timestamp> ?at . BIND(\"h\" AS ?k) }\n}": [
+      {
+        "source": "ns://c/1",
+        "k": "c",
+        "p": "ns://body",
+        "v": "one",
+        "dt": "http://www.w3.org/2001/XMLSchema#string"
+      },
+      {
+        "source": "ns://c/1",
+        "k": "h",
+        "p": "ns://comment",
+        "v": "ns://t/1",
+        "at": "2023-11-14T22:13:30.028Z"
+      },
+      {
+        "source": "ns://c/1",
+        "k": "l",
+        "p": "ns://body",
+        "v": "one",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.024Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://c/1",
+        "k": "l",
+        "p": "ns://kind",
+        "v": "ns://comment_kind",
+        "at": "2023-11-14T22:13:30.023Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://c/2",
+        "k": "c",
+        "p": "ns://body",
+        "v": "two",
+        "dt": "http://www.w3.org/2001/XMLSchema#string"
+      },
+      {
+        "source": "ns://c/2",
+        "k": "h",
+        "p": "ns://comment",
+        "v": "ns://t/1",
+        "at": "2023-11-14T22:13:30.027Z"
+      },
+      {
+        "source": "ns://c/2",
+        "k": "l",
+        "p": "ns://body",
+        "v": "two",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.026Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://c/2",
+        "k": "l",
+        "p": "ns://kind",
+        "v": "ns://comment_kind",
+        "at": "2023-11-14T22:13:30.025Z",
+        "by": "did:test:author"
+      }
+    ],
+    "SELECT ?source (MIN(?at) AS ?created) WHERE {\n  ?source <ns://kind> <ns://comment_kind> . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source <ns://kind> <ns://comment_kind> )>> ; <ad4m://ontology/timestamp> ?at .\n  GRAPH <ad4m://derived/all> { ?source a <ns://Comment> }\n} GROUP BY ?source ORDER BY ASC(?created) ASC(?source)": [
+      {
+        "source": "ns://c/1",
+        "created": "2023-11-14T22:13:30.023Z"
+      },
+      {
+        "source": "ns://c/2",
+        "created": "2023-11-14T22:13:30.025Z"
+      }
+    ],
+    "SELECT ?source (MIN(?at) AS ?created) WHERE {\n  ?source <ns://kind> <ns://task> . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source <ns://kind> <ns://task> )>> ; <ad4m://ontology/timestamp> ?at .\n  GRAPH <ad4m://derived/all> { ?source a <ns://Task> }\n  VALUES ?source { <ns://t/1> }\n} GROUP BY ?source ORDER BY ASC(?created) ASC(?source)": [
+      {
+        "source": "ns://t/1",
+        "created": "2023-11-14T22:13:30.002Z"
+      }
+    ],
+    "SELECT ?source ?k ?p ?v (DATATYPE(?v) AS ?dt) ?at ?by ?tc WHERE {\n  { VALUES ?source { <ns://t/1> } VALUES ?p { <ns://kind> <ns://title> <ns://rank> <ns://done> <ns://tag> <ns://owner> <ns://comment> } ?source ?p ?v . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?p ?v )>> ; <ad4m://ontology/timestamp> ?at ; <ad4m://ontology/author> ?by . BIND(\"l\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/1> } VALUES ?p { <ns://title> <ns://rank> <ns://done> <ns://owner> } GRAPH <ad4m://derived/current> { ?source ?p ?v } BIND(\"c\" AS ?k) }\n  UNION { VALUES ?source { <ns://t/1> } VALUES (?p ?tc) { (<ns://owner> <ns://Person>) (<ns://comment> <ns://Comment>) } ?source ?p ?v . GRAPH <ad4m://derived/all> { ?v a ?tc } BIND(\"m\" AS ?k) }\n}": [
+      {
+        "source": "ns://t/1",
+        "k": "c",
+        "p": "ns://done",
+        "v": "true",
+        "dt": "http://www.w3.org/2001/XMLSchema#boolean"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "c",
+        "p": "ns://owner",
+        "v": "ns://p/1"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "c",
+        "p": "ns://rank",
+        "v": "1",
+        "dt": "http://www.w3.org/2001/XMLSchema#integer"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "c",
+        "p": "ns://title",
+        "v": "first \"quoted\"\nline \\ é",
+        "dt": "http://www.w3.org/2001/XMLSchema#string"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://comment",
+        "v": "ns://c/1",
+        "at": "2023-11-14T22:13:30.028Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://comment",
+        "v": "ns://c/2",
+        "at": "2023-11-14T22:13:30.027Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://comment",
+        "v": "ns://not_a_comment",
+        "at": "2023-11-14T22:13:30.029Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://done",
+        "v": "false",
+        "dt": "http://www.w3.org/2001/XMLSchema#boolean",
+        "at": "2023-11-14T22:13:30.005Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://done",
+        "v": "true",
+        "dt": "http://www.w3.org/2001/XMLSchema#boolean",
+        "at": "2023-11-14T22:13:30.016Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://kind",
+        "v": "ns://task",
+        "at": "2023-11-14T22:13:30.002Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://owner",
+        "v": "ns://p/1",
+        "at": "2023-11-14T22:13:30.009Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://rank",
+        "v": "1",
+        "dt": "http://www.w3.org/2001/XMLSchema#integer",
+        "at": "2023-11-14T22:13:30.004Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://tag",
+        "v": "ns://tags/a",
+        "at": "2023-11-14T22:13:30.006Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://tag",
+        "v": "ns://tags/a",
+        "at": "2023-11-14T22:13:30.008Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://tag",
+        "v": "plain text",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.007Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://title",
+        "v": "draft",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.003Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "l",
+        "p": "ns://title",
+        "v": "first \"quoted\"\nline \\ é",
+        "dt": "http://www.w3.org/2001/XMLSchema#string",
+        "at": "2023-11-14T22:13:30.015Z",
+        "by": "did:test:author"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "m",
+        "p": "ns://comment",
+        "v": "ns://c/1",
+        "tc": "ns://Comment"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "m",
+        "p": "ns://comment",
+        "v": "ns://c/2",
+        "tc": "ns://Comment"
+      },
+      {
+        "source": "ns://t/1",
+        "k": "m",
+        "p": "ns://owner",
+        "v": "ns://p/1",
+        "tc": "ns://Person"
+      }
+    ]
+  },
+  "instances": {
+    "all": [
+      {
+        "id": "ns://t/1",
+        "baseExpression": "ns://t/1",
+        "done": true,
+        "title": "first \"quoted\"\nline \\ é",
+        "rank": 1,
+        "kind": "ns://task",
+        "tags": [
+          "ns://tags/a",
+          "literal:string:plain%20text"
+        ],
+        "createdAt": "2023-11-14T22:13:30.002Z",
+        "updatedAt": "2023-11-14T22:13:30.016Z",
+        "author": "did:test:author",
+        "timestamp": "2023-11-14T22:13:30.002Z",
+        "comments": [
+          "ns://c/1",
+          "ns://c/2"
+        ],
+        "owner": "ns://p/1"
+      },
+      {
+        "id": "ns://t/2",
+        "baseExpression": "ns://t/2",
+        "done": true,
+        "rank": 3,
+        "title": "second",
+        "kind": "ns://task",
+        "createdAt": "2023-11-14T22:13:30.010Z",
+        "updatedAt": "2023-11-14T22:13:30.013Z",
+        "author": "did:test:author",
+        "timestamp": "2023-11-14T22:13:30.010Z",
+        "comments": [],
+        "owner": null
+      },
+      {
+        "id": "ns://t/3",
+        "baseExpression": "ns://t/3",
+        "title": "third",
+        "kind": "ns://task",
+        "createdAt": "2023-11-14T22:13:30.017Z",
+        "updatedAt": "2023-11-14T22:13:30.018Z",
+        "author": "did:test:author",
+        "timestamp": "2023-11-14T22:13:30.017Z",
+        "comments": [],
+        "owner": null
+      },
+      {
+        "id": "ns://t/4",
+        "baseExpression": "ns://t/4",
+        "rank": 2.5,
+        "title": "fourth",
+        "kind": "ns://task",
+        "createdAt": "2023-11-14T22:13:30.019Z",
+        "updatedAt": "2023-11-14T22:13:30.021Z",
+        "author": "did:test:author",
+        "timestamp": "2023-11-14T22:13:30.019Z",
+        "comments": [],
+        "owner": null
+      }
+    ],
+    "title": [
+      {
+        "id": "ns://t/2",
+        "baseExpression": "ns://t/2",
+        "done": true,
+        "rank": 3,
+        "title": "second",
+        "kind": "ns://task",
+        "createdAt": "2023-11-14T22:13:30.010Z",
+        "updatedAt": "2023-11-14T22:13:30.013Z",
+        "author": "did:test:author",
+        "timestamp": "2023-11-14T22:13:30.010Z",
+        "comments": [],
+        "owner": null
+      }
+    ],
+    "oneOf": [
+      {
+        "id": "ns://t/1",
+        "baseExpression": "ns://t/1",
+        "done": true,
+        "title": "first \"quoted\"\nline \\ é",
+        "rank": 1,
+        "kind": "ns://task",
+        "tags": [
+          "ns://tags/a",
+          "literal:string:plain%20text"
+        ],
+        "createdAt": "2023-11-14T22:13:30.002Z",
+        "updatedAt": "2023-11-14T22:13:30.016Z",
+        "author": "did:test:author",
+        "timestamp": "2023-11-14T22:13:30.002Z",
+        "comments": [
+          "ns://c/1",
+          "ns://c/2"
+        ],
+        "owner": "ns://p/1"
+      },
+      {
+        "id": "ns://t/2",
+        "baseExpression": "ns://t/2",
+        "done": true,
+        "rank": 3,
+        "title": "second",
+        "kind": "ns://task",
+        "createdAt": "2023-11-14T22:13:30.010Z",
+        "updatedAt": "2023-11-14T22:13:30.013Z",
+        "author": "did:test:author",
+        "timestamp": "2023-11-14T22:13:30.010Z",
+        "comments": [],
+        "owner": null
+      }
+    ],
+    "boolean": [
+      {
+        "id": "ns://t/1",
+        "baseExpression": "ns://t/1",
+        "done": true,
+        "title": "first \"quoted\"\nline \\ é",
+        "rank": 1,
+        "kind": "ns://task",
+        "tags": [
+          "ns://tags/a",
+          "literal:string:plain%20text"
+        ],
+        "createdAt": "2023-11-14T22:13:30.002Z",
+        "updatedAt": "2023-11-14T22:13:30.016Z",
+        "author": "did:test:author",
+        "timestamp": "2023-11-14T22:13:30.002Z",
+        "comments": [
+          "ns://c/1",
+          "ns://c/2"
+        ],
+        "owner": "ns://p/1"
+      },
+      {
+        "id": "ns://t/2",
+        "baseExpression": "ns://t/2",
+        "done": true,
+        "rank": 3,
+        "title": "second",
+        "kind": "ns://task",
+        "createdAt": "2023-11-14T22:13:30.010Z",
+        "updatedAt": "2023-11-14T22:13:30.013Z",
+        "author": "did:test:author",
+        "timestamp": "2023-11-14T22:13:30.010Z",
+        "comments": [],
+        "owner": null
+      }
+    ],
+    "id": [
+      {
+        "id": "ns://t/1",
+        "baseExpression": "ns://t/1",
+        "done": true,
+        "title": "first \"quoted\"\nline \\ é",
+        "rank": 1,
+        "kind": "ns://task",
+        "tags": [
+          "ns://tags/a",
+          "literal:string:plain%20text"
+        ],
+        "createdAt": "2023-11-14T22:13:30.002Z",
+        "updatedAt": "2023-11-14T22:13:30.016Z",
+        "author": "did:test:author",
+        "timestamp": "2023-11-14T22:13:30.002Z",
+        "comments": [
+          "ns://c/1",
+          "ns://c/2"
+        ],
+        "owner": "ns://p/1"
+      },
+      {
+        "id": "ns://t/3",
+        "baseExpression": "ns://t/3",
+        "title": "third",
+        "kind": "ns://task",
+        "createdAt": "2023-11-14T22:13:30.017Z",
+        "updatedAt": "2023-11-14T22:13:30.018Z",
+        "author": "did:test:author",
+        "timestamp": "2023-11-14T22:13:30.017Z",
+        "comments": [],
+        "owner": null
+      }
+    ],
+    "rankPage": [
+      {
+        "id": "ns://t/4",
+        "baseExpression": "ns://t/4",
+        "rank": 2.5,
+        "title": "fourth",
+        "kind": "ns://task",
+        "createdAt": "2023-11-14T22:13:30.019Z",
+        "updatedAt": "2023-11-14T22:13:30.021Z",
+        "author": "did:test:author",
+        "timestamp": "2023-11-14T22:13:30.019Z",
+        "comments": [],
+        "owner": null
+      },
+      {
+        "id": "ns://t/1",
+        "baseExpression": "ns://t/1",
+        "done": true,
+        "title": "first \"quoted\"\nline \\ é",
+        "rank": 1,
+        "kind": "ns://task",
+        "tags": [
+          "ns://tags/a",
+          "literal:string:plain%20text"
+        ],
+        "createdAt": "2023-11-14T22:13:30.002Z",
+        "updatedAt": "2023-11-14T22:13:30.016Z",
+        "author": "did:test:author",
+        "timestamp": "2023-11-14T22:13:30.002Z",
+        "comments": [
+          "ns://c/1",
+          "ns://c/2"
+        ],
+        "owner": "ns://p/1"
+      }
+    ],
+    "newest": [
+      {
+        "id": "ns://t/4",
+        "baseExpression": "ns://t/4",
+        "rank": 2.5,
+        "title": "fourth",
+        "kind": "ns://task",
+        "createdAt": "2023-11-14T22:13:30.019Z",
+        "updatedAt": "2023-11-14T22:13:30.021Z",
+        "author": "did:test:author",
+        "timestamp": "2023-11-14T22:13:30.019Z",
+        "comments": [],
+        "owner": null
+      },
+      {
+        "id": "ns://t/3",
+        "baseExpression": "ns://t/3",
+        "title": "third",
+        "kind": "ns://task",
+        "createdAt": "2023-11-14T22:13:30.017Z",
+        "updatedAt": "2023-11-14T22:13:30.018Z",
+        "author": "did:test:author",
+        "timestamp": "2023-11-14T22:13:30.017Z",
+        "comments": [],
+        "owner": null
+      }
+    ],
+    "parent": [
+      {
+        "id": "ns://t/1",
+        "baseExpression": "ns://t/1",
+        "done": true,
+        "title": "first \"quoted\"\nline \\ é",
+        "rank": 1,
+        "kind": "ns://task",
+        "tags": [
+          "ns://tags/a",
+          "literal:string:plain%20text"
+        ],
+        "createdAt": "2023-11-14T22:13:30.002Z",
+        "updatedAt": "2023-11-14T22:13:30.016Z",
+        "author": "did:test:author",
+        "timestamp": "2023-11-14T22:13:30.002Z",
+        "comments": [
+          "ns://c/1",
+          "ns://c/2"
+        ],
+        "owner": "ns://p/1"
+      },
+      {
+        "id": "ns://t/3",
+        "baseExpression": "ns://t/3",
+        "title": "third",
+        "kind": "ns://task",
+        "createdAt": "2023-11-14T22:13:30.017Z",
+        "updatedAt": "2023-11-14T22:13:30.018Z",
+        "author": "did:test:author",
+        "timestamp": "2023-11-14T22:13:30.017Z",
+        "comments": [],
+        "owner": null
+      }
+    ],
+    "include": [
+      {
+        "id": "ns://t/1",
+        "baseExpression": "ns://t/1",
+        "done": true,
+        "title": "first \"quoted\"\nline \\ é",
+        "rank": 1,
+        "kind": "ns://task",
+        "tags": [
+          "ns://tags/a",
+          "literal:string:plain%20text"
+        ],
+        "createdAt": "2023-11-14T22:13:30.002Z",
+        "updatedAt": "2023-11-14T22:13:30.016Z",
+        "author": "did:test:author",
+        "timestamp": "2023-11-14T22:13:30.002Z",
+        "comments": [
+          {
+            "id": "ns://c/1",
+            "baseExpression": "ns://c/1",
+            "body": "one",
+            "kind": "ns://comment_kind",
+            "createdAt": "2023-11-14T22:13:30.023Z",
+            "updatedAt": "2023-11-14T22:13:30.024Z",
+            "author": "did:test:author",
+            "timestamp": "2023-11-14T22:13:30.023Z",
+            "task": "ns://t/1"
+          },
+          {
+            "id": "ns://c/2",
+            "baseExpression": "ns://c/2",
+            "body": "two",
+            "kind": "ns://comment_kind",
+            "createdAt": "2023-11-14T22:13:30.025Z",
+            "updatedAt": "2023-11-14T22:13:30.026Z",
+            "author": "did:test:author",
+            "timestamp": "2023-11-14T22:13:30.025Z",
+            "task": "ns://t/1"
+          }
+        ],
+        "owner": {
+          "id": "ns://p/1",
+          "baseExpression": "ns://p/1",
+          "name": "Ada",
+          "kind": "ns://person",
+          "createdAt": "2023-11-14T22:13:30.000Z",
+          "updatedAt": "2023-11-14T22:13:30.001Z",
+          "author": "did:test:author",
+          "timestamp": "2023-11-14T22:13:30.000Z"
+        }
+      },
+      {
+        "id": "ns://t/2",
+        "baseExpression": "ns://t/2",
+        "done": true,
+        "rank": 3,
+        "title": "second",
+        "kind": "ns://task",
+        "createdAt": "2023-11-14T22:13:30.010Z",
+        "updatedAt": "2023-11-14T22:13:30.013Z",
+        "author": "did:test:author",
+        "timestamp": "2023-11-14T22:13:30.010Z",
+        "comments": [],
+        "owner": null
+      },
+      {
+        "id": "ns://t/3",
+        "baseExpression": "ns://t/3",
+        "title": "third",
+        "kind": "ns://task",
+        "createdAt": "2023-11-14T22:13:30.017Z",
+        "updatedAt": "2023-11-14T22:13:30.018Z",
+        "author": "did:test:author",
+        "timestamp": "2023-11-14T22:13:30.017Z",
+        "comments": [],
+        "owner": null
+      },
+      {
+        "id": "ns://t/4",
+        "baseExpression": "ns://t/4",
+        "rank": 2.5,
+        "title": "fourth",
+        "kind": "ns://task",
+        "createdAt": "2023-11-14T22:13:30.019Z",
+        "updatedAt": "2023-11-14T22:13:30.021Z",
+        "author": "did:test:author",
+        "timestamp": "2023-11-14T22:13:30.019Z",
+        "comments": [],
+        "owner": null
+      }
+    ],
+    "reverse": [
+      {
+        "id": "ns://c/1",
+        "baseExpression": "ns://c/1",
+        "body": "one",
+        "kind": "ns://comment_kind",
+        "createdAt": "2023-11-14T22:13:30.023Z",
+        "updatedAt": "2023-11-14T22:13:30.024Z",
+        "author": "did:test:author",
+        "timestamp": "2023-11-14T22:13:30.023Z",
+        "task": {
+          "id": "ns://t/1",
+          "baseExpression": "ns://t/1",
+          "done": true,
+          "title": "first \"quoted\"\nline \\ é",
+          "rank": 1,
+          "kind": "ns://task",
+          "tags": [
+            "ns://tags/a",
+            "literal:string:plain%20text"
+          ],
+          "createdAt": "2023-11-14T22:13:30.002Z",
+          "updatedAt": "2023-11-14T22:13:30.016Z",
+          "author": "did:test:author",
+          "timestamp": "2023-11-14T22:13:30.002Z",
+          "comments": [
+            "ns://c/1",
+            "ns://c/2"
+          ],
+          "owner": "ns://p/1"
+        }
+      },
+      {
+        "id": "ns://c/2",
+        "baseExpression": "ns://c/2",
+        "body": "two",
+        "kind": "ns://comment_kind",
+        "createdAt": "2023-11-14T22:13:30.025Z",
+        "updatedAt": "2023-11-14T22:13:30.026Z",
+        "author": "did:test:author",
+        "timestamp": "2023-11-14T22:13:30.025Z",
+        "task": {
+          "id": "ns://t/1",
+          "baseExpression": "ns://t/1",
+          "done": true,
+          "title": "first \"quoted\"\nline \\ é",
+          "rank": 1,
+          "kind": "ns://task",
+          "tags": [
+            "ns://tags/a",
+            "literal:string:plain%20text"
+          ],
+          "createdAt": "2023-11-14T22:13:30.002Z",
+          "updatedAt": "2023-11-14T22:13:30.016Z",
+          "author": "did:test:author",
+          "timestamp": "2023-11-14T22:13:30.002Z",
+          "comments": [
+            "ns://c/1",
+            "ns://c/2"
+          ],
+          "owner": "ns://p/1"
+        }
+      }
+    ]
+  }
+}

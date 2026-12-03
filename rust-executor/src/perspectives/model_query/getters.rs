@@ -363,6 +363,14 @@ pub(super) fn evaluate_getters(
     }
 
     let source_constraint = values_or_str_filter("source", &instance_iris);
+    // A getter is plain SPARQL: the dataset applies the link rules to it.
+    let store = &store.viewing(
+        LinkGuard {
+            status: link_status,
+            include_unverified,
+        }
+        .view(),
+    );
 
     log::debug!(
         "evaluate_getters: {} getter props for {} instances (batched)",
@@ -748,7 +756,10 @@ mod decode_getter_target_tests {
         // Percent-encoded because `parse_literal_value` decodes the URL
         // encoding baked into `Literal::from_string(...).to_url()`.
         assert_eq!(
-            decode_getter_target("literal:string:hello%20world", Some("xsd://string")),
+            decode_getter_target(
+                "literal:string:hello%20world",
+                Some("http://www.w3.org/2001/XMLSchema#string")
+            ),
             Value::String("hello world".into())
         );
     }
@@ -757,7 +768,10 @@ mod decode_getter_target_tests {
     fn literal_number_wire_form_decodes_to_typed_json_when_datatype_declared() {
         // `parse_literal_value` promotes numeric wire form to a JSON
         // number, not a string.
-        let v = decode_getter_target("literal:number:42", Some("xsd://integer"));
+        let v = decode_getter_target(
+            "literal:number:42",
+            Some("http://www.w3.org/2001/XMLSchema#integer"),
+        );
         assert!(v.is_number(), "expected typed JSON number, got {v:?}");
         assert_eq!(v.as_i64(), Some(42));
     }
@@ -768,7 +782,10 @@ mod decode_getter_target_tests {
         // any target that does not carry the `literal:` prefix is a
         // URI and passes through unchanged.
         assert_eq!(
-            decode_getter_target("ad4m://Foo/instance/1", Some("xsd://string")),
+            decode_getter_target(
+                "ad4m://Foo/instance/1",
+                Some("http://www.w3.org/2001/XMLSchema#string")
+            ),
             Value::String("ad4m://Foo/instance/1".into())
         );
     }
@@ -800,51 +817,61 @@ mod verify_relation_getter_tests {
 
     #[test]
     fn verify_relation_getter_rewrites_the_sdk_conformance_getter() {
-        let filter = verified_link_exists("<Base>", "test://has_flagged", "?target", None, None);
-        assert!(!filter.is_empty());
-        assert_eq!(
-            verify_relation_getter(SDK_GETTER, "test://has_flagged", None, None),
-            guarded_sdk_getter(|s, p, o| verified_link_exists(s, p, o, None, None)),
-            "the relation's triple and the target's conformance triples"
-        );
-        assert_eq!(
-            verify_relation_getter(SDK_GETTER, "test://has_flagged", None, Some(true)),
-            SDK_GETTER,
-            "the opt-in leaves the getter as written"
-        );
-        let shared = verified_link_exists(
-            "<Base>",
-            "test://has_flagged",
-            "?target",
-            Some(&LinkStatus::Shared),
-            Some(true),
-        );
-        assert!(shared.contains("<ad4m://ontology/status> ") && shared.contains("= \"Shared\")"));
-        assert_eq!(
-            verify_relation_getter(
+        // The dataset of the read holds the verdict rule, and the status rule of a
+        // `Shared` read. The getter then stays as written.
+        for (status, include_unverified) in [
+            (None, None),
+            (None, Some(true)),
+            (Some(LinkStatus::Shared), None),
+        ] {
+            assert_eq!(
+                verify_relation_getter(
+                    SDK_GETTER,
+                    "test://has_flagged",
+                    status.as_ref(),
+                    include_unverified
+                ),
                 SDK_GETTER,
-                "test://has_flagged",
-                Some(&LinkStatus::Shared),
-                Some(true)
-            ),
-            guarded_sdk_getter(|s, p, o| verified_link_exists(
-                s,
-                p,
-                o,
-                Some(&LinkStatus::Shared),
-                Some(true)
-            )),
-            "a status still applies under the opt-in"
-        );
+                "{status:?} {include_unverified:?}"
+            );
+        }
+        for (status, include_unverified, value) in [
+            (LinkStatus::Local, None, "= \"Local\")"),
+            (LinkStatus::Shared, Some(true), "= \"Shared\")"),
+        ] {
+            let check = |s: &str, p: &str, o: &str| {
+                verified_link_exists(s, p, o, Some(&status), include_unverified)
+            };
+            let own = check("<Base>", "test://has_flagged", "?target");
+            assert!(own.contains("<ad4m://ontology/status> ") && own.contains(value));
+            assert_eq!(
+                verify_relation_getter(
+                    SDK_GETTER,
+                    "test://has_flagged",
+                    Some(&status),
+                    include_unverified
+                ),
+                guarded_sdk_getter(check),
+                "the relation's triple and the target's conformance triples"
+            );
+        }
     }
 
     #[test]
     fn verify_relation_getter_guards_only_the_first_triple_of_another_form() {
         let getter = "SELECT ?target WHERE { <Base> <test://has_flagged> ?target . \
                       OPTIONAL { ?target <test://type> <test://flagged_type> . } }";
-        let filter = verified_link_exists("<Base>", "test://has_flagged", "?target", None, None);
+        let local = Some(LinkStatus::Local);
+        let filter = verified_link_exists(
+            "<Base>",
+            "test://has_flagged",
+            "?target",
+            local.as_ref(),
+            None,
+        );
+        assert!(!filter.is_empty());
         assert_eq!(
-            verify_relation_getter(getter, "test://has_flagged", None, None),
+            verify_relation_getter(getter, "test://has_flagged", local.as_ref(), None),
             getter.replacen(
                 "<Base> <test://has_flagged> ?target",
                 &format!("<Base> <test://has_flagged> ?target{filter}"),

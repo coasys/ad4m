@@ -112,10 +112,10 @@ The `processor` link is one extra link **per pass**, not per turn — the
 join key, not a second copy of the IDs.
 
 **Type predicate.** `InterpretationRun` is flagged with `ad4m://type` →
-`ad4m://interpretation-run` (see its SDNA), **not** `rdf://type`.
-`AutoProcessor` / `ProcessingClaim` use `rdf://type`. The cursor query
+`ad4m://interpretation-run` (see its SDNA), **not** `http://www.w3.org/1999/02/22-rdf-syntax-ns#type`.
+`AutoProcessor` / `ProcessingClaim` use `http://www.w3.org/1999/02/22-rdf-syntax-ns#type`. The cursor query
 must match the run node’s actual predicate; do not “correct” it to
-`rdf://type`.
+`http://www.w3.org/1999/02/22-rdf-syntax-ns#type`.
 
 ### 3b. When it is written
 

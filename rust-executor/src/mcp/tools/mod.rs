@@ -914,7 +914,7 @@ pub(crate) mod test_support {
             "target_class": format!("attack://{class}"),
             "constructor_actions": [{
                 "action": "addLink", "source": "this",
-                "predicate": "rdf://type", "target": format!("attack://{class}"),
+                "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": format!("attack://{class}"),
             }],
             "properties": [
                 {

@@ -40,7 +40,7 @@ describe('SHACLShape', () => {
       const links = shape.toLinks();
 
       // Should have targetClass link
-      const targetClassLink = links.find(l => l.predicate === 'sh://targetClass');
+      const targetClassLink = links.find(l => l.predicate === 'http://www.w3.org/ns/shacl#targetClass');
       expect(targetClassLink).toBeDefined();
       expect(targetClassLink!.source).toBe('recipe://RecipeShape');
       expect(targetClassLink!.target).toBe('recipe://Recipe');
@@ -59,33 +59,33 @@ describe('SHACLShape', () => {
       const links = shape.toLinks();
 
       // Property shape should use named URI
-      const propLink = links.find(l => l.predicate === 'sh://property');
+      const propLink = links.find(l => l.predicate === 'http://www.w3.org/ns/shacl#property');
       expect(propLink).toBeDefined();
       expect(propLink!.target).toBe('recipe://Recipe.name'); // Named URI, not blank node
 
       // Path link
       const pathLink = links.find(l => 
-        l.source === 'recipe://Recipe.name' && l.predicate === 'sh://path'
+        l.source === 'recipe://Recipe.name' && l.predicate === 'http://www.w3.org/ns/shacl#path'
       );
       expect(pathLink).toBeDefined();
       expect(pathLink!.target).toBe('recipe://name');
 
       // Datatype link
       const datatypeLink = links.find(l =>
-        l.source === 'recipe://Recipe.name' && l.predicate === 'sh://datatype'
+        l.source === 'recipe://Recipe.name' && l.predicate === 'http://www.w3.org/ns/shacl#datatype'
       );
       expect(datatypeLink).toBeDefined();
       expect(datatypeLink!.target).toBe('xsd:string');
 
       // Cardinality links
       const minCountLink = links.find(l =>
-        l.source === 'recipe://Recipe.name' && l.predicate === 'sh://minCount'
+        l.source === 'recipe://Recipe.name' && l.predicate === 'http://www.w3.org/ns/shacl#minCount'
       );
       expect(minCountLink).toBeDefined();
       expect(minCountLink!.target).toContain('1');
 
       const maxCountLink = links.find(l =>
-        l.source === 'recipe://Recipe.name' && l.predicate === 'sh://maxCount'
+        l.source === 'recipe://Recipe.name' && l.predicate === 'http://www.w3.org/ns/shacl#maxCount'
       );
       expect(maxCountLink).toBeDefined();
       expect(maxCountLink!.target).toContain('1');
@@ -167,11 +167,11 @@ describe('SHACLShape', () => {
       const shapeUri = 'recipe://RecipeShape';
       const prop = 'recipe://Recipe.name';
       const links = [
-        { source: shapeUri, predicate: 'sh://targetClass', target: 'recipe://Recipe' },
-        { source: shapeUri, predicate: 'sh://property', target: prop },
-        { source: prop, predicate: 'sh://path', target: 'recipe://name' },
-        { source: prop, predicate: 'sh://minCount', target: 'literal:number:1' },
-        { source: prop, predicate: 'sh://maxCount', target: 'literal:number:1' },
+        { source: shapeUri, predicate: 'http://www.w3.org/ns/shacl#targetClass', target: 'recipe://Recipe' },
+        { source: shapeUri, predicate: 'http://www.w3.org/ns/shacl#property', target: prop },
+        { source: prop, predicate: 'http://www.w3.org/ns/shacl#path', target: 'recipe://name' },
+        { source: prop, predicate: 'http://www.w3.org/ns/shacl#minCount', target: 'literal:number:1' },
+        { source: prop, predicate: 'http://www.w3.org/ns/shacl#maxCount', target: 'literal:number:1' },
         { source: prop, predicate: 'ad4m://writable', target: 'literal:boolean:true' },
         { source: prop, predicate: 'ad4m://local', target: 'literal:boolean:true' },
       ];
@@ -274,10 +274,10 @@ describe('SHACLShape', () => {
     it('preserves constructor and destructor actions', () => {
       const original = new SHACLShape('test://Model');
       original.constructor_actions = [
-        { action: 'addLink', source: 'this', predicate: 'rdf://type', target: 'test://Model' }
+        { action: 'addLink', source: 'this', predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', target: 'test://Model' }
       ];
       original.destructor_actions = [
-        { action: 'removeLink', source: 'this', predicate: 'rdf://type', target: 'test://Model' }
+        { action: 'removeLink', source: 'this', predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', target: 'test://Model' }
       ];
 
       const links = original.toLinks();
@@ -296,7 +296,8 @@ describe('SHACLShape', () => {
   describe('toTurtle()', () => {
     const SH = 'http://www.w3.org/ns/shacl#';
     const RDF = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#';
-    const iri = (v: string) => (v === `${RDF}type` ? 'rdf://type' : v.replace(SH, 'sh://'));
+    // Turtle and the store now use the same W3C IRIs, so a term needs no mapping.
+    const iri = (v: string) => v;
 
     /**
      * The parsed Turtle as "subject predicate value" lines: property blank
@@ -322,19 +323,19 @@ describe('SHACLShape', () => {
     const linkTriples = (shape: SHACLShape) => {
       const links = shape.toLinks();
       const names = links
-        .filter(l => l.source === shape.nodeShapeUri && l.predicate === 'sh://property')
-        .map((l, i) => `${l.target} sh://name ${shape.properties[i].name}`);
+        .filter(l => l.source === shape.nodeShapeUri && l.predicate === 'http://www.w3.org/ns/shacl#property')
+        .map((l, i) => `${l.target} http://www.w3.org/ns/shacl#name ${shape.properties[i].name}`);
       return [...names, ...links.flatMap(({ source, predicate, target }) => {
         const string = target.startsWith('literal:string:') ? target.slice('literal:string:'.length) : undefined;
-        if (predicate === 'sh://in') {
+        if (predicate === 'http://www.w3.org/ns/shacl#in') {
           const values = JSON.parse(string!).map((v: any) =>
             v !== null && typeof v === 'object' && 'value' in v ? v.value : v);
-          return [`${source} sh://in ${JSON.stringify(values)}`, `${source} ad4m://in ${string}`];
+          return [`${source} http://www.w3.org/ns/shacl#in ${JSON.stringify(values)}`, `${source} ad4m://in ${string}`];
         }
         const value = string === undefined
           ? target.startsWith('literal:') ? target.slice('literal:'.length).replace(/\^\^.*$/, '') : target
           // Only sh:hasValue is URL-encoded in its link, as the executor stores it.
-          : predicate === 'sh://hasValue' ? decodeURIComponent(string) : string;
+          : predicate === 'http://www.w3.org/ns/shacl#hasValue' ? decodeURIComponent(string) : string;
         return [`${source} ${predicate} ${value}`];
       })];
     };
@@ -344,7 +345,7 @@ describe('SHACLShape', () => {
       // a CollectionShape and a URL-encoded sh:hasValue.
       const shape = SHACLShape.fromJSON(golden.shape);
       shape.addProperty({ name: 'note', path: 'zoo://note', interpretationHint: 'say "hi"\\ \n\ttab' });
-      const propertyUris = shape.toLinks().filter(l => l.predicate === 'sh://property').map(l => l.target);
+      const propertyUris = shape.toLinks().filter(l => l.predicate === 'http://www.w3.org/ns/shacl#property').map(l => l.target);
 
       expect(turtleTriples(shape.toTurtle(), propertyUris).sort()).toEqual(linkTriples(shape).sort());
     });
@@ -398,7 +399,7 @@ describe('SHACLShape', () => {
       const shape = new SHACLShape('https://example.com/vocab#Recipe');
       const links = shape.toLinks();
       
-      const targetClassLink = links.find(l => l.predicate === 'sh://targetClass');
+      const targetClassLink = links.find(l => l.predicate === 'http://www.w3.org/ns/shacl#targetClass');
       expect(targetClassLink!.source).toBe('https://example.com/vocab#RecipeShape');
     });
 
@@ -410,7 +411,7 @@ describe('SHACLShape', () => {
       });
       const links = shape.toLinks();
       
-      const propLink = links.find(l => l.predicate === 'sh://property');
+      const propLink = links.find(l => l.predicate === 'http://www.w3.org/ns/shacl#property');
       expect(propLink).toBeDefined();
       // Should use blank node format when no name provided
       expect(propLink!.target).toMatch(/_:propShape\d+|test:\/\/Model\./);
@@ -532,10 +533,10 @@ describe('SHACLShape', () => {
     it('preserves constructor and destructor actions', () => {
       const original = new SHACLShape('test://Model');
       original.constructor_actions = [
-        { action: 'addLink', source: 'this', predicate: 'rdf://type', target: 'test://Model' }
+        { action: 'addLink', source: 'this', predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', target: 'test://Model' }
       ];
       original.destructor_actions = [
-        { action: 'removeLink', source: 'this', predicate: 'rdf://type', target: 'test://Model' }
+        { action: 'removeLink', source: 'this', predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', target: 'test://Model' }
       ];
 
       const json = original.toJSON();
@@ -606,7 +607,7 @@ describe('SHACLShape', () => {
       const links = original.toLinks();
 
       // Verify sh:in link was created
-      const inLink = links.find(l => l.predicate === 'sh://in');
+      const inLink = links.find(l => l.predicate === 'http://www.w3.org/ns/shacl#in');
       expect(inLink).toBeDefined();
       expect(inLink!.target).toContain('literal:string:');
 
@@ -647,7 +648,7 @@ describe('SHACLShape', () => {
       });
 
       const links = original.toLinks();
-      const inLink = links.find(l => l.predicate === 'sh://in');
+      const inLink = links.find(l => l.predicate === 'http://www.w3.org/ns/shacl#in');
       expect(inLink).toBeDefined();
       expect(inLink!.target).toBe('literal:string:[]');
 
@@ -836,7 +837,7 @@ describe('SHACLShape', () => {
       shape.addProperty({
         name: 'image',
         path: 'image://data',
-        datatype: 'xsd://string',
+        datatype: 'http://www.w3.org/2001/XMLSchema#string',
         resolveLanguage: 'literal',
         transform: concat(literal('data:image/png;base64,'), focus()),
       });
@@ -871,7 +872,7 @@ describe('SHACLShape', () => {
       shape.addProperty({
         name: 'image',
         path: 'ns://image',
-        datatype: 'xsd://string',
+        datatype: 'http://www.w3.org/2001/XMLSchema#string',
         // Legacy JS-function form, still found in pre-migration model classes.
         // Cast through `any` because the public type only permits NodeExpression.
         transform: ((data: any) => `data:image/png;base64,${data}`) as any,

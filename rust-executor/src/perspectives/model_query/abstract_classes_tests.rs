@@ -11,14 +11,15 @@ use crate::perspectives::model_query::{execute_union_query_with_views, ModelQuer
 use crate::perspectives::shacl_parser::{
     parse_shacl_to_links, ABSTRACT_PREDICATE, ALIAS_PREDICATE,
 };
+use crate::perspectives::sparql_store::datasets::View;
 use crate::perspectives::subject_classes_of::{
-    all_subject_class_names, concrete_subject_classes, subject_classes_of,
+    all_subject_class_names, concrete_subject_classes, subject_classes_of_with_pending,
 };
 use crate::types::{Link, LinkExpression, LinkStatus};
 
 /// The abstract class: anything with `text`. Its path is never compared.
 const TEXT_CONTENT: &str = r#"{"target_class":"app://TextContent","abstract":true,"properties":[
-  {"path":"app://text","name":"text","datatype":"xsd://string","min_count":1,"max_count":1}]}"#;
+  {"path":"app://text","name":"text","datatype":"http://www.w3.org/2001/XMLSchema#string","min_count":1,"max_count":1}]}"#;
 
 /// A second abstract class with `text`: abstract classes never conform to
 /// one another.
@@ -185,14 +186,14 @@ fn the_index_ignores_markers_and_aliases_that_do_not_count() {
     );
     let prop = one(
         &format!(
-            r#"SELECT ?prop WHERE {{ <{shape}> <sh://property> ?prop FILTER(STRENDS(STR(?prop), ".text")) }}"#
+            r#"SELECT ?prop WHERE {{ <{shape}> <http://www.w3.org/ns/shacl#property> ?prop FILTER(STRENDS(STR(?prop), ".text")) }}"#
         ),
         "prop",
     );
     // A real alias value, as the SHACL writer stores one (Message.body's).
     let alias = one(
         &format!(
-            r#"SELECT ?alias WHERE {{ <flux://Message> <ad4m://shape> ?s . ?s <sh://property> ?p . ?p <{ALIAS_PREDICATE}> ?alias FILTER(STRENDS(STR(?p), ".body")) }}"#
+            r#"SELECT ?alias WHERE {{ <flux://Message> <ad4m://shape> ?s . ?s <http://www.w3.org/ns/shacl#property> ?p . ?p <{ALIAS_PREDICATE}> ?alias FILTER(STRENDS(STR(?p), ".body")) }}"#
         ),
         "alias",
     );
@@ -262,7 +263,11 @@ fn the_classifier_ignores_triples_that_do_not_count() {
     };
     forged(&post_shape, ABSTRACT_PREDICATE, "literal://string:true");
     forged("app://Post", "ad4m://shape", &readable_shape);
-    forged("app://Ghost", "rdf://type", "ad4m://SubjectClass");
+    forged(
+        "app://Ghost",
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+        "ad4m://SubjectClass",
+    );
     forged("app://r2", "app://kind", "app://post");
 
     let names = concrete_subject_classes(&EvalStop::none(), &store).unwrap();
@@ -283,22 +288,24 @@ fn the_classifier_ignores_triples_that_do_not_count() {
             .contains(&"app://Post".to_string()),
         "Post is still a concrete class TextContent reads"
     );
-    let classes = subject_classes_of(
+    let classes = subject_classes_of_with_pending(
         &EvalStop::none(),
         &store,
         &StoreResolver(&store),
         &["app://r2".to_string()],
+        &[],
     )
     .unwrap();
     assert!(!classes.contains_key("app://r2"), "{classes:?}");
 
     // The same links, counting, do all of it.
     add(&store, &[("app://r2", "app://kind", "app://post")]);
-    let classes = subject_classes_of(
+    let classes = subject_classes_of_with_pending(
         &EvalStop::none(),
         &store,
         &StoreResolver(&store),
         &["app://r2".to_string()],
+        &[],
     )
     .unwrap();
     assert_eq!(classes["app://r2"], vec!["Post".to_string()]);
@@ -345,12 +352,13 @@ fn an_abstract_shape_without_names_reads_no_class() {
     .unwrap();
     let property_nodes: Vec<String> = links
         .iter()
-        .filter(|l| l.predicate.as_deref() == Some("sh://property"))
+        .filter(|l| l.predicate.as_deref() == Some("http://www.w3.org/ns/shacl#property"))
         .map(|l| l.target.clone())
         .collect();
     assert!(!property_nodes.is_empty());
     for link in links {
-        let property_link = link.predicate.as_deref() == Some("sh://property")
+        let property_link = link.predicate.as_deref()
+            == Some("http://www.w3.org/ns/shacl#property")
             || property_nodes.contains(&link.source);
         if !property_link {
             store.add_link(&link_expression(link)).unwrap();
@@ -406,9 +414,21 @@ fn a_class_with_two_properties_answering_to_one_name_is_left_out() {
     add(
         &store,
         &[
-            ("app://PostShape", "sh://property", "app://Post.body"),
-            ("app://Post.body", "sh://path", "app://body"),
-            ("app://Post.body", "rdf://type", "sh://PropertyShape"),
+            (
+                "app://PostShape",
+                "http://www.w3.org/ns/shacl#property",
+                "app://Post.body",
+            ),
+            (
+                "app://Post.body",
+                "http://www.w3.org/ns/shacl#path",
+                "app://body",
+            ),
+            (
+                "app://Post.body",
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "http://www.w3.org/ns/shacl#PropertyShape",
+            ),
             ("app://Post.body", ALIAS_PREDICATE, &alias),
         ],
     );
@@ -431,11 +451,12 @@ fn an_abstract_class_is_never_a_records_class() {
             ("app://r2", "app://kind", "app://post"),
         ],
     );
-    let classes = subject_classes_of(
+    let classes = subject_classes_of_with_pending(
         &crate::perspectives::sparql_store::EvalStop::none(),
         &store,
         &StoreResolver(&store),
         &["app://r1".to_string(), "app://r2".to_string()],
+        &[],
     )
     .unwrap();
     assert!(!classes.contains_key("app://r1"), "{classes:?}");
@@ -568,14 +589,13 @@ fn an_alias_that_clashes_is_refused_at_registration() {
     .expect("no clash");
 }
 
-/// Two signers asserting one definition triple must not multiply its rows:
-/// every guarded triple `AbstractIndex::load` and `load_shape` join yields
-/// one row per binding, however many counting reifiers assert it. Installing
-/// the classes twice writes a second reifier (a second signer) over every
-/// definition triple; before `join_once`, each row of the definition reads
-/// duplicated by its reifier count.
+/// Two signers asserting one definition triple must not multiply its rows. The
+/// definition reads of `AbstractIndex::load` and `load_shape` run on the
+/// admitted dataset, which holds each triple once, however many counting
+/// reifiers assert it. Installing the classes twice writes a second reifier (a
+/// second signer) over every definition triple.
 #[test]
-fn guarded_definition_queries_return_one_row_per_triple() {
+fn definition_queries_return_one_row_per_triple() {
     use serde_json::Value;
 
     let store = SparqlStore::new(None).unwrap();
@@ -584,18 +604,18 @@ fn guarded_definition_queries_return_one_row_per_triple() {
     install_class(&store, "TextContent", TEXT_CONTENT);
     install_class(&store, "Message", MESSAGE);
 
-    let guard = crate::perspectives::model_query::sparql_builder::LinkGuard::default();
+    let admitted = store.viewing(View::Admitted);
     let marked: Vec<Value> = serde_json::from_str(
-        &store
-            .query(&EvalStop::none(), &AbstractIndex::marked_query(&guard))
+        &admitted
+            .query(&EvalStop::none(), &AbstractIndex::marked_query())
             .unwrap(),
     )
     .unwrap();
     assert_eq!(marked.len(), 1, "{marked:?}");
 
     let aliased: Vec<Value> = serde_json::from_str(
-        &store
-            .query(&EvalStop::none(), &AbstractIndex::aliased_query(&guard))
+        &admitted
+            .query(&EvalStop::none(), &AbstractIndex::aliased_query())
             .unwrap(),
     )
     .unwrap();
@@ -603,8 +623,7 @@ fn guarded_definition_queries_return_one_row_per_triple() {
 
     // `load_shape`'s property read is bound by the shape URI on record.
     let shape_uri = load_shape_from_store(&store, "Message").unwrap().shape_uri;
-    let props =
-        crate::perspectives::model_query::shape::property_rows(&store, &shape_uri, &guard).unwrap();
+    let props = crate::perspectives::model_query::shape::property_rows(&store, &shape_uri).unwrap();
     assert_eq!(
         props.len(),
         3,
@@ -621,14 +640,12 @@ fn guarded_definition_queries_return_one_row_per_triple() {
 #[test]
 fn a_field_two_signers_disagree_on_reads_the_same_whatever_the_insert_order() {
     use crate::perspectives::model_query::shape::property_rows;
-    use crate::perspectives::model_query::sparql_builder::LinkGuard;
     use serde_json::Value;
 
     const OWN: &str = "literal:1^^xsd:integer";
-    let guard = LinkGuard::default();
     let body_row = |store: &SparqlStore| -> Value {
         let shape_uri = load_shape_from_store(store, "Message").unwrap().shape_uri;
-        let rows = property_rows(store, &shape_uri, &guard).unwrap();
+        let rows = property_rows(store, &shape_uri).unwrap();
         let body: Vec<Value> = rows
             .into_iter()
             .filter(|row| row["path"] == "flux://body")
@@ -649,7 +666,7 @@ fn a_field_two_signers_disagree_on_reads_the_same_whatever_the_insert_order() {
         let expected = OWN.min(conflicting);
         let other = Link {
             source: body_prop.clone(),
-            predicate: Some("sh://maxCount".into()),
+            predicate: Some("http://www.w3.org/ns/shacl#maxCount".into()),
             target: conflicting.into(),
         };
 

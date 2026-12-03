@@ -505,9 +505,9 @@ async fn proof_valid_unverified_links_do_not_reorder_a_page() {
 /// executor adding the verdict to the relation's own triple, a forged link
 /// makes a genuine, conforming comment a target of the typed relation.
 ///
-/// A hand-written getter is the model author's SPARQL, run as written: it
-/// reads unverified links unless it joins `proofValid` itself, as the docs
-/// show. Both directions are pinned here.
+/// A hand-written getter is the model author's SPARQL. The executor does not
+/// rewrite it, and it runs on the dataset of the read: it sees unverified links
+/// only under `includeUnverified`.
 #[tokio::test]
 async fn proof_valid_applies_to_getter_backed_relations() {
     let store = SparqlStore::new(None).unwrap();
@@ -598,29 +598,18 @@ async fn proof_valid_applies_to_getter_backed_relations() {
         "the opt-in returns the unverified target"
     );
 
-    // Hand-written: does not open with the relation's own triple, so it runs
-    // as written.
-    let hand_written = |extra: &str| {
-        shape(&format!(
-            "SELECT ?target WHERE {{ ?target <ad4m://type> <pv://Comment> . <Base> <pv://comment> ?target . {extra}}}"
-        ))
-    };
-    assert_eq!(
-        comments(hand_written(""), None).await,
-        vec!["pv://c/forged", "pv://c/real"],
-        "the executor does not rewrite a hand-written getter"
+    // Hand-written: does not open with the relation's own triple.
+    let hand_written = shape(
+        "SELECT ?target WHERE { ?target <ad4m://type> <pv://Comment> . <Base> <pv://comment> ?target . }",
     );
     assert_eq!(
-        comments(
-            hand_written(
-                "?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <Base> <pv://comment> ?target )>> ; \
-                 <ad4m://ontology/proofValid> \"true\" . "
-            ),
-            None
-        )
-        .await,
+        comments(hand_written.clone(), None).await,
         vec!["pv://c/real"],
-        "a hand-written getter that joins `proofValid` skips the unverified link"
+        "a hand-written getter reads the admitted links"
+    );
+    assert_eq!(
+        comments(hand_written, Some(true)).await,
+        vec!["pv://c/forged", "pv://c/real"]
     );
 }
 

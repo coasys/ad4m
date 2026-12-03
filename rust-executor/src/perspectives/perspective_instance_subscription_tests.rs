@@ -251,7 +251,8 @@ async fn a_rerun_update_reaches_only_its_subscriber() {
                 predicate: Some("ns://audience-title".into()),
                 target: "literal://string:hello".into(),
             },
-            LinkStatus::Local,
+            // Shared: both owners see it, so both subscriptions change.
+            LinkStatus::Shared,
             None,
             &ctx,
         )
