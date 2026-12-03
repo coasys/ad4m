@@ -67,7 +67,7 @@ trend page. The full contract is the header of `scripts/perf/perf.mjs`.
   - `link-scale`: two files.
     - The link server's bench (`link-server/bench/large-room.ts`, `LINKS` 30000) writes
       `$PERF_RESULTS_DIR/link-server-bench.json`: `link_scale.bench.{render,sync}.{total_ms,
-      total_bytes,max_page_ms,max_page_bytes}`, params `{links, encoding, page}` (`page`: links per render page or diffs per sync page).
+      total_bytes,max_page_ms,max_page_bytes}`, params `{links, encoding, page_bytes, page_items}` (the server's page limits, `PAGE_BYTES` and `MAX_PAGE_ITEMS` in `link-server/src/routes.ts`).
     - `tests/js/tests/link-scale.test.ts` writes `$PERF_RESULTS_DIR/link-scale.json`, per
       network profile and room size (params `{links, profile}`): `link_scale.publish.accepted_ms`,
       `.join.{key_ms,first_query_ms,all_links_ms}`, `.join.small_call_latency_ms.{p50,p95}`

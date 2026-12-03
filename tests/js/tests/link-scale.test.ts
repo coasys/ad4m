@@ -13,7 +13,9 @@
  *   2 join      Bob joins. Time to Bob holding the room key, to his first query that finds a
  *               link, and to his holding all N; meanwhile Bob makes a small language call again
  *               and again (`otherAgents`), and its end-to-end time is `small_call_latency_ms`
- *               (calls started before Bob holds all N; left out when there is none).
+ *               (calls started before a count that still found links missing; left out when
+ *               there is none). A call that fails or does not answer in time after Bob holds
+ *               all N fails the case.
  *   3 commits   20 one-link commits, Alice and Bob in turn: time until the other side sees each.
  *   4 catch-up  Bob stops; Alice commits N/4 links and the server holds them; Bob starts again.
  *               Time from his executor ready to his holding every link.
@@ -160,6 +162,8 @@ interface CommitAttempt {
 class CommitLog {
   readonly attempts: CommitAttempt[] = [];
   private byReqId = new Map<string, CommitAttempt>();
+  private sentinels = 0;
+  private sentinel: { url: string; reqId: string | null; logged: boolean } | null = null;
 
   constructor(server: ChildProcess) {
     eachLine(server, (line) => {
@@ -171,6 +175,9 @@ class CommitLog {
         return;
       }
       if (!entry.reqId) return;
+      const s = this.sentinel;
+      if (s && entry.msg === "incoming request" && entry.req?.url === s.url) s.reqId = entry.reqId;
+      else if (s && entry.msg === "request completed" && entry.reqId === s.reqId) s.logged = true;
       const room = entry.req?.method === "POST" ? /^\/rooms\/([^/]+)\/commit/.exec(entry.req.url ?? "")?.[1] : undefined;
       if (entry.msg === "incoming request" && room) {
         const attempt = { at: now(), room, status: null };
@@ -181,6 +188,18 @@ class CommitLog {
         if (attempt) attempt.status = entry.res.statusCode;
       }
     });
+  }
+
+  /**
+   * Resolves once the server has logged its answer to a request sent now. Its stdout keeps
+   * order, so every answer it logged before (a commit's status) has been read too.
+   */
+  async readUpToNow(serverUrl: string): Promise<void> {
+    const s = { url: `/health?sentinel=${++this.sentinels}`, reqId: null, logged: false };
+    this.sentinel = s;
+    const res = await fetch(serverUrl + s.url);
+    expect(res.status, "the link server answers the sentinel request").to.equal(200);
+    await pollUntil(() => s.logged, { timeoutMs: 30_000, intervalMs: 20, label: "the link server logs the sentinel request" });
   }
 
   /** The commits to `room` made at or after `t`. */
@@ -226,6 +245,11 @@ async function startNode(name: string): Promise<Node> {
     EXECUTOR_ENV,
   );
   started.executor = executor;
+  if (!running.has(started)) {
+    // The cleanup ran while the executor started, so it had no executor to stop.
+    await gracefulShutdown(executor, `link-scale ${name}`, 60_000);
+    throw new Error(`link-scale ${name}: stopped during its start`);
+  }
   const lines = new LineWatch();
   lines.follow(executor);
   const admin = new Ad4mClient(baseUrl(port), ADMIN_CREDENTIAL);
@@ -378,60 +402,69 @@ describe("Link scale: the server link language over a growing room", function ()
         const neighbourhood = bobRoom.getNeighbourhoodProxy();
         let firstSeen = NaN;
         let allSeen = NaN;
+        /** When the last count that found fewer than n links was asked: Bob was still missing links then. */
+        let lastShortAt = NaN;
         const smallCalls: { start: number; ms: number }[] = [];
         let stopCalls = false;
         let lastCallError = "none";
-        let bound: NodeJS.Timeout | undefined;
         // A small language call, again and again, until Bob holds every link: its time is the
         // whole call (RPC, the language's queue behind the render, GET /peers). Each is a GET
         // /peers on Bob's token, so they start SMALL_CALL_SPACING_MS apart: back to back they use
-        // up the server's per-token limit and Bob's own key fetch gets a 429. Awaited, with a time
-        // bound, once Bob holds every link: the call still in flight then started during the render
-        // and is the one most likely to wait behind it.
+        // up the server's per-token limit and Bob's own key fetch gets a 429. Each call has a time
+        // bound from its start. Once Bob holds every link the call still in flight is awaited: it
+        // started during the render and is the one most likely to wait behind it.
         const calls = (async () => {
           while (!stopCalls) {
             const t0 = now();
+            let bound: NodeJS.Timeout | undefined;
             try {
-              await neighbourhood.otherAgents();
+              await Promise.race([
+                neighbourhood.otherAgents(),
+                new Promise<never>((_, reject) => {
+                  bound = setTimeout(() => reject(new Error(`a small call did not answer in ${timeoutMs} ms`)), timeoutMs);
+                }),
+              ]);
               smallCalls.push({ start: t0, ms: now() - t0 });
             } catch (err) {
-              // The link language is not installed yet.
+              // Once Bob holds every link the language is installed: a failed call fails the case.
+              if (!Number.isNaN(allSeen)) throw err;
+              // Before, the link language may not be installed yet.
               lastCallError = String(err);
+            } finally {
+              clearTimeout(bound);
             }
             await sleep(Math.max(0, SMALL_CALL_SPACING_MS - (now() - t0)));
           }
         })();
+        // The case can fail before it awaits the calls; their failure then is not a second one.
+        calls.catch(() => {});
         try {
           await pollUntil(async () => {
+            const askedAt = now();
             const seen = await count(bobRoom);
             if (seen > 0 && Number.isNaN(firstSeen)) firstSeen = now();
+            if (seen < n) lastShortAt = askedAt;
             return seen === n;
           }, { timeoutMs, intervalMs: 100, label: `Bob holds all ${n} links` });
           allSeen = now();
           // A small room can be whole before the language answers its first call.
-          await pollUntil(() => smallCalls.length > 0, { timeoutMs, intervalMs: 100, label: "Bob's language answers a small call" }).catch((err) => {
-            throw new Error(`${err.message}; last error: ${lastCallError}`);
-          });
-          stopCalls = true;
           await Promise.race([
             calls,
-            new Promise<never>((_, reject) => {
-              bound = setTimeout(
-                () => reject(new Error(`the small call in flight when Bob held every link did not answer in ${timeoutMs} ms`)),
-                timeoutMs,
-              );
+            pollUntil(() => smallCalls.length > 0, { timeoutMs, intervalMs: 100, label: "Bob's language answers a small call" }).catch((err) => {
+              throw new Error(`${err.message}; last error: ${lastCallError}`);
             }),
           ]);
+          stopCalls = true;
+          await calls;
         } finally {
           stopCalls = true;
-          clearTimeout(bound);
         }
         expect(key.at, "Bob holds the room key").to.not.equal(null);
         put("join.key_ms", key.at! - joinStart, "ms");
         put("join.first_query_ms", firstSeen - joinStart, "ms");
         put("join.all_links_ms", allSeen - joinStart, "ms");
-        // Only a call started before Bob held every link ran during the render.
-        const duringRender = smallCalls.filter((c) => c.start < allSeen).map((c) => c.ms);
+        // Only a call started before a count that found links missing certainly ran during the render.
+        const duringRender = smallCalls.filter((c) => c.start < lastShortAt).map((c) => c.ms);
         if (duringRender.length > 0) putCalls("join.small_call_latency_ms", duringRender);
 
         // 3. Small commits, Alice and Bob in turn, each seen by the other.
@@ -504,9 +537,11 @@ describe("Link scale: the server link language over a growing room", function ()
           return held === size || refusals().length > RAMP_MAX_ATTEMPTS;
         }, { timeoutMs: signalTimeout(size, profile), intervalMs: 100, label: `Bob holds the ${size}-link diff` }).then(() => null, (err: Error) => err.message);
         // Removing the room ends the language's retries of it. The verdict reads the attempts
-        // after it, so it counts a retry that started during the removal.
+        // after it and after the server's log of a later request, so it counts a retry that
+        // started during the removal and every answer the server logged.
         await alice.user.perspective.remove(room.perspective.uuid);
         await bob.user.perspective.remove(bobRoom.uuid);
+        await commits.readUpToNow(server!.url);
         const made = attempts();
         const refused = refusals().length;
         const statuses = made.map((a) => a.status ?? "no answer").join(", ") || "none";
