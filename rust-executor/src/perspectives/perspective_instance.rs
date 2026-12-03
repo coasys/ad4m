@@ -1773,12 +1773,19 @@ impl PerspectiveInstance {
             diff.removals.len(),
         );
 
-        let commit_result = if queued {
-            Err(anyhow!("Other pending diffs already in queue"))
+        // A diff queued by choice, not after a failure: logged at debug.
+        let mut queue_reason = if queued {
+            Some("older diffs are queued")
         } else if crate::db::split_off_commit_batch(diff, MAX_COMMIT_BYTES)?.is_some() {
             // Only the queue splits a diff into commits of at most
             // `MAX_COMMIT_BYTES` (a larger link alone): queue it at once.
-            Err(anyhow!("Diff above MAX_COMMIT_BYTES, the queue splits it"))
+            Some("the diff is above MAX_COMMIT_BYTES, the queue splits it")
+        } else {
+            None
+        };
+
+        let commit_result = if queue_reason.is_some() {
+            Ok(None)
         } else {
             // No pending diffs, let's try
             // Clone link_language without holding the lock
@@ -1819,15 +1826,20 @@ impl PerspectiveInstance {
                 if immediate {
                     link_language.commit(diff.clone()).await
                 } else {
-                    Err(anyhow!("Debouncing commit burst"))
+                    queue_reason = Some("a commit burst is debounced");
+                    Ok(None)
                 }
             } else {
                 Err(anyhow!("LinkLanguage not available"))
             }
         };
 
-        let ok = match commit_result {
-            Ok(Some(rev)) => {
+        let ok = match (queue_reason, commit_result) {
+            (Some(reason), _) => {
+                log::debug!("commit({}): queued, {}", handle.uuid, reason);
+                false
+            }
+            (None, Ok(Some(rev))) => {
                 if rev.trim().is_empty() {
                     log::warn!("LinkLanguage.commit returned an empty revision string; treating as success");
                     true
@@ -1836,8 +1848,8 @@ impl PerspectiveInstance {
                     true
                 }
             }
-            Ok(None) => true,
-            Err(e) => {
+            (None, Ok(None)) => true,
+            (None, Err(e)) => {
                 log::warn!(
                     "Error trying to commit diff: {:?}\nStoring in pending diffs for later",
                     e
