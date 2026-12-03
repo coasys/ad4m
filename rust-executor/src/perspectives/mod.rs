@@ -702,6 +702,9 @@ pub async fn apply_perspective_diff_from_link_language(
     let perspective = perspective_by_link_language(language_address.clone())
         .await
         .ok_or_else(|| {
+            // Logged here as well: a language that ignores the promise
+            // (the no-op `catch` in `language_runtime.rs`) would drop it.
+            log::warn!("No perspective found for link language {language_address}");
             anyhow::anyhow!("No perspective found for link language {language_address}")
         })?;
     perspective
