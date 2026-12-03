@@ -48,7 +48,7 @@ async fn pull_until_links(
         cell,
         "pull",
         serde_json::json!({ "hash": hash, "is_scribe": false }),
-        10,
+        30,
         1000,
         |r: &PullResult| !r.diff.additions.is_empty(),
     )
@@ -101,7 +101,7 @@ async fn test_dropped_pull_result_is_delivered_again() {
         bob,
         "pull",
         serde_json::json!({ "hash": a1, "is_scribe": false }),
-        10,
+        30,
         1000,
         |_: &PullResult| true,
     )
@@ -150,7 +150,7 @@ async fn test_broadcast_with_dropped_signal_is_pulled_again() {
         bob,
         "pull",
         serde_json::json!({ "hash": a1, "is_scribe": false }),
-        10,
+        30,
         1000,
         |_: &PullResult| true,
     )

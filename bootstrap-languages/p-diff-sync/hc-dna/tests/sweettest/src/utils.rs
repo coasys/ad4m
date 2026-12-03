@@ -224,6 +224,54 @@ pub async fn pull(
     call_zome(conductor, cell, "pull", PullArgs { hash, is_scribe }).await
 }
 
+/// What the `pull` extern returns.
+#[derive(serde::Deserialize, Debug, Clone)]
+pub struct PullOutput {
+    pub diff: PerspectiveDiff,
+    pub current_revision: Option<ActionHash>,
+    pub base_revision: Option<ActionHash>,
+}
+
+#[derive(Serialize, Debug, Clone)]
+struct ConfirmRevisionInput {
+    base: Option<ActionHash>,
+    revision: ActionHash,
+}
+
+#[derive(Serialize, Debug, Clone)]
+struct PullArgs {
+    hash: ActionHash,
+    is_scribe: bool,
+}
+
+/// Confirms a pull, as the language does once the executor stored its links.
+pub async fn confirm_pull(conductor: &SweetConductor, cell: &SweetCell, out: &PullOutput) {
+    if let Some(revision) = out.current_revision.clone() {
+        if out.base_revision.as_ref() != Some(&revision) {
+            let _: bool = call_zome(
+                conductor,
+                cell,
+                "confirm_revision",
+                ConfirmRevisionInput {
+                    base: out.base_revision.clone(),
+                    revision,
+                },
+            )
+            .await;
+        }
+    }
+}
+
+fn as_pull_result(out: &PullOutput) -> PullResult {
+    PullResult {
+        diff: out.diff.clone(),
+        current_revision: out
+            .current_revision
+            .as_ref()
+            .map(|h| serde_json::from_value(serde_json::to_value(h).unwrap()).unwrap()),
+    }
+}
+
 /// Pull `hash` and confirm it, as the language does once the executor has stored
 /// the links. Pull alone does not move `current_revision`.
 pub async fn pull_and_confirm(
@@ -232,23 +280,18 @@ pub async fn pull_and_confirm(
     hash: &ActionHash,
     is_scribe: bool,
 ) -> Result<PullResult, ConductorApiError> {
-    let out: serde_json::Value = call_zome_fallible(
+    let out: PullOutput = call_zome_fallible(
         conductor,
         cell,
         "pull",
-        serde_json::json!({ "hash": hash, "is_scribe": is_scribe }),
+        PullArgs {
+            hash: hash.clone(),
+            is_scribe,
+        },
     )
     .await?;
-    if !out["current_revision"].is_null() && out["current_revision"] != out["base_revision"] {
-        let _: bool = call_zome_fallible(
-            conductor,
-            cell,
-            "confirm_revision",
-            serde_json::json!({ "base": out["base_revision"], "revision": out["current_revision"] }),
-        )
-        .await?;
-    }
-    Ok(serde_json::from_value(out).expect("PullResult"))
+    confirm_pull(conductor, cell, &out).await;
+    Ok(as_pull_result(&out))
 }
 
 /// `retry_until_success` for `pull`: retries until `predicate` holds, then
@@ -267,31 +310,21 @@ where
     let hash: ActionHash = serde_json::from_value(payload["hash"].clone()).expect("hash");
     let is_scribe = payload["is_scribe"].as_bool().unwrap_or(false);
     for attempt in 1..=max_retries {
-        let out: Result<serde_json::Value, _> = call_zome_fallible(
+        let out: Result<PullOutput, _> = call_zome_fallible(
             conductor,
             cell,
             "pull",
-            serde_json::json!({ "hash": hash, "is_scribe": is_scribe }),
+            PullArgs {
+                hash: hash.clone(),
+                is_scribe,
+            },
         )
         .await;
         match out {
             Ok(out) => {
-                let res: PullResult = serde_json::from_value(out.clone()).expect("PullResult");
+                let res = as_pull_result(&out);
                 if predicate(&res) {
-                    if !out["current_revision"].is_null()
-                        && out["current_revision"] != out["base_revision"]
-                    {
-                        let _: bool = call_zome(
-                            conductor,
-                            cell,
-                            "confirm_revision",
-                            serde_json::json!({
-                                "base": out["base_revision"],
-                                "revision": out["current_revision"],
-                            }),
-                        )
-                        .await;
-                    }
+                    confirm_pull(conductor, cell, &out).await;
                     return Ok(res);
                 }
                 println!("Attempt {attempt}/{max_retries}: predicate not satisfied, retrying...");
