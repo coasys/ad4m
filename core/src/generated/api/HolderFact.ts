@@ -15,6 +15,10 @@ keyId: string, holdsMaster: boolean,
  */
 masterIndex?: number, 
 /**
+ * The counter of this device's facts, as the caller passed it.
+ */
+n: number, 
+/**
  * The device key's signature, base58btc (`z…`).
  */
 sig: string, };

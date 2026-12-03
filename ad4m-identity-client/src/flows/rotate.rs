@@ -419,15 +419,12 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
         (Some(this), Some(epoch)) if this.kept.is_some() => Some((this.key_id.clone(), epoch)),
         _ => None,
     };
-    // This device's own word on what its vault keeps, signed by its device key. A caller that
-    // is not the custody service gets none: the write and the pushes go on without it.
-    let fact = match &this {
-        Some(this) => match executor.sign_holder_fact(this.kept).await {
-            Ok(fact) => fact,
-            Err(e) => return (Vec::new(), Err(e.into())),
-        },
-        None => None,
-    };
+    // This device's own word on what its vault keeps, which the write signs with its device
+    // key. A caller that is not the custody service gets none: the write and the pushes go on
+    // without it.
+    let own_word = this
+        .as_ref()
+        .map(|this| Change::HolderFact { kept: this.kept });
     let mut changes = Vec::new();
     match this {
         Some(ThisDevice {
@@ -461,7 +458,7 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
         }),
         None => {}
     }
-    changes.extend(fact.map(Change::HolderFact));
+    changes.extend(own_word);
     let mut written = record::write_as(
         executor,
         vault,

@@ -873,6 +873,7 @@ mod memory {
                 version,
                 seq,
                 attestations: [("m0".to_string(), n)].into(),
+                holder_facts: [("d1".to_string(), n)].into(),
             };
             assert_eq!(vault.record_seen("Qm").unwrap(), Seen::default());
             vault.mark_record_seen("Qm", &marks(3, 1, 2)).unwrap();

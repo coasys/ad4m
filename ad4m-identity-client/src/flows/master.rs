@@ -504,12 +504,7 @@ pub(crate) async fn hold_mark<R: ExecutorRpc>(
             });
         }
         // The device's own signed word, the one another device acts on.
-        changes.extend(
-            executor
-                .sign_holder_fact(held)
-                .await?
-                .map(Change::HolderFact),
-        );
+        changes.push(Change::HolderFact { kept: held });
         let written =
             record::write_as(executor, vault, did, reader, &changes, None, random).await?;
         if vault.custody_epoch(scid)? == fenced {
@@ -784,16 +779,13 @@ pub async fn remove_master<R: ExecutorRpc>(
         }
     };
     // The device's own word goes with the mark: no writer can make it a holder again.
-    let mut changes = vec![Change::HoldsMaster {
-        key_id: own.clone(),
-        holds: HoldsMaster::No,
-    }];
-    changes.extend(
-        executor
-            .sign_holder_fact(None)
-            .await?
-            .map(Change::HolderFact),
-    );
+    let changes = [
+        Change::HoldsMaster {
+            key_id: own.clone(),
+            holds: HoldsMaster::No,
+        },
+        Change::HolderFact { kept: None },
+    ];
     let version = record::write_if(executor, vault, did, &changes, &check, random).await?;
     // Compare-and-delete on the custody epoch read before the only-copy check: a key another
     // app sharing the vault installed since (a duplicate delivery of the same master taken, a

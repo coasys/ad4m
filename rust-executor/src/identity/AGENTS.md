@@ -661,9 +661,11 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
   as `signer` (400 `signer` otherwise), and `DevicePosition::sign_envelope` signs it in the
   wallet (`coasys:private-record`) before the put; a signed envelope (a master-signed write)
   passes unchanged.
-- **`identity.signHolderFact`** `{masterIndex?}` (custody channel, `custody::admit`) signs the
+- **`identity.signHolderFact`** `{masterIndex?, n}` (custody channel, `custody::admit`) signs the
   main agent's holder fact in the wallet (`coasys:holder-fact`): which master key this device
-  keeps, or none without the index. Only the custody service keeps that key, and the fact
+  keeps, or none without the index, and the fact's counter `n`. The caller picks `n`, above
+  every fact of this device it has seen; the executor keeps no counter and signs it as given.
+  Only the custody service keeps that key, and the fact
   decides where the next one is sent and what counts as a copy, so every other caller (the
   admin credential, an operator without a credential, a user) gets 403. The scid and the key
   id come from the agent's `DevicePosition`, never from the caller, so a device speaks about

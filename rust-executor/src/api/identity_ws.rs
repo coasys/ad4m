@@ -767,7 +767,7 @@ mod tests {
             ("identity.rekey", serde_json::json!({})),
             ("identity.custodyStatus", serde_json::json!({})),
             ("identity.inboxSealed", serde_json::json!({})),
-            ("identity.signHolderFact", serde_json::json!({})),
+            ("identity.signHolderFact", serde_json::json!({ "n": 1 })),
             ("identity.prepareDevice", serde_json::json!({})),
             ("identity.endPrepared", serde_json::json!({ "device": "d" })),
             ("identity.inbox", serde_json::json!({})),
@@ -932,7 +932,7 @@ mod tests {
         let call = |ctx: RequestContext| {
             map.dispatch(
                 "identity.signHolderFact",
-                serde_json::json!({ "masterIndex": 0 }),
+                serde_json::json!({ "masterIndex": 0, "n": 1 }),
                 Arc::new(ctx),
             )
         };

@@ -38,10 +38,11 @@
 //! The store picks the `seq` it signs, and every version is a whole envelope it can serve back. So
 //! a reader keeps one [`Seen`] per identity and passes it to [`open_record`] (or
 //! [`decrypt_record`], for a record key unwrapped elsewhere): the highest version
-//! and receipt `seq` it has accepted, and the highest attestation counter `n` per master key. It
-//! refuses a lower version, a lower `n`, and a writer the log's head no longer lets write under a
-//! receipt `seq` below the accepted one. A reader with no mark yet has only the receipt's word.
-//! This module keeps no state.
+//! and receipt `seq` it has accepted, the highest attestation counter `n` per master key, and the
+//! highest holder fact counter `n` per device key. It refuses a lower version, a lower `n` of
+//! either kind, and a writer the log's head no longer lets write under a receipt `seq` below the
+//! accepted one. A reader with no mark yet has only the receipt's word. This module keeps no
+//! state.
 //!
 //! After a rotation the master's holder attests the recovery key again with the new master and
 //! rewrites the record promptly: until then the stored record still opens, but its recovery
@@ -50,7 +51,8 @@
 //! Any device without the bot mark can write the whole record, so an entry's fields are what the
 //! last writer said. Whether a device keeps the master key is also that device's own word, signed
 //! with its device key ([`HolderFact`], domain `coasys:holder-fact`): [`held_master`] reads it,
-//! so another writer cannot make a device look like a holder.
+//! so another writer cannot make a device look like a holder. Each fact of a device takes a
+//! higher `n`, so a reader that saw a newer one refuses a writer that puts an older one back.
 //!
 //! Pure functions: no I/O, no clock, and the caller's RNG for the record key and the nonce.
 
@@ -152,11 +154,14 @@ pub struct Seen {
     pub seq: u64,
     /// Master key id → the highest attestation counter `n` of that master.
     pub attestations: BTreeMap<KeyId, u64>,
+    /// Device key id → the highest counter `n` of a verified [`HolderFact`] of that device.
+    pub holder_facts: BTreeMap<KeyId, u64>,
 }
 
 impl Seen {
     /// The marks the envelope `sealed` itself carries: its version and its attestation's `n`,
-    /// with no receipt `seq`. A writer raises its marks to these once the store took `sealed`.
+    /// with no receipt `seq` and no holder fact ([`Seen::of_facts`]: those are encrypted). A
+    /// writer raises its marks to these once the store took `sealed`.
     pub fn of(sealed: &SealedRecord) -> Self {
         Seen {
             version: sealed.version,
@@ -166,6 +171,20 @@ impl Seen {
                 .iter()
                 .map(|a| (a.key_id.clone(), a.n))
                 .collect(),
+            holder_facts: BTreeMap::new(),
+        }
+    }
+
+    /// The marks the holder facts of `record` carry: the `n` of each fact that the device it is
+    /// about signed, with a key valid at `chain`'s head. Any other fact raises nothing.
+    pub fn of_facts(record: &PrivateRecord, chain: &KelChain) -> Self {
+        Seen {
+            holder_facts: record
+                .devices
+                .iter()
+                .filter_map(|(id, entry)| Some((id.clone(), own_fact(chain, id, entry)?.n)))
+                .collect(),
+            ..Seen::default()
         }
     }
 
@@ -173,9 +192,14 @@ impl Seen {
     pub fn raise(&mut self, other: &Seen) {
         self.version = self.version.max(other.version);
         self.seq = self.seq.max(other.seq);
-        for (master, &n) in &other.attestations {
-            let mark = self.attestations.entry(master.clone()).or_default();
-            *mark = (*mark).max(n);
+        for (marks, others) in [
+            (&mut self.attestations, &other.attestations),
+            (&mut self.holder_facts, &other.holder_facts),
+        ] {
+            for (key, &n) in others {
+                let mark = marks.entry(key.clone()).or_default();
+                *mark = (*mark).max(n);
+            }
         }
     }
 
@@ -184,7 +208,8 @@ impl Seen {
     /// write (revoked, unlinked, replaced, or a rotated master) under a receipt `seq` below the
     /// accepted one is [`RecordError::Backdated`]; an attestation with a lower `n` than the one
     /// seen of its master is [`RecordError::StaleAttestation`]. It checks nothing else:
-    /// [`verify_receipt`] says whether the receipt holds.
+    /// [`verify_receipt`] says whether the receipt holds, and [`Seen::check_facts`] checks the
+    /// holder facts, which only the opened record shows.
     pub fn check(
         &self,
         sealed: &SealedRecord,
@@ -207,6 +232,19 @@ impl Seen {
         if let Some(a) = &sealed.recovery_attestation {
             if let Some(&min) = self.attestations.get(&a.key_id).filter(|&&min| a.n < min) {
                 return Err(RecordError::StaleAttestation { n: a.n, min });
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses `record`, opened under `chain`, when an entry carries a holder fact its device
+    /// signed with a lower `n` than the one seen of that device
+    /// ([`RecordError::StaleHolderFact`]). An entry with no fact, or with one its device did not
+    /// sign, passes: it says nothing ([`held_master`]).
+    pub fn check_facts(&self, record: &PrivateRecord, chain: &KelChain) -> Result<(), RecordError> {
+        for (key_id, n) in Seen::of_facts(record, chain).holder_facts {
+            if let Some(&min) = self.holder_facts.get(&key_id).filter(|&&min| n < min) {
+                return Err(RecordError::StaleHolderFact { key_id, n, min });
             }
         }
         Ok(())
@@ -343,9 +381,10 @@ pub struct DeviceEntry {
 }
 
 /// A device's own word on whether it keeps the master key of identity `scid`: `sig` is device
-/// `keyId` over `signing_bytes("coasys:holder-fact", {scid, keyId, holdsMaster, masterIndex})`.
-/// The device writes it into its entry when what it keeps changes; other writers copy it. It
-/// names no time, so a writer can put an older fact of the same device back.
+/// `keyId` over `signing_bytes("coasys:holder-fact", {scid, keyId, holdsMaster, masterIndex, n})`.
+/// The device writes it into its entry when what it keeps changes; other writers copy it. Each
+/// new fact of a device takes a higher `n`, and a reader refuses one lower than it has seen
+/// ([`Seen::check_facts`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HolderFact {
@@ -355,26 +394,29 @@ pub struct HolderFact {
     /// With `holdsMaster: true`: the index *n* of the master key the device keeps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub master_index: Option<u32>,
+    /// The counter of this device's facts: each new one takes a higher `n`.
+    pub n: u64,
     /// base58btc (`z…`).
     pub sig: String,
 }
 
 impl HolderFact {
-    /// The fact that device `key_id` of identity `scid` keeps master `kept` (`None`: keeps
-    /// none), not yet signed: `sig` is empty. The device key signs
+    /// The fact number `n` of device `key_id` of identity `scid`: it keeps master `kept`
+    /// (`None`: keeps none). Not yet signed: `sig` is empty. The device key signs
     /// [`HolderFact::signing_bytes`].
-    pub fn unsigned(scid: &str, key_id: &str, kept: Option<u32>) -> Self {
+    pub fn unsigned(scid: &str, key_id: &str, kept: Option<u32>, n: u64) -> Self {
         HolderFact {
             scid: scid.to_string(),
             key_id: key_id.to_string(),
             holds_master: kept.is_some(),
             master_index: kept,
+            n,
             sig: String::new(),
         }
     }
 
     /// The bytes the device key signs: `signing_bytes("coasys:holder-fact", {scid, keyId,
-    /// holdsMaster, masterIndex})`, `masterIndex` left out when the device keeps none.
+    /// holdsMaster, masterIndex, n})`, `masterIndex` left out when the device keeps none.
     pub fn signing_bytes(&self) -> Result<Vec<u8>, RecordError> {
         signing_bytes(HOLDER_FACT_DOMAIN, &self.statement()).map_err(|e| malformed(e.to_string()))
     }
@@ -384,6 +426,7 @@ impl HolderFact {
             "scid": self.scid,
             "keyId": self.key_id,
             "holdsMaster": self.holds_master,
+            "n": self.n,
         });
         if let Some(index) = self.master_index {
             statement["masterIndex"] = json!(index);
@@ -392,28 +435,37 @@ impl HolderFact {
     }
 }
 
-/// The index of the master key that device `key_id` of `chain` says it keeps, by the fact in its
-/// `entry`. `None` unless the fact names this identity and this key id, is signed by that device
-/// key, valid at the head and without the bot mark, says `holdsMaster: true`, and names a master
-/// the log lists. A fact another key signed, or none, is no word of the device.
-pub fn held_master(chain: &KelChain, key_id: &str, entry: &DeviceEntry) -> Option<u32> {
+/// The fact in the `entry` of device `key_id` that this device signed: it names this identity
+/// and this key id, and its signature is that of the device key, valid at `chain`'s head and
+/// without the bot mark. A fact another key signed, or none, is no word of the device.
+pub fn own_fact<'a>(
+    chain: &KelChain,
+    key_id: &str,
+    entry: &'a DeviceEntry,
+) -> Option<&'a HolderFact> {
     let fact = entry.holder_fact.as_ref()?;
     let state = chain.state();
     let head = chain.head().seq;
     let device = state.keys.get(key_id)?;
     if fact.scid != *chain.id()
         || fact.key_id != key_id
-        || !fact.holds_master
         || !device.scopes.is_empty()
         || !state.key_valid_at(key_id, head)
     {
         return None;
     }
-    let index = fact
-        .master_index
-        .filter(|n| usize::try_from(*n).is_ok_and(|n| n < state.masters.len()))?;
     let sig = decode_proof_value(&fact.sig)?;
-    verify_signed(HOLDER_FACT_DOMAIN, &fact.statement(), &device.sign, &sig).then_some(index)
+    verify_signed(HOLDER_FACT_DOMAIN, &fact.statement(), &device.sign, &sig).then_some(fact)
+}
+
+/// The index of the master key that device `key_id` of `chain` says it keeps, by the fact in its
+/// `entry`. `None` unless the device signed that fact ([`own_fact`]) and it says
+/// `holdsMaster: true` and names a master the log lists.
+pub fn held_master(chain: &KelChain, key_id: &str, entry: &DeviceEntry) -> Option<u32> {
+    let fact = own_fact(chain, key_id, entry)?;
+    let masters = chain.state().masters.len();
+    fact.master_index
+        .filter(|n| fact.holds_master && usize::try_from(*n).is_ok_and(|n| n < masters))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -526,6 +578,9 @@ pub enum RecordError {
     Backdated { signer: KeyId, seq: u64, min: u64 },
     #[error("the recovery key's attestation {n} is older than attestation {min}, which was already seen")]
     StaleAttestation { n: u64, min: u64 },
+    /// An entry carries a verified holder fact its device has since replaced.
+    #[error("the holder fact {n} of {key_id} is older than fact {min}, which was already seen")]
+    StaleHolderFact { key_id: KeyId, n: u64, min: u64 },
     #[error("the record's signature does not verify")]
     Signature,
     #[error("the recovery key is not attested by the current master: {0}")]
@@ -553,6 +608,7 @@ impl RecordError {
             RecordError::Rollback { .. } => "rollback",
             RecordError::Backdated { .. } => "backdated",
             RecordError::StaleAttestation { .. } => "stale-attestation",
+            RecordError::StaleHolderFact { .. } => "stale-holder-fact",
             RecordError::TooLarge { .. } => "too-large",
         }
     }
@@ -1156,7 +1212,7 @@ pub fn open_record(
         .get(entry)
         .ok_or_else(|| RecordError::NoEntry(entry.to_string()))?;
     let key = unwrap_key(wrapped, chain.id(), secret)?;
-    decrypt_verified(sealed, receipt, chain.id(), seen, &key)
+    decrypt_verified(sealed, receipt, chain, seen, &key)
 }
 
 /// The record key that `wrapped` (one entry of a record's `wrapped`) seals for identity `scid`,
@@ -1179,8 +1235,8 @@ pub fn unwrap_key(
 /// [`unwrap_key`], or a key the executor unwrapped for the caller). Like [`open_record`] it
 /// checks the store's `receipt` (the writer at the receipt's seq, so a record whose writer was
 /// revoked or replaced after the write still opens), checks the recovery attestation against the
-/// log, refuses a record older than `seen` ([`Seen::check`]), refuses a key other than the one
-/// `keyHash` names, and raises `seen` only when the record opens.
+/// log, refuses a record older than `seen` ([`Seen::check`], [`Seen::check_facts`]), refuses a
+/// key other than the one `keyHash` names, and raises `seen` only when the record opens.
 pub fn decrypt_record(
     sealed: &SealedRecord,
     receipt: &RecordReceipt,
@@ -1190,15 +1246,16 @@ pub fn decrypt_record(
     key: &[u8; RECORD_KEY_LEN],
 ) -> Result<PrivateRecord, RecordError> {
     verify_stored(sealed, receipt, chain, stores, seen)?;
-    decrypt_verified(sealed, receipt, chain.id(), seen, key)
+    decrypt_verified(sealed, receipt, chain, seen, key)
 }
 
-/// Decrypts `sealed` of identity `scid`, which passed [`verify_stored`] with `receipt`, and
-/// raises `seen` to its marks once it opened.
+/// Decrypts `sealed` of the identity of `chain`, which passed [`verify_stored`] with `receipt`,
+/// refuses an older holder fact ([`Seen::check_facts`]), and raises `seen` to its marks once it
+/// opened.
 fn decrypt_verified(
     sealed: &SealedRecord,
     receipt: &RecordReceipt,
-    scid: &str,
+    chain: &KelChain,
     seen: &mut Seen,
     key: &[u8; RECORD_KEY_LEN],
 ) -> Result<PrivateRecord, RecordError> {
@@ -1207,7 +1264,7 @@ fn decrypt_verified(
         return Err(RecordError::Open);
     }
     let aad = record_aad(
-        scid,
+        chain.id(),
         sealed.version,
         sealed.recovery_key.as_deref(),
         &sealed.key_hash,
@@ -1230,10 +1287,12 @@ fn decrypt_verified(
     );
     let record = serde_json::from_slice(&plain).map_err(|e| malformed(e.to_string()))?;
     check_operators(&record)?;
+    seen.check_facts(&record, chain)?;
     seen.raise(&Seen {
         seq: receipt.seq,
         ..Seen::of(sealed)
     });
+    seen.raise(&Seen::of_facts(&record, chain));
     Ok(record)
 }
 

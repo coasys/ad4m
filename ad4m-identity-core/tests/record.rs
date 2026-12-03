@@ -166,6 +166,8 @@ fn the_record_key_unwrapped_alone_decrypts_its_version_only() {
     // The marks of the record that opened.
     let marks = Seen {
         seq: receipt(&v1, &log.chain).seq,
+        // The facts d1 and d2 signed in the fixture.
+        holder_facts: [("d1".to_string(), 1), ("d2".to_string(), 1)].into(),
         ..Seen::of(&v1)
     };
     assert_eq!(seen, marks);
@@ -959,7 +961,18 @@ fn every_field_of_the_envelope_is_signed() {
             "nonce",
             Box::new(|s| s.nonce = bs58::encode([7u8; 24]).into_string()),
         ),
-        ("ciphertext", Box::new(|s| s.ciphertext.push('A'))),
+        (
+            "ciphertext",
+            // Another first character: the same length, so still base64url.
+            Box::new(|s| {
+                let other = if s.ciphertext.starts_with('A') {
+                    "B"
+                } else {
+                    "A"
+                };
+                s.ciphertext.replace_range(..1, other);
+            }),
+        ),
         ("signer", Box::new(|s| s.signer = "d2".into())),
     ];
     for (field, change) in changes {
@@ -1404,7 +1417,7 @@ fn a_holder_fact_counts_only_signed_by_the_device_it_is_about() {
         entry.holder_fact = fact;
         entry
     };
-    let own = holder_fact(&log, 1, Some(0), &dev(1));
+    let own = holder_fact(&log, 1, Some(0), 1, &dev(1));
     let held =
         |log: &Log, id: &str, fact: HolderFact| held_master(&log.chain, id, &entry(Some(fact)));
     assert_eq!(held(&log, "d1", own.clone()), Some(0));
@@ -1413,31 +1426,31 @@ fn a_holder_fact_counts_only_signed_by_the_device_it_is_about() {
     // Another device wrote it, or the master.
     for signer in [dev(2), master(0)] {
         assert_eq!(
-            held(&log, "d1", holder_fact(&log, 1, Some(0), &signer)),
+            held(&log, "d1", holder_fact(&log, 1, Some(0), 1, &signer)),
             None
         );
     }
     // A device's own fact put into another device's entry.
     assert_eq!(held(&log, "d2", own.clone()), None);
     // Signed by d1 about another identity.
-    let mut elsewhere = HolderFact::unsigned("another-scid", "d1", Some(0));
+    let mut elsewhere = HolderFact::unsigned("another-scid", "d1", Some(0), 1);
     elsewhere.sig = ad4m_hash_chain::encode_proof_value(&ad4m_identity_core::build::Signer::sign(
         &dev(1),
         &elsewhere.signing_bytes().unwrap(),
     ));
     assert_eq!(held(&log, "d1", elsewhere), None);
     // "Keeps none" cannot be turned into "keeps", nor the index changed, without the device.
-    let none = holder_fact(&log, 1, None, &dev(1));
+    let none = holder_fact(&log, 1, None, 1, &dev(1));
     assert_eq!(held(&log, "d1", none.clone()), None);
     let mut flipped = none;
     flipped.holds_master = true;
     flipped.master_index = Some(0);
     assert_eq!(held(&log, "d1", flipped), None);
     // A master the log does not list yet, and a bot.
-    let ahead = holder_fact(&log, 1, Some(1), &dev(1));
+    let ahead = holder_fact(&log, 1, Some(1), 1, &dev(1));
     assert_eq!(held(&log, "d1", ahead.clone()), None);
     assert_eq!(
-        held(&log, "d3", holder_fact(&log, 3, Some(0), &dev(3))),
+        held(&log, "d3", holder_fact(&log, 3, Some(0), 1, &dev(3))),
         None
     );
 
@@ -1445,15 +1458,60 @@ fn a_holder_fact_counts_only_signed_by_the_device_it_is_about() {
     log.rotate(&[], false);
     assert_eq!(held(&log, "d1", ahead), Some(1));
     assert_eq!(held(&log, "d1", own), Some(0));
-    let mut changed = holder_fact(&log, 1, Some(0), &dev(1));
+    let mut changed = holder_fact(&log, 1, Some(0), 1, &dev(1));
     changed.master_index = Some(1);
     assert_eq!(held(&log, "d1", changed), None);
+    // The counter is signed too: a writer cannot make an old fact look newer.
+    let mut raised = holder_fact(&log, 1, Some(0), 1, &dev(1));
+    raised.n = 2;
+    assert_eq!(held(&log, "d1", raised), None);
 
     // A revoked device says nothing any more.
-    let d2 = holder_fact(&log, 2, Some(1), &dev(2));
+    let d2 = holder_fact(&log, 2, Some(1), 1, &dev(2));
     assert_eq!(held(&log, "d2", d2.clone()), Some(1));
     log.revoke(&["d2"]);
     assert_eq!(held(&log, "d2", d2), None);
+}
+
+/// A reader refuses a record that carries a device's holder fact with a lower `n` than the one
+/// it has seen of that device, and raises no mark for a fact the device did not sign.
+#[test]
+fn an_older_holder_fact_is_refused_after_a_newer_one_was_seen() {
+    let log = devices_log();
+    // d1's fact numbered `n` and signed by `signer`, as version `version`.
+    let write_and_read = |version: u64, n: u64, signer: &SigningKey, seen: &mut Seen| {
+        let mut record = record_fixture();
+        record.devices.get_mut("d1").unwrap().holder_fact =
+            Some(holder_fact(&log, 1, Some(0), n, signer));
+        let s = seal_record(
+            &log.chain,
+            version,
+            &record,
+            None,
+            &dev(2),
+            &mut TestRng::new(&format!("fact {version}")),
+        )
+        .unwrap();
+        read_with(&s, &receipt(&s, &log.chain), &log.chain, seen).map(|_| ())
+    };
+    let mut seen = Seen::default();
+    assert_eq!(write_and_read(1, 2, &dev(1), &mut seen), Ok(()));
+    assert_eq!(seen.holder_facts.get("d1"), Some(&2));
+    assert_eq!(
+        write_and_read(2, 1, &dev(1), &mut seen),
+        Err(RecordError::StaleHolderFact {
+            key_id: "d1".into(),
+            n: 1,
+            min: 2,
+        })
+    );
+    // The refused record raised nothing.
+    assert_eq!((seen.version, seen.holder_facts.get("d1")), (1, Some(&2)));
+    // Another key's word about d1 is no fact of d1: it neither raises the mark nor is refused.
+    assert_eq!(write_and_read(2, 9, &dev(2), &mut seen), Ok(()));
+    assert_eq!(write_and_read(3, 1, &dev(2), &mut seen), Ok(()));
+    assert_eq!(seen.holder_facts.get("d1"), Some(&2));
+    assert_eq!(write_and_read(4, 2, &dev(1), &mut seen), Ok(()));
 }
 
 /// A holder's entry names the master index it holds (`masterIndex`); an entry without one (an

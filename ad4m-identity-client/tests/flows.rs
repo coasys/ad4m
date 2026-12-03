@@ -921,7 +921,8 @@ impl TestExecutor {
                 }
                 let (scid, key_id, ..) = self.position().await?;
                 let kept = p["masterIndex"].as_u64().map(|n| u32::try_from(n).unwrap());
-                let mut fact = record_core::HolderFact::unsigned(&scid, &key_id, kept);
+                let n = p["n"].as_u64().expect("signHolderFact takes n");
+                let mut fact = record_core::HolderFact::unsigned(&scid, &key_id, kept, n);
                 let sig = Signer::sign(&self.device, &fact.signing_bytes().unwrap());
                 fact.sig = ad4m_hash_chain::encode_proof_value(&sig);
                 Ok(serde_json::to_value(&fact).unwrap())
@@ -12377,4 +12378,271 @@ async fn a_record_with_a_receipt_for_another_log_is_refused() {
         ),
         "{read:?}"
     );
+}
+
+// ─── the order of a device's holder facts ───
+
+/// Writes the next version of the record of `did` as a writer that does not follow this client's
+/// rules: `edit` changes the newest record, and `writer`'s device key signs it.
+async fn put_edited(
+    writer: &Custody,
+    did: &str,
+    edit: impl FnOnce(&mut record_core::PrivateRecord),
+) {
+    let mut opened = record::read(writer, &MemoryVault::new(), did)
+        .await
+        .unwrap()
+        .unwrap();
+    edit(&mut opened.record);
+    let chain = ad4m_identity_core::fold(&writer.events(did).await.unwrap()).unwrap();
+    let sealed = record_core::seal_record(
+        &chain,
+        opened.version + 1,
+        &opened.record,
+        opened.recovery,
+        &writer.fake().device,
+        &mut rand_core::OsRng,
+    )
+    .unwrap();
+    writer.record_put(&sealed).await.unwrap();
+}
+
+/// The holder fact in the entry of `key_id`, as a reader with no marks sees it.
+async fn fact_of(executor: &Custody, did: &str, key_id: &str) -> record_core::HolderFact {
+    let opened = record::read(executor, &MemoryVault::new(), did)
+        .await
+        .unwrap()
+        .unwrap();
+    opened.record.devices[key_id].holder_fact.clone().unwrap()
+}
+
+/// `desk` takes the master key of `did` and then removes its copy, and `a` (whose vault is
+/// `vault`) reads the record after each. Answers `desk`'s key id and the holder fact it signed
+/// while it held the key.
+async fn a_desk_that_gave_the_master_up(
+    a: &Custody,
+    vault: &MemoryVault,
+    did: &str,
+    desk: &Custody,
+    desk_vault: &MemoryVault,
+) -> (String, record_core::HolderFact) {
+    let d2 = holding_app(
+        a,
+        vault,
+        did,
+        desk,
+        desk_vault,
+        entry("Desk", DeviceKind::DesktopApp),
+    )
+    .await;
+    record::read(a, vault, did).await.unwrap().unwrap();
+    let held = fact_of(a, did, &d2).await;
+    assert!(held.holds_master);
+    remove_master(desk, desk_vault, did, &OsRandom)
+        .await
+        .unwrap();
+    record::read(a, vault, did).await.unwrap().unwrap();
+    assert!(!fact_of(a, did, &d2).await.holds_master);
+    (d2, held)
+}
+
+/// A writer sets `key_id`'s entry back to holding master #0, with its older holder fact.
+async fn put_the_older_fact_back(
+    writer: &Custody,
+    did: &str,
+    key_id: &str,
+    held: record_core::HolderFact,
+) {
+    put_edited(writer, did, |record| {
+        let entry = record.devices.get_mut(key_id).unwrap();
+        entry.holds_master = HoldsMaster::Yes;
+        entry.master_index = Some(0);
+        entry.holder_fact = Some(held);
+    })
+    .await;
+}
+
+fn is_stale_fact<T>(result: &Result<T, ClientError>, of: &str) -> bool {
+    matches!(
+        result,
+        Err(ClientError::Record(
+            record_core::RecordError::StaleHolderFact { key_id, n: 1, min: 3 }
+        )) if key_id == of
+    )
+}
+
+/// A writer puts a device's older `holdsMaster: true` fact back after a reader saw the newer
+/// `false` one: the reader refuses the record and writes nothing over it.
+#[tokio::test]
+async fn a_record_that_puts_an_older_holder_fact_back_is_refused() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let desk_vault = MemoryVault::new();
+    let did = create(&a, &vault, 70).await;
+    let (d2, held) = a_desk_that_gave_the_master_up(&a, &vault, &did, &desk, &desk_vault).await;
+    put_the_older_fact_back(&a, &did, &d2, held).await;
+
+    // The record holds for a reader with no marks: only the mark refuses it.
+    assert!(fact_of(&a, &did, &d2).await.holds_master);
+    let read = record::read(&a, &vault, &did).await;
+    assert!(is_stale_fact(&read, &d2), "{read:?}");
+    let puts = a.fake().record_puts.get();
+    let rename = Change::Rename {
+        key_id: d2.clone(),
+        name: "Study".into(),
+    };
+    let written = record::write(&a, &vault, &did, &[rename], &OsRandom).await;
+    assert!(is_stale_fact(&written, &d2), "{written:?}");
+    assert_eq!(a.fake().record_puts.get(), puts);
+}
+
+/// The same record under a rotation: the device that gave the master key up is not sent the new
+/// one, though the store serves its older `true` fact.
+#[tokio::test]
+async fn a_rotation_sends_no_master_on_an_older_holder_fact() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let desk_vault = MemoryVault::new();
+    let did = create(&a, &vault, 71).await;
+    let (d2, held) = a_desk_that_gave_the_master_up(&a, &vault, &did, &desk, &desk_vault).await;
+    put_the_older_fact_back(&a, &did, &d2, held).await;
+
+    let before = a.fake().methods().len();
+    let rotated = rotate(
+        &a,
+        &vault,
+        &did,
+        &words::from_entropy(&[71; 16]),
+        &[],
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    assert!(rotated.pushes.is_empty(), "{:?}", rotated.pushes);
+    assert!(!a.fake().methods()[before..]
+        .iter()
+        .any(|method| method == "identity.inboxPut"));
+    assert!(is_stale_fact(&rotated.record, &d2), "{:?}", rotated.record);
+}
+
+/// A fact another key signed raises no mark, however high its `n`: the device's own later fact
+/// is still accepted.
+#[tokio::test]
+async fn an_unverified_holder_fact_raises_no_mark() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 72).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    let d2 = link_app(
+        &a,
+        &vault,
+        &did,
+        &desk,
+        entry("Desk", DeviceKind::DesktopApp),
+        false,
+    )
+    .await;
+    let fact = |n: u64, signer: &SigningKey| {
+        let mut fact = record_core::HolderFact::unsigned(&scid, &d2, Some(0), n);
+        fact.sig = encode_proof_value(&Signer::sign(signer, &fact.signing_bytes().unwrap()));
+        fact
+    };
+    // Signed by d1 about d2.
+    let forged = fact(1_000_000, &a.fake().device);
+    put_edited(&a, &did, |record| {
+        record.devices.get_mut(&d2).unwrap().holder_fact = Some(forged);
+    })
+    .await;
+    record::read(&a, &vault, &did).await.unwrap().unwrap();
+    let marks = vault.record_seen(&scid).unwrap().holder_facts;
+    assert_eq!(marks, [("d1".to_string(), 1)].into_iter().collect());
+
+    let own = fact(1, &desk.fake().device);
+    put_edited(&a, &did, |record| {
+        record.devices.get_mut(&d2).unwrap().holder_fact = Some(own);
+    })
+    .await;
+    record::read(&a, &vault, &did).await.unwrap().unwrap();
+    assert_eq!(
+        vault.record_seen(&scid).unwrap().holder_facts.get(&d2),
+        Some(&1)
+    );
+}
+
+/// Each fact a device signs takes a higher `n` than the one in the record and than the highest
+/// its vault has seen, so either alone keeps the order.
+#[tokio::test]
+async fn a_devices_holder_facts_count_up() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let desk_vault = MemoryVault::new();
+    let did = create(&a, &vault, 73).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    assert_eq!(fact_of(&a, &did, "d1").await.n, 1);
+
+    let d2 = holding_app(
+        &a,
+        &vault,
+        &did,
+        &desk,
+        &desk_vault,
+        entry("Desk", DeviceKind::DesktopApp),
+    )
+    .await;
+    assert_eq!(fact_of(&a, &did, &d2).await.n, 1);
+    // A removal signs twice: with its write, and again once the vault forgot the key.
+    remove_master(&desk, &desk_vault, &did, &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(fact_of(&a, &did, &d2).await.n, 3);
+
+    // From the record's entry: the vault has no marks.
+    desk_vault.record_seen_reset(&scid).unwrap();
+    remove_master(&desk, &desk_vault, &did, &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(fact_of(&a, &did, &d2).await.n, 4);
+
+    // From the vault's mark: a writer dropped the fact from the entry.
+    put_edited(&a, &did, |record| {
+        record.devices.get_mut(&d2).unwrap().holder_fact = None;
+    })
+    .await;
+    remove_master(&desk, &desk_vault, &did, &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(fact_of(&a, &did, &d2).await.n, 5);
+}
+
+/// An entry write that carries a device's older fact leaves the newer one standing.
+#[tokio::test]
+async fn a_device_entry_write_never_lowers_a_holder_fact() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let desk_vault = MemoryVault::new();
+    let did = create(&a, &vault, 74).await;
+    let (d2, held) = a_desk_that_gave_the_master_up(&a, &vault, &did, &desk, &desk_vault).await;
+    let change = Change::Device {
+        key_id: d2.clone(),
+        entry: DeviceEntry {
+            holder_fact: Some(held),
+            ..entry("Desk", DeviceKind::DesktopApp)
+        },
+    };
+    record::write(&a, &vault, &did, &[change], &OsRandom)
+        .await
+        .unwrap();
+    let fact = fact_of(&a, &did, &d2).await;
+    assert_eq!((fact.holds_master, fact.n), (false, 3));
 }

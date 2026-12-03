@@ -728,7 +728,10 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ),
     ("identity.deleteRequest", || json!({ "id": "r" })),
     ("identity.unwrapRecordKey", || json!({ "wrapped": "w" })),
-    ("identity.signHolderFact", || json!({ "masterIndex": 0 })),
+    (
+        "identity.signHolderFact",
+        || json!({ "masterIndex": 0, "n": 1 }),
+    ),
     // Key sessions.
     (
         "user.loginWithKey",

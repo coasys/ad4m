@@ -859,13 +859,17 @@ other than the stored version plus one; with no record stored the version is 0, 
 is version 1; a write of the envelope the host already holds, a retry after a lost response, is
 answered `200` with the stored receipt); a reader refuses a version lower than one it has read. A host can serve back an
 older version with its valid receipt, so the high-water marks are the reader's own state: per
-identity a reader keeps a `Seen`: the highest version and receipt `seq` it has accepted and the
-highest attestation `n` per master. `open_record`, and `decrypt_record` for a record key unwrapped
-elsewhere, take it: they refuse a lower version, a lower `n` of the same master, and a writer the
-log's head no longer lets write under a receipt `seq` below the accepted one, and they raise the
-marks only when the record opens. The core functions store none: the client library keeps each
-identity's `Seen` in its vault, also notes the version and attestation of a write the host took,
-and writes over no record that falls below the marks, a refused writer's included.
+identity a reader keeps a `Seen`: the highest version and receipt `seq` it has accepted, the
+highest attestation `n` per master, and the highest holder fact `n` per device key (below).
+`open_record`, and `decrypt_record` for a record key unwrapped elsewhere, take it: they refuse a
+lower version, a lower `n` of the same master, a writer the log's head no longer lets write under
+a receipt `seq` below the accepted one, and a record whose entry holds a verified holder fact with
+an `n` below that device's mark, and they raise the marks only when the record opens. Only a fact
+that its entry's own device key signed raises a mark or is refused as old. The core functions
+store none: the client library keeps each identity's `Seen` in its vault, also notes the version,
+attestation and holder facts of a write the host took, and writes over no record that falls below
+the marks, a refused writer's included. Of a refused writer's record, which is not opened, only
+the envelope's marks (version and attestation) are checked.
 
 When a `since` refuses the newest version's writer (one at or before its receipt's `time`), no
 reader uses it. A writer still writes the version after it: the host keeps only the newest
@@ -884,8 +888,8 @@ is read as an unknown index.
 
 Every writer of the record can rewrite every entry, so these two members are what writers say,
 not proof. A device's own word is its entry's `holderFact`: `{scid, keyId, holdsMaster,
-masterIndex, sig}`, where `sig` (base58btc multibase) is device key `keyId` over
-`signing_bytes("coasys:holder-fact", {scid, keyId, holdsMaster, masterIndex})`, and
+masterIndex, n, sig}`, where `sig` (base58btc multibase) is device key `keyId` over
+`signing_bytes("coasys:holder-fact", {scid, keyId, holdsMaster, masterIndex, n})`, and
 `holdsMaster` is a boolean with `masterIndex` left out when it is `false`. A fact counts for the
 entry of `keyId` only when `scid` is this identity, the signature verifies against that device
 key, the key is valid at the head and has no bot mark, `holdsMaster` is `true`, and
@@ -896,7 +900,17 @@ unchanged. So a device can lie only about itself. An executor signs the fact
 (`identity.signHolderFact`) for its custody channel only: the custody service keeps the master
 key, so only it says whether this device holds it. The admin credential, an app, a user and an
 operator without a credential get 403. A caller that gets 403 writes the entry without a fact
-and goes on with its flow, so the device is sent no master key and counts as no copy. A fact names no time: a writer can put an older fact of the same device back. A pending revocation's `reason` is `left-host` or
+and goes on with its flow, so the device is sent no master key and counts as no copy.
+
+`n` orders the facts of one device, so that a writer cannot put an older one back unseen. The
+caller names it in `identity.signHolderFact`: one above the higher of the `n` of the verified fact
+in the device's entry of the record version the write builds on and the writer's own mark for that
+device. The executor signs it in. A reader that saw a fact refuses a record with an older one of
+the same device. A reader with no mark for a device has only the fact it reads. Two facts with the
+same `n` are not ordered. A writer can also drop a fact: the entry then counts as no copy and
+raises no mark.
+
+A pending revocation's `reason` is `left-host` or
 `account-deleted`. A device entry's `operator` is absent, `null` or a bare `did:scid`, never a
 DID URL: a writer seals no record with another value, and a reader refuses to open one.
 

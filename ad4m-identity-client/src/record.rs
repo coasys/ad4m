@@ -36,13 +36,16 @@
 //! ([`Reader::Master`]), as a rotation's rewrite does ([`Reader::Recovery`]).
 //!
 //! **The marks.** A store can serve back an older version with a receipt that still verifies,
-//! and it picks the seq it signs. So the vault keeps each identity's [`Seen`]
-//! ([`Vault::record_seen`]): the highest version, receipt seq and attestation `n` accepted.
-//! Every read refuses a record older than them ([`Seen::check`]): a lower version is
-//! [`ClientError::ServedRecordVersion`]; a [`RecordError::Backdated`] or
-//! [`RecordError::StaleAttestation`] record is [`ClientError::Record`], like any record that does
-//! not hold, and a [`write`] does not go over it, also when its writer is distrusted. The marks
-//! rise when a record opens, and to a write's version and attestation once the store took it.
+//! and it picks the seq it signs; a writer can put a device's older holder fact back. So the
+//! vault keeps each identity's [`Seen`] ([`Vault::record_seen`]): the highest version, receipt
+//! seq, attestation `n` and holder fact `n` per device accepted. Every read refuses a record
+//! older than them ([`Seen::check`], [`Seen::check_facts`]): a lower version is
+//! [`ClientError::ServedRecordVersion`]; a [`RecordError::Backdated`],
+//! [`RecordError::StaleAttestation`] or [`RecordError::StaleHolderFact`] record is
+//! [`ClientError::Record`], like any record that does not hold, and a [`write`] does not go over
+//! it, also when its writer is distrusted (a distrusted writer's facts are not read, so only the
+//! envelope's marks count there). The marks rise when a record opens, and to a write's version,
+//! attestation and facts once the store took it.
 //!
 //! A restore reads and writes the record before its device can: as [`Reader::Recovery`], the
 //! words' recovery key opens the record's `"recovery"` entry, and the current master key signs
@@ -51,8 +54,8 @@
 //! re-attests the recovery key with the new master.
 
 use ad4m_identity_core::record::{
-    attest_recovery_key, decrypt_record, open_record, recovery_of, seal_record, seal_unsigned,
-    verify_receipt, DeviceEntry, DeviceKind, HolderFact, HoldsMaster, PendingRevocation,
+    attest_recovery_key, decrypt_record, open_record, own_fact, recovery_of, seal_record,
+    seal_unsigned, verify_receipt, DeviceEntry, DeviceKind, HoldsMaster, PendingRevocation,
     PrivateRecord, RecordError, RecordReceipt, Recovery, SealedRecord, Seen, RECOVERY_ENTRY,
 };
 use ad4m_identity_core::{KelChain, KeyId, Multikey, X25519Secret};
@@ -99,8 +102,9 @@ pub(crate) const MAX_WRITES: usize = 4;
 /// writers' changes to different entries both stay.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
-    /// A device the holder linked: its whole entry, replacing an older one. An entry without a
-    /// holder fact keeps the one the older entry had: only the device signs its own.
+    /// A device the holder linked: its whole entry, replacing an older one. Only the device
+    /// signs its holder fact, so the older entry's stays when the new one brings none, or one
+    /// with a lower `n`.
     Device { key_id: KeyId, entry: DeviceEntry },
     /// A new name for a listed device.
     Rename { key_id: KeyId, name: String },
@@ -117,10 +121,12 @@ pub enum Change {
     /// by the device when it took it), which stands. So a hand-over's write, built on whatever
     /// version is newest, never puts `"offered"` over a take that landed first.
     Offered { key_id: KeyId, index: u32 },
-    /// A listed device's own signed word on the master key it keeps
-    /// ([`crate::ViaExecutor::sign_holder_fact`]), for the entry of the key it names. Only the
-    /// device whose vault it speaks of writes it.
-    HolderFact(HolderFact),
+    /// The executor's device says, about its own listed entry, that its vault keeps master
+    /// `kept` (`None`: none). Its device key signs the fact in the write, on the version the
+    /// write builds on ([`crate::ViaExecutor::sign_holder_fact`]), with an `n` above the entry's
+    /// fact and above the vault's mark for this device. A caller that is not the custody
+    /// service gets no fact, and the entry keeps what it had.
+    HolderFact { kept: Option<u32> },
     /// A revocation no reachable master key could sign yet; one per key.
     PendingRevocation(PendingRevocation),
 }
@@ -193,11 +199,13 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
         match change {
             Change::Device { key_id, entry } => {
                 let mut entry = entry.clone();
-                if entry.holder_fact.is_none() {
-                    entry.holder_fact = record
-                        .devices
-                        .get(key_id)
-                        .and_then(|older| older.holder_fact.clone());
+                if let Some(older) = record.devices.get(key_id) {
+                    let replaced = own_fact(chain, key_id, older).is_some_and(|older| {
+                        own_fact(chain, key_id, &entry).is_none_or(|new| new.n < older.n)
+                    });
+                    if entry.holder_fact.is_none() || replaced {
+                        entry.holder_fact = older.holder_fact.clone();
+                    }
                 }
                 record.devices.insert(key_id.clone(), entry);
             }
@@ -232,11 +240,8 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
                     }
                 }
             }
-            Change::HolderFact(fact) => {
-                if let Some(entry) = record.devices.get_mut(&fact.key_id) {
-                    entry.holder_fact = Some(fact.clone());
-                }
-            }
+            // Signed by the write, on what this builds ([`sign_facts`]).
+            Change::HolderFact { .. } => {}
             Change::PendingRevocation(pending) => {
                 if !record
                     .pending_revocations
@@ -256,6 +261,40 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
     record
         .pending_revocations
         .retain(|p| state.key_valid_at(&p.key_id, head));
+}
+
+/// Puts into `record` the holder fact each [`Change::HolderFact`] asks for, signed by the
+/// executor's device key about its own entry: `n` is one above the higher of the entry's fact
+/// and the vault's mark for this device, so a reader that saw an older fact takes this one and
+/// refuses the older ones from then on. [`ClientError::NotListed`] when `record` does not list
+/// the device.
+async fn sign_facts<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    chain: &KelChain,
+    record: &mut PrivateRecord,
+    changes: &[Change],
+) -> Result<(), ClientError> {
+    for change in changes {
+        let Change::HolderFact { kept } = change else {
+            continue;
+        };
+        let key_id = executor.status().await?.key_id.ok_or_else(|| {
+            ClientError::Protocol("the executor's device key is in no log".into())
+        })?;
+        let Some(entry) = record.devices.get_mut(&key_id) else {
+            return Err(ClientError::NotListed(key_id));
+        };
+        let in_record = own_fact(chain, &key_id, entry).map_or(0, |fact| fact.n);
+        let seen = vault.record_seen(chain.id())?;
+        let n = in_record
+            .max(seen.holder_facts.get(&key_id).copied().unwrap_or(0))
+            .saturating_add(1);
+        if let Some(fact) = executor.sign_holder_fact(*kept, n).await? {
+            entry.holder_fact = Some(fact);
+        }
+    }
+    Ok(())
 }
 
 /// The record of `did`, the executor's identity, opened through the executor's entry; `None`
@@ -489,7 +528,9 @@ async fn newest<R: ExecutorRpc>(
             Err(
                 e @ (ClientError::ServedRecordVersion { .. }
                 | ClientError::Record(
-                    RecordError::Backdated { .. } | RecordError::StaleAttestation { .. },
+                    RecordError::Backdated { .. }
+                    | RecordError::StaleAttestation { .. }
+                    | RecordError::StaleHolderFact { .. },
                 )),
             ) => return Err(e),
             Err(_) => return Err(RecordError::NoEntry(RECOVERY_ENTRY.into()).into()),
@@ -660,6 +701,7 @@ async fn write_checked<R: ExecutorRpc>(
         check(base.as_ref(), &chain)?;
         let mut record = base.unwrap_or_default();
         merge(&mut record, &chain, changes);
+        sign_facts(executor, vault, &chain, &mut record, changes).await?;
         // A `holdsMaster` (or a master held or offered) for a device the record does not list
         // would be a silent no-op that its caller reports as done: refuse it instead.
         if let Some(missing) = changes.iter().find_map(|change| match change {
@@ -669,9 +711,6 @@ async fn write_checked<R: ExecutorRpc>(
                 if !record.devices.contains_key(key_id) =>
             {
                 Some(key_id.clone())
-            }
-            Change::HolderFact(fact) if !record.devices.contains_key(&fact.key_id) => {
-                Some(fact.key_id.clone())
             }
             _ => None,
         }) {
@@ -756,13 +795,12 @@ async fn write_checked<R: ExecutorRpc>(
             Ok((version, sealed)) => {
                 // A version this client wrote is one it read, for the marks: a store serving
                 // back an older one trips on it too.
-                vault.mark_record_seen(
-                    chain.id(),
-                    &Seen {
-                        version,
-                        ..Seen::of(&sealed)
-                    },
-                )?;
+                let mut written = Seen {
+                    version,
+                    ..Seen::of(&sealed)
+                };
+                written.raise(&Seen::of_facts(&record, &chain));
+                vault.mark_record_seen(chain.id(), &written)?;
                 return Ok(version);
             }
             Err(e) if moved(&e) => continue,

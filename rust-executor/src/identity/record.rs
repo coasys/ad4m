@@ -260,8 +260,9 @@ impl IdentityService {
     }
 
     /// `identity.signHolderFact` (the custody channel admitted the caller): `agent`'s device key
-    /// signs, about itself, which master key it keeps (none without `masterIndex`). The scid and the key id are the device's own position,
-    /// never the caller's, so a device speaks for no other.
+    /// signs, about itself, which master key it keeps (none without `masterIndex`), as its fact
+    /// number `n`. The scid and the key id are the device's own position, never the caller's, so
+    /// a device speaks for no other.
     pub async fn sign_holder_fact(
         &self,
         agent: &AgentContext,
@@ -273,6 +274,7 @@ impl IdentityService {
             &position.scid,
             &position.key_id,
             params.master_index,
+            params.n,
         );
         let bytes = fact
             .signing_bytes()
@@ -812,7 +814,7 @@ pub(crate) mod tests {
         use ad4m_identity_core::record::{held_master, DeviceEntry};
         let world = Bound::new(75).await;
         let chain = world.log.chain();
-        let sign = |index| {
+        let sign = |index, n| {
             let service = world.service.clone();
             let agent = world.agent.clone();
             async move {
@@ -821,6 +823,7 @@ pub(crate) mod tests {
                         &agent,
                         &SignHolderFactParams {
                             master_index: index,
+                            n,
                         },
                     )
                     .await
@@ -834,14 +837,21 @@ pub(crate) mod tests {
             }))
             .unwrap()
         };
-        let kept = sign(Some(0)).await;
+        let kept = sign(Some(0), 7).await;
         assert_eq!(
             (kept.scid.clone(), kept.key_id.as_str(), kept.holds_master),
             (world.log.scid(), "d2", true)
         );
         assert_eq!(held_master(&chain, "d2", &entry(&kept)), Some(0));
         assert_eq!(held_master(&chain, "d1", &entry(&kept)), None);
-        let none = sign(None).await;
+        // The caller's counter is part of what the device signed.
+        assert_eq!(kept.n, 7);
+        let renumbered = HolderFact {
+            n: 8,
+            ..kept.clone()
+        };
+        assert_eq!(held_master(&chain, "d2", &entry(&renumbered)), None);
+        let none = sign(None, 8).await;
         assert!(!none.holds_master);
         assert_eq!(none.master_index, None);
         assert_eq!(held_master(&chain, "d2", &entry(&none)), None);

@@ -190,30 +190,25 @@ pub async fn create_from_seed<R: ExecutorRpc>(
         master: &master,
         clock,
     };
-    let mut written = match executor.sign_holder_fact(Some(0)).await {
-        Ok(fact) => {
-            let this = Change::Device {
-                key_id: created.device_key_id.clone(),
-                entry: DeviceEntry {
-                    holds_master: HoldsMaster::Yes,
-                    master_index: Some(0),
-                    holder_fact: fact,
-                    ..this_device
-                },
-            };
-            record::write_as(
-                executor,
-                vault,
-                &created.did,
-                &reader,
-                &[this],
-                Some(&recovery_key_of(seed)),
-                random,
-            )
-            .await
-        }
-        Err(e) => Err(e.into()),
+    let this = Change::Device {
+        key_id: created.device_key_id.clone(),
+        entry: DeviceEntry {
+            holds_master: HoldsMaster::Yes,
+            master_index: Some(0),
+            holder_fact: None,
+            ..this_device
+        },
     };
+    let mut written = record::write_as(
+        executor,
+        vault,
+        &created.did,
+        &reader,
+        &[this, Change::HolderFact { kept: Some(0) }],
+        Some(&recovery_key_of(seed)),
+        random,
+    )
+    .await;
     if written.is_ok() && vault.custody_epoch(&created.scid)? != epoch {
         written = crate::flows::master::hold_mark(
             executor,
