@@ -51,7 +51,10 @@ master key for the person.
   another surface is unknown until a log shows it.
 - **A master-signed event is kept before its publish** (`request::publish_by_master`,
   `Vault::keep_publish`): the executor may take it and drop the answer, so it counts as used
-  until a served log holds it at its seq. A served log that ends under that seq gets it
+  until a served log holds it at its seq. The vault keeps one such event per identity, and a
+  new keep overwrites it: a flow keeps an event only after its log check dealt with the kept
+  one, and two flows on one vault that sign at once sign at the same seq, so the log takes at
+  most one of them. A served log that ends under that seq gets it
   published again first, which is the way on after a publish that really failed. The kept event
   cannot land when that publish is refused for good (4xx but 429), or when the served log holds
   another event at its seq (a device's self-`unlink`, or another holder of the master key, was

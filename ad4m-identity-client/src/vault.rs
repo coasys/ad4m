@@ -165,8 +165,12 @@ pub trait Vault: Send + Sync {
     /// Notes `head`, an event of `scid`'s key log (its seq and hash), as served or published for
     /// a use of the master key. The mark only rises: a head at or below its seq leaves it.
     fn mark_head_used(&self, scid: &str, head: &Head) -> Result<(), VaultError>;
-    /// Keeps `event`, which the master key signed, before it is published; replaces the one kept
-    /// for the same identity. A publish can land while its answer is an error or lost, so until a
+    /// Keeps `event`, which the master key signed, before it is published. The vault holds one
+    /// slot per identity, and this call overwrites it. A flow signs only after its log check has
+    /// dealt with the kept event (published it, forgotten it, or chosen to replace it), so one
+    /// flow never overwrites an event that still needs a publish. Two flows that share a vault
+    /// and sign at the same time can overwrite each other's event; both sign at the same seq, so
+    /// the log takes at most one of them, and the mark only rises. A publish can land while its answer is an error or lost, so until a
     /// served log holds the event at its seq the master key is not used on that log, and a log
     /// that ends under that seq gets it published again (`crate::request`). It holds public data
     /// only, no secret. An error here, or from the mark's calls, stops every flow that hands out
