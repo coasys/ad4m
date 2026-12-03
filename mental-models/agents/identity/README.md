@@ -11,6 +11,7 @@ An agent's identity is a `did:key` DID that contains its Ed25519 public key. The
 - [Signing and verification](signing-and-verification.md): how the executor signs expressions and messages as an agent and checks them; entanglement proofs.
 - [Agent profiles](profiles.md): the `Agent` record, where it is stored, how it is published and looked up.
 - [Person identity](person-identity.md): the `did:scid` key log a device key speaks for, how the executor checks it, joins an identity and replaces its main key.
+- [Key login](key-login.md): the session that a device key opens on an executor, its renewal and its end.
 
 <details><summary>How it works</summary>
 
