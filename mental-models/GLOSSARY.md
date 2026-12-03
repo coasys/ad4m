@@ -216,7 +216,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Publishing (a neighbourhood)** (`neighbourhood.publish`, `neighbourhood_publish_from_perspective_with_context`): Storing a neighbourhood expression for a perspective and recording its URL on that perspective. The perspective is then a neighbourhood. Example: "`neighbourhood.publish` turns Alice's perspective into a neighbourhood." [Publishing and joining](perspectives/neighbourhoods/publishing-and-joining.md)
 
-**Record receipt** (`RecordReceipt`): The identity store's signed statement that it accepted one version of a private record at a seq of the key log and at a store time. Example: "The reader checks the record receipt before it opens the record." [Private record](agents/identity/person-identity/private-record.md)
+**Record receipt** (`RecordReceipt`): The identity store's signed statement that it accepted one version of a private record at a seq of the key log (with the hash of the event there) and at a store time. Example: "The reader checks the record receipt before it opens the record." [Private record](agents/identity/person-identity/private-record.md)
 
 **Recovery key** (`words::recovery_secret`, `RecoveryAttestation`): The X25519 key that derives from the 12 words and opens a private record that is sealed to it. It counts only with an attestation by the current master key. Example: "The restoring app opens the private record with the recovery key." [Private record](agents/identity/person-identity/private-record.md)
 

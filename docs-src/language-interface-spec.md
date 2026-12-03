@@ -446,7 +446,7 @@ travels in the `X-Coasys-Inbox` header (base64url of its JCS), and a
 joined read with the device key's `SignedRequest`. The language opens nothing: messages and
 records are sealed (`docs-src/identity/did-scid-coasys-1.md`, section 17), and it passes
 `sealed`, `wrapped` and `ciphertext` through as they are. A record read and a record write
-carry the store's `RecordReceipt` (`{scid, version, envelope, seq, time, store, sig}`, section 17),
+carry the store's `RecordReceipt` (`{scid, version, envelope, seq, kelHash, time, store, sig}`, section 17),
 which the language passes through unchecked; the reader checks it.
 
 Every call goes to the language's own store. A did:scid `src` hint (a DID URL's `?src=`,

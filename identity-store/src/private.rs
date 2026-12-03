@@ -16,9 +16,9 @@
 //! attests again.
 //!
 //! An accepted write gets the store's receipt (`record::RecordReceipt`, domain
-//! `coasys:record-receipt`, by the head key): `{scid, version, envelope, seq, time, store}`,
-//! where `envelope` is the hash of the signed envelope, `seq` the log's head the write was
-//! checked against and `time` the store's clock then. The store keeps it beside the record and
+//! `coasys:record-receipt`, by the head key): `{scid, version, envelope, seq, kelHash, time,
+//! store}`, where `envelope` is the hash of the signed envelope, `seq` and `kelHash` the log's head
+//! the write was checked against and `time` the store's clock then. The store keeps it beside the record and
 //! answers it with the write and with every read (`{record, receipt}`), so a reader checks the
 //! writer at `seq` (`record::open_record`) and a record stays readable after its writer is
 //! revoked (with no `since` at or before `time`) or its master rotated.
@@ -142,10 +142,10 @@ impl Store {
             }
         }
         limits::take_identity_write(&tx, &self.settings, scid, &verified.key_id, now)?;
-        // The seq the write was checked against: the transaction holds the log there.
+        // The head the write was checked against: the transaction holds the log there.
         let receipt = self
             .key
-            .sign_receipt(scid, record, chain.head().seq, now)
+            .sign_receipt(scid, record, &chain.head(), now)
             .map_err(|e| ApiError::invalid(e.name(), e.to_string()))?;
         let text = serde_json::to_string(record).map_err(|e| ApiError::internal(e.to_string()))?;
         let receipt_text =
