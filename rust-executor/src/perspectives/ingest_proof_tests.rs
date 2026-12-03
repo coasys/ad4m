@@ -488,7 +488,10 @@ async fn ingest_reports_a_store_failure_and_stores_the_diff_when_delivered_again
         .diff_from_link_language(PerspectiveDiff::from_additions(vec![link.clone()]))
         .await;
     FAIL_REMOTE_WRITES.lock().unwrap().retain(|u| u != &p.uuid);
-    assert!(failed.is_err(), "a failed store write was reported as applied");
+    assert!(
+        failed.is_err(),
+        "a failed store write was reported as applied"
+    );
     assert_eq!(links_from(&p, "ingest://store-failure"), vec![]);
 
     // Re-delivered (the revision was not confirmed): now it is stored.
