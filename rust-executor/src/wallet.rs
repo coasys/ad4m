@@ -571,13 +571,15 @@ pub trait WalletBackend: Send + Sync {
     }
 
     /// Opens a device-inbox message sealed for `address` to the X25519 `enc` key of the key
-    /// `name` (the key `did_key` derives from the Ed25519 key, no second secret). The secret
-    /// and its X25519 form stay inside this call and are wiped; only the payload leaves, and
-    /// the caller wipes a secret it carries.
+    /// `name` (the key `did_key` derives from the Ed25519 key, no second secret). `r` is the
+    /// device string's `r` for a pre-join address (it enters the seal's `info`), `None` for a
+    /// joined one. The secret and its X25519 form stay inside this call and are wiped; only the
+    /// payload leaves, and the caller wipes a secret it carries.
     fn open_sealed(
         &self,
         name: &str,
         address: &ad4m_identity_core::inbox::InboxAddress,
+        r: Option<&str>,
         sealed: &str,
     ) -> Result<ad4m_identity_core::inbox::InboxPayload, AnyError> {
         #[cfg(test)]
@@ -597,7 +599,7 @@ pub trait WalletBackend: Send + Sync {
         );
         let key = ed25519_dalek::SigningKey::from_bytes(&seed);
         let enc = ad4m_identity_core::x25519_secret_of_ed25519(&key);
-        ad4m_identity_core::inbox::open(&enc, address, sealed).map_err(|e| anyhow!("{e}"))
+        ad4m_identity_core::inbox::open(&enc, address, r, sealed).map_err(|e| anyhow!("{e}"))
     }
 
     /// Deletes the secret of the key `name` and keeps its public key under that name (a key

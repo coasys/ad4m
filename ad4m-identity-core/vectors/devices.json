@@ -1,5 +1,5 @@
 {
-  "description": "The device inbox, the private record and the request box. HPKE base mode (RFC 9180): DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD; sealed = base64url(enc || ciphertext). An inbox seal's info is \"coasys:inbox\" || 0x00 || address (\"pre:<a>\" or \"<scid>/<keyId>\"); a record key's is \"coasys:record\" || 0x00 || scid. The record's aad is JCS({scid, version, recoveryKey, keyHash}), keyHash the sha2-256 multihash of the record key; its recoveryKey carries recoveryAttestation {keyId, sig}, the current master m0 over signing_bytes(\"coasys:recovery-key\", {scid, recoveryKey, keyId}); its envelope is signed by d1 over signing_bytes(\"coasys:private-record\", {scid, version, wrapped, keyHash, recoveryKey, recoveryAttestation, nonce, ciphertext, signer}); the store's receipt for it is its head key over signing_bytes(\"coasys:record-receipt\", {scid, version, envelope, seq, time, store}), envelope the sha2-256 multihash of JCS(the signed envelope with scid and sig), seq the head and time the store's clock (seconds) when it accepted the write. A pre-join address is base58btc(sha256(hashInput)); a pre-join read is signed over signing_bytes(\"coasys:inbox-read\", the read without sig). The RNG is one byte stream: the blocks sha256(seed || u64be(i)), i from 0, joined end to end, with the named seed; a draw takes the next bytes where the last one stopped, not at a block start. Each HPKE seal draws 32 bytes that are the ikm of DeriveKeyPair (RFC 9180), and the ephemeral key is the pair that derives, not the draw itself. The inbox seal draws once. The record seal draws the 32-byte record key, then the 24-byte nonce, then 32 bytes for the wrap of each reader in the order of the wrapped keys sorted as strings: d1, d2, recovery. The X25519 secrets are sha256(\"enc secret d<n>\") and sha256(\"recovery secret\").",
+  "description": "The device inbox, the private record and the request box. HPKE base mode (RFC 9180): DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD; sealed = base64url(enc || ciphertext). An inbox seal's info is \"coasys:inbox\" || 0x00 || \"<scid>/<keyId>\" for a joined address, and \"coasys:inbox\" || 0x00 || \"pre:<a>\" || 0x00 || r for a pre-join address (r, the device string's secret, is never sent to the store); a record key's is \"coasys:record\" || 0x00 || scid. The record's aad is JCS({scid, version, recoveryKey, keyHash}), keyHash the sha2-256 multihash of the record key; its recoveryKey carries recoveryAttestation {keyId, sig}, the current master m0 over signing_bytes(\"coasys:recovery-key\", {scid, recoveryKey, keyId}); its envelope is signed by d1 over signing_bytes(\"coasys:private-record\", {scid, version, wrapped, keyHash, recoveryKey, recoveryAttestation, nonce, ciphertext, signer}); the store's receipt for it is its head key over signing_bytes(\"coasys:record-receipt\", {scid, version, envelope, seq, time, store}), envelope the sha2-256 multihash of JCS(the signed envelope with scid and sig), seq the head and time the store's clock (seconds) when it accepted the write. A pre-join address is base58btc(sha256(hashInput)); a pre-join read carries no r and is signed over signing_bytes(\"coasys:inbox-read\", the read without sig). The RNG is one byte stream: the blocks sha256(seed || u64be(i)), i from 0, joined end to end, with the named seed; a draw takes the next bytes where the last one stopped, not at a block start. Each HPKE seal draws 32 bytes that are the ikm of DeriveKeyPair (RFC 9180), and the ephemeral key is the pair that derives, not the draw itself. The inbox seal draws once. The record seal draws the 32-byte record key, then the 24-byte nonce, then 32 bytes for the wrap of each reader in the order of the wrapped keys sorted as strings: d1, d2, recovery. The X25519 secrets are sha256(\"enc secret d<n>\") and sha256(\"recovery secret\").",
   "log": [
     {
       "add": [
@@ -108,18 +108,22 @@
     "sign": "z6MkqSRMEYA6z9ToJjGrH8vYKtjjnRseu48jLPdYDXN8brSa"
   },
   "preAuth": {
-    "signingBytes": "{\"address\":\"EQ1XpAMUZFi13RVHdDrfpMwPzyvMKgwxnoL4nTSyUyyZ\",\"domain\":\"coasys:inbox-read\",\"expires\":1700000060,\"method\":\"GET\",\"nonce\":\"Fr1A1hBxhyyzry4gpRN7dr\",\"path\":\"/v1/inbox/pre/EQ1XpAMUZFi13RVHdDrfpMwPzyvMKgwxnoL4nTSyUyyZ\",\"r\":\"HEtkUQvb8LqPRpB1jE32Zs\",\"sign\":\"z6MkqSRMEYA6z9ToJjGrH8vYKtjjnRseu48jLPdYDXN8brSa\",\"store\":\"did:key:z6MkvzigEXS3hLQEtP2bmc9qZh6YhUJJJypDfXZKquQyz5jQ\"}",
+    "signingBytes": "{\"address\":\"EQ1XpAMUZFi13RVHdDrfpMwPzyvMKgwxnoL4nTSyUyyZ\",\"domain\":\"coasys:inbox-read\",\"expires\":1700000060,\"method\":\"GET\",\"nonce\":\"Fr1A1hBxhyyzry4gpRN7dr\",\"path\":\"/v1/inbox/pre/EQ1XpAMUZFi13RVHdDrfpMwPzyvMKgwxnoL4nTSyUyyZ\",\"sign\":\"z6MkqSRMEYA6z9ToJjGrH8vYKtjjnRseu48jLPdYDXN8brSa\",\"store\":\"did:key:z6MkvzigEXS3hLQEtP2bmc9qZh6YhUJJJypDfXZKquQyz5jQ\"}",
     "value": {
       "address": "EQ1XpAMUZFi13RVHdDrfpMwPzyvMKgwxnoL4nTSyUyyZ",
       "expires": 1700000060,
       "method": "GET",
       "nonce": "Fr1A1hBxhyyzry4gpRN7dr",
       "path": "/v1/inbox/pre/EQ1XpAMUZFi13RVHdDrfpMwPzyvMKgwxnoL4nTSyUyyZ",
-      "r": "HEtkUQvb8LqPRpB1jE32Zs",
-      "sig": "z5wZj1PcbXvZHXjYvGqDqNkUuTgQup16z6g2t9LN51Qfsfq3TGF8ZF6aE5F4yZj6vse7rWB9F31Fe9kfCpugcd7ed",
+      "sig": "z5rHZghTr7RRNPMfGmAN9ywkR9cnZj5f4BAzKzVCUcRiUfkmRcsQS8i1GDoQFEH6t6Gb7sGTQxWFEWKiVCRDbDiAz",
       "sign": "z6MkqSRMEYA6z9ToJjGrH8vYKtjjnRseu48jLPdYDXN8brSa",
       "store": "did:key:z6MkvzigEXS3hLQEtP2bmc9qZh6YhUJJJypDfXZKquQyz5jQ"
     }
+  },
+  "preSeal": {
+    "address": "pre:EQ1XpAMUZFi13RVHdDrfpMwPzyvMKgwxnoL4nTSyUyyZ",
+    "info": "636f617379733a696e626f78007072653a4551315870414d555a4669313352564864447266704d77507a79764d4b6777786e6f4c346e5453795579795a004845746b55517662384c7150527042316a4533325a73",
+    "r": "HEtkUQvb8LqPRpB1jE32Zs"
   },
   "record": {
     "aad": "{\"keyHash\":\"QmPJVx4s1mxZGB7GRauyuEvPFwMHKBxPvmdzpDTCbsz7Av\",\"recoveryKey\":\"z6LSmF5HQpuQ1up6UCoc152Pe3jhQrpJ5EA79q6Zx3gTfTtY\",\"scid\":\"QmNSNTN9zyBE5PXwnU64Uah9C6PeoQqm2wLUoWTuvbuKtL\",\"version\":1}",

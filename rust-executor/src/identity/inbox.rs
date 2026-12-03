@@ -156,15 +156,21 @@ enum Unopened {
     Sealed(String),
 }
 
-/// Opens `sealed`, a message for `address`, with `agent`'s wallet key.
-fn open(agent: &AgentContext, address: &SealedAt, sealed: &str) -> Result<Opened, Unopened> {
+/// Opens `sealed`, a message for `address`, with `agent`'s wallet key; `r` is the device
+/// string's `r` for a pre-join address (a message sealed without it does not open).
+fn open(
+    agent: &AgentContext,
+    address: &SealedAt,
+    r: Option<&str>,
+    sealed: &str,
+) -> Result<Opened, Unopened> {
     let wallet = crate::wallet::wallet_backend();
     let name = agent.wallet_key_name().map_err(|_| Unopened::NoKey)?;
     if !wallet.is_unlocked() || !wallet.key_exists(&name) {
         return Err(Unopened::NoKey);
     }
     wallet
-        .open_sealed(&name, address, sealed)
+        .open_sealed(&name, address, r, sealed)
         .map(Opened)
         .map_err(|e| Unopened::Sealed(e.to_string()))
 }
@@ -571,7 +577,10 @@ impl IdentityService {
         custody_enc: Option<&str>,
     ) -> bool {
         let sealed_at = SealedAt::Pre(read.address.clone());
-        let opened = match open(&read.agent, &sealed_at, &message.sealed) {
+        // The seal covers the device string's `r`, which only the holder that scanned the QR
+        // code has: a ticket from the store, or from anyone who saw only the address and the
+        // device key, does not open and is dropped below (1632-N1, 1635-N2).
+        let opened = match open(&read.agent, &sealed_at, Some(&read.r), &message.sealed) {
             Ok(opened) => opened,
             Err(Unopened::NoKey) => return false,
             Err(Unopened::Sealed(why)) => {
@@ -653,7 +662,7 @@ impl IdentityService {
         }
         let claimed = self
             .claims()
-            .claim_for_main(&offer, custody_enc, None)
+            .claim_for_main_with_r(&offer, custody_enc, None, Some(&read.r))
             .await;
         offer.s.zeroize();
         let taken = match claimed {
@@ -821,10 +830,11 @@ mod tests {
         to: &str,
         to_enc: &str,
         address: &SealedAt,
+        r: Option<&str>,
         body: InboxBody,
     ) -> String {
         let payload = sign_payload(to.into(), body, now(), by_master(log), &log.master).unwrap();
-        seal(to_enc, address, &payload, &mut rand::rngs::OsRng).unwrap()
+        seal(to_enc, address, r, &payload, &mut rand::rngs::OsRng).unwrap()
     }
 
     /// Master key `index` of `log` with the secret `secret`.
@@ -873,6 +883,7 @@ mod tests {
             &world.key,
             &enc,
             &sealed_at,
+            None,
             master_body(&world.log, 0, &world.log.master.to_bytes()),
         );
         world.store.deliver(address, "m1", master);
@@ -913,6 +924,7 @@ mod tests {
             &world.key,
             &custody_enc,
             &sealed_at,
+            None,
             master_body(&world.log, 0, &secret),
         );
         world.store.deliver(address.clone(), "m1", master);
@@ -956,6 +968,7 @@ mod tests {
             &world.key,
             &wallet_enc,
             &sealed_at,
+            None,
             master_body(&world.log, 0, &world.log.master.to_bytes()),
         );
         world.store.deliver(address, "m1", master);
@@ -987,6 +1000,7 @@ mod tests {
             &world.key,
             &custody_enc,
             &sealed_at,
+            None,
             master_body(&world.log, 0, &world.log.master.to_bytes()),
         );
         world.store.deliver(address, "m1", master);
@@ -1014,6 +1028,7 @@ mod tests {
             &world.key,
             &custody_enc,
             &sealed_at,
+            None,
             master_body(&world.log, 0, &secret),
         );
         world.store.deliver(address, "m1", master.clone());
@@ -1030,12 +1045,12 @@ mod tests {
             scid: message.scid.clone(),
             key_id: message.key_id.clone(),
         };
-        let payload = ad4m_identity_core::inbox::open(&custody_secret, &at, &message.sealed)
+        let payload = ad4m_identity_core::inbox::open(&custody_secret, &at, None, &message.sealed)
             .expect("the custody key opens it");
         assert_eq!(payload.body, master_body(&world.log, 0, &secret));
         assert!(
             matches!(
-                open(&world.agent, &at, &message.sealed),
+                open(&world.agent, &at, None, &message.sealed),
                 Err(Unopened::Sealed(_))
             ),
             "the executor's wallet key does not open a message sealed to the custody key"
@@ -1160,6 +1175,18 @@ mod tests {
 
     /// [`push_ticket`] as message `id`.
     fn push_ticket_as(log: &TestLog, store: &FakeStore, device: &DeviceString, id: &str) -> String {
+        push_ticket_sealed_with(log, store, device, id, &device.r)
+    }
+
+    /// [`push_ticket_as`], sealed with `r` as the device string's `r`: a sender that has the
+    /// device key and the address (what a store has) but not the QR code's `r`.
+    fn push_ticket_sealed_with(
+        log: &TestLog,
+        store: &FakeStore,
+        device: &DeviceString,
+        id: &str,
+        r: &str,
+    ) -> String {
         let s = [5u8; 32];
         let offer_id = bs58::encode(rand::random::<[u8; 16]>()).into_string();
         let offer = Offer {
@@ -1185,6 +1212,7 @@ mod tests {
             &device.sign,
             &device.enc,
             &SealedAt::Pre(address.clone()),
+            Some(r),
             ticket,
         );
         store.deliver(InboxAddress::Pre { pre: address }, id, text);
@@ -1253,9 +1281,14 @@ mod tests {
         assert_eq!(announced[0].audience, Audience::LocalOperator);
         let event: LinkTicketEvent = serde_json::from_value(announced[0].payload.clone()).unwrap();
         assert_eq!(event.did, did_of(&log.scid()));
+        // The device-string path: the code covers the string's `r` (1635-N1).
         assert_eq!(
             event.match_code,
-            link::match_code(&log.scid(), &offer_id, &main_key)
+            link::match_code(&log.scid(), &offer_id, &main_key, Some(&device.r))
+        );
+        assert_ne!(
+            event.match_code,
+            link::match_code(&log.scid(), &offer_id, &main_key, None)
         );
         // With an operator record the claim sets none: it needs no accept.
         assert!(!event.needs_accept);
@@ -1352,6 +1385,41 @@ mod tests {
         .await;
         assert!(store.claims.lock().unwrap().is_empty());
         assert!(inbox_events(&mut events).is_empty());
+        ends(&service);
+    }
+
+    /// 1632-N1 / 1635-N1 / 1635-N2: a ticket sealed by a sender without the device string's
+    /// `r` (the store, or anyone who has only the address and the device key) does not open:
+    /// it is acknowledged and dropped, it claims nothing and announces nothing, and the read
+    /// goes on to the holder's ticket behind it.
+    #[tokio::test]
+    async fn a_ticket_sealed_without_r_is_dropped_and_the_read_goes_on() {
+        let log = TestLog::new(97);
+        let attacker = TestLog::new(98);
+        let (service, store) = holder_store(&log);
+        let _record = OperatorRecord::set(&did_of(&log.scid()));
+        let mut events = crate::pubsub::get_global_pubsub().await.subscribe_events();
+        let prepared = prepare_device(&service, None).await.unwrap();
+        let device = DeviceString::parse(&prepared.device).unwrap();
+        let guessed = bs58::encode([9u8; link::DEVICE_R_LEN]).into_string();
+        push_ticket_sealed_with(&attacker, &store, &device, "t0", &guessed);
+        let offer_id = push_ticket_as(&log, &store, &device, "t1");
+
+        until("the claim", || !store.claims.lock().unwrap().is_empty()).await;
+        until("both acknowledgements", || {
+            store.acks.lock().unwrap().len() >= 2
+        })
+        .await;
+        let claims = store.claims.lock().unwrap().clone();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].0, offer_id, "only the holder's ticket is claimed");
+        let mut acks = store.acks.lock().unwrap().clone();
+        acks.sort();
+        assert_eq!(acks, vec!["t0".to_string(), "t1".to_string()]);
+        let announced = inbox_events(&mut events);
+        assert_eq!(announced.len(), 1);
+        let event: LinkTicketEvent = serde_json::from_value(announced[0].payload.clone()).unwrap();
+        assert_eq!(event.did, did_of(&log.scid()));
         ends(&service);
     }
 
@@ -1550,6 +1618,7 @@ mod tests {
             &device.sign,
             &device.enc,
             &SealedAt::Pre(address.clone()),
+            Some(&device.r),
             master_body(&log, 0, &log.master.to_bytes()),
         );
         store.deliver(InboxAddress::Pre { pre: address }, "t1", text);

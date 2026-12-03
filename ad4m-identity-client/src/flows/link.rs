@@ -252,10 +252,13 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
                     // and `canKeepMaster` too) before the master can sign it into the log.
                     link::verify_claim_view(&self.offer, &view)?;
                     return Ok(Claimed {
+                        // The offer-string path: the device scanned this offer, so its id was
+                        // fixed before the device key was known, and no `r` enters the code.
                         match_code: link::match_code(
                             &self.offer.scid,
                             &self.offer.offer_id,
                             &view.device_key,
+                            None,
                         ),
                         device_key: view.device_key.clone(),
                         hint: view.hint.clone(),
