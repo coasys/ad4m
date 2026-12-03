@@ -856,8 +856,13 @@ highest attestation `n` per master. `open_record`, and `decrypt_record` for a re
 elsewhere, take it: they refuse a lower version, a lower `n` of the same master, and a writer the
 log's head no longer lets write under a receipt `seq` below the accepted one, and they raise the
 marks only when the record opens. The core functions store none: the client library keeps each
-identity's `Seen` in its vault, also notes the version and attestation of a write the host took,
-and writes over no record that falls below the marks, a refused writer's included.
+identity's `Seen` in its vault and writes over no record that falls below the marks, a refused
+writer's included. It also raises them from its own write, to the version, the receipt `seq` and
+the attestation `n`, so a receipt backdated under that `seq` is refused with no read in between.
+It does so only when the answer proves the write: it names the version written, and its receipt
+passes the reader's checks above for the envelope written (the answer to `identity.recordPut`
+carries the envelope's `sig`, which the executor made). Any other answer is an error and raises no
+mark.
 
 When the newest version's writer is refused (a `since` at or before its receipt's `time`), no
 reader uses it. A writer still writes the version after it: the host keeps only the newest

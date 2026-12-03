@@ -82,8 +82,9 @@ request box), is informative.
   refuse a lower version (`Rollback`), a receipt seq below `seen.seq` for a writer that cannot
   write at the head (`Backdated`) and a lower attestation `n` of a master (`StaleAttestation`):
   the one rule is `Seen::check`. They raise the marks only when the record opens. A writer
-  raises its own with `Seen::of` and `Seen::raise`, which never lower one. Storing the marks is
-  the client's work, not the core's.
+  checks the receipt for its write (`verify_receipt`), then raises its own with
+  `Seen::of(sealed, receipt)` (version, receipt seq, `n`) and `Seen::raise`, which never lowers
+  one. Storing the marks is the client's work, not the core's.
 - **A recovery key counts only with the current master's attestation**
   (`record::RecoveryAttestation`, `coasys:recovery-key` over `{scid, recoveryKey, keyId, n}`;
   `attest_recovery_key`, `verify_attestation`, `recovery_of`). A device writer passes

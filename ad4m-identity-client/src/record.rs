@@ -7,7 +7,11 @@
 //! which [`crate::WithEncKey`] answers in the app), and the record is decrypted here. A write
 //! ([`write`]) reads the newest version, applies its [`Change`]s ([`merge`]), seals the result
 //! as the next version to every reader of the log at its head, and writes it
-//! (`identity.recordPut`), where the executor's device key signs the envelope. When another
+//! (`identity.recordPut`), where the executor's device key signs the envelope. The answer
+//! must prove the write ([`proven`]): it names the version written, and with its `sig` on the
+//! envelope the store's receipt holds as a read checks it ([`verify_receipt`]), against the
+//! log read again when the receipt's seq is past the one sealed to. Any other answer is
+//! [`ClientError::WriteReceipt`] (the store may hold the write). When another
 //! writer got there first (the store answers a stale version) or the log's readers changed
 //! under the write, it reads and merges again.
 //!
@@ -34,15 +38,16 @@
 //! [`ClientError::ServedRecordVersion`]; a [`RecordError::Backdated`] or
 //! [`RecordError::StaleAttestation`] record is [`ClientError::Record`], like any record that does
 //! not hold, and a [`write`] does not go over it, also when its writer is distrusted. The marks
-//! rise when a record opens, and to a write's version and attestation once the store took it.
+//! rise to a record's version, receipt seq and attestation `n` ([`Seen::of`]) when it opens,
+//! and to a write's once its answer proves it.
 
 use ad4m_identity_core::record::{
     decrypt_record, recovery_of, seal_unsigned, verify_receipt, DeviceEntry, DeviceKind,
-    HoldsMaster, PendingRevocation, PrivateRecord, RecordError, Recovery, Seen,
+    HoldsMaster, PendingRevocation, PrivateRecord, RecordError, Recovery, SealedRecord, Seen,
 };
 use ad4m_identity_core::{KelChain, KeyId, Multikey};
 
-use crate::executor::{ExecutorRpc, RpcError, ViaExecutor};
+use crate::executor::{ExecutorRpc, RecordStored, RpcError, ViaExecutor};
 use crate::request::{chain_of, store_of};
 use crate::vault::Vault;
 use crate::{ClientError, Random, RandomRng};
@@ -355,17 +360,20 @@ async fn write_from<R: ExecutorRpc>(
             key_id,
             &mut RandomRng(random),
         )?;
+        // Read before the put: a failure here writes nothing.
+        let stores = trusted_stores(store_of(executor, did).await?);
         match executor.record_put(&sealed).await {
-            Ok(version) => {
+            Ok(stored) => {
+                // The log may have grown between its read and the store's receipt.
+                let chain = if stored.receipt.seq > chain.head().seq {
+                    chain_of(executor, did).await?
+                } else {
+                    chain
+                };
                 // A version this client wrote is one it read, for the marks: a store serving
-                // back an older one trips on it too.
-                vault.mark_record_seen(
-                    chain.id(),
-                    &Seen {
-                        version,
-                        ..Seen::of(&sealed)
-                    },
-                )?;
+                // back an older one, or backdating a receipt under this one's seq, trips on
+                // them.
+                vault.mark_record_seen(chain.id(), &proven(sealed, stored, &chain, &stores)?)?;
                 return Ok(version);
             }
             Err(e) if moved(&e) => continue,
@@ -373,4 +381,25 @@ async fn write_from<R: ExecutorRpc>(
         }
     }
     Err(ClientError::RecordBusy)
+}
+
+/// The marks of the write of `sealed` that the executor answered with `stored`, when the answer
+/// proves it: it names `sealed`'s version, and its receipt holds, as a read checks it
+/// ([`verify_receipt`]), for `sealed` signed with the answered `sig`, against the log `chain`
+/// and the trusted `stores`. Else [`ClientError::WriteReceipt`].
+fn proven(
+    mut sealed: SealedRecord,
+    stored: RecordStored,
+    chain: &KelChain,
+    stores: &[Multikey],
+) -> Result<Seen, ClientError> {
+    if stored.version != sealed.version {
+        return Err(ClientError::WriteReceipt(RecordError::Receipt(format!(
+            "the answer names version {}, the record written is version {}",
+            stored.version, sealed.version
+        ))));
+    }
+    sealed.sig = stored.sig;
+    verify_receipt(&sealed, &stored.receipt, chain, stores).map_err(ClientError::WriteReceipt)?;
+    Ok(Seen::of(&sealed, &stored.receipt))
 }

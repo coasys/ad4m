@@ -266,7 +266,10 @@ export class IdentityClient {
         return this.#apiClient.call("identity.record", { request });
     }
 
-    /** Writes the next version of the sealed record: the version and the store's receipt for it. */
+    /**
+     * Writes the next version of the sealed record: the version, the stored envelope's `sig`
+     * (the executor signs an envelope sent with an empty one) and the store's receipt for it.
+     */
     async recordPut(record: SealedRecord, request?: SignedRequest): Promise<RecordStored> {
         return this.#apiClient.call("identity.recordPut", { record, request });
     }

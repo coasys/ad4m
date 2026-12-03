@@ -802,9 +802,11 @@ impl TestExecutor {
                     record_core::sign_envelope(&chain, &mut sealed, &self.device).unwrap();
                 }
                 let record = serde_json::to_value(&sealed).unwrap();
-                let (_, body) = self
+                let (_, mut body) = self
                     .as_device("PUT", &format!("/v1/private/{scid}"), Some(&record))
                     .await?;
+                // As the executor: the store's answer with the envelope's signature.
+                body["sig"] = json!(sealed.sig);
                 Ok(body)
             }
             "identity.unwrapRecordKey" => {
@@ -5473,7 +5475,7 @@ async fn a_record_backdated_under_a_revoked_writer_is_refused() {
     .await
     .unwrap();
     revoked.record.unwrap();
-    record::read(&a, &vault, &did).await.unwrap().unwrap();
+    // No read since the revoke: its record write alone raised the seq mark.
     let revoked_at = before.head().seq + 1;
 
     *a.fake().serve_record.borrow_mut() = Some(backdated);
@@ -5665,4 +5667,149 @@ async fn a_record_with_a_receipt_for_another_log_is_refused() {
         ),
         "{read:?}"
     );
+}
+
+/// Forwards to the executor `inner` and changes its answer to `identity.recordPut`: `rewrite`
+/// gets the answer and the envelope as the store holds it.
+struct RewrittenPut<'a> {
+    inner: &'a Adapted,
+    rewrite: &'a dyn Fn(&mut Value, &record_core::SealedRecord),
+}
+
+#[async_trait(?Send)]
+impl ExecutorRpc for RewrittenPut<'_> {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let mut answer = self.inner.call(method, params.clone()).await?;
+        if method == "identity.recordPut" {
+            let mut sealed: record_core::SealedRecord =
+                serde_json::from_value(params["record"].clone()).unwrap();
+            sealed.sig = answer["sig"].as_str().unwrap().to_string();
+            (self.rewrite)(&mut answer, &sealed);
+        }
+        Ok(answer)
+    }
+}
+
+/// A write raises the marks only from an answer that proves it: the version written, and a
+/// receipt that holds for the envelope written, signed by the trusted store over the log.
+/// Any other answer is an error and raises nothing, so later reads still pass.
+#[tokio::test]
+async fn a_write_answer_that_does_not_prove_the_write_raises_no_mark() {
+    use record_core::RecordError;
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 65).await;
+    record::write(&a, &vault, &did, &[], &OsRandom)
+        .await
+        .unwrap();
+    let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
+    let signed = |sealed: &record_core::SealedRecord, at: &Head, key: [u8; 32]| {
+        let key = SigningKey::from_bytes(&key);
+        let receipt =
+            record_core::sign_receipt(chain.id(), sealed, at, SystemClock.now(), &key).unwrap();
+        serde_json::to_value(receipt).unwrap()
+    };
+
+    type Rewrite<'a> = &'a dyn Fn(&mut Value, &record_core::SealedRecord);
+    type Refusal = fn(&RecordError) -> bool;
+    let cases: [(&str, Rewrite, Refusal); 4] = [
+        (
+            "another version",
+            &|answer, _| answer["version"] = json!(1000),
+            |e| matches!(e, RecordError::Receipt(why) if why.contains("version 1000")),
+        ),
+        (
+            "another envelope",
+            &|answer, sealed| {
+                let mut other = sealed.clone();
+                other.nonce.push('1');
+                answer["receipt"] = signed(&other, &chain.head(), STORE_SECRET);
+            },
+            |e| matches!(e, RecordError::Receipt(why) if why.contains("another envelope")),
+        ),
+        (
+            "an unknown store key",
+            &|answer, sealed| answer["receipt"] = signed(sealed, &chain.head(), [99; 32]),
+            |e| matches!(e, RecordError::Receipt(why) if why.contains("not a trusted store")),
+        ),
+        (
+            "another log",
+            &|answer, sealed| {
+                let other = Head {
+                    seq: 0,
+                    hash: hash_bytes(b"another incept"),
+                };
+                answer["receipt"] = signed(sealed, &other, STORE_SECRET);
+            },
+            |e| matches!(e, RecordError::KelHash { seq: 0 }),
+        ),
+    ];
+    for (case, rewrite, expected) in cases {
+        // The marks of the record as it stands, so only the write's answer can move them.
+        record::read(&a, &vault, &did).await.unwrap().unwrap();
+        let before = vault.record_seen(chain.id()).unwrap();
+        let host = ViaExecutor::new(RewrittenPut {
+            inner: a.rpc(),
+            rewrite,
+        });
+        let written = record::write(&host, &vault, &did, &[], &OsRandom).await;
+        assert!(
+            matches!(&written, Err(ClientError::WriteReceipt(e)) if expected(e)),
+            "{case}: {written:?}"
+        );
+        assert_eq!(vault.record_seen(chain.id()).unwrap(), before, "{case}");
+        record::read(&a, &vault, &did).await.unwrap().unwrap();
+    }
+}
+
+/// Forwards to the executor `a`, which publishes `event` before its first record write: the
+/// log grows between the writer's read of it and the store's receipt.
+struct PublishBeforePut<'a> {
+    a: &'a Custody,
+    event: RefCell<Option<Event>>,
+}
+
+#[async_trait(?Send)]
+impl ExecutorRpc for PublishBeforePut<'_> {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        if method == "identity.recordPut" {
+            let event = self.event.borrow_mut().take();
+            if let Some(event) = event {
+                self.a.publish(std::slice::from_ref(&event)).await?;
+            }
+        }
+        self.a.rpc().call(method, params).await
+    }
+}
+
+/// A receipt for a seq past the log the writer sealed to is checked against the log as it is
+/// now, and raises the marks to that seq. A rotation leaves the readers as they are, so the
+/// store takes the write.
+#[tokio::test]
+async fn a_write_the_log_grew_under_is_proven_against_the_new_log() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 66).await;
+    let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
+    let seed = words::seed(&words::from_entropy(&[66; 16]));
+    let rotate = ad4m_identity_core::build::rotate(
+        &chain,
+        &words::master_key(&seed, 1).unwrap(),
+        &words::next_commitment(&seed, 1).unwrap().1,
+        Some(words::next_commitment(&seed, 2).unwrap().0),
+        &[],
+    )
+    .unwrap();
+    let host = ViaExecutor::new(PublishBeforePut {
+        a: &a,
+        event: RefCell::new(Some(rotate)),
+    });
+
+    let version = record::write(&host, &vault, &did, &[], &OsRandom)
+        .await
+        .unwrap();
+    let seen = vault.record_seen(chain.id()).unwrap();
+    assert_eq!((seen.version, seen.seq), (version, chain.head().seq + 1));
 }

@@ -103,6 +103,16 @@ pub struct StoredRecord {
     pub receipt: RecordReceipt,
 }
 
+/// `identity.recordPut`: the version written, the stored envelope's `sig` (the executor signs
+/// an envelope sent with none) and the store's receipt for it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordStored {
+    pub version: u64,
+    pub sig: String,
+    pub receipt: RecordReceipt,
+}
+
 /// `identity.takeMaster`: a master key sealed to this device's enc key, opened by
 /// [`crate::WithEncKey`] with that key, never by the executor. The secret is wiped when this
 /// drops.
@@ -305,16 +315,11 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
         self.call("identity.record", json!({})).await
     }
 
-    /// Writes the next version of the record with the executor's device key; answers the
-    /// version stored.
-    pub async fn record_put(&self, record: &SealedRecord) -> Result<u64, RpcError> {
-        let stored: Value = self
-            .call("identity.recordPut", json!({ "record": json_of(record)? }))
-            .await?;
-        stored["version"].as_u64().ok_or(RpcError {
-            code: 502,
-            message: "identity.recordPut answered no version".into(),
-        })
+    /// Writes the next version of the record with the executor's device key; answers what
+    /// the executor says the store took, unchecked.
+    pub async fn record_put(&self, record: &SealedRecord) -> Result<RecordStored, RpcError> {
+        self.call("identity.recordPut", json!({ "record": json_of(record)? }))
+            .await
     }
 
     /// The record key that `wrapped` (the executor's entry of a record's `wrapped`) seals to
