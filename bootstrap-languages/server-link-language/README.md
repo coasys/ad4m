@@ -256,12 +256,14 @@ summary:
   the JSON `{additions, removals}` of whole links (`author`, `timestamp`,
   `proof`, `data`) and seals it once with AES-256-GCM (fresh nonce per
   batch); `openBatch` reverses it. Neither handles a batch whose JSON passes
-  `MAX_BATCH_BYTES` (10 MB, the server's request limit): `sealBatch` throws,
+  `MAX_BATCH_BYTES` (10 MiB of diff JSON, before compression): `sealBatch` throws,
   and `openBatch` stops decompressing there, so a small brotli bomb fails
   instead of filling the memory. The server sees only
   `{batch: {ciphertext, nonce, key_version}, added, removed}`, the hash lists
   holding each link's `link_hash`, a SHA-256 of its canonical plaintext
-  fields, for OR-Set matching. This language reads only batches, so it
+  fields, for OR-Set matching. The server's request limit (10 MiB by
+  default) counts this whole body, base64 ciphertext and hash lists included.
+  This language reads only batches, so it
   serves rooms made with it. **The
   local store always holds decrypted links; only the wire representation is
   ciphertext.**

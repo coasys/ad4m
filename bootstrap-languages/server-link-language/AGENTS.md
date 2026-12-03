@@ -183,12 +183,14 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   `{additions, removals}` (the `CompressionStream` the runtime provides:
   Deno's runs at quality 6, Node's in the tests at 11, which is slower),
   then seals it once with AES-256-GCM under the newest key version. JSON
-  past `MAX_BATCH_BYTES` (10 MB, the server's request limit) is not sealed,
-  and `openBatch` stops decompressing there, so a brotli bomb from another
+  past `MAX_BATCH_BYTES` (10 MiB of diff JSON, before compression) is not
+  sealed, and `openBatch` stops decompressing there, so a brotli bomb from another
   member fails instead of filling the memory. The
   commit posts `{batch: {ciphertext, nonce, key_version}, added, removed}`:
   the link hashes (`wireLinkHash`) travel in the clear for the server's
-  OR-Set, the links do not. Ciphertext and nonce are base64. A batch can
+  OR-Set, the links do not. Ciphertext and nonce are base64. The server's
+  request limit (10 MiB by default) is a different limit: it counts the whole
+  request body, base64 ciphertext and hash lists included. A batch can
   carry links the server already held; the hash lists name the ones this
   commit or render applies (`named`), so a link is applied only where its
   hash is listed. This language speaks only batches, so it serves rooms

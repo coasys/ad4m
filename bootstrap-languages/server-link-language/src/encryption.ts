@@ -324,8 +324,9 @@ export function wireLinkHash(link: LinkExpression): string {
 }
 
 /**
- * The most bytes the JSON of one batch's diff may take, before compression:
- * the server's default request limit. `sealBatch` does not seal a larger
+ * The most bytes the JSON of one batch's diff may take, before compression.
+ * The server's request limit is a different one: it counts the whole request
+ * body, base64 ciphertext and hash lists included. `sealBatch` does not seal a larger
  * diff, and `openBatch` stops decompressing past it, so a small compressed
  * batch cannot expand without bound in a receiving executor.
  */

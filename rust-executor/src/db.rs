@@ -2175,6 +2175,13 @@ impl Ad4mDb {
         }
     }
 
+    /// Test seam: run `sql` on the connection, e.g. a trigger that fails a write.
+    #[cfg(test)]
+    pub(crate) fn execute_batch(&self, sql: &str) -> Ad4mDbResult<()> {
+        self.conn.execute_batch(sql)?;
+        Ok(())
+    }
+
     pub fn clear_pending_diffs(&self, perspective_uuid: &str, ids: Vec<u64>) -> Ad4mDbResult<()> {
         let id_list = ids
             .iter()
