@@ -18,13 +18,13 @@ use ad4m_identity_client::store::{
     MemoryCheckpoints, StoreEndpoint, ViaStore,
 };
 use ad4m_identity_client::{
-    ClientError, EncKey, EncOpenError, ExecutorRpc, MemoryVault, OsRandom, Random, Secret,
+    ClientError, Clock, EncKey, EncOpenError, ExecutorRpc, MemoryVault, OsRandom, Random, Secret,
     SoftEncKey, SystemClock, Vault, ViaExecutor,
 };
 use ad4m_identity_core::inbox::{
     pre_address, seal, InboxAddress, InboxError, InboxPayload, MASTER_TTL_S,
 };
-use ad4m_identity_core::link::{match_code, DeviceString, OfferKind};
+use ad4m_identity_core::link::{match_code, DeviceString, OfferKind, CONFIRM_GRACE_S, OFFER_TTL_S};
 use ad4m_identity_core::record::{
     DeviceEntry, DeviceKind, HoldsMaster, RecordError, RECORD_KEY_LEN,
 };
@@ -45,6 +45,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::sync::oneshot;
 use tower::ServiceExt;
 
 const STORE_URL: &str = "http://store.test";
@@ -528,6 +529,293 @@ async fn a_cancelled_claim_never_binds() {
             .unwrap_err();
         assert_eq!(refused.code, 404, "{method}: {refused}");
     }
+}
+
+/// Holds one request until the test releases it, so another call can land while a call of the
+/// phone waits for the store.
+#[derive(Default)]
+struct Gate(RefCell<Option<Held>>);
+
+struct Held {
+    url_part: &'static str,
+    reached: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
+impl Gate {
+    /// Holds the next request whose URL has `url_part`: `(reached, release)`. The store gets
+    /// it after the release.
+    fn hold(&self, url_part: &'static str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, on_reached) = oneshot::channel();
+        let (release, on_release) = oneshot::channel();
+        *self.0.borrow_mut() = Some(Held {
+            url_part,
+            reached,
+            release: on_release,
+        });
+        (on_reached, release)
+    }
+}
+
+struct GateHttp {
+    inner: RouterHttp,
+    gate: Rc<Gate>,
+}
+
+#[async_trait(?Send)]
+impl HttpClient for GateHttp {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let held = {
+            let mut slot = self.gate.0.borrow_mut();
+            match slot.as_ref() {
+                Some(held) if request.url.contains(held.url_part) => slot.take(),
+                _ => None,
+            }
+        };
+        if let Some(held) = held {
+            held.reached.send(()).unwrap();
+            held.release.await.unwrap();
+        }
+        self.inner.send(request).await
+    }
+}
+
+/// A clock the test moves.
+#[derive(Clone)]
+struct TestClock(Rc<Cell<u64>>);
+
+impl Clock for TestClock {
+    fn now(&self) -> u64 {
+        self.0.get()
+    }
+}
+
+/// A phone over the `http` and `clock` the test supplies.
+fn phone_with_clock(
+    http: Box<dyn HttpClient>,
+    clock: Box<dyn Clock>,
+    seed: u8,
+) -> ViaExecutor<ViaStore> {
+    let key = SigningKey::from_bytes(&[seed; 32]);
+    let enc = SoftEncKey::from_ed25519(&key);
+    ViaExecutor::new(ViaStore::new(
+        http,
+        Box::new(key),
+        Box::new(enc),
+        clock,
+        Box::new(OsRandom),
+        StoreEndpoint {
+            url: STORE_URL.to_string(),
+            keys: store_keys(),
+        },
+        None,
+    ))
+}
+
+/// A phone whose requests the test can hold.
+fn gated_phone(router: &Router, seed: u8) -> (ViaExecutor<ViaStore>, Rc<Gate>) {
+    let gate = Rc::new(Gate::default());
+    let http = GateHttp {
+        inner: RouterHttp {
+            router: router.clone(),
+        },
+        gate: gate.clone(),
+    };
+    (
+        phone_with_clock(Box::new(http), Box::new(SystemClock), seed),
+        gate,
+    )
+}
+
+/// `identity.cancelJoin` on the phone.
+async fn cancel(e: &ViaExecutor<ViaStore>, offer_id: &Value) {
+    e.cancel_join(offer_id.as_str().unwrap()).await.unwrap();
+}
+
+/// The phone holds no claim under `offer_id`: neither call knows it.
+async fn assert_no_claim(e: &ViaExecutor<ViaStore>, offer_id: &Value) {
+    for method in ["identity.joinStatus", "identity.acceptJoin"] {
+        let refused = e
+            .rpc()
+            .call(method, json!({ "offerId": offer_id }))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, 404, "{method}: {refused}");
+    }
+}
+
+// A call that reads the log for an accepted claim decides on the claim as it is after the read:
+// one cancelled meanwhile binds nothing, even though the log then lists the key.
+#[tokio::test]
+async fn a_claim_cancelled_during_the_log_read_does_not_bind() {
+    let (router, _dir) = store();
+    let holder = phone(&router, 1, None);
+    let holder_vault = MemoryVault::new();
+    let did = create(&holder, &holder_vault, 140).await;
+    let flow = open_offer(&holder, &holder_vault, &did, &OsRandom).await;
+    let (phone_rpc, gate) = gated_phone(&router, 2);
+    let claimed = claim(&phone_rpc, &flow.offer_string(), None).await;
+    accept(&phone_rpc, &claimed["offerId"]).await;
+
+    let (reached, release) = gate.hold("/v1/logs/");
+    let (answer, ()) = tokio::join!(status(&phone_rpc), async {
+        reached.await.unwrap();
+        cancel(&phone_rpc, &claimed["offerId"]).await;
+        confirm(&flow).await;
+        release.send(()).unwrap();
+    });
+
+    assert!(answer["did"].is_null(), "the phone joined: {answer}");
+    assert_eq!(phone_rpc.rpc().identity(), None);
+}
+
+// `joinStatus` answers for the claim as it is after its reads: one cancelled meanwhile is not
+// reported and does not bind.
+#[tokio::test]
+async fn a_claim_cancelled_during_join_status_is_not_answered_as_joined() {
+    let (router, _dir) = store();
+    let holder = phone(&router, 1, None);
+    let holder_vault = MemoryVault::new();
+    let did = create(&holder, &holder_vault, 141).await;
+    let flow = open_offer(&holder, &holder_vault, &did, &OsRandom).await;
+    let (phone_rpc, gate) = gated_phone(&router, 2);
+    let claimed = claim(&phone_rpc, &flow.offer_string(), None).await;
+    accept(&phone_rpc, &claimed["offerId"]).await;
+
+    let (reached, release) = gate.hold("/state?key=");
+    let (answer, ()) = tokio::join!(
+        phone_rpc.rpc().call(
+            "identity.joinStatus",
+            json!({ "offerId": claimed["offerId"] })
+        ),
+        async {
+            reached.await.unwrap();
+            cancel(&phone_rpc, &claimed["offerId"]).await;
+            confirm(&flow).await;
+            release.send(()).unwrap();
+        }
+    );
+
+    assert_eq!(phone_rpc.rpc().identity(), None);
+    let refused = answer.unwrap_err();
+    assert_eq!(refused.code, 404, "{refused}");
+}
+
+// An accept that waits for the log of an earlier accepted claim does not bring back a claim
+// cancelled meanwhile.
+#[tokio::test]
+async fn a_claim_cancelled_during_its_accept_stays_cancelled() {
+    let (router, _dir) = store();
+    let person = phone(&router, 1, None);
+    let person_vault = MemoryVault::new();
+    let did = create(&person, &person_vault, 143).await;
+    let other = phone(&router, 2, None);
+    let other_vault = MemoryVault::new();
+    let other_did = create(&other, &other_vault, 144).await;
+    let first = open_offer(&person, &person_vault, &did, &OsRandom).await;
+    let second = open_offer(&other, &other_vault, &other_did, &OsRandom).await;
+    let (phone_rpc, gate) = gated_phone(&router, 3);
+    let earlier = claim(&phone_rpc, &first.offer_string(), None).await;
+    accept(&phone_rpc, &earlier["offerId"]).await;
+    let later = claim(&phone_rpc, &second.offer_string(), None).await;
+
+    let (reached, release) = gate.hold("/v1/logs/");
+    let (accepted, ()) = tokio::join!(
+        phone_rpc.accept_join(later["offerId"].as_str().unwrap()),
+        async {
+            reached.await.unwrap();
+            cancel(&phone_rpc, &later["offerId"]).await;
+            release.send(()).unwrap();
+        }
+    );
+
+    assert!(accepted.is_err(), "a cancelled claim was accepted");
+    confirm(&second).await;
+    assert_unbound(&phone_rpc).await;
+    assert_no_claim(&phone_rpc, &later["offerId"]).await;
+}
+
+// A claim nobody accepted is dropped once the store can no longer take its offer's `add`; an
+// accepted one stays.
+#[tokio::test]
+async fn a_held_claim_expires_with_its_offer_and_an_accepted_one_does_not() {
+    let (router, _dir) = store();
+    let person = phone(&router, 1, None);
+    let person_vault = MemoryVault::new();
+    let did = create(&person, &person_vault, 145).await;
+    let other = phone(&router, 2, None);
+    let other_vault = MemoryVault::new();
+    let other_did = create(&other, &other_vault, 146).await;
+    let theirs = open_offer(&person, &person_vault, &did, &OsRandom).await;
+    let unanswered = open_offer(&other, &other_vault, &other_did, &OsRandom).await;
+
+    let start = SystemClock.now();
+    let clock = TestClock(Rc::new(Cell::new(start)));
+    let http = RouterHttp {
+        router: router.clone(),
+    };
+    let phone_rpc = phone_with_clock(Box::new(http), Box::new(clock.clone()), 3);
+    let held = claim(&phone_rpc, &unanswered.offer_string(), None).await;
+    clock.0.set(start + OFFER_TTL_S + CONFIRM_GRACE_S - 1);
+    let join = join_status(&phone_rpc, &held["offerId"]).await;
+    assert_eq!(join["state"], json!("awaiting-accept"), "{join}");
+    clock.0.set(start + OFFER_TTL_S + CONFIRM_GRACE_S);
+    assert_no_claim(&phone_rpc, &held["offerId"]).await;
+
+    clock.0.set(start);
+    let accepted = claim(&phone_rpc, &theirs.offer_string(), None).await;
+    accept(&phone_rpc, &accepted["offerId"]).await;
+    clock.0.set(start + OFFER_TTL_S + CONFIRM_GRACE_S);
+    confirm(&theirs).await;
+    let join = join_status(&phone_rpc, &accepted["offerId"]).await;
+    assert_eq!(join["keyId"], json!("d2"), "{join}");
+}
+
+// Whoever saw the device string can deliver tickets without end: three claims are held at once,
+// and a later ticket waits in the store until one of them is cancelled.
+#[tokio::test]
+async fn a_ticket_past_three_held_claims_waits_for_a_free_place() {
+    let (router, _dir) = store();
+    let phone_rpc = phone(&router, 9, None);
+    let prepared = phone_rpc
+        .rpc()
+        .call("identity.prepareDevice", json!({}))
+        .await
+        .unwrap();
+    let device = DeviceString::parse(prepared["device"].as_str().unwrap()).unwrap();
+
+    let mut held = Vec::new();
+    let mut waiting = String::new();
+    for n in 0..4u8 {
+        let holder = phone(&router, 1 + n, None);
+        let vault = MemoryVault::new();
+        let did = create(&holder, &vault, 147 + n).await;
+        LinkFlow::scan(
+            &holder,
+            &vault,
+            &did,
+            OfferKind::Device,
+            &device,
+            STORE_URL,
+            &SystemClock,
+            &OsRandom,
+        )
+        .await
+        .unwrap();
+        let entries = inbox(&phone_rpc).await;
+        if n < 3 {
+            assert_eq!(entries.len(), 1, "ticket {n}: {entries:?}");
+            held.push(entries[0]["offerId"].clone());
+        } else {
+            assert!(entries.is_empty(), "a fourth claim was held: {entries:?}");
+            waiting = did;
+        }
+    }
+
+    cancel(&phone_rpc, &held[0]).await;
+    let entries = inbox(&phone_rpc).await;
+    assert_eq!(entries.len(), 1, "the waiting ticket: {entries:?}");
+    assert_eq!(entries[0]["did"], json!(waiting));
 }
 
 /// A `Random` that counts: two of them draw the same bytes in the same order, so two offers

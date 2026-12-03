@@ -35,7 +35,14 @@
 //! [`ViaStore::identity`], keeps it in its own storage and passes it to [`ViaStore::new`];
 //! with `None`, a log that lists the key binds nothing, since whoever confirms this
 //! device's claim of their offer can put the key into their log. A claim is held in memory: after a restart before the
-//! identity is set, no claim of before binds.
+//! identity is set, no claim of before binds. A call that waits for the store decides on the
+//! claim as it is afterwards, so one cancelled meanwhile neither binds nor is answered.
+//!
+//! What is held is bounded. A claim nobody accepted is dropped, as a cancelled one is,
+//! [`OFFER_TTL_S`] + [`CONFIRM_GRACE_S`] after it was made (by `clock`): the store takes no
+//! `add` of its offer after that. And as the executor's pre-join read, `identity.inbox` takes
+//! no further ticket while three claims wait for an accept; the messages stay in the store
+//! until a claim is cancelled, accepted or dropped.
 //!
 //! Every call is one store route, as the executor's backend maps them (`rust-executor`'s
 //! identity module, and the agent language's `store.rs`, which sends the same canonical
@@ -74,7 +81,7 @@
 //! `Builder::new_current_thread` runtime), with no tokio multi-thread runtime and no `Send`
 //! bound.
 
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -84,7 +91,9 @@ use ad4m_identity_core::inbox::{
     check_payload, pre_address, sign_pre_auth, Accept, InboxAddress, InboxBody, InboxPayload,
     PreInboxAuth,
 };
-use ad4m_identity_core::link::{decode_secret, make_claim, match_code, DeviceString, OfferString};
+use ad4m_identity_core::link::{
+    decode_secret, make_claim, match_code, DeviceString, OfferString, CONFIRM_GRACE_S, OFFER_TTL_S,
+};
 use ad4m_identity_core::record::{
     envelope_signing_bytes, HolderFact, SealedRecord, RECORD_KEY_LEN,
 };
@@ -123,6 +132,12 @@ const MAX_PAGES: usize = 64;
 /// [`MAX_REPLY_BYTES`], about 1 GiB): a store cannot make a phone hold a gigabyte for one
 /// answer.
 const MAX_STORE_LOG_BYTES: usize = 32 << 20;
+/// How long a claim nobody accepted is held: an offer lives [`OFFER_TTL_S`] at most, and the
+/// store takes its `add` [`CONFIRM_GRACE_S`] past that.
+const HELD_CLAIM_TTL_S: u64 = OFFER_TTL_S + CONFIRM_GRACE_S;
+/// While this many claims wait for an accept, `identity.inbox` takes no further ticket — the
+/// executor's `MAX_HELD_TICKETS`.
+const MAX_HELD_TICKETS: usize = 3;
 /// `identity.prepareDevice`'s device string lives this long, as on the executor.
 const DEVICE_STRING_TTL_S: u64 = 300;
 /// The request box's default time to live, as the executor's `post_request`.
@@ -162,6 +177,11 @@ fn no_identity() -> RpcError {
         409,
         "no-identity: this device's key speaks for no identity".to_string(),
     )
+}
+
+/// `404`: this device holds no claim under the offer id.
+fn no_claim() -> RpcError {
+    error(404, "not-found: no claim of this device")
 }
 
 /// A claim or an accept on a device that is a device of `scid` already.
@@ -483,6 +503,8 @@ struct Prepared {
 struct Join {
     scid: String,
     accepted: bool,
+    /// When the claim is dropped if nobody accepted it (unix seconds, by `clock`).
+    until: u64,
 }
 
 /// This device key's position in its identity's log: `key_id` at the verified `head` a
@@ -515,7 +537,8 @@ pub struct ViaStore {
     can_keep_master: bool,
     /// The SCID this device's key speaks for, once settled.
     identity: RefCell<Option<String>>,
-    /// offer id → the claim this device made of it. Only an accepted one can bind.
+    /// offer id → the claim this device made of it. Only an accepted one can bind. Read it
+    /// through [`ViaStore::joins`], which drops what expired.
     joins: RefCell<BTreeMap<String, Join>>,
     /// The pre-join inbox `identity.prepareDevice` opened, until its device string expires.
     prepared: RefCell<Option<Prepared>>,
@@ -839,8 +862,7 @@ impl ViaStore {
             return Ok(Some(scid.clone()));
         }
         let accepted = self
-            .joins
-            .borrow()
+            .joins()
             .values()
             .find(|join| join.accepted)
             .map(|join| join.scid.clone());
@@ -848,11 +870,33 @@ impl ViaStore {
             return Ok(None);
         };
         let (chain, _head) = self.chain(&scid).await?;
-        if chain.state().device_key_id_of(&self.device.key()).is_none() {
-            return Ok(None);
+        Ok(self.bind(&scid, &chain))
+    }
+
+    /// Binds `scid` if `chain` lists this device's key and an accept of it stands, and answers
+    /// the SCID this device speaks for. It runs after a log read and asks what is held now: a
+    /// `identity.cancelJoin` that ended during the read leaves nothing to bind.
+    fn bind(&self, scid: &str, chain: &KelChain) -> Option<String> {
+        let mut identity = self.identity.borrow_mut();
+        if identity.is_none()
+            && chain.state().device_key_id_of(&self.device.key()).is_some()
+            && self
+                .joins()
+                .values()
+                .any(|join| join.accepted && join.scid == scid)
+        {
+            *identity = Some(scid.to_string());
         }
-        *self.identity.borrow_mut() = Some(scid.clone());
-        Ok(Some(scid))
+        identity.clone()
+    }
+
+    /// The claims held now. One nobody accepted is gone once its time is over, as a cancelled
+    /// one is.
+    fn joins(&self) -> RefMut<'_, BTreeMap<String, Join>> {
+        let now = self.clock.now();
+        let mut joins = self.joins.borrow_mut();
+        joins.retain(|_, join| join.accepted || now < join.until);
+        joins
     }
 
     /// This device key's position in its identity's log: `scid`, `key_id` and the verified
@@ -1230,8 +1274,7 @@ impl ViaStore {
         }
         // `acceptJoin` names a claim by its offer id alone, which the offer's maker chooses.
         if self
-            .joins
-            .borrow()
+            .joins()
             .get(&offer.offer_id)
             .is_some_and(|held| held.scid != offer.scid)
         {
@@ -1265,12 +1308,12 @@ impl ViaStore {
             .await?;
         // A repeat of a claim keeps what the person decided about it.
         let accepted = self
-            .joins
-            .borrow_mut()
+            .joins()
             .entry(offer.offer_id.clone())
             .or_insert_with(|| Join {
                 scid: offer.scid.clone(),
                 accepted: false,
+                until: self.clock.now().saturating_add(HELD_CLAIM_TTL_S),
             })
             .accepted;
         Ok(json!({
@@ -1285,9 +1328,10 @@ impl ViaStore {
 
     /// `identity.joinStatus`: the offer's `state` for this device's key. While the claim is not
     /// accepted, a `claimed` or `spent` offer answers `awaiting-accept` and nothing binds. On
-    /// `spent` of an accepted one the log lists the key and `identity` settles.
+    /// `spent` of an accepted one the log lists the key and `identity` settles. A claim
+    /// cancelled while the store answered is `404`.
     async fn join_status(&self, params: &Value) -> Result<Value, RpcError> {
-        let (offer_id, Join { scid, accepted }) = self.join_of(params)?;
+        let (offer_id, Join { scid, .. }) = self.join_of(params)?;
         let progress = self
             .fetch(
                 "GET",
@@ -1299,6 +1343,7 @@ impl ViaStore {
                 Auth::None,
             )
             .await?;
+        let accepted = self.join_still_held(params, &scid)?.accepted;
         let state = match progress["state"].as_str() {
             Some("claimed" | "spent") if !accepted => json!("awaiting-accept"),
             _ => progress["state"].clone(),
@@ -1311,9 +1356,10 @@ impl ViaStore {
         });
         if state == "spent" {
             let (chain, _head) = self.chain(&scid).await?;
-            if let Some(key_id) = chain.state().device_key_id_of(&self.device.key()) {
-                *self.identity.borrow_mut() = Some(scid.clone());
-                out["keyId"] = json!(key_id);
+            if self.bind(&scid, &chain).as_ref() == Some(&scid) {
+                if let Some(key_id) = chain.state().device_key_id_of(&self.device.key()) {
+                    out["keyId"] = json!(key_id);
+                }
             }
         }
         Ok(out)
@@ -1324,13 +1370,18 @@ impl ViaStore {
         let offer_id = params["offerId"]
             .as_str()
             .ok_or_else(|| bad_request("offerId"))?;
-        let join = self
-            .joins
-            .borrow()
-            .get(offer_id)
-            .cloned()
-            .ok_or_else(|| error(404, "not-found: no claim of this device"))?;
+        let join = self.joins().get(offer_id).cloned().ok_or_else(no_claim)?;
         Ok((offer_id.to_string(), join))
+    }
+
+    /// The claim of `scid` that `params.offerId` still names, asked again after an await: `404`
+    /// when it was cancelled or dropped meanwhile.
+    fn join_still_held(&self, params: &Value, scid: &str) -> Result<Join, RpcError> {
+        let (_, join) = self.join_of(params)?;
+        if join.scid != scid {
+            return Err(no_claim());
+        }
+        Ok(join)
     }
 
     /// `identity.acceptJoin`: the person on this device accepts the claim of `offerId`, the one
@@ -1343,11 +1394,12 @@ impl ViaStore {
             if let Some(scid) = self.scid_of_self().await? {
                 return Err(already_linked(&scid));
             }
+            // A cancel that ended during the log read is final: nothing is accepted.
             let accepted = Join {
                 accepted: true,
-                ..join
+                ..self.join_still_held(params, &join.scid)?
             };
-            *self.joins.borrow_mut() = BTreeMap::from([(offer_id, accepted)]);
+            *self.joins() = BTreeMap::from([(offer_id, accepted)]);
             self.prepared.take();
         }
         Ok(json!({ "accepted": true }))
@@ -1363,7 +1415,7 @@ impl ViaStore {
                 "already-joined: this device is a device of the identity already",
             ));
         }
-        self.joins.borrow_mut().remove(&offer_id);
+        self.joins().remove(&offer_id);
         Ok(json!({ "cancelled": true }))
     }
 
@@ -1462,6 +1514,12 @@ impl ViaStore {
                     )
                     .await?;
                 for message in listed.as_array().cloned().unwrap_or_default() {
+                    // At the cap the other messages wait in the store, as on the executor.
+                    if self.joins().values().filter(|join| !join.accepted).count()
+                        >= MAX_HELD_TICKETS
+                    {
+                        break;
+                    }
                     if let Some(entry) = self.take_ticket(&pre, &message).await? {
                         entries.push(entry);
                     }
