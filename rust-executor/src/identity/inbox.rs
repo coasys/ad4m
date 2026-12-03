@@ -27,7 +27,10 @@
 //!   first-link rule); its match code covers `r`. A claim that needs no accept ends the read;
 //!   a first-run claim held for `identity.acceptJoin` does not, so a later ticket (the
 //!   person's own, behind one from whoever else saw the QR code) is claimed and announced too,
-//!   up to [`MAX_HELD_TICKETS`]. With the custody service's key (`enc`, custody channel only) the claim
+//!   while fewer than [`MAX_HELD_TICKETS`] of the read's claims are held. At that many, later
+//!   tickets wait in the store until a held claim is cancelled or its offer ends.
+//!   `identity.acceptJoin` ends the read and cancels the other held claims the reads made.
+//!   With the custody service's key (`enc`, custody channel only) the claim
 //!   says `canKeepMaster` and carries that key; without it, neither. A claim sends
 //!   `link-ticket` (the identity and the match code). A master key never travels before a
 //!   device joins: one found there is dropped with an alarm.
@@ -54,6 +57,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroize;
 
 use super::cache::CacheError;
+use super::claim::ClaimService;
 use super::device::{device_key, enc_key_of, WalletSigner, REQUEST_TTL_S};
 use super::record::DevicePosition;
 use super::service::{backend_error, db, error, now, IdentityService};
@@ -82,10 +86,11 @@ const PRE_MIN_ROUND: Duration = Duration::from_secs(1);
 /// at this bound starts again from the first message in the next one.
 const INBOX_PAGES_PER_ROUND: usize = 8;
 
-/// The most tickets one device string's read claims while each waits for the person's accept
+/// The most claims of one device string's read that wait for the person's accept at once
 /// (a first-run desktop). A held claim binds nothing, so the read goes on after one: a ticket
-/// of whoever else saw the QR code does not stop the person's own (1635-N2). Each is announced
-/// with its own match code, and the person accepts the one their other device shows.
+/// of whoever else saw the QR code does not stop the person's own. Each is announced with its
+/// own match code, and the person accepts the one their other device shows. A held claim that
+/// is cancelled, or whose offer ended, frees its place.
 pub(crate) const MAX_HELD_TICKETS: usize = 3;
 
 /// What the executor holds of its inbox: never a body.
@@ -489,18 +494,26 @@ impl PreRead {
 }
 
 /// What [`IdentityService::take_ticket`] did with one pre-join message.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Taken {
     /// No claim: the message was dropped, or waits for the next round.
     Nothing,
     /// A claim that binds once the holder confirms: the read ends.
     Claimed,
     /// A first-run claim that waits for the person's accept: the read goes on.
-    Held,
+    Held(HeldClaim),
 }
 
-/// Reads the pre-join inbox of `read` until it expires, `prepared` is ended, a ticket led to
-/// a claim that needs no accept, or [`MAX_HELD_TICKETS`] claims wait for one.
+/// A claim of a pre-join read that waits for the person's accept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeldClaim {
+    did: String,
+    offer_id: String,
+}
+
+/// Reads the pre-join inbox of `read` until it expires, `prepared` is ended (also by
+/// `identity.acceptJoin`) or a ticket led to a claim that needs no accept. While
+/// [`MAX_HELD_TICKETS`] claims wait for one, it takes no further ticket.
 async fn read_pre_inbox(
     service: Arc<IdentityService>,
     read: PreRead,
@@ -511,10 +524,12 @@ async fn read_pre_inbox(
     let address = InboxAddress::Pre {
         pre: read.address.clone(),
     };
-    let mut held = 0;
+    let mut held: Vec<HeldClaim> = vec![];
     while now() < read.expires && !done.is_cancelled() {
         let started = Instant::now();
         let mut claimed = false;
+        // [`MAX_HELD_TICKETS`] claims are held: the other messages wait.
+        let mut full = false;
         // A round walks the pages from the first: a message kept for the next round (a log not
         // readable now, a claim the store refused for now) must not hide the ones behind it.
         let mut after = 0;
@@ -543,22 +558,31 @@ async fn read_pre_inbox(
                 if done.is_cancelled() {
                     break;
                 }
+                if held.len() >= MAX_HELD_TICKETS {
+                    service.drop_ended_claims(&read, &mut held).await;
+                    full = held.len() >= MAX_HELD_TICKETS;
+                    if full {
+                        break;
+                    }
+                }
                 match service
                     .take_ticket(&read, &prepared, message, custody_enc.as_deref())
                     .await
                 {
                     Taken::Nothing => {}
                     Taken::Claimed => claimed = true,
-                    Taken::Held => {
-                        held += 1;
-                        claimed = held >= MAX_HELD_TICKETS;
+                    // A second ticket for a held offer takes no second place.
+                    Taken::Held(claim) => {
+                        if !held.contains(&claim) {
+                            held.push(claim);
+                        }
                     }
                 }
                 if claimed {
                     break;
                 }
             }
-            if claimed || done.is_cancelled() {
+            if claimed || full || done.is_cancelled() {
                 break;
             }
         }
@@ -595,11 +619,43 @@ impl IdentityService {
         }
     }
 
+    /// Drops from `held` every claim that no longer waits for an accept: cancelled or accepted
+    /// here, or its offer ended at the store. A store that cannot answer now ends nothing.
+    async fn drop_ended_claims(&self, read: &PreRead, held: &mut Vec<HeldClaim>) {
+        let Ok((_, key)) = device_key(&read.agent) else {
+            return;
+        };
+        for claim in std::mem::take(held) {
+            let waits = match db(|db| db.join(&claim.offer_id)) {
+                Ok(Some(join)) => ClaimService::held(&join).unwrap_or(true),
+                Ok(None) => false,
+                Err(_) => true,
+            };
+            if !waits {
+                continue;
+            }
+            let state = self
+                .backend
+                .offer_state(&claim.did, &claim.offer_id, &key, 0)
+                .await;
+            let ended = match state {
+                Ok(progress) => matches!(
+                    progress.state.as_str(),
+                    "expired" | "cancelled" | "superseded" | "contested"
+                ),
+                Err(e) => matches!(e, super::backend::IdentityError::NotFound),
+            };
+            if !ended {
+                held.push(claim);
+            }
+        }
+    }
+
     /// One message of a pre-join inbox: a valid ticket is claimed for the main agent, and the
     /// claim sends `link-ticket`. [`Taken::Held`] for a claim that waits for the person's
-    /// accept (the read goes on), [`Taken::Claimed`] for one that does not. Every message it acts on, or that is for
-    /// no one here, is acknowledged; one whose identity's log cannot be read now waits for
-    /// the next round.
+    /// accept (the read goes on), [`Taken::Claimed`] for one that does not. Every message it
+    /// acts on, or that is for no one here, is acknowledged; one whose identity's log cannot be
+    /// read now waits for the next round.
     async fn take_ticket(
         &self,
         read: &PreRead,
@@ -703,6 +759,14 @@ impl IdentityService {
                     claim.offer_id,
                     claim.match_code
                 );
+                let taken = if claim.needs_accept {
+                    Taken::Held(HeldClaim {
+                        did: did.clone(),
+                        offer_id: claim.offer_id.clone(),
+                    })
+                } else {
+                    Taken::Claimed
+                };
                 // After the claim: the code the device shows is the one the holder sees.
                 publish(
                     Topic::LinkTicket,
@@ -714,11 +778,7 @@ impl IdentityService {
                         needs_accept: claim.needs_accept,
                     },
                 );
-                if claim.needs_accept {
-                    Taken::Held
-                } else {
-                    Taken::Claimed
-                }
+                taken
             }
             Err(e) => {
                 log::warn!(
@@ -767,6 +827,44 @@ impl IdentityService {
         .await
         .map_err(|e| WsRpcError::internal(format!("ending the device string failed: {e}")))?
     }
+
+    /// `identity.acceptJoin` accepted the claim of `accepted`: every pre-join read ends, and
+    /// every other claim the reads made that still waits for an accept is cancelled, once the
+    /// round under way finished. It runs in a task of its own, so a dropped call still cancels.
+    pub(crate) async fn end_reads_for_accept(&self, accepted: &str) -> Result<(), WsRpcError> {
+        let reads: Vec<Arc<Prepared>> = self.inbox.prepared().clone();
+        for read in &reads {
+            read.done.cancel();
+        }
+        tokio::spawn(drop_other_claims(reads, accepted.to_string()))
+            .await
+            .map_err(|e| WsRpcError::internal(format!("ending the pre-join read failed: {e}")))?
+    }
+}
+
+/// Cancels every claim of `reads` that waits for an accept, except `accepted`'s.
+async fn drop_other_claims(reads: Vec<Arc<Prepared>>, accepted: String) -> Result<(), WsRpcError> {
+    let (agent_did, _) = device_key(&AgentContext::main_agent()).map_err(WsRpcError::internal)?;
+    for read in reads {
+        drop(read.turn.lock().await);
+        let offers = read.offers().clone();
+        for offer_id in offers {
+            if offer_id == accepted {
+                continue;
+            }
+            let Some(join) = db(|db| db.join(&offer_id))? else {
+                continue;
+            };
+            if ClaimService::held(&join)? {
+                db(|db| db.cancel_join(&offer_id, &agent_did))?;
+                log::info!(
+                    "identity: the held claim of offer {offer_id} is dropped: another one is \
+                     accepted"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Waits for the round of `prepared`'s read under way (its `done` is cancelled, so no later
@@ -1611,12 +1709,11 @@ mod tests {
         ends(&service);
     }
 
-    /// 1635-N2: on a first-run desktop a claim is held until the person accepts it, so the
+    /// On a first-run desktop a claim is held until the person accepts it, so the
     /// first ticket that verifies must not end the read: someone who saw the QR code (and so
     /// has `r`) could otherwise stop it with a ticket of their own before the person's
     /// arrives. The read goes on, every valid ticket is claimed (held) and announced with its
-    /// own code, so the person accepts the one whose code their other device shows. At most
-    /// [`MAX_HELD_TICKETS`] are taken; then the read ends.
+    /// own code, so the person accepts the one whose code their other device shows.
     #[tokio::test]
     async fn a_second_valid_ticket_is_still_offered_while_the_first_awaits_accept() {
         let log = TestLog::new(99);
@@ -1666,20 +1763,160 @@ mod tests {
             })
             .collect();
         assert_eq!(offers, vec![(first, true), (second, true)]);
+        ends(&service);
+    }
 
-        // The bound: after MAX_HELD_TICKETS held claims the read ends.
-        for i in 2..MAX_HELD_TICKETS + 1 {
-            push_ticket_as(&log, &store, &device, &format!("t{}", i + 1));
+    /// A first-run desktop with no operator record and no identity, until dropped.
+    struct FirstRun {
+        _record: OperatorRecord,
+        _channel: crate::config::CustodyChannelForTest,
+    }
+
+    impl FirstRun {
+        fn new() -> Self {
+            let (main_did, _) = device_key(&AgentContext::main_agent()).unwrap();
+            Ad4mDb::with_global_instance(|db| db.set_operator_record_for_test(None)).unwrap();
+            Ad4mDb::with_global_instance(|db| db.clear_agent_identity_for_test(&main_did)).unwrap();
+            FirstRun {
+                _record: OperatorRecord,
+                _channel: crate::config::CustodyChannelForTest::on(),
+            }
         }
-        until("the read ends", || {
+    }
+
+    fn accept_of(offer_id: &str) -> Option<crate::db::JoinAccept> {
+        Ad4mDb::with_global_instance(|db| db.join(offer_id))
+            .unwrap()
+            .map(|j| j.accept)
+    }
+
+    /// A holder's pre-join write names its bound offer without `r`, as the store's `bind` does,
+    /// and passes through to the agent language.
+    #[tokio::test]
+    async fn a_pre_join_write_with_its_bound_offer_reaches_the_store() {
+        let log = TestLog::new(105);
+        let (service, store) = holder_store(&log);
+        let params: InboxPutParams = serde_json::from_value(serde_json::json!({
+            "address": {"pre": "zPre"},
+            "sealed": "sealed-bytes",
+            "bind": {"scid": log.scid(), "offerId": "offer", "sign": "z6Mk"},
+            "request": {
+                "req": {
+                    "did": did_of(&log.scid()), "store": "did:key:zStore", "keyId": "m0",
+                    "kelSeq": 0, "kelHash": "zHash", "method": "PUT",
+                    "path": "/v1/inbox/pre/zPre", "bodyHash": "zBody", "nonce": "zNonce",
+                    "expires": now() + 60
+                },
+                "sig": "zSig"
+            }
+        }))
+        .expect("a bind without r is a whole write");
+        service.inbox_put(&params).await.unwrap();
+        assert_eq!(store.inbox.lock().unwrap()[0].1.sealed, "sealed-bytes");
+    }
+
+    /// "Show my code" at a first run, then [`MAX_HELD_TICKETS`] tickets, all claimed and held,
+    /// and one more that waits: the pre-join read took the held claims' places.
+    async fn full_of_held_claims(
+        log: &TestLog,
+        service: &Arc<IdentityService>,
+        store: &FakeStore,
+    ) -> (Vec<String>, String) {
+        let prepared = prepare_device(service, Some(custody_key(44).1))
+            .await
+            .unwrap();
+        let device = DeviceString::parse(&prepared.device).unwrap();
+        let held: Vec<String> = (1..=MAX_HELD_TICKETS)
+            .map(|i| push_ticket_as(log, store, &device, &format!("t{i}")))
+            .collect();
+        until("the held claims", || {
+            store.claims.lock().unwrap().len() == MAX_HELD_TICKETS
+        })
+        .await;
+        let waiting = push_ticket_as(log, store, &device, "waiting");
+        // Two more reads from the first message: a whole round saw the waiting ticket.
+        let rounds = || {
+            let afters = store.inbox_afters.lock().unwrap();
+            afters.iter().filter(|after| **after == 0).count()
+        };
+        let before = rounds();
+        until("a round over the waiting ticket", || rounds() >= before + 2).await;
+        assert_eq!(
+            store.claims.lock().unwrap().len(),
+            MAX_HELD_TICKETS,
+            "no more than MAX_HELD_TICKETS claims are held at once"
+        );
+        (held, waiting)
+    }
+
+    /// The cap counts the claims held now: a held claim that is cancelled here, or whose offer
+    /// ends at the store, frees its place, and the ticket that waited is claimed.
+    #[tokio::test]
+    async fn a_held_claim_that_ends_frees_its_place_for_a_waiting_ticket() {
+        for end in ["cancelJoin", "cancelled", "expired"] {
+            let log = TestLog::new(103);
+            let (service, store) = holder_store(&log);
+            let _first_run = FirstRun::new();
+            let (held, waiting) = full_of_held_claims(&log, &service, &store).await;
+
+            if end == "cancelJoin" {
+                service
+                    .claims()
+                    .cancel_join(&AgentContext::main_agent(), &held[1])
+                    .unwrap();
+            } else {
+                store
+                    .offer_states
+                    .lock()
+                    .unwrap()
+                    .insert(held[1].clone(), end.to_string());
+            }
+
+            until(&format!("the waiting ticket's claim after {end}"), || {
+                store.claims.lock().unwrap().len() == MAX_HELD_TICKETS + 1
+            })
+            .await;
+            assert_eq!(store.claims.lock().unwrap()[MAX_HELD_TICKETS].0, waiting);
+            assert_eq!(accept_of(&waiting), Some(crate::db::JoinAccept::Awaiting));
+            ends(&service);
+        }
+    }
+
+    /// `identity.acceptJoin` ends the pre-join read and cancels the other held claims: no
+    /// later ticket is claimed, and only the accepted claim can bind.
+    #[tokio::test]
+    async fn accepting_a_held_claim_ends_the_read_and_drops_the_others() {
+        use crate::db::JoinAccept;
+        let log = TestLog::new(104);
+        let (service, store) = holder_store(&log);
+        let _first_run = FirstRun::new();
+        let prepared = prepare_device(&service, Some(custody_key(44).1))
+            .await
+            .unwrap();
+        let device = DeviceString::parse(&prepared.device).unwrap();
+        let first = push_ticket_as(&log, &store, &device, "t1");
+        let second = push_ticket_as(&log, &store, &device, "t2");
+        until("both claims", || {
+            accept_of(&first).is_some() && accept_of(&second).is_some()
+        })
+        .await;
+
+        service
+            .claims()
+            .accept_join(&AgentContext::main_agent(), &second)
+            .await
+            .unwrap();
+
+        assert!(
             service
                 .inbox
                 .prepared()
                 .iter()
-                .all(|p| p.done.is_cancelled())
-        })
-        .await;
-        assert_eq!(store.claims.lock().unwrap().len(), MAX_HELD_TICKETS);
+                .all(|p| p.done.is_cancelled()),
+            "the read ended"
+        );
+        assert_eq!(accept_of(&second), Some(JoinAccept::Accepted));
+        assert_eq!(accept_of(&first), Some(JoinAccept::Cancelled));
         ends(&service);
     }
 
@@ -1959,6 +2196,7 @@ mod tests {
         let refused = service
             .claims()
             .accept_join(&AgentContext::main_agent(), &offer_id)
+            .await
             .unwrap_err();
         assert_eq!(refused.code, 409);
         assert!(

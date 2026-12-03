@@ -2250,6 +2250,7 @@ mod tests {
             let accepted = service
                 .claims()
                 .accept_join(&main, &first.offer_id)
+                .await
                 .unwrap();
             assert!(accepted.accepted);
         }
@@ -2369,6 +2370,7 @@ mod tests {
                 service
                     .claims()
                     .accept_join(&main, &offer.offer_id)
+                    .await
                     .expect("the person here accepts");
             }
         }
@@ -2491,7 +2493,11 @@ mod tests {
             .unwrap();
         assert_eq!(held.state, "awaiting-accept", "claimed and not accepted");
 
-        service.claims().accept_join(&main, &offer_id(21)).unwrap();
+        service
+            .claims()
+            .accept_join(&main, &offer_id(21))
+            .await
+            .unwrap();
         let status = service
             .claims()
             .join_status(&main, &offer_id(21))
@@ -2538,7 +2544,7 @@ mod tests {
         let claims = service.claims();
 
         // 22 cancelled while held; 23 accepted, then cancelled.
-        claims.accept_join(&main, &offer_id(23)).unwrap();
+        claims.accept_join(&main, &offer_id(23)).await.unwrap();
         for id in [22, 23] {
             for _ in 0..2 {
                 let cancelled = claims.cancel_join(&main, &offer_id(id)).unwrap();
@@ -2549,7 +2555,7 @@ mod tests {
         for id in [22, 23] {
             let status = claims.join_status(&main, &offer_id(id)).await.unwrap();
             assert_eq!((status.state.as_str(), status.key_id), ("cancelled", None));
-            let refused = claims.accept_join(&main, &offer_id(id)).unwrap_err();
+            let refused = claims.accept_join(&main, &offer_id(id)).await.unwrap_err();
             assert_eq!(refused.code, 409);
             assert!(
                 refused.message.starts_with("cancelled"),
@@ -2562,7 +2568,7 @@ mod tests {
 
         // No claim: 404 for accept and cancel.
         for refused in [
-            claims.accept_join(&main, &offer_id(99)).unwrap_err(),
+            claims.accept_join(&main, &offer_id(99)).await.unwrap_err(),
             claims.cancel_join(&main, &offer_id(99)).unwrap_err(),
         ] {
             assert_eq!(refused.code, 404, "{}", refused.message);
@@ -2605,7 +2611,7 @@ mod tests {
             let claimed = claims.claim_for_main(&offer(id), None, None).await.unwrap();
             assert!(!claimed.needs_accept);
         }
-        let refused = claims.accept_join(&main, &offer_id(24)).unwrap_err();
+        let refused = claims.accept_join(&main, &offer_id(24)).await.unwrap_err();
         assert_eq!(refused.code, 404, "{}", refused.message);
 
         // 24 cancelled: the holder's confirmation binds nothing.
@@ -2712,7 +2718,7 @@ mod tests {
         let claims = service.claims();
         let stored = || backend.claims.load(std::sync::atomic::Ordering::SeqCst);
 
-        claims.accept_join(&main, &offer_id(31)).unwrap();
+        claims.accept_join(&main, &offer_id(31)).await.unwrap();
         let again = claims
             .claim_for_main(&offer_of(&scid, 31), Some(CUSTODY_ENC), None)
             .await
@@ -2839,7 +2845,7 @@ mod tests {
         }
         // 33 held; 34 cancelled; 35 accepted, then cancelled.
         claims.cancel_join(&main, &offer_id(34)).unwrap();
-        claims.accept_join(&main, &offer_id(35)).unwrap();
+        claims.accept_join(&main, &offer_id(35)).await.unwrap();
         claims.cancel_join(&main, &offer_id(35)).unwrap();
 
         for id in [33, 34, 35] {
@@ -2886,7 +2892,7 @@ mod tests {
             .claim_for_main(&offer_of(&log.scid(), 36), Some(CUSTODY_ENC), None)
             .await
             .unwrap();
-        claims.accept_join(&main, &offer_id(36)).unwrap();
+        claims.accept_join(&main, &offer_id(36)).await.unwrap();
 
         let add = add_of_main(&log, &offer_id(36));
         publish_add(&log, &add, false).await;

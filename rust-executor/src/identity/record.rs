@@ -316,7 +316,7 @@ pub(crate) mod tests {
             "wrapped": {"d2": "AAAA", "recovery": "RRRR"},
             "keyHash": hash_bytes(b"record key").to_string(),
             "recoveryKey": "z6LSRec",
-            "recoveryAttestation": {"keyId": "m0", "sig": "zAtt"},
+            "recoveryAttestation": {"keyId": "m0", "n": 3, "sig": "zAtt"},
             "nonce": "zN",
             "ciphertext": "CCCC",
             "signer": "d2",
@@ -354,6 +354,7 @@ pub(crate) mod tests {
             core_receipt.store,
             format!("did:key:{}", world.store.key.multikey())
         );
+        assert_eq!(core_receipt.kel_hash, world.log.chain().head().hash);
         let seen = world.store.requests.lock().unwrap().clone();
         let (call, put) = &seen[0];
         assert_eq!(*call, "put_record");

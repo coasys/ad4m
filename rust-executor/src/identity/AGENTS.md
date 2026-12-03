@@ -179,7 +179,7 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   `ad4m-identity-client` as `IdentityStatus::store`) tells apps which store this executor uses and
   whether it trusts a key for it. Without a store the agent language answers every identity
   call `invalid` (`store-url`), which reaches callers as an error, never a panic.
-- Every claim for the main agent goes through `ClaimService::claim_for_main`, which runs the
+- Every claim for the main agent goes through `ClaimService::claim_for_main_with_r`, which runs the
   first-link rule itself: `already-linked` while the main key is valid in its identity's log at
   the trusted seq, `no-operator` without a record, `first-link` for another identity. One
   exception (`FirstLink::FirstRun`): a `--custody-channel` executor (a desktop app, which never
@@ -189,7 +189,8 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   `ClaimOfferResult` say `needsAccept: true`, and `join_status` answers `awaiting-accept`
   (nothing bound, nothing recorded) while it is claimed or spent and not accepted.
   `identity.acceptJoin` (`ClaimService::accept_join`; Operator, `.local_only()`, the custody
-  credential too) sets `accepted`, before or after `spent`; only then does the main agent join
+  credential too) sets `accepted`, before or after `spent`, and ends the pre-join reads,
+  cancelling their other held claims (`end_reads_for_accept`); only then does the main agent join
   (`join_status` on `spent`, `bind_agent_if_listed` with `Binding::FirstRun`) and that
   identity get recorded as operator (`OperatorSetBy::FirstRun`). The binding and the record
   are one transaction (`set_agent_identity_and_first_run_operator`, which also requires
@@ -198,7 +199,7 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   never completes (the wrong code scanned, the holder said No, nobody accepted) leaves the
   desktop free to claim again, for the same or another identity. From then on the rule
   applies as above: a claim for any other identity is `first-link`. Both the ticket path and
-  `identity.claimOffer` (a pasted link) go through `claim_for_main` and end in `joinStatus`,
+  `identity.claimOffer` (a pasted link) go through `claim_for_main_with_r` and end in `joinStatus`,
   so both get it. A claim that sets no operator record (`not-needed`) binds on `spent`
   without accept (`Binding::Claim`); a legacy row (`not-needed`) with no operator record is
   held as `awaiting`. `identity.cancelJoin` (`ClaimService::cancel_join`, same guard) cancels
@@ -591,9 +592,21 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
   `r`, `exp` 5 minutes ahead, `identity.storeUrl`) and reads `Pre(a)` with pre-join reads
   (`sign_pre_auth` by the device key, for the first key of `identity.storeKeys`) until `exp`,
   at most one round a second; a round walks the pages from `after` 0 (each read signed fresh;
-  only the first waits), takes the tickets of each page, and ends at a claim, an empty page or
-  `INBOX_PAGES_PER_ROUND` pages, so a page of kept tickets hides no usable one behind it and
-  the next round tries the kept ones again; a new call ends the last read. `claim_for_main` (the first-link
+  only the first waits) and takes the tickets of each page. A round ends at an empty page or
+  after `INBOX_PAGES_PER_ROUND` pages, so a page of kept tickets hides no usable one behind it
+  and the next round tries the kept ones again. The read ends at `exp`, at a claim that needs no
+  accept, at `identity.endPrepared`, at `identity.acceptJoin`, or at a new call. `r` is the
+  secret shared with the holder that scanned the QR code: a ticket opens only with it (one that
+  does not is dropped), the claim's match code covers it, and it never goes to the store.
+  **Held claims** (a first run) do not end the read, so a ticket from someone else who saw the
+  string does not stop the person's own. At most `MAX_HELD_TICKETS` claims of a read are held
+  at once; at that many, a round takes no further ticket and leaves it in the inbox. Before it
+  stops there it drops the claims that no longer wait (`drop_ended_claims`): cancelled or
+  accepted here, or an offer the store answers `expired`, `cancelled`, `superseded`,
+  `contested` or not found (`spent` stays held: it waits for the accept). A store that cannot
+  answer frees nothing. `identity.acceptJoin` (`end_reads_for_accept`) cancels every read's
+  token, waits for its `turn`, and cancels each other claim of the reads that still waits for
+  an accept, in a task of its own. `claim_for_main_with_r` (the first-link
   rule) claims a ticket that passes `check_payload` (its signed offer checked against the
   identity's log, refreshed from the store). With `{enc}` (the custody service's own X25519
   key; the custody credential only, `custody::admit`, 403 otherwise; 400 for a key that is no
@@ -613,7 +626,7 @@ Spec: `docs-src/identity/did-scid-coasys-1.md`, sections 8 (Resolution), 9 (DID 
   device string: Cancel on the code screen, before or after a `link-ticket`. It cancels the
   read's token, then takes the read's `turn` (held while one round takes its tickets), so a
   round under way finishes first and the next takes nothing. Then every offer the read tried
-  to claim (noted in `Prepared::offers` before `claim_for_main` writes the row) gets
+  to claim (noted in `Prepared::offers` before `claim_for_main_with_r` writes the row) gets
   `db.cancel_join`, the rule of `identity.cancelJoin`: final, and never both a cancel and a
   bind. Answers `{state: "ended", cancelled}` (those offers; none when no ticket came), or
   `{state: "already-joined", offerId, did}` when one bound already. `ended` is local, as

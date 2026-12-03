@@ -154,18 +154,19 @@ fn master_request(
 }
 
 /// Seals `body` from `master` (at `by`) to the device `to` (its `enc` key `to_enc`) for
-/// `address`.
+/// `address`; `r` is the device string's, for a pre-join address only.
 fn sealed_for(
     master: &dyn Signer,
     by: &SignedBy,
     to: &str,
     to_enc: &str,
     address: &InboxAddress,
+    r: Option<&str>,
     body: InboxBody,
 ) -> Result<String, String> {
     let payload = sign_payload(to.into(), body, CLOCK.now(), by.clone(), master)
         .map_err(|e| e.to_string())?;
-    seal(to_enc, address, &payload, &mut rand_core::OsRng).map_err(|e| e.to_string())
+    seal(to_enc, address, r, &payload, &mut rand_core::OsRng).map_err(|e| e.to_string())
 }
 
 /// `sealMaster`: the current master key, sealed to device `key_id`'s `enc` key in the log, into
@@ -209,7 +210,7 @@ async fn seal_master(
         .as_deref()
         .ok_or("the log lists no enc key for it")?;
     let ttl = body.ttl_s();
-    let sealed = sealed_for(master, &by, &device.sign, enc, &address, body)?;
+    let sealed = sealed_for(master, &by, &device.sign, enc, &address, None, body)?;
     let write = InboxWrite {
         sealed: sealed.clone(),
         bind: None,
@@ -241,7 +242,8 @@ async fn open_sealed(
         scid: scid.to_string(),
         key_id: key_id.to_string(),
     };
-    let payload = open(custody, &address, field(message, "sealed")?).map_err(|e| e.to_string())?;
+    let payload =
+        open(custody, &address, None, field(message, "sealed")?).map_err(|e| e.to_string())?;
     let (chain, _) = log_of(executor, did).await?;
     let me = chain
         .state()
@@ -283,13 +285,13 @@ async fn push_ticket(
         &device.sign,
         &device.enc,
         &InboxAddress::Pre(pre.clone()),
+        Some(&device.r),
         ticket,
     )?;
     let bind = InboxBind {
         scid: chain.id().to_string(),
         offer_id: flow.offer_id().to_string(),
         sign: device.sign.clone(),
-        r: device.r.clone(),
     };
     let write = InboxWrite {
         sealed: sealed.clone(),
@@ -399,7 +401,7 @@ async fn main() {
                         &vault,
                         did,
                         OfferKind::Device,
-                        Some(&device.sign),
+                        Some(&device),
                         store,
                         &CLOCK,
                         &RANDOM,

@@ -491,14 +491,14 @@ pub enum InboxAddress {
     },
 }
 
-/// The bound offer a pre-join write is for.
+/// The bound offer a pre-join write is for. It carries no `r`: `r` is the secret the device
+/// string shares with the holder that scanned it, and never reaches the store.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InboxBind {
     pub scid: String,
     pub offer_id: String,
     pub sign: String,
-    pub r: String,
 }
 
 /// `identity.inboxPut` params: a sealed message and the master-signed request of the write
@@ -598,6 +598,10 @@ pub struct SealedRecord {
 pub struct RecoveryAttestation {
     /// The master key's id (`"m0"`).
     pub key_id: String,
+    /// The master's counter for its attestations: a reader refuses a lower one than it has
+    /// seen.
+    #[ts(type = "number")]
+    pub n: u64,
     /// base58btc (`z…`).
     pub sig: String,
 }
@@ -623,9 +627,10 @@ pub struct RecordPutParams {
 }
 
 /// The store's word that it accepted a record write: its head key (`store`, a did:key) over
-/// `{scid, version, envelope, seq, store}` (domain `coasys:record-receipt`). `envelope` is the
-/// sha2-256 multihash of the signed envelope (with `sig`), `seq` the log's head the write was
-/// checked against: a reader checks the record's writer at `seq`
+/// `{scid, version, envelope, seq, kelHash, time, store}` (domain `coasys:record-receipt`).
+/// `envelope` is the sha2-256 multihash of the signed envelope (with `sig`), `seq` and
+/// `kelHash` the log's head the write was checked against: a reader checks that its log holds
+/// `kelHash` at `seq`, and the record's writer there
 /// (`ad4m_identity_core::record::open_record`). The executor passes it unchanged.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -637,6 +642,8 @@ pub struct RecordReceipt {
     pub envelope: String,
     #[ts(type = "number")]
     pub seq: u64,
+    /// sha2-256 multihash of the log's event at `seq`, base58btc.
+    pub kel_hash: String,
     /// The store's clock when it accepted the write, in seconds: a reader refuses a writer
     /// revoked with a `since` at or before it.
     #[ts(type = "number")]

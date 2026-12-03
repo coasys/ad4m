@@ -878,7 +878,8 @@ the refill rate.
 reads its joined inbox when it starts, when its wallet unlocks, when its key joins an
 identity, and every 15 minutes, one read at a time. It reads a pre-join inbox only while a
 device string it showed is valid (until `exp`, five minutes), at most once a second; showing
-a new string ends the read of the last one.
+a new string, `identity.endPrepared`, `identity.acceptJoin` or a claim that needs no accept
+ends the read. A claim held for accept (below) does not end it.
 
 - A master key is the only body a joined inbox carries. An executor started without the
   custody channel (a server, a host) keeps no master key: it deletes each message of its
@@ -930,7 +931,11 @@ a new string ends the read of the last one.
   `{accepted: true}`, before or after the holder confirms; the next `joinStatus` that reads
   `spent` binds the main agent and records `FirstRun`. A claim that sets no operator record
   (the record already names the identity) has `needsAccept: false` and binds on `spent`
-  without accept. `identity.cancelJoin {offerId}` → `{cancelled: true}` cancels any claim:
+  without accept. So that a ticket from someone else who saw the device string does not stop
+  the person's own, the read goes on after a held claim, with at most 3 of its claims held at
+  once: each is announced with its own match code, and further tickets wait at the host until
+  a held claim is cancelled or its offer ends unspent. `acceptJoin` ends the read and cancels
+  every other held claim the executor's reads made. `identity.cancelJoin {offerId}` → `{cancelled: true}` cancels any claim:
   it never binds, even if the holder confirms later, `joinStatus` answers `cancelled`, and a
   later accept is refused (409 `cancelled`). Both calls are the operator's on this machine
   (Operator, local only: an app, a network listener and a device-key login get 403), the

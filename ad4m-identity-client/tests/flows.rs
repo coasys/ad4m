@@ -18,7 +18,7 @@ use ad4m_identity_client::{
     SystemClock, Vault, ViaExecutor,
 };
 use ad4m_identity_core::build::{cosign, Signer};
-use ad4m_identity_core::link::{self, OfferKind, OfferString};
+use ad4m_identity_core::link::{self, DeviceString, OfferKind, OfferString};
 use ad4m_identity_core::words;
 use ad4m_identity_core::{did_of, Event, Op};
 use async_trait::async_trait;
@@ -95,6 +95,8 @@ struct TestExecutor {
     device: SigningKey,
     identity: RefCell<Option<String>>,
     joins: RefCell<Vec<(String, String)>>,
+    /// The `r` of the device string this executor showed: its claim's match code covers it.
+    shown_r: RefCell<Option<String>>,
     /// `identity.publish` calls that reached the store.
     publishes: Cell<usize>,
     /// The next `identity.publish` commits, then its answer is lost (a transport failure).
@@ -116,6 +118,7 @@ impl TestExecutor {
             device: SigningKey::from_bytes(&[seed; 32]),
             identity: RefCell::new(None),
             joins: RefCell::new(Vec::new()),
+            shown_r: RefCell::new(None),
             publishes: Cell::new(0),
             lose_publish_answer: Cell::new(false),
             refuse_publish: Cell::new(false),
@@ -391,7 +394,12 @@ impl ExecutorRpc for TestExecutor {
                 Ok(json!({
                     "did": did_of(&offer.scid),
                     "offerId": offer.offer_id,
-                    "matchCode": link::match_code(&offer.scid, &offer.offer_id, &self.device_key(), None),
+                    "matchCode": link::match_code(
+                        &offer.scid,
+                        &offer.offer_id,
+                        &self.device_key(),
+                        self.shown_r.borrow().as_deref(),
+                    ),
                     "kind": body["kind"],
                     "expires": body["expires"],
                     // An executor with an operator record: its claims need no accept.
@@ -800,9 +808,9 @@ async fn link_adds_a_second_executor_with_one_unlock_and_one_match_code() {
     assert_eq!(vault.unlocks(), vec![MasterUse::Link]);
 }
 
-/// An offer bound to a scanned device key: its ticket carries the offer string's fields and
-/// the signed offer bound to that key, another key's claim is refused, and the bound device
-/// links as with an unbound offer.
+/// An offer bound to a scanned device string: its ticket carries the offer string's fields and
+/// the signed offer bound to its key, another key's claim is refused, and the bound device
+/// links with a match code that covers the string's `r`, as the device computes it.
 #[tokio::test]
 async fn a_bound_offer_takes_only_its_device_and_gives_its_ticket() {
     let store = TestStore::new();
@@ -813,12 +821,22 @@ async fn a_bound_offer_takes_only_its_device_and_gives_its_ticket() {
     let did = create(&a, &vault, 8).await;
 
     let device_key = b.rpc().device_key();
+    let r = bs58::encode([7u8; link::DEVICE_R_LEN]).into_string();
+    let device = DeviceString {
+        sign: device_key.clone(),
+        enc: b.rpc().device_enc(),
+        r: r.clone(),
+        exp: SystemClock.now() + 300,
+        hint: None,
+        store: STORE_URL.into(),
+    };
+    *b.rpc().shown_r.borrow_mut() = Some(r);
     let flow = LinkFlow::open(
         &a,
         &vault,
         &did,
         OfferKind::Device,
-        Some(&device_key),
+        Some(&device),
         STORE_URL,
         &SystemClock,
         &OsRandom,
