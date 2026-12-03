@@ -780,6 +780,7 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
             stun_server: config.sfu_stun_server.clone(),
             public_ip,
             preferred_node: config.sfu_preferred_node.clone(),
+            ice_servers: config.sfu_ice_servers.clone().unwrap_or_default(),
             cascade_peer_dids: config
                 .sfu_cascade_peers
                 .as_deref()
