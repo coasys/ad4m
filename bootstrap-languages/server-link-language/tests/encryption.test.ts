@@ -1,6 +1,6 @@
 /**
  * Tests for src/encryption.ts — room keys sealed to members' DIDs in the
- * executor's sealed-box format, and AES-256-GCM link encryption. No mocking
+ * executor's sealed-box format, and commit batches (brotli, then AES-256-GCM). No mocking
  * of the crypto primitives: the mock agents open with the noble reference
  * of the executor's opening (tests/sealed-box.ts), so a broken wire format
  * or a swapped key fails the round trip.
@@ -10,6 +10,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ed25519, x25519 } from "@noble/curves/ed25519";
 import { gcm } from "@noble/ciphers/aes";
+import { brotliCompressSync, brotliDecompressSync, constants as zlibConstants } from "node:zlib";
 
 import type { AgentAdapter } from "../src/adapters.js";
 import {
@@ -17,19 +18,21 @@ import {
     buildKeyRing,
     bytesToBase64,
     bytesToHex,
-    decryptLinkFromWire,
-    encryptLinkForWire,
+    base64ToBytes,
     generateRoomKey,
     hexToBytes,
     latestKeyVersion,
+    MAX_BATCH_BYTES,
     openRoomKey,
+    openBatch,
     opensOwnBoxes,
     randomBytes,
     roomKeyCommitment,
+    sealBatch,
     sealToDid,
+    wireLinkHash,
 } from "../src/encryption.js";
-import type { LinkExpression, SealedBox } from "../src/types.js";
-import { isEncryptedLinkData } from "../src/types.js";
+import type { EncryptedBatch, LinkExpression, SealedBox } from "../src/types.js";
 import { didForEd25519PublicKey, openSealed } from "./sealed-box.js";
 
 /** An agent whose executor opens like the real one. */
@@ -151,7 +154,7 @@ describe("encryption: sealToDid / openRoomKey", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Link expression wire encryption
+// Commit batches
 // ---------------------------------------------------------------------------
 
 function makeLink(overrides?: Partial<LinkExpression["data"]>): LinkExpression {
@@ -168,128 +171,109 @@ function makeLink(overrides?: Partial<LinkExpression["data"]>): LinkExpression {
     };
 }
 
-describe("encryption: encryptLinkForWire / decryptLinkFromWire", () => {
-    it("round-trips a link through the room key (full encryption)", () => {
-        const roomKey = generateRoomKey();
-        const link = makeLink();
+/** A batch built by hand from `content`: Node's brotli, then AES-256-GCM, the format `sealBatch` writes. */
+function handBatch(content: unknown, key: Uint8Array, keyVersion = 1): EncryptedBatch {
+    const nonce = randomBytes(12);
+    const compressed = new Uint8Array(brotliCompressSync(Buffer.from(JSON.stringify(content))));
+    return { ciphertext: bytesToBase64(gcm(key, nonce).encrypt(compressed)), nonce: bytesToBase64(nonce), key_version: keyVersion };
+}
 
-        const wire = encryptLinkForWire(link, roomKey);
-        assert.ok(isEncryptedLinkData(wire.data));
-        assert.equal(typeof (wire.data as any).ciphertext, "string");
-        assert.equal(typeof (wire.data as any).nonce, "string");
-        assert.equal(wire.author, undefined);
-        assert.equal(wire.timestamp, undefined);
-        assert.equal(wire.proof, undefined);
-        assert.equal(typeof wire.link_hash, "string");
+describe("encryption: sealBatch / openBatch", () => {
+    it("seals a diff into one batch, with only the link hashes in the clear, and opens it back", async () => {
+        const key = generateRoomKey();
+        const added = [makeLink(), { ...makeLink({ target: "expr://msg-002" }), status: "shared" }];
+        const removed = [makeLink({ target: "expr://gone" })];
+        const sealed = await sealBatch({ additions: added, removals: removed }, key, 2);
 
-        const decrypted = decryptLinkFromWire(wire, roomKey);
-        assert.deepEqual(decrypted, link);
+        assert.deepEqual(Object.keys(sealed).sort(), ["added", "batch", "removed"]);
+        assert.deepEqual(Object.keys(sealed.batch).sort(), ["ciphertext", "key_version", "nonce"]);
+        assert.equal(sealed.batch.key_version, 2);
+        assert.deepEqual(sealed.added, added.map(wireLinkHash));
+        assert.deepEqual(sealed.removed, removed.map(wireLinkHash));
+        assert.deepEqual(await openBatch(sealed.batch, new Map([[2, key]])), { additions: added, removals: removed });
     });
 
-    it("encrypts everything — no metadata in the clear", () => {
-        const roomKey = generateRoomKey();
-        const link = makeLink({ source: "s3cr3t://topic" });
-        const wire = encryptLinkForWire(link, roomKey);
-
-        assert.equal(wire.author, undefined);
-        assert.equal(wire.timestamp, undefined);
-        assert.equal(wire.proof, undefined);
-        assert.equal(Buffer.from((wire.data as any).ciphertext, "base64").includes(Buffer.from("s3cr3t")), false);
+    it("compresses before it encrypts: the plaintext under the key is standard brotli of the diff's JSON", async () => {
+        const key = generateRoomKey();
+        const additions = Array.from({ length: 50 }, (_, i) => makeLink({ target: `expr://msg-${i}` }));
+        const sealed = await sealBatch({ additions, removals: [] }, key, 1);
+        const plaintext = gcm(key, base64ToBytes(sealed.batch.nonce)).decrypt(base64ToBytes(sealed.batch.ciphertext));
+        const json = JSON.stringify({ additions, removals: [] });
+        assert.equal(brotliDecompressSync(plaintext).toString("utf8"), json);
+        assert.ok(plaintext.length < json.length / 4, `${plaintext.length} compressed bytes for ${json.length} of JSON`);
     });
 
-    it("writes ciphertext and nonce in canonical base64", () => {
-        const roomKey = generateRoomKey();
-        const wire = encryptLinkForWire(makeLink(), roomKey, 1);
-        const data = wire.data as { ciphertext: string; nonce: string };
-        assert.match(data.nonce, /^[A-Za-z0-9+/]{16}$/, "a 12-byte nonce is 16 base64 characters");
-        const ciphertextBytes = Buffer.from(data.ciphertext, "base64");
-        assert.equal(ciphertextBytes.toString("base64"), data.ciphertext, "the ciphertext is canonical base64");
+    it("opens a batch Node's brotli wrote, so the format is not tied to one runtime's stream", async () => {
+        const key = generateRoomKey();
+        const diff = { additions: [makeLink()], removals: [] };
+        assert.deepEqual(await openBatch(handBatch(diff, key), new Map([[1, key]])), diff);
     });
 
-    it("uses a fresh nonce per call (different ciphertext for identical input)", () => {
-        const roomKey = generateRoomKey();
-        const link = makeLink();
-        const wire1 = encryptLinkForWire(link, roomKey);
-        const wire2 = encryptLinkForWire(link, roomKey);
-        assert.notEqual((wire1.data as any).ciphertext, (wire2.data as any).ciphertext);
+    it("keeps nothing in the clear: no field of a link shows in the batch", async () => {
+        const sealed = await sealBatch({ additions: [makeLink({ source: "s3cr3t://topic" })], removals: [] }, generateRoomKey(), 1);
+        assert.equal(JSON.stringify(sealed).includes("s3cr3t"), false);
+        assert.equal(JSON.stringify(sealed).includes("z6MkAuthor"), false);
+        assert.match(sealed.batch.nonce, /^[A-Za-z0-9+/]{16}$/, "a 12-byte nonce is 16 base64 characters");
     });
 
-    it("fails to decrypt with the wrong room key", () => {
-        const link = makeLink();
-        const wire = encryptLinkForWire(link, generateRoomKey());
-        assert.throws(() => decryptLinkFromWire(wire, generateRoomKey()));
+    it("uses a fresh nonce per batch", async () => {
+        const key = generateRoomKey();
+        const diff = { additions: [makeLink()], removals: [] };
+        const [a, b] = [await sealBatch(diff, key, 1), await sealBatch(diff, key, 1)];
+        assert.notEqual(a.batch.nonce, b.batch.nonce);
+        assert.notEqual(a.batch.ciphertext, b.batch.ciphertext);
     });
 
-    it("throws when asked to decrypt a wire link with no encrypted data in data field", () => {
-        const roomKey = generateRoomKey();
-        assert.throws(() => decryptLinkFromWire({ author: "a", timestamp: "t", proof: { signature: "s", key: "k" } } as any, roomKey));
+    it("refuses a batch the key does not open, or a version the ring lacks", async () => {
+        const sealed = await sealBatch({ additions: [makeLink()], removals: [] }, generateRoomKey(), 1);
+        await assert.rejects(openBatch(sealed.batch, new Map([[1, generateRoomKey()]])));
+        await assert.rejects(openBatch(sealed.batch, new Map([[2, generateRoomKey()]])), /no key for version 1/);
     });
 
-    it("throws when the key opens the ciphertext but the payload is only a link's data", () => {
-        // Author, timestamp and proof always travel inside the ciphertext: a data-only payload is not a link.
-        const roomKey = generateRoomKey();
+    it("refuses content that is not brotli, not a diff, or holds something that is not a link", async () => {
+        const key = generateRoomKey();
+        const ring = new Map([[1, key]]);
         const nonce = randomBytes(12);
-        const payload = new TextEncoder().encode(JSON.stringify({ source: "s", predicate: "p", target: "t" }));
-        const wire = {
-            author: "did:key:z6MkCleartext",
-            timestamp: "2026-01-01T00:00:00.000Z",
-            data: { ciphertext: bytesToBase64(gcm(roomKey, nonce).encrypt(payload)), nonce: bytesToBase64(nonce) },
+        const raw: EncryptedBatch = {
+            ciphertext: bytesToBase64(gcm(key, nonce).encrypt(new TextEncoder().encode("not brotli"))),
+            nonce: bytesToBase64(nonce),
+            key_version: 1,
         };
-        assert.throws(() => decryptLinkFromWire(wire, roomKey), /not \{author, timestamp, proof, data\}/);
+        await assert.rejects(openBatch(raw, ring));
+        await assert.rejects(openBatch(handBatch([makeLink()], key), ring), /not \{additions, removals\}/);
+        // Author, timestamp and proof always travel inside the batch: a link's data alone is not a link.
+        const dataOnly = { additions: [{ source: "s", predicate: "p", target: "t" }], removals: [] };
+        await assert.rejects(openBatch(handBatch(dataOnly, key), ring), /not \{author, timestamp, proof, data\}/);
     });
 
-    it("throws when the payload has author and data but no timestamp or proof", () => {
-        const roomKey = generateRoomKey();
+    it("stops decompressing a batch at MAX_BATCH_BYTES: a small brotli bomb does not fill the memory", async () => {
+        const key = generateRoomKey();
         const nonce = randomBytes(12);
-        const payload = new TextEncoder().encode(
-            JSON.stringify({ author: "did:key:z6MkA", data: { source: "s", predicate: "p", target: "t" } }),
-        );
-        const wire = { data: { ciphertext: bytesToBase64(gcm(roomKey, nonce).encrypt(payload)), nonce: bytesToBase64(nonce) } };
-        assert.throws(() => decryptLinkFromWire(wire as any, roomKey), /not \{author, timestamp, proof, data\}/);
+        // 64 MiB of zeros compress to a few hundred bytes.
+        const bomb = brotliCompressSync(Buffer.alloc(64 * 1024 * 1024), {
+            params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 1 },
+        });
+        assert.ok(bomb.length < 100_000);
+        const batch: EncryptedBatch = {
+            ciphertext: bytesToBase64(gcm(key, nonce).encrypt(new Uint8Array(bomb))),
+            nonce: bytesToBase64(nonce),
+            key_version: 1,
+        };
+        await assert.rejects(openBatch(batch, new Map([[1, key]])), /more than MAX_BATCH_BYTES/);
     });
 
-    it("attaches key_version when provided", () => {
-        const roomKey = generateRoomKey();
-        const link = makeLink();
-        const wire = encryptLinkForWire(link, roomKey, 3);
-        assert.equal(wire.key_version, 3);
+    it("does not seal a diff whose JSON passes MAX_BATCH_BYTES", async () => {
+        const huge = makeLink({ target: "x".repeat(MAX_BATCH_BYTES) });
+        await assert.rejects(sealBatch({ additions: [huge], removals: [] }, generateRoomKey(), 1), /more than MAX_BATCH_BYTES/);
     });
 
-    it("omits key_version when not provided", () => {
-        const roomKey = generateRoomKey();
+    it("names a link by the same hash whichever key version carries it, so a removal meets its addition", async () => {
+        const ring = new Map([[1, generateRoomKey()], [2, generateRoomKey()]]);
         const link = makeLink();
-        const wire = encryptLinkForWire(link, roomKey);
-        assert.equal("key_version" in wire, false);
-    });
-
-    it("decrypts with a KeyRing, selecting key by version", () => {
-        const key1 = generateRoomKey();
-        const key2 = generateRoomKey();
-        const ring = new Map([[1, key1], [2, key2]]);
-        const link = makeLink();
-
-        const wire1 = encryptLinkForWire(link, key1, 1);
-        const wire2 = encryptLinkForWire(link, key2, 2);
-
-        assert.deepEqual(decryptLinkFromWire(wire1, ring), link);
-        assert.deepEqual(decryptLinkFromWire(wire2, ring), link);
-    });
-
-    it("defaults to version 1 when wire link has no key_version", () => {
-        const key1 = generateRoomKey();
-        const ring = new Map([[1, key1]]);
-        const link = makeLink();
-        const wire = encryptLinkForWire(link, key1);
-        assert.deepEqual(decryptLinkFromWire(wire, ring), link);
-    });
-
-    it("throws when KeyRing lacks the required version", () => {
-        const key1 = generateRoomKey();
-        const key2 = generateRoomKey();
-        const ring = new Map([[1, key1]]);
-        const link = makeLink();
-        const wire = encryptLinkForWire(link, key2, 2);
-        assert.throws(() => decryptLinkFromWire(wire, ring), /no key for version 2/);
+        const add = await sealBatch({ additions: [link], removals: [] }, ring.get(1)!, 1);
+        const remove = await sealBatch({ additions: [], removals: [link] }, ring.get(2)!, 2);
+        assert.deepEqual(add.added, remove.removed);
+        assert.deepEqual((await openBatch(add.batch, ring)).additions, (await openBatch(remove.batch, ring)).removals);
     });
 });
 
@@ -386,41 +370,4 @@ describe("encryption: buildKeyRing / latestKeyVersion", () => {
     });
 });
 
-// ---------------------------------------------------------------------------
-// Contract: link_hash consistency across key versions
-// ---------------------------------------------------------------------------
-
-describe("encryption: link_hash invariant", () => {
-    it("encryptLinkForWire produces identical link_hash regardless of key version", () => {
-        const key1 = generateRoomKey();
-        const key2 = generateRoomKey();
-        const link = makeLink();
-
-        const wire1 = encryptLinkForWire(link, key1, 1);
-        const wire2 = encryptLinkForWire(link, key2, 2);
-
-        assert.equal(wire1.link_hash, wire2.link_hash, "same plaintext must produce same link_hash across key versions");
-        assert.notEqual(
-            (wire1.data as any).ciphertext,
-            (wire2.data as any).ciphertext,
-            "ciphertext should differ (different keys + nonces)",
-        );
-    });
-
-    it("encrypted removal matches original addition by link_hash across key rotations", () => {
-        const key1 = generateRoomKey();
-        const key2 = generateRoomKey();
-        const ring = new Map([[1, key1], [2, key2]]);
-        const link = makeLink();
-
-        const wireAdd = encryptLinkForWire(link, key1, 1);
-        const wireRemove = encryptLinkForWire(link, key2, 2);
-
-        assert.equal(wireAdd.link_hash, wireRemove.link_hash, "removal link_hash must match addition link_hash");
-
-        const decryptedAdd = decryptLinkFromWire(wireAdd, ring);
-        const decryptedRemove = decryptLinkFromWire(wireRemove, ring);
-        assert.deepEqual(decryptedAdd, decryptedRemove, "both decrypt to the same plaintext link");
-    });
-});
 

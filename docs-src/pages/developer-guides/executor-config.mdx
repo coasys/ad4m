@@ -54,6 +54,7 @@ ignored, and the error names the key by its path, e.g.
 | `sfu_udp_port` | number | a free port, new at each start | `--sfu-udp-port` / `AD4M_SFU_UDP_PORT` |
 | `sfu_public_addr` | string (IP) | the STUN probe's address | `--sfu-public-addr` / `AD4M_SFU_PUBLIC_ADDR` |
 | `sfu_stun_server` | string (`host:port`) | no probe | `--sfu-stun-server` / `AD4M_SFU_STUN_SERVER` |
+| `sfu_ice_servers` | list of `{urls, username?, credential?}` | none: callers use public STUN | `--sfu-ice-servers` / `AD4M_SFU_ICE_SERVERS` (a JSON array) |
 | `ai_endpoints` | list of endpoints | none | file only, see below |
 | `ai_models` | list of models | none | file only, see below |
 | `ai_defaults` | object: `llm`, `embedding`, `transcription` → model name | none | file only, see below |
@@ -145,6 +146,30 @@ startup only: after the public IP changes, restart the executor.
 { "sfu_bind_addr": "192.168.0.10", "sfu_udp_port": 40000,
   "sfu_stun_server": "stun.l.google.com:19302" }
 ```
+
+**`sfu_ice_servers`** are the STUN and TURN servers callers use, in calls
+through the SFU and in mesh calls. A TURN server is the relay a caller falls
+back to when it cannot send UDP to the other end. `sfu.getConfig` returns the
+list to the members of a neighbourhood, and the SDK takes a call's ICE servers
+from there only: no neighbourhood or app sets them. The list replaces the
+SDK's public STUN, so include a STUN server if callers need one. The executor
+does not use the list for its own media. Put a relay's user name and password
+in `username` and `credential`: a URL that holds them (`turn:user:pass@host`,
+as some relays' quick-starts print) stops the start.
+
+```json
+{ "sfu_ice_servers": [
+    { "urls": ["stun:stun.example.org:3478"] },
+    { "urls": ["turn:turn.example.org:3478", "turns:turn.example.org:5349"],
+      "username": "ad4m", "credential": "relay-password" }
+] }
+```
+
+Every member receives a TURN `username` and `credential`, so use ones made for
+the relay alone. A file that holds them should be readable by the executor's
+user only. `config print` and the log show the `credential` as `"<redacted>"`.
+The flag is visible to other users of the host through `ps`: prefer the file or
+the variable.
 
 **The `ai_*` keys** register AI model servers and models at startup, before
 the AI service loads. The executor runs no model itself: without these keys (or
@@ -348,9 +373,11 @@ A supervisor (the desktop app, systemd, a host) reads the exit code:
 
 ## Secrets
 
-The config file never holds a secret value. An `admin_credential` key or a
-`smtp_config.password` key stops `run` with an error that names the key.
-Secrets come from files or environment variables:
+The config file never holds one of the executor's own secrets. An
+`admin_credential` key or a `smtp_config.password` key stops `run` with an
+error that names the key. The one credential it does hold is a TURN server's,
+in `sfu_ice_servers`, which callers receive (and `runtime.config` returns to
+the operator). The executor's secrets come from files or environment variables:
 
 | Secret | From a file | From a value | In the config file |
 |---|---|---|---|
