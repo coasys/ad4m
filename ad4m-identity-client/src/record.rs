@@ -11,6 +11,16 @@
 //! writer got there first (the store answers a stale version) or the log's readers changed
 //! under the write, it reads and merges again.
 //!
+//! **A refused writer.** The newest version no longer opens when its writer is refused (a
+//! revoke with a `since` at or before the store's receipt time). [`read`] refuses it. [`write`]
+//! still writes over it, or no later write would pass: the store keeps only the newest version
+//! and this client keeps no content, so the next version is built on an empty record that lists
+//! this device alone, with a generic entry ([`generic_entry`]) and the recovery key that counts.
+//! Nothing of the refused version is used. A restore's and a rotation's writes do the same. When
+//! the refused version's recovery pair is also stale after a rotation, its key is not attested
+//! either: only a master-signed write that brings the words' recovery key passes, and every other
+//! one is refused [`ClientError::RecoveryNeedsReattest`].
+//!
 //! A read checks the store's receipt before it trusts any field ([`decrypt_record`]): the
 //! store key the client trusts for signed heads signed over this identity, version and
 //! envelope, so the envelope's writer is checked at the seq the store accepted it — a record
@@ -34,15 +44,15 @@
 
 use ad4m_identity_core::record::{
     attest_recovery_key, decrypt_record, open_record, recovery_of, seal_record, seal_unsigned,
-    DeviceEntry, HoldsMaster, PendingRevocation, PrivateRecord, RecordError, Recovery,
-    RECOVERY_ENTRY,
+    verify_receipt, DeviceEntry, DeviceKind, HoldsMaster, PendingRevocation, PrivateRecord,
+    RecordError, RecordReceipt, Recovery, SealedRecord, RECOVERY_ENTRY,
 };
 use ad4m_identity_core::{KelChain, KeyId, Multikey, X25519Secret};
 use ad4m_ldk::identity::SignedRequest;
 
 use crate::executor::{ExecutorRpc, RpcError, ViaExecutor};
 use crate::request::{
-    body_bytes, chain_of, master_at_head, master_request, store_of, MasterPosition,
+    body_bytes, chain_of, check_used, master_at_head, master_request, store_of, MasterPosition,
 };
 use crate::vault::{MasterSigner, Vault};
 use crate::{ClientError, Clock, Random, RandomRng};
@@ -117,6 +127,48 @@ pub struct Opened {
     pub recovery_key: Option<Multikey>,
 }
 
+/// The store's newest record, as a [`Reader`] found it.
+enum Newest {
+    /// Nothing written yet.
+    Missing,
+    Opened(Opened),
+    /// Its writer `writer` is refused, so nothing in it is used: only its version, which the
+    /// next write follows, and the recovery key that counts, which that write must keep.
+    /// `stale`: it names a recovery key that does not count.
+    Refused {
+        writer: KeyId,
+        version: u64,
+        recovery: Option<Recovery>,
+        stale: bool,
+    },
+}
+
+impl Newest {
+    /// The record a read answers: a refused writer's is [`RecordError::Signer`].
+    fn readable(self) -> Result<Option<Opened>, ClientError> {
+        match self {
+            Newest::Missing => Ok(None),
+            Newest::Opened(opened) => Ok(Some(opened)),
+            Newest::Refused { writer, .. } => Err(RecordError::Signer(writer).into()),
+        }
+    }
+}
+
+/// The entry of a device whose name and kind this client does not have: a surface can rename
+/// it.
+pub(crate) fn generic_entry(key_id: &str) -> DeviceEntry {
+    DeviceEntry {
+        name: key_id.to_string(),
+        kind: DeviceKind::DesktopApp,
+        place: None,
+        address: None,
+        runs_executor: true,
+        holds_master: HoldsMaster::No,
+        master_index: None,
+        operator: None,
+    }
+}
+
 /// Applies `changes` to `record`, then keeps only what the log at `chain`'s head still holds:
 /// the entries of device keys valid there, and the pending revocations of keys not yet
 /// revoked. A rename or a `holdsMaster` of a device the record does not list changes nothing:
@@ -180,19 +232,34 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
 }
 
 /// The record of `did`, the executor's identity, opened through the executor's entry; `None`
-/// before the first write.
+/// before the first write. A newest version whose writer is refused is
+/// [`RecordError::Signer`].
 pub async fn read<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
     did: &str,
 ) -> Result<Option<Opened>, ClientError> {
     let chain = chain_of(executor, did).await?;
-    Ok(read_at(executor, vault, did, &chain)
-        .await?
-        .map(|(opened, _)| opened))
+    read_at(executor, vault, did, &chain).await?.readable()
 }
 
-/// [`read`] against the log `chain` of `did`, with the executor's device key id: the store's
+/// The executor's device key id, when its status says it speaks for `did`.
+async fn device_key_id<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    did: &str,
+) -> Result<KeyId, ClientError> {
+    let status = executor.status().await?;
+    if status.did.as_deref() != Some(did) {
+        return Err(ClientError::Protocol(format!(
+            "the executor's device key is no device of {did}"
+        )));
+    }
+    status
+        .key_id
+        .ok_or_else(|| ClientError::Protocol("the executor's device key is in no log".into()))
+}
+
+/// [`read`] against the log `chain` of `did`, through the executor's entry: the store's
 /// receipt for the stored record is checked against the store key the client trusts for
 /// signed heads (the one whose head the executor accepted, [`store_of`]), so the envelope's
 /// writer is checked at the seq the store accepted it. A record served back under the
@@ -202,16 +269,8 @@ async fn read_at<R: ExecutorRpc>(
     vault: &dyn Vault,
     did: &str,
     chain: &KelChain,
-) -> Result<Option<(Opened, KeyId)>, ClientError> {
-    let status = executor.status().await?;
-    if status.did.as_deref() != Some(did) {
-        return Err(ClientError::Protocol(format!(
-            "the executor's device key is no device of {did}"
-        )));
-    }
-    let key_id = status
-        .key_id
-        .ok_or_else(|| ClientError::Protocol("the executor's device key is in no log".into()))?;
+) -> Result<Newest, ClientError> {
+    device_key_id(executor, did).await?;
     // Read before the fetch, so a write that lands meanwhile never counts against it.
     let seen = vault.record_seen(chain.id(), 0)?.unwrap_or(0);
     let Some(stored) = executor.record().await? else {
@@ -220,12 +279,44 @@ async fn read_at<R: ExecutorRpc>(
         if seen > 0 {
             return Err(ClientError::ServedRecordVersion { served: 0, seen });
         }
-        return Ok(None);
+        return Ok(Newest::Missing);
     };
     let sealed = &stored.record;
+    let stores = trusted_stores(store_of(executor, did).await?);
+    // Checked before this device's wrap is touched: what a refused writer sealed there need
+    // not open.
+    if let Some(refused) = refused_writer(sealed, &stored.receipt, chain, &stores, seen)? {
+        return Ok(refused);
+    }
     let record = open_as_device(executor, did, sealed, &stored.receipt, chain, seen).await?;
-    let opened = opened_of(vault, chain, sealed, record)?;
-    Ok(Some((opened, key_id)))
+    opened_of(vault, chain, sealed, record).map(Newest::Opened)
+}
+
+/// [`Newest::Refused`] when the receipt of `sealed` verifies and its writer is refused.
+fn refused_writer(
+    sealed: &SealedRecord,
+    receipt: &RecordReceipt,
+    chain: &KelChain,
+    stores: &[Multikey],
+    seen: u64,
+) -> Result<Option<Newest>, ClientError> {
+    let Err(RecordError::Signer(writer)) = verify_receipt(sealed, receipt, chain, stores) else {
+        return Ok(None);
+    };
+    // The high-water holds for a version nothing is read from, too.
+    if sealed.version < seen {
+        return Err(ClientError::ServedRecordVersion {
+            served: sealed.version,
+            seen,
+        });
+    }
+    let recovery = recovery_of(sealed, chain);
+    Ok(Some(Newest::Refused {
+        writer,
+        version: sealed.version,
+        stale: sealed.recovery_key.is_some() && recovery.is_none(),
+        recovery,
+    }))
 }
 
 /// `sealed` opened through the executor's device entry: its `wrapped[key_id]` unwrapped in
@@ -234,20 +325,12 @@ async fn read_at<R: ExecutorRpc>(
 async fn open_as_device<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     did: &str,
-    sealed: &ad4m_identity_core::record::SealedRecord,
-    receipt: &ad4m_identity_core::record::RecordReceipt,
+    sealed: &SealedRecord,
+    receipt: &RecordReceipt,
     chain: &KelChain,
     seen: u64,
 ) -> Result<PrivateRecord, ClientError> {
-    let status = executor.status().await?;
-    if status.did.as_deref() != Some(did) {
-        return Err(ClientError::Protocol(format!(
-            "the executor's device key is no device of {did}"
-        )));
-    }
-    let key_id = status
-        .key_id
-        .ok_or_else(|| ClientError::Protocol("the executor's device key is in no log".into()))?;
+    let key_id = device_key_id(executor, did).await?;
     let wrapped = sealed
         .wrapped
         .get(&key_id)
@@ -273,7 +356,7 @@ fn refused(e: RecordError) -> ClientError {
 fn opened_of(
     vault: &dyn Vault,
     chain: &KelChain,
-    sealed: &ad4m_identity_core::record::SealedRecord,
+    sealed: &SealedRecord,
     record: PrivateRecord,
 ) -> Result<Opened, ClientError> {
     vault.record_seen(chain.id(), sealed.version)?;
@@ -312,7 +395,8 @@ async fn master_record_request<R: ExecutorRpc>(
 /// The record of `did` as `reader` opens it, at `chain`'s head; `None` before the first write.
 /// As [`Reader::Recovery`] the read itself is a store request `master` signs
 /// (`identity.record` with `request`), and the `"recovery"` entry opens it — a device the log
-/// does not list yet reads the record all the same.
+/// does not list yet reads the record all the same. A newest version whose writer is refused is
+/// [`RecordError::Signer`].
 pub async fn read_as<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -321,16 +405,30 @@ pub async fn read_as<R: ExecutorRpc>(
     reader: &Reader<'_>,
     random: &dyn Random,
 ) -> Result<Option<Opened>, ClientError> {
+    newest(executor, vault, did, chain, reader, random)
+        .await?
+        .readable()
+}
+
+/// [`read_as`], with a refused writer's version as what it is, for a write to follow.
+async fn newest<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    did: &str,
+    chain: &KelChain,
+    reader: &Reader<'_>,
+    random: &dyn Random,
+) -> Result<Newest, ClientError> {
     let Reader::Recovery {
         secret,
         master,
         clock,
     } = reader
     else {
-        return Ok(read_at(executor, vault, did, chain)
-            .await?
-            .map(|(opened, _)| opened));
+        return read_at(executor, vault, did, chain).await;
     };
+    // The read is a store request the master key signs.
+    check_used(vault, chain.id(), chain)?;
     let request =
         master_record_request(executor, did, chain, *master, "GET", b"", *clock, random).await?;
     // Read before the fetch, as in `read_at`.
@@ -340,11 +438,14 @@ pub async fn read_as<R: ExecutorRpc>(
         if seen > 0 {
             return Err(ClientError::ServedRecordVersion { served: 0, seen });
         }
-        return Ok(None);
+        return Ok(Newest::Missing);
     };
     let sealed = &stored.record;
+    let stores = trusted_stores(store_of(executor, did).await?);
+    if let Some(refused) = refused_writer(sealed, &stored.receipt, chain, &stores, seen)? {
+        return Ok(refused);
+    }
     let record = if sealed.wrapped.contains_key(RECOVERY_ENTRY) {
-        let stores = trusted_stores(store_of(executor, did).await?);
         open_record(
             sealed,
             &stored.receipt,
@@ -364,7 +465,7 @@ pub async fn read_as<R: ExecutorRpc>(
             Err(_) => return Err(RecordError::NoEntry(RECOVERY_ENTRY.into()).into()),
         }
     };
-    opened_of(vault, chain, sealed, record).map(Some)
+    opened_of(vault, chain, sealed, record).map(Newest::Opened)
 }
 
 /// The store keys a receipt verifies against: the multikeys of the `did:key`s of the stores
@@ -482,28 +583,41 @@ async fn write_checked<R: ExecutorRpc>(
 ) -> Result<u64, ClientError> {
     for _ in 0..MAX_WRITES {
         let chain = chain_of(executor, did).await?;
-        let (opened, device_key) = match reader {
-            Reader::Executor | Reader::Master { .. } => {
-                match read_at(executor, vault, did, &chain).await? {
-                    Some((opened, key_id)) => (Some(opened), Some(key_id)),
-                    None => (None, None),
+        if !matches!(reader, Reader::Executor) {
+            // The master key signs this write.
+            check_used(vault, chain.id(), &chain)?;
+        }
+        // The record the next version builds on (`None` before the first write).
+        let (version, base, carried, stored_key) =
+            match newest(executor, vault, did, &chain, reader, random).await? {
+                Newest::Opened(opened) => (
+                    opened.version + 1,
+                    Some(opened.record),
+                    opened.recovery,
+                    opened.recovery_key,
+                ),
+                Newest::Refused {
+                    version,
+                    recovery,
+                    stale,
+                    ..
+                } => {
+                    // A stale pair's key is only the refused writer's word: it is never
+                    // attested, so only the caller's own (the words') may replace it.
+                    if stale && (matches!(reader, Reader::Executor) || recovery_key.is_none()) {
+                        return Err(ClientError::RecoveryNeedsReattest);
+                    }
+                    let mut own = PrivateRecord::default();
+                    // A restore may write before its device is in the log: it has no entry yet.
+                    if let Some(key_id) = executor.status().await?.key_id {
+                        own.devices.insert(key_id.clone(), generic_entry(&key_id));
+                    }
+                    (version + 1, Some(own), recovery, None)
                 }
-            }
-            Reader::Recovery { .. } => (
-                read_as(executor, vault, did, &chain, reader, random).await?,
-                None,
-            ),
-        };
-        check(opened.as_ref().map(|o| &o.record), &chain)?;
-        let (version, mut record, carried, stored_key) = match opened {
-            Some(opened) => (
-                opened.version + 1,
-                opened.record,
-                opened.recovery,
-                opened.recovery_key,
-            ),
-            None => (1, PrivateRecord::default(), None, None),
-        };
+                Newest::Missing => (1, None, None, None),
+            };
+        check(base.as_ref(), &chain)?;
+        let mut record = base.unwrap_or_default();
         merge(&mut record, &chain, changes);
         // A `holdsMaster` (or a master held or offered) for a device the record does not list
         // would be a silent no-op that its caller reports as done: refuse it instead.
@@ -532,12 +646,9 @@ async fn write_checked<R: ExecutorRpc>(
                 // The executor's device key signs it (`identity.recordPut` with an empty
                 // `sig`); a device write carries the still attested recovery key unchanged,
                 // or none.
-                let key_id = match device_key {
-                    Some(key_id) => key_id,
-                    None => executor.status().await?.key_id.ok_or_else(|| {
-                        ClientError::Protocol("the executor's device key is in no log".into())
-                    })?,
-                };
+                let key_id = executor.status().await?.key_id.ok_or_else(|| {
+                    ClientError::Protocol("the executor's device key is in no log".into())
+                })?;
                 let sealed = seal_unsigned(
                     &chain,
                     version,
@@ -587,6 +698,9 @@ async fn write_checked<R: ExecutorRpc>(
                 // A version this client wrote is one it read, for the high-water: a store
                 // serving back an older one trips on it too.
                 vault.record_seen(chain.id(), version)?;
+                if !matches!(reader, Reader::Executor) {
+                    vault.head_used(chain.id(), chain.head().seq)?;
+                }
                 return Ok(version);
             }
             Err(e) if moved(&e) => continue,

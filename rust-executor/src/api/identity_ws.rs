@@ -391,9 +391,9 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     // Signs with the agent's own device key, and publishes what the custody service signed.
     // Both can bind the agent to an identity for good, so for the main agent only the
     // operator: every app holds these
-    // capabilities by default. A user acts for their own agent. `identity.postRequest` and
-    // `identity.deleteRequest` below take the same guard: they speak for this device to the
-    // identity's other devices.
+    // capabilities by default. A user acts for their own agent. The private record and the
+    // request box below take the same guard: they speak for this device to the identity's
+    // other devices.
     map.method::<CosignInceptParams, Value>("identity.cosignIncept", cosign_incept)
         .guard(Guard::UserOrOperator(AGENT_SIGN_CAPABILITY.clone()));
     map.method::<PublishParams, SignedHead>("identity.publish", publish)
@@ -458,12 +458,16 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     // The private record and the request box of the agent's identity: reads and writes
     // signed by a key of the identity, or by the agent's own device key. A record write
     // carries an envelope a key of the identity signed, so the device's request only carries
-    // it.
+    // it. The executor signs with the agent's device key when the caller passes no request,
+    // and a post is signed by that key alone: each speaks for this device. Every app holds
+    // agent:READ and agent:UPDATE by default, so as for publish: for the main agent only the
+    // operator (and the custody service, `identity::custody::CUSTODY_METHODS`), and a user
+    // acts for their own agent.
     map.method::<RecordParams, Option<StoredRecord>>("identity.record", record)
         .read()
-        .guard(Guard::Cap(AGENT_READ_CAPABILITY.clone()));
+        .guard(Guard::UserOrOperator(AGENT_READ_CAPABILITY.clone()));
     map.method::<RecordPutParams, RecordStored>("identity.recordPut", record_put)
-        .guard(Guard::Cap(AGENT_UPDATE_CAPABILITY.clone()));
+        .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
     // The record key of the main agent's entry, opened in the wallet for the app on this
     // machine that reads the record through this executor: the operator here only.
     map.method::<UnwrapRecordKeyParams, RecordKey>("identity.unwrapRecordKey", unwrap_record_key)
@@ -471,11 +475,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .guard(Guard::Operator);
     map.method::<RequestsParams, Vec<DeviceRequest>>("identity.requests", requests)
         .read()
-        .guard(Guard::Cap(AGENT_READ_CAPABILITY.clone()));
-    // A post is signed by the agent's own device key alone, and so is a deletion that carries
-    // no request: both speak for this device to the identity's other devices. Every app holds
-    // agent:UPDATE by default, so as for publish: for the main agent only the operator, and a
-    // user acts for their own agent.
+        .guard(Guard::UserOrOperator(AGENT_READ_CAPABILITY.clone()));
     map.method::<PostRequestParams, RequestPosted>("identity.postRequest", post_request)
         .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
     map.method::<DeleteRequestParams, bool>("identity.deleteRequest", delete_request)
@@ -563,8 +563,8 @@ mod tests {
     }
 
     /// Each call carries its guard: reads the agent read capability; co-signing, publishing and
-    /// posting to or deleting from the request box the agent sign and update capabilities, and
-    /// for the main agent the operator (unlinking, a user's login or the operator, no app); other
+    /// every call on the private record and the request box the agent capabilities, and for the
+    /// main agent the operator (unlinking, a user's login or the operator, no app); other
     /// writes the agent update capability; a claim for the main agent, a log reset, a rekey and
     /// the main agent's record key (`identity.unwrapRecordKey`) the operator.
     #[test]
@@ -609,10 +609,16 @@ mod tests {
                     Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone())
                 ),
             ),
-            ("identity.record", cap(&AGENT_READ_CAPABILITY)),
-            ("identity.recordPut", cap(&AGENT_UPDATE_CAPABILITY)),
+            ("identity.record", user_or_operator(&AGENT_READ_CAPABILITY)),
+            (
+                "identity.recordPut",
+                user_or_operator(&AGENT_UPDATE_CAPABILITY),
+            ),
             ("identity.rekey", format!("{:?}", Guard::Operator)),
-            ("identity.requests", cap(&AGENT_READ_CAPABILITY)),
+            (
+                "identity.requests",
+                user_or_operator(&AGENT_READ_CAPABILITY),
+            ),
             ("identity.resetLog", format!("{:?}", Guard::Operator)),
             ("identity.resolve", cap(&AGENT_READ_CAPABILITY)),
             ("identity.status", cap(&AGENT_READ_CAPABILITY)),
@@ -637,16 +643,17 @@ mod tests {
         assert_eq!(got, want);
     }
 
-    /// Review coasys/ad4m#1635: an app on the main agent with only the default capabilities
-    /// (agent:UPDATE among them) posted to the identity's request box signed by this device's
-    /// key, and deleted this device's pending requests. It gets 403 now, before any handler
-    /// runs; a user's session on its own agent still passes the guard.
+    /// An app on the main agent with only the default capabilities (agent:READ and agent:UPDATE
+    /// among them) must not post to, read or delete from the identity's request box, nor read or
+    /// write its private record: the executor signs those with this device's key. It gets 403
+    /// before any handler runs; a user's session on its own agent passes the guard.
     #[tokio::test]
     async fn an_app_with_the_default_capabilities_does_not_speak_for_this_device() {
         let mut map = HandlerMap::new();
         register_ws_handlers(&mut map);
         let defaults = crate::agent::capabilities::get_user_default_capabilities();
         assert!(defaults.contains(&AGENT_UPDATE_CAPABILITY));
+        assert!(defaults.contains(&AGENT_READ_CAPABILITY));
         let app = Arc::new(RequestContext::app_for_test(defaults.clone()));
         let user = RequestContext::user_for_test("did:key:alice", defaults);
         for (method, params) in [
@@ -655,6 +662,15 @@ mod tests {
                 serde_json::json!({ "body": { "kind": "send-master" } }),
             ),
             ("identity.deleteRequest", serde_json::json!({ "id": "r" })),
+            ("identity.requests", serde_json::json!({})),
+            ("identity.record", serde_json::json!({})),
+            (
+                "identity.recordPut",
+                serde_json::json!({ "record": {
+                    "version": 1, "wrapped": {}, "keyHash": "h", "nonce": "n",
+                    "ciphertext": "c", "signer": "d1", "sig": "z",
+                } }),
+            ),
         ] {
             let refused = map
                 .dispatch(method, params.clone(), app.clone())

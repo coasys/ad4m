@@ -725,7 +725,9 @@ ticket's offer, be signed by the same master key, be bound to `to`, and commit t
 not the current master the message is stale: the device acknowledges it and drops it. A payload
 has no single-use mark, so a host can deliver an exact copy again and, while its master is
 current and `sentAt` is recent enough, the copy passes these checks: a device acts on a message
-idempotently.
+idempotently. A payload signed at a `by.kelSeq` past the receiver's log head cannot be judged
+yet (the receiver's copy of the log is behind): the receiver leaves the message in the inbox,
+reads the log again and judges it then. This holds until the payload's time to live ends.
 
 Each body kind has a time to live: 86 400 s (24 hours) for `master`, the one secret the inbox
 carries that does not expire by itself, and 30 days for `offer-ticket`. A sender writes the
@@ -838,8 +840,19 @@ is version 1; a write of the envelope the host already holds, a retry after a lo
 answered `200` with the stored receipt); a reader refuses a version lower than one it has read. A host can serve back an
 older version with its valid receipt, so that high-water mark is the reader's own state: the
 client keeps the highest version it has read per identity and passes it to every open
-(`open_record`'s `min_version`), which refuses a lower one; the core functions keep none. A
-device entry's `holdsMaster` is `false`, `"offered"` or `true`; with `true` it carries
+(`open_record`'s `min_version`), which refuses a lower one; the core functions keep none.
+
+When the newest version's writer is refused (a `since` at or before its receipt's `time`), no
+reader uses it. A writer still writes the version after it: the host keeps only the newest
+version and takes only that one plus one, so the record would take no write again. The writer
+builds that version on content it trusts and takes nothing from the refused one. A writer that
+keeps no record content starts from an empty record that lists its own device, and carries the
+recovery key and attestation that count (a device-signed write must copy them). When the refused
+version's recovery pair is also stale after a rotation, only the refused writer vouches for its
+key: no writer attests it, and the writer follows that version only with a master-signed write
+that brings the recovery key from the words.
+
+A device entry's `holdsMaster` is `false`, `"offered"` or `true`; with `true` it carries
 `masterIndex`, the index *n* of the master key the device's vault keeps, written by the device
 (or the flow that put the key there). An entry without `masterIndex` (written before it existed)
 is read as an unknown index. A pending revocation's `reason` is `left-host` or
@@ -896,8 +909,10 @@ a new string ends the read of the last one.
   credential as the first line of its stdin at start, and the executor keeps it in memory
   only: never in its environment or on its command line, which other processes of the user
   can read (`/proc/<pid>/environ`), as can the admin credential, which reads host files. An
-  executor with `AD4M_CUSTODY_CREDENTIAL` or `AD4M_CUSTODY_CREDENTIAL_FILE` set refuses to start. The admin credential, an app,
-  a network listener, a device-key login and an operator without a credential are refused (403
+  executor with `AD4M_CUSTODY_CREDENTIAL` or `AD4M_CUSTODY_CREDENTIAL_FILE` set refuses to
+  start, and so does one given a custody credential shorter than 32 bytes. A network listener
+  answers the custody credential as any wrong token. The admin credential, an app,
+  a device-key login and an operator without a credential are refused (403
   `no-custody-channel`). The executor never opens a master key sealed to the custody service's
   key, so a master key a holder sends after the join is never in the executor's memory. A
   desktop linked before its log listed the custody service's key cannot open what was sealed
@@ -944,12 +959,15 @@ a new string ends the read of the last one.
   the refresh of an identity it already speaks for, bind as before.
 - The executor never opens the private record. It passes the record and request-box calls
   with a store request the caller signed with the master key, or signs one with its own key
-  (always for a post). The desktop's custody service opens the record key of its device's
+  (always for a post). These calls speak for the device, so for the main agent only the
+  operator and the custody service may make them, never an app; a managed user makes them
+  for their own agent. The desktop's custody service opens the record key of its device's
   entry of `wrapped` with its own X25519 key when the log lists that key for the device. Where
   the log lists the executor's own `enc` key (a device that may not keep the master key), the
   operator there may have the executor open the record key of its own entry of `wrapped`
-  (`identity.unwrapRecordKey`, local only). The app decrypts the record with that key after it verified the envelope's signature and the
-  recovery key's attestation against the log. That app's writes are its device's: it seals
+  (`identity.unwrapRecordKey`, local only). The app decrypts the record with that key after
+  it verified the envelope's signature and the recovery key's attestation against the log.
+  That app's writes are its device's: it seals
   the envelope naming the device key as `signer` with an empty `sig`, and the executor signs
   it with the device key before the put (it refuses an unsigned envelope naming any other
   key). A device write copies the recovery key and its attestation that still count, unchanged,
@@ -962,6 +980,13 @@ that opens the private record, so their holder rotates, revokes and enrols a dev
 any device of the log — and a rotation revokes no one's copy of them. An app that holds the
 current master key:
 
+- *Uses the master key only on a log that is not behind.* The log it reads comes from an
+  executor that may be a host's, which can serve an older, valid prefix in which a key revoked
+  since still stands. The app keeps, per identity, the highest log head seq it used the master
+  key at (raised past it by an event of its own that it published), and does not use the key on
+  a log whose head is below that. An app that has not used the key has no such mark, and a
+  revocation made elsewhere is unknown to it until it is served. A revocation that races a push
+  cannot be closed beyond the `since` rule (K17).
 - *Links with the holder scanning.* It reads a device string, refuses one past its `exp` or
   naming another host, opens an offer bound to the string's `sign`, and puts the offer ticket,
   signed by the master key and sealed to the string's `enc`, at the string's pre-join address
@@ -1023,6 +1048,12 @@ current master key:
   refused long ago). A rotation whose own promotion finds the key already promoted by such a
   refresh keeps it all the same. Promotion goes by master index only: the words derive the
   key at each index, and the staged key is not checked against the commitment in the log.
+- *Signs no rotation on a short log.* A rotation from the words (a restore on a new device
+  has no memory of the log) first asks the key index for the master it is about to name,
+  *n*+1. When the index already lists it for the identity, the log served ends before a
+  rotation already made: the app signs nothing, since its event would be a second one by
+  master *n* at a taken position, a fork. This catches a stale log, not a host that
+  withholds the rotation from its key index too.
 - *Finishes a restore without the words again.* A restore whose rotation landed but whose
   enrolment (the vault's promotion, the link of this device) failed reports the rotation as
   standing with the failure; the restore finishes from the master key it already holds, without a second

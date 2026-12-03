@@ -5,6 +5,11 @@
 //! 1. The words derive master *n*+1 at `m/7133'/0'/(n+1)'`, its salt, and the commitment to
 //!    master *n*+2 the new `next` holds. *n* is the current master's index, and the words must
 //!    derive the current master ([`ClientError::NotTheseWords`] otherwise).
+//!    Before a build is signed, the store's key index is asked for master *n*+1: when it lists
+//!    that key for the identity, the log read ends before a rotation already made, and nothing
+//!    is signed ([`ClientError::LogBehind`]). A store that withholds it from the index too is
+//!    not caught here. A log under the head this vault used the master key at is refused
+//!    unsigned too ([`ClientError::ServedLog`]), as is every later read the new master signs on.
 //! 2. **Custody before publish**: the vault stages master *n*+1 ([`Vault::stage_master`]); a
 //!    vault that refuses leaves nothing public. The event is published through the executor. **A `409`** (another event landed on the
 //!    head first) reads the log again and builds the rotation again on the new head, at most
@@ -35,7 +40,7 @@
 
 use ad4m_identity_core::build::{rotate as rotate_event, Signer};
 use ad4m_identity_core::link::may_keep_master;
-use ad4m_identity_core::record::{DeviceEntry, HoldsMaster, PrivateRecord};
+use ad4m_identity_core::record::{DeviceEntry, HoldsMaster, PrivateRecord, RecordError};
 use ad4m_identity_core::words::{self, Seed, Words};
 use ad4m_identity_core::{event_hash, x25519_multikey_of, Event, KelChain, KeyId, Multikey};
 use ad4m_ldk::identity::SignedHead;
@@ -44,7 +49,7 @@ use crate::executor::{ExecutorRpc, ViaExecutor};
 use crate::flows::master::{self, transient};
 use crate::flows::revoke::check_keys;
 use crate::record::{self, Change, Reader};
-use crate::request::{self, chain_of, scid_of};
+use crate::request::{chain_of, check_used, master_log_of, scid_of};
 use crate::secret::Secret;
 use crate::vault::{KeySigner, MasterSigner, StageToken, Stored, Vault, VaultError};
 use crate::{fold, ClientError, Clock, Random};
@@ -165,6 +170,8 @@ pub(crate) struct Published {
     pub signer: KeySigner,
     pub unlinked: Vec<KeyId>,
     pub tries: usize,
+    /// The rotation's seq in the log.
+    pub seq: u64,
 }
 
 /// Builds the rotation of `did` to the master after its current one, unlinking those of
@@ -192,6 +199,11 @@ pub(crate) async fn publish_rotation<R: ExecutorRpc>(
         unanswered: false,
     };
     let published = publish_staged(executor, vault, scid, did, seed, unlink, &mut attempt).await;
+    if let Ok(rotation) = &published {
+        // No older log is good for the master key again. Best effort: the rotation is public
+        // whatever the vault answers.
+        let _ = vault.head_used(scid, rotation.seq);
+    }
     if published.is_err() && !attempt.unanswered {
         if let Some(index) = attempt.staged {
             // Best effort, and only the key this flow staged: another app sharing the vault
@@ -227,7 +239,7 @@ async fn publish_staged<R: ExecutorRpc>(
     let mut tries = 0;
     loop {
         let (head, chain) = log_of(executor, did).await?;
-        if let Some((_, unlinked)) = sent.iter().find(|(event, _)| landed(&chain, event)) {
+        if let Some((event, unlinked)) = sent.iter().find(|(event, _)| landed(&chain, event)) {
             // It landed and its answer was lost: the head read now is past it.
             let head = head.ok_or_else(|| {
                 ClientError::Protocol("the executor accepted no head for the log".into())
@@ -238,6 +250,7 @@ async fn publish_staged<R: ExecutorRpc>(
                 signer: master_of(seed, index)?,
                 unlinked: unlinked.clone(),
                 tries,
+                seq: event.seq,
             });
         }
         if tries == MAX_TRIES {
@@ -246,6 +259,16 @@ async fn publish_staged<R: ExecutorRpc>(
         tries += 1;
         let index = current_index(&chain, seed)? + 1;
         let signer = master_of(seed, index)?;
+        // A served prefix of the log would have this rotation signed at a position a rotation
+        // already took: a second event by the same master there is a fork. The words need no
+        // memory of the log, so the key index is asked: it lists every master a rotation named,
+        // one index after the other, so master *n*+1 shows a log any number of rotations short.
+        let listed = executor.key_owner(&signer.key()).await?;
+        if listed.is_some_and(|owner| owner.did == did) {
+            return Err(ClientError::LogBehind { index });
+        }
+        // A log short of an event that is no rotation, which the key index does not show.
+        check_used(vault, scid, &chain)?;
         let salt = bs58::encode(words::salt(seed, index)).into_string();
         let (next, _) = words::next_commitment(seed, index + 1)?;
         let state = chain.state();
@@ -266,6 +289,7 @@ async fn publish_staged<R: ExecutorRpc>(
                     signer,
                     unlinked,
                     tries,
+                    seq: event.seq,
                 })
             }
             Err(e) if e.code == 409 => {
@@ -349,12 +373,14 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
         Err(e) => return (Vec::new(), Err(e)),
     };
     // Read after the rotation landed: the keeper check sees the post-rotation log.
-    let (events, chain) = match request::log_of(executor, did).await {
+    let (events, chain) = match master_log_of(executor, vault, did).await {
         Ok(log) => log,
         Err(e) => return (Vec::new(), Err(e)),
     };
     let opened = match record::read_as(executor, vault, did, &chain, reader, random).await {
         Ok(opened) => opened,
+        // A refused writer's record names no holders; the write below goes over it.
+        Err(ClientError::Record(RecordError::Signer(_))) => None,
         Err(e) => return (Vec::new(), Err(e)),
     };
     let own = this.as_ref().map(|t| t.key_id.as_str());

@@ -186,9 +186,15 @@ pub enum ClientError {
     /// the record without it, which the store takes as no recovery key, so the words could no
     /// longer open it. A device holding the current master re-attests it with a master-signed
     /// write (`flows::master::reattest_recovery`, which `flows::master::refresh_master` makes
-    /// on its own), then the write goes through.
+    /// on its own), then the write goes through. Where the stored version's writer is also
+    /// refused (K17), its recovery key is never re-attested: only a write that brings the
+    /// words' recovery key (a restore, a rotation) passes.
     #[error("the record waits for the master to re-attest the recovery key")]
     RecoveryNeedsReattest,
+    /// The executor served a log whose head is `served`, under the head `used` this vault used
+    /// the master key at: an older log, refused before the master key signs or seals anything.
+    #[error("the executor served the log up to seq {served}, under seq {used} the master key was used at")]
+    ServedLog { served: u64, used: u64 },
     /// The record's version moved under every write tried.
     #[error("the private record kept changing; try again")]
     RecordBusy,
@@ -201,6 +207,11 @@ pub enum ClientError {
     /// head).
     #[error("the log kept changing under the rotation; try again")]
     LogBusy,
+    /// Nothing signed: the log read ends before master #`index`, which the store's key index
+    /// lists for the identity, so a rotation built on it would take a position the log already
+    /// holds. Try again when the whole log is served.
+    #[error("the log read is behind: the key index already lists master #{index}")]
+    LogBehind { index: u32 },
     /// This device holds the only usable copy of the master key: no other device valid at the
     /// head that the log lets keep it holds it (per the record). Removing it would leave only the 12 words.
     #[error("this device holds the only copy of the master key")]
