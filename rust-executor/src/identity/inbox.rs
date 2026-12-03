@@ -22,8 +22,12 @@
 //!   the log, and acknowledges it (`identity.inboxAck`).
 //! - **`identity.prepareDevice`** makes the main key's device string with a fresh `r` and
 //!   reads the pre-join inbox `Pre(a)` until the string expires (one at a time; a new one
-//!   ends the last). `ClaimService::claim_for_main` claims a valid offer ticket (the
-//!   first-link rule). With the custody service's key (`enc`, custody channel only) the claim
+//!   ends the last). A ticket opens only with the string's `r`, which the device never sends
+//!   to the store. `ClaimService::claim_for_main_with_r` claims a valid offer ticket (the
+//!   first-link rule); its match code covers `r`. A claim that needs no accept ends the read;
+//!   a first-run claim held for `identity.acceptJoin` does not, so a later ticket (the
+//!   person's own, behind one from whoever else saw the QR code) is claimed and announced too,
+//!   up to [`MAX_HELD_TICKETS`]. With the custody service's key (`enc`, custody channel only) the claim
 //!   says `canKeepMaster` and carries that key; without it, neither. A claim sends
 //!   `link-ticket` (the identity and the match code). A master key never travels before a
 //!   device joins: one found there is dropped with an alarm.
@@ -77,6 +81,12 @@ const PRE_MIN_ROUND: Duration = Duration::from_secs(1);
 /// of the page before). The store answers a page of at most its byte cap; a round that stops
 /// at this bound starts again from the first message in the next one.
 const INBOX_PAGES_PER_ROUND: usize = 8;
+
+/// The most tickets one device string's read claims while each waits for the person's accept
+/// (a first-run desktop). A held claim binds nothing, so the read goes on after one: a ticket
+/// of whoever else saw the QR code does not stop the person's own (1635-N2). Each is announced
+/// with its own match code, and the person accepts the one their other device shows.
+pub(crate) const MAX_HELD_TICKETS: usize = 3;
 
 /// What the executor holds of its inbox: never a body.
 #[derive(Default)]
@@ -478,8 +488,19 @@ impl PreRead {
     }
 }
 
-/// Reads the pre-join inbox of `read` until it expires, `prepared` is ended, or a ticket led
-/// to a claim.
+/// What [`IdentityService::take_ticket`] did with one pre-join message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Taken {
+    /// No claim: the message was dropped, or waits for the next round.
+    Nothing,
+    /// A claim that binds once the holder confirms: the read ends.
+    Claimed,
+    /// A first-run claim that waits for the person's accept: the read goes on.
+    Held,
+}
+
+/// Reads the pre-join inbox of `read` until it expires, `prepared` is ended, a ticket led to
+/// a claim that needs no accept, or [`MAX_HELD_TICKETS`] claims wait for one.
 async fn read_pre_inbox(
     service: Arc<IdentityService>,
     read: PreRead,
@@ -490,6 +511,7 @@ async fn read_pre_inbox(
     let address = InboxAddress::Pre {
         pre: read.address.clone(),
     };
+    let mut held = 0;
     while now() < read.expires && !done.is_cancelled() {
         let started = Instant::now();
         let mut claimed = false;
@@ -521,9 +543,17 @@ async fn read_pre_inbox(
                 if done.is_cancelled() {
                     break;
                 }
-                claimed = service
+                match service
                     .take_ticket(&read, &prepared, message, custody_enc.as_deref())
-                    .await;
+                    .await
+                {
+                    Taken::Nothing => {}
+                    Taken::Claimed => claimed = true,
+                    Taken::Held => {
+                        held += 1;
+                        claimed = held >= MAX_HELD_TICKETS;
+                    }
+                }
                 if claimed {
                     break;
                 }
@@ -566,7 +596,8 @@ impl IdentityService {
     }
 
     /// One message of a pre-join inbox: a valid ticket is claimed for the main agent, and the
-    /// claim sends `link-ticket`. True once a claim passed. Every message it acts on, or that is for
+    /// claim sends `link-ticket`. [`Taken::Held`] for a claim that waits for the person's
+    /// accept (the read goes on), [`Taken::Claimed`] for one that does not. Every message it acts on, or that is for
     /// no one here, is acknowledged; one whose identity's log cannot be read now waits for
     /// the next round.
     async fn take_ticket(
@@ -575,21 +606,21 @@ impl IdentityService {
         prepared: &Prepared,
         message: &InboxMessage,
         custody_enc: Option<&str>,
-    ) -> bool {
+    ) -> Taken {
         let sealed_at = SealedAt::Pre(read.address.clone());
         // The seal covers the device string's `r`, which only the holder that scanned the QR
         // code has: a ticket from the store, or from anyone who saw only the address and the
         // device key, does not open and is dropped below (1632-N1, 1635-N2).
         let opened = match open(&read.agent, &sealed_at, Some(&read.r), &message.sealed) {
             Ok(opened) => opened,
-            Err(Unopened::NoKey) => return false,
+            Err(Unopened::NoKey) => return Taken::Nothing,
             Err(Unopened::Sealed(why)) => {
                 log::warn!(
                     "identity: pre-join message {} does not open ({why})",
                     message.id
                 );
                 self.ack_pre(read, &message.id).await;
-                return false;
+                return Taken::Nothing;
             }
         };
         let scid = match &opened.0.body {
@@ -602,7 +633,7 @@ impl IdentityService {
                     message.id
                 );
                 self.ack_pre(read, &message.id).await;
-                return false;
+                return Taken::Nothing;
             }
         };
         let chain = match self.cache.refresh(self.backend.as_ref(), &scid).await {
@@ -624,7 +655,7 @@ impl IdentityService {
                             "identity: the log of {} for a pre-join ticket cannot be read now ({e})",
                             did_of(&scid)
                         );
-                        return false;
+                        return Taken::Nothing;
                     }
                 }
             }
@@ -633,12 +664,12 @@ impl IdentityService {
                     "identity: the log of {} for a pre-join ticket cannot be read now ({e})",
                     did_of(&scid)
                 );
-                return false;
+                return Taken::Nothing;
             }
         };
         let mut ticket = match check_payload(&opened.0, &read.sign, &chain, now()) {
             Ok(Accept::ClaimOffer(ticket)) => ticket,
-            Ok(_) => return false,
+            Ok(_) => return Taken::Nothing,
             Err(e) => {
                 log::warn!(
                     "identity: pre-join message {} is refused ({})",
@@ -646,7 +677,7 @@ impl IdentityService {
                     e.name()
                 );
                 self.ack_pre(read, &message.id).await;
-                return false;
+                return Taken::Nothing;
             }
         };
         drop(opened);
@@ -683,7 +714,11 @@ impl IdentityService {
                         needs_accept: claim.needs_accept,
                     },
                 );
-                true
+                if claim.needs_accept {
+                    Taken::Held
+                } else {
+                    Taken::Claimed
+                }
             }
             Err(e) => {
                 log::warn!(
@@ -694,9 +729,9 @@ impl IdentityService {
                 // A rate limit or a store that is down may pass: the ticket stays for the next
                 // round. The other refusals (first-link, cancelled, 400, 403, 410) never will.
                 if e.code == 429 || e.code >= 500 {
-                    return false;
+                    return Taken::Nothing;
                 }
-                false
+                Taken::Nothing
             }
         };
         self.ack_pre(read, &message.id).await;
@@ -1573,6 +1608,78 @@ mod tests {
         .await;
         assert_eq!(store.claims.lock().unwrap()[1].0, second);
         assert_eq!(record(), None);
+        ends(&service);
+    }
+
+    /// 1635-N2: on a first-run desktop a claim is held until the person accepts it, so the
+    /// first ticket that verifies must not end the read: someone who saw the QR code (and so
+    /// has `r`) could otherwise stop it with a ticket of their own before the person's
+    /// arrives. The read goes on, every valid ticket is claimed (held) and announced with its
+    /// own code, so the person accepts the one whose code their other device shows. At most
+    /// [`MAX_HELD_TICKETS`] are taken; then the read ends.
+    #[tokio::test]
+    async fn a_second_valid_ticket_is_still_offered_while_the_first_awaits_accept() {
+        let log = TestLog::new(99);
+        let (service, store) = holder_store(&log);
+        let (main_did, _) = device_key(&AgentContext::main_agent()).unwrap();
+        Ad4mDb::with_global_instance(|db| db.set_operator_record_for_test(None)).unwrap();
+        Ad4mDb::with_global_instance(|db| db.clear_agent_identity_for_test(&main_did)).unwrap();
+        let _record = OperatorRecord;
+        let _channel = crate::config::CustodyChannelForTest::on();
+        let mut events = crate::pubsub::get_global_pubsub().await.subscribe_events();
+        let prepared = prepare_device(&service, Some(custody_key(44).1))
+            .await
+            .unwrap();
+        let device = DeviceString::parse(&prepared.device).unwrap();
+        let first = push_ticket_as(&log, &store, &device, "t1");
+        until("the first claim", || {
+            !store.claims.lock().unwrap().is_empty()
+        })
+        .await;
+        // The person's ticket arrives after the first one was claimed and held.
+        let second = push_ticket_as(&log, &store, &device, "t2");
+        until("the second claim", || {
+            store.claims.lock().unwrap().len() == 2
+        })
+        .await;
+        let claimed: Vec<String> = store
+            .claims
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        assert_eq!(claimed, vec![first.clone(), second.clone()]);
+        let mut announced = vec![];
+        for _ in 0..100 {
+            announced.extend(inbox_events(&mut events));
+            if announced.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let offers: Vec<(String, bool)> = announced
+            .iter()
+            .map(|e| {
+                let e: LinkTicketEvent = serde_json::from_value(e.payload.clone()).unwrap();
+                (e.offer_id, e.needs_accept)
+            })
+            .collect();
+        assert_eq!(offers, vec![(first, true), (second, true)]);
+
+        // The bound: after MAX_HELD_TICKETS held claims the read ends.
+        for i in 2..MAX_HELD_TICKETS + 1 {
+            push_ticket_as(&log, &store, &device, &format!("t{}", i + 1));
+        }
+        until("the read ends", || {
+            service
+                .inbox
+                .prepared()
+                .iter()
+                .all(|p| p.done.is_cancelled())
+        })
+        .await;
+        assert_eq!(store.claims.lock().unwrap().len(), MAX_HELD_TICKETS);
         ends(&service);
     }
 
