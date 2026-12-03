@@ -274,11 +274,11 @@ test("identity: inbox, record and request-box calls pass their arguments through
         identityPutRecord, identityPostRequest, identityListRequests, identityDeleteRequest } = lang;
     const pre: InboxAddress = { pre: "zPre" };
     const joined: InboxAddress = { scid: "zScid", keyId: "d2" };
-    const write: InboxWrite = { sealed: "AAAA", bind: { scid: "zScid", offerId: "zOffer", sign: "z6MkDev", r: "zR" } };
+    const write: InboxWrite = { sealed: "AAAA", bind: { scid: "zScid", offerId: "zOffer", sign: "z6MkDev" } };
     assert.deepEqual(await identityInboxPut!(pre, write, request), { id: "zMsg", expires: 1_700_000_300 });
     assert.equal(calls.at(-1)![1][1], write);
     const auth: PreInboxAuth = {
-        address: "zPre", sign: "z6MkDev", r: "zR", store: "did:key:z6MkStore", method: "GET", path: "/v1/inbox/pre/zPre",
+        address: "zPre", sign: "z6MkDev", store: "did:key:z6MkStore", method: "GET", path: "/v1/inbox/pre/zPre",
         nonce: "zNonce", expires: 1_700_000_060, sig: "zSig",
     };
     assert.deepEqual(await identityInboxList!(pre, auth, 8, 41), [message]);

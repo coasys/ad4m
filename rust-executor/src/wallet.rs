@@ -571,13 +571,15 @@ pub trait WalletBackend: Send + Sync {
     }
 
     /// Opens a device-inbox message sealed for `address` to the X25519 `enc` key of the key
-    /// `name` (the key `did_key` derives from the Ed25519 key, no second secret). The secret
-    /// and its X25519 form stay inside this call and are wiped; only the payload leaves, and
-    /// the caller wipes a secret it carries.
+    /// `name` (the key `did_key` derives from the Ed25519 key, no second secret). `r` is the
+    /// device string's `r` for a pre-join address (it enters the seal's `info`), `None` for a
+    /// joined one. The secret and its X25519 form stay inside this call and are wiped; only the
+    /// payload leaves, and the caller wipes a secret it carries.
     fn open_sealed(
         &self,
         name: &str,
         address: &ad4m_identity_core::inbox::InboxAddress,
+        r: Option<&str>,
         sealed: &str,
     ) -> Result<ad4m_identity_core::inbox::InboxPayload, AnyError> {
         #[cfg(test)]
@@ -586,7 +588,7 @@ pub trait WalletBackend: Send + Sync {
             .unwrap_or_else(|e| e.into_inner())
             .push(address.clone());
         let enc = enc_secret_of(self.get_secret_key(name), name)?;
-        ad4m_identity_core::inbox::open(&enc, address, sealed).map_err(|e| anyhow!("{e}"))
+        ad4m_identity_core::inbox::open(&enc, address, r, sealed).map_err(|e| anyhow!("{e}"))
     }
 
     /// Opens the private record's key that `wrapped` (one entry of a record of identity

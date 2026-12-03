@@ -257,10 +257,13 @@ fn the_match_code_is_the_same_on_both_sides_and_names_the_key() {
     let log = Log::new();
     let scid = log.chain.state().scid.clone();
     let claim = link_claim(&log, 2, false);
-    let holder = match_code(&scid, &link_offer_id(), &claim.device_key);
-    let device = match_code(&scid, &claim.offer_id, &mk(&dev(2)));
+    let holder = match_code(&scid, &link_offer_id(), &claim.device_key, None);
+    let device = match_code(&scid, &claim.offer_id, &mk(&dev(2)), None);
     assert_eq!(holder, device);
-    assert_ne!(holder, match_code(&scid, &link_offer_id(), &mk(&dev(3))));
+    assert_ne!(
+        holder,
+        match_code(&scid, &link_offer_id(), &mk(&dev(3)), None)
+    );
 }
 
 fn claimed(log: &Log, n: u32) -> ClaimView {

@@ -1711,7 +1711,6 @@ fn the_pre_join_inbox_calls_carry_the_ticket_and_the_devices_own_read() {
             scid: scid.to_string(),
             offer_id: offer.offer.offer_id.clone(),
             sign: pre["sign"].as_str().unwrap().to_string(),
-            r: pre["r"].as_str().unwrap().to_string(),
         }),
         ttl: None,
     };
