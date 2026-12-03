@@ -1,4 +1,6 @@
-//! The wait a link re-check makes for the write in progress, so its pages hold that write's links.
+//! The wait a re-check of a key's or a log's links (`Recheck::Signers`, `Recheck::Logged`) makes
+//! for the write in progress, so its pages hold that write's links. The `CantCheck` sweep does
+//! not wait: it re-reads every `cantCheck` link on its next round anyway.
 
 use std::sync::PoisonError;
 
