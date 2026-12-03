@@ -12,7 +12,7 @@ use ad4m_identity_core::inbox::{
     check_payload, payload_signing_bytes, seal, sign_payload, Accept, InboxBody, InboxPayload,
 };
 use ad4m_identity_core::link::decode_secret;
-use ad4m_identity_core::record::{open_record, seal_record, sign_receipt};
+use ad4m_identity_core::record::{open_record, seal_record, sign_receipt, Seen};
 use ad4m_identity_core::x25519_multikey_of;
 use common::*;
 
@@ -101,14 +101,8 @@ fn opening_a_record_leaves_no_copy_of_its_plaintext() {
         &mut TestRng::new("wiped"),
     )
     .unwrap();
-    let receipt = sign_receipt(
-        log.chain.id(),
-        &sealed,
-        log.chain.head().seq,
-        LINK_NOW,
-        &store,
-    )
-    .unwrap();
+    let receipt =
+        sign_receipt(log.chain.id(), &sealed, &log.chain.head(), LINK_NOW, &store).unwrap();
     let stores = [mk(&store)];
     // The member as the JSON text holds it: the opened record's own strings do not match.
     let (opened, found) = freed_with(br#""name":"a name only here""#, || {
@@ -117,7 +111,7 @@ fn opening_a_record_leaves_no_copy_of_its_plaintext() {
             &receipt,
             &log.chain,
             &stores,
-            0,
+            &mut Seen::default(),
             "d1",
             &enc_secret(1),
         )

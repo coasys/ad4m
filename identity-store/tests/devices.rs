@@ -9,7 +9,8 @@ use ad4m_identity_core::inbox::{
 };
 use ad4m_identity_core::link::OfferKind;
 use ad4m_identity_core::record::{
-    self, open_record, verify_receipt, RecordReceipt, RecoveryAttestation, SealedRecord, Writer,
+    self, open_record, verify_receipt, RecordReceipt, RecoveryAttestation, SealedRecord, Seen,
+    Writer,
 };
 use ad4m_identity_core::requests::{
     verify_posted, BoxedRequest, MAX_OPEN_REQUESTS, MAX_OPEN_REQUESTS_PER_KEY, REQUEST_TTL_S,
@@ -950,6 +951,7 @@ async fn a_record_is_kept_with_rising_versions_and_read_by_the_identitys_keys() 
         ["receipt", "version"]
     );
     assert_eq!(receipt.seq, alice.chain.head().seq);
+    assert_eq!(receipt.kel_hash, alice.chain.head().hash);
     assert_eq!(receipt.store, format!("did:key:{}", t.store_key()));
     let read: SealedRecord = serde_json::from_value(v1_json.clone()).unwrap();
     assert_eq!(
@@ -974,7 +976,7 @@ async fn a_record_is_kept_with_rising_versions_and_read_by_the_identitys_keys() 
             &receipt,
             &alice.chain,
             &[t.store_key()],
-            1,
+            &mut Seen::default(),
             entry,
             &secret,
         )
@@ -1088,7 +1090,15 @@ async fn a_stored_record_outlives_its_writers_revocation_or_rotation() {
         ("d2", phone.enc_secret()),
         ("recovery", recovery.clone()),
     ] {
-        let record = open_record(&sealed, &receipt, &alice.chain, &stores, 1, entry, &secret);
+        let record = open_record(
+            &sealed,
+            &receipt,
+            &alice.chain,
+            &stores,
+            &mut Seen::default(),
+            entry,
+            &secret,
+        );
         assert_eq!(
             record.map(|r| r.devices["d1"].name.clone()),
             Ok(RECORD_DEVICE_NAME.to_string()),
@@ -1143,7 +1153,7 @@ async fn a_stored_record_outlives_its_writers_revocation_or_rotation() {
         &receipt,
         &alice.chain,
         &stores,
-        3,
+        &mut Seen::default(),
         "d1",
         &person_enc_secret(&alice, 1),
     )
@@ -1265,9 +1275,10 @@ async fn the_recovery_key_needs_the_current_masters_attestation() {
     // Attested by d1 itself, under its own id or naming the master: 400 attestation.
     for key_id in ["d1", "m0"] {
         let mut self_attested = alice.sealed_record(1, Some(key_a.clone()));
-        let bytes = record::attestation_signing_bytes(&alice.scid(), &key_a, key_id).unwrap();
+        let bytes = record::attestation_signing_bytes(&alice.scid(), &key_a, key_id, 1).unwrap();
         self_attested.recovery_attestation = Some(RecoveryAttestation {
             key_id: key_id.into(),
+            n: 1,
             sig: ad4m_hash_chain::encode_proof_value(
                 &ed25519_dalek::Signer::sign(&d1_key, &bytes).to_bytes(),
             ),

@@ -416,8 +416,8 @@ tests name them by these names.
   replaces or drops it. After a rotation the old master's attestation is refused, and a device
   write drops the key until the new master attests it again. A kept write gets a receipt
   signed by the store's head key (`StoreKey::sign_receipt`, `record::RecordReceipt`,
-  `coasys:record-receipt` over `{scid, version, envelope, seq, time, store}`, `seq` the head the
-  write was checked at and `time` the store's clock then), stored in `records.receipt` and
+  `coasys:record-receipt` over `{scid, version, envelope, seq, kelHash, time, store}`, `seq` and
+  `kelHash` the head the write was checked at and `time` the store's clock then), stored in `records.receipt` and
   returned on the PUT and every GET. Readers check the writer at the receipt's seq, so the
   record keeps opening after its writer is revoked or the master rotates, unless the revoke's
   `since` is at or before `time`; a new write is still checked at the head. A PUT of the
