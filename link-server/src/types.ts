@@ -5,7 +5,8 @@
  * clear, the hashes of the links it adds and removes: the server keeps the
  * room's set of live hashes (an OR-Set, remove by hash) and its revision
  * from those alone. Hashes travel as 64 lowercase hex characters, ciphertext
- * and nonce as base64; the database stores all of them as bytes.
+ * and nonce as base64; the database stores the hashes as bytes and the
+ * ciphertext and nonce as the base64 the client sent.
  */
 
 /**

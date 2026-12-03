@@ -222,11 +222,11 @@ function sourcesOf(diffs: PerspectiveDiff[], kind: "additions" | "removals"): st
 }
 
 /** What the executor holds after the emitted diffs of each run, in order, by link hash. */
-function executorView(...runs: PerspectiveDiff[][]): string[] {
+async function executorView(...runs: PerspectiveDiff[][]): Promise<string[]> {
   const view = new Set<string>();
   for (const diff of runs.flat()) {
-    for (const link of diff.additions) view.add(wireLinkHash(link));
-    for (const link of diff.removals) view.delete(wireLinkHash(link));
+    for (const link of diff.additions) view.add(await wireLinkHash(link));
+    for (const link of diff.removals) view.delete(await wireLinkHash(link));
   }
   return [...view].sort();
 }
@@ -332,16 +332,16 @@ describe("integration: commit + HTTP sync", () => {
       ["added", "batch", "removed", "revision", "sequence"],
       ["added", "batch", "removed", "revision", "sequence"],
     ]);
-    assert.deepEqual(synced.entries[0].added, links.map(wireLinkHash));
-    assert.deepEqual(synced.entries[1].removed, [wireLinkHash(links[0])]);
+    assert.deepEqual(synced.entries[0].added, await Promise.all(links.map(wireLinkHash)));
+    assert.deepEqual(synced.entries[1].removed, [await wireLinkHash(links[0])]);
     assert.ok(!JSON.stringify(synced).includes("test://int"), "the server holds no link in the clear");
     assert.deepEqual(await openBatch(synced.entries[0].batch, SHARED_RING), { additions: links, removals: [] });
 
     // The render sends the first entry with the hash of its one link still live.
     const rendered = await get<RenderResponse>("/render?after=0");
-    assert.deepEqual(rendered.entries.map((e) => [e.sequence, e.added, e.removed]), [[1, [wireLinkHash(links[1])], []]]);
+    assert.deepEqual(rendered.entries.map((e) => [e.sequence, e.added, e.removed]), [[1, [await wireLinkHash(links[1])], []]]);
     assert.equal(rendered.upto, 2);
-    assert.equal(rendered.revision, wireLinkHash(links[1]), "the room's revision is the XOR of its one link hash");
+    assert.equal(rendered.revision, await wireLinkHash(links[1]), "the room's revision is the XOR of its one link hash");
   });
 
   it("our own commit moves the cursor when it is the next entry, so the pull does not read it back", async () => {
@@ -375,7 +375,7 @@ describe("integration: a rejected session is replaced", () => {
     await syncModule.commit({ additions: [links[0]], removals: [] });
     server.built.db.deleteSessionsForDid(roomId, agent.did());
     await syncModule.commit({ additions: [links[1]], removals: [] });
-    assert.deepEqual(server.built.db.missing(roomId, links.map(wireLinkHash)), [], "both commits are on the server");
+    assert.deepEqual(server.built.db.missing(roomId, await Promise.all(links.map(wireLinkHash))), [], "both commits are on the server");
 
     server.built.db.deleteSessionsForDid(roomId, agent.did());
     await syncModule.catchUp();
@@ -400,7 +400,7 @@ describe("integration: a fresh member renders, a member with a cursor tails", ()
 
     assert.deepEqual(sourcesOf(emittedDiffs, "additions").sort(), ["test://boot-0", "test://boot-2"]);
     assert.deepEqual(sourcesOf(emittedDiffs, "removals"), [], "the render leaves out what the room removed");
-    assert.deepEqual(executorView(emittedDiffs), liveHashes(server, roomId));
+    assert.deepEqual(await executorView(emittedDiffs), liveHashes(server, roomId));
     assert.deepEqual(store.getCursor(), server.built.db.head(roomId));
     assert.equal(syncModule.currentRevision(), server.built.db.head(roomId).revision);
     assert.deepEqual(bStorage.listKeys(""), ["cursor"]);
@@ -628,7 +628,7 @@ describe("integration: paged render, then tail", () => {
     await syncModule.catchUp();
 
     assert.deepEqual(emittedDiffs.map((d) => d.additions.length), [5, 5, 5, 1, 1], "one emitted diff per entry");
-    assert.deepEqual(executorView(emittedDiffs), liveHashes(server, roomId));
+    assert.deepEqual(await executorView(emittedDiffs), liveHashes(server, roomId));
     assert.deepEqual(store.getCursor(), server.built.db.head(roomId));
     assert.deepEqual(bStorage.listKeys(""), ["cursor"]);
     assert.deepEqual(
@@ -669,7 +669,7 @@ describe("integration: paged render, then tail", () => {
 
     assert.deepEqual(restarted.gets.filter((g) => g.startsWith("/render")), [], "no render: the cursor is above 0");
     assert.equal(restarted.gets[0], "/sync?since=1", "the tail starts at the cursor");
-    assert.deepEqual(executorView(before.emittedDiffs, after.emittedDiffs), liveHashes(server, roomId));
+    assert.deepEqual(await executorView(before.emittedDiffs, after.emittedDiffs), liveHashes(server, roomId));
     assert.deepEqual(store.getCursor(), server.built.db.head(roomId));
     assert.deepEqual(bStorage.listKeys(""), ["cursor"], "no render bookkeeping");
     noLimit(transport.gets.concat(restarted.gets));
@@ -701,7 +701,7 @@ describe("integration: paged render, then tail", () => {
     assert.deepEqual(restarted.gets, ["/sync?since=1"]);
     assert.deepEqual(sourcesOf(after.emittedDiffs, "additions"), ["later-0", "later-1", "later-2"]);
     assert.deepEqual(sourcesOf(after.emittedDiffs, "removals"), [first[0].data.source]);
-    assert.deepEqual(executorView(before.emittedDiffs, after.emittedDiffs), liveHashes(server, roomId));
+    assert.deepEqual(await executorView(before.emittedDiffs, after.emittedDiffs), liveHashes(server, roomId));
     assert.equal(store.cursorSequence(), 5);
   });
 
@@ -784,7 +784,7 @@ describe("integration: entries held for a key", () => {
     ring = SHARED_RING;
     await syncModule.catchUp();
 
-    assert.deepEqual(executorView(emittedDiffs, restarted.emittedDiffs), liveHashes(server, roomId));
+    assert.deepEqual(await executorView(emittedDiffs, restarted.emittedDiffs), liveHashes(server, roomId));
     assert.equal(sourcesOf(restarted.emittedDiffs, "additions").includes("held-2"), false, "the removed link is not added");
     assert.deepEqual(store.heldEntries(), []);
     assert.deepEqual(bStorage.listKeys(""), ["cursor"]);

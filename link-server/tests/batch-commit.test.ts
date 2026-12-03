@@ -225,7 +225,7 @@ test("/missing has its own rate limit, apart from the other room routes", async 
   }
 });
 
-test("the database keeps hashes, nonce and ciphertext as bytes, and a revision with each entry", async () => {
+test("the database keeps hashes as bytes, nonce and ciphertext as the base64 sent, and a revision with each entry", async () => {
   await withRoom(async (room) => {
     const [a, b] = [randomLinkHash(), randomLinkHash()];
     const commit = makeBatchCommit([a, b], [], 100);
@@ -238,8 +238,9 @@ test("the database keeps hashes, nonce and ciphertext as bytes, and a revision w
     const row = db.prepare("SELECT * FROM diffs WHERE room_id = ?").get(room.roomId) as Record<string, unknown>;
     assert.equal((row.added as Buffer).length, 64, "two packed 32-byte hashes");
     assert.equal((row.removed as Buffer).length, 0);
-    assert.equal((row.ciphertext as Buffer).length, 100);
-    assert.equal((row.nonce as Buffer).length, 12);
+    assert.equal(row.ciphertext, commit.batch.ciphertext);
+    assert.equal(row.nonce, commit.batch.nonce);
+    assert.equal(Buffer.from(row.ciphertext as string, "base64").length, 100);
     assert.equal((row.revision as Buffer).toString("hex"), revisionOf([a, b]));
     assert.notEqual(revisionOf([a, b]), EMPTY_REVISION);
   });

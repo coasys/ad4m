@@ -29,8 +29,10 @@ CREATE TABLE IF NOT EXISTS links (
   PRIMARY KEY (room_id, hash)
 ) WITHOUT ROWID;
 -- The commit log. added and removed hold the hashes the commit changed, packed 32 bytes each;
--- revision is the room's revision just after it. The ciphertext is the last column, so a read
--- of the columns before it does not load it.
+-- revision is the room's revision just after it. The nonce and ciphertext stay the base64 the
+-- client sent: a read of a TEXT value costs a fraction of a BLOB's, and the log is read far
+-- more often than written. The ciphertext is the last column, so a read of the columns before
+-- it does not load it.
 CREATE TABLE IF NOT EXISTS diffs (
   room_id TEXT NOT NULL,
   sequence INTEGER NOT NULL,
@@ -38,10 +40,10 @@ CREATE TABLE IF NOT EXISTS diffs (
   author_did TEXT NOT NULL,
   timestamp TEXT NOT NULL,
   key_version INTEGER NOT NULL,
-  nonce BLOB NOT NULL,
+  nonce TEXT NOT NULL,
   added BLOB NOT NULL,
   removed BLOB NOT NULL,
-  ciphertext BLOB NOT NULL
+  ciphertext TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS sessions (
   token TEXT PRIMARY KEY,
@@ -108,15 +110,15 @@ export interface AclChangeRow {
   at: string;
 }
 
-/** A diffs row as the log reads it. */
+/** A diffs row as the log reads it: the BLOB columns come back as lowercase hex. */
 interface DiffRow {
   sequence: number;
-  revision: Buffer;
+  revision: string;
   key_version: number;
-  nonce: Buffer;
-  added: Buffer;
-  removed: Buffer;
-  ciphertext: Buffer;
+  nonce: string;
+  added: string;
+  removed: string;
+  ciphertext: string;
 }
 
 /** The room's last sequence (0 for none) and its revision then. */
@@ -134,18 +136,20 @@ function packHashes(hashes: string[]): Buffer {
   return packed;
 }
 
-/** The 64-hex hashes a packed buffer holds. */
-function unpackHashes(packed: Buffer): string[] {
+const HASH_HEX = 2 * HASH_BYTES;
+
+/** The 64-hex hashes the hex of a packed column holds. */
+function unpackHashes(packed: string): string[] {
   const out: string[] = [];
-  for (let i = 0; i < packed.length; i += HASH_BYTES) out.push(packed.toString("hex", i, i + HASH_BYTES));
+  for (let i = 0; i < packed.length; i += HASH_HEX) out.push(packed.slice(i, i + HASH_HEX));
   return out;
 }
 
 function toEntry(row: DiffRow, added: string[], removed: string[]): LogEntry {
   return {
     sequence: row.sequence,
-    revision: row.revision.toString("hex"),
-    batch: { ciphertext: row.ciphertext.toString("base64"), nonce: row.nonce.toString("base64"), key_version: row.key_version },
+    revision: row.revision,
+    batch: { ciphertext: row.ciphertext, nonce: row.nonce, key_version: row.key_version },
     added,
     removed,
   };
@@ -228,7 +232,7 @@ export class LinkServerDB {
         "INSERT OR IGNORE INTO links (room_id, hash, sequence) VALUES (?, ?, ?)"
       ),
       removeLink: this.raw.prepare("DELETE FROM links WHERE room_id = ? AND hash = ?"),
-      linkSequence: this.raw.prepare("SELECT sequence FROM links WHERE room_id = ? AND hash = ?").pluck(),
+      linkSequence: this.raw.prepare("SELECT sequence FROM links WHERE room_id = ? AND hash = unhex(?)").pluck(),
 
       head: this.raw.prepare(
         "SELECT sequence, revision FROM diffs WHERE room_id = ? ORDER BY sequence DESC LIMIT 1"
@@ -239,7 +243,8 @@ export class LinkServerDB {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ),
       diffsBetween: this.raw.prepare(
-        `SELECT sequence, revision, key_version, nonce, added, removed, ciphertext FROM diffs
+        `SELECT sequence, lower(hex(revision)) AS revision, key_version, nonce,
+                lower(hex(added)) AS added, lower(hex(removed)) AS removed, ciphertext FROM diffs
          WHERE room_id = ? AND sequence > ? AND sequence <= ? ORDER BY sequence ASC`
       ),
 
@@ -403,7 +408,7 @@ export class LinkServerDB {
       const { batch } = commit;
       this.stmts.appendDiff.run(
         roomId, sequence, revision, authorDid, new Date().toISOString(), batch.key_version,
-        Buffer.from(batch.nonce, "base64"), packHashes(added), packHashes(removed), Buffer.from(batch.ciphertext, "base64")
+        batch.nonce, packHashes(added), packHashes(removed), batch.ciphertext
       );
       return { sequence, revision: revision.toString("hex"), batch, added, removed };
     });
@@ -427,10 +432,8 @@ export class LinkServerDB {
   *liveEntries(roomId: string, after: number, upto: number): IterableIterator<LogEntry> {
     for (const row of this.stmts.diffsBetween.iterate(roomId, after, upto) as IterableIterator<DiffRow>) {
       const live: string[] = [];
-      for (let i = 0; i < row.added.length; i += HASH_BYTES) {
-        if (this.stmts.linkSequence.get(roomId, row.added.subarray(i, i + HASH_BYTES)) === row.sequence) {
-          live.push(row.added.toString("hex", i, i + HASH_BYTES));
-        }
+      for (const hash of unpackHashes(row.added)) {
+        if (this.stmts.linkSequence.get(roomId, hash) === row.sequence) live.push(hash);
       }
       if (live.length === 0) continue;
       yield toEntry(row, live, []);
@@ -439,7 +442,7 @@ export class LinkServerDB {
 
   /** The hashes of `hashes` that are not live in the room. */
   missing(roomId: string, hashes: string[]): string[] {
-    return hashes.filter((hash) => this.stmts.linkSequence.get(roomId, Buffer.from(hash, "hex")) === undefined);
+    return hashes.filter((hash) => this.stmts.linkSequence.get(roomId, hash) === undefined);
   }
 
   // ---- sessions ----

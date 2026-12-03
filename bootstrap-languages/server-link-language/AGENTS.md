@@ -91,9 +91,11 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   `retryHeld`. Opening a batch is async, so `receive` runs one entry at a
   time in arrival order (`inOrder`): a small push must not overtake a large
   batch before it. It checks the cursor before and after the open and, in
-  one synchronous step, holds the entry if no key opens it, moves the
-  cursor to it and emits its links as the batch has them, removals
-  included (only the links whose hash `added`/`removed` names: `named`).
+  one synchronous step, emits its links as the batch has them, removals
+  included (only the links whose hash `added`/`removed` names: `named`),
+  holds the entry if no key opens it and moves the cursor to it. The
+  cursor moves after the emit, so an emit that throws leaves the entry to
+  apply again.
   The executor's store is idempotent, so a link that arrives twice changes
   nothing. If you add a new inbound source, route it through `receive`.
 - **An entry is applied once, in log order.** A `/sync` or WebSocket entry
@@ -114,7 +116,10 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   the pull drops the cursor and held entries and renders once again; a
   second time fails the pull. One pull runs at a time (`Rerun`): a call
   while one runs makes it run once more, so every caller waits for a pull
-  that started after its call. The host's `httpFetch` deadline is a fixed
+  that started after its call. The pull keeps none of the links it emits
+  and resolves to nothing (`sync()` returns an empty diff), so a room of
+  any size never sits in memory or passes through one call. The host's
+  `httpFetch` deadline is a fixed
   10 s for every call. Never make delivery depend on a one-shot request
   succeeding (BUG-103, BUG-115).
 - **An entry no key opens yet is held, never dropped.** `receive` stores
@@ -125,8 +130,9 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   held sequence − 1, a page at a time) and emits what each still decides
   in the room's present state, which later entries already set: its
   additions the room still holds and its removals the room still lacks
-  (`POST /missing`). It releases each entry and emits its links with no
-  `await` between them, so two runs at once emit an entry once. When the
+  (`POST /missing`). It emits a page's links, then releases its entries,
+  with no `await` between them, so two runs at once emit an entry once and
+  an emit that throws leaves the entries held. When the
   cursor is past an answer's sequence (an entry applied while `/missing`
   answered may change a link the answer decides), it emits nothing and the
   entries stay held for the next retry. An entry the log no longer has, or
@@ -178,6 +184,13 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   made with it; a room an older bundle wrote per link stays with that
   bundle. (Sealed key boxes are hex: that is the host contract's format,
   not the link wire format.)
+- **The batch AES-GCM and `wireLinkHash` run through WebCrypto
+  (`crypto.subtle`), not noble.** The executor runs language JS with
+  `--max-opt=0` (interpreter only), where a JS SHA-256 or AES is some 30 to
+  60 times slower; a large room's join spent most of its time there. The
+  format is the same as noble's `gcm`, and the tests open WebCrypto batches
+  with noble to prove it. `receive` and `retryHeld` hash each link once.
+  Sealed key boxes stay on noble: they are small.
 - **The executor owns the outbox; the language keeps none.** `commit`
   (index.ts) awaits the POST and throws on any failure (server down,
   refused, key ring not ready). The executor then keeps the diff in its

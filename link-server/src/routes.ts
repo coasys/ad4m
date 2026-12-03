@@ -156,7 +156,7 @@ function isHashList(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((h) => typeof h === "string" && LINK_HASH.test(h));
 }
 
-/** Whether `value` is canonical base64 (padded), so the bytes the database keeps give back the same string. */
+/** Whether `value` is canonical base64 (padded): the database keeps it as sent and serves it to every member. */
 function isBase64(value: unknown): value is string {
   return typeof value === "string" && Buffer.from(value, "base64").toString("base64") === value;
 }

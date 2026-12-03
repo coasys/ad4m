@@ -104,34 +104,26 @@ async function withToken<T>(fn: (token: string) => Promise<T>): Promise<T> {
 
 const nothing = (): PerspectiveDiff => ({ additions: [], removals: [] });
 
-function merge(into: PerspectiveDiff, diff: PerspectiveDiff): void {
-    into.additions.push(...diff.additions);
-    into.removals.push(...diff.removals);
-}
-
 /**
  * Single flight with a rerun: a call while a run is out joins it and makes it
  * run once more, so every caller waits for a run that started after its call.
- * Resolves to what all the runs emitted.
  */
 class Rerun {
-    private flight: Promise<PerspectiveDiff> | null = null;
+    private flight: Promise<void> | null = null;
     private again = false;
 
-    constructor(private readonly run: () => Promise<PerspectiveDiff>) {}
+    constructor(private readonly run: () => Promise<void>) {}
 
-    start(): Promise<PerspectiveDiff> {
+    start(): Promise<void> {
         if (this.flight) {
             this.again = true;
             return this.flight;
         }
         const flight = (async () => {
-            const out = nothing();
             do {
                 this.again = false;
-                merge(out, await this.run());
+                await this.run();
             } while (this.again);
-            return out;
         })().finally(() => {
             if (this.flight === flight) this.flight = null;
         });
@@ -199,13 +191,25 @@ async function openWireBatch(sequence: number, batch: EncryptedBatch): Promise<P
     }
 }
 
-/** The links of `diff` whose hash `added` (additions) or `removed` (removals) names. */
-function named(diff: PerspectiveDiff, added: string[], removed: string[]): PerspectiveDiff {
+/** A link with its wire hash (`wireLinkHash`), so each link is hashed once. */
+type Hashed = [LinkExpression, string];
+
+async function withHashes(links: LinkExpression[]): Promise<Hashed[]> {
+    const hashes = await Promise.all(links.map(wireLinkHash));
+    return links.map((link, i) => [link, hashes[i]]);
+}
+
+/** The links of `diff` whose hash `added` (additions) or `removed` (removals) names, each with its hash. */
+async function named(
+    diff: PerspectiveDiff,
+    added: string[],
+    removed: string[],
+): Promise<{ additions: Hashed[]; removals: Hashed[] }> {
     const add = new Set(added);
     const remove = new Set(removed);
     return {
-        additions: diff.additions.filter((link) => add.has(wireLinkHash(link))),
-        removals: diff.removals.filter((link) => remove.has(wireLinkHash(link))),
+        additions: (await withHashes(diff.additions)).filter(([, hash]) => add.has(hash)),
+        removals: (await withHashes(diff.removals)).filter(([, hash]) => remove.has(hash)),
     };
 }
 
@@ -218,7 +222,6 @@ function emit(diff: PerspectiveDiff): void {
 
 /**
  * Applies one log entry and emits its links: the ONE inbound function.
- * Returns what it emitted.
  *
  * A `/sync` or WebSocket entry is applied only when it is the next after the
  * cursor: one at or below it is applied already, and applying it again could
@@ -229,25 +232,27 @@ function emit(diff: PerspectiveDiff): void {
  *
  * The cursor moves to the entry in the same step, whether its links were
  * emitted, held (no key yet, see `retryHeld`) or skipped (no key ever opens
- * them, or the entry is not a batch commit, logged).
+ * them, or the entry is not a batch commit, logged). It moves after the
+ * emit, so an emit that throws leaves the entry to apply again.
  */
-function receive(entry: Entry, fromRender: boolean): Promise<PerspectiveDiff> {
+function receive(entry: Entry, fromRender: boolean): Promise<void> {
     return inOrder(async () => {
         const due = () => {
             const at = store.cursorSequence();
             return fromRender ? entry.sequence > at : entry.sequence === at + 1;
         };
-        if (!due()) return nothing();
+        if (!due()) return;
         const commit = isBatchCommit(entry) ? entry : null;
         if (!commit) console.error(`[server-link-language] skipping entry ${entry.sequence}: it is not a batch commit`);
         const opened = commit ? await openWireBatch(entry.sequence, commit.batch) : UNOPENABLE;
+        const links = opened && opened !== UNOPENABLE ? await named(opened, commit!.added, commit!.removed) : null;
         // Our own commit can move the cursor while the batch opens.
-        if (!due()) return nothing();
+        if (!due()) return;
+        if (links) {
+            emit({ additions: links.additions.map(([link]) => link), removals: links.removals.map(([link]) => link) });
+        }
         if (opened === null) store.hold(entry.sequence, commit!.batch.key_version);
         store.setCursor({ sequence: entry.sequence, revision: entry.revision });
-        const diff = opened && opened !== UNOPENABLE ? named(opened, commit!.added, commit!.removed) : nothing();
-        emit(diff);
-        return diff;
     });
 }
 
@@ -255,16 +260,15 @@ function receive(entry: Entry, fromRender: boolean): Promise<PerspectiveDiff> {
  * A WebSocket push. An entry further ahead than the next one means pushes
  * were missed (a reconnect window): it starts a pull, which brings them.
  */
-export async function receivePush(entry: unknown): Promise<PerspectiveDiff> {
+export async function receivePush(entry: unknown): Promise<void> {
     if (!api.isEntry(entry)) {
         console.error("[server-link-language] ignoring a pushed diff without a sequence and a revision");
-        return nothing();
+        return;
     }
-    const diff = await receive(entry, false);
+    await receive(entry, false);
     if (entry.sequence > store.cursorSequence()) {
         void catchUp().catch((err) => console.error("[server-link-language] pull after a gap in the pushes failed:", err));
     }
-    return diff;
 }
 
 // ---------------------------------------------------------------------------
@@ -298,11 +302,10 @@ async function absentHashes(hashes: string[]): Promise<{ absent: Set<string>; se
  * runs at once are safe: an entry is released in the same step as its links
  * are emitted, so the other run skips it.
  */
-export async function retryHeld(): Promise<PerspectiveDiff> {
+export async function retryHeld(): Promise<void> {
     const { config } = deps();
     const ring = deps().getKeyRing();
-    const out = nothing();
-    if (!ring) return out;
+    if (!ring) return;
     let pending = store.heldEntries().filter((h) => ring.has(h.keyVersion)).map((h) => h.sequence);
     while (pending.length > 0) {
         const since = pending[0] - 1;
@@ -311,7 +314,7 @@ export async function retryHeld(): Promise<PerspectiveDiff> {
         const wanted = new Set(pending.filter((s) => s <= last));
         pending = pending.filter((s) => s > last);
 
-        const opened: Array<[number, PerspectiveDiff]> = [];
+        const opened: Array<[number, { additions: Hashed[]; removals: Hashed[] }]> = [];
         const gone = new Set(wanted);
         for (const entry of page.entries) {
             if (!wanted.has(entry.sequence)) continue;
@@ -320,12 +323,13 @@ export async function retryHeld(): Promise<PerspectiveDiff> {
                 gone.delete(entry.sequence); // Still no key: it stays held.
             } else if (diff !== UNOPENABLE) {
                 gone.delete(entry.sequence);
-                opened.push([entry.sequence, named(diff, entry.added, entry.removed)]);
+                opened.push([entry.sequence, await named(diff, entry.added, entry.removed)]);
             }
         }
         const hashes = new Set<string>();
-        for (const [, diff] of opened) {
-            for (const link of [...diff.additions, ...diff.removals]) hashes.add(wireLinkHash(link));
+        for (const [, links] of opened) {
+            for (const [, hash] of links.additions) hashes.add(hash);
+            for (const [, hash] of links.removals) hashes.add(hash);
         }
         const { absent, sequences } = await absentHashes([...hashes]);
 
@@ -333,15 +337,15 @@ export async function retryHeld(): Promise<PerspectiveDiff> {
         // links are emitted. A reset while this read ran released them all.
         // An entry applied after an answer's sequence may have changed a link
         // the answer decides: the entries stay held for the next retry.
-        if (sequences.some((sequence) => sequence < store.cursorSequence())) return out;
+        if (sequences.some((sequence) => sequence < store.cursorSequence())) return;
         const diff = nothing();
+        const released = [...gone];
         for (const [sequence, links] of opened) {
             if (!store.isHeld(sequence)) continue;
-            diff.additions.push(...links.additions.filter((link) => !absent.has(wireLinkHash(link))));
-            diff.removals.push(...links.removals.filter((link) => absent.has(wireLinkHash(link))));
-            store.release(sequence);
+            for (const [link, hash] of links.additions) if (!absent.has(hash)) diff.additions.push(link);
+            for (const [link, hash] of links.removals) if (absent.has(hash)) diff.removals.push(link);
+            released.push(sequence);
         }
-        for (const sequence of gone) store.release(sequence);
         if (diff.additions.length + diff.removals.length > 0) {
             console.info(
                 `[server-link-language] opened ${opened.length} held entr(ies): ` +
@@ -349,9 +353,8 @@ export async function retryHeld(): Promise<PerspectiveDiff> {
             );
         }
         emit(diff);
-        merge(out, diff);
+        for (const sequence of released) store.release(sequence);
     }
-    return out;
 }
 
 /** Whether inbound entries wait for a key this agent does not hold yet. */
@@ -440,7 +443,7 @@ function emitSyncStateSafe(state: string): void {
  * remove. After the last page the cursor is `upto` and the room's revision
  * there.
  */
-async function renderRoom(collect: (diff: PerspectiveDiff) => void): Promise<void> {
+async function renderRoom(): Promise<void> {
     const { config } = deps();
     let after = 0;
     let upto: number | null = null;
@@ -451,7 +454,7 @@ async function renderRoom(collect: (diff: PerspectiveDiff) => void): Promise<voi
         const page: RenderResponse = await withToken((token) => api.fetchRender(config, token, from, pinned));
         pages++;
         upto = page.upto;
-        for (const entry of page.entries) collect(await receive(entry, true));
+        for (const entry of page.entries) await receive(entry, true);
         if (page.next === null) {
             const end = { sequence: page.upto, revision: page.revision };
             await inOrder(async () => {
@@ -469,7 +472,7 @@ async function renderRoom(collect: (diff: PerspectiveDiff) => void): Promise<voi
  * below the cursor: the server lost entries this member applied (a data
  * reset), and no `/sync` from the cursor brings the room.
  */
-async function tail(collect: (diff: PerspectiveDiff) => void): Promise<boolean> {
+async function tail(): Promise<boolean> {
     const { config } = deps();
     let since = store.cursorSequence();
     for (;;) {
@@ -480,7 +483,7 @@ async function tail(collect: (diff: PerspectiveDiff) => void): Promise<boolean> 
             `[server-link-language] pull: since=${from}, ${res.entries.length} entr(ies), head=${res.sequence}` +
             (res.next !== null ? `, next=${res.next}` : ""),
         );
-        for (const entry of res.entries) collect(await receive(entry, false));
+        for (const entry of res.entries) await receive(entry, false);
         if (res.next === null) return true;
         since = res.next;
     }
@@ -490,14 +493,14 @@ async function tail(collect: (diff: PerspectiveDiff) => void): Promise<boolean> 
  * One pull: a render when there is no cursor, then the log from the cursor.
  * A room whose head is below the cursor gets the cursor dropped and one
  * render again. While entries are held it re-reads the key ring, then
- * retries them against whatever ring it has. Returns what it emitted.
+ * retries them against whatever ring it has. It keeps none of the links it
+ * emits: a first pull of a large room passes each page's links on and lets
+ * them go.
  */
-async function pull(): Promise<PerspectiveDiff> {
-    const emitted = nothing();
-    const collect = (diff: PerspectiveDiff) => merge(emitted, diff);
+async function pull(): Promise<void> {
     for (let attempt = 0; ; attempt++) {
-        if (!store.getCursor()) await renderRoom(collect);
-        if (await tail(collect)) break;
+        if (!store.getCursor()) await renderRoom();
+        if (await tail()) break;
         if (attempt > 0) throw new Error("the room's head stays below the cursor after a new render");
         console.warn(
             `[server-link-language] the room's head is below this member's cursor ${store.cursorSequence()}: ` +
@@ -514,9 +517,8 @@ async function pull(): Promise<PerspectiveDiff> {
             console.error("[server-link-language] key ring refresh failed:", err);
         }
     }
-    merge(emitted, await retryHeld());
+    await retryHeld();
     emitSyncStateSafe("Synced");
-    return emitted;
 }
 
 const _pull = new Rerun(pull);
@@ -527,21 +529,21 @@ const _pull = new Rerun(pull);
  * gap in the pushes. Idempotent: an entry is applied only after the cursor,
  * so a pull after the WebSocket delivered everything gets an empty page.
  */
-export function catchUp(): Promise<PerspectiveDiff> {
+export function catchUp(): Promise<void> {
     return _pull.start();
 }
 
 /** perspective-sync.sync() (see index.ts). Never throws: sync failures
  * are logged and reported via emitSyncState so a flaky server can't crash
- * the runtime's polling loop. */
+ * the runtime's polling loop. Resolves to an empty diff: the executor
+ * discards what sync() returns, and every link went out through `emit`. */
 export async function performSync(): Promise<PerspectiveDiff> {
     try {
-        return await catchUp();
+        await catchUp();
     } catch (err) {
         console.error("[server-link-language] sync failed:", err);
         // Must be a valid PerspectiveState variant on the executor side.
         emitSyncStateSafe("LinkLanguageInstalledButNotSynced");
-        return nothing();
     } finally {
         // Grant historical keys to members who joined while the WebSocket
         // was down. Without this, key grants depend entirely on the WS
@@ -555,6 +557,7 @@ export async function performSync(): Promise<PerspectiveDiff> {
             });
         }
     }
+    return nothing();
 }
 
 /** Test-only: clear the inbound queue and the pull's single flight, so one test's state does not leak into the next. */
@@ -581,12 +584,12 @@ export function render(): null {
 }
 
 /** The hashes a link may have on the wire: an empty predicate is sent either missing or `""`. */
-function hashForms(link: LinkExpression): string[] {
-    if (link.data.predicate) return [wireLinkHash(link)];
-    return [
+function hashForms(link: LinkExpression): Promise<string[]> {
+    if (link.data.predicate) return Promise.all([wireLinkHash(link)]);
+    return Promise.all([
         wireLinkHash({ ...link, data: { ...link.data, predicate: undefined } }),
         wireLinkHash({ ...link, data: { ...link.data, predicate: "" } }),
-    ];
+    ]);
 }
 
 /**
@@ -603,7 +606,7 @@ function hashForms(link: LinkExpression): string[] {
  */
 export async function missing(links: LinkExpression[]): Promise<LinkExpression[] | null> {
     if (!store.getCursor() || hasHeldEntries()) return null;
-    const forms = links.map(hashForms);
+    const forms = await Promise.all(links.map(hashForms));
     const { absent, sequences } = await absentHashes([...new Set(forms.flat())]);
     const at = store.cursorSequence();
     if (sequences.some((sequence) => sequence !== at) || hasHeldEntries()) return null;

@@ -72,11 +72,11 @@ function setup(deps: Partial<Parameters<typeof syncModule.initSync>[0]> = {}): H
 }
 
 /** What the executor holds after every emitted diff, by link hash. */
-function executorView(): string[] {
+async function executorView(): Promise<string[]> {
     const view = new Set<string>();
     for (const diff of emittedDiffs) {
-        for (const link of diff.additions) view.add(wireLinkHash(link));
-        for (const link of diff.removals) view.delete(wireLinkHash(link));
+        for (const link of diff.additions) view.add(await wireLinkHash(link));
+        for (const link of diff.removals) view.delete(await wireLinkHash(link));
     }
     return [...view].sort();
 }
@@ -85,7 +85,7 @@ function roomView(server: FakeLinkServer): string[] {
     return [...server.live.keys()].sort();
 }
 
-const hashesOf = (links: LinkExpression[]) => links.map(wireLinkHash).sort();
+const hashesOf = async (links: LinkExpression[]) => (await Promise.all(links.map(wireLinkHash))).sort();
 const nothing: PerspectiveDiff = { additions: [], removals: [] };
 
 /** `entry` with its ciphertext altered, so the key it names does not open it (an AES-GCM tag failure). */
@@ -111,10 +111,9 @@ describe("sync: receivePush (the emitPerspectiveDiff trap)", () => {
         cursorAt(server, 0);
         const entry = await server.commit({ additions: [link] }, TEST_KEY);
 
-        const result = await syncModule.receivePush(entry);
+        await syncModule.receivePush(entry);
 
         assert.deepEqual(emittedDiffs, [{ additions: [link], removals: [] }]);
-        assert.deepEqual(result, { additions: [link], removals: [] });
         assert.deepEqual(store.getCursor(), { sequence: 1, revision: entry.revision });
         assert.deepEqual(storage.listKeys(""), ["cursor"], "the language keeps its cursor, no link");
     });
@@ -127,13 +126,34 @@ describe("sync: receivePush (the emitPerspectiveDiff trap)", () => {
         await server.commit({ removals: [link] }, TEST_KEY);
         const third = await server.commit({ additions: [makeLink({ source: "third" })] }, TEST_KEY);
 
-        assert.deepEqual(await syncModule.receivePush(third), nothing, "entries 1 and 2 come first");
+        await syncModule.receivePush(third); // entries 1 and 2 come first: it starts a pull
         await syncModule.catchUp(); // joins the pull the push started
 
         assert.equal(transport.callsTo("/sync").length >= 1, true);
         assert.equal(store.cursorSequence(), 3);
-        assert.deepEqual(executorView(), roomView(server));
+        assert.deepEqual(await executorView(), roomView(server));
         assert.deepEqual(emittedDiffs[1].removals, [link], "the removal follows the add");
+    });
+
+    it("an emit that throws leaves the cursor, so the entry applies again", async () => {
+        let fail = true;
+        const { server } = setup({
+            emitDiff: (diff) => {
+                if (fail) throw new Error("executor gone");
+                emittedDiffs.push(diff);
+            },
+        });
+        cursorAt(server, 0);
+        const link = makeLink();
+        const entry = await server.commit({ additions: [link] }, TEST_KEY);
+
+        await assert.rejects(() => syncModule.receivePush(entry), /executor gone/);
+        assert.equal(store.cursorSequence(), 0);
+
+        fail = false;
+        await syncModule.receivePush(entry);
+        assert.deepEqual(emittedDiffs, [{ additions: [link], removals: [] }]);
+        assert.equal(store.cursorSequence(), 1);
     });
 
     it("a push at or below the cursor is ignored, so it cannot re-add a link a later entry removed", async () => {
@@ -143,7 +163,7 @@ describe("sync: receivePush (the emitPerspectiveDiff trap)", () => {
         await server.commit({ removals: [link] }, TEST_KEY);
         cursorAt(server, 2);
 
-        assert.deepEqual(await syncModule.receivePush(added), nothing);
+        await syncModule.receivePush(added);
         assert.deepEqual(emittedDiffs, []);
         assert.deepEqual(store.getCursor(), { sequence: 2, revision: server.revisionAt(2) });
     });
@@ -156,7 +176,7 @@ describe("sync: receivePush (the emitPerspectiveDiff trap)", () => {
         await syncModule.receivePush(await server.commit({ removals: [link] }, TEST_KEY));
 
         assert.deepEqual(emittedDiffs, [{ additions: [link], removals: [] }, { additions: [], removals: [link] }]);
-        assert.deepEqual(executorView(), []);
+        assert.deepEqual(await executorView(), []);
     });
 
     it("emits only the links the entry's hash lists name: the server keeps only the part that changed", async () => {
@@ -166,7 +186,7 @@ describe("sync: receivePush (the emitPerspectiveDiff trap)", () => {
         await server.commit({ additions: [kept] }, TEST_KEY);
         cursorAt(server, 1);
         const entry = await server.commit({ additions: [kept, fresh] }, TEST_KEY);
-        assert.deepEqual(entry.added, [wireLinkHash(fresh)]);
+        assert.deepEqual(entry.added, [await wireLinkHash(fresh)]);
 
         await syncModule.receivePush(entry);
         assert.deepEqual(emittedDiffs, [{ additions: [fresh], removals: [] }]);
@@ -183,7 +203,7 @@ describe("sync: receivePush (the emitPerspectiveDiff trap)", () => {
         await Promise.all([syncModule.receivePush(first), syncModule.receivePush(second)]);
 
         assert.equal(store.cursorSequence(), 2);
-        assert.deepEqual(executorView(), roomView(server), "the removal at 2 came after the add at 1");
+        assert.deepEqual(await executorView(), roomView(server), "the removal at 2 came after the add at 1");
     });
 
     it("skips an entry that is not a batch commit, a per-link diff included, and still moves the cursor", async () => {
@@ -191,9 +211,8 @@ describe("sync: receivePush (the emitPerspectiveDiff trap)", () => {
         cursorAt(server, 4);
         const plain = makeLink({ source: "injected" }); // plaintext: what a server, not a member, could add
 
-        const result = await syncModule.receivePush({ additions: [plain], removals: [], sequence: 5, revision: "f".repeat(64) });
+        await syncModule.receivePush({ additions: [plain], removals: [], sequence: 5, revision: "f".repeat(64) });
 
-        assert.deepEqual(result, nothing);
         assert.deepEqual(emittedDiffs, []);
         assert.equal(syncModule.hasHeldEntries(), false, "nothing is held for a key either");
         assert.equal(store.cursorSequence(), 5);
@@ -205,7 +224,8 @@ describe("sync: receivePush (the emitPerspectiveDiff trap)", () => {
         const entry = await server.commit({ additions: [makeLink()] }, TEST_KEY);
         const { sequence: _, ...noSequence } = entry;
 
-        assert.deepEqual(await syncModule.receivePush(noSequence), nothing);
+        await syncModule.receivePush(noSequence);
+        assert.deepEqual(emittedDiffs, []);
         assert.equal(store.cursorSequence(), 0);
     });
 
@@ -219,7 +239,7 @@ describe("sync: receivePush (the emitPerspectiveDiff trap)", () => {
         await syncModule.receivePush(await server.commit({ additions: [link] }, TEST_KEY, 1));
         await syncModule.receivePush(await server.commit({ removals: [link] }, rk2, 2));
 
-        assert.deepEqual(executorView(), [], "the removal matches by link hash, not by key version");
+        assert.deepEqual(await executorView(), [], "the removal matches by link hash, not by key version");
     });
 });
 
@@ -234,7 +254,7 @@ describe("sync: an entry no key opens yet is held, then read again", () => {
         cursorAt(server, 0);
         const entry = await server.commit({ additions: [makeLink()] }, TEST_KEY);
 
-        assert.deepEqual(await syncModule.receivePush(entry), nothing);
+        await syncModule.receivePush(entry);
 
         assert.equal(store.cursorSequence(), 1, "the cursor moves: the entry is held, not lost");
         assert.deepEqual(store.heldEntries(), [{ sequence: 1, keyVersion: 1 }]);
@@ -249,11 +269,35 @@ describe("sync: an entry no key opens yet is held, then read again", () => {
         cursorAt(server, 0);
         await syncModule.receivePush(await server.commit({ additions: [link] }, rk2, 2)); // the ring only has 1
 
-        assert.deepEqual(await syncModule.retryHeld(), nothing, "version 1 does not open it");
+        await syncModule.retryHeld();
+        assert.deepEqual(emittedDiffs, [], "version 1 does not open it");
         assert.deepEqual(store.heldEntries(), [{ sequence: 1, keyVersion: 2 }]);
 
         keyRing = new Map([[1, TEST_KEY], [2, rk2]]);
-        assert.deepEqual(await syncModule.retryHeld(), { additions: [link], removals: [] });
+        await syncModule.retryHeld();
+        assert.deepEqual(emittedDiffs, [{ additions: [link], removals: [] }]);
+        assert.deepEqual(store.heldEntries(), []);
+    });
+
+    it("a held entry whose emit throws stays held for the next retry", async () => {
+        let fail = true;
+        const { server } = setup({
+            emitDiff: (diff) => {
+                if (fail) throw new Error("executor gone");
+                emittedDiffs.push(diff);
+            },
+        });
+        keyRing = null;
+        cursorAt(server, 0);
+        const link = makeLink();
+        await syncModule.receivePush(await server.commit({ additions: [link] }, TEST_KEY));
+        keyRing = new Map([[1, TEST_KEY]]);
+
+        await assert.rejects(() => syncModule.retryHeld(), /executor gone/);
+        assert.deepEqual(store.heldEntries(), [{ sequence: 1, keyVersion: 1 }]);
+
+        fail = false;
+        await syncModule.retryHeld();
         assert.deepEqual(emittedDiffs, [{ additions: [link], removals: [] }]);
         assert.deepEqual(store.heldEntries(), []);
     });
@@ -277,9 +321,10 @@ describe("sync: an entry no key opens yet is held, then read again", () => {
         await syncModule.receivePush(await server.commit({ additions: [readded] }, TEST_KEY));
 
         keyRing = new Map([[1, TEST_KEY], [2, rk2]]);
-        const opened = await syncModule.retryHeld();
+        const before = emittedDiffs.length;
+        await syncModule.retryHeld();
 
-        assert.deepEqual(opened, { additions: [stays], removals: [goneForGood] });
+        assert.deepEqual(emittedDiffs.slice(before), [{ additions: [stays], removals: [goneForGood] }]);
         assert.deepEqual(store.heldEntries(), []);
     });
 
@@ -295,9 +340,9 @@ describe("sync: an entry no key opens yet is held, then read again", () => {
         server.log[1] = spoiled(server.log[1]);
 
         keyRing = new Map([[1, TEST_KEY]]);
-        const opened = await syncModule.retryHeld();
+        await syncModule.retryHeld();
 
-        assert.deepEqual(opened.additions, [a, b]);
+        assert.deepEqual(emittedDiffs.flatMap((diff) => diff.additions), [a, b]);
         assert.deepEqual(store.heldEntries(), []);
         assert.equal(transport.callsTo("/missing").length, 1, "one /missing for the page");
     });
@@ -312,9 +357,9 @@ describe("sync: an entry no key opens yet is held, then read again", () => {
         assert.equal(store.heldEntries().length, 6);
 
         keyRing = new Map([[1, TEST_KEY]]);
-        const opened = await syncModule.retryHeld();
+        await syncModule.retryHeld();
 
-        assert.deepEqual(hashesOf(opened.additions), hashesOf(links));
+        assert.deepEqual(await hashesOf(emittedDiffs.flatMap((diff) => diff.additions)), await hashesOf(links));
         assert.deepEqual(
             transport.callsTo("/sync").map((c) => new URL(c.url).searchParams.get("since")),
             ["0", "2", "4"],
@@ -338,7 +383,7 @@ describe("sync: an entry no key opens yet is held, then read again", () => {
         await syncModule.catchUp();
 
         assert.equal(refreshed, 1);
-        assert.deepEqual(executorView(), [wireLinkHash(link)]);
+        assert.deepEqual(await executorView(), [await wireLinkHash(link)]);
         assert.deepEqual(store.heldEntries(), []);
     });
 
@@ -378,12 +423,37 @@ describe("sync: an entry no key opens yet is held, then read again", () => {
         );
         keyRing = new Map([[1, TEST_KEY], [2, rk2]]);
 
-        assert.deepEqual(await syncModule.retryHeld(), nothing, "the answer is older than the cursor");
+        await syncModule.retryHeld();
+        assert.equal(emittedDiffs.length, 2, "only entry 3's addition: the answer is older than the cursor");
         assert.deepEqual(store.heldEntries(), [{ sequence: 2, keyVersion: 2 }]);
-        assert.deepEqual(await syncModule.retryHeld(), nothing, "the room holds the link again: its removal is not emitted");
+        await syncModule.retryHeld();
+        assert.equal(emittedDiffs.length, 2, "the room holds the link again: its removal is not emitted");
         assert.deepEqual(store.heldEntries(), []);
-        assert.deepEqual(executorView(), roomView(server));
-        assert.deepEqual(executorView(), [wireLinkHash(link)]);
+        assert.deepEqual(await executorView(), roomView(server));
+        assert.deepEqual(await executorView(), [await wireLinkHash(link)]);
+    });
+
+    it("an applied entry and a retried held entry hash each of their links once, with the native SHA-256", async (t) => {
+        const { server } = setup();
+        const rk2 = generateRoomKey();
+        const held = Array.from({ length: 5 }, (_, i) => makeLink({ source: `held-${i}` }));
+        const pushed = Array.from({ length: 3 }, (_, i) => makeLink({ source: `pushed-${i}` }));
+        cursorAt(server, 0);
+        const heldEntry = await server.commit({ additions: held }, rk2, 2);
+        const pushedEntry = await server.commit({ additions: pushed }, TEST_KEY);
+        const digest = t.mock.method(crypto.subtle, "digest");
+
+        await syncModule.receivePush(heldEntry);
+        assert.deepEqual(store.heldEntries(), [{ sequence: 1, keyVersion: 2 }]);
+        await syncModule.receivePush(pushedEntry);
+        assert.equal(digest.mock.callCount(), pushed.length, "the applied entry: one hash a link");
+
+        keyRing = new Map([[1, TEST_KEY], [2, rk2]]);
+        await syncModule.retryHeld();
+        assert.equal(digest.mock.callCount(), pushed.length + held.length, "the retried entry: one hash a link");
+        digest.mock.restore();
+        assert.deepEqual(store.heldEntries(), []);
+        assert.deepEqual(await executorView(), await hashesOf([...held, ...pushed]));
     });
 
     it("a held entry the log no longer has is released", async () => {
@@ -391,7 +461,8 @@ describe("sync: an entry no key opens yet is held, then read again", () => {
         cursorAt(server, 0);
         store.hold(7, 1);
 
-        assert.deepEqual(await syncModule.retryHeld(), nothing);
+        await syncModule.retryHeld();
+        assert.deepEqual(emittedDiffs, []);
         assert.deepEqual(store.heldEntries(), []);
     });
 });
@@ -433,8 +504,8 @@ describe("sync: commit", () => {
         assert.deepEqual(Object.keys(posted).sort(), ["added", "batch", "removed"]);
         assert.deepEqual(Object.keys(posted.batch).sort(), ["ciphertext", "key_version", "nonce"]);
         assert.equal(posted.batch.key_version, 2);
-        assert.deepEqual(posted.added, added.map(wireLinkHash));
-        assert.deepEqual(posted.removed, [wireLinkHash(removed)]);
+        assert.deepEqual(posted.added, await Promise.all(added.map(wireLinkHash)));
+        assert.deepEqual(posted.removed, [await wireLinkHash(removed)]);
         assert.ok(!JSON.stringify(posted).includes("secret"), "no link field travels in the clear");
         assert.deepEqual(await openBatch(posted.batch, keyRing), { additions: added, removals: [removed] });
     });
@@ -509,7 +580,7 @@ describe("sync: commit", () => {
 
         await syncModule.catchUp();
         assert.equal(store.cursorSequence(), 2);
-        assert.deepEqual(executorView(), hashesOf([theirs, ours]));
+        assert.deepEqual(await executorView(), await hashesOf([theirs, ours]));
     });
 
     it("a resend the server already holds names no sequence: the cursor stays", async () => {
@@ -542,7 +613,7 @@ describe("sync: the pull", () => {
             ["?after=0", "?after=2&upto=5", "?after=4&upto=5"],
         );
         assert.deepEqual(store.getCursor(), server.head());
-        assert.deepEqual(executorView(), roomView(server));
+        assert.deepEqual(await executorView(), roomView(server));
         assert.deepEqual(syncStates.at(-1), "Synced");
     });
 
@@ -589,7 +660,7 @@ describe("sync: the pull", () => {
         await syncModule.catchUp();
         assert.equal(transport.callsTo("/render").length, 2, "no render again: the cursor is above 0");
         assert.deepEqual(store.getCursor(), server.head());
-        assert.deepEqual(executorView(), roomView(server));
+        assert.deepEqual(await executorView(), roomView(server));
     });
 
     it("a member with a cursor sends no /render: it tails /sync from its cursor, page by page", async () => {
@@ -614,8 +685,20 @@ describe("sync: the pull", () => {
 
         await syncModule.catchUp();
         const first = emittedDiffs.length;
-        assert.deepEqual(await syncModule.catchUp(), nothing);
+        await syncModule.catchUp();
         assert.equal(emittedDiffs.length, first);
+    });
+
+    it("a pull emits each entry's links as one diff and keeps none: a room of any size never passes through one call", async () => {
+        const { server } = setup();
+        server.pageEntries = 2;
+        const batches = [manyLinks(3, "a"), manyLinks(4, "b"), manyLinks(5, "c")];
+        for (const links of batches) await server.commit({ additions: links }, TEST_KEY);
+
+        assert.equal(await syncModule.catchUp(), undefined, "the pull hands back no links");
+        assert.equal(await syncModule.performSync().then((diff) => diff.additions.length), 0);
+
+        assert.deepEqual(emittedDiffs, batches.map((links) => ({ additions: links, removals: [] })));
     });
 
     it("a pull asked for while one is out joins it and runs once more, so it sees an entry committed meanwhile", async () => {
@@ -640,7 +723,7 @@ describe("sync: the pull", () => {
         release();
         await Promise.all([a, b]);
 
-        assert.deepEqual(executorView(), [wireLinkHash(late)]);
+        assert.deepEqual(await executorView(), [await wireLinkHash(late)]);
     });
 
     it("a room whose head is below the cursor (the server lost entries) drops the cursor and the held entries, and renders again", async () => {
@@ -670,12 +753,12 @@ describe("sync: the pull", () => {
         await server.commit({ removals: [early[0], late[0]] }, rk2, 2);
 
         await syncModule.catchUp();
-        assert.deepEqual(executorView(), hashesOf(early.slice(1)));
+        assert.deepEqual(await executorView(), await hashesOf(early.slice(1)));
         assert.equal(store.heldEntries().length, 2, "the two live entries under version 2");
 
         keyRing = new Map([[1, TEST_KEY], [2, rk2]]);
         await syncModule.retryHeld();
-        assert.deepEqual(executorView(), roomView(server));
+        assert.deepEqual(await executorView(), roomView(server));
     });
 
     it("performSync never throws: it logs and reports LinkLanguageInstalledButNotSynced on failure", async () => {
@@ -754,7 +837,7 @@ describe("sync: what the room holds", () => {
         await syncModule.catchUp();
 
         assert.deepEqual(await syncModule.missing([inRoom, absent]), [absent]);
-        assert.deepEqual(JSON.parse(transport.callsTo("/missing")[0].body), { hashes: [inRoom, absent].map(wireLinkHash) });
+        assert.deepEqual(JSON.parse(transport.callsTo("/missing")[0].body), { hashes: await Promise.all([inRoom, absent].map(wireLinkHash)) });
     });
 
     it("missing() matches a link with an empty predicate in either form it may have been sent in", async () => {
