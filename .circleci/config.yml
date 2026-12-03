@@ -1685,6 +1685,8 @@ jobs:
   # them in a thin executor image. Sovereign needs a privately built image and
   # skips here; every OpenClaw and Hermes route is required, so a failure or a
   # skip (e.g. an image that cannot be pulled) fails the job.
+  # It needs Docker on the runner host; no resource class provides that by
+  # itself (.circleci/AGENTS.md), so the first check fails before the build.
   integration-tests-agent-harness:
     machine: true
     resource_class: coasys/marvin
@@ -1695,11 +1697,22 @@ jobs:
       - run:
           name: Clear results and artifacts from earlier runs on this host
           command: rm -rf /tmp/agent-harness-results /tmp/agent-harness-artifacts
-      - setup_integration_test_environment:
-          build_binaries: true
       - run:
           name: Check Docker
-          command: docker info --format 'Docker {{.ServerVersion}}, {{.NCPU}} CPUs'
+          command: |
+            if ! command -v docker >/dev/null 2>&1; then
+              problem="no docker command on PATH"
+            elif ! server="$(docker info --format 'Docker {{.ServerVersion}}, {{.NCPU}} CPUs')"; then
+              problem="docker is installed, but this user cannot use the Docker daemon"
+            else
+              echo "$server"
+              exit 0
+            fi
+            echo "ERROR: $problem. Runner host $(hostname), user $(id -un), resource class coasys/marvin." >&2
+            echo "The runner owner must give this user a working Docker Engine (.circleci/AGENTS.md, Runner hosts)." >&2
+            exit 1
+      - setup_integration_test_environment:
+          build_binaries: true
       - run:
           name: Build the executor image from this commit's binaries
           command: bash tests/agent-harness/interop/executor/build-image.sh
