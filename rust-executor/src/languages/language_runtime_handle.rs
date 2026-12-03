@@ -1,7 +1,10 @@
 use log::{debug, error, info};
 use serde_json::Value as JsonValue;
+use std::cell::OnceCell;
 use std::collections::HashSet;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,6 +44,55 @@ pub(crate) const LANGUAGE_CALL_DEADLINE: Duration = Duration::from_secs(60);
 
 /// Ids for `LanguageRuntimeRequest::id`.
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Executor work a language's event starts (`spawn_host_task`).
+type HostTask = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+thread_local! {
+    /// On a language thread: the queue of its host tasks (`run_host_tasks_on`).
+    static HOST_TASKS: OnceCell<UnboundedSender<HostTask>> = const { OnceCell::new() };
+}
+
+/// Makes the calling language thread run its host tasks on `host`, one at a time, in the
+/// order it queued them. The queue's sender is the thread's: when the thread ends, the task
+/// runs what is still queued and then ends (the returned handle).
+fn run_host_tasks_on(host: &tokio::runtime::Handle) -> tokio::task::JoinHandle<()> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<HostTask>();
+    HOST_TASKS.with(|tasks| {
+        let _ = tasks.set(tx);
+    });
+    host.spawn(async move {
+        while let Some(task) = rx.recv().await {
+            task.await;
+        }
+    })
+}
+
+/// Runs `task`, executor work a language event starts (a synced diff, a sync state), on the
+/// executor's runtime, after every task the same language queued before it.
+///
+/// Not on the language's thread: it runs a current-thread runtime, and a task spawned there
+/// holds its event loop until it ends, while the ingest of a synced diff checks and writes
+/// every link. In order: a diff that adds a link and a later one that removes it must apply
+/// in that order (a removal of a link the store lacks applies nothing, so the add would
+/// stay), and a sync state the language sets after a diff must follow it.
+///
+/// The queue has no bound: a bound would block the language's thread again, or drop diffs.
+/// A slow ingest delays the language's later ones; its store reads have their own timeouts
+/// (`identity::backend::CALL_TIMEOUT`), and it is not cut off, as that would lose the diff.
+/// On a thread with no queue (a language spawned outside a multi-thread runtime, as in
+/// tests), `task` is spawned on the current runtime. After the executor's runtime has shut
+/// down, `task` is dropped.
+pub(crate) fn spawn_host_task(task: impl Future<Output = ()> + Send + 'static) {
+    HOST_TASKS.with(|tasks| match tasks.get() {
+        Some(queue) => {
+            let _ = queue.send(Box::pin(task));
+        }
+        None => {
+            tokio::spawn(task);
+        }
+    });
+}
 
 /// A call's entry in the queue report while its caller waits; removed when dropped. The
 /// runtime also removes it when it starts the call.
@@ -109,6 +161,11 @@ impl LanguageRuntimeHandle {
         let runtime_running = running.clone();
         let queued = QueuedRequests::default();
         let runtime_queued = queued.clone();
+        // The executor's runtime runs this language's host tasks (`spawn_host_task`); a
+        // current-thread one (another language's) would hold its own thread with them.
+        let host = tokio::runtime::Handle::try_current()
+            .ok()
+            .filter(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
 
         std::thread::Builder::new()
             .name(format!("lang-{}", &addr[..prefix_len]))
@@ -117,6 +174,10 @@ impl LanguageRuntimeHandle {
                     .enable_all()
                     .build()
                     .expect("Failed to create Tokio runtime for language");
+                if let Some(host) = &host {
+                    // Ends after this thread does (`run_host_tasks_on`).
+                    drop(run_host_tasks_on(host));
+                }
 
                 rt.block_on(async {
                     let runtime =
@@ -495,5 +556,88 @@ mod tests {
         let summary = op_summary(&op);
         assert_eq!(summary.chars().count(), 100);
         assert!(summary.ends_with('ü'), "{summary:?}");
+    }
+
+    /// A language thread's host tasks run on the executor's runtime, one at a time in the
+    /// order the language queued them: they run while the language's thread is blocked, as
+    /// it is while a call runs, and a first task that waits stays first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_language_threads_host_tasks_run_on_the_executor_runtime_in_order() {
+        let host = tokio::runtime::Handle::current();
+        let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let thread_ran = ran.clone();
+        let language = std::thread::Builder::new()
+            .name("lang-test".into())
+            .spawn(move || {
+                let rt = Builder::new_current_thread().enable_all().build().unwrap();
+                drop(run_host_tasks_on(&host));
+                let (done_tx, done_rx) = std::sync::mpsc::channel();
+                rt.block_on(async {
+                    let (open, gate) = oneshot::channel::<()>();
+                    let mut gate = Some(gate);
+                    for i in 0..10 {
+                        let (ran, done) = (thread_ran.clone(), done_tx.clone());
+                        let gate = gate.take();
+                        spawn_host_task(async move {
+                            // Run side by side, the tasks behind it would end first.
+                            if let Some(gate) = gate {
+                                gate.await.unwrap();
+                            }
+                            let thread = std::thread::current().name().map(str::to_string);
+                            ran.lock().unwrap().push((i, thread));
+                            if i == 9 {
+                                done.send(()).unwrap();
+                            }
+                        });
+                    }
+                    open.send(()).unwrap();
+                    done_rx.recv_timeout(Duration::from_secs(10))
+                })
+            })
+            .unwrap();
+        tokio::task::spawn_blocking(move || language.join().unwrap())
+            .await
+            .unwrap()
+            .expect("the host tasks run while the language thread is blocked");
+
+        let ran = ran.lock().unwrap();
+        let order: Vec<i32> = ran.iter().map(|(i, _)| *i).collect();
+        assert_eq!(order, (0..10).collect::<Vec<_>>());
+        assert!(
+            ran.iter()
+                .all(|(_, thread)| thread.as_deref() != Some("lang-test")),
+            "{ran:?}"
+        );
+    }
+
+    /// When a language's thread ends, its queued host tasks still run, in order, and then
+    /// the queue's task ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_language_threads_queued_host_tasks_run_after_it_ends() {
+        let host = tokio::runtime::Handle::current();
+        let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let thread_ran = ran.clone();
+        let (open, gate) = oneshot::channel::<()>();
+        let language = std::thread::spawn(move || {
+            let queue = run_host_tasks_on(&host);
+            let first = thread_ran.clone();
+            spawn_host_task(async move {
+                gate.await.unwrap();
+                first.lock().unwrap().push(0);
+            });
+            spawn_host_task(async move { thread_ran.lock().unwrap().push(1) });
+            queue
+        });
+        let queue = tokio::task::spawn_blocking(move || language.join().unwrap())
+            .await
+            .unwrap();
+        assert!(!queue.is_finished(), "the first task waits at its gate");
+
+        open.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), queue)
+            .await
+            .expect("the queue's task ends once the thread's queue is empty")
+            .unwrap();
+        assert_eq!(*ran.lock().unwrap(), vec![0, 1]);
     }
 }
