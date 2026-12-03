@@ -57,9 +57,9 @@ fn merge<Retriever: PerspectiveDiffRetreiver>(
 /// we reach once they are stored; the caller stores the links and then calls
 /// [`confirm_revision`]. If the caller drops the result (a language call past
 /// its deadline, a signal that cannot be routed, a failed store), the next pull
-/// starts from the same revision and gives the same links again. A merge entry
-/// made here is content-addressed, so a repeated merge of the same two
-/// revisions makes the same entry.
+/// starts from the same revision and gives the same links again. A scribe's
+/// retried merge is a new action, so a new revision (revisions are
+/// `ActionHash`es): the links it carries are the same, and nothing is lost.
 pub fn pull<Retriever: PerspectiveDiffRetreiver>(
     emit: bool,
     theirs: Hash,
