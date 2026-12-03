@@ -1,6 +1,7 @@
 import {
   MENTION_TEXT_LIMIT,
   WakerSubscriptionManager,
+  carriesWords,
   hintFor,
   holdsAWholeWordTerm,
   mentionOf,
@@ -1299,6 +1300,30 @@ describe('WakerSubscriptionManager', () => {
       expect(wakes).toEqual([[{ address: 'test://message', parents: ['test://call'], ancestors: [], ...byOther, via: 'text' }]]);
     });
 
+    // "metadata".includes("data") is true, and that used to settle the part. The holder does not
+    // carry the word Data, so the part is its own mention.
+    it('wakes for a part whose text is a word inside the holder\'s longer word', async () => {
+      const holder = {
+        id: 'test://holder',
+        text: 'metadata',
+        __links: {
+          text: [link(literal('metadata'), OTHER, WRITTEN)],
+          mentions: [link(ME, OTHER, WRITTEN)],
+        },
+      };
+      const { wakes } = await wakeWith(tree({ 'test://part': ['test://holder'] }), 0, 'test://part', [
+        result(holder, row('test://part', 'Data')),
+      ]);
+      expect(wakes.flat().map((m: any) => m.address).sort()).toEqual(['test://holder', 'test://part']);
+    });
+
+    it('does not wake for a part whose whole word the holder carries', async () => {
+      const { wakes } = await wakeWith(tree({ 'test://part': ['test://holder'] }), 0, 'test://part', [
+        result(row('test://holder', 'Hello Data'), row('test://part', 'Data')),
+      ]);
+      expect(wakes.flat().map((m: any) => m.address)).toEqual(['test://holder']);
+    });
+
     it('wakes for a holder whose text does not hold the words: a place, not the same words', async () => {
       const { wakes } = await wakeWith(
         tree({ 'test://message': ['test://channel'] }),
@@ -1312,6 +1337,28 @@ describe('WakerSubscriptionManager', () => {
     it('wakes for the part when no result carried the holder', async () => {
       const { wakes } = await wakeWith(composition, 0, 'test://message', [result(row('test://message/text', said))]);
       expect(wakes).toEqual([[{ address: 'test://message/text', parents: ['test://message'], ancestors: [], ...byOther, via: 'text' }]]);
+    });
+
+    it('wakes for a part whose text is a word inside a holder already woken for', async () => {
+      const containers = (_uuid: string, _class: string, queryJson: string) =>
+        Promise.resolve({
+          instances: tree({ 'test://part': ['test://holder'] })(JSON.parse(queryJson).parent).map((id: string) => ({ id })),
+        });
+      const h = await mentionHarness(10, undefined, { modelQuery: containers });
+      const holder = {
+        id: 'test://holder',
+        text: 'metadata',
+        __links: {
+          text: [link(literal('metadata'), OTHER, WRITTEN)],
+          mentions: [link(ME, OTHER, WRITTEN)],
+        },
+      };
+      await h.deliver(result(holder));
+      await waitUntil(() => h.wakes.length > 0, 1000);
+      await h.deliver(result(holder, row('test://part', 'Data')));
+      await waitUntil(() => h.wakes.length > 1, 1000);
+      h.manager.disposeAll();
+      expect(h.wakes.map((w: any) => w.map((m: any) => m.address))).toEqual([['test://holder'], ['test://part']]);
     });
 
     it('does not wake again for a part that arrives after its holder was woken for', async () => {
@@ -1616,6 +1663,15 @@ describe('WakerSubscriptionManager', () => {
       expect(hint).toContain('operator');
     }
     expect(hintFor('connection refused')).toBe('');
+  });
+});
+
+describe('carriesWords', () => {
+  it('matches the part only on word boundaries', () => {
+    expect(carriesWords('metadata', 'data')).toBe(false);
+    expect(carriesWords('hello data', 'data')).toBe(true);
+    expect(carriesWords('data, can you take the notes?', 'data, can you take the notes?')).toBe(true);
+    expect(carriesWords("data's room", 'hi data!')).toBe(false);
   });
 });
 

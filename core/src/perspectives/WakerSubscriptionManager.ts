@@ -184,6 +184,17 @@ export function wordsOf(row: any): string | undefined {
   return words || undefined;
 }
 
+/**
+ * Whether `holder` carries `part` as whole words. `part` is one record's words ({@link wordsOf});
+ * a longer word that merely contains them does not carry them (`metadata` does not carry `data`,
+ * `hello data` does).
+ */
+export function carriesWords(holder: string, part: string): boolean {
+  if (!part) return false;
+  const escaped = part.replace(/[\\^$.*+?()[\]{}|\/]/g, "\\$&");
+  return new RegExp(`(?<!${WORD_CHAR})${escaped}(?!${WORD_CHAR})`, "iu").test(holder);
+}
+
 /** Per-message parent resolution result for mention subscriptions. */
 export interface MentionMessage {
   /** The mentioned record's id. */
@@ -1141,8 +1152,9 @@ export class WakerSubscriptionManager {
    * is told about the record, under the parents the record has, and not again about its part
    * under the record.
    *
-   * A mention is held by a holder (one of its `parents`) whose text holds the mention's words: a
-   * pending holder by the words it has now, which this wake carries; a delivered one by the words
+   * A mention is held by a holder (one of its `parents`) whose text holds the mention's words as
+   * whole words, not as a piece of a longer word (`metadata` does not hold `Data`): a pending
+   * holder by the words it has now, which this wake carries; a delivered one by the words
    * it had when its wake was delivered, so words added to it since are news. A mention held by a
    * delivered holder was said already. Of pending mentions held only by one another, the agent is
    * woken for those nothing holds, and for each group that hold one another round (a cycle, as two
@@ -1172,9 +1184,11 @@ export class WakerSubscriptionManager {
         for (const holder of mention.parents) {
           if (holder === mention.address) continue;
           if (pending.has(holder)) {
-            if (texts!.get(holder)?.includes(own)) held.push(holder);
-          } else if (done.has(holder) && woken?.get(holder)?.includes(own)) {
-            said.add(mention.address);
+            const heldWords = texts!.get(holder);
+            if (heldWords && carriesWords(heldWords, own)) held.push(holder);
+          } else if (done.has(holder)) {
+            const heldWords = woken?.get(holder);
+            if (heldWords && carriesWords(heldWords, own)) said.add(mention.address);
           }
         }
       }
