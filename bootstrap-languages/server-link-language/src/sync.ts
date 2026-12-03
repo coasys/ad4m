@@ -6,35 +6,31 @@
  *
  * The AD4M executor discards the return value of `perspectiveSyncSync()`.
  * The *only* way an inbound link becomes queryable is `emitPerspectiveDiff`.
- * Every inbound link — HTTP catch-up entries, WebSocket `"diff"` pushes and
- * the startup `/render` snapshot alike — goes through `openOrHold`, and every
- * change to the store from them goes through `applyAndEmit`, the only
- * function in this module that calls `deps().emitDiff`. It emits exactly what
- * changed in the store, so a link is emitted once however often it arrives.
+ * Every inbound batch — HTTP catch-up entries, WebSocket `"diff"` pushes and
+ * the startup `/render` snapshot alike — is opened and then settled by
+ * `openedOrHeld`, and every change to the store from them goes through
+ * `applyAndEmit`, the only function in this module that calls
+ * `deps().emitDiff`. It emits exactly what changed in the store, so a link is
+ * emitted once however often it arrives.
  *
- * A wire link this agent holds no key for is never dropped: it is kept under
- * `held/` in the store and opened by `retryHeld` once a key opens it. So the
- * sequence cursor may move past it. Do not add a second inbound-diff path.
+ * Opening a batch is async (decompression), so inbound work runs one item at
+ * a time, in arrival order (`inOrder`): each item opens its batch, then checks
+ * the cursor and applies in one synchronous step.
+ *
+ * A batch this agent holds no key for is never dropped: its links are kept
+ * under `held/` (the batch under `held-batch/`) and opened by `retryHeld` once
+ * a key opens it. So the sequence cursor may move past it. Do not add a second
+ * inbound-diff path.
  */
 
 import * as store from "./store.js";
 import * as api from "./api.js";
 import type { RoomConfig } from "./adapters.js";
-import type {
-    LinkExpression,
-    PerspectiveDiff,
-    RenderResponse,
-    SyncDiffEntry,
-    WireLinkExpression,
-    WirePerspectiveDiff,
-} from "./types.js";
-import { isEncryptedLinkData } from "./types.js";
+import type { BatchCommit, EncryptedBatch, LinkExpression, PerspectiveDiff, RenderResponse } from "./types.js";
 import {
-    bytesToHex,
-    decryptLinkFromWire,
-    hexToBytes,
-    encryptLinkForWire,
     latestKeyVersion,
+    openBatch,
+    sealBatch,
     wireLinkHash,
     type KeyRing,
 } from "./encryption.js";
@@ -54,9 +50,11 @@ export interface SyncDeps {
     /** Re-reads the key ring from the server. Catch-up calls it while links
      *  wait for a key, then retries them (`retryHeld`) whatever it found. */
     refreshKeyRing?: () => Promise<void>;
-    /** Called after every successful sync cycle. A member holding keys uses
-     *  it to grant them to members lacking them — the periodic HTTP sync is
-     *  the fallback discovery path when onPeerJoined never fires. */
+    /** Called after every sync cycle, whether its catch-up succeeded or not.
+     *  A member holding keys uses it to grant them to members lacking them —
+     *  the periodic HTTP sync is the fallback discovery path when onPeerJoined
+     *  never fires, and a catch-up that fails (a page that does not load)
+     *  must not stop the grants a joiner waits for. */
     onPostSync?: () => Promise<void>;
 }
 
@@ -90,88 +88,96 @@ async function withToken<T>(fn: (token: string) => Promise<T>): Promise<T> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Wire <-> local translation: every link on the wire is encrypted
-// ---------------------------------------------------------------------------
-
-function toWireLink(link: LinkExpression): WireLinkExpression {
-    const keyRing = deps().getKeyRing();
-    if (!keyRing) {
-        // There is no plaintext mode: a link without a key does not leave.
-        throw new Error("toWireLink: no room key to encrypt with yet");
-    }
-    const version = latestKeyVersion(keyRing);
-    const key = keyRing.get(version);
-    if (!key) {
-        throw new Error("toWireLink: key ring has no keys");
-    }
-    return encryptLinkForWire(link, key, version);
-}
-
-/** A wire link the key it names does not open. */
-const UNOPENABLE = Symbol("unopenable");
-
-/**
- * The link a wire link carries, or null when it is encrypted with a key
- * version this agent does not hold (yet). A plaintext link is `UNOPENABLE`:
- * the link server refuses plaintext in every room, so no member committed it. A link the key it names
- * does not open (malformed ciphertext or payload) is logged and `UNOPENABLE`: a key
- * version is fixed by its rotation's commitment, so no later key opens it
- * either, and it costs that one link, not the diff, the catch-up batch or
- * the held links around it.
- */
-function openWireLink(wireLink: WireLinkExpression): LinkExpression | null | typeof UNOPENABLE {
-    if (isEncryptedLinkData(wireLink.data)) {
-        const keyRing = deps().getKeyRing();
-        const version = wireLink.key_version ?? 1;
-        if (!keyRing || !keyRing.has(version)) return null;
-        try {
-            return decryptLinkFromWire(wireLink, keyRing);
-        } catch (err) {
-            console.error(
-                `[server-link-language] skipping link ${heldId(wireLink)}: key version ${version} does not open it:`,
-                err instanceof Error ? err.message : err,
-            );
-            return UNOPENABLE;
-        }
-    }
-    // Rooms refuse plaintext from creation, so no member sent this: skip it.
-    console.error(`[server-link-language] skipping link ${heldId(wireLink)}: it is not encrypted`);
-    return UNOPENABLE;
-}
-
-function toWireDiff(diff: PerspectiveDiff): WirePerspectiveDiff {
-    return {
-        additions: diff.additions.map(toWireLink),
-        removals: diff.removals.map(toWireLink),
-    };
-}
+const nothing = (): PerspectiveDiff => ({ additions: [], removals: [] });
 
 // ---------------------------------------------------------------------------
 // Inbound — the single path (see module doc)
 // ---------------------------------------------------------------------------
 
-/** The key a held wire link is stored under: its link_hash, so a later op on
- *  the same link replaces it. */
-function heldId(wireLink: WireLinkExpression): string {
-    if (wireLink.link_hash) return wireLink.link_hash;
-    const data = wireLink.data as { nonce?: string };
-    return `nonce-${data.nonce ?? ""}`;
+/** The tail of the inbound work: each item starts once the one before it settled. */
+let _inbound: Promise<unknown> = Promise.resolve();
+
+/** Runs `work` after every inbound item queued before it, so two items never interleave. */
+function inOrder<T>(work: () => Promise<T>): Promise<T> {
+    const run = _inbound.then(work);
+    _inbound = run.catch(() => undefined);
+    return run;
+}
+
+/** A batch the key it names does not open. */
+const UNOPENABLE = Symbol("unopenable");
+
+function isEncryptedBatch(batch: unknown): batch is EncryptedBatch {
+    const b = batch as Partial<EncryptedBatch> | null;
+    return !!b && typeof b === "object" && typeof b.ciphertext === "string" && typeof b.nonce === "string" &&
+        Number.isSafeInteger(b.key_version);
+}
+
+function isHashList(list: unknown): list is string[] {
+    return Array.isArray(list) && list.every((h) => typeof h === "string");
+}
+
+/** Whether an inbound entry is a batch commit. The server takes nothing else in a room this language made. */
+function isBatchCommit(entry: unknown): entry is BatchCommit {
+    const e = entry as Partial<BatchCommit> | null;
+    return !!e && typeof e === "object" && isEncryptedBatch(e.batch) && isHashList(e.added) && isHashList(e.removed);
 }
 
 /**
- * Opens `wireLink`, or holds it until a key opens it. Either way the newest
- * op on a link wins: opening one drops any older held op on the same link.
+ * The diff batch `sequence` carries, or null when it is encrypted with a key
+ * version this agent does not hold (yet). A batch the key it names does not
+ * open (wrong key, malformed content) is logged and `UNOPENABLE`: a key
+ * version is fixed by its rotation's commitment, so no later key opens it
+ * either, and it costs that batch, not the catch-up page or the held links
+ * around it.
  */
-function openOrHold(wireLink: WireLinkExpression, op: store.HeldOp): LinkExpression | null {
-    const link = openWireLink(wireLink);
-    if (link === UNOPENABLE) return null;
-    if (!link) {
-        store.holdLink(heldId(wireLink), op, wireLink);
-        return null;
+async function openWireBatch(sequence: number, batch: EncryptedBatch): Promise<PerspectiveDiff | null | typeof UNOPENABLE> {
+    const keyRing = deps().getKeyRing();
+    if (!keyRing || !keyRing.has(batch.key_version)) return null;
+    try {
+        return await openBatch(batch, keyRing);
+    } catch (err) {
+        console.error(
+            `[server-link-language] skipping batch ${sequence}: key version ${batch.key_version} does not open it:`,
+            err instanceof Error ? err.message : err,
+        );
+        return UNOPENABLE;
     }
-    store.releaseHeld(wireLinkHash(link));
-    return link;
+}
+
+/** The links of `diff` whose hash `added` (additions) or `removed` (removals) names. */
+function named(diff: PerspectiveDiff, added: string[], removed: string[]): PerspectiveDiff {
+    const add = new Set(added);
+    const remove = new Set(removed);
+    return {
+        additions: diff.additions.filter((link) => add.has(wireLinkHash(link))),
+        removals: diff.removals.filter((link) => remove.has(wireLinkHash(link))),
+    };
+}
+
+/**
+ * Settles batch `sequence` once `openWireBatch` came back with `opened`: the
+ * links its hash lists name, or nothing when they are held (no key yet) or no
+ * key opens them. Either way the newest op on a link wins: holding replaces
+ * an older held op on it, and opening drops it.
+ */
+function openedOrHeld(
+    sequence: number,
+    batch: EncryptedBatch,
+    added: string[],
+    removed: string[],
+    opened: PerspectiveDiff | null | typeof UNOPENABLE,
+): PerspectiveDiff {
+    if (opened === UNOPENABLE) return nothing();
+    if (!opened) {
+        store.holdBatch(sequence, batch);
+        for (const hash of added) store.holdLink(hash, "add", sequence);
+        for (const hash of removed) store.holdLink(hash, "remove", sequence);
+        return nothing();
+    }
+    const diff = named(opened, added, removed);
+    for (const link of [...diff.additions, ...diff.removals]) store.releaseHeld(wireLinkHash(link));
+    return diff;
 }
 
 /**
@@ -201,20 +207,6 @@ function applyAndEmit(diff: PerspectiveDiff): PerspectiveDiff {
     return emitted;
 }
 
-function openOrHoldDiff(wire: WirePerspectiveDiff): PerspectiveDiff {
-    const additions: LinkExpression[] = [];
-    const removals: LinkExpression[] = [];
-    for (const wireLink of wire.additions ?? []) {
-        const link = openOrHold(wireLink, "add");
-        if (link) additions.push(link);
-    }
-    for (const wireLink of wire.removals ?? []) {
-        const link = openOrHold(wireLink, "remove");
-        if (link) removals.push(link);
-    }
-    return { additions, removals };
-}
-
 /** One inbound diff (a catch-up entry or a WebSocket push) at `sequence`.
  *  Returns what it changed, which is what was emitted.
  *
@@ -223,19 +215,32 @@ function openOrHoldDiff(wire: WirePerspectiveDiff): PerspectiveDiff {
  *  brings its links anyway. A push before the first page is inside the
  *  snapshot; one after it is after `upto`, in the tail that follows the last
  *  page. Applying it early would let a lost later push leave a link the
- *  snapshot no longer has. */
-export function applyInboundWireDiff(wireDiff: WirePerspectiveDiff, sequence: number, revision: string): PerspectiveDiff {
-    // A push at or below the cursor is already applied, and applying it again
-    // could undo a later diff (re-add a link a later diff removed).
-    if (store.getRenderProgress() || sequence <= store.getSequence()) return { additions: [], removals: [] };
-    const emitted = applyAndEmit(openOrHoldDiff(wireDiff));
-    // Only the next diff moves the cursor: a push further ahead leaves the
-    // diffs in between to the tail, which re-applies this one too.
-    if (sequence === store.getSequence() + 1) {
-        if (revision) store.setRevision(revision);
-        store.setSequence(sequence);
-    }
-    return emitted;
+ *  snapshot no longer has.
+ *
+ *  An entry that is not a batch commit is skipped with a log line; it still
+ *  moves the cursor, as a batch no key opens does. */
+export function applyInboundCommit(entry: unknown, sequence: number, revision: string): Promise<PerspectiveDiff> {
+    return inOrder(async () => {
+        // A push at or below the cursor is already applied, and applying it again
+        // could undo a later diff (re-add a link a later diff removed).
+        const done = () => !!store.getRenderProgress() || sequence <= store.getSequence();
+        if (done()) return nothing();
+        const commit = isBatchCommit(entry) ? entry : null;
+        if (!commit) console.error(`[server-link-language] skipping diff ${sequence}: it is not a batch commit`);
+        const opened = commit ? await openWireBatch(sequence, commit.batch) : UNOPENABLE;
+        // Our own commit can move the cursor while the batch opens.
+        if (done()) return nothing();
+        const emitted = commit
+            ? applyAndEmit(openedOrHeld(sequence, commit.batch, commit.added, commit.removed, opened))
+            : nothing();
+        // Only the next diff moves the cursor: a push further ahead leaves the
+        // diffs in between to the tail, which re-applies this one too.
+        if (sequence === store.getSequence() + 1) {
+            if (revision) store.setRevision(revision);
+            store.setSequence(sequence);
+        }
+        return emitted;
+    });
 }
 
 /** Whether inbound links wait for a key this agent does not hold yet. */
@@ -244,27 +249,58 @@ export function hasHeldLinks(): boolean {
 }
 
 /**
- * Opens every held link the current key ring opens, applies and emits them.
- * Call it whenever the key ring is loaded; catch-up calls it every cycle.
+ * Opens every held batch the current key ring opens, applies and emits the
+ * held ops on its links. Drops a kept batch no held link names any more (a
+ * newer op replaced them). Call it whenever the key ring is loaded; catch-up
+ * calls it every cycle.
  */
-export function retryHeld(): PerspectiveDiff {
-    if (!deps().getKeyRing()) return { additions: [], removals: [] };
-    const additions: LinkExpression[] = [];
-    const removals: LinkExpression[] = [];
-    for (const held of store.heldLinks()) {
-        const link = openWireLink(held.link);
-        if (!link) continue;
-        // Opened, or never will be: either way it no longer waits for a key.
-        store.releaseHeld(held.id);
-        if (link === UNOPENABLE) continue;
-        (held.op === "add" ? additions : removals).push(link);
-    }
-    if (additions.length + removals.length > 0) {
-        console.log(
-            `[server-link-language] opened ${additions.length + removals.length} held link(s) with the key ring`,
-        );
-    }
-    return applyAndEmit({ additions, removals });
+export function retryHeld(): Promise<PerspectiveDiff> {
+    return inOrder(async () => {
+        const bySequence = new Map<number, store.HeldLink[]>();
+        for (const held of store.heldLinks()) {
+            const links = bySequence.get(held.batch);
+            if (links) links.push(held);
+            else bySequence.set(held.batch, [held]);
+        }
+        for (const sequence of store.heldBatchSequences()) {
+            if (!bySequence.has(sequence)) store.releaseHeldBatch(sequence);
+        }
+        if (!deps().getKeyRing()) return nothing();
+        const opens: Array<[number, store.HeldLink[], PerspectiveDiff | typeof UNOPENABLE]> = [];
+        for (const [sequence, held] of bySequence) {
+            const batch = store.heldBatch(sequence);
+            const opened = batch ? await openWireBatch(sequence, batch) : UNOPENABLE;
+            if (opened) opens.push([sequence, held, opened]);
+        }
+        // No await from here on: a held record is released in the same step as
+        // its op is applied, so the host never persists one without the other.
+        // A commit while the batches opened can have released a held op (see
+        // `commit`): only the ops still held are applied.
+        const stillHeld = new Map(store.heldLinks().map((h) => [h.id, h]));
+        const additions: LinkExpression[] = [];
+        const removals: LinkExpression[] = [];
+        for (const [sequence, captured, opened] of opens) {
+            const held = captured.filter((h) => stillHeld.get(h.id)?.batch === sequence);
+            // Opened, or never will be: either way its links no longer wait for a key.
+            const diff = opened === UNOPENABLE
+                ? nothing()
+                : named(
+                    opened,
+                    held.filter((h) => h.op === "add").map((h) => h.id),
+                    held.filter((h) => h.op === "remove").map((h) => h.id),
+                );
+            for (const h of held) store.releaseHeld(h.id);
+            store.releaseHeldBatch(sequence);
+            additions.push(...diff.additions);
+            removals.push(...diff.removals);
+        }
+        if (additions.length + removals.length > 0) {
+            console.info(
+                `[server-link-language] opened ${additions.length + removals.length} held link(s) with the key ring`,
+            );
+        }
+        return applyAndEmit({ additions, removals });
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -272,30 +308,46 @@ export function retryHeld(): PerspectiveDiff {
 // ---------------------------------------------------------------------------
 
 /**
- * The language's perspective-commit: one POST per diff the executor commits.
+ * The language's perspective-commit: one POST of one sealed batch
+ * (`sealBatch`) per diff the executor commits.
  * A failed POST rejects, and the executor keeps the diff in its pending-diffs
  * queue (its database: retried with backoff, oldest first, across restarts),
  * so the language keeps no outbox of its own. The executor batches bursts
- * before they get here.
+ * before they get here, up to about 1 MB of links per commit.
  *
  * The store changes only after the server accepted the diff, so a failed
  * POST leaves no local-only links. Nothing is emitted back: the executor
  * committed these links and already holds them. When the server put the
  * commit right after our cursor, the cursor moves past it so catch-up does
  * not fetch our own links back (otherwise another agent's diff is between).
+ * An accepted commit also drops the held ops of older batches on its links,
+ * so `retryHeld` cannot undo it later. A resend the server already holds
+ * changes nothing, and its answer names no sequence: the cursor and the held
+ * ops stay.
  */
 export async function commit(diff: PerspectiveDiff): Promise<void> {
     const { config } = deps();
-    console.log(
+    console.debug(
         `[server-link-language] POST /commit: ${diff.additions.length} adds, ` +
         `${diff.removals.length} removes → room=${config.roomId}`,
     );
-    const wire = toWireDiff(diff);
-    const res = await withToken((token) => api.commitDiff(config, token, wire));
+    const keyRing = deps().getKeyRing();
+    const version = keyRing ? latestKeyVersion(keyRing) : 0;
+    const key = keyRing?.get(version);
+    // There is no plaintext mode: a diff without a key does not leave.
+    if (!key) throw new Error("commit: no room key to encrypt with yet");
+    const sealed = await sealBatch(diff, key, version);
+    const res = await withToken((token) => api.commitDiff(config, token, sealed));
     store.applyDiff(diff);
-    if (typeof res.sequence === "number" && res.sequence === store.getSequence() + 1) {
-        store.setSequence(res.sequence);
-        if (res.revision) store.setRevision(res.revision);
+    if (typeof res.sequence === "number") {
+        const ours = new Set([...sealed.added, ...sealed.removed]);
+        for (const h of store.heldLinks()) {
+            if (ours.has(h.id) && h.batch < res.sequence) store.releaseHeld(h.id);
+        }
+        if (res.sequence === store.getSequence() + 1) {
+            store.setSequence(res.sequence);
+            if (res.revision) store.setRevision(res.revision);
+        }
     }
     emitSyncStateSafe("Synced");
 }
@@ -333,8 +385,9 @@ let _rendering: Promise<void> | null = null;
 /** Whether this instance already compared its store with the room (`healIfShort`). */
 let _mirrorChecked = false;
 
-/** Test-only: clear the render state, so one test's failed render does not leak into the next. */
+/** Test-only: clear the render state and the inbound queue, so one test's failed render does not leak into the next. */
 export function _resetRenderStateForTests(): void {
+    _inbound = Promise.resolve();
     _renderDueAt = 0;
     _renderRetryDelay = RENDER_RETRY_BASE_MS;
     _rendering = null;
@@ -395,9 +448,9 @@ async function runRender(): Promise<void> {
  */
 function retryRenderIfDue(): void {
     if (_rendering || !store.getRenderProgress() || Date.now() < _renderDueAt) return;
-    console.log("[server-link-language] resuming the room render at its stored cursor");
+    console.debug("[server-link-language] resuming the room render at its stored cursor");
     startRender().then(
-        () => console.log("[server-link-language] room render finished on retry"),
+        () => console.debug("[server-link-language] room render finished on retry"),
         (err) => console.error(
             "[server-link-language] room render retry, or the catch-up after it, failed; " +
             "catch-up resumes the render after a backoff:",
@@ -435,20 +488,11 @@ export async function bootstrap(): Promise<void> {
     await startRender();
 }
 
-/** Links per `/render` page, diffs per `/sync` page. A page of 500 encrypted
- *  links is about 0.5 MB, 0.33 MB compressed (link-server `npm run bench`),
- *  so a page fits the host's 10 s fetch deadline down to about 40 kB/s. */
-export const RENDER_PAGE_LIMIT = 500;
-export const SYNC_PAGE_LIMIT = 100;
-let _renderPageLimit = RENDER_PAGE_LIMIT;
-let _syncPageLimit = SYNC_PAGE_LIMIT;
-
-/** Test-only: small pages, so a test room of a few links spans several. */
-export function _setPageLimitsForTests(render = RENDER_PAGE_LIMIT, sync = SYNC_PAGE_LIMIT): void {
-    _renderPageLimit = render;
-    _syncPageLimit = sync;
-}
-
+/**
+ * The stored render's pages, from its cursor. The server sizes each page
+ * (about 1 MB); a page carries batches, each with the hashes of its links
+ * the room still holds at `upto`.
+ */
 async function renderPages(): Promise<void> {
     const { config } = deps();
     const stored = store.getRenderProgress();
@@ -456,16 +500,23 @@ async function renderPages(): Promise<void> {
     let progress: store.RenderProgress = stored;
     let upto = progress.upto;
     for (;;) {
-        const cursor = { limit: _renderPageLimit, next: progress.next };
-        const page: RenderResponse = await withToken((token) => api.fetchRender(config, token, cursor));
+        const next = progress.next;
+        const page: RenderResponse = await withToken((token) => api.fetchRender(config, token, next));
         upto ??= page.upto;
 
-        const additions: LinkExpression[] = [];
-        for (const wireLink of page.links) {
-            const link = openOrHold(wireLink, "add");
-            if (link) additions.push(link);
-        }
-        applyAndEmit({ additions, removals: [] });
+        await inOrder(async () => {
+            const additions: LinkExpression[] = [];
+            for (const entry of page.batches) {
+                const { sequence, batch, hashes } = entry;
+                if (!isEncryptedBatch(batch) || !isHashList(hashes)) {
+                    console.error(`[server-link-language] render: skipping batch ${sequence}: it is malformed`);
+                    continue;
+                }
+                const opened = await openWireBatch(sequence, batch);
+                additions.push(...openedOrHeld(sequence, batch, hashes, [], opened).additions);
+            }
+            applyAndEmit({ additions, removals: [] });
+        });
         progress = { upto, next: page.next, page: progress.page + 1 };
         store.setRenderProgress(progress);
         if (page.next === null) break;
@@ -478,7 +529,7 @@ async function renderPages(): Promise<void> {
             "does not hold yet; they are applied once it does",
         );
     }
-    console.log(
+    console.info(
         `[server-link-language] bootstrap: snapshot at sequence ${upto} loaded in ${progress.page} page(s)`,
     );
     store.setSequence(upto ?? 0);
@@ -516,15 +567,16 @@ export async function catchUp(): Promise<PerspectiveDiff> {
     /** The room's head from the last `/sync` page; -1 when catch-up did not tail. */
     let head = -1;
     while (!store.getRenderProgress()) {
-        const res = await withToken((token) => api.fetchSync(config, token, since, _syncPageLimit));
-        console.log(
+        const from = since;
+        const res = await withToken((token) => api.fetchSync(config, token, from));
+        console.debug(
             `[server-link-language] catchUp: since=${since}, received ${res.diffs.length} diff(s), ` +
             `revision=${res.revision}, sequence=${res.sequence}` + (res.next !== null ? `, next=${res.next}` : ""),
         );
         // The room's revision belongs to its latest sequence: only the last page sets it.
         const last = res.next === null;
-        for (const { additions, removals, sequence } of res.diffs) {
-            collect(applyInboundWireDiff({ additions, removals }, sequence, last ? res.revision : ""));
+        for (const entry of res.diffs) {
+            collect(await applyInboundCommit(entry, entry.sequence, last ? res.revision : ""));
         }
         if (res.diffs.length === 0 && res.revision) {
             store.setRevision(res.revision);
@@ -545,7 +597,7 @@ export async function catchUp(): Promise<PerspectiveDiff> {
             console.error("[server-link-language] key ring refresh failed:", err);
         }
     }
-    collect(retryHeld());
+    collect(await retryHeld());
     // At the room's head the stored revision is the room's at the cursor.
     if (head === store.getSequence()) healIfShort(head);
     if (store.getRenderProgress()) {
@@ -565,19 +617,7 @@ export async function catchUp(): Promise<PerspectiveDiff> {
  * the runtime's polling loop. */
 export async function performSync(): Promise<PerspectiveDiff> {
     try {
-        const result = await catchUp();
-        // Post-sync admin duties: grant historical keys to members who
-        // joined while the WebSocket was down. Without this, key grants
-        // depend entirely on the WS `peer-joined` event, which may
-        // never fire if the WebSocket can't connect (CI, firewalls,
-        // transient outages). Running here makes every successful HTTP
-        // sync a fallback discovery path for new members.
-        if (_deps?.onPostSync) {
-            void _deps.onPostSync().catch((err) => {
-                console.error("[server-link-language] post-sync callback failed:", err);
-            });
-        }
-        return result;
+        return await catchUp();
     } catch (err) {
         console.error("[server-link-language] sync failed:", err);
         // See index.ts comment on the same value — must be a valid
@@ -586,45 +626,36 @@ export async function performSync(): Promise<PerspectiveDiff> {
         // "never throws" contract even if the runtime torn down between
         // catchUp() rejecting and this emit landing.
         emitSyncStateSafe("LinkLanguageInstalledButNotSynced");
-        return { additions: [], removals: [] };
+        return nothing();
+    } finally {
+        // Grant historical keys to members who joined while the WebSocket
+        // was down. Without this, key grants depend entirely on the WS
+        // `peer-joined` and `key-needed` events, which never fire if the WebSocket can't
+        // connect (CI, firewalls, transient outages). It runs whether the
+        // catch-up succeeded or not: a catch-up that fails here (a page that
+        // does not load) does not stop a joiner from getting its keys.
+        if (_deps?.onPostSync) {
+            void _deps.onPostSync().catch((err) => {
+                console.error("[server-link-language] post-sync callback failed:", err);
+            });
+        }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Is the store the room? (render, and the heal of a short store)
+// Is the store the room? (render, missing, and the heal of a short store)
 // ---------------------------------------------------------------------------
 
 /** The link server's revision format: 32 bytes, hex. */
 const SERVER_REVISION = /^[0-9a-f]{64}$/;
 
-/**
- * The revision the room has if it holds what this store holds: the XOR of the
- * link hashes of the stored links, with each held op applied (a held add is
- * the room's, a held removal is not). The link server keeps its revision the
- * same way, over the `link_hash` each member computes with `wireLinkHash`.
- * Null when a held link carries no `link_hash`.
- */
-function storeRevision(links: LinkExpression[]): string | null {
-    const hashes = new Set(links.map(wireLinkHash));
-    for (const held of store.heldLinks()) {
-        if (!held.link.link_hash) return null;
-        if (held.op === "add") hashes.add(held.link.link_hash);
-        else hashes.delete(held.link.link_hash);
-    }
-    const acc = new Uint8Array(32);
-    for (const h of hashes) {
-        const bytes = hexToBytes(h);
-        for (let i = 0; i < 32; i++) acc[i] ^= bytes[i];
-    }
-    return bytesToHex(acc);
-}
-
-/** Whether `links` (the store's) are the room at the cursor: no render is
- *  stored and they hash to the server's revision stored with the cursor. */
-function storeIsRoom(links: LinkExpression[]): boolean {
+/** Whether the store is the room at the cursor: no render is stored and it
+ *  hashes (`store.linksRevision`) to the server's revision stored with the
+ *  cursor. */
+function storeIsRoom(): boolean {
     const revision = store.getRevision();
     return !store.getRenderProgress() && !!revision && SERVER_REVISION.test(revision) &&
-        storeRevision(links) === revision;
+        store.linksRevision() === revision;
 }
 
 /**
@@ -646,8 +677,8 @@ function healIfShort(head: number): void {
     const revision = store.getRevision();
     if (!revision || !SERVER_REVISION.test(revision)) return;
     _mirrorChecked = true;
+    if (store.linksRevision() === revision) return;
     const links = store.allLinks().links;
-    if (storeRevision(links) === revision) return;
     console.warn(
         `[server-link-language] the store (${links.length} link(s) at sequence ${head}) does not ` +
         "hash to the room's revision; rendering the room again",
@@ -670,7 +701,26 @@ export function currentRevision(): string {
  * link `render()` lacks, so a short store must never answer.
  */
 export function render(): { links: LinkExpression[] } | null {
-    if (store.getRenderProgress()) return null;
-    const rendered = store.allLinks();
-    return storeIsRoom(rendered.links) ? rendered : null;
+    return storeIsRoom() ? store.allLinks() : null;
+}
+
+/**
+ * perspective-sync.missing(): the links of `links` this store lacks, when the
+ * store is the room at its cursor (`storeIsRoom`), so a link it lacks is one
+ * the room lacks. Null (unknown) otherwise, as `render()`. The executor's
+ * fallback sync asks this in batches instead of reading `render()`.
+ *
+ * A link matches with its predicate either missing or `""`: the executor
+ * stores an empty predicate as none, and a member may have sent either.
+ * Reads no key list, so a batch costs a lookup per link.
+ */
+export function missing(links: LinkExpression[]): LinkExpression[] | null {
+    if (!storeIsRoom()) return null;
+    return links.filter((link) => {
+        if (store.hasLink(link)) return false;
+        const predicate = link.data.predicate;
+        if (predicate) return true;
+        const other = predicate === "" ? undefined : "";
+        return !store.hasLink({ ...link, data: { ...link.data, predicate: other } });
+    });
 }

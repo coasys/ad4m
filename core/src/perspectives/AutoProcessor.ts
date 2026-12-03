@@ -197,15 +197,17 @@ export interface AddAutoProcessorConfig {
    */
   existingScope?: RawScope;
   /**
-   * Optional parent-scope target for newly minted instances: when set,
-   * every base URI the pass CREATES is additionally linked as a child of
-   * `mintScope.id` via the scope's predicate — turning the SoA-tree
-   * "children live under this node" pattern from a URI-prefix convention
-   * into an actual graph edge. Upserts of pre-existing instances are NOT
-   * linked (would multi-parent unrelated graph state). Raw form only —
-   * see `RawScope`; the Rust watcher rejects `Model` scopes at runtime.
+   * Optional parent-scope targets for newly minted instances: every base URI
+   * the pass CREATES is additionally linked from each scope's `id` via that
+   * scope's predicate, in the same commit as the record — turning the
+   * SoA-tree "children live under this node" pattern from a URI-prefix
+   * convention into actual graph edges. Use several scopes when a record
+   * needs several edges (containment and provenance, say). Upserts of
+   * pre-existing instances are NOT linked (would multi-parent unrelated
+   * graph state). Raw form only — see `RawScope`; the executor rejects any
+   * other form at runtime, naming its index in the list.
    */
-  mintScope?: RawScope;
+  mintScopes?: RawScope[];
   /**
    * Tool-call budget for the interpretation-pass harness this processor
    * runs. Omit / `0` → single-shot LLM path. `N > 0` → engage the
