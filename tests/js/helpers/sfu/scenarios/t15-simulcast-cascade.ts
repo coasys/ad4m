@@ -150,6 +150,25 @@ export const t15SimulcastCascade: Scenario = {
       peerB.enableAudioFingerprinting([440, 880]);
       await peerB.attachSyntheticStream();
 
+      // The SFU publishes the first offer as soon as the join is processed.
+      // The wire must listen before the join, or that offer is lost and the
+      // SFU resends it only after its retry delay.
+      let releaseB!: () => void;
+      const joinBApplied = new Promise<void>((resolve) => {
+        releaseB = resolve;
+      });
+      const attachWireB = (node: CascadeNode) =>
+        wireRenegotiation({
+          client: csB.byNode.get(node.did)!.client,
+          peer: peerB!,
+          token: csB.byNode.get(node.did)!.token,
+          port: node.port,
+          neighbourhoodUrl: NEIGHBOURHOOD,
+          roomName: ROOM_NAME,
+          holdUntil: joinBApplied,
+        });
+      wireB = await attachWireB(nodeA);
+
       // Join node A first — expect redirect to B.
       const clientBonA = csB.byNode.get(nodeA.did)!.client;
       let joinB = await clientBonA.call<{
@@ -168,6 +187,10 @@ export const t15SimulcastCascade: Scenario = {
         metrics["peerB_redirected"] = true;
         const targetNode = joinB.redirectTo === nodeB.did ? nodeB : nodeA;
         landedNode = targetNode;
+        if (targetNode !== nodeA) {
+          await wireB.detach();
+          wireB = await attachWireB(targetNode);
+        }
         const clientBonTarget = csB.byNode.get(targetNode.did)!.client;
         joinB = await clientBonTarget.call<{
           sdpAnswer: string;
@@ -185,14 +208,7 @@ export const t15SimulcastCascade: Scenario = {
       metrics["peerB_landed"] = landedNode.did;
 
       await peerB.acceptAnswer(JSON.parse(joinB.sdpAnswer));
-      wireB = await wireRenegotiation({
-        client: csB.byNode.get(landedNode.did)!.client,
-        peer: peerB,
-        token: csB.byNode.get(landedNode.did)!.token,
-        port: landedNode.port,
-        neighbourhoodUrl: NEIGHBOURHOOD,
-        roomName: ROOM_NAME,
-      });
+      releaseB();
 
       // Wait for pipe transport between nodes.
       const pipeStart = Date.now();

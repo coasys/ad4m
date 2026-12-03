@@ -137,7 +137,8 @@ pub(crate) fn log_upstream_error(provider: &str, error: &anyhow::Error) {
     log::error!("{provider} upstream error: {}", excerpt(&error.to_string()));
 }
 
-fn excerpt(text: &str) -> String {
+/// `text` cut to [`LOG_ERROR_EXCERPT`] bytes for a log line, `…` when cut.
+pub(crate) fn excerpt(text: &str) -> String {
     let mut end = LOG_ERROR_EXCERPT.min(text.len());
     while !text.is_char_boundary(end) {
         end -= 1;

@@ -45,6 +45,11 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
 - The PR pipeline has no serial groups, so two pipelines can run the same job on one host
   at once (two PRs, or a PR and a dev push). Suites that bind fixed ports clash then; the
   nightly jobs have serial groups for this reason.
+- `integration-tests-agent-harness` needs Docker. A resource class does not provide it:
+  every `coasys/marvin` host that can take the job must have Docker Engine, and each
+  runner user must reach the daemon without `sudo` (the `docker` group; restart the
+  runner service after the change, so the agent gets the group). The job's first step,
+  `Check Docker`, fails and names the host and user when this is not so.
 
 ## PR pipeline (`build-and-test`)
 
@@ -94,7 +99,8 @@ share `nightly-llm`. The jobs: `llm-e2e`,
 `integration-tests-sfu-capacity` (executor CPU for 3, 8 and 16 participants,
 recorded in the perf history),
 `coasys-spaces`, `integration-tests-agent-harness`, `feed-scale`, `agent-scale`
-(see "Agent-scale wind tunnel" in `tests/js/AGENTS.md`), and the two timing jobs
+(see "Agent-scale wind tunnel" in `tests/js/AGENTS.md`), `link-scale` (see "Link-scale
+wind tunnel" there; it builds its own binaries), and the two timing jobs
 (see "PR pipeline" above): `rust-tests-timing` and
 `integration-tests-sfu-e2e-timing` (`integration-tests-sfu-e2e` with `set: timing`).
 Both build their own binaries. A red run of either opens or comments the GitHub issue
@@ -189,6 +195,9 @@ It needs no model and no GPU, and has its own serial group, `nightly-feed-scale`
 - The executor, SDK, WE and we-web steps are `coasys-spaces.sh`'s, run in
   `~/.cache/ad4m-ci/feed-scale`. The executor's data goes there too, not to /tmp
   (a shared tmpfs): a million messages take tens of GB.
+- The test step ends the suite after `FEED_SCALE_TEST_TIMEOUT` (60m) and exits 124; the
+  `perf`, `cleanup` and artifact steps then run. CircleCI has no maximum run time per
+  step, and `no_output_timeout` does not end a suite that is stuck but still printing.
 - It halts green when the same ad4m commit, WE commit and size were already measured
   (`~/.local/state/ad4m-ci/feed-scale/last-success`; `FEED_SCALE_FORCE=1` runs anyway).
   Results, logs and failure screenshots are under the job's artifacts, `feed-scale/`. The
