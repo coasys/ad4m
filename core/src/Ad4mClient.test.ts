@@ -305,12 +305,12 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'runtime.setHostRates': true,
     'runtime.unytAgentKey': 'unyt-agent-key-123',
     'runtime.unytHotAgentPubkey': 'unyt-hot-pubkey-456',
-    'runtime.unytWalletBalance': '1000.50',
-    'runtime.unytWalletHistory': '[]',
+    'runtime.unytWalletBalance': { balance: '1000.50' },
+    'runtime.unytWalletHistory': [],
     'runtime.unytVersionInfo': { installed: null, bundled: '0.61.0', installError: 'install failed' },
     'runtime.setUnytMembraneProof': true,
-    'runtime.unytReinstallDna': { success: true, message: 'reinstalled' },
-    'runtime.unytSendHot': { success: true, message: 'sent' },
+    'runtime.unytReinstallDna': true,
+    'runtime.unytSendHot': 'uhCkkProposalHash',
 };
 
 // ===================== MOCK WEBSOCKET =====================
@@ -1679,12 +1679,12 @@ describe('Unyt Integration', () => {
 
     test('unytWalletBalance() returns balance', async () => {
         const balance = await ad4m.runtime.unytWalletBalance();
-        expect(balance).toBe('1000.50');
+        expect(balance).toEqual({ balance: '1000.50' });
     });
 
     test('unytWalletHistory() returns history', async () => {
         const history = await ad4m.runtime.unytWalletHistory();
-        expect(history).toBe('[]');
+        expect(history).toEqual([]);
     });
 
     test('unytVersionInfo() returns version info and the install error', async () => {
@@ -1702,12 +1702,13 @@ describe('Unyt Integration', () => {
 
     test('unytReinstallDna() reinstalls DNA', async () => {
         const result = await ad4m.runtime.unytReinstallDna();
-        expect(result.success).toBe(true);
+        expect(result).toBe(true);
+        expect(lastRpcCall!.type).toBe('runtime.unytReinstallDna');
     });
 
     test('unytSendHot() sends HOT tokens', async () => {
         const result = await ad4m.runtime.unytSendHot('recipient-123', '50');
-        expect(result.success).toBe(true);
+        expect(result).toBe('uhCkkProposalHash');
         expect(lastRpcCall!.params.recipient).toBe('recipient-123');
         expect(lastRpcCall!.params.amount).toBe('50');
     });
