@@ -411,7 +411,7 @@ the guard checked:
 | `runtime.setHostRates` | `Operator` |
 | `runtime.setLogFilter` | `Operator` |
 | `runtime.setStatus` | `Cap(runtime.my_status:UPDATE)` |
-| `runtime.setUnytMembraneProof` | `Operator` |
+| `runtime.setUnytMembraneProof` | `Operator`, local only, admin credential |
 | `runtime.tlsDomain` | `Open` |
 | `runtime.unytAgentKey` | `Operator` |
 | `runtime.unytHotAgentPubkey` | `Operator` |

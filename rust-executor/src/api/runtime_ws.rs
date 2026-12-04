@@ -739,8 +739,10 @@ async fn get_host_rates(_params: Value, _ctx: Arc<RequestContext>) -> Result<Val
 /// `runtime.unytVersionInfo` reports the outcome.
 async fn set_unyt_membrane_proof(
     params: Value,
-    _ctx: Arc<RequestContext>,
+    ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
+    // A second install path next to `runtime.unytJoin`: the same guard (A1).
+    require_admin_credential(&ctx)?;
     let body: SetUnytMembraneProofRequest = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
     if body.proof.is_empty() {
@@ -1118,6 +1120,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         "runtime.setUnytMembraneProof",
         set_unyt_membrane_proof,
     )
+    .local_only()
     .guard(Guard::Operator);
     map.method::<NoParams, UnytVersionInfo>("runtime.unytVersionInfo", unyt_version_info)
         .read()

@@ -1235,6 +1235,7 @@ fn the_local_only_methods_are_the_ones_that_stay_on_this_machine() {
             "identity.rekey",
             "runtime.quit",
             "runtime.restart",
+            "runtime.setUnytMembraneProof",
             "runtime.unytJoin",
             "runtime.unytReinstallDna",
             "runtime.unytSendHot",
