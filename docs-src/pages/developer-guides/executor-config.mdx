@@ -180,9 +180,11 @@ credential = base64(HMAC-SHA1(secret, username))
 The pair is valid for 24 hours. The relay checks the expiry when a connection to
 it first authenticates, so a call that is already relayed keeps running past it;
 a new allocation (a join, an ICE restart, a rebuilt connection) needs an
-unexpired pair. A session keeps the `sfuConfig` it was created with, so an app
-that holds one session for longer than that reads the config again and creates a
-new session. A member who is removed can use the relay until their pair expires.
+unexpired pair. A call through the SFU reads `sfu.getConfig` again before each
+new connection (a join or a rebuild); an ICE restart that cannot allocate ends
+in a rebuild, which reads it. A mesh session keeps the `sfuConfig` it was created with, so an
+app that holds one for longer than that reads the config again and creates a new
+session. A member who is removed can use the relay until their pair expires.
 The secret never leaves the executor towards a member. The executor's clock and
 the relay's must agree.
 
