@@ -14,24 +14,27 @@
 //! use of the master key accepts a log without it. One the store refused (a `since` ahead of its
 //! clock) is not sent again, so the corrected `since` is what the log gets. Where it can no
 //! longer land (refused, or another event took its seq), it is forgotten if the log already revokes all its
-//! keys, and else revoking the keys it does not yet revoke replaces it
-//! (`request::master_log_ending`). A broken vault does not stop a revocation: it is published
+//! keys, and else revoking the keys it does not yet revoke replaces it, with a `since` again
+//! when it had one; an `unlink` never does (`request::master_log_ending`). Of two flows of one
+//! vault that sign on the same log, one publishes and the other answers
+//! [`ClientError::SignedMeanwhile`](crate::ClientError::SignedMeanwhile). A broken vault does not stop a revocation: it is published
 //! also when the vault cannot keep it or raise the mark.
 //!
 //! Then the private record is written again: the revoked devices leave it, with any pending
-//! revocation of theirs, and the new version's record key is wrapped to the remaining devices
-//! only, so a revoked device cannot read it. The write reads the newest version with its
+//! revocation of theirs (an `unlink` takes the device out and leaves its pending revocation),
+//! and the new version's record key is wrapped to the remaining devices only, so a revoked device cannot read it. The write reads the newest version with its
 //! receipt, so a version a revoked key wrote still opens and is built on (the writer is checked
 //! at the seq the store accepted it), unless the revoke's `since` refuses that writer
 //! ([`record::write`]).
 
+use ad4m_hash_chain::Head;
 use ad4m_identity_core::build::revoke as revoke_event;
 use ad4m_identity_core::{KelChain, KeyId};
 use ad4m_ldk::identity::SignedHead;
 
 use crate::executor::{ExecutorRpc, ViaExecutor};
 use crate::record;
-use crate::request::{master_log_ending, publish_by_master, scid_of};
+use crate::request::{master_log_ending, publish_by_master, scid_of, Ending, MasterLog};
 use crate::vault::{MasterSigner, MasterUse, Vault};
 use crate::{fold, ClientError, Clock, Random};
 
@@ -55,7 +58,13 @@ pub async fn revoke<R: ExecutorRpc>(
     random: &dyn Random,
 ) -> Result<Revoked, ClientError> {
     let scid = scid_of(did)?;
-    let (_, chain) = master_log_ending(executor, vault, did, key_ids).await?;
+    let how = match since {
+        Some(_) => Ending::RevokeSince,
+        None => Ending::Revoke,
+    };
+    let MasterLog {
+        chain, replaces, ..
+    } = master_log_ending(executor, vault, did, key_ids, how).await?;
     check_keys(&chain, did, key_ids)?;
     let unlocked = vault.unlock(&scid, MasterUse::Revoke, clock.now())?;
     revoke_with(
@@ -66,6 +75,7 @@ pub async fn revoke<R: ExecutorRpc>(
         unlocked.signer(clock.now())?,
         key_ids,
         since,
+        replaces.as_ref(),
         random,
     )
     .await
@@ -96,10 +106,11 @@ pub(crate) async fn revoke_with<R: ExecutorRpc>(
     signer: &dyn MasterSigner,
     key_ids: &[KeyId],
     since: Option<u64>,
+    replaces: Option<&Head>,
     random: &dyn Random,
 ) -> Result<Revoked, ClientError> {
     let event = revoke_event(chain, signer, key_ids, since)?;
-    let head = publish_by_master(executor, vault, &event).await?;
+    let head = publish_by_master(executor, vault, &event, replaces).await?;
     let record = record::write(executor, vault, did, &[], random).await;
     Ok(Revoked { head, record })
 }

@@ -4,12 +4,21 @@
 // as the agent language suites build the store (bootstrap-languages/centralized-agent-language).
 import { ChildProcess, execSync, spawn } from "child_process";
 import { copyFileSync, existsSync, mkdirSync, rmSync } from "fs";
+import { createRequire } from "module";
 import path from "path";
 import readline from "readline";
 import { fileURLToPath } from "url";
 import { executorBinary, stopChildProcess } from "../utils/utils";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+/** The part of node:sqlite (Node 22.5+) used here: this package's @types/node predates it. */
+const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as {
+    DatabaseSync: new (file: string, options: { readOnly: boolean }) => {
+        prepare(sql: string): { get(...params: unknown[]): unknown };
+        close(): void;
+    };
+};
 export const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
 
 function targetDir(): string {
@@ -121,6 +130,17 @@ export class IdentityStore {
         for (const suffix of ["", "-wal", "-shm"]) {
             rmSync(this.dbPath + suffix, { force: true });
             if (existsSync(from + suffix)) copyFileSync(from + suffix, this.dbPath + suffix);
+        }
+    }
+
+    /** Whether the database holds the device inbox message `id`: a read of its own, as no
+     *  device but the receiving one may list an inbox. */
+    holdsInboxMessage(id: string): boolean {
+        const db = new DatabaseSync(this.dbPath, { readOnly: true });
+        try {
+            return db.prepare("SELECT 1 FROM inbox WHERE id = ?").get(id) !== undefined;
+        } finally {
+            db.close();
         }
     }
 

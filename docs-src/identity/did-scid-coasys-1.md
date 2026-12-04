@@ -857,7 +857,10 @@ elsewhere, take it: they refuse a lower version, a lower `n` of the same master,
 log's head no longer lets write under a receipt `seq` below the accepted one, and they raise the
 marks only when the record opens. The core functions store none: the client library keeps each
 identity's `Seen` in its vault and writes over no record that falls below the marks, a refused
-writer's included. It also raises them from its own write, to the version, the receipt `seq` and
+writer's included. A record write also refuses a log that does not hold what the app used the
+master key at or signed with it (below, "The holder's side"): such a log could seal the record
+key to a device revoked since. A receipt past the head of the log read makes the library read
+the log once more before it judges the writer. It also raises them from its own write, to the version, the receipt `seq` and
 the attestation `n`, so a receipt backdated under that `seq` is refused with no read in between.
 It does so only when the answer proves the write: it names the version written, and its receipt
 passes the reader's checks above for the envelope written (the answer to `identity.recordPut`
@@ -1011,7 +1014,11 @@ ends the read. A claim held for accept (below) does not end it.
   published for a use of the master key. It does not use the key on a log whose head is below
   the mark's seq, or whose event at that seq has another hash. Before it publishes an event the
   master key signed, it keeps that event, which counts the same way until a served log holds it
-  at its seq: an answer that is lost does not lower the mark. A served log that ends under the
+  at its seq: an answer that is lost does not lower the mark. The keep is a compare-and-set:
+  when another flow of the app already kept or marked another event at that seq or past it (the
+  kept event chosen for replacement excepted), the keep is refused and nothing is published.
+  Apps or devices with separate stores are not covered: there the store takes one event per
+  seq. A served log that ends under the
   kept event's seq gets it published again first, unless a publish of it was answered with a
   refusal of the event itself (400). The app records that with the kept event and does not send
   it again: the store takes later some of what it refused once (a `since` ahead of its clock),
@@ -1027,8 +1034,9 @@ ends the read. A claim held for accept (below) does not end it.
   `since` goes with it), and an `unlink` whose key is no longer valid at the served head. A
   key's `unlink` of itself does not make a kept `revoke` of it done: a `revoke` also ends what
   the key signed after `since`. Any other kept `revoke` or `unlink` may be replaced only by one
-  the master key signs on the served head that ends every key it has left to end (a key the log
-  already revokes is not named again); until then the key stays unused on that log. The mark
+  the master key signs on the served head that ends every key it has left to end, at least as far
+  (a key the log already revokes is not named again; an `unlink` does not replace a `revoke`, and
+  a `revoke` without `since` does not replace one with a `since`); until then the key stays unused on that log. The mark
   has no such exit. The app forgets a kept event only after the served log passed these checks
   and the mark was raised to its head, and it forgets only that event, named by its seq and
   hash: a publish answer that arrives late leaves a newer kept event. No signature by the
@@ -1058,8 +1066,9 @@ ends the read. A claim held for accept (below) does not end it.
   the `add`, the master key seals itself into a `master` body, signed by itself, to the `enc` key the log
   lists for the device key, and writes it to the device's joined inbox. Before the write the
   app keeps the push on a retry list of its own; it forgets it once the host takes it, or when
-  the host refuses it for good, or when the device key has left the log, and retries what is
-  left at each start and unlock. The holder marks the device `holdsMaster: "offered"`; the
+  the host refuses it for good, or when the device key has left the log. A failure of the app's
+  own store or an expired unlock keeps it on the list. The app retries what is left at each start
+  and unlock, and before each retried push it makes sure the record lists the device. The holder marks the device `holdsMaster: "offered"`; the
   device marks itself `true` once its vault keeps the key. An `"offered"` never replaces
   `true`: the holder writes it only on a version where the device's entry is not `true`, and
   checks again on every newer version it reads after a stale one, so a device that took the
@@ -1073,8 +1082,9 @@ ends the read. A claim held for accept (below) does not end it.
   and the holder refuses a `confirm-revoke` naming a key no longer valid at the head before
   it signs anything.
 - *Writes the record* by reading the newest version, applying its own changes (a device's
-  entry, a name, `holdsMaster`, a pending revocation) and dropping the entries of keys no
-  longer valid at the head, sealing the result as the next version to every reader of the
+  entry, a name, `holdsMaster`, a pending revocation), dropping the entries of keys no
+  longer valid at the head and the pending revocations of keys that are revoked (an `unlink`
+  leaves a pending revocation), sealing the result as the next version to every reader of the
   log, and writing it. When the host answers a stale version, or that the readers changed, it
   reads and merges again. The holder writes after each link and each revocation.
 - *Answers the request box* only on the person's yes, after checking that the device named
@@ -1082,4 +1092,5 @@ ends the read. A claim held for accept (below) does not end it.
   holds, covers `JCS({body, expires})`) and that it still holds (not past `expires`; a
   `confirm-revoke` names keys valid at the head): `send-master` as above, `confirm-revoke` with a
   `revoke` signed by the master key (one with `rotate` needs the 12 words). It then deletes the
-  request with a store request the master key signs.
+  request with a store request the master key signs; if the unlock expired by then, the request
+  stays in the box.

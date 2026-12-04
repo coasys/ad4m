@@ -36,8 +36,8 @@ use serde_json::json;
 use crate::executor::{ExecutorRpc, ViaExecutor};
 use crate::record::{self, Change};
 use crate::request::{
-    b58_random, body_bytes, check_used, master_at_head, master_log_of, master_request,
-    publish_by_master, scid_of, store_of, MasterPosition,
+    b58_random, body_bytes, check_used, master_at_head, master_log_ending, master_log_of,
+    master_request, publish_by_master, scid_of, store_of, Ending, MasterLog, MasterPosition,
 };
 use crate::secret::Secret;
 use crate::vault::{MasterUse, Unlocked, Vault};
@@ -223,8 +223,10 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
 
     /// Puts the ticket into the pre-join inbox of `device`.
     async fn put_ticket(&self, device: &DeviceString) -> Result<(), ClientError> {
-        let now = self.clock.now();
         let (_, chain) = master_log_of(self.executor, self.vault, &self.did).await?;
+        // Sampled after the read, which can take any time: an unlock that expired during it
+        // signs nothing.
+        let now = self.clock.now();
         let signer = self.unlocked.signer(now)?;
         let by = master_at_head(&chain, signer)?;
         let pre = pre_address(&device.sign, &device.r)?;
@@ -305,7 +307,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
     /// ([`ad4m_identity_core::link::may_keep_master`]) before the add; the push after the add
     /// checks the log itself. The record's device kind never decides it.
     pub fn may_keep(&self, claimed: &Claimed) -> bool {
-        self.offer.kind == OfferKind::Device && claimed.can_keep_master
+        self.offer.kind == OfferKind::Device && claimed.claim.can_keep_master
     }
 
     /// A list request signed by the current master key at `chain`'s head.
@@ -389,8 +391,10 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
     /// then, with `keep_master` (only where [`LinkFlow::may_keep`]), puts the master key into
     /// the device's inbox and marks the device `holdsMaster: "offered"`
     /// ([`super::master::mark_offered`]: never over `true`). The entry goes in before the key,
-    /// so a device that takes the key at once finds its entry and ends `true`; when the entry
-    /// write failed, the entry goes in after the push, whole, under the same rule.
+    /// so a device that takes the key at once finds its entry and ends `true`. When the entry
+    /// write failed, no key goes: the push is put on the retry list and answers an error, and
+    /// the entry write is tried once more, whole, with `holdsMaster: false` (never over `true`).
+    /// `claimed` is read through the claim the flow checked, never through its shown fields.
     ///
     /// The flow stays: after a failed publish it can confirm again while the claim is
     /// `claimed`. The push and the record write run only after the publish succeeded, so a
@@ -402,7 +406,8 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
     /// the flow's one unlock (a push past [`MasterUse::Link`]'s ttl is refused as expired).
     /// Once a confirm ran those steps, or when the log's add is another key's or another
     /// offer's, a repeat goes to the store, which refuses it before anything is pushed or
-    /// written.
+    /// written. Of two calls that overlap, one runs those steps and the other answers
+    /// [`ClientError::Step`].
     pub async fn confirm(
         &self,
         claimed: &Claimed,
@@ -410,10 +415,14 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
         keep_master: bool,
     ) -> Result<Linked, ClientError> {
         if keep_master && !self.may_keep(claimed) {
-            return Err(ClientError::NotAKeeper(claimed.device_key.clone()));
+            return Err(ClientError::NotAKeeper(claimed.claim.device_key.clone()));
         }
         // This log is read under the flow's unlock: checked before the master key signs.
-        let (events, chain) = master_log_of(self.executor, self.vault, &self.did).await?;
+        let MasterLog {
+            events,
+            chain,
+            replaces,
+        } = master_log_ending(self.executor, self.vault, &self.did, &[], Ending::Unlink).await?;
         // The store took this claim's add before, but its answer (or the read after it) was
         // lost, so this flow never ran the steps after it: they run now, with no publish. Any
         // other add (another key, another offer) leaves the publish to the store's refusal.
@@ -422,7 +431,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
                 matches!(&e.op, Op::Add { add, offer, co_sig }
                     if *offer == self.offer.offer_id
                         && *co_sig == claimed.claim.co_sig
-                        && add.iter().any(|k| k.sign == claimed.device_key))
+                        && add.iter().any(|k| k.sign == claimed.claim.device_key))
             });
         let (head, events, chain) = if landed {
             let log = self.executor.log(&self.did, 0, false).await?;
@@ -433,23 +442,26 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
         } else {
             let signer = self.unlocked.signer(self.clock.now())?;
             let event = add_claimed(&chain, signer, &self.offer, &claimed.claim)?;
-            let head = publish_by_master(self.executor, self.vault, &event).await?;
+            let head =
+                publish_by_master(self.executor, self.vault, &event, replaces.as_ref()).await?;
             let (events, chain) = master_log_of(self.executor, self.vault, &self.did).await?;
             (head, events, chain)
         };
         let key_id = chain
             .state()
-            .key_id_of(&claimed.device_key)
+            .key_id_of(&claimed.claim.device_key)
             .cloned()
             .ok_or_else(|| ClientError::Protocol("the log does not list the new key".into()))?;
-        let signer = if keep_master {
-            Some(self.unlocked.signer(self.clock.now())?)
-        } else {
-            None
-        };
+        // The add stands, so an unlock that expired since is the push's answer in `Linked`
+        // (`master::push` asks for the signer before it seals): the entry is still written.
         // From here on the steps after the add run (the push is on the retry list before its
-        // put): a later confirm goes to the store again, which refuses the spent offer.
-        self.followed_up.set(true);
+        // put): a later confirm goes to the store again, which refuses the spent offer, and one
+        // that overlaps this one stops here.
+        if self.followed_up.replace(true) {
+            return Err(ClientError::Step(
+                "another confirm of this offer is running the steps after the add",
+            ));
+        }
         // The entry goes in before the master key goes: a device that takes the key at once
         // finds its entry to mark `holdsMaster: true`.
         let listed = record::write(
@@ -469,29 +481,34 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
         // The key goes only once the entry is in: a device that takes it at once marks an entry
         // that exists. A failed entry write leaves the push on the retry list (`retry_pushes`)
         // instead of sending a key no record lists.
-        let master = match (&listed, signer) {
-            (Ok(_), Some(signer)) => Some(
+        let master = match (&listed, keep_master) {
+            (Ok(_), true) => Some(
                 super::master::push(
                     self.executor,
                     self.vault,
                     &events,
                     &chain,
                     &self.did,
-                    signer,
+                    &self.unlocked,
                     &key_id,
                     self.clock,
                     self.random,
                 )
                 .await,
             ),
-            (Err(_), Some(_)) => {
-                self.vault.keep_push(&crate::vault::PendingPush {
+            (Err(_), true) => {
+                // The `add` stands: a vault that cannot keep the push is the push's answer, and
+                // the entry write below still runs.
+                let kept = self.vault.keep_push(&crate::vault::PendingPush {
                     scid: chain.id().to_string(),
                     key_id: key_id.clone(),
-                })?;
-                Some(Err(ClientError::Step(ENTRY_NOT_WRITTEN)))
+                });
+                Some(Err(match kept {
+                    Ok(()) => ClientError::Step(ENTRY_NOT_WRITTEN),
+                    Err(e) => e.into(),
+                }))
             }
-            (_, None) => None,
+            (_, false) => None,
         };
         let pushed = matches!(master, Some(Ok(_)));
         let record = match listed {
@@ -506,14 +523,9 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
                 .await
             }
             Ok(version) => Ok(version),
-            // The entry is not in yet: it goes in now, whole, as `"offered"` once the key went,
-            // never over an entry that says `true` (the device took the key in between).
+            // The entry is not in yet, so no key went: it goes in now, whole, never over an
+            // entry that says `true` (another writer's, or an earlier take).
             Err(_) => {
-                let holds_master = if pushed {
-                    HoldsMaster::Offered
-                } else {
-                    HoldsMaster::No
-                };
                 let not_held = |record: Option<&PrivateRecord>, _: &KelChain| match record
                     .and_then(|r| r.devices.get(&key_id))
                 {
@@ -529,7 +541,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
                     &[Change::Device {
                         key_id: key_id.clone(),
                         entry: DeviceEntry {
-                            holds_master,
+                            holds_master: HoldsMaster::No,
                             ..device
                         },
                     }],

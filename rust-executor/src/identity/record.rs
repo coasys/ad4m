@@ -1,8 +1,9 @@
 //! The private details record and the request box, through the agent language (spec section
-//! 17). The executor never decrypts a record: an app does. An app on this machine whose device
-//! is this executor (the desktop's custody service) has no `enc` key of its own, so the operator
-//! may have the executor unwrap the record key of its entry (`identity.unwrapRecordKey`), in
-//! the wallet, and decrypts the record with it. A read, a
+//! 17). The executor never decrypts a record: an app does. The log lists as this device's `enc`
+//! key either the wallet's or one an app on this machine holds (the desktop's custody service,
+//! when it claimed with `canKeepMaster`). For an entry sealed to the wallet's key the operator
+//! may have the executor unwrap the record key (`identity.unwrapRecordKey`), and the app
+//! decrypts the record with it; an app unwraps an entry sealed to its own key itself. A read, a
 //! record write and a deletion pass the request the caller signed with the identity's master
 //! key (the custody service, a restoring app), or, when the caller gives none, sign one with
 //! this agent's device key at its [`DevicePosition`]. A post is the device key's only: the

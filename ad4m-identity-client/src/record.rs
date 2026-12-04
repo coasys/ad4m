@@ -13,7 +13,9 @@
 //! log read again when the receipt's seq is past the one sealed to. Any other answer is
 //! [`ClientError::WriteReceipt`] (the store may hold the write). When another
 //! writer got there first (the store answers a stale version) or the log's readers changed
-//! under the write, it reads and merges again.
+//! under the write, it reads and merges again. A write whose log does not hold what the vault
+//! says the master key was used at or signed is refused before anything is sealed
+//! ([`ClientError::ServedLog`], [`ClientError::ForkedLog`]; `request::check_used`).
 //!
 //! **A distrusted writer.** The newest version no longer opens when a revoke of its writer
 //! names a `since` at or before the store's receipt time (K17,
@@ -48,7 +50,7 @@ use ad4m_identity_core::record::{
 use ad4m_identity_core::{KelChain, KeyId, Multikey};
 
 use crate::executor::{ExecutorRpc, RecordStored, RpcError, ViaExecutor};
-use crate::request::{chain_of, store_of};
+use crate::request::{chain_of, check_used, store_of};
 use crate::vault::Vault;
 use crate::{ClientError, Random, RandomRng};
 
@@ -146,9 +148,12 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
     record
         .devices
         .retain(|id, _| state.keys.contains_key(id) && state.key_valid_at(id, head));
-    record
-        .pending_revocations
-        .retain(|p| state.key_valid_at(&p.key_id, head));
+    // Not `key_valid_at`: a key that unlinked itself is not revoked, and still needs the revoke.
+    record.pending_revocations.retain(|p| {
+        state
+            .record(&p.key_id)
+            .is_some_and(|key| key.revoked.is_none())
+    });
 }
 
 /// The record of `did`, the executor's identity, opened through the executor's entry; `None`
@@ -159,15 +164,17 @@ pub async fn read<R: ExecutorRpc>(
     vault: &dyn Vault,
     did: &str,
 ) -> Result<Option<Opened>, ClientError> {
-    let chain = chain_of(executor, did).await?;
-    match read_at(executor, vault, did, &chain).await? {
+    let mut chain = chain_of(executor, did).await?;
+    match read_at(executor, vault, did, &mut chain).await? {
         Newest::Missing => Ok(None),
         Newest::Opened { opened, .. } => Ok(Some(opened)),
         Newest::Distrusted { writer, .. } => Err(RecordError::Distrusted(writer).into()),
     }
 }
 
-/// [`read`] against the log `chain` of `did`, with the executor's device key id: the store's
+/// [`read`] against the log `chain` of `did`, with the executor's device key id. A receipt that
+/// names a seq past `chain`'s head reads the log once more into `chain`: the record may be newer
+/// than the log the caller read. The store's
 /// receipt for the stored record is checked against the store key the client trusts for
 /// signed heads (the one whose head the executor accepted, [`store_of`]), so the envelope's
 /// writer is checked at the seq the store accepted it. A record older than the identity's marks
@@ -176,7 +183,7 @@ async fn read_at<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
     did: &str,
-    chain: &KelChain,
+    chain: &mut KelChain,
 ) -> Result<Newest, ClientError> {
     let status = executor.status().await?;
     if status.did.as_deref() != Some(did) {
@@ -200,6 +207,10 @@ async fn read_at<R: ExecutorRpc>(
         }
         return Ok(Newest::Missing);
     };
+    if stored.receipt.seq > chain.head().seq {
+        *chain = chain_of(executor, did).await?;
+    }
+    let chain = &*chain;
     let sealed = &stored.record;
     let stores = trusted_stores(store_of(executor, did).await?);
     // Checked before this device's wrap is touched: what a distrusted writer sealed there need
@@ -312,9 +323,13 @@ async fn write_from<R: ExecutorRpc>(
     random: &dyn Random,
 ) -> Result<u64, ClientError> {
     for _ in 0..MAX_WRITES {
-        let chain = chain_of(executor, did).await?;
+        let mut chain = chain_of(executor, did).await?;
         // The record the next version builds on (`None` before the first write).
-        let (version, base, recovery, key_id) = match read_at(executor, vault, did, &chain).await? {
+        let newest = read_at(executor, vault, did, &mut chain).await?;
+        // Before anything is sealed: an older log, where a since-revoked device still stands,
+        // would seal the new record key to it.
+        check_used(vault, chain.id(), &chain, None)?;
+        let (version, base, recovery, key_id) = match newest {
             Newest::Opened { opened, key_id } => (
                 opened.version + 1,
                 Some(opened.record),

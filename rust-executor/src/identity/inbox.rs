@@ -749,7 +749,7 @@ impl IdentityService {
             // The ticket was signed after the log copy at hand ends: it waits like one whose
             // log cannot be read.
             Err(e @ InboxError::Behind(_)) => {
-                log::info!(
+                log::debug!(
                     "identity: pre-join message {} waits for a newer log of {} ({e})",
                     message.id,
                     did_of(&scid)

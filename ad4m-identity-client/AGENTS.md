@@ -51,10 +51,12 @@ master key for the person.
   another surface is unknown until a log shows it.
 - **A master-signed event is kept before its publish** (`request::publish_by_master`,
   `Vault::keep_publish`): the executor may take it and drop the answer, so it counts as used
-  until a served log holds it at its seq. The vault keeps one such event per identity, and a
-  new keep overwrites it: a flow keeps an event only after its log check dealt with the kept
-  one, and two flows on one vault that sign at once sign at the same seq, so the log takes at
-  most one of them. A served log that ends under that seq gets it
+  until a served log holds it at its seq. The vault keeps one such event per identity, and
+  `keep_publish` is a compare-and-set: it answers `false` when another flow of the vault already
+  kept or marked another event at that seq or past it (the kept event the log check chose to
+  replace excepted), and that flow publishes nothing (`ClientError::SignedMeanwhile`). Flows on
+  separate vaults are not covered: there the store takes one event per seq. A served log that
+  ends under that seq gets it
   published again first, which is the way on after a publish that really failed.
 - **A refused event is never sent again** (`request::publish_marking_refusal`,
   `Vault::mark_publish_refused`). A publish answered 400 refuses the event itself, and the store
@@ -71,8 +73,10 @@ master key for the person.
   whose every key the served log already revokes (the log takes one `revoke` per key; the kept
   `since` goes with it), an `unlink` whose key is no longer valid at the served head. A
   self-`unlink` does not stand in for a `revoke`. Any other kept `revoke` or `unlink` gives way
-  only to a new one on the served head that ends every key it has left to end (a refused `since`
-  can be signed again; a key another holder revoked meanwhile is not named again); until then
+  only to a new one on the served head that ends every key it has left to end, at least as far
+  (`request::Ending`: an `unlink` never replaces a `revoke`, nor a `revoke` without a `since`
+  one with a `since`; a refused `since` is signed again with a `since`; a key another holder
+  revoked meanwhile is not named again); until then
   every other use of the key stays refused (`ForkedLog` on a log with the other event). The
   mark never gives way.
 - **A kept event is forgotten last** (`master_log_ending`, also one with nothing left to do or
@@ -120,9 +124,15 @@ master key for the person.
   nothing): built on an empty record that lists this device alone (`generic_entry`),
   with the recovery key that counts, since the store keeps only the newest version and the
   client keeps no content. The other entries and pending revocations are lost.
+- **A record write checks its log** (`record::write`, `check_used`) before it seals: a log
+  below the vault's mark or kept event, or on another branch, would seal the record key to a
+  device that has since been revoked. Pending revocations leave the record only once their key
+  is revoked (an `unlink` keeps them).
 - **Custody before the push.** A push is on the vault's retry list before the inbox write and
   forgotten once the store takes it, or refuses it for good (any 4xx but 429), or its device
-  key leaves the log; it stays while the served log is refused (below the mark, or another branch); `retry_pushes` runs at each start and unlock.
+  key leaves the log; it stays while the served log is refused (below the mark, or another branch), the vault fails
+  or the unlock expired. The caller must call `retry_pushes` at each start and unlock: nothing
+  in this crate does. It sends a key only after the record lists the device.
 - **At least once.** A push whose answer was lost is put again, and a request whose delete
   failed stays in the box and may be answered again: `take_master` and `answer` act
   idempotently (the same key kept again, each message acknowledged; a `confirm-revoke` of a

@@ -68,6 +68,45 @@ function serverLinkLanguageHash(): string {
     return hash;
 }
 
+/** One raw RPC on a fresh socket, with `token` when given: the SDK has no call for a method
+ *  the executor does not have. Rejects when the socket closes before the reply, or when none
+ *  comes within `timeoutMs`; resolves with the reply frame (result or error). */
+function rawCall(
+    port: number,
+    type: string,
+    params: unknown,
+    { headers = {}, token, timeoutMs = 10_000 }: { headers?: Record<string, string>; token?: string; timeoutMs?: number } = {},
+): Promise<any> {
+    return new Promise<any>((resolve, reject) => {
+        const query = token === undefined ? "" : `?token=${encodeURIComponent(token)}`;
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/api/v1/ws${query}`, { headers });
+        let replied = false;
+        const timer = setTimeout(() => {
+            ws.terminate();
+            reject(new Error(`no reply to ${type} within ${timeoutMs} ms`));
+        }, timeoutMs);
+        ws.on("open", () => ws.send(JSON.stringify({ id: "raw", type, params })));
+        ws.on("message", (data) => {
+            const reply = JSON.parse(String(data));
+            if (reply.id === "raw") {
+                replied = true;
+                clearTimeout(timer);
+                ws.close();
+                resolve(reply);
+            }
+        });
+        ws.on("close", (code, reason) => {
+            if (replied) return;
+            clearTimeout(timer);
+            reject(new Error(`socket closed before the reply to ${type}: ${code} ${String(reason)}`));
+        });
+        ws.on("error", (e) => {
+            clearTimeout(timer);
+            reject(e);
+        });
+    });
+}
+
 interface Node {
     name: string;
     dataPath: string;
@@ -330,38 +369,6 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         return { proof, app, session, client: new Ad4mClient(baseUrl(target.ports[0]), session.token) };
     }
 
-    /** One raw RPC on a fresh socket. Rejects when the socket closes before the reply, or when
-     *  none comes within `timeoutMs`; resolves with the reply frame (result or error). */
-    function rawCall(port: number, type: string, params: unknown, headers: Record<string, string> = {}, timeoutMs = 10_000): Promise<any> {
-        return new Promise<any>((resolve, reject) => {
-            const ws = new WebSocket(`ws://127.0.0.1:${port}/api/v1/ws`, { headers });
-            let replied = false;
-            const timer = setTimeout(() => {
-                ws.terminate();
-                reject(new Error(`no reply to ${type} within ${timeoutMs} ms`));
-            }, timeoutMs);
-            ws.on("open", () => ws.send(JSON.stringify({ id: "raw", type, params })));
-            ws.on("message", (data) => {
-                const reply = JSON.parse(String(data));
-                if (reply.id === "raw") {
-                    replied = true;
-                    clearTimeout(timer);
-                    ws.close();
-                    resolve(reply);
-                }
-            });
-            ws.on("close", (code, reason) => {
-                if (replied) return;
-                clearTimeout(timer);
-                reject(new Error(`socket closed before the reply to ${type}: ${code} ${String(reason)}`));
-            });
-            ws.on("error", (e) => {
-                clearTimeout(timer);
-                reject(e);
-            });
-        });
-    }
-
     /** Resolves with the reason once the SDK client learns its token stopped working (a 401, or
      *  a socket closed with 1008); rejects after `timeoutMs`. Register it before the action. */
     function authFailed(client: Ad4mClient, timeoutMs = 15_000): Promise<string> {
@@ -421,7 +428,7 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
     // only its own loopback origins are accepted.
     it("refuses a key statement signed for another origin, whatever Host the connection sends", async () => {
         const port = a.ports[0];
-        const call = (host: string, type: string, params: unknown) => rawCall(port, type, params, { Host: host });
+        const call = (host: string, type: string, params: unknown) => rawCall(port, type, params, { headers: { Host: host } });
         const signed = async (audience: string) => {
             const challenge = await a.client.agent.sessionChallenge();
             return b.client.agent.signSessionStatement({
@@ -912,23 +919,6 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
         throw new Error("the call was not refused");
     }
 
-    /** One raw RPC `type` to the executor at `port` with `token`: its whole reply. The SDK has no
-     *  call for a method the executor does not have. */
-    function rawCall(port: number, token: string, type: string, params: unknown = {}): Promise<any> {
-        return new Promise<any>((resolve, reject) => {
-            const ws = new WebSocket(`ws://127.0.0.1:${port}/api/v1/ws?token=${encodeURIComponent(token)}`);
-            ws.on("open", () => ws.send(JSON.stringify({ id: "raw", type, params })));
-            ws.on("message", (data) => {
-                const reply = JSON.parse(String(data));
-                if (reply.id === "raw") {
-                    ws.close();
-                    resolve(reply);
-                }
-            });
-            ws.on("error", reject);
-        });
-    }
-
     before(async () => {
         if (!fs.existsSync(TEST_DIR)) throw Error("run prepare-test-local before the identity suite");
         writeIdentitySeed();
@@ -1058,7 +1048,7 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
 
         // The executor has no call that hands out a master key, to any credential.
         for (const token of [CREDENTIAL, CUSTODY]) {
-            const reply = await rawCall(desk.ports[0], token, "identity.takeMaster");
+            const reply = await rawCall(desk.ports[0], "identity.takeMaster", {}, { token });
             expect(JSON.stringify(reply.error)).to.contain("Unknown type: identity.takeMaster");
         }
 
@@ -1125,8 +1115,11 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
         // calls it a server; a key the log does not list is refused.
         await holder.send({ cmd: "recordDevice", did, keyId: "d1", name: "Home", kind: "server" });
         expect(await refused(holder.send({ cmd: "sendMaster", did, keyId: "d9" }))).to.contain("may not keep");
-        await holder.send({ cmd: "sendMaster", did, keyId: "d1" });
+        const sent = await holder.send({ cmd: "sendMaster", did, keyId: "d1" });
+        expect(store.holdsInboxMessage(sent.id)).to.equal(true);
         expect(await home.client.identity.inbox()).to.deep.equal([]);
+        // Deleted at the store, not only left out of the listing.
+        expect(store.holdsInboxMessage(sent.id)).to.equal(false);
         expect(await refused(home.client.identity.inboxSealed())).to.contain("no-custody-channel");
         // A claim saying it keeps the master key is refused there too, with or without a key.
         expect(await refused(home.client.identity.claimOffer("coasys:offer:1:x", undefined, true)))

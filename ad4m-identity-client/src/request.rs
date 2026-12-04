@@ -108,11 +108,14 @@ pub(crate) fn check_used(
     chain: &KelChain,
     replaces: Option<&Head>,
 ) -> Result<(), ClientError> {
-    let kept = match vault.pending_publish(scid)? {
-        Some(event) => Some(place_of(&event)?).filter(|place| Some(place) != replaces),
-        None => None,
+    // Each is read on its own: what one read fails to answer does not hide what the other does.
+    let kept = vault.pending_publish(scid);
+    let used = vault.head_used(scid);
+    let kept_place = match &kept {
+        Ok(Some(event)) => Some(place_of(event)?).filter(|place| Some(place) != replaces),
+        _ => None,
     };
-    let named = [vault.head_used(scid)?, kept];
+    let named = [used.as_ref().ok().cloned().flatten(), kept_place];
     let served = chain.head().seq;
     if let Some(used) = named.iter().flatten().map(|n| n.seq).max() {
         if served < used {
@@ -122,6 +125,8 @@ pub(crate) fn check_used(
     if let Some(other) = named.iter().flatten().find(|n| !shows(chain, n)) {
         return Err(ClientError::ForkedLog { seq: other.seq });
     }
+    kept?;
+    used?;
     Ok(())
 }
 
@@ -133,10 +138,42 @@ pub(crate) async fn master_log_of<R: ExecutorRpc>(
     vault: &dyn Vault,
     did: &str,
 ) -> Result<(Vec<Event>, KelChain), ClientError> {
-    master_log_ending(executor, vault, did, &[]).await
+    let log = master_log_ending(executor, vault, did, &[], Ending::Unlink).await?;
+    Ok((log.events, log.chain))
 }
 
-/// [`master_log_of`] for a flow about to end the keys `ends` with a `revoke` or `unlink`.
+/// How far an event ends the trust in a key, the least first. An event replaces a kept one that
+/// cannot land only when it ends at least as far: an `unlink` leaves what the key signed before
+/// it valid, and a `revoke` without a `since` what it signed up to the `revoke`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Ending {
+    Unlink,
+    Revoke,
+    RevokeSince,
+}
+
+impl Ending {
+    /// How far the event `op` ends. One that ends no key is the least.
+    fn of(op: &Op) -> Self {
+        match op {
+            Op::Revoke { since: Some(_), .. } => Ending::RevokeSince,
+            Op::Revoke { .. } => Ending::Revoke,
+            _ => Ending::Unlink,
+        }
+    }
+}
+
+/// A log read for a use of the master key ([`master_log_ending`]).
+pub(crate) struct MasterLog {
+    pub events: Vec<Event>,
+    pub chain: KelChain,
+    /// The place of the kept event that cannot land and that the flow may replace: what it hands
+    /// to [`publish_by_master`].
+    pub replaces: Option<Head>,
+}
+
+/// [`master_log_of`] for a flow about to end the keys `ends`, as far as `how`, with a `revoke`
+/// or `unlink` (`ends` empty: the flow ends no key).
 ///
 /// With `ends` non-empty the vault is best effort ([`unless_narrowing`]): the log is answered
 /// also when the vault cannot be read, raise the mark or forget a kept event. A log that does
@@ -151,15 +188,17 @@ pub(crate) async fn master_log_of<R: ExecutorRpc>(
 /// is done, and a kept `add` ends no key, so a log without it holds no key that a log with it
 /// revoked. A kept event is forgotten only after the log passed [`check_used`] and the mark was
 /// raised to its head, also where the log shows the event. Any other is left to be replaced
-/// when `ends` holds every key it has left to end (only that event: one another flow kept
-/// meanwhile still counts), so the person can sign it again on the served head (also a `since` the store refused, one before
-/// the key's `add`). The mark gives way to neither.
+/// when `ends` holds every key it has left to end and `how` reaches at least as far
+/// ([`Ending`]; only that event: one another flow kept meanwhile still counts), so the person
+/// can sign it again on the served head (also a `since` the store refused, one before the key's
+/// `add`). The mark gives way to neither.
 pub(crate) async fn master_log_ending<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
     did: &str,
     ends: &[KeyId],
-) -> Result<(Vec<Event>, KelChain), ClientError> {
+    how: Ending,
+) -> Result<MasterLog, ClientError> {
     let (mut events, mut chain) = log_of(executor, did).await?;
     let narrows = !ends.is_empty();
     let mut replaces = None;
@@ -181,7 +220,8 @@ pub(crate) async fn master_log_ending<R: ExecutorRpc>(
             .is_some_and(|hash| *hash != place.hash);
         if refused || taken {
             if let Some(left) = still_to_end(&kept, &chain) {
-                if left.iter().all(|id| ends.contains(id)) {
+                let covers = how >= Ending::of(&kept.op) && left.iter().all(|id| ends.contains(id));
+                if left.is_empty() || covers {
                     replaces = Some(place.clone());
                 }
                 done = left.is_empty().then_some(place);
@@ -206,7 +246,11 @@ pub(crate) async fn master_log_ending<R: ExecutorRpc>(
             }
         }
     }
-    Ok((events, chain))
+    Ok(MasterLog {
+        events,
+        chain,
+        replaces,
+    })
 }
 
 /// Sends `event`, kept at `place`, to the executor. A 400 refuses the event itself, so the vault
@@ -228,17 +272,25 @@ async fn publish_marking_refusal<R: ExecutorRpc>(
 }
 
 /// Publishes `event`, which the master key signed: kept in the vault first
-/// ([`Vault::keep_publish`]), so the mark stands whatever the executor answers. Once the
+/// ([`Vault::keep_publish`], with `replaces` from the flow's [`MasterLog`]), so the mark stands
+/// whatever the executor answers. When another flow signed first, nothing is published
+/// ([`ClientError::SignedMeanwhile`]). Once the
 /// executor takes it, the head mark holds it instead. A `revoke` or `unlink` is published also
 /// when the vault cannot keep it ([`unless_narrowing`]); an `add` is not.
 pub(crate) async fn publish_by_master<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
     event: &Event,
+    replaces: Option<&Head>,
 ) -> Result<SignedHead, ClientError> {
     let place = place_of(event)?;
     let narrows = matches!(event.op, Op::Revoke { .. } | Op::Unlink { .. });
-    unless_narrowing(vault.keep_publish(event), narrows)?;
+    match vault.keep_publish(event, replaces) {
+        Ok(true) => {}
+        Ok(false) => return Err(ClientError::SignedMeanwhile { seq: event.seq }),
+        Err(_) if narrows => {}
+        Err(e) => return Err(e.into()),
+    }
     let head = publish_marking_refusal(executor, vault, event, &place).await?;
     // The event is published: a vault that fails now keeps it, which holds the mark as well.
     if vault.mark_head_used(&event.scid, &place).is_ok() {

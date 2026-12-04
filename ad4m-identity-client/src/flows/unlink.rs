@@ -7,7 +7,8 @@
 //!   key still signs a link with an old anchor, which only a `revoke` ends.
 //! - [`unlink_key`]: the master key unlinks another key (opens the vault once). Then the
 //!   private record is written again, as after a `revoke`: the unlinked device leaves it, and
-//!   the new version's record key is wrapped only to the devices that remain.
+//!   the new version's record key is wrapped only to the devices that remain. An `unlink` never
+//!   stands in for a `revoke` the master signed and no log showed yet (`request::Ending`).
 
 use ad4m_identity_core::build::{unlink as unlink_event, unlink_self as unlink_self_event, Signer};
 use ad4m_identity_core::KeyId;
@@ -15,7 +16,7 @@ use ad4m_ldk::identity::SignedHead;
 
 use crate::executor::{ExecutorRpc, ViaExecutor};
 use crate::record;
-use crate::request::{chain_of, master_log_ending, publish_by_master, scid_of};
+use crate::request::{chain_of, master_log_ending, publish_by_master, scid_of, Ending, MasterLog};
 use crate::vault::{MasterUse, Vault};
 use crate::{ClientError, Clock, Random};
 
@@ -66,7 +67,9 @@ pub async fn unlink_key<R: ExecutorRpc>(
 ) -> Result<Unlinked, ClientError> {
     let scid = scid_of(did)?;
     let ends = std::slice::from_ref(key_id);
-    let (_, chain) = master_log_ending(executor, vault, did, ends).await?;
+    let MasterLog {
+        chain, replaces, ..
+    } = master_log_ending(executor, vault, did, ends, Ending::Unlink).await?;
     if !chain.state().keys.contains_key(key_id) {
         return Err(ClientError::Protocol(format!(
             "{key_id} is no device key of {did}"
@@ -74,7 +77,7 @@ pub async fn unlink_key<R: ExecutorRpc>(
     }
     let unlocked = vault.unlock(&scid, MasterUse::Unlink, clock.now())?;
     let event = unlink_event(&chain, unlocked.signer(clock.now())?, key_id)?;
-    let head = publish_by_master(executor, vault, &event).await?;
+    let head = publish_by_master(executor, vault, &event, replaces.as_ref()).await?;
     let record = record::write(executor, vault, did, &[], random).await;
     Ok(Unlinked { head, record })
 }

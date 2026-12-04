@@ -168,19 +168,20 @@ pub trait Vault: Send + Sync {
     /// Notes `head`, an event of `scid`'s key log (its seq and hash), as served or published for
     /// a use of the master key. The mark only rises: a head at or below its seq leaves it.
     fn mark_head_used(&self, scid: &str, head: &Head) -> Result<(), VaultError>;
-    /// Keeps `event`, which the master key signed, before it is published. The vault holds one
-    /// slot per identity, and this call overwrites it. A flow signs only after its log check has
-    /// dealt with the kept event (published it, forgotten it, or chosen to replace it), so one
-    /// flow never overwrites an event that still needs a publish. Two flows that share a vault
-    /// and sign at the same time can overwrite each other's event; both sign at the same seq, so
-    /// the log takes at most one of them, and the mark only rises. A publish can land while its answer is an error or lost, so until a
-    /// served log holds the event at its seq the master key is not used on that log, and a log
-    /// that ends under that seq gets it published again, unless it is marked refused
-    /// (`crate::request`). It holds public data
+    /// Keeps `event`, which the master key signed, before it is published; the vault holds one
+    /// slot per identity. A compare-and-set in one step: it keeps nothing and answers `false`
+    /// when another flow signed first, so that of two flows of one vault that signed on the same
+    /// log only one publishes. Another flow signed first when the mark ([`Vault::head_used`])
+    /// is at `event.seq` or past it with another event, or when the slot holds another event at
+    /// `event.seq` or past it that is not at `replaces` (the kept event this flow's log check
+    /// chose to replace). The event already kept or marked is taken again. A publish can land
+    /// while its answer is an error or lost, so until a served log holds the event at its seq
+    /// the master key is not used on that log, and a log that ends under that seq gets it
+    /// published again, unless it is marked refused (`crate::request`). It holds public data
     /// only, no secret. An error here, or from the mark's calls, stops every flow that hands out
     /// trust; a `revoke` or `unlink` goes on without it. The event kept is not marked refused
     /// ([`Vault::mark_publish_refused`]), also when it is the one the slot held.
-    fn keep_publish(&self, event: &Event) -> Result<(), VaultError>;
+    fn keep_publish(&self, event: &Event, replaces: Option<&Head>) -> Result<bool, VaultError>;
     /// The event of `scid` kept and not yet seen in a served log.
     fn pending_publish(&self, scid: &str) -> Result<Option<Event>, VaultError>;
     /// A served log holds the event of `scid` at `done` (its seq and event hash), or that event
@@ -390,10 +391,23 @@ mod memory {
             Ok(())
         }
 
-        fn keep_publish(&self, event: &Event) -> Result<(), VaultError> {
+        fn keep_publish(&self, event: &Event, replaces: Option<&Head>) -> Result<bool, VaultError> {
+            // Both locks for the whole check and write: the one step the trait asks for.
             let mut publishes = self.publishes.lock().map_err(poisoned)?;
+            let marks = self.head_used.lock().map_err(poisoned)?;
+            let marked = marks
+                .get(&event.scid)
+                .is_some_and(|mark| mark.seq >= event.seq && !is_at(event, mark));
+            let kept = publishes.get(&event.scid).is_some_and(|(kept, _)| {
+                kept.seq >= event.seq
+                    && kept != event
+                    && !replaces.is_some_and(|place| is_at(kept, place))
+            });
+            if marked || kept {
+                return Ok(false);
+            }
             publishes.insert(event.scid.clone(), (event.clone(), false));
-            Ok(())
+            Ok(true)
         }
 
         fn pending_publish(&self, scid: &str) -> Result<Option<Event>, VaultError> {
@@ -496,7 +510,7 @@ mod memory {
             vault.mark_record_seen("Qm", &marks(3, 1, 2)).unwrap();
             vault.mark_record_seen("Qm", &marks(2, 4, 1)).unwrap();
             assert_eq!(vault.record_seen("Qm").unwrap(), marks(3, 4, 2));
-            // A write notes no seq and may carry no attestation: neither mark falls.
+            // A version-only update notes no seq and no attestation: neither mark falls.
             vault
                 .mark_record_seen(
                     "Qm",
