@@ -30,8 +30,17 @@ Top-up:
 Network and settlement:
 
 - **MainNet is the default.** With nothing stored, the alliance DNA v1.0.1 joins MainNet (`JoiningConfig::mainnet()`, the values `GET https://1-0-0-joining.unyt.co/v1/info` publishes). The DNA file is pinned to a sha256 in `build.rs`.
-- **The joining data is persisted config.** Network seed, progenitor and joining-server keys, and the bootstrap, relay and auth URLs come from a joining-service response (`roles.alliance.dna_modifiers` + `network_config`). `set_joining_response` stores them in the `unyt_joining_config` setting. The hApp manifest, the space override and hc-auth `/now` read that config; no network constants remain in code.
-- **Settlement is HF-only.** The unit index comes from `get_global_units_details` for symbol `HF`, cached per network seed (`unyt_hf_unit_index:{seed}`). Proposals write it and settlement reads only it. There is no `HOT` key and no first-value fallback; a missing HF symbol fails loudly.
+- **Joining goes through the hosting index; the executor checks what the index relays.** The hosting index (coasys/adam-executor-index, `hosting.ad4m.dev`) holds the Unyt partner API key. A host signs up there with email (`ad4m unyt host-signup`, `verify-email`). The index asks the joining service for a proof for the executor's Unyt agent key (`runtime.unytAgentKey`) and returns the provision. The executor never calls the joining service. `runtime.unytJoin` (`unyt_join.rs`) accepts the provision only when:
+  - the signer is pinned (MainNet's, or an operator-set `AD4M_UNYT_TRUSTED_SIGNERS`) and is the same key the DNA properties name;
+  - the ed25519 signature over the proof data verifies;
+  - the proof is for our agent key;
+  - the proof is for the DNA hash that the provision's seed and properties give the **bundled** DNA, computed locally (`alliance_dna_hash`).
+- **The proof does not sign network URLs.** So bootstrap, relay and auth URLs are never taken from the index. MainNet's signer gets MainNet's pinned URLs. A test signer gets the operator's `AD4M_UNYT_BOOTSTRAP_URL` / `_RELAY_URL` / `_AUTH_URL`. A provision that names other URLs is refused.
+- **Config and proof are one setting** (`unyt_joining_provision`), written after the checks. The hApp manifest, the membrane proof at install, the space override and hc-auth `/now` read it. The older keys (`unyt_joining_config`, written by `set_joining_response`, and `unyt_membrane_proof`) are only a fallback. If the installed cell has another DNA hash, the join installs it again.
+- **Settlement is HF-only.** The unit index comes from `get_global_units_details` for symbol `HF`, cached per network by DNA hash (`unyt_hf_unit_index:{dna_hash}`). Proposals write it and settlement reads only it. There is no `HOT` key and no first-value fallback; a missing HF symbol fails loudly.
+- **The wallet RPCs are operator-only:** `runtime.unytAgentKey`, `unytJoin`, `unytStatus`, `unytWalletBalance`, `unytWalletHistory`, `unytHotAgentPubkey`, `unytSendHot`, `unytReinstallDna`.
+  Access: the four that move funds or change the wallet (`unytJoin`, `unytSendHot`, `unytReinstallDna`, and `setUnytMembraneProof`, the proof route) are also local-only (an operator on this machine) and need the admin credential itself; a tokenless loopback operator is refused. The read RPCs are not local-only.
+  Auth lifecycle: the hc-auth material is stored in one setting together with the DNA hash and auth server it was made for, and counts as absent for any other hash or server (or if stored before the binding existed). `unytReinstallDna` clears it; setup then asks the current auth server for new material and restarts the conductor.
 
 Settings: `runtime.setHostRates` (operator only), `runtime.setFreeHostingEnabled` (the operator, or a grant on the main agent that holds `*`), `hosting.wallet` (refuses user sessions). A user sets its own hot-wallet address with `hosting.setHotWallet` and reads its own hosting info with `hosting.info`.
 
@@ -40,7 +49,9 @@ Settings: `runtime.setHostRates` (operator only), `runtime.setFreeHostingEnabled
 <details><summary>Where in the code</summary>
 
 - [rust-executor/src/billing.rs](../../../../rust-executor/src/billing.rs): `check_compute_credits`, `bill_compute`, `bill_ai_operation`, `get_link_write_rate`.
-- [rust-executor/src/unyt_service.rs](../../../../rust-executor/src/unyt_service.rs): alliance DNA install, proposals, `handle_signal`, `check_pending_payments`, `ALLIANCE_CALL_LOCK`.
+- [rust-executor/src/unyt_service.rs](../../../../rust-executor/src/unyt_service.rs): alliance DNA install, `alliance_dna_hash`, proposals, `handle_signal`, `check_pending_payments`, `ALLIANCE_CALL_LOCK`.
+- [rust-executor/src/unyt_join.rs](../../../../rust-executor/src/unyt_join.rs): provision authentication, `network_urls_for_signer`, the one-setting store, `join`.
+- [cli/src/unyt.rs](../../../../cli/src/unyt.rs): `ad4m unyt …`, the hosting-index client.
 - [rust-executor/src/api/perspectives_ws.rs](../../../../rust-executor/src/api/perspectives_ws.rs): `check_credits`, `reserve_credits`; [rust-executor/src/api/ai_ws.rs](../../../../rust-executor/src/api/ai_ws.rs): `ai_prompt` and `ai_embed` call `check_credits` before they run a model.
 - [rust-executor/src/api/hosting_ws.rs](../../../../rust-executor/src/api/hosting_ws.rs): `hosting.*` RPC.
 - [rust-executor/src/api/runtime_ws.rs](../../../../rust-executor/src/api/runtime_ws.rs): free hosting and host-rate RPC.

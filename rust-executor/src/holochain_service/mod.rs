@@ -300,15 +300,14 @@ impl HolochainService {
         let dna_hash_opt = crate::db_backend::db_backend()
             .get_setting("unyt_dna_hash")
             .ok()
-            .flatten();
+            .flatten()
+            .filter(|h| !h.is_empty());
         if let Some(dna_hash) = dna_hash_opt {
             // Grab the auth material stashed by setup_bootstrap_auth().
             // Without this the authenticated Unyt bootstrap will refuse the
             // connection. CodeRabbit review PR #907 finding #5.
-            let auth_material = crate::db_backend::db_backend()
-                .get_setting("unyt_auth_material")
-                .ok()
-                .flatten();
+            // Only material made for this DNA hash and the current auth server.
+            let auth_material = crate::unyt_service::bound_auth_material(&dna_hash);
             if auth_material.is_none() {
                 info!(
                     "Applying unyt space override for DNA {} (no auth material \
@@ -333,7 +332,10 @@ impl HolochainService {
             );
         }
 
-        info!("Starting holochain conductor with config: {:#?}", config);
+        info!(
+            "Starting holochain conductor with config: {}",
+            redacted_config_for_log(&config)
+        );
         let passphrase_locked_array =
             sodoken::LockedArray::from(local_config.passphrase.as_bytes().to_vec());
         let passphrase = Arc::new(std::sync::Mutex::new(passphrase_locked_array));
@@ -1073,8 +1075,45 @@ fn normalize_relay_scheme(url: &str) -> String {
     }
 }
 
+/// The conductor config as logged: every space override's auth material (the signed hc-auth
+/// credential of the wallet agent) is replaced by `<set>`; the rest is shown as is.
+fn redacted_config_for_log(config: &ConductorConfig) -> String {
+    let mut shown = config.clone();
+    for o in shown.network.space_overrides.values_mut() {
+        if o.base64_auth_material.is_some() {
+            o.base64_auth_material = Some("<set>".to_string());
+        }
+    }
+    format!("{shown:#?}")
+}
+
 #[cfg(test)]
 mod tests {
+    /// A3: the hc-auth credential in a space override never reaches the log line.
+    #[test]
+    fn the_logged_conductor_config_has_no_auth_material() {
+        use holochain::conductor::config::{ConductorConfig, SpaceNetworkOverride};
+        let sentinel = "SENTINEL-AUTH-MATERIAL-a1b2c3";
+        let mut config = ConductorConfig::default();
+        config.network.space_overrides.insert(
+            "uhC0kSpace".to_string(),
+            SpaceNetworkOverride {
+                bootstrap_url: None,
+                base64_auth_material: Some(sentinel.to_string()),
+                relay_url: None,
+            },
+        );
+        let logged = super::redacted_config_for_log(&config);
+        assert!(!logged.contains(sentinel), "{logged}");
+        // The config used to start the conductor is unchanged.
+        assert_eq!(
+            config.network.space_overrides["uhC0kSpace"]
+                .base64_auth_material
+                .as_deref(),
+            Some(sentinel)
+        );
+    }
+
     /// iroh >= 1.5 joins `relay` (dial) and `ping` (net_report probe) onto
     /// the relay URL as relative paths, so the URL must be the server's base
     /// with a trailing slash. A `/relay` suffix makes the probe hit

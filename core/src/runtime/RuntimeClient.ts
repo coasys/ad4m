@@ -1,8 +1,9 @@
 import {ApiClient, CallOptions } from '../apiClient'
 import { Perspective, PerspectiveExpression } from "../perspectives/Perspective"
 import { RuntimeInfo, SentMessage, NotificationInput, NotificationUpdate, Notification, ImportResult, UserStatistics } from "./RuntimeTypes"
-import type { HostRate, LogFilter, LogTail, RuntimeConfig, RuntimeImportPerspectiveResult, SetConfigResult, UnytVersionInfo } from "../generated/api"
+import type { HostRate, LogFilter, LogTail, RuntimeConfig, RuntimeImportPerspectiveResult, SetConfigResult, UnytJoinResult, UnytStatus, UnytVersionInfo } from "../generated/api"
 import { LanguageMeta } from "../language/LanguageMeta"
+import type { JsonValue } from "../generated/api/serde_json/JsonValue"
 import type { SfuStatus } from "../generated/api/SfuStatus"
 import type { Live } from "../mirror/Mirror"
 import { sfuStatusEntry } from "./sfuStatus"
@@ -264,11 +265,11 @@ export class RuntimeClient {
         return this.#apiClient.call('runtime.unytHotAgentPubkey', {})
     }
 
-    async unytWalletBalance(): Promise<string> {
+    async unytWalletBalance(): Promise<JsonValue> {
         return this.#apiClient.call('runtime.unytWalletBalance', {})
     }
 
-    async unytWalletHistory(page?: number, perPage?: number): Promise<string> {
+    async unytWalletHistory(page?: number, perPage?: number): Promise<JsonValue> {
         return this.#apiClient.call('runtime.unytWalletHistory', { page, perPage })
     }
 
@@ -283,11 +284,24 @@ export class RuntimeClient {
         return this.#apiClient.call('runtime.setUnytMembraneProof', { proof })
     }
 
-    async unytReinstallDna(): Promise<{ success: boolean; message: string }> {
+    /** Hands the hosting index's `request-membrane-proof` answer to the executor. It checks the
+     *  proof (trusted signer, signature, our agent key, the DNA hash), stores config and proof as
+     *  one value and installs the Unyt DNA in the background. Poll {@link unytStatus}. */
+    async unytJoin(provision: Record<string, unknown>): Promise<UnytJoinResult> {
+        return this.#apiClient.call('runtime.unytJoin', { provision })
+    }
+
+    /** Network seed, DNA hash, peers and own ledger of the Unyt alliance cell. */
+    async unytStatus(): Promise<UnytStatus> {
+        return this.#apiClient.call('runtime.unytStatus', {})
+    }
+
+    async unytReinstallDna(): Promise<boolean> {
         return this.#apiClient.call('runtime.unytReinstallDna', {})
     }
 
-    async unytSendHot(recipient: string, amount: string): Promise<{ success: boolean; message: string }> {
+    /** Returns the proposal hash of the transfer. */
+    async unytSendHot(recipient: string, amount: string): Promise<string> {
         return this.#apiClient.call('runtime.unytSendHot', { recipient, amount })
     }
 
