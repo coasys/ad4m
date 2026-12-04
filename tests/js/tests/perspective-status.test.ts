@@ -130,7 +130,14 @@ describe("perspective.status and perspective.languageLog [multi-user, server-lin
         const benRoom = await publish(ben, "ben's room");
 
         for (const [client, room] of [[ann, annRoom], [ben, benRoom]] as const) {
-            const status = await statusWhen(client, room.uuid, (s) => s.state === "SYNCED" && s.language?.loaded === true, "synced, with the link language loaded");
+            // The heap and the report are read from the language on each call, so a first
+            // status can come before the language answers them.
+            const status = await statusWhen(
+                client,
+                room.uuid,
+                (s) => s.state === "SYNCED" && s.language?.loaded === true && !!s.language.heap && !!s.language.report,
+                "synced, with the link language loaded and reporting",
+            );
             expect(status.uuid).to.equal(room.uuid);
             expect(status.sharedWith).to.equal(1);
             expect(status.language!.address).to.equal(room.address);
@@ -186,7 +193,7 @@ describe("perspective.status and perspective.languageLog [multi-user, server-lin
         const afterAnn = await ben.perspective.status(shared.uuid);
         expect(afterAnn.store.links).to.equal(before.store.links + 1);
         expect(afterAnn.store.sharedLinks).to.equal(before.store.sharedLinks + 1);
-        expect(afterAnn.inbound.linksAdded).to.equal(before.inbound.linksAdded + 1);
+        expect(afterAnn.store.linksAdded).to.equal(before.store.linksAdded + 1);
         await statusWhen(ben, shared.uuid, (s) => s.outbound.queuedDiffs === 0 && s.outbound.lastCommitAt !== undefined, "Ann's link committed");
 
         // A link from an agent on another executor comes in by sync, as an inbound diff.
@@ -199,7 +206,7 @@ describe("perspective.status and perspective.languageLog [multi-user, server-lin
         expect(inbound.inbound.lastDiffAt).to.be.a("number");
         // The room also sends Ann's own commit back: the store holds her link already, so
         // only Cid's link counts.
-        expect(inbound.inbound.linksAdded).to.equal(afterAnn.inbound.linksAdded + 1);
+        expect(inbound.store.linksAdded).to.equal(afterAnn.store.linksAdded + 1);
         const annInbound = await ann.perspective.status(shared.uuid);
         expect(annInbound.store).to.deep.equal(inbound.store);
         expect(annInbound.inbound.lastDiffAt).to.equal(inbound.inbound.lastDiffAt);

@@ -2,6 +2,8 @@
 import type { LanguageLogLevel } from "./LanguageLogLevel";
 
 /**
- * One line. `seq` counts up from 1 at the runtime's start; `at` is Unix milliseconds.
+ * One line. `seq` rises with every line and is unique in the executor process: the lines of
+ * a restarted runtime come after the lines of the runtime before it. `at` is Unix
+ * milliseconds.
  */
 export type LanguageLogLine = { seq: number, at: number, level: LanguageLogLevel, text: string, };

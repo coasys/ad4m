@@ -818,8 +818,8 @@ describe("integration: key grants do not wait for catch-up", () => {
     const transport = new RecordingTransport();
     transport.failIf = (url) => url.includes("/sync") || url.includes("/render");
     const { syncStates } = wireClient(server.url, roomId, admin, new MemoryStorage(), transport, () => ring);
-    // performSync calls onPostSync before it returns, so the grant run exists
-    // once it has returned, or the test fails at once; a failed grant rejects it.
+    // performSync calls onPostSync before it settles, so the grant run exists
+    // once it has rejected, or the test fails at once; a failed grant rejects it.
     let grants: Promise<Array<{ did: string; versions: number[] }>> | undefined;
     syncModule.initSync({
       config,
@@ -833,8 +833,7 @@ describe("integration: key grants do not wait for catch-up", () => {
       },
     });
 
-    await syncModule.performSync();
-    assert.ok(syncStates.includes("LinkLanguageInstalledButNotSynced"), "the catch-up failed");
+    await assert.rejects(syncModule.performSync(), /timed out/, "the catch-up failed");
     assert.ok(grants, "onPostSync ran after the failed catch-up");
     assert.deepEqual(await grants, [{ did: joiner.did(), versions: [1] }]);
 

@@ -94,7 +94,7 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'perspective.status': (p: Record<string, unknown>) => ({
         uuid: p.uuid, state: 'Synced', sync: { lastAt: 1 },
         outbound: { queuedDiffs: 2, queuedBytes: 40, parkedDiffs: 0 },
-        inbound: { linksAdded: 3, linksRemoved: 0 }, store: { links: 3, sharedLinks: 3 },
+        inbound: {}, store: { links: 3, sharedLinks: 3, linksAdded: 3, linksRemoved: 0 },
         language: { address: 'lang', loaded: true, storageBytes: 0, calls: 1, errors: 0, inFlight: 0, meanCallMs: 1, report: { cursor: 7 } },
         sharedWith: 2, lastActivityAt: 5,
     }),

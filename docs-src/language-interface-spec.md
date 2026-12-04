@@ -296,14 +296,21 @@ without it.
 named values (for example a cursor, the remote head, a last pull time),
 or null. The runtime adds them as `language.report` to
 `perspective.status`, and waits at most 1 s for them, so the Language
-answers from memory and its storage, without the network. In
+answers from memory and its storage, without the network. A report
+holds at most 16 KB of JSON, 64 values, and 1,024 bytes in each name
+and each string value; the runtime leaves out a report past a limit, or
+one that is not a flat object of strings, numbers and booleans. In
 `defineLanguage`, it is `sync.status()`.
 
 The runtime calls `perspectiveSyncSync` on a timer; the Language
 fetches new diffs from its underlying transport (Holochain or
 otherwise), returns the most recent one, and **also** calls
 `emitPerspectiveDiff(diff)` for every diff it observes asynchronously
-(e.g., from `handleHolochainSignal`).
+(e.g., from `handleHolochainSignal`). A `perspectiveSyncSync` that
+cannot reach the shared state rejects: the runtime records the error
+as `sync.lastError` in `perspective.status`, marks the perspective
+not synced, and calls it again later, at a doubled interval. A
+resolved call counts as a good sync.
 
 Note the absence of `commit` here — writing is `perspective-commit`'s
 job. A full-sync Language exports both.

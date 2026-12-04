@@ -135,7 +135,8 @@ export class PerspectiveClient {
 
     /**
      * The state of the perspective and what its neighbourhood costs: sync, outbound queue,
-     * inbound diffs, store, link language. For the perspective's owners and the operator;
+     * the last inbound diff, the store (its links, and the links added and removed since the
+     * executor started), link language. For the perspective's owners and the operator;
      * another agent gets a 404. Reads what the executor holds: no network wait.
      */
     async status(uuid: string): Promise<PerspectiveStatus> {

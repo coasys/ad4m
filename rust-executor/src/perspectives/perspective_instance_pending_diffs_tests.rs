@@ -446,13 +446,21 @@ async fn the_status_counts_follow_commits_and_refusals() {
     let fake = Arc::new(FakeLanguage::default());
     let perspective = neighbourhood_perspective(&fake).await;
     perspective.set_immediate_commits(10).await;
-    let empty = perspective.status().await.unwrap().outbound;
+    let empty = perspective
+        .status(&crate::perspectives::sparql_store::EvalStop::none())
+        .await
+        .unwrap()
+        .outbound;
     assert_eq!(empty, status::OutboundStatus::default());
 
     fake.down.store(true, Ordering::SeqCst);
     perspective.commit(&add("first")).await.unwrap();
     perspective.commit(&add(REFUSED)).await.unwrap();
-    let failing = perspective.status().await.unwrap().outbound;
+    let failing = perspective
+        .status(&crate::perspectives::sparql_store::EvalStop::none())
+        .await
+        .unwrap()
+        .outbound;
     assert_eq!((failing.queued_diffs, failing.parked_diffs), (2, 0));
     assert!(failing.queued_bytes > 0);
     assert_eq!(failing.last_commit_at, None);
@@ -471,7 +479,11 @@ async fn the_status_counts_follow_commits_and_refusals() {
     task.abort();
     assert!(drained.is_some(), "{} still pending", pending(&perspective));
 
-    let drained = perspective.status().await.unwrap().outbound;
+    let drained = perspective
+        .status(&crate::perspectives::sparql_store::EvalStop::none())
+        .await
+        .unwrap()
+        .outbound;
     assert_eq!(
         (
             drained.queued_diffs,

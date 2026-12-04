@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { defineLanguage } from "../src/defineLanguage.js";
+import { defineLanguage, type PerspectiveSyncCapability } from "../src/defineLanguage.js";
 
 test("defineLanguage: minimal lifecycle", () => {
     const lang = defineLanguage({
@@ -89,6 +89,19 @@ test("defineLanguage: sync.status → perspectiveSyncStatus, bound to its object
         } as any,
     });
     assert.deepEqual(await lang.perspectiveSyncStatus!(), { cursor: 7, socketConnected: false });
+});
+
+// No `as any`: the spec allows a null report, and the types must too (`tsc -p ../tsconfig.test.json`).
+test("defineLanguage: sync.status may report nothing (null)", async () => {
+    const sync: PerspectiveSyncCapability = {
+        async sync() { return { additions: [], removals: [] } as any; },
+        async render() { return null; },
+        currentRevision() { return null; },
+        async status() { return null; },
+    };
+    const lang = defineLanguage({ name: "pst-null", async init() {}, sync });
+    const report: Record<string, string | number | boolean> | null = await lang.perspectiveSyncStatus!();
+    assert.equal(report, null);
 });
 
 test("defineLanguage: expression capability fields", () => {

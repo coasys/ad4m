@@ -6,6 +6,7 @@ use super::super::*;
 use crate::agent::signatures::TestSigner;
 use crate::db::Ad4mDb;
 use crate::perspectives::interpretation_test_support::setup_perspective_no_llm;
+use crate::perspectives::sparql_store::EvalStop;
 use crate::types::DecoratedNeighbourhoodExpression;
 
 /// Polls `status` every 20 ms until `done` holds, for at most 10 s.
@@ -15,7 +16,7 @@ async fn status_when(
 ) -> PerspectiveStatus {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let status = perspective.status().await.expect("status");
+        let status = perspective.status(&EvalStop::none()).await.expect("status");
         if done(&status) {
             return status;
         }
@@ -53,7 +54,7 @@ async fn the_sync_record_follows_a_failed_and_a_good_sync() {
         })),
     );
     assert_eq!(
-        perspective.status().await.unwrap().sync,
+        perspective.status(&EvalStop::none()).await.unwrap().sync,
         status::SyncStatus::default(),
         "nothing recorded before the first sync"
     );
@@ -98,6 +99,22 @@ async fn the_sync_record_follows_a_failed_and_a_good_sync() {
     );
 }
 
+/// The language's storage size is measured once per `STORAGE_SIZE_MAX_AGE`: a file written
+/// after the walk shows only after it. Another language's directory is measured apart.
+#[tokio::test]
+async fn the_storage_size_is_reused_for_its_max_age() {
+    let (perspective, _, _) = setup_perspective_no_llm(&[]).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a"), b"1234").unwrap();
+    let size = |address: &'static str| {
+        perspective.language_storage_bytes(address, dir.path().to_path_buf())
+    };
+    assert_eq!(size("language").await, 4);
+    std::fs::write(dir.path().join("b"), b"56").unwrap();
+    assert_eq!(size("language").await, 4, "measured once per max age");
+    assert_eq!(size("another language").await, 6);
+}
+
 /// An inbound diff sets the inbound record, the counters, the store counts and the activity
 /// time (a client query and a local write set it too: `metrics` tests them). Reading the
 /// status is not activity. A diff that changes no link held (the room sends an agent's own
@@ -105,10 +122,14 @@ async fn the_sync_record_follows_a_failed_and_a_good_sync() {
 #[tokio::test]
 async fn an_inbound_diff_is_recorded_and_the_status_read_is_not_activity() {
     let (perspective, _, _) = setup_perspective_no_llm(&[]).await;
-    let before = perspective.status().await.unwrap();
+    let before = perspective.status(&EvalStop::none()).await.unwrap();
     assert_eq!(before.inbound.last_diff_at, None);
     assert_eq!(before.store, status::StoreStatus::default());
-    let read_before = perspective.status().await.unwrap().last_activity_at;
+    let read_before = perspective
+        .status(&EvalStop::none())
+        .await
+        .unwrap()
+        .last_activity_at;
     assert_eq!(
         read_before, before.last_activity_at,
         "a status read is not activity"
@@ -131,17 +152,18 @@ async fn an_inbound_diff_is_recorded_and_the_status_read_is_not_activity() {
         .await
         .unwrap();
 
-    let after = perspective.status().await.unwrap();
+    let after = perspective.status(&EvalStop::none()).await.unwrap();
     let diff_at = after
         .inbound
         .last_diff_at
         .expect("the inbound diff is recorded");
-    assert_eq!(after.inbound.links_added, before.inbound.links_added + 1);
     assert_eq!(
         after.store,
         status::StoreStatus {
             links: before.store.links + 1,
             shared_links: before.store.shared_links + 1,
+            links_added: before.store.links_added + 1,
+            links_removed: before.store.links_removed,
         }
     );
     assert!(after.last_activity_at >= Some(diff_at));
@@ -155,11 +177,44 @@ async fn an_inbound_diff_is_recorded_and_the_status_read_is_not_activity() {
             .await
             .unwrap();
     }
-    let last = perspective.status().await.unwrap();
+    let last = perspective.status(&EvalStop::none()).await.unwrap();
     assert_eq!(
-        (last.inbound.links_added, last.inbound.links_removed),
-        (after.inbound.links_added, after.inbound.links_removed + 1),
+        (last.store.links_added, last.store.links_removed),
+        (after.store.links_added, after.store.links_removed + 1),
         "a link held already, and a removal of a link not held, count nothing"
     );
-    assert_eq!(last.store, before.store);
+    assert_eq!(
+        (last.store.links, last.store.shared_links),
+        (before.store.links, before.store.shared_links)
+    );
+}
+
+/// A local write counts in the store's writes and leaves `inbound` empty: the inbound
+/// record names only what the link language delivered.
+#[tokio::test]
+async fn a_local_write_counts_in_the_store_not_in_inbound() {
+    let (perspective, _, _) = setup_perspective_no_llm(&[]).await;
+    let before = perspective.status(&EvalStop::none()).await.unwrap();
+    perspective
+        .clone()
+        .add_link(
+            Link {
+                source: "ad4m://self".to_string(),
+                predicate: Some("test://likes".to_string()),
+                target: "test://local".to_string(),
+            },
+            LinkStatus::Local,
+            None,
+            &AgentContext::main_agent(),
+        )
+        .await
+        .unwrap();
+
+    let after = perspective.status(&EvalStop::none()).await.unwrap();
+    assert_eq!(after.store.links_added, before.store.links_added + 1);
+    assert_eq!(
+        serde_json::to_value(&after).unwrap()["inbound"],
+        serde_json::json!({}),
+        "no inbound diff: nothing in inbound"
+    );
 }

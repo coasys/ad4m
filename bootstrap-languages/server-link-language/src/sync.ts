@@ -267,7 +267,7 @@ export async function receivePush(entry: unknown): Promise<void> {
         console.error("[server-link-language] ignoring a pushed diff without a sequence and a revision");
         return;
     }
-    _roomHead = Math.max(_roomHead ?? 0, entry.sequence);
+    seeHead(entry.sequence);
     await receive(entry, false);
     if (entry.sequence > store.cursorSequence()) {
         void catchUp().catch((err) => console.error("[server-link-language] pull after a gap in the pushes failed:", err));
@@ -451,7 +451,7 @@ async function renderRoom(): Promise<void> {
         const page: RenderResponse = await withToken((token) => api.fetchRender(config, token, from, pinned));
         pages++;
         upto = page.upto;
-        _roomHead = page.upto;
+        seeHead(page.upto);
         for (const entry of page.entries) await receive(entry, true);
         if (page.next === null) {
             const end = { sequence: page.upto, revision: page.revision };
@@ -478,8 +478,12 @@ async function tail(): Promise<boolean> {
     for (;;) {
         const from = since;
         const res = await withToken((token) => api.fetchSync(config, token, from));
-        _roomHead = res.sequence;
-        if (res.sequence < from) return false;
+        if (res.sequence < from) {
+            // The server lost entries: its head is lower now.
+            _roomHead = res.sequence;
+            return false;
+        }
+        seeHead(res.sequence);
         console.debug(
             `[server-link-language] pull: since=${from}, ${res.entries.length} entr(ies), head=${res.sequence}` +
             (res.next !== null ? `, next=${res.next}` : ""),
@@ -523,8 +527,16 @@ async function pull(): Promise<void> {
     emitSyncStateSafe("Synced");
 }
 
-/** The room's head as the server last named it (a `/sync` or `/render` answer, or a push); null before the first. */
+/**
+ * The highest room head the server named (a `/sync` or `/render` answer, or a push); null
+ * before the first. Lowered only when a `/sync` answer shows the server lost entries.
+ */
 let _roomHead: number | null = null;
+
+/** A head the server named. An answer sent before a push names an older head: it never lowers the head. */
+function seeHead(sequence: number): void {
+    _roomHead = Math.max(_roomHead ?? 0, sequence);
+}
 /** When the last pull ended without an error, Unix ms; null before the first. */
 let _lastPullAt: number | null = null;
 
@@ -555,17 +567,17 @@ export function catchUp(): Promise<void> {
     return _pull.start();
 }
 
-/** perspective-sync.sync() (see index.ts). Never throws: sync failures
- * are logged and reported via emitSyncState so a flaky server can't crash
- * the runtime's polling loop. Resolves to an empty diff: the executor
- * discards what sync() returns, and every link went out through `emit`. */
+/** perspective-sync.sync() (see index.ts). Rejects with the pull's error: the
+ * executor's sync loop records it (`perspective.status` `sync.lastError`),
+ * marks the perspective not synced and backs off. Resolves to an empty diff:
+ * the executor discards what sync() returns, and every link went out through
+ * `emit`. */
 export async function performSync(): Promise<PerspectiveDiff> {
     try {
         await catchUp();
     } catch (err) {
         console.error("[server-link-language] sync failed:", err);
-        // Must be a valid PerspectiveState variant on the executor side.
-        emitSyncStateSafe("LinkLanguageInstalledButNotSynced");
+        throw err;
     } finally {
         // Grant historical keys to members who joined while the WebSocket
         // was down. Without this, key grants depend entirely on the WS

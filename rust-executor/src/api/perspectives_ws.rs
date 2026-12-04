@@ -316,14 +316,16 @@ async fn get_perspective_handler(
     Ok(serde_json::to_value(handle)?)
 }
 
-/// `perspective.status`: what the executor holds about the perspective. Not a client query:
-/// reading it does not count as activity on the perspective.
-async fn get_status(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+/// `perspective.status`: what the executor holds about the perspective. Its store count runs
+/// under the read gate (a slot, the deadline, the cancel). Not a client query: reading it does
+/// not count as activity on the perspective.
+async fn get_status(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let perspective = guarded_perspective(&params).await?;
+    let gate = crate::perspectives::sparql_store::read_gate(&ctx).await;
     let status = perspective
-        .status()
+        .status(&gate.stop())
         .await
-        .map_err(|e| WsRpcError::internal(format!("{e:#}")))?;
+        .map_err(query_eval_error_ws)?;
     Ok(serde_json::to_value(status)?)
 }
 

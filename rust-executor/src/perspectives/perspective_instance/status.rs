@@ -8,9 +8,11 @@ use crate::languages::language_log::{LanguageLog, LanguageLogLevel};
 use crate::languages::language_runtime::LanguageHeap;
 use crate::languages::LanguageController;
 use crate::metrics::now_unix_ms;
+use crate::perspectives::sparql_store::EvalStop;
 use crate::types::{PerspectiveDiff, PerspectiveState};
 use deno_core::error::AnyError;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use ts_rs::TS;
@@ -18,6 +20,11 @@ use ts_rs::TS;
 /// How long the status waits for the language's heap figures and for its report. A
 /// language busy in a long call answers late, and the status leaves those fields out.
 pub(crate) const LANGUAGE_ANSWER_DEADLINE: Duration = Duration::from_secs(1);
+
+/// How long the status reuses the measured size of the link language's storage directory.
+/// The walk costs a `stat` per file, the size changes slowly, and a UI polls the status every
+/// few seconds.
+pub(crate) const STORAGE_SIZE_MAX_AGE: Duration = Duration::from_secs(60);
 
 /// The state of one perspective. Times are Unix milliseconds; counters run from the
 /// executor's start.
@@ -99,15 +106,9 @@ pub struct InboundStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub last_diff_at: Option<u64>,
-    /// Links added to and removed from the store by local writes and inbound diffs. An
-    /// inbound diff counts only the links it changed: not a link the store held already.
-    #[ts(type = "number")]
-    pub links_added: u64,
-    #[ts(type = "number")]
-    pub links_removed: u64,
 }
 
-/// The links the store holds.
+/// The links the store holds, and the store's link writes since the executor started.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -117,6 +118,13 @@ pub struct StoreStatus {
     /// Of `links`, the ones shared with the neighbourhood.
     #[ts(type = "number")]
     pub shared_links: u64,
+    /// Links added to and removed from the store by local writes and inbound diffs. A write
+    /// counts only the links it changed: not a link the store held already, nor a removal
+    /// of a link it did not hold.
+    #[ts(type = "number")]
+    pub links_added: u64,
+    #[ts(type = "number")]
+    pub links_removed: u64,
 }
 
 /// The neighbourhood's link language and what it costs.
@@ -147,6 +155,14 @@ pub struct LanguageStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "Record<string, string | number | boolean>")]
     pub report: Option<SyncReport>,
+}
+
+/// A measured size of a language's storage directory (`PerspectiveInstance::language_storage`).
+#[derive(Debug)]
+pub(crate) struct StorageSize {
+    address: String,
+    measured: std::time::Instant,
+    bytes: u64,
 }
 
 /// The last outcomes the loops recorded (`PerspectiveInstance::status_records`).
@@ -203,15 +219,13 @@ impl PerspectiveInstance {
         result
     }
 
-    /// The status of this perspective. Reads memory, the pending-diff table and the store;
-    /// asks the language only for its heap and report, each bounded by
-    /// [`LANGUAGE_ANSWER_DEADLINE`]. Never waits for the network.
-    pub async fn status(&self) -> Result<PerspectiveStatus, AnyError> {
+    /// The status of this perspective. Reads memory, the pending-diff table and the store
+    /// (its link counts, under `stop`); asks the language only for its heap and report, each
+    /// bounded by [`LANGUAGE_ANSWER_DEADLINE`]. Never waits for the network.
+    pub async fn status(&self, stop: &EvalStop) -> Result<PerspectiveStatus, AnyError> {
         let handle = self.persisted.snapshot();
         let queue = crate::db_backend::db_backend().pending_diff_counts(&self.uuid)?;
-        let store = self.sparql_store.clone();
-        let (links, shared_links) =
-            tokio::task::spawn_blocking(move || store.link_counts()).await??;
+        let (links, shared_links) = self.sparql_store.link_counts(stop).await?;
         let (sync, last_commit_at, last_commit_error, last_diff_at) = {
             let records = self.records();
             (
@@ -240,14 +254,12 @@ impl PerspectiveInstance {
                 last_commit_at,
                 last_commit_error,
             },
-            inbound: InboundStatus {
-                last_diff_at,
-                links_added: self.metrics.links_added.load(Ordering::Relaxed),
-                links_removed: self.metrics.links_removed.load(Ordering::Relaxed),
-            },
+            inbound: InboundStatus { last_diff_at },
             store: StoreStatus {
                 links,
                 shared_links,
+                links_added: self.metrics.links_added.load(Ordering::Relaxed),
+                links_removed: self.metrics.links_removed.load(Ordering::Relaxed),
             },
             language,
             shared_with: handle
@@ -264,12 +276,9 @@ impl PerspectiveInstance {
     /// The link language at `address`: its runtime figures when it is loaded, and the size
     /// of its storage directory.
     async fn language_status(&self, address: &str) -> LanguageStatus {
-        let dir = crate::utils::language_storage_directory(address);
-        let storage_bytes = tokio::task::spawn_blocking(move || crate::metrics::dir_bytes(&dir))
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(0);
+        let storage_bytes = self
+            .language_storage_bytes(address, crate::utils::language_storage_directory(address))
+            .await;
         let runtime = LanguageController::global_instance()
             .loaded_runtime(address)
             .await;
@@ -306,6 +315,29 @@ impl PerspectiveInstance {
             },
             report,
         }
+    }
+
+    /// The size of `dir`, the storage directory of the language at `address`: measured at
+    /// most once per [`STORAGE_SIZE_MAX_AGE`], one walk at a time; 0 when the walk fails.
+    pub(super) async fn language_storage_bytes(&self, address: &str, dir: PathBuf) -> u64 {
+        let mut last = self.language_storage.clone().lock_owned().await;
+        if let Some(size) = last.as_ref().filter(|size| {
+            size.address == address && size.measured.elapsed() < STORAGE_SIZE_MAX_AGE
+        }) {
+            return size.bytes;
+        }
+        let address = address.to_string();
+        tokio::task::spawn_blocking(move || {
+            let bytes = crate::metrics::dir_bytes(&dir).unwrap_or(0);
+            *last = Some(StorageSize {
+                address,
+                measured: std::time::Instant::now(),
+                bytes,
+            });
+            bytes
+        })
+        .await
+        .unwrap_or(0)
     }
 
     /// The log lines of this perspective's link language after `after`, at `min_level` or

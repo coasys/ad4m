@@ -14,6 +14,7 @@ use log::Level;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use ts_rs::TS;
 
@@ -21,6 +22,11 @@ use ts_rs::TS;
 pub(crate) const MAX_LINES: usize = 2_000;
 /// The most text bytes a ring holds.
 pub(crate) const MAX_BYTES: usize = 512 * 1024;
+
+/// The last `seq` given to a line of any ring of this process. Every ring numbers its lines
+/// from it, so a restarted runtime's lines come after every line of the runtime before it,
+/// and a reader's `after` from that runtime shows as lines the new ring does not hold.
+static LAST_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The level of a line. Ordered from the most to the least severe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS)]
@@ -46,7 +52,9 @@ impl From<Level> for LanguageLogLevel {
     }
 }
 
-/// One line. `seq` counts up from 1 at the runtime's start; `at` is Unix milliseconds.
+/// One line. `seq` rises with every line and is unique in the executor process: the lines of
+/// a restarted runtime come after the lines of the runtime before it. `at` is Unix
+/// milliseconds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct LanguageLogLine {
@@ -75,8 +83,12 @@ pub struct LanguageLog {
 struct Ring {
     lines: VecDeque<LanguageLogLine>,
     bytes: usize,
-    /// The `seq` of the next line pushed.
-    next_seq: u64,
+    /// The last `seq` given before this ring started: its lines come after it.
+    base: u64,
+    /// The `seq` of the newest line pushed; `base` before the first.
+    newest: u64,
+    /// The `seq` of the newest line dropped; `base` before the first.
+    dropped: u64,
     max_lines: usize,
     max_bytes: usize,
 }
@@ -93,10 +105,13 @@ impl Default for LanguageLogRing {
 
 impl LanguageLogRing {
     pub(crate) fn with_limits(max_lines: usize, max_bytes: usize) -> Self {
+        let base = LAST_SEQ.load(Ordering::Relaxed);
         Self(Arc::new(Mutex::new(Ring {
             lines: VecDeque::new(),
             bytes: 0,
-            next_seq: 1,
+            base,
+            newest: base,
+            dropped: base,
             max_lines,
             max_bytes,
         })))
@@ -107,19 +122,17 @@ impl LanguageLogRing {
     }
 
     /// Adds a line, dropping the oldest ones past the limits. A line longer than the byte
-    /// limit is cut to it.
+    /// limit is cut to it, on a character boundary, before it is copied.
     pub fn push(&self, level: impl Into<LanguageLogLevel>, text: &str) {
         let mut ring = self.ring();
-        let mut text = text.to_string();
-        if text.len() > ring.max_bytes {
-            let mut cut = ring.max_bytes;
-            while !text.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            text.truncate(cut);
+        let mut cut = text.len().min(ring.max_bytes);
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
         }
-        let seq = ring.next_seq;
-        ring.next_seq += 1;
+        let text = text[..cut].to_string();
+        // Under the ring's lock: the ring's own lines get rising `seq`s.
+        let seq = LAST_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        ring.newest = seq;
         ring.bytes += text.len();
         ring.lines.push_back(LanguageLogLine {
             seq,
@@ -132,6 +145,7 @@ impl LanguageLogRing {
                 break;
             };
             ring.bytes -= oldest.text.len();
+            ring.dropped = oldest.seq;
         }
     }
 
@@ -139,12 +153,13 @@ impl LanguageLogRing {
     /// (all levels when `None`).
     pub fn read(&self, after: Option<u64>, min_level: Option<LanguageLogLevel>) -> LanguageLog {
         let ring = self.ring();
-        let newest = ring.next_seq - 1;
-        // An `after` past the newest line was read from an earlier runtime of this language:
-        // read the ring from its start.
-        let restarted = after.is_some_and(|after| after > newest);
-        let after = if restarted { 0 } else { after.unwrap_or(0) };
-        let oldest_held = ring.lines.front().map_or(ring.next_seq, |line| line.seq);
+        let (after, restarted) = match after {
+            // Past the newest line: read in an earlier executor process. Read the ring from
+            // its start.
+            Some(after) if after > ring.newest => (ring.base, true),
+            Some(after) => (after, false),
+            None => (ring.base, false),
+        };
         LanguageLog {
             lines: ring
                 .lines
@@ -153,8 +168,10 @@ impl LanguageLogRing {
                 .filter(|line| min_level.is_none_or(|min| line.level <= min))
                 .cloned()
                 .collect(),
-            next: newest,
-            dropped: restarted || oldest_held > after + 1,
+            next: ring.newest,
+            // Before `dropped`: a line after `after` left the ring, or `after` was read from
+            // an earlier runtime of this language.
+            dropped: restarted || after < ring.dropped,
         }
     }
 }
@@ -186,6 +203,10 @@ mod tests {
         log.lines.iter().map(|line| line.text.as_str()).collect()
     }
 
+    fn seqs(log: &LanguageLog) -> Vec<u64> {
+        log.lines.iter().map(|line| line.seq).collect()
+    }
+
     #[test]
     fn the_ring_drops_the_oldest_lines_and_reports_it() {
         let ring = LanguageLogRing::with_limits(3, 1_000);
@@ -194,18 +215,22 @@ mod tests {
         }
         let all = ring.read(None, None);
         assert_eq!(texts(&all), ["a", "b", "c"]);
-        assert_eq!((all.next, all.dropped), (3, false));
+        let [a, b, c] = seqs(&all)[..] else {
+            panic!("three lines")
+        };
+        assert!(a < b && b < c);
+        assert_eq!((all.next, all.dropped), (c, false));
 
         ring.push(Level::Info, "d");
         let read = ring.read(None, None);
         assert_eq!(texts(&read), ["b", "c", "d"]);
-        assert_eq!(read.lines[0].seq, 2);
-        assert!(read.dropped, "line 1 left the ring");
+        assert_eq!(read.lines[0].seq, b);
+        assert!(read.dropped, "line a left the ring");
         assert!(
-            !ring.read(Some(1), None).dropped,
-            "a reader that has line 1 missed nothing"
+            !ring.read(Some(a), None).dropped,
+            "a reader that has line a missed nothing"
         );
-        assert!(ring.read(Some(0), None).dropped);
+        assert!(ring.read(Some(a - 1), None).dropped);
     }
 
     #[test]
@@ -219,33 +244,79 @@ mod tests {
         assert!(read.dropped);
 
         ring.push(Level::Info, "a line longer than ten bytes");
-        assert_eq!(texts(&ring.read(Some(3), None)), ["a line lon"]);
+        assert_eq!(texts(&ring.read(Some(read.next), None)), ["a line lon"]);
+    }
+
+    /// A line past the byte limit keeps only the bytes of its cut, not the allocation of the
+    /// whole line; a cut inside a character moves back to its start.
+    #[test]
+    fn a_long_line_keeps_only_its_cut() {
+        let ring = LanguageLogRing::with_limits(100, 10);
+        ring.push(Level::Info, &"x".repeat(1_000_000));
+        {
+            let held = ring.ring();
+            assert_eq!(held.lines[0].text.len(), 10);
+            assert!(
+                held.lines[0].text.capacity() <= 10,
+                "the ring holds {} bytes for a 10-byte line",
+                held.lines[0].text.capacity()
+            );
+        }
+        ring.push(Level::Info, "123456789é");
+        assert_eq!(texts(&ring.read(None, None)), ["123456789"]);
     }
 
     #[test]
     fn after_pages_and_next_names_the_newest_line() {
         let ring = LanguageLogRing::default();
-        assert_eq!(ring.read(None, None), LanguageLog::default());
+        let start = ring.read(None, None);
+        assert_eq!((start.lines.len(), start.dropped), (0, false));
         ring.push(Level::Info, "one");
         ring.push(Level::Warn, "two");
         let first = ring.read(None, None);
-        assert_eq!(first.next, 2);
+        assert_eq!(first.next, first.lines[1].seq);
         ring.push(Level::Error, "three");
         let second = ring.read(Some(first.next), None);
         assert_eq!(texts(&second), ["three"]);
-        assert_eq!((second.next, second.dropped), (3, false));
+        assert_eq!((second.next, second.dropped), (second.lines[0].seq, false));
         let empty = ring.read(Some(second.next), None);
         assert!(empty.lines.is_empty());
-        assert_eq!((empty.next, empty.dropped), (3, false));
+        assert_eq!((empty.next, empty.dropped), (second.next, false));
     }
 
     #[test]
-    fn an_after_from_an_earlier_runtime_reads_from_the_start() {
+    fn an_after_from_an_earlier_process_reads_from_the_start() {
         let ring = LanguageLogRing::default();
         ring.push(Level::Info, "fresh");
-        let read = ring.read(Some(500), None);
+        let read = ring.read(Some(u64::MAX), None);
         assert_eq!(texts(&read), ["fresh"]);
         assert!(read.dropped);
+    }
+
+    /// A restarted runtime's ring numbers its lines after the runtime before it: a reader
+    /// whose `after` came from the earlier ring reads every line of the new one, and is told
+    /// it may have missed lines.
+    #[test]
+    fn an_after_from_an_earlier_runtime_reads_the_new_ring_whole() {
+        let earlier = LanguageLogRing::default();
+        for i in 0..5 {
+            earlier.push(Level::Info, &format!("earlier {i}"));
+        }
+        let after = earlier.read(None, None).next;
+        earlier.push(Level::Info, "earlier, unread");
+
+        let restarted = LanguageLogRing::default();
+        for i in 0..10 {
+            restarted.push(Level::Info, &format!("restarted {i}"));
+        }
+        let read = restarted.read(Some(after), None);
+        assert_eq!(read.lines.len(), 10, "{:?}", texts(&read));
+        assert!(read.lines.iter().all(|line| line.seq > after));
+        assert!(read.dropped, "the reader may have missed lines");
+        assert!(
+            !restarted.read(None, None).dropped,
+            "a new reader missed nothing"
+        );
     }
 
     #[test]
@@ -265,8 +336,11 @@ mod tests {
             ["debug", "info", "warn", "error"]
         );
         let filtered = ring.read(None, Some(LanguageLogLevel::Error));
+        ring.push(Level::Trace, "after");
+        let trace = ring.read(Some(filtered.next), None);
         assert_eq!(
-            filtered.next, 5,
+            texts(&trace),
+            ["after"],
             "next passes the lines the filter left out"
         );
     }
@@ -275,13 +349,14 @@ mod tests {
     fn the_wire_form_is_the_contract() {
         let ring = LanguageLogRing::default();
         ring.push(Level::Warn, "w");
-        let wire = serde_json::to_value(ring.read(None, None)).unwrap();
+        let log = ring.read(None, None);
+        let wire = serde_json::to_value(&log).unwrap();
         assert_eq!(wire["lines"][0]["level"], "warn");
-        assert_eq!(wire["lines"][0]["seq"], 1);
+        assert_eq!(wire["lines"][0]["seq"], log.lines[0].seq);
         assert!(wire["lines"][0]["at"].as_u64().unwrap() > 0);
         assert_eq!(
             (wire["next"].clone(), wire["dropped"].clone()),
-            (1.into(), false.into())
+            (log.lines[0].seq.into(), false.into())
         );
         let level: LanguageLogLevel = serde_json::from_value("debug".into()).unwrap();
         assert_eq!(level, LanguageLogLevel::Debug);

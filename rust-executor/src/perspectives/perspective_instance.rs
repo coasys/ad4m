@@ -766,6 +766,9 @@ pub struct PerspectiveInstance {
     /// The last sync, commit and inbound diff (`perspective.status`). A std mutex: held
     /// for a field write, never across an await.
     status_records: Arc<std::sync::Mutex<status::StatusRecords>>,
+    /// The last size of the link language's storage directory (`perspective.status`). Its
+    /// lock lets one walk run at a time.
+    language_storage: Arc<tokio::sync::Mutex<Option<status::StorageSize>>>,
     /// Test-only fault injection for [`Self::add_link_expression`] (#981).
     /// Compiled out entirely in non-test builds — see [`Self::fail_next_add_link`].
     /// `0` means the *next* call returns an error instead of writing, then
@@ -924,6 +927,7 @@ impl PerspectiveInstance {
             flow_pass_lock: Arc::new(Mutex::new(())),
             metrics: Arc::new(Default::default()),
             status_records: Arc::new(Default::default()),
+            language_storage: Arc::new(Default::default()),
             #[cfg(test)]
             fail_add_link_after: Arc::new(AtomicI64::new(-1)),
             #[cfg(test)]

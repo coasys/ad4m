@@ -289,19 +289,28 @@ pub(crate) fn query_deadline() -> Duration {
     )
 }
 
-/// The gate one WS query call runs under: the configured deadline, the
-/// request's cancel (`request.cancel` + the connection closing), and one of
-/// the connection's running-query slots. Waiting for the slot is part of the
-/// call, so a `request.cancel` drops it here like anywhere else. The deadline
-/// starts once the slot is held: time spent queued behind other evals is not
-/// the query's own. Drop the gate to stop the eval.
-///
-/// The call counts as one query of `perspective` and of the caller's agent
-/// (`GET /metrics`) from the slot on, until its evals have ended.
+/// The gate one WS query call runs under: [`read_gate`], and the call counts as one query of
+/// `perspective` and of the caller's agent (`GET /metrics`) from the slot on, until its evals
+/// have ended.
 pub(crate) async fn query_gate(
     ctx: &crate::types::domain::RequestContext,
     perspective: &crate::perspectives::perspective_instance::PerspectiveInstance,
 ) -> EvalGate {
+    let mut gate = read_gate(ctx).await;
+    gate.time_query(crate::metrics::QueryTimer::start(
+        perspective.metrics.clone(),
+        ctx.session.acts_as_did().as_deref(),
+    ));
+    gate
+}
+
+/// The gate one WS read of the store runs under: the configured deadline, the request's
+/// cancel (`request.cancel` + the connection closing), and one of the connection's
+/// running-query slots. Waiting for the slot is part of the call, so a `request.cancel` drops
+/// it here like anywhere else. The deadline starts once the slot is held: time spent queued
+/// behind other evals is not the read's own. Drop the gate to stop the eval. Not a client
+/// query: [`query_gate`] adds that.
+pub(crate) async fn read_gate(ctx: &crate::types::domain::RequestContext) -> EvalGate {
     let mut permit = None;
     if let Some(slots) = ctx.query_slots.clone() {
         let cancelled = ctx.cancel_token.clone();
@@ -324,10 +333,6 @@ pub(crate) async fn query_gate(
     if let Some(permit) = permit {
         gate.hold_slot(permit);
     }
-    gate.time_query(crate::metrics::QueryTimer::start(
-        perspective.metrics.clone(),
-        ctx.session.acts_as_did().as_deref(),
-    ));
     gate
 }
 
@@ -1619,6 +1624,9 @@ pub struct SparqlStore {
     /// that kept a result can read only what was added since
     /// ([`Self::additions_since`]).
     write_log: Arc<Mutex<WriteLog>>,
+    /// The last [`Self::link_counts`] and the write generation it was counted at. Its lock
+    /// lets one count run at a time; the callers that wait for it take its result.
+    link_counts: Arc<tokio::sync::Mutex<Option<(u64, (u64, u64))>>>,
     /// Test-only: every read query's text, in order, shared across clones, so a test can
     /// assert which store queries a pipeline ran (see [`SparqlStore::queries_run`]).
     #[cfg(test)]
@@ -1626,9 +1634,9 @@ pub struct SparqlStore {
     /// Test-only: each SELECT's text with the number of rows it returned.
     #[cfg(test)]
     query_rows: Arc<Mutex<Vec<(String, usize)>>>,
-    /// Test-only: how many index scans `query_links` and
-    /// `query_links_top_n_by_timestamp` ran, shared across clones. They do not
-    /// go through the query log.
+    /// Test-only: how many index scans `query_links`,
+    /// `query_links_top_n_by_timestamp` and `link_counts` ran, shared across
+    /// clones. They do not go through the query log.
     #[cfg(test)]
     link_scans: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -2428,6 +2436,7 @@ impl SparqlStore {
             _open: Arc::new(crate::metrics::OpenStore::open()),
             writes: Arc::new(tokio::sync::watch::Sender::new(0)),
             write_log: Arc::new(Mutex::new(WriteLog::default())),
+            link_counts: Arc::new(tokio::sync::Mutex::new(None)),
             #[cfg(test)]
             query_log: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
@@ -2651,9 +2660,10 @@ impl SparqlStore {
         Ok(())
     }
 
-    /// Remove all triples for a link from the store.
-    pub fn remove_link(&self, link: &LinkExpression) -> Result<(), Error> {
-        self.delete_link(link, false).map(|_| ())
+    /// Remove all triples for a link from the store. `true` when the store held it.
+    pub fn remove_link(&self, link: &LinkExpression) -> Result<bool, Error> {
+        self.delete_link(link, false)
+            .map(|write| write == RemoteWrite::Changed)
     }
 
     /// [`Self::remove_link`]; with `skip_local`, a link this store holds as
@@ -3374,13 +3384,44 @@ impl SparqlStore {
         ))?)
     }
 
-    /// `(links, shared)`: how many links the store holds, and how many of them are Shared.
-    /// A link stated both Local and Shared counts as Shared, as a read takes it. Index scans
-    /// over the status annotations, without a query.
-    pub(crate) fn link_counts(&self) -> Result<(u64, u64), Error> {
+    /// `(links, shared)`: how many links the store holds, and how many of them are Shared,
+    /// as of the call or later. A count made after the last write is reused; otherwise one
+    /// count runs on a blocking thread, one at a time per store, and the callers that waited
+    /// for it take its result. The count ends when `stop` fires, and holds `stop`'s slot
+    /// until it has ended.
+    pub(crate) async fn link_counts(&self, stop: &EvalStop) -> Result<(u64, u64), Error> {
+        let arrived = self.write_generation();
+        let mut last = stop
+            .race("link count", self.link_counts.clone().lock_owned())
+            .await?;
+        if let Some((counted_at, counts)) = *last {
+            // Counted at `arrived` or later: every write before this call is in it.
+            if counted_at >= arrived {
+                return Ok(counts);
+            }
+        }
+        let store = self.clone();
+        let stop = stop.clone();
+        tokio::task::spawn_blocking(move || {
+            let generation = store.write_generation();
+            let counts = store.count_links(&stop)?;
+            *last = Some((generation, counts));
+            Ok(counts)
+        })
+        .await?
+    }
+
+    /// The scan behind [`Self::link_counts`]: index scans over the status annotations,
+    /// without a query. A link stated both Local and Shared counts as Shared, as a read
+    /// takes it.
+    fn count_links(&self, stop: &EvalStop) -> Result<(u64, u64), Error> {
+        #[cfg(test)]
+        self.count_link_scan();
         let status = NamedNodeRef::new_unchecked(ONT_STATUS);
         let shared_status = literal(status_str(&LinkStatus::Shared));
         let local_status = literal(status_str(&LinkStatus::Local));
+        // One atomic load per row.
+        let stopped = || stop.stopped_err("link count").map_or(Ok(()), Err);
         let mut shared = 0;
         for quad in self.store.quads_for_pattern(
             None,
@@ -3390,6 +3431,7 @@ impl SparqlStore {
         ) {
             quad?;
             shared += 1;
+            stopped()?;
         }
         let mut local_only = 0;
         for quad in self.store.quads_for_pattern(
@@ -3399,6 +3441,7 @@ impl SparqlStore {
             Some(GraphNameRef::DefaultGraph),
         ) {
             let quad = quad?;
+            stopped()?;
             if !self.store.contains(QuadRef::new(
                 quad.subject.as_ref(),
                 status,
@@ -8470,11 +8513,12 @@ mod tests {
     }
 
     /// `link_counts` counts each held link once, Shared ones apart, and not a removed one.
-    #[test]
-    fn link_counts_count_held_links_and_the_shared_ones() {
+    #[tokio::test]
+    async fn link_counts_count_held_links_and_the_shared_ones() {
         let signer = TestSigner::generate();
         let store = new_service();
-        assert_eq!(store.link_counts().unwrap(), (0, 0));
+        let none = EvalStop::none();
+        assert_eq!(store.link_counts(&none).await.unwrap(), (0, 0));
         let shared = make_link(&signer, "ad4m://s", "test://pred", "test://shared");
         let local = LinkExpression {
             status: Some(LinkStatus::Local),
@@ -8484,9 +8528,52 @@ mod tests {
         for link in [&shared, &local, &removed] {
             store.add_link(link).unwrap();
         }
-        assert_eq!(store.link_counts().unwrap(), (3, 2));
+        assert_eq!(store.link_counts(&none).await.unwrap(), (3, 2));
         store.remove_link(&removed).unwrap();
-        assert_eq!(store.link_counts().unwrap(), (2, 1));
+        assert_eq!(store.link_counts(&none).await.unwrap(), (2, 1));
+    }
+
+    /// A count made after the last write is reused, and callers that arrive together share
+    /// one count; a write makes the next call count again.
+    #[tokio::test]
+    async fn link_counts_scan_once_per_write_and_share_the_scan() {
+        let signer = TestSigner::generate();
+        let store = new_service();
+        let none = EvalStop::none();
+        store
+            .add_link(&make_link(&signer, "ad4m://s", "test://p", "test://a"))
+            .unwrap();
+        let scans = store.link_scans_run();
+        let together = futures::future::join_all((0..8).map(|_| store.link_counts(&none))).await;
+        assert!(together
+            .iter()
+            .all(|counts| counts.as_ref().unwrap() == &(1, 1)));
+        assert_eq!(store.link_scans_run(), scans + 1, "eight callers, one scan");
+        assert_eq!(store.link_counts(&none).await.unwrap(), (1, 1));
+        assert_eq!(store.link_scans_run(), scans + 1, "no write, no scan");
+
+        store
+            .add_link(&make_link(&signer, "ad4m://s", "test://p", "test://b"))
+            .unwrap();
+        assert_eq!(store.link_counts(&none).await.unwrap(), (2, 2));
+        assert_eq!(store.link_scans_run(), scans + 2, "a write, a new scan");
+    }
+
+    /// A fired stop ends the count with the stop's error, and the next call counts.
+    #[tokio::test]
+    async fn a_stopped_link_count_ends_and_keeps_nothing() {
+        let signer = TestSigner::generate();
+        let store = new_service();
+        store
+            .add_link(&make_link(&signer, "ad4m://s", "test://p", "test://a"))
+            .unwrap();
+        let stopped = EvalStop::cancelled();
+        let err = store.count_links(&stopped).unwrap_err();
+        assert!(is_stop_error(&err), "{err:#}");
+        assert!(is_stop_error(
+            &store.link_counts(&stopped).await.unwrap_err()
+        ));
+        assert_eq!(store.link_counts(&EvalStop::none()).await.unwrap(), (1, 1));
     }
 
     #[tokio::test]

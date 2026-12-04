@@ -1,6 +1,7 @@
 //! What a live language runtime reports about itself for `perspective.status` and
 //! `perspective.languageLog`: its heap, and its log ring.
 use super::call_deadline_tests::{spawn_warm_runtime, until};
+use super::language::{sync_status_script, MAX_REPORT_BYTES};
 use super::language_log::LanguageLogLevel;
 use super::language_runtime::CallKind;
 use crate::agent::AgentContext;
@@ -38,6 +39,27 @@ async fn an_uncounted_call_leaves_the_call_counters() {
         .await
         .unwrap();
     assert_eq!(calls(), before + 1, "a call is counted");
+}
+
+/// The report script runs in the language: a report over `MAX_REPORT_BYTES` of JSON, or one
+/// that is not JSON, comes back as `null` and never crosses into the executor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_report_script_keeps_a_large_report_in_the_language() {
+    let (handle, _dir) = spawn_warm_runtime("report-language").await;
+    let run = |report: String| {
+        let script = format!(
+            "await (async (language) => {})({{ perspectiveSyncStatus: async () => {report} }})",
+            sync_status_script()
+        );
+        handle.call_uncounted(script, AgentContext::main_agent(), CallKind::Concurrent)
+    };
+    assert_eq!(
+        run(r#"({ cursor: 3 })"#.into()).await.unwrap(),
+        r#"{"cursor":3}"#
+    );
+    let large = format!(r#"({{ big: "x".repeat({MAX_REPORT_BYTES}) }})"#);
+    assert_eq!(run(large).await.unwrap(), "null");
+    assert_eq!(run("(() => 1)".into()).await.unwrap(), "null", "a function");
 }
 
 /// Two languages log at once: each one's console lines land in its own ring, at the level the
