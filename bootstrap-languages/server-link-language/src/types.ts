@@ -88,13 +88,6 @@ export interface AuthTokenResponse {
     token: string;
 }
 
-/** Where the server put an accepted commit in the room's log. A commit that
- *  changed nothing (a resend) gets `{}`: it has no sequence. */
-export interface CommitResponse {
-    sequence?: number;
-    revision?: string;
-}
-
 /**
  * A commit as the room's log holds it: its sequence (dense per room, from 1)
  * and the room's revision just after it. `/sync` and the WebSocket push name

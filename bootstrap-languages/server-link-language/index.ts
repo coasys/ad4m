@@ -129,6 +129,12 @@ function setupKeyRingCoalesced(): Promise<void> {
 // Startup helpers
 // ---------------------------------------------------------------------------
 
+/**
+ * Reads this agent's room keys from the server into the key ring. Entries
+ * held for a key it loads open on the next pull, which every caller that
+ * needs them soon starts (init, a key grant) and the pull itself runs while
+ * entries are held.
+ */
 async function setupKeyRing(): Promise<void> {
     const gen = lifecycleGen;
     const before = keyRingState();
@@ -189,13 +195,6 @@ async function setupKeyRing(): Promise<void> {
                   "commits wait until this resolves:",
             err,
         );
-        return;
-    }
-    // Entries that arrived before this key are held, not lost: open them now.
-    try {
-        await syncModule.retryHeld();
-    } catch (err) {
-        console.error("[server-link-language] opening held entries failed:", err);
     }
 }
 
@@ -375,8 +374,8 @@ const language = defineLanguage({
                     telepresenceModule.handleStatusChanged(msg);
                 },
                 onKeysGranted() {
-                    // Load the granted key (which opens the held entries), then
-                    // catch up on what arrived since.
+                    // Load the granted key, then pull: the pull opens the
+                    // entries held for it and brings what arrived since.
                     void setupKeyRingCoalesced().then(() => syncModule.catchUp()).catch((err) => {
                         console.error("[server-link-language] catch-up after key grant failed:", err);
                     });
@@ -486,7 +485,7 @@ const language = defineLanguage({
                 );
             }
             if (keyRingStatus === "pending" || keyRingStatus === "error") {
-                // Loading the key also opens any entries held for it.
+                // The next pull opens any entries held for the key loaded here.
                 await setupKeyRingCoalesced();
             }
             if (keyRingStatus === "error") {

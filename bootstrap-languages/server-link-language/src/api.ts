@@ -12,7 +12,6 @@ import type {
     AuthChallengeResponse,
     AuthTokenResponse,
     BatchCommit,
-    CommitResponse,
     Entry,
     MissingKeysResponse,
     MissingResponse,
@@ -119,14 +118,9 @@ export async function verifyChallenge(
 // Perspective sync / commit
 // ---------------------------------------------------------------------------
 
-export async function commitDiff(config: RoomConfig, token: string, diff: BatchCommit): Promise<CommitResponse> {
-    const res = await request<unknown>(roomUrl(config, "/commit"), "POST", jsonHeaders(token), JSON.stringify(diff));
-    if (!res || typeof res !== "object") return {};
-    const { sequence, revision } = res as { sequence?: unknown; revision?: unknown };
-    return {
-        sequence: typeof sequence === "number" ? sequence : undefined,
-        revision: typeof revision === "string" ? revision : undefined,
-    };
+/** Posts one commit. The answer (where the server put it) is not read: the pull reads the entry back from the log. */
+export async function commitDiff(config: RoomConfig, token: string, diff: BatchCommit): Promise<void> {
+    await request<unknown>(roomUrl(config, "/commit"), "POST", jsonHeaders(token), JSON.stringify(diff));
 }
 
 /** Throws unless `ok`: an answer without the expected fields cannot be read. */

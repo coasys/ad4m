@@ -192,8 +192,8 @@ second inbound path.
 A member can receive entries encrypted with a room key version it does not
 hold yet: it joined before a member holding the key granted it. Such an
 entry is **held** (`held/<sequence>` → its key version), never dropped, and
-the cursor moves past it. `retryHeld` runs whenever the key ring loads
-(init, a `keys-granted` push, a commit) and at the end of every pull; while
+the cursor moves past it. `retryHeld` runs at the end of every pull (init
+and a `keys-granted` push start one after loading the key ring); while
 entries are held, each pull re-reads `/keys` first. It reads the held
 entries the ring now opens again from the log, from the lowest held
 sequence, and emits only what each still decides: an addition the room
@@ -201,9 +201,9 @@ still holds and a removal the room still lacks (`POST /missing`). The later
 entries were applied meanwhile, so a link added and then removed before the
 key arrived is never emitted. When an answer's sequence is below the cursor
 (an entry past it was applied while `/missing` answered), the held entries
-wait for the next retry. When the cursor was reset (a data reset) since the
-retry read the held entries, it stops without emitting or releasing any: the
-new render may hold another entry at the same sequence. A batch the key it names does not open
+wait for the next retry. One pull runs at a time, and a data reset is a step
+of the pull, so nothing else releases or replaces a held entry while the
+retry reads it. A batch the key it names does not open
 (malformed ciphertext or payload) is logged and skipped, inbound or held: no
 key ever opens it, and it costs that one entry only.
 

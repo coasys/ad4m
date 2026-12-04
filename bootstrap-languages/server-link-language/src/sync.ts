@@ -301,16 +301,14 @@ async function absentHashes(hashes: string[]): Promise<{ absent: Set<string>; se
  * emitted, nor a removal a later entry undid. An entry no key will open, or
  * one the log no longer has, is released without links.
  *
- * Call it whenever the key ring is loaded; a pull calls it every cycle. Two
- * runs at once are safe: an entry is released in the same step as its links
- * are emitted, so the other run skips it. A run during which the cursor was
- * reset (a data reset) stops without emitting or releasing anything.
+ * Only the pull calls it, after its tail, so one run at a time reads the
+ * held entries, and no data reset (`resetCursor`, also the pull's) runs
+ * while it does: a held entry it read is the one it releases.
  */
-export async function retryHeld(): Promise<void> {
+async function retryHeld(): Promise<void> {
     const { config } = deps();
     const ring = deps().getKeyRing();
     if (!ring) return;
-    const generation = store.resetGeneration();
     let pending = store.heldEntries().filter((h) => ring.has(h.keyVersion)).map((h) => h.sequence);
     while (pending.length > 0) {
         const since = pending[0] - 1;
@@ -339,17 +337,13 @@ export async function retryHeld(): Promise<void> {
         const { absent, sequences } = await absentHashes([...hashes]);
 
         // No await from here on: an entry is released in the same step as its
-        // links are emitted. A reset since `pending` was read dropped every
-        // held entry, and a held entry at the same sequence now is another
-        // entry: nothing of this run applies. An entry applied after an
-        // answer's sequence may have changed a link the answer decides: the
-        // entries stay held for the next retry.
-        if (store.resetGeneration() !== generation) return;
+        // links are emitted. An entry applied after an answer's sequence may
+        // have changed a link the answer decides: the entries stay held for
+        // the next retry.
         if (sequences.some((sequence) => sequence < store.cursorSequence())) return;
         const diff = nothing();
         const released = [...gone];
         for (const [sequence, links] of opened) {
-            if (!store.isHeld(sequence)) continue;
             for (const [link, hash] of links.additions) if (!absent.has(hash)) diff.additions.push(link);
             for (const [link, hash] of links.removals) if (absent.has(hash)) diff.removals.push(link);
             released.push(sequence);
@@ -366,7 +360,7 @@ export async function retryHeld(): Promise<void> {
 }
 
 /** Whether inbound entries wait for a key this agent does not hold yet. */
-export function hasHeldEntries(): boolean {
+function hasHeldEntries(): boolean {
     return store.heldEntries().length > 0;
 }
 
