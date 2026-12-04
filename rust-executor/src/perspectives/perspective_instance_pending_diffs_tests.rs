@@ -496,13 +496,20 @@ async fn a_refused_diff_does_not_block_the_diffs_behind_it() {
     assert_eq!(parked_targets(&perspective), vec![REFUSED]);
 }
 
+/// Padding for a large test link: a thousandth of the cap, so a link is about
+/// `MAX_COMMIT_BYTES / 1_000` serialized and a few thousand of them make
+/// several commits at any cap.
+fn link_pad() -> String {
+    "p".repeat(MAX_COMMIT_BYTES / 1_000)
+}
+
 /// A diff that adds `first` and padding links named `prefix`-..., about `bytes`
 /// in all, serialized.
 fn padded(first: &str, prefix: &str, bytes: usize) -> PerspectiveDiff {
-    let pad = "p".repeat(1_000);
+    let pad = link_pad();
     let mut additions = vec![link("did:key:alice", first)];
     additions.extend(
-        targets(&format!("{}-{}-", prefix, pad), bytes / 1_200)
+        targets(&format!("{}-{}-", prefix, pad), bytes / (pad.len() + 200))
             .iter()
             .map(|t| link("did:key:alice", t)),
     );
@@ -716,7 +723,7 @@ async fn one_large_queued_diff_goes_in_bounded_batches_and_a_failure_resends_onl
     // The second batch fails once.
     fake.fail_attempt.store(2, Ordering::SeqCst);
     let perspective = neighbourhood_perspective(&fake).await;
-    let pad = "p".repeat(1_000);
+    let pad = link_pad();
     let added = targets(&format!("add-{}-", pad), 2_500);
     let removed = targets(&format!("rm-{}-", pad), 500);
     let diff = PerspectiveDiff {
@@ -1540,7 +1547,7 @@ async fn the_push_after_publish_sends_the_whole_shared_set() {
 /// cap: no commit and no queued row holds the whole set.
 #[tokio::test(start_paused = true)]
 async fn a_large_shared_set_goes_and_queues_in_batches_of_the_cap() {
-    let prefix = format!("{}-", "p".repeat(1_000));
+    let prefix = format!("{}-", link_pad());
 
     let fake = Arc::new(FakeLanguage::default());
     let perspective = neighbourhood_perspective(&fake).await;
@@ -1577,7 +1584,7 @@ async fn a_large_shared_set_goes_and_queues_in_batches_of_the_cap() {
 /// took: a large publish does not send its first commits twice.
 #[tokio::test(start_paused = true)]
 async fn a_push_after_publish_that_fails_midway_queues_only_the_batches_not_sent() {
-    let prefix = format!("{}-", "p".repeat(1_000));
+    let prefix = format!("{}-", link_pad());
     let fake = Arc::new(FakeLanguage::default());
     let perspective = neighbourhood_perspective(&fake).await;
     store_many_shared(&perspective, &prefix, 3_000);
@@ -1610,7 +1617,7 @@ async fn a_push_after_publish_that_fails_midway_queues_only_the_batches_not_sent
 async fn push_after_publish_with_a_removal_during_the_first_batch(
     fake: &Arc<FakeLanguage>,
 ) -> (PerspectiveInstance, LinkExpression) {
-    let prefix = format!("{}-", "p".repeat(1_000));
+    let prefix = format!("{}-", link_pad());
     let perspective = neighbourhood_perspective(fake).await;
     let shared = store_many_shared(&perspective, &prefix, 3_000);
     let removed = Arc::new(std::sync::Mutex::new(None::<LinkExpression>));
@@ -1752,7 +1759,7 @@ async fn a_link_removed_while_a_failed_push_queues_the_rest_stays_removed() {
 /// batch) once; the fall-through's write of it goes through.
 #[tokio::test(start_paused = true)]
 async fn a_failed_queue_write_after_a_partial_push_loses_no_link() {
-    let prefix = format!("{}-", "p".repeat(1_000));
+    let prefix = format!("{}-", link_pad());
     let fake = Arc::new(FakeLanguage::default());
     let perspective = neighbourhood_perspective(&fake).await;
     let shared = store_many_shared(&perspective, &prefix, 4_000);
