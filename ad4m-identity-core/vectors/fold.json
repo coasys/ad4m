@@ -1145,7 +1145,7 @@
               "sign": "z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr"
             },
             {
-              "enc": "z6LSckrdiKrtfit19uPRwAK3WA7DLCaaUBrZGDLdTXkBSprp",
+              "enc": "z6LSckrdiKrtfit19uPRwAK3WA7DLCaaUBrZGDLdTXkBSppc",
               "id": "d3",
               "sign": "z6Mkmu4QQQajcBEcm7r2iumaUyNZ45t5tUuojTUUSzdX3kYr"
             }
@@ -1160,7 +1160,7 @@
               "cryptosuite": "eddsa-jcs-2022",
               "domain": "coasys:kel",
               "proofPurpose": "assertionMethod",
-              "proofValue": "z1fnhtz9hZtr83uh7CKkraaS4iWLJvBfWr7tU62A7mdBAeoMgF22y8qSKEEWhbSL3kV4fJKqQrLowXaY3MBBXx8k",
+              "proofValue": "z3JaUfLYva8kmpb5Bg3NHCLkCTQh9c7cfJfbe7KtYop7AjEa11EJU6yavuZe9GZWuJCVKfKnEwAk4NVefkM3FJD1M",
               "type": "DataIntegrityProof",
               "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#m0"
             }
@@ -1369,7 +1369,7 @@
             {
               "enc": "z6LSc4sHQ2fVcPSLNdN3FhYDveHwwy42eSWE3nfowN14k15n",
               "id": "d2",
-              "sign": "z6LSixYycqAJJYxUrYWjYazT2LXmuN4Tekinjxuh1Yz13FzA"
+              "sign": "z6LSixYycqAJJYxUrYWjYazT2LXmuN4Tekinjxuh1Yz13Fwx"
             }
           ],
           "coSig": "c",
@@ -1382,7 +1382,7 @@
               "cryptosuite": "eddsa-jcs-2022",
               "domain": "coasys:kel",
               "proofPurpose": "assertionMethod",
-              "proofValue": "z3NY2hVBy8yieWmyYaGBakkzJAsbRjzGohNvrkYsSjSn59gycycXdxe3Kb7zirmUQeRwJAXVb3Enf9xpNvXw3goWB",
+              "proofValue": "z4LtH3iu2rX3EkokCrKWvs8SfUURB1Q6zDWJ2eaPfG3jw9iZx3fwUP61cHEq5KkX9rerVB3x3iiQtGi6vJXG37zW1",
               "type": "DataIntegrityProof",
               "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#m0"
             }

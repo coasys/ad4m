@@ -155,7 +155,7 @@ wins over the default.
 `auth_status()` reports on the session every other tool uses: the token in
 your `Authorization` header, or the one `generate_jwt` / `login_email` /
 `verify_email_code` stored. `authenticated: true` means a tool call would
-pass; the answer also names the `principal` (`operator`, `app` or `user`),
+pass; the answer also names the `principal` (`operator`, `app`, `user` or `custody`),
 the `did` you act as and your `capabilities`. A token that stopped working
 (revoked, expired, logged out) answers `authenticated: false` with the
 reason in `error`. It and the other auth tools need no authentication
