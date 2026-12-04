@@ -5919,10 +5919,20 @@ impl PerspectiveInstance {
             if lang != "literal" {
                 let controller = crate::languages::LanguageController::global_instance();
                 let agent_context = context.clone();
-                return controller
+                return match controller
                     .expression_create(lang, value.clone(), &agent_context)
                     .await
-                    .map_err(Into::into);
+                {
+                    Ok(url) => Ok(url),
+                    // A language a purpose holds (a mount) refuses the write: the raw
+                    // content must not land in the graph in its place (#1915). Any other
+                    // language keeps the old fallback to the value as text.
+                    Err(e) if self.holds_purpose_language(lang).await => Err(e.into()),
+                    Err(e) => {
+                        log::warn!("Failed to create expression on {}: {}", lang, e);
+                        Ok(value.to_string())
+                    }
+                };
             }
         }
 

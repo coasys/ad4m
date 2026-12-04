@@ -227,6 +227,14 @@ impl PerspectiveInstance {
     /// language the purpose holds in this perspective (design §3.3), any
     /// other value is an address as before. A purpose with no language in
     /// force is an error that names it.
+    /// Whether a purpose in force in this perspective holds `language`.
+    pub(crate) async fn holds_purpose_language(&self, language: &str) -> bool {
+        self.purposes_in_force()
+            .await
+            .map(|purposes| purposes.values().any(|p| p.language() == Some(language)))
+            .unwrap_or(false)
+    }
+
     pub(crate) async fn resolve_language_ref(&self, value: String) -> Result<String, AnyError> {
         let Some(purpose) = value.strip_prefix(PURPOSE_PREFIX) else {
             return Ok(value);
