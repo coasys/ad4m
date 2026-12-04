@@ -444,6 +444,13 @@ section `replaceTrack` has to add; the offerer's sweep resends such an offer
 while it stays unanswered. T20 pins that with a lost ICE restart offer, which
 it causes through `onNetworkChange`.
 
+Mesh codecs: the two browsers negotiate with each other. Before the mesh
+applies a peer's description, it removes `max-fs` and `max-fr` from the VP9
+lines (`core/src/neighbourhood/meshSdp.ts`). Firefox adds them, and WebKit on
+GStreamer creates no VP9 encoder for a format that has them: it negotiates VP9
+and sends no video. WebKit moves to VP9 when its VP8 encoder fails mid-call
+(`Failed to encode frame`, seen under CPU load).
+
 Mesh presence (`core/src/neighbourhood/Session.ts`): each device in a mesh
 call puts two links into its agent's one online status, once, at join: a
 presence link (source `did#device`, `ad4m://session/in-call`, target the

@@ -2438,6 +2438,36 @@ describe("an unordered transport", () => {
         expect(alice.live().candidates[0]?.candidate).toBe("c0")
     })
 
+    // WebKit creates a VP9 encoder only for a format that is exactly
+    // profile-id. With Firefox's receive limits in the description it sends
+    // nothing once it moves to VP9, which it does when its VP8 encoder fails.
+    it.each(["offer", "answer"] as const)("applies a peer's %s without receive limits on VP9", async (type) => {
+        const alice = await makeMesh(bus, "did:alice", CALL_ID)
+        alice.mesh.setRoster(["did:alice", "did:aaron"])
+        await settle()
+
+        // As Firefox writes it, and (121) a profile the limits sit beside.
+        const sdp = (vp9: string[]) => [
+            "v=0",
+            "m=video 9 UDP/TLS/RTP/SAVPF 120 121 123",
+            "a=fmtp:120 max-fs=12288;max-fr=60",
+            "a=rtpmap:120 VP8/90000",
+            ...vp9,
+            "a=rtpmap:121 VP9/90000",
+            "a=rtpmap:123 VP9/90000",
+            "",
+        ].join("\r\n")
+        bus.deliver("did:aaron", {
+            ...offerFrom("did:aaron"),
+            description: { type, sdp: sdp(["a=fmtp:121 max-fs=12288;max-fr=60", "a=fmtp:123 profile-id=2;max-fs=12288;max-fr=60"]) },
+        })
+        await settle()
+        await settle()
+
+        expect(alice.live().remoteDescription).toEqual({ type, sdp: sdp(["a=fmtp:123 profile-id=2"]) })
+        expect(alice.errors).toEqual([])
+    })
+
     it("applies signalling one message at a time", async () => {
         // Two descriptions in one tick used to run concurrently and read the
         // collision state at a moment that was already stale.
