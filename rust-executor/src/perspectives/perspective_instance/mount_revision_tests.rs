@@ -178,3 +178,23 @@ async fn unmount_refuses_while_the_entry_in_force_is_dated_in_the_future() {
     );
     assert!(p.get_shape(&classes[0]).is_ok(), "the shapes were removed");
 }
+
+/// An unmount right after a mount signed in the same millisecond must not
+/// tie with it (a tie goes to the greater hash).
+#[tokio::test]
+async fn unmount_in_the_millisecond_of_the_entry_in_force_wins() {
+    let lang = load_mount_test_language().await;
+    for _ in 0..8 {
+        let (mut p, ctx) = mounted(&lang).await;
+        crate::perspectives::unregister_mount(&lang, &p.uuid);
+        let purpose = p.purpose_of(&lang).await.unwrap().unwrap();
+        let classes = p.purposes_in_force().await.unwrap()[&purpose]
+            .classes()
+            .to_vec();
+        let now = chrono::Utc::now();
+        let this_ms = chrono::DateTime::from_timestamp_millis(now.timestamp_millis()).unwrap();
+        p.hold_purpose_at(&purpose, &lang, classes, this_ms).await;
+        p.unmount_purpose_by(&purpose, &ctx).await.unwrap();
+        assert_eq!(p.purpose_of(&lang).await.unwrap(), None);
+    }
+}

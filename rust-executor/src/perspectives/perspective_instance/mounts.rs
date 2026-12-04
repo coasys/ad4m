@@ -601,15 +601,20 @@ impl PerspectiveInstance {
         // `future_slack` ahead. An empty entry signed now would lose to
         // such an entry, yet its diff would remove the purpose's shapes
         // (final review P2-1): refuse before writing anything.
-        if let Some(dated) = held
-            .and_then(|p| p.entry.as_ref())
-            .map(|e| e.timestamp)
-            .filter(|t| *t >= chrono::Utc::now())
-        {
-            return Err(anyhow!(
-                "cannot unmount purpose {purpose}: the entry in force is dated in the future \
-                 ({dated}); retry after {dated}"
-            ));
+        if let Some(dated) = held.and_then(|p| p.entry.as_ref()).map(|e| e.timestamp) {
+            if dated > chrono::Utc::now() {
+                return Err(anyhow!(
+                    "cannot unmount purpose {purpose}: the entry in force is dated in the future \
+                     ({dated}); retry after {dated}"
+                ));
+            }
+            // Entries are signed in whole milliseconds, and a tie goes to
+            // the greater hash: wait until the empty entry is dated after
+            // an entry signed in this same millisecond.
+            let after = dated + chrono::Duration::milliseconds(1);
+            if let Ok(wait) = (after - chrono::Utc::now()).to_std() {
+                tokio::time::sleep(wait).await;
+            }
         }
         let language = held.and_then(|p| p.language().map(str::to_string));
         let classes: Vec<String> = held.map(|p| p.classes().to_vec()).unwrap_or_default();
