@@ -515,8 +515,13 @@ impl PerspectiveInstance {
                 ));
             }
         }
-        if !call_groups.is_empty() {
+        // Refuse before any link value resolves: a custom resolver creates
+        // expressions it cannot undo (M1d), and so does an unheld call
+        // source refused only later (Lal, #1914 12-04).
+        let calls: Vec<CallRun> = call_groups.into_values().map(CallGroup::into_run).collect();
+        if !calls.is_empty() {
             Self::check_call_admission(batch_id, context)?;
+            self.authorise_call_sources(&calls).await?;
         }
         for (class, own, op, actions, value) in link_plans {
             if op != Op::Set {
@@ -558,10 +563,7 @@ impl PerspectiveInstance {
                 },
             );
         }
-        Ok(AbstractWrite {
-            runs,
-            calls: call_groups.into_values().map(CallGroup::into_run).collect(),
-        })
+        Ok(AbstractWrite { runs, calls })
     }
 
     /// The actions of `class` that do `op` to its property `own`. Setting a

@@ -304,7 +304,7 @@ async fn members_from_rows(
             resolver,
             0,
             select.link_status.as_ref(),
-            select.include_unverified,
+            select.verification(),
         )
         .await?;
     }

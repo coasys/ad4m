@@ -176,11 +176,15 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Method guard** (`Guard` in `api/guards.rs`): The rule that each RPC method registers for who may call it. Dispatch checks the method's capability, then this rule, before the handler runs. The word "guard" alone means this. Example: "The method guard `Owns` checks that the session's agent owns the perspective." [Access checks](agents/access/checks.md)
 
+**Mirror** (`MountWritten`, `mountedBy`): The unsigned Local links an executor writes from a mounted language's records for a single owner, identified by a private store mark. Example: "A resync updates the mirror." [Mounts](perspectives/mounts.md)
+
 **Model class** (SDK `Ad4mModel`, `@Model` in `core/src/model/decorators.ts`): A TypeScript class whose decorators generate a subject class and whose methods run model queries. Example: "`Message` is a model class, so `Message.findAll()` runs a model query." [Model classes](agents/interfaces/typescript-sdk/model-classes.md)
 
 **Model query** (`execute_model_query`, `ModelQueryInput`, `ModelShape`): A query for the instances of subject classes, which the executor builds from their SHACL shapes and runs. Example: "The model query returns all `Message` instances with `author` equal to Alice." [Model queries](perspectives/querying/model-queries.md)
 
 **Monotonic predicate** (`MONOTONIC_PREDICATES`, `Ending` in `perspectives/monotonic.rs`): A predicate, such as any predicate under `ad4m://flow/` and `ad4m://acceptedBy`, under which no diff removes a `Shared` link. Such a link ends only by its author's tombstone (`is_retractable`), or never (`ad4m://retracted`, `ad4m://monotonic`, `ad4m://flow/role_grant_revoked`). Example: "A peer's diff cannot remove a `Shared` link under `ad4m://acceptedBy`." [Link write path](perspectives/links/write-path.md)
+
+**Mount entry** (`SharedMount`): A signed Shared link binding a purpose to a language, a shapes version and class claims; a null language empties the purpose. Example: "The mount entry names the language used for tasks." [Mounts](perspectives/mounts.md)
 
 **Multi-user mode** (`enable_multi_user`, `Ad4mDb::get_multi_user_enabled`): The executor setting that lets anonymous callers sign up and log in as managed agents. Example: "In multi-user mode, a caller signs up with an email and gets a managed agent." [Managed agents](agents/executor/managed-agents.md)
 
@@ -196,7 +200,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Operator record** (`record_operator_at_init`, `operator_record`, `first_link_check`): The `did:scid` that `ad4m-executor init --operator`, or the accepted first join of a desktop executor, records as the operator's identity. The main agent's first link to an identity must go to it, and a key login with it gets the operator role. Example: "The main agent can join only the identity the operator record names." [Person identity](agents/identity/person-identity/README.md)
 
-**Owner** (`PerspectiveHandle.owners`, `is_owned_by`): An agent whose DID is in the `owners` list of a perspective, which lets the agent reach that perspective. Agents of one executor that join the same neighbourhood share one perspective as its owners. Example: "Alice and Bob are owners of the shared perspective on this executor." [Access checks](agents/access/checks.md)
+**Owner** (`PerspectiveHandle.owners`, `is_owned_by`): An agent whose DID is in the `owners` list of a perspective, which lets the agent reach that perspective. Agents of one executor that join the same neighbourhood share one perspective as its owners. A second owner's join is refused when that perspective has a mount binding in force, local mount work, or marked mirror data. Example: "Alice and Bob are owners of the shared perspective on this executor." [Access checks](agents/access/checks.md)
 
 **Oxigraph store** (`SparqlStore` in `perspectives/sparql_store.rs`, `make_reifier_iri`): The store that holds all links of one perspective, on RocksDB. For each link, a reifier holds the author, timestamp, proof, verdict and link status. Example: "The Oxigraph store keeps the link's proof on its reifier." [Oxigraph store](perspectives/links/oxigraph-store.md) — not: SPARQL store
 
@@ -219,6 +223,10 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **Publishing (a language)** (`publish_language`, `apply_template`): Storing a bundle and its signed language meta in the language language. Example: "Publishing the language gives its address." [Installing languages](languages/runtime/installing/README.md)
 
 **Publishing (a neighbourhood)** (`neighbourhood.publish`, `neighbourhood_publish_from_perspective_with_context`): Storing a neighbourhood expression for a perspective and recording its URL on that perspective. The perspective is then a neighbourhood. Example: "`neighbourhood.publish` turns Alice's perspective into a neighbourhood." [Publishing and joining](perspectives/neighbourhoods/publishing-and-joining.md)
+
+**Purpose** (`SharedMount.purpose`): The name of a language binding in a perspective. Example: "The tasks purpose holds one language." [Mounts](perspectives/mounts.md)
+
+**Record** (`MountEntry`): One item a mounted language returns, with a class, address, data and optional author and timestamp. Example: "The record becomes links in the mirror." [Mounts](perspectives/mounts.md)
 
 **Record receipt** (`RecordReceipt`): The identity store's signed statement that it accepted one version of a private record at a seq of the key log (with the hash of the event there) and at a store time. Example: "The reader checks the record receipt before it opens the record." [Private record](agents/identity/person-identity/private-record.md)
 

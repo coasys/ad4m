@@ -138,6 +138,7 @@ Beside agents, languages and perspectives, the executor holds AI, SFU, Holochain
       - [Interpretation](perspectives/social-dna/interpretation/README.md)
         - [Interpretation overlay](perspectives/social-dna/interpretation/overlay.md)
         - [Auto-processor](perspectives/social-dna/interpretation/auto-processor.md)
+    - [Mounts](perspectives/mounts.md)
     - [Neighbourhoods](perspectives/neighbourhoods/README.md)
       - [Publishing and joining](perspectives/neighbourhoods/publishing-and-joining.md)
       - [Neighbourhood sync](perspectives/neighbourhoods/sync.md)

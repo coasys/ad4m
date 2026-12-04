@@ -128,8 +128,8 @@ pub struct MountShapeEntry {
 }
 
 /// The `mountShapes()` answer — the classes this language exposes in a
-/// mounted perspective, plus the format version the mount engine keys
-/// re-installs on.
+/// mounted perspective, plus their format version. A mismatch reports
+/// `shapesBehind`; an owner adopts it by mounting again.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MountShapes {
     pub version: String,

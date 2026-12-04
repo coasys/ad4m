@@ -20,6 +20,8 @@ import { getPropertiesMetadata, getRelationsMetadata } from "../model/decorators
 import { AllInstancesResult } from "../model/types";
 import type { LiveOptions, LiveQuery, SparqlRows } from "./LiveQuery";
 import type { TranscriptTurn } from "../generated/api";
+import type { MountSyncReport } from "../generated/api/MountSyncReport";
+import type { MountInfo } from "../generated/api/MountInfo";
 import type { AgentMessage } from "../generated/api/AgentMessage";
 import type { AgentReply } from "../generated/api/AgentReply";
 import type { JsonValue } from "../generated/api/serde_json/JsonValue";
@@ -568,6 +570,42 @@ export class PerspectiveProxy {
     async subjectClassesOf(uris: string[]): Promise<Record<string, string[]>> {
         if (uris.length === 0) return {};
         return await this.#client.subjectClassesOf(this.#handle.uuid, uris);
+    }
+
+    /**
+     * Mount a language into this perspective: the executor installs the
+     * language's `mountShapes()`, reads `mountSnapshot()`, and keeps the
+     * records in step as local links — model queries, SPARQL and
+     * subscriptions then see them like any other instances.
+     * Missing or empty record authors fall back to the language address;
+     * missing or empty timestamps fall back to the mirror write time.
+     *
+     * The mount is a neighbourhood decision: one shared, signed entry under
+     * `ad4m://dna` names the `purpose` (what the language is for, e.g.
+     * `file-storage`; default: the language's name) and the language.
+     */
+    async mount(languageAddress: string, purpose?: string): Promise<boolean> {
+        return await this.#client.mount(this.#handle.uuid, languageAddress, purpose);
+    }
+
+    /** Drop a mount: every record link it expanded, plus the mount link itself. */
+    async unmount(languageAddress: string): Promise<boolean> {
+        return await this.#client.unmount(this.#handle.uuid, languageAddress);
+    }
+
+    /**
+     * Re-read the mounted language's snapshot and apply the diff.
+     * Returns how many links the sync added and removed. Duplicate owned
+     * triples keep the oldest copy, then the least author and reifier on ties.
+     */
+    async syncMount(languageAddress: string): Promise<MountSyncReport> {
+        return await this.#client.syncMount(this.#handle.uuid, languageAddress);
+    }
+
+    /** Every purpose in force: its language, shapes version, classes,
+     *  phase on this node, and the member who wrote the entry. */
+    async mounts(): Promise<MountInfo[]> {
+        return await this.#client.mounts(this.#handle.uuid);
     }
 
     /**

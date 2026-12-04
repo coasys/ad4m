@@ -19,7 +19,7 @@ use crate::agent::AgentContext;
 use crate::mcp::shacl;
 use crate::perspectives::model_query::existence_predicates;
 use crate::perspectives::perspective_instance::PerspectiveInstance;
-use crate::types::{Link, LinkExpression, LinkQuery, LinkStatus};
+use crate::types::{DecoratedLinkExpression, Link, LinkExpression, LinkQuery, LinkStatus};
 use deno_core::anyhow::anyhow;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -896,8 +896,9 @@ pub(crate) async fn add_to_collection_with(
 
 /// A required collection keeps a member: after the removals and additions of one update, an
 /// instance whose `collection` has none left is refused, as `set: []` is. Replacing the last
-/// member in the same update passes. Reads the committed members once, records that read, and
-/// decides on it overlaid with the batch's staged work.
+/// member in the same update passes. Reads committed members once and overlays the batch's
+/// staged work. Graph-backed membership is recorded for commit; call-backed membership
+/// accepts signed or mounted links and checks the intended result before calling the language.
 pub(super) async fn require_members_left(
     perspective: &PerspectiveInstance,
     class_name: &str,
@@ -937,8 +938,9 @@ pub(super) async fn require_members_left(
         predicate: Some(predicate),
         ..Default::default()
     };
-    // The answer rests on the members the store holds: a standalone commit expects them
-    // still held, so a concurrent removal of the member this one counts on is refused.
+    // Graph removals depend on members staying held until commit. A call-backed
+    // collection is checked before invoking the language; its returned delta may
+    // replace these very links before the graph batch commits.
     let committed = perspective.get_links(&query).await.map_err(|e| {
         failed(
             &class_name,
@@ -948,7 +950,7 @@ pub(super) async fn require_members_left(
             e,
         )
     })?;
-    if let Some(source) = &query.source {
+    if let Some(source) = query.source.as_ref().filter(|_| call_changes.is_none()) {
         perspective
             .record_read(
                 &batch_id.map(str::to_string),
@@ -965,13 +967,38 @@ pub(super) async fn require_members_left(
             hook().await;
         }
     }
-    // Decided from the read just recorded, not a second one: a write that lands between two
-    // reads would be counted here yet be gone at the commit, which accepts the recorded set.
-    let mirrored = committed.iter().any(|link| link.proof.valid == Some(true));
+    // Ordinary write preflight uses SignedOrMounted, just like instance lookup.
+    // Keep the accepted reifiers from this read when overlaying the staged graph.
+    let mut accepted = std::collections::HashSet::new();
+    if call_changes.is_some() {
+        for link in &committed {
+            if link.proof.valid == Some(true)
+                || perspective
+                    .sparql_store
+                    .is_mount_link(link)
+                    .map_err(|error| {
+                        failed(
+                            &class_name,
+                            WriteStep::ReadCollection {
+                                collection: collection.to_string(),
+                            },
+                            error,
+                        )
+                    })?
+            {
+                accepted.insert(crate::perspectives::sparql_store::reifier_of(link));
+            }
+        }
+    }
+    let mirrored = !accepted.is_empty();
+    let counts = |link: &DecoratedLinkExpression| {
+        link.proof.valid == Some(true)
+            || accepted.contains(&crate::perspectives::sparql_store::reifier_of(link))
+    };
     let left = perspective.overlay_batch(committed, &query, batch_id).await;
     let mut members: Vec<String> = left
         .into_iter()
-        .filter(|e| call_changes.is_none() || e.link.proof.valid == Some(true))
+        .filter(|e| call_changes.is_none() || counts(&e.link))
         .map(|e| e.link.data.target)
         .collect();
     if let Some((remove, add, set)) = call_changes {

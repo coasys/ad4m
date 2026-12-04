@@ -35,7 +35,7 @@ Publishing:
 1. `language.publish` (refused to user sessions) reads `languagePath` from the executor's file system, hashes it, and calls `expressionCreate({bundle, meta})` on the language language as the main agent.
 2. `language.applyTemplate` builds a templated copy and publishes it as the caller (`ctx.acts_as()`), so managed agents can create neighbourhoods.
 3. `language.publish` then loads the new bundle before it returns. `language.applyTemplate` returns the address first and loads the bundle in the background through `install_language`. A neighbourhood publish with that address waits for this install.
-4. `language.applyTemplateLocal` templates a source bundle already on disk (`apply_template_local`), saves and loads the copy and publishes nothing, so a secret in the template data stays on the executor. It refuses a source with a `var happ = ` line.
+4. `language.applyTemplateLocal` templates a source bundle already on disk (`apply_template_local`), saves and loads the copy and publishes nothing. Template parameters are public metadata; per-user secrets belong in local language settings. It refuses a source with a `var happ = ` line.
 
 </details>
 

@@ -83,6 +83,7 @@ async fn m1c_fixed_endpoint_does_not_make_required_membership_fresh() {
         )
         .await
         .unwrap();
+    perspective.hold_call_purposes(&shape.to_string()).await;
     let result = call(
         "perspective.mutate",
         json!({"uuid":p.0,"ops":[
@@ -103,7 +104,7 @@ async fn m1c_fixed_endpoint_does_not_make_required_membership_fresh() {
     assert!(error.1.contains("not safe to repeat"), "{error:?}");
     assert!(error.1.contains("authoritative membership"), "{error:?}");
     let snapshot = crate::languages::LanguageController::global_instance()
-        .mount_snapshot(&lang)
+        .mount_snapshot(&lang, &crate::agent::AgentContext::main_agent())
         .await
         .unwrap();
     assert_eq!(
@@ -251,7 +252,7 @@ async fn create_partial_effects(harness: bool, throw_in_constructor: bool) {
         );
     }
     let snapshot = crate::languages::LanguageController::global_instance()
-        .mount_snapshot(&lang)
+        .mount_snapshot(&lang, &crate::agent::AgentContext::main_agent())
         .await
         .unwrap();
     assert_eq!(

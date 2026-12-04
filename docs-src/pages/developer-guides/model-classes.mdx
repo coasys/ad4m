@@ -1799,5 +1799,8 @@ and returns its result or partial-effects error. Required collection removals co
 a call setter's replacement and additions in the same update, and refuse when
 authoritative membership is unavailable. A collection prepared as a language call
 is refused if a concurrent shape change removes its call actions before dispatch.
+Their preflight accepts signed members and unsigned members marked by the mount
+engine. The call's delta may refresh those members before the graph batch commits.
+Flow evidence queries still accept only signed links.
 Do not use a caller-owned batch or `Ad4mModel.transaction` for these writes: the
 executor refuses the call before invoking the language.

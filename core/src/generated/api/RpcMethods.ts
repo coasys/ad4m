@@ -118,6 +118,8 @@ import type { LogTailParams } from "./LogTailParams";
 import type { LoginWithKeyParams } from "./LoginWithKeyParams";
 import type { Model } from "./Model";
 import type { ModelStatus } from "./ModelStatus";
+import type { MountInfo } from "./MountInfo";
+import type { MountSyncReport } from "./MountSyncReport";
 import type { NeighbourhoodBroadcastParams } from "./NeighbourhoodBroadcastParams";
 import type { NeighbourhoodOnlineStatusParams } from "./NeighbourhoodOnlineStatusParams";
 import type { NeighbourhoodSignalParams } from "./NeighbourhoodSignalParams";
@@ -152,6 +154,7 @@ import type { PerspectiveLinkMutationsParams } from "./PerspectiveLinkMutationsP
 import type { PerspectiveMintFlowReceiptParams } from "./PerspectiveMintFlowReceiptParams";
 import type { PerspectiveMintFlowReceiptResult } from "./PerspectiveMintFlowReceiptResult";
 import type { PerspectiveModelQueryParams } from "./PerspectiveModelQueryParams";
+import type { PerspectiveMountParams } from "./PerspectiveMountParams";
 import type { PerspectiveMutateParams } from "./PerspectiveMutateParams";
 import type { PerspectiveMutateResult } from "./PerspectiveMutateResult";
 import type { PerspectiveProposeFlowTransitionParams } from "./PerspectiveProposeFlowTransitionParams";
@@ -411,6 +414,8 @@ export interface RpcMethods {
   "perspective.linkMutations": { params: PerspectiveLinkMutationsParams; result: PerspectiveLinkDiff };
   "perspective.mintFlowReceipt": { params: PerspectiveMintFlowReceiptParams; result: PerspectiveMintFlowReceiptResult };
   "perspective.modelQuery": { params: PerspectiveModelQueryParams; result: string };
+  "perspective.mount": { params: PerspectiveMountParams; result: boolean };
+  "perspective.mounts": { params: PerspectiveUuidParams; result: Array<MountInfo> };
   "perspective.mutate": { params: PerspectiveMutateParams; result: PerspectiveMutateResult };
   "perspective.proposeFlowTransition": { params: PerspectiveProposeFlowTransitionParams; result: ProposeOutcome };
   "perspective.publishSnapshot": { params: PerspectiveUuidParams; result: string };
@@ -432,6 +437,8 @@ export interface RpcMethods {
   "perspective.snapshot": { params: PerspectiveUuidParams; result: DecoratedPerspective | null };
   "perspective.subjectClassesOf": { params: PerspectiveSubjectClassesOfParams; result: { [key in string]: Array<string> } };
   "perspective.subscribe": { params: PerspectiveSubscribeParams; result: PerspectiveSubscribed };
+  "perspective.syncMount": { params: PerspectiveMountParams; result: MountSyncReport };
+  "perspective.unmount": { params: PerspectiveMountParams; result: boolean };
   "perspective.update": { params: PerspectiveUpdateParams; result: PerspectiveHandle };
   "perspective.updateLink": { params: PerspectiveUpdateLinkParams; result: DecoratedLinkExpression };
   "perspective.verifyFlowReceipt": { params: PerspectiveVerifyFlowReceiptParams; result: PerspectiveFlowReceiptVerdict };
@@ -580,6 +587,7 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "perspective.getSubjectData",
   "perspective.interpretationOverlays",
   "perspective.modelQuery",
+  "perspective.mounts",
   "perspective.queryLinks",
   "perspective.queryProlog",
   "perspective.querySparql",
@@ -640,9 +648,11 @@ export const LONG_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "language.publish",
   "neighbourhood.join",
   "neighbourhood.publish",
+  "perspective.mount",
   "perspective.runAgent",
   "perspective.runInterpretation",
   "perspective.runInterpretationWithHarness",
+  "perspective.syncMount",
   "runtime.importData",
   "runtime.restartHolochain",
 ]);

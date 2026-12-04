@@ -36,6 +36,7 @@ async fn admission_before_resolution(abstract_update: bool, caller_batch: bool) 
             )
             .await
             .unwrap();
+        perspective.hold_call_purposes(&other.to_string()).await;
         call("perspective.addLink", json!({"uuid":p.0,"link":{"source":id,"predicate":"rdf://type","target":"test://Other"}})).await.unwrap();
     }
     let op = if abstract_update {
@@ -120,6 +121,10 @@ async fn m1d_destructors_keep_distinct_params_and_deduplicate_identical_calls() 
         )
         .await
         .unwrap();
+    crate::perspectives::get_perspective(&p.0)
+        .unwrap()
+        .hold_call_purposes(&shape.to_string())
+        .await;
     call(
         "perspective.addLink",
         json!({"uuid":p.0,"link":{"source":id,"predicate":"rdf://type","target":"test://Other"}}),
@@ -180,6 +185,10 @@ async fn m1d_later_constructor_failure_preserves_the_first_minted_id() {
         )
         .await
         .unwrap();
+    crate::perspectives::get_perspective(&p.0)
+        .unwrap()
+        .hold_call_purposes(&shape.to_string())
+        .await;
     let err = build_handler_map()
         .dispatch(
             "perspective.mutate",

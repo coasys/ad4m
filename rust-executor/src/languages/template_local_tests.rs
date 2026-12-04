@@ -1,7 +1,7 @@
 //! `apply_template_local`: template a bundle on this machine only — read the
 //! source from the local languages directory, save it and load it. The
-//! template data may hold a secret (an Acorn project passphrase), so the
-//! language language is never asked and nothing is published.
+//! language language is never asked and nothing is published. Template data
+//! is public metadata; per-user secrets belong in local language settings.
 
 use super::error::LanguageError;
 use super::language_runtime::{LanguageOperation, LanguageRuntimeRequest};
@@ -15,10 +15,10 @@ use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedReceiver;
 use uuid::Uuid;
 
-/// The fixture source: one marked variable `seed` at its `<to-be-filled>`
+/// The fixture source: one marked variable `dataset` at its `<to-be-filled>`
 /// placeholder (what `unfilled_template_variables` reports), an `interactions`
-/// that answers the templated `seed` on the `project` address.
-const SEEDED_SOURCE: &str = "//!@ad4m-template-variable\nconst seed = \"<to-be-filled>\";\nexport const name = \"seeded\";\nexport async function init() {}\nexport function interactions(a) { return a === \"project\" ? [{ name: \"seed\", label: \"seed\", parameters: [], execute: async () => seed }] : []; }\n";
+/// that answers the templated `dataset` on the `project` address.
+const DATASET_SOURCE: &str = "//!@ad4m-template-variable\nconst dataset = \"<to-be-filled>\";\nexport const name = \"dataseted\";\nexport async function init() {}\nexport function interactions(a) { return a === \"project\" ? [{ name: \"dataset\", label: \"dataset\", parameters: [], execute: async () => dataset }] : []; }\n";
 
 fn setup() -> LanguageController {
     crate::test_utils::init_v8_platform();
@@ -35,10 +35,10 @@ fn template_data(entries: &[(&str, &str)]) -> Map<String, JsonValue> {
         .collect()
 }
 
-/// Save `SEEDED_SOURCE` and return its address (the `base` of a test).
+/// Save `DATASET_SOURCE` and return its address (the `base` of a test).
 fn save_base(controller: &LanguageController) -> String {
     controller
-        .save_language_bundle(SEEDED_SOURCE, None)
+        .save_language_bundle(DATASET_SOURCE, None)
         .unwrap()
         .0
 }
@@ -98,20 +98,20 @@ async fn install_fake_language_language(
 }
 
 #[tokio::test]
-async fn same_seed_gives_same_address() {
+async fn same_dataset_gives_same_address() {
     let controller = setup();
     let base = save_base(&controller);
 
     let first = controller
-        .apply_template_local(&base, template_data(&[("seed", "x")]))
+        .apply_template_local(&base, template_data(&[("dataset", "x")]))
         .await
         .unwrap();
     let second = controller
-        .apply_template_local(&base, template_data(&[("seed", "x")]))
+        .apply_template_local(&base, template_data(&[("dataset", "x")]))
         .await
         .unwrap();
     let other = controller
-        .apply_template_local(&base, template_data(&[("seed", "y")]))
+        .apply_template_local(&base, template_data(&[("dataset", "y")]))
         .await
         .unwrap();
 
@@ -120,16 +120,16 @@ async fn same_seed_gives_same_address() {
 }
 
 #[tokio::test]
-async fn the_templated_language_is_loaded_and_sees_its_seed() {
+async fn the_templated_language_is_loaded_and_sees_its_dataset() {
     let controller = setup();
     let base = save_base(&controller);
 
     let address = controller
-        .apply_template_local(&base, template_data(&[("seed", "x")]))
+        .apply_template_local(&base, template_data(&[("dataset", "x")]))
         .await
         .unwrap();
 
-    let result = interact(&format!("{address}://project"), "seed", json!({}))
+    let result = interact(&format!("{address}://project"), "dataset", json!({}))
         .await
         .unwrap();
     assert_eq!(result, json!("x"));
@@ -140,22 +140,22 @@ async fn the_templated_language_is_loaded_and_sees_its_seed() {
 /// reload would set back to zero.
 #[tokio::test]
 async fn applying_the_same_data_again_keeps_the_loaded_runtime() {
-    const COUNTING_SOURCE: &str = "//!@ad4m-template-variable\nconst seed = \"<to-be-filled>\";\nlet count = 0;\nexport const name = \"counting\";\nexport async function init() {}\nexport function interactions(a) { return a === \"project\" ? [{ name: \"bump\", label: \"bump\", parameters: [], execute: async () => ++count }] : []; }\n";
+    const COUNTING_SOURCE: &str = "//!@ad4m-template-variable\nconst dataset = \"<to-be-filled>\";\nlet count = 0;\nexport const name = \"counting\";\nexport async function init() {}\nexport function interactions(a) { return a === \"project\" ? [{ name: \"bump\", label: \"bump\", parameters: [], execute: async () => ++count }] : []; }\n";
     let controller = setup();
     let (base, _) = controller
         .save_language_bundle(COUNTING_SOURCE, None)
         .unwrap();
-    let seed = Uuid::new_v4().to_string();
+    let dataset = Uuid::new_v4().to_string();
 
     let address = controller
-        .apply_template_local(&base, template_data(&[("seed", seed.as_str())]))
+        .apply_template_local(&base, template_data(&[("dataset", dataset.as_str())]))
         .await
         .unwrap();
     let url = format!("{address}://project");
     assert_eq!(interact(&url, "bump", json!({})).await.unwrap(), json!(1));
 
     let again = controller
-        .apply_template_local(&base, template_data(&[("seed", seed.as_str())]))
+        .apply_template_local(&base, template_data(&[("dataset", dataset.as_str())]))
         .await
         .unwrap();
     assert_eq!(again, address);
@@ -166,8 +166,8 @@ async fn applying_the_same_data_again_keeps_the_loaded_runtime() {
     );
 }
 
-/// The source comes from this machine's languages directory; the template data
-/// may hold a secret. The language language must not see a single request —
+/// The source comes from this machine's languages directory.
+/// The language language must not see a single request —
 /// fetching the source from it (as `language_apply_template_on_source` does)
 /// turns this test red.
 #[tokio::test]
@@ -177,7 +177,7 @@ async fn the_language_language_is_never_asked() {
     let base = save_base(&controller);
 
     let result = controller
-        .apply_template_local(&base, template_data(&[("seed", "x")]))
+        .apply_template_local(&base, template_data(&[("dataset", "x")]))
         .await;
 
     controller.system_addresses.lock().await.language_language = previous;
@@ -200,11 +200,11 @@ async fn the_language_language_is_never_asked() {
 async fn a_source_with_var_happ_is_refused() {
     let controller = setup();
     let (base, _) = controller
-        .save_language_bundle(&format!("var happ = \"x\";\n{SEEDED_SOURCE}"), None)
+        .save_language_bundle(&format!("var happ = \"x\";\n{DATASET_SOURCE}"), None)
         .unwrap();
 
     let error = controller
-        .apply_template_local(&base, template_data(&[("seed", "x")]))
+        .apply_template_local(&base, template_data(&[("dataset", "x")]))
         .await
         .unwrap_err();
 
@@ -225,7 +225,7 @@ async fn an_unfilled_variable_is_refused() {
         .await
         .unwrap_err();
 
-    assert!(error.to_string().contains("seed"), "{error}");
+    assert!(error.to_string().contains("dataset"), "{error}");
 }
 
 #[tokio::test]
@@ -234,7 +234,7 @@ async fn an_unknown_source_is_not_found() {
     let address = format!("QmMissing{}", Uuid::new_v4().simple());
 
     let error = controller
-        .apply_template_local(&address, template_data(&[("seed", "x")]))
+        .apply_template_local(&address, template_data(&[("dataset", "x")]))
         .await
         .unwrap_err();
 
@@ -252,7 +252,7 @@ async fn a_source_that_is_not_a_plain_address_is_refused() {
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(
         outside.join("bundle.js"),
-        "//!@ad4m-template-variable\nconst seed = \"\";\n",
+        "//!@ad4m-template-variable\nconst dataset = \"\";\n",
     )
     .unwrap();
     let escape = format!("../{}", outside.file_name().unwrap().to_string_lossy());
@@ -267,7 +267,7 @@ async fn a_source_that_is_not_a_plain_address_is_refused() {
         "Qm abc",
     ] {
         let error = controller
-            .apply_template_local(address, template_data(&[("seed", "x")]))
+            .apply_template_local(address, template_data(&[("dataset", "x")]))
             .await
             .unwrap_err();
         assert!(

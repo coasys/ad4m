@@ -296,6 +296,49 @@ impl PerspectiveInstance {
         shapes: Vec<SHACLShape>,
         context: &AgentContext,
     ) -> Result<RegisterResult, AnyError> {
+        self.register_shapes_with(shapes, LinkMutations::default(), &[], context)
+            .await
+    }
+
+    /// [`Self::register_shapes`], with `extra` mutations and the removal of
+    /// the own shape links of the classes in `drop_classes` committed in the
+    /// same diff (one `link_mutations` call, one link-language commit). A
+    /// mount writes its shapes and its entry this way (mount design §2.4).
+    pub(crate) async fn register_shapes_with(
+        &mut self,
+        shapes: Vec<SHACLShape>,
+        extra: LinkMutations,
+        drop_classes: &[String],
+        context: &AgentContext,
+    ) -> Result<RegisterResult, AnyError> {
+        self.register_shapes_inner(shapes, extra, drop_classes, context, false)
+            .await
+    }
+
+    /// [`Self::register_shapes_with`] for a caller that already holds
+    /// `sdna_change_mutex` (a mount checks its classes and writes them under
+    /// one hold, so no other registration lands in between).
+    pub(crate) async fn register_shapes_holding_sdna_lock(
+        &mut self,
+        shapes: Vec<SHACLShape>,
+        extra: LinkMutations,
+        drop_classes: &[String],
+        context: &AgentContext,
+    ) -> Result<RegisterResult, AnyError> {
+        self.register_shapes_inner(shapes, extra, drop_classes, context, true)
+            .await
+    }
+
+    async fn register_shapes_inner(
+        &mut self,
+        shapes: Vec<SHACLShape>,
+        extra: LinkMutations,
+        drop_classes: &[String],
+        context: &AgentContext,
+        sdna_held: bool,
+    ) -> Result<RegisterResult, AnyError> {
+        let has_extra =
+            !extra.additions.is_empty() || !extra.removals.is_empty() || !drop_classes.is_empty();
         let mut expected: BTreeMap<String, Vec<Link>> = BTreeMap::new();
         for shape in shapes {
             let target_class = shape.target_class.clone();
@@ -330,7 +373,7 @@ impl PerspectiveInstance {
         // committed after it — the answer describes the state just before
         // its commit, what this call would see had it taken the mutex
         // first.
-        if let Some((own_links, generation)) = self.shape_own_links()? {
+        if let Some((own_links, generation)) = self.shape_own_links()?.filter(|_| !has_extra) {
             let all_unchanged = expected.iter().all(|(target_class, links)| {
                 let wanted: BTreeSet<Triple> = links.iter().map(triple).collect();
                 own_links.get(target_class) == Some(&wanted)
@@ -346,13 +389,27 @@ impl PerspectiveInstance {
         }
 
         let mutex = self.sdna_change_mutex.clone();
-        let _guard = mutex.lock().await;
+        let _guard = if sdna_held {
+            None
+        } else {
+            Some(mutex.lock().await)
+        };
 
         self.refuse_held_shape_uris(&shape_uris)?;
 
         let mut unchanged = Vec::new();
         let mut written = Vec::new();
-        let mut mutations = LinkMutations::default();
+        let mut mutations = extra;
+        for target_class in drop_classes {
+            if expected.contains_key(target_class) {
+                continue;
+            }
+            mutations.removals.extend(
+                self.own_shape_links(target_class)?
+                    .into_iter()
+                    .map(Into::into),
+            );
+        }
         for (target_class, links) in expected {
             let wanted: BTreeSet<Triple> = links.iter().map(triple).collect();
             let stored = self.own_shape_links(&target_class)?;
@@ -380,7 +437,8 @@ impl PerspectiveInstance {
             written.push(target_class);
         }
 
-        if !written.is_empty() {
+        if !written.is_empty() || !mutations.additions.is_empty() || !mutations.removals.is_empty()
+        {
             self.link_mutations(mutations, LinkStatus::Shared, context)
                 .await?;
             // The write dropped every cached shape (`write_link_diff`): the

@@ -9732,16 +9732,15 @@ async fn links_rejects_a_reverse_relation_name() {
 /// [`ROLE_SHAPE_JSON`] instead of a stub that decides membership by looking
 /// for the DID in the query text. Here nothing but `model_query` decides.
 ///
-/// [`seed_role`] links do not verify, so it reads through
-/// [`fixture_query_from_json`] (#1113 opt-in): the tests are about the DID
-/// gate, not signatures.
+/// Role evidence uses real signatures and the signed-only policy applied by
+/// the flow engine.
 struct RoleStore(SparqlStore);
 
 #[async_trait::async_trait]
 impl crate::perspectives::flow_evaluator::RequiresQueryable for RoleStore {
     async fn model_query(&self, class_name: &str, query_json: &str) -> anyhow::Result<String> {
         let input: ModelQueryInput = serde_json::from_str(query_json)?;
-        let result = fixture_query_from_json(&self.0, class_name, &input, ROLE_SHAPE_JSON)
+        let result = execute_model_query_from_json(&self.0, class_name, &input, ROLE_SHAPE_JSON)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(serde_json::to_string(&result)?)
@@ -9783,6 +9782,15 @@ async fn a_did_collection_role_gate_does_not_admit_a_non_member() {
     let mallory = "did:key:zMallory";
     let store = SparqlStore::new(None).unwrap();
     seed_role(&store, "role://instance/1", alice, false);
+    let admin = crate::agent::signatures::TestSigner::generate();
+    // The role gate reads signed evidence; preserve the fixture's stated times.
+    for link in store.get_all_links(&crate::perspectives::sparql_store::EvalStop::none()).unwrap() {
+        store.remove_link(&LinkExpression::from(link.clone())).unwrap();
+        let timestamp = chrono::DateTime::parse_from_rfc3339(&link.timestamp).unwrap().to_utc();
+        let mut signed = LinkExpression::from(admin.sign_at(link.data, timestamp));
+        signed.status = link.status;
+        store.add_link(&signed).unwrap();
+    }
     let store = RoleStore(store);
     let record = FlowInstanceRecord {
         flow_uri: "delivery://DeliveryFlow".into(),
@@ -9799,14 +9807,14 @@ async fn a_did_collection_role_gate_does_not_admit_a_non_member() {
     let cases: Vec<(&str, Value)> = vec![
         ("top level: didProperty beside `author` (the reviewed route, per-link since #1122)",
          json!({ "className": "Reviewer", "didProperty": "members",
-                 "where": { "author": ROLE_ADMIN } })),
+                 "where": { "author": admin.did } })),
         ("top level: `$did` on the collection beside `author`",
          json!({ "className": "Reviewer",
-                 "where": { "members": "$did", "author": ROLE_ADMIN } })),
+                 "where": { "members": "$did", "author": admin.did } })),
         ("`or`: the DID condition beside `author` in a branch",
          json!({ "className": "Reviewer",
                  "or": [{ "className": "Reviewer",
-                          "where": { "members": "$did", "author": ROLE_ADMIN } }] })),
+                          "where": { "members": "$did", "author": admin.did } }] })),
         ("top level: didProperty beside an unpushable sibling",
          json!({ "className": "Reviewer", "didProperty": "members",
                  "where": { "timestamp": since_t0 } })),

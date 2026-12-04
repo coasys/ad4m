@@ -573,8 +573,8 @@ async fn apply_template_publishes_as_the_calling_session() {
 }
 
 /// `language.applyTemplateLocal` templates on this machine only: the templated
-/// language saves and loads, but nothing reaches the language language — the
-/// template data may hold a secret (an Acorn project passphrase).
+/// language saves and loads, but nothing reaches the language language.
+/// Its template parameters remain public metadata, not per-user secrets.
 #[tokio::test]
 async fn apply_template_local_publishes_nothing() {
     crate::test_utils::setup_wallet();
@@ -585,7 +585,7 @@ async fn apply_template_local_publishes_nothing() {
         "language.applyTemplateLocal",
         json!({
             "sourceLanguageHash": languages.template_address,
-            "templateData": json!({ "uid": "secret words" }).to_string(),
+            "templateData": json!({ "uid": "public-project-id" }).to_string(),
         }),
         operator_session(),
     )

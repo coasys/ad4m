@@ -18,6 +18,7 @@
 //! link that is withheld from an instance's values cannot select it, count it,
 //! order it or exclude it either (#1120).
 
+use super::types::VerificationPolicy;
 use serde_json::Value;
 
 use crate::perspectives::sparql_store::status_str;
@@ -483,7 +484,7 @@ pub(super) fn created_at_query(
 fn hydrated_links(shape: &ModelShape, query: &ModelQueryInput, predicate_filter: &str) -> String {
     let local_status = local_status_filter(shape);
     let link_status = link_status_filter(query.link_status.as_ref());
-    let proof_valid = proof_valid_filter(query.include_unverified);
+    let proof_valid = proof_valid_filter(query.verification());
     format!(
         r#"{predicate_filter}    ?source ?predicate ?target .
     ?_reifier <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?predicate ?target )>> .
@@ -529,8 +530,8 @@ fn order_key_link(guard: LinkGuard, subject: &str, predicate: &str, object: &str
 ///
 /// It sits next to [`proof_valid_filter`] on the same `?_reifier`, so the two
 /// combine per link: a row is kept when its link has the status **and**
-/// verified (or the query set `include_unverified`). A Local link that did not
-/// verify is withheld under `Some(Local)` unless `include_unverified` is set.
+/// meets the verification policy. Ordinary queries admit signed or mounted
+/// links; flow evidence admits only signed links.
 ///
 /// Scope: this filters the rows that hydrate an instance, in both query plans,
 /// including the include and `$` projection sub-queries that hydrate related
@@ -587,12 +588,32 @@ pub(super) fn link_status_filter(status: Option<&LinkStatus>) -> String {
 /// `getters::verify_relation_getter`; a hand-written getter runs as written.
 ///
 /// Empty when the query opts in with `includeUnverified`.
-pub(super) fn proof_valid_filter(include_unverified: Option<bool>) -> String {
-    if include_unverified.unwrap_or(false) {
+pub(super) fn proof_valid_filter(verification: impl Into<VerificationPolicy>) -> String {
+    let verification = verification.into();
+    if verification == VerificationPolicy::Any {
         String::new()
     } else {
-        format!("   {}\n", annotation_is("?_reifier", "proofValid", "true"))
+        format!("   {}\n", verified_on("?_reifier", verification))
     }
+}
+
+/// The verdict check on `reifier`: the link's proof checked, or the mount
+/// engine wrote it. A mirrored record carries the language's provenance and
+/// no signature (mount design §6.2), so it is shown and marked (its link has
+/// `proof.valid: false` and the ledger mark) instead of hidden. Only the
+/// mount engine can write the mark, and the language it names is in the
+/// SDNA by a signed entry. The signed-only policy used for flow evidence
+/// omits that exemption.
+pub(super) fn verified_on(reifier: &str, verification: impl Into<VerificationPolicy>) -> String {
+    let verification = verification.into();
+    if verification == VerificationPolicy::SignedOnly {
+        return annotation_is(reifier, "proofValid", "true");
+    }
+    format!(
+        " {{ {} }} UNION \
+         {{ {reifier} <ad4m://ontology/mountedBy> [] . }}",
+        annotation_is(reifier, "proofValid", "true")
+    )
 }
 
 /// One annotation of a link's reifier, required to hold `value`: the reifier's
@@ -628,13 +649,13 @@ pub(super) fn annotation_is(reifier: &str, name: &str, value: &str) -> String {
 /// exists and a verified link exists", which a verified Local link and a forged
 /// Shared one on the same triple satisfy between them.
 ///
-/// The default (`LinkGuard::default()`) is no status restriction and verified
-/// links only. A missing annotation fails closed: both checks are required
+/// The default (`LinkGuard::default()`) admits signed or mounted links without
+/// a status restriction. A missing annotation fails closed: both checks are required
 /// triples, so a link with no status or no verdict does not pass.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct LinkGuard<'a> {
     pub(super) status: Option<&'a LinkStatus>,
-    pub(super) include_unverified: Option<bool>,
+    pub(super) verification: VerificationPolicy,
 }
 
 impl<'a> LinkGuard<'a> {
@@ -642,7 +663,7 @@ impl<'a> LinkGuard<'a> {
     pub(super) fn of(query: &'a ModelQueryInput) -> Self {
         LinkGuard {
             status: query.link_status.as_ref(),
-            include_unverified: query.include_unverified,
+            verification: query.verification(),
         }
     }
 
@@ -651,12 +672,12 @@ impl<'a> LinkGuard<'a> {
     #[cfg(test)]
     pub(super) const ANY: LinkGuard<'static> = LinkGuard {
         status: None,
-        include_unverified: Some(true),
+        verification: VerificationPolicy::Any,
     };
 
     /// Whether this guard lets every link through, so nothing is emitted.
     pub(super) fn is_open(&self) -> bool {
-        self.status.is_none() && self.include_unverified.unwrap_or(false)
+        self.status.is_none() && self.verification == VerificationPolicy::Any
     }
 
     /// The checks as triple patterns on `reifier`, a variable the caller has
@@ -666,8 +687,8 @@ impl<'a> LinkGuard<'a> {
         if let Some(s) = self.status {
             out.push_str(&annotation_is(reifier, "status", status_str(s)));
         }
-        if !self.include_unverified.unwrap_or(false) {
-            out.push_str(&annotation_is(reifier, "proofValid", "true"));
+        if self.verification != VerificationPolicy::Any {
+            out.push_str(&verified_on(reifier, self.verification));
         }
         out
     }
@@ -795,17 +816,18 @@ pub(crate) fn shown_link_join(
 /// separately: the reverse relations in `relations.rs`, and a typed relation's
 /// generated getter and a relation's `where` (`getters.rs`).
 ///
-/// Empty when no status is requested and `include_unverified` is `Some(true)`.
+/// Empty when no status is requested and `verification` is `VerificationPolicy::Any`.
 pub(super) fn verified_link_exists(
     subject: &str,
     predicate: &str,
     object: &str,
     status: Option<&LinkStatus>,
-    include_unverified: Option<bool>,
+    verification: impl Into<VerificationPolicy>,
 ) -> String {
+    let verification = verification.into();
     LinkGuard {
         status,
-        include_unverified,
+        verification,
     }
     .exists(subject, &format!("<{predicate}>"), object)
 }

@@ -431,6 +431,10 @@ const ONT_STATUS: &str = "ad4m://ontology/status";
 /// what [`storage_term_to_target_string`] renders for the stored term. See
 /// [`signed_target_annotation`].
 const ONT_WIRE_TARGET: &str = "ad4m://ontology/wireTarget";
+/// The mounted language that wrote a link (`add_mount_links`): the mount's
+/// ownership ledger. Only the mount engine writes it; a link in this
+/// vocabulary is refused on every write, so no caller can claim it.
+const ONT_MOUNTED_BY: &str = "ad4m://ontology/mountedBy";
 const RDF_REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
 /// The vocabulary of the facts the store writes about each link on its
 /// reifier: author, timestamp, proof, verdict, status, signed target.
@@ -1617,6 +1621,10 @@ pub struct SparqlStore {
     /// go through the query log.
     #[cfg(test)]
     link_scans: Arc<std::sync::atomic::AtomicUsize>,
+    /// Test-only: source sets passed to full-record link reads (no predicate
+    /// or target filter), shared across clones. Excludes removal lookups.
+    #[cfg(test)]
+    link_source_reads: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
 /// The SELECT behind [`SparqlStore::get_all_links`] and other link reads that
@@ -2420,6 +2428,8 @@ impl SparqlStore {
             query_rows: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
             link_scans: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            link_source_reads: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -2712,6 +2722,114 @@ impl SparqlStore {
         Ok(())
     }
 
+    /// Store `links` (each with its status) as written by the mount of
+    /// `lang`: one transaction writes each link and marks its reifier with
+    /// [`ONT_MOUNTED_BY`]. The mark goes with the reifier: removing the
+    /// link removes it.
+    pub(crate) fn add_mount_links(
+        &self,
+        links: &[LinkExpression],
+        lang: &str,
+    ) -> Result<(), Error> {
+        for link in links {
+            refuse_link_metadata(link)?;
+        }
+        let _writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+        let mut tx = self.store.start_transaction()?;
+        let delta = added_delta(&tx, links)?;
+        let mounted_by = NamedNodeRef::new_unchecked(ONT_MOUNTED_BY);
+        let owner = Literal::new_simple_literal(lang);
+        for link in links {
+            let status = link
+                .status
+                .as_ref()
+                .ok_or_else(|| anyhow!("Refusing to store a mount link without a status"))?;
+            write_link_quads(&mut tx, link, status, false)?;
+            tx.insert(QuadRef::new(
+                make_reifier_iri(link).as_ref(),
+                mounted_by,
+                owner.as_ref(),
+                GraphNameRef::DefaultGraph,
+            ));
+        }
+        tx.commit()?;
+        self.note_write(delta);
+        Ok(())
+    }
+
+    /// The reifiers the mount of `lang` wrote ([`Self::add_mount_links`]),
+    /// as [`Self::reifier_of`] names them.
+    pub(crate) fn mount_written(&self, lang: &str) -> Result<HashSet<String>, Error> {
+        let owner = Literal::new_simple_literal(lang);
+        self.store
+            .quads_for_pattern(
+                None,
+                Some(NamedNodeRef::new_unchecked(ONT_MOUNTED_BY)),
+                Some(owner.as_ref().into()),
+                Some(GraphNameRef::DefaultGraph),
+            )
+            .map(|q| q.map(|quad| quad.subject.to_string()).map_err(Error::from))
+            .collect()
+    }
+
+    /// Whether this exact link carries the mount engine's private ledger mark.
+    /// A language URL or an unsigned local link alone is not mount provenance.
+    pub(crate) fn is_mount_link(&self, link: &DecoratedLinkExpression) -> Result<bool, Error> {
+        let reifier = make_reifier_iri(&LinkExpression::from(link.clone()));
+        Ok(self
+            .store
+            .quads_for_pattern(
+                Some(reifier.as_ref().into()),
+                Some(NamedNodeRef::new_unchecked(ONT_MOUNTED_BY)),
+                None,
+                Some(GraphNameRef::DefaultGraph),
+            )
+            .next()
+            .transpose()?
+            .is_some())
+    }
+
+    /// Every link the mount ledger marks for `lang`, read through the mark
+    /// (one query; no scan of the perspective's other links).
+    pub(crate) fn mount_marked_links(
+        &self,
+        lang: &str,
+    ) -> Result<Vec<DecoratedLinkExpression>, Error> {
+        let owner = Literal::new_simple_literal(lang);
+        self.query_decorated_links(
+            &EvalStop::none(),
+            &decorated_links_query(&format!("?reifier <{ONT_MOUNTED_BY}> {owner} ."), "true"),
+        )
+    }
+
+    /// Every language whose mount ledger marks at least one link, sorted.
+    pub(crate) fn mounted_languages(&self) -> Result<Vec<String>, Error> {
+        let mut langs: Vec<String> = self
+            .store
+            .quads_for_pattern(
+                None,
+                Some(NamedNodeRef::new_unchecked(ONT_MOUNTED_BY)),
+                None,
+                Some(GraphNameRef::DefaultGraph),
+            )
+            .filter_map(|q| match q.ok()?.object {
+                Term::Literal(l) => Some(l.value().to_string()),
+                _ => None,
+            })
+            .collect();
+        langs.sort();
+        langs.dedup();
+        Ok(langs)
+    }
+
+    /// The name of `link`'s reifier, as [`Self::mount_written`] lists it.
+    pub(crate) fn reifier_of(link: &LinkExpression) -> String {
+        make_reifier_iri(link).to_string()
+    }
+
     /// Return all links in the store using a SPARQL 1.2 reifier query.
     pub fn get_all_links(&self, stop: &EvalStop) -> Result<Vec<DecoratedLinkExpression>, Error> {
         self.query_decorated_links(stop, &decorated_links_query("", "isIRI(?predicate)"))
@@ -2890,6 +3008,13 @@ impl SparqlStore {
         use std::ops::ControlFlow;
         #[cfg(test)]
         self.count_link_scan();
+        #[cfg(test)]
+        if let Some(source) = source.filter(|_| predicate.is_none() && target.is_none()) {
+            self.link_source_reads
+                .lock()
+                .unwrap()
+                .push(vec![source.to_string()]);
+        }
         // Bail out early on the zero-page case: the closure below pushes first,
         // then checks `links.len() >= lim`, so without this guard `Some(0)`
         // would return one element instead of zero.
@@ -2913,6 +3038,65 @@ impl SparqlStore {
             },
         )?;
         Ok(links)
+    }
+
+    /// Read links for a set of sources, grouped by source. Parseable IRIs
+    /// share one SELECT; other IDs use the index reader, which accepts the
+    /// same unchecked source terms as writes. Empty input reads nothing;
+    /// repeated sources do not duplicate links.
+    ///
+    /// Matches `query_links`' metadata exclusions and decoration. Ordering
+    /// is left to the caller (`get_links` and mount diffs sort by timestamp).
+    pub(crate) fn query_links_by_sources(
+        &self,
+        stop: &EvalStop,
+        sources: &[String],
+    ) -> Result<HashMap<String, Vec<DecoratedLinkExpression>>, Error> {
+        let mut seen = HashSet::new();
+        let (sources, unchecked): (Vec<_>, Vec<_>) = sources
+            .iter()
+            .filter(|s| seen.insert(s.as_str()))
+            .partition(|s| super::model_query::utils::emittable_iri(s));
+        let mut by_source: HashMap<String, Vec<DecoratedLinkExpression>> = HashMap::new();
+        if !sources.is_empty() {
+            let values = sources
+                .iter()
+                .map(|s| format!("<{s}>"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            #[cfg(test)]
+            self.link_source_reads
+                .lock()
+                .unwrap()
+                .push(sources.iter().map(|s| s.to_string()).collect());
+            let links = self.query_decorated_links(
+                stop,
+                &decorated_links_query(&format!("VALUES ?source {{ {values} }}"), "true"),
+            )?;
+            for link in links {
+                // The index reader skips empty required metadata as well as
+                // store metadata predicates. Keep exactly that read view.
+                if !link.author.is_empty()
+                    && !link.timestamp.is_empty()
+                    && !is_link_metadata(link.data.predicate.as_deref().unwrap_or(""))
+                {
+                    by_source
+                        .entry(link.data.source.clone())
+                        .or_default()
+                        .push(link);
+                }
+            }
+        }
+        // Do not embed unchecked IDs in SPARQL text: even an otherwise
+        // harmless non-numeric port makes an IRIREF fail to parse. Keeping
+        // these reads separate preserves indexed seeks for the valid IDs.
+        for source in unchecked {
+            let links = self.get_links_by_source(stop, source)?;
+            if !links.is_empty() {
+                by_source.insert(source.clone(), links);
+            }
+        }
+        Ok(by_source)
     }
 
     /// Returns at most `limit` links matching the filters, sorted by RFC3339
@@ -4072,6 +4256,12 @@ impl SparqlStore {
     #[cfg(test)]
     pub(crate) fn link_scans_run(&self) -> usize {
         self.link_scans.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test-only: source sets read by full-record link queries, in call order.
+    #[cfg(test)]
+    pub(crate) fn link_source_reads(&self) -> Vec<Vec<String>> {
+        self.link_source_reads.lock().unwrap().clone()
     }
 
     #[cfg(test)]
