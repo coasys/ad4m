@@ -29,6 +29,30 @@ pub const PROVISION_SETTING: &str = "unyt_joining_provision";
 
 /// Extra trusted joining-service signers, comma-separated (test networks only).
 pub const TRUSTED_SIGNERS_ENV: &str = "AD4M_UNYT_TRUSTED_SIGNERS";
+/// The network URLs of a test network (a signer from [`TRUSTED_SIGNERS_ENV`]). Operator config:
+/// the proof does not sign `network_config`, so the index cannot choose them.
+pub const TEST_BOOTSTRAP_URL_ENV: &str = "AD4M_UNYT_BOOTSTRAP_URL";
+pub const TEST_RELAY_URL_ENV: &str = "AD4M_UNYT_RELAY_URL";
+pub const TEST_AUTH_URL_ENV: &str = "AD4M_UNYT_AUTH_URL";
+
+/// The network URLs this executor uses with proofs of `signer`: MainNet's pinned URLs for the
+/// MainNet signer, the operator's for a test signer. `None` when a test signer has no URLs set.
+pub fn network_urls_for_signer(signer: &str) -> Option<(String, String, String)> {
+    let mainnet = JoiningConfig::mainnet();
+    if signer == mainnet.joining_server_signer {
+        return Some((
+            mainnet.bootstrap_url,
+            mainnet.relay_url,
+            mainnet.auth_server_url,
+        ));
+    }
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    Some((
+        var(TEST_BOOTSTRAP_URL_ENV)?,
+        var(TEST_RELAY_URL_ENV)?,
+        var(TEST_AUTH_URL_ENV)?,
+    ))
+}
 
 /// A provision that passed [`authenticate_provision`]: what the install needs, written as one value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,17 +189,23 @@ pub fn verify_proof(
 /// Authenticates a provision (the hosting index's `request-membrane-proof` answer, or a raw
 /// joining-service provision). `dna_hash_for` computes the DNA hash a config gives the
 /// bundled DNA ([`crate::unyt_service::alliance_dna_hash`] in production).
-pub async fn authenticate_provision<F, Fut>(
+///
+/// The proof signs agent and DNA, not `network_config`. So the bootstrap, relay and auth URLs
+/// come from `urls_for_signer` (see [`network_urls_for_signer`]), and a provision that names
+/// other URLs is refused.
+pub async fn authenticate_provision<F, Fut, U>(
     response: &JsonValue,
     agent_key: &str,
     trusted: &[String],
+    urls_for_signer: U,
     dna_hash_for: F,
 ) -> Result<StoredProvision, AnyError>
 where
     F: FnOnce(JoiningConfig) -> Fut,
     Fut: std::future::Future<Output = Result<String, AnyError>>,
+    U: FnOnce(&str) -> Option<(String, String, String)>,
 {
-    let config = JoiningConfig::from_response(response)?;
+    let mut config = JoiningConfig::from_response(response)?;
     if !trusted.iter().any(|t| t == &config.joining_server_signer) {
         return Err(anyhow!(
             "the provision names joining_server_signer {}, which this executor does not trust (trusted: {})",
@@ -183,6 +213,32 @@ where
             trusted.join(", ")
         ));
     }
+    let (bootstrap, relay, auth) = urls_for_signer(&config.joining_server_signer).ok_or_else(|| {
+        anyhow!(
+            "no network URLs are configured for signer {} (set {TEST_BOOTSTRAP_URL_ENV}, {TEST_RELAY_URL_ENV}, {TEST_AUTH_URL_ENV})",
+            config.joining_server_signer
+        )
+    })?;
+    if let Some(net) = response.get("network_config") {
+        for (key, expected) in [
+            ("bootstrap_url", &bootstrap),
+            ("relay_url", &relay),
+            ("auth_server_url", &auth),
+        ] {
+            if let Some(given) = net.get(key).and_then(JsonValue::as_str) {
+                if !given.is_empty()
+                    && given.trim_end_matches('/') != expected.trim_end_matches('/')
+                {
+                    return Err(anyhow!(
+                        "the provision's network_config.{key} {given} differs from this network's {expected}; the proof does not cover network URLs, so they are not taken from the index"
+                    ));
+                }
+            }
+        }
+    }
+    config.bootstrap_url = bootstrap;
+    config.relay_url = relay;
+    config.auth_server_url = auth;
     let proof = response
         .pointer("/roles/alliance/membrane_proof")
         .and_then(JsonValue::as_str)
@@ -242,11 +298,14 @@ pub async fn join(response: &JsonValue) -> Result<UnytJoinResult, AnyError> {
         ));
     }
     let agent_key = crate::unyt_service::get_or_create_agent_key().await?;
-    let provision =
-        authenticate_provision(response, &agent_key, &trusted_signers(), |c| async move {
-            crate::unyt_service::alliance_dna_hash(&c).await
-        })
-        .await?;
+    let provision = authenticate_provision(
+        response,
+        &agent_key,
+        &trusted_signers(),
+        network_urls_for_signer,
+        |c| async move { crate::unyt_service::alliance_dna_hash(&c).await },
+    )
+    .await?;
     store_provision(&provision)?;
     crate::unyt_service::clear_install_error();
 
@@ -357,7 +416,7 @@ mod tests {
                     }
                 }
             }},
-            "network_config": { "bootstrap_url": "https://bs.test", "relay_url": "https://relay.test", "auth_server_url": "https://auth.test" },
+            "network_config": { "bootstrap_url": "https://bs.test", "relay_url": "https://relay.test", "auth_server_url": "https://auth.test/" },
             "linker_urls": []
         })
     }
@@ -372,9 +431,48 @@ mod tests {
             resp,
             &f.agent.to_string(),
             trusted,
+            test_urls,
             |_c| async move { Ok(dna) },
         )
         .await
+    }
+
+    fn test_urls(_signer: &str) -> Option<(String, String, String)> {
+        Some((
+            "https://bs.test".into(),
+            "https://relay.test".into(),
+            "https://auth.test".into(),
+        ))
+    }
+
+    /// A genuine proof relayed with other network URLs: refused, URL by URL.
+    #[tokio::test]
+    async fn network_urls_the_proof_does_not_cover_are_not_taken_from_the_index() {
+        let f = fixture();
+        let proof = make_proof(&f.signing, &f.agent, &f.dna);
+        for key in ["bootstrap_url", "relay_url", "auth_server_url"] {
+            let mut resp = index_response(&f, &proof, &f.signer);
+            resp["network_config"][key] = json!("https://evil.test");
+            let err = auth(&f, &resp, &[f.signer.clone()]).await.unwrap_err();
+            assert!(err.to_string().contains(key), "{key}: {err}");
+        }
+        // Left out: the signer's URLs are used.
+        let mut resp = index_response(&f, &proof, &f.signer);
+        resp.as_object_mut().unwrap().remove("network_config");
+        let p = auth(&f, &resp, &[f.signer.clone()]).await.unwrap();
+        assert_eq!(p.config.auth_server_url, "https://auth.test");
+    }
+
+    /// MainNet's signer gets MainNet's pinned URLs; a test signer only the operator's.
+    #[test]
+    fn mainnet_urls_are_pinned_and_a_test_signer_needs_operator_urls() {
+        let m = JoiningConfig::mainnet();
+        assert_eq!(
+            network_urls_for_signer(&m.joining_server_signer),
+            Some((m.bootstrap_url, m.relay_url, m.auth_server_url))
+        );
+        std::env::remove_var(TEST_BOOTSTRAP_URL_ENV);
+        assert_eq!(network_urls_for_signer("uhCAkSomeTestSigner"), None);
     }
 
     #[tokio::test]

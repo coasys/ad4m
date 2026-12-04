@@ -96,18 +96,41 @@ pub fn session_path() -> PathBuf {
 }
 
 pub fn save_session(path: &Path, session: &HostSession) -> Result<()> {
+    use std::io::Write;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(session)?)?;
+    // A leftover from an interrupted write: remove it (a symlink is removed, not followed).
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        // 0600 from the open on, and never through a symlink.
+        options.mode(0o600).custom_flags(libc_o_nofollow());
     }
+    let mut file = options.open(&tmp)?;
+    file.write_all(&serde_json::to_vec_pretty(session)?)?;
+    file.sync_all()?;
+    drop(file);
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn libc_o_nofollow() -> i32 {
+    0o400000
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn libc_o_nofollow() -> i32 {
+    0x0100
 }
 
 pub fn load_session(path: &Path) -> Result<HostSession> {
@@ -273,13 +296,37 @@ fn read_password() -> Result<String> {
         return Ok(p);
     }
     eprint!("Password (min. 8 characters): ");
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    let p = line.trim_end_matches(['\r', '\n']).to_string();
+    let p = read_line_no_echo()?;
+    eprintln!();
     if p.len() < 8 {
         bail!("password must be at least 8 characters");
     }
     Ok(p)
+}
+
+/// Reads a line from stdin; on a terminal with echo off (`stty -echo`), restored afterwards.
+fn read_line_no_echo() -> Result<String> {
+    use std::io::IsTerminal;
+    let tty = std::io::stdin().is_terminal();
+    let stty = |arg: &str| {
+        std::process::Command::new("stty")
+            .arg(arg)
+            .stdin(std::process::Stdio::inherit())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    let echo_off = tty && stty("-echo");
+    if tty && !echo_off {
+        bail!("cannot turn off terminal echo; set {PASSWORD_ENV} instead");
+    }
+    let mut line = String::new();
+    let read = std::io::stdin().read_line(&mut line);
+    if echo_off {
+        stty("echo");
+    }
+    read?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
 /// Request a proof for the executor's agent key and hand it to the executor.
@@ -462,6 +509,26 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    /// The temp file is created 0600 and a symlink in its place is replaced, not written through.
+    #[cfg(unix)]
+    #[test]
+    fn save_session_does_not_follow_a_symlink_at_the_temp_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosting-session.json");
+        let target = dir.path().join("elsewhere");
+        std::fs::write(&target, "untouched").unwrap();
+        std::os::unix::fs::symlink(&target, path.with_extension("json.tmp")).unwrap();
+        let s = HostSession {
+            index: "https://i".into(),
+            host_id: "h".into(),
+            auth_token: "t".into(),
+            email: "e".into(),
+        };
+        save_session(&path, &s).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+        assert_eq!(load_session(&path).unwrap(), s);
     }
 
     #[tokio::test]
