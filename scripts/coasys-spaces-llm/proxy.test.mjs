@@ -39,7 +39,7 @@ function run(n) {
     did: `did:key:z6Mk${"abcdefgh"[n]}RunAuthor${n}`,
     first: `literal://record/${n}f000000-0000-4000-8000-000000000001`,
     // The two records of run 1 sort the other way round by id than those of run 0.
-    second: `literal://record/${9 - n}a000000-0000-4000-8000-000000000002`,
+    second: `literal://record/${n ? "0a" : "9a"}000000-0000-4000-8000-000000000002`,
     time: `2026-01-0${n + 1}T10:0${n}:00.${n}00Z`,
   };
 }
@@ -153,33 +153,91 @@ describe("normalize", () => {
     assert.notEqual(key({ ...base, max_tokens: 5 }), key(base));
   });
 
-  test("a line the looping microphone repeats gives the request of the line heard once", () => {
-    const r = run(0);
-    const heard = (...turns) => ({
+  const key = (body) => keyOf(normalize(body).request);
+  // The fixed texts of full(). Each has a time and a UUID of its own, as a literal that appears
+  // once is the one a placeholder would hide.
+  const FIXED = ["system prompt", "example", "tool description", "class hint", "flow hint", "title", "transcript text"];
+  const asked = (input) => ({ model: MODEL, messages: [{ role: "user", content: JSON.stringify(input) }] });
+
+  // An interpretation request with a value of the run in every field that may hold one, and fixed
+  // text everywhere else. `changed` gives one fixed text another time or another UUID.
+  function full(n, changed = {}) {
+    const r = run(n);
+    const fixed = (name) => {
+      const i = FIXED.indexOf(name) + 1;
+      const day = changed.time === name ? "04" : "03";
+      const uuid = changed.uuid === name ? "b" : "a";
+      return `${name}: 2026-${day}-0${i}T09:00:00Z, record ${i}${uuid}000000-0000-4000-8000-000000000000`;
+    };
+    const existing = {
+      id: r.first,
+      title: fixed("title"),
+      class: "Task",
+      properties: { raisedBy: r.did, when: r.time },
+    };
+    const flow = {
+      instance: r.first,
+      subject: r.second,
+      hint: fixed("flow hint"),
+      tokens: { "$flow.base": r.second, "$flow.instance": r.first },
+    };
+    const input = {
+      classes: [{ name: "Task", hint: fixed("class hint"), existing: [existing] }],
+      transcript: [{ speaker: r.did, speakerDid: r.did, text: fixed("transcript text"), timestamp: r.time }],
+      active_flows: [flow],
+    };
+    return {
       model: MODEL,
+      tools: [{ type: "function", function: { name: "read", description: fixed("tool description") } }],
       messages: [
+        { role: "system", content: fixed("system prompt") },
+        { role: "user", content: JSON.stringify({ transcript: [{ speaker: "A", timestamp: fixed("example") }] }) },
+        { role: "assistant", content: "[]" },
+        { role: "user", content: JSON.stringify(input) },
+      ],
+    };
+  }
+
+  test("every field that holds a value of the run may differ and give one key", () => {
+    assert.equal(key(full(0)), key(full(1)));
+  });
+
+  test("a time or a UUID changed in fixed text changes the key", () => {
+    for (const name of FIXED) {
+      for (const kind of ["time", "uuid"]) {
+        assert.notEqual(key(full(0, { [kind]: name })), key(full(0)), `a changed ${kind} in the ${name} kept the key`);
+      }
+    }
+  });
+
+  test("a repeated transcript turn changes the key", () => {
+    const turn = { speaker: "Ana", text: "fix the roof", timestamp: run(0).time };
+    assert.notEqual(key(asked({ transcript: [turn, turn] })), key(asked({ transcript: [turn] })));
+  });
+
+  test("existing records are ordered by what they say, not by this run’s values", () => {
+    // The ids and the DIDs of the two runs sort the two records opposite ways.
+    const input = (ids, dids) => ({
+      classes: [
         {
-          role: "user",
-          content: JSON.stringify({
-            transcript: turns.map(([speaker, text], i) => ({ speaker, text, timestamp: `2026-01-01T10:0${i}:00Z` })),
-          }),
+          existing: [
+            { id: ids[0], title: "Roof", properties: { raisedBy: dids[0], status: "done" } },
+            { id: ids[1], title: "Roof", properties: { raisedBy: dids[1], status: "todo" } },
+          ].sort((a, b) => (a.id < b.id ? -1 : 1)),
         },
       ],
     });
-    const key = (body) => keyOf(normalize(body).request);
-    const roof = [r.did, "fix the roof"];
-    const door = [r.did, "paint the door"];
-    assert.equal(key(heard(roof, roof, roof)), key(heard(roof)));
-    assert.equal(key(heard(roof, door, roof, door)), key(heard(roof, door)));
-    assert.notEqual(key(heard(roof, door)), key(heard(roof)));
-    assert.notEqual(key(heard(roof, ["Ben", "fix the roof"])), key(heard(roof)));
+    const [x, y] = [run(0), run(1)];
+    assert.equal(
+      key(asked(input([x.first, x.second], [x.did, y.did]))),
+      key(asked(input([y.first, y.second], [y.did, x.did]))),
+    );
   });
 
-  test("two references to one record stay one placeholder, two records stay two", () => {
-    const a = "aaaaaaaa-0000-4000-8000-000000000000";
-    const b = "bbbbbbbb-0000-4000-8000-000000000000";
-    const body = (x, y) => ({ model: MODEL, messages: [{ role: "user", content: `${x} ${y}` }] });
-    assert.notEqual(keyOf(normalize(body(a, a)).request), keyOf(normalize(body(a, b)).request));
+  test("two references to one DID stay one placeholder, two DIDs stay two", () => {
+    const body = (x, y) => asked({ transcript: [{ speaker: x }, { speaker: y }] });
+    const [a, b] = [run(0).did, run(1).did];
+    assert.notEqual(key(body(a, a)), key(body(a, b)));
   });
 });
 
@@ -214,6 +272,61 @@ describe("record and replay", () => {
     assert.deepEqual(nth, [1, 2, 2]);
   });
 
+  // A model server that holds each completion until the test answers it.
+  async function holding() {
+    const waiting = [];
+    let arrived = () => {};
+    const server = http.createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        waiting.push((status, said) => {
+          res.writeHead(status, { "content-type": "application/json" });
+          res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: JSON.stringify(said) } }] }));
+        });
+        arrived();
+      });
+    });
+    servers.push(server);
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const next = () => new Promise((resolve) => (arrived = resolve));
+    return { url: `http://127.0.0.1:${server.address().port}/v1`, waiting, next };
+  }
+
+  // Two identical requests in flight at once; the second is answered first.
+  async function overtaken(firstStatus) {
+    const model = await holding();
+    const cacheDir = tmp();
+    const logDir = tmp();
+    const recorder = await proxy({ mode: "record", cacheDir, logDir, upstream: model.url });
+    const calls = [];
+    for (let i = 0; i < 2; i++) {
+      const arrived = model.next();
+      calls.push(ask(recorder.url, chat(run(0))));
+      await arrived;
+    }
+    model.waiting[1](200, "second");
+    await calls[1];
+    const whileFirstPending = readCache(cacheDir).size;
+    model.waiting[0](firstStatus, "first");
+    await calls[0];
+    return { cacheDir, logDir, whileFirstPending };
+  }
+
+  test("identical requests answered in reverse order are recorded in the order they came", async () => {
+    const { cacheDir, whileFirstPending } = await overtaken(200);
+    assert.equal(whileFirstPending, 0);
+    const replay = await proxy({ mode: "replay", cacheDir });
+    const said = [];
+    for (let i = 0; i < 2; i++) said.push(content(await ask(replay.url, chat(run(1)))));
+    assert.deepEqual(said, ["first", "second"]);
+  });
+
+  test("when the earlier of two identical requests fails, the later is not recorded in its place", async () => {
+    const { cacheDir, logDir } = await overtaken(503);
+    assert.equal(readCache(cacheDir).size, 0);
+    assert.equal(fs.readdirSync(path.join(logDir, "misses")).length, 1);
+  });
+
   test("a stream replays as the same stream", async () => {
     const body = chat(run(0), undefined, { stream: true });
     const { cacheDir, answers } = await recorded({ bodies: [body], stream: true });
@@ -233,10 +346,21 @@ describe("record and replay", () => {
     );
   });
 
-  test("a failed completion is passed on and not recorded", async () => {
-    const { cacheDir, answers } = await recorded({ status: 503 });
-    assert.equal(answers[0].status, 503);
+  test("a failed completion is passed on, not recorded, and fails the run", async () => {
+    const logDir = tmp();
+    const model = await upstream({ status: 503 });
+    const cacheDir = tmp();
+    const recorder = await proxy({ mode: "record", cacheDir, logDir, upstream: model.url });
+    assert.equal((await ask(recorder.url, chat(run(0)))).status, 503);
     assert.equal(readCache(cacheDir).size, 0);
+    assert.equal(fs.readdirSync(path.join(logDir, "misses")).length, 1);
+  });
+
+  test("a record call that reaches no model server fails the run", async () => {
+    const logDir = tmp();
+    const recorder = await proxy({ mode: "record", cacheDir: tmp(), logDir, upstream: "http://127.0.0.1:1/v1" });
+    assert.equal((await ask(recorder.url, chat(run(0)))).status, 502);
+    assert.equal(fs.readdirSync(path.join(logDir, "misses")).length, 1);
   });
 
   test("real mode forwards every call, the model list too, and keeps nothing", async () => {
@@ -313,16 +437,42 @@ describe("a miss in replay", () => {
 });
 
 describe("the cache", () => {
-  const entry = (dir, c) => fs.writeFileSync(path.join(dir, `${c.repeat(64)}.json`), '{"request":{},"responses":[]}');
+  // An entry whose request, and so whose key, is its own.
+  const entry = (dir, c) => {
+    const file = `${keyOf({ c })}.json`;
+    fs.writeFileSync(path.join(dir, file), JSON.stringify({ request: { c }, responses: [] }));
+    return file;
+  };
+
+  // A cache of one entry and a note, beside nothing else.
+  const cache = () => {
+    const root = tmp();
+    const to = path.join(root, "cache");
+    fs.mkdirSync(to);
+    fs.writeFileSync(path.join(to, "README.md"), "kept");
+    return { root, to, old: entry(to, "a") };
+  };
 
   test("promote replaces the entries and leaves other files", () => {
     const from = tmp();
-    const to = tmp();
-    entry(from, "b");
-    entry(to, "a");
-    fs.writeFileSync(path.join(to, "README.md"), "kept");
+    const { root, to } = cache();
+    const recorded = entry(from, "b");
     assert.equal(promote(from, to), 1);
-    assert.deepEqual(fs.readdirSync(to).sort(), ["README.md", `${"b".repeat(64)}.json`]);
+    assert.deepEqual(fs.readdirSync(to).sort(), ["README.md", recorded].sort());
+    assert.deepEqual(fs.readdirSync(root), ["cache"]);
+  });
+
+  test("promote of a recording with a broken entry keeps the cache", () => {
+    // Not JSON; and an entry that holds the request of another file, so one response is lost.
+    for (const broken of ['{"request":', JSON.stringify({ request: { c: "b" }, responses: [] })]) {
+      const from = tmp();
+      const { root, to, old } = cache();
+      entry(from, "b");
+      fs.writeFileSync(path.join(from, `${"f".repeat(64)}.json`), broken);
+      assert.throws(() => promote(from, to), /the cache is unchanged/);
+      assert.deepEqual(fs.readdirSync(to).sort(), ["README.md", old].sort());
+      assert.deepEqual(fs.readdirSync(root), ["cache"]);
+    }
   });
 
   test("promote of an empty recording keeps the cache", () => {

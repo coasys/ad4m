@@ -151,11 +151,17 @@ The pipeline parameter `coasys-spaces-llm` (env `COASYS_SPACES_LLM`) picks:
   `coasys-spaces-llm: record` and commit the artifact
   `coasys-spaces/llm/recording/` into `cache/qwen3.8-27b-ud-q4_k_m/` (remove the
   old files first).
-- A request is found by the SHA-256 of its body with the run's DIDs, UUIDs and
-  times replaced by numbered placeholders, the prompt's `existing` records
-  ordered by content, and repeated `transcript` lines dropped (the suite's fake
-  microphone loops, so how often a line is heard depends on timing). The response
-  is stored with the same placeholders.
+- A request is found by the SHA-256 of its body. Only the fields of the prompt
+  that hold a value of the run (`RUN_FIELDS` in the proxy: record ids, turn
+  times, speaker DIDs, flow URIs) have their DIDs, UUIDs and times replaced by
+  numbered placeholders, and the prompt's `existing` records are ordered by
+  content. All other text must match exactly, repeated `transcript` lines too:
+  WE's stub transcriber has to yield each line once. The response is stored with
+  the same placeholders. A new run-dependent field in the prompt shows as a miss;
+  add it to `RUN_FIELDS`.
+- In `record`, a response that cannot be kept (a failed call, or a stream that
+  splits an id) is written to `llm/misses/` and fails the run, and the cache
+  stays as it was.
 - The model, its server and its registration are the script's defaults
   (`qwen3.8-27b-ud-q4_k_m` at `http://127.0.0.1:12460/v1`, `LLAMA_SERVER`, native
   tools, 900 s per request, 90112 context). Do not repeat them in the config: a

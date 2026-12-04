@@ -14,12 +14,12 @@
 //   proxy.mjs check   --cache DIR             fail unless the cache holds a recording
 //
 // A request is found by the SHA-256 of its normalized body. Every run of the suite makes new
-// agents and records, so the ids and times in a prompt differ from run to run: normalize()
-// replaces each with a placeholder numbered by first appearance, and the response is stored with
-// the same placeholders. In replay they are filled with this run's values, so a response that
-// names a record names this run's record. Two more things differ between runs and are removed from
-// the request only: the order of the prompt's `existing` records, and how often a transcript line
-// is repeated.
+// agents and records, so some fields of an interpretation prompt differ from run to run:
+// RUN_FIELDS names them. In those fields alone, normalize() replaces each DID, time and UUID with
+// a numbered placeholder, and the response is stored with the same placeholders. In replay they
+// are filled with this run's values, so a response that names a record names this run's record.
+// The prompt's `existing` records are ordered by what they say, as their order follows their ids.
+// Every other text of a request must match exactly.
 
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -30,8 +30,8 @@ import { pathToFileURL } from "node:url";
 
 // ── Normalization ────────────────────────────────────────────────────────────────────────
 
-// What differs between two runs of the suite, in the order it is matched: a DID or a URI can
-// hold a UUID, so the longer forms come first.
+// The values that differ between two runs of the suite, in the order they are matched: a DID or a
+// URI can hold a UUID, so the longer forms come first.
 const VOLATILE = [
   ["did", /did:[a-z0-9]+:[A-Za-z0-9._:%-]*[A-Za-z0-9_%-]/],
   ["time", /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?/],
@@ -53,53 +53,57 @@ export function canonical(value) {
   return value;
 }
 
-// An interpretation prompt is a JSON document inside a message. Its `existing` arrays list the
-// records already stored, ordered by their ids, which are new each run: order them by what they
-// say instead, so the same records give the same prompt.
-function orderExisting(value) {
-  if (Array.isArray(value)) return value.map(orderExisting);
+// The fields of an interpretation input that hold a value of the run, as paths (`*`: every key).
+// The input is the JSON document of the last user message; the earlier ones are the few-shot
+// examples. rust-executor/src/perspectives/interpretation/prompt.rs builds it.
+const RUN_FIELDS = [
+  // A stored record's URI, new in each run (existing_entry_json).
+  "classes.*.existing.*.id",
+  // A record's other values, where an earlier answer may have copied a DID or a time of its
+  // prompt, as into the social DNA's `raisedBy` (existing_entry_json).
+  "classes.*.existing.*.properties.*",
+  // The speaker's DID where no name is known for it, the DID of two speakers with one name, and
+  // the time of the turn (build_interpretation_input).
+  "transcript.*.speaker",
+  "transcript.*.speakerDid",
+  "transcript.*.timestamp",
+  // A running flow's URIs (render_active_flow_for_prompt).
+  "active_flows.*.instance",
+  "active_flows.*.subject",
+  "active_flows.*.tokens.*",
+].map((field) => field.split("."));
+
+/** `value` with `change` applied to the strings at the path `field`. */
+function atField(value, [key, ...rest], change) {
+  if (key === undefined) return typeof value === "string" ? change(value) : value;
   if (!value || typeof value !== "object") return value;
-  const out = {};
-  for (const [key, child] of Object.entries(value)) {
-    if (key === "existing" && Array.isArray(child)) {
-      const said = (entry) => JSON.stringify(canonical(entry)).replace(VOLATILE_RE, "");
-      out[key] = child
-        .map(orderExisting)
-        .map((entry) => [said(entry), entry])
-        .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
-        .map(([, entry]) => entry);
-    } else {
-      out[key] = orderExisting(child);
-    }
+  const out = Array.isArray(value) ? [...value] : { ...value };
+  for (const k of key === "*" ? Object.keys(out) : [key]) {
+    if (k in out) out[k] = atField(out[k], rest, change);
   }
   return out;
 }
 
-// The suite's fake microphone plays its recording in a loop and the suite stops it only once the
-// words have landed, so how often a line is in the `transcript` depends on timing: keep the first
-// of the turns that differ in their time alone.
-function withoutRepeats(document) {
-  if (!Array.isArray(document?.transcript)) return document;
-  const heard = new Set();
-  const transcript = document.transcript.filter((turn) => {
-    const { timestamp, ...said } = turn ?? {};
-    const key = JSON.stringify(canonical(said));
-    if (heard.has(key)) return false;
-    heard.add(key);
-    return true;
-  });
-  return { ...document, transcript };
+// What an `existing` entry says, without the run's values.
+function said({ id, properties, ...rest }) {
+  return JSON.stringify(canonical([rest, atField(properties, ["*"], (v) => v.replace(VOLATILE_RE, ""))]));
 }
 
-function normalizeContent(content) {
+// The input with `replace` applied to its run fields. Each class's `existing` records are ordered
+// by their ids, which are new each run: order them by what they say first, so the same records
+// give the same prompt.
+function normalizeInput(content, replace) {
   if (typeof content !== "string" || !content.startsWith("{")) return content;
-  let parsed;
+  let input;
   try {
-    parsed = JSON.parse(content);
+    input = JSON.parse(content);
   } catch {
     return content;
   }
-  return JSON.stringify(orderExisting(withoutRepeats(parsed)));
+  for (const cls of input.classes ?? []) {
+    cls.existing?.sort((a, b) => (said(a) < said(b) ? -1 : said(a) > said(b) ? 1 : 0));
+  }
+  return JSON.stringify(RUN_FIELDS.reduce((document, field) => atField(document, field, replace), input));
 }
 
 /**
@@ -107,10 +111,6 @@ function normalizeContent(content) {
  * placeholder to the value it stands for in this request.
  */
 export function normalize(body) {
-  const ordered = {
-    ...body,
-    messages: (body.messages ?? []).map((m) => ({ ...m, content: normalizeContent(m.content) })),
-  };
   const values = new Map();
   const placeholders = new Map();
   const counts = {};
@@ -127,15 +127,10 @@ export function normalize(body) {
       }
       return placeholder;
     });
-  const walk = (value) => {
-    if (typeof value === "string") return replace(value);
-    if (Array.isArray(value)) return value.map(walk);
-    if (value && typeof value === "object") {
-      return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, walk(v)]));
-    }
-    return value;
-  };
-  return { request: walk(canonical(ordered)), values };
+  const messages = [...(body.messages ?? [])];
+  const last = messages.findLastIndex((m) => m.role === "user");
+  if (last >= 0) messages[last] = { ...messages[last], content: normalizeInput(messages[last].content, replace) };
+  return { request: canonical({ ...body, messages }), values };
 }
 
 export function keyOf(request) {
@@ -190,14 +185,21 @@ function streamedText(sse) {
 
 const ENTRY_RE = /^[0-9a-f]{64}\.json$/;
 
+const entryFiles = (dir) => (fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => ENTRY_RE.test(f)) : []);
+
+// A reader sees the old file or the new one, never a part of one.
+function writeWhole(file, text) {
+  fs.writeFileSync(`${file}.tmp`, text);
+  fs.renameSync(`${file}.tmp`, file);
+}
+
 /**
  * The recorded entries of a cache dir, by the key of the request each one holds: what a reader sees
  * in a file is what is matched, and an edited request no longer answers for the old one.
  */
 export function readCache(dir) {
   const entries = new Map();
-  if (!fs.existsSync(dir)) return entries;
-  for (const file of fs.readdirSync(dir).filter((f) => ENTRY_RE.test(f))) {
+  for (const file of entryFiles(dir)) {
     const entry = JSON.parse(fs.readFileSync(path.join(dir, file), "utf8"));
     entries.set(keyOf(entry.request), entry);
   }
@@ -205,15 +207,35 @@ export function readCache(dir) {
 }
 
 /**
- * Replaces the entries of the cache at `to` with those of the recording at `from`. Only entry files
- * are removed. An empty recording is refused, so a run that asked the model nothing keeps the cache.
+ * Replaces the entries of the cache at `to` with those of the recording at `from`; its other files
+ * stay. The new cache is built and read beside the old one and then renamed into its place, so a
+ * failure leaves the old one as it was. An empty recording is refused, so a run that asked the
+ * model nothing keeps the cache.
  */
 export function promote(from, to) {
-  const recorded = fs.existsSync(from) ? fs.readdirSync(from).filter((f) => ENTRY_RE.test(f)) : [];
+  const recorded = entryFiles(from);
   if (!recorded.length) throw new Error(`no recorded responses in ${from}; the cache is unchanged`);
-  fs.mkdirSync(to, { recursive: true });
-  for (const file of fs.readdirSync(to).filter((f) => ENTRY_RE.test(f))) fs.unlinkSync(path.join(to, file));
-  for (const file of recorded) fs.copyFileSync(path.join(from, file), path.join(to, file));
+  const cache = path.resolve(to);
+  const staged = `${cache}.new-${process.pid}`;
+  const old = `${cache}.old-${process.pid}`;
+  fs.mkdirSync(cache, { recursive: true });
+  try {
+    fs.cpSync(cache, staged, { recursive: true, filter: (file) => !ENTRY_RE.test(path.basename(file)) });
+    for (const file of recorded) fs.copyFileSync(path.join(from, file), path.join(staged, file));
+    const count = readCache(staged).size;
+    if (count !== recorded.length) throw new Error(`${recorded.length} entry files hold ${count} requests`);
+    fs.renameSync(cache, old);
+    try {
+      fs.renameSync(staged, cache);
+    } catch (error) {
+      fs.renameSync(old, cache);
+      throw error;
+    }
+  } catch (error) {
+    fs.rmSync(staged, { recursive: true, force: true });
+    throw new Error(`the recording in ${from} was not promoted, the cache is unchanged: ${error.message}`);
+  }
+  fs.rmSync(old, { recursive: true });
   return recorded.length;
 }
 
@@ -308,6 +330,8 @@ export function handler({ mode, model, cacheDir, upstream, logDir, log = console
   const entries = mode === "replay" ? readCache(cacheDir) : new Map();
   // How often each key has been asked: a key recorded twice replays its two responses in order.
   const asked = new Map();
+  // What this run records, by key. A response takes the slot of its request's arrival.
+  const recording = new Map();
   let calls = 0;
   for (const dir of ["requests", "misses"]) fs.mkdirSync(path.join(logDir, dir), { recursive: true });
   if (mode === "record") fs.mkdirSync(cacheDir, { recursive: true });
@@ -376,26 +400,34 @@ export function handler({ mode, model, cacheDir, upstream, logDir, log = console
       return send(res, 200, recorded.contentType, text);
     }
 
-    const answer = await forward(upstream, req, res, body);
+    // A record run with a response it could not keep fails, as a replay with a miss does.
+    const notRecorded = (why) => {
+      fs.writeFileSync(path.join(logDir, "misses", `${number}-${key}.txt`), `${why}\n`);
+      log(`llm: NOT RECORDED ${name}: ${why}`);
+    };
+    const answer = await forward(upstream, req, res, body).catch((error) => {
+      if (mode === "record") notRecorded(error.message);
+      throw error;
+    });
     const seconds = ((Date.now() - started) / 1000).toFixed(1);
     log(`llm: ${mode} ${name}: HTTP ${answer.status} after ${seconds} s, ${usageOf(answer.text)}`);
-    if (mode === "record" && answer.status === 200) {
+    if (mode === "record") {
       const stored = templated(answer.text, values);
       // A stream may cut an id in two, where it cannot be replaced: such a recording would
       // replay another run's id.
       const split = streamedText(stored).some((joined) => [...values.values()].some((v) => joined.includes(v)));
-      if (split) {
-        fs.writeFileSync(
-          path.join(logDir, "misses", `${number}-${key}.txt`),
-          "a streamed response splits an id across chunks\n",
-        );
-        log(`llm: NOT RECORDED ${name}: the stream splits an id across chunks`);
+      if (answer.status !== 200) {
+        notRecorded(`the model server answered HTTP ${answer.status}`);
+      } else if (split) {
+        notRecorded("a streamed response splits an id across chunks");
       } else {
-        const file = path.join(cacheDir, `${key}.json`);
-        const entry =
-          nth && fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : { request, responses: [] };
-        entry.responses.push({ contentType: answer.contentType, body: stored });
-        fs.writeFileSync(file, `${JSON.stringify(entry, null, 1)}\n`);
+        const entry = recording.get(key) ?? { request, responses: [] };
+        recording.set(key, entry);
+        entry.responses[nth] = { contentType: answer.contentType, body: stored };
+        // Not while an earlier request's slot is empty: the file would replay out of order.
+        if (!entry.responses.includes(undefined)) {
+          writeWhole(path.join(cacheDir, `${key}.json`), `${JSON.stringify(entry, null, 1)}\n`);
+        }
       }
     }
     res.end();
@@ -437,10 +469,7 @@ async function main([command, ...rest]) {
     });
     const { port } = server.address();
     // Written whole: the reader polls for the file.
-    if (f["port-file"]) {
-      fs.writeFileSync(`${f["port-file"]}.tmp`, `${port}\n`);
-      fs.renameSync(`${f["port-file"]}.tmp`, f["port-file"]);
-    }
+    if (f["port-file"]) writeWhole(f["port-file"], `${port}\n`);
     console.log(`llm: ${f.mode} on http://127.0.0.1:${port}/v1`);
   } else if (command === "promote") {
     console.log(`llm: wrote ${promote(f.from, f.to)} recorded requests to ${f.to}`);
