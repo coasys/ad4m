@@ -964,3 +964,107 @@ async fn a_call_for_a_class_its_purpose_does_not_claim_is_refused() {
     assert!(error.contains("does not claim"), "{error}");
     assert!(calls(&lang).await.is_empty(), "the language was called");
 }
+
+/// Lal (#1914, 12-04): one language may be held by two purposes. A call
+/// is allowed when any purpose holding its language claims the class, not
+/// only the first one found.
+#[tokio::test]
+async fn a_call_is_allowed_when_any_purpose_holding_its_language_claims_the_class() {
+    let lang = load_mount_test_language().await;
+    interact(&format!("{lang}://project"), "reset", json!({}))
+        .await
+        .unwrap();
+    let (mut p, _, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    p.register_shape_json(&thing_shape(&lang).await, &ctx)
+        .await
+        .unwrap();
+    // `a-tasks` sorts before `b-things`: a first-match lookup sees it first.
+    p.hold_purpose("a-tasks", &lang, vec!["mounttest://Other".to_string()])
+        .await;
+    p.hold_purpose(
+        "b-things",
+        &lang,
+        vec!["mounttest://MountThing".to_string()],
+    )
+    .await;
+    p.create_subject_raw(
+        class("MountThing"),
+        "ignored".to_string(),
+        Some(json!({"title": "a"})),
+        None,
+        &ctx,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !calls(&lang).await.is_empty(),
+        "the language was not called"
+    );
+}
+
+/// Lal (#1914, 12-04): an abstract write is refused for an unheld call
+/// source before any link value resolves, so no expression is created.
+#[tokio::test]
+async fn an_abstract_write_refuses_an_unheld_call_before_resolving_link_values() {
+    let lang = load_mount_test_language().await;
+    let resolver = load_counting_resolve_language().await;
+    let thing: Value = serde_json::from_str(&thing_shape(&lang).await).unwrap();
+    // `ns://Linked` writes `TextContent.text` as a link, through a resolve
+    // language; MountThing's `title` answers to it with a call.
+    let linked = json!({
+        "target_class": "ns://Linked",
+        "properties": [
+            {"path": "rdf://type", "name": "type", "has_value": "ns://Linked",
+             "min_count": 1, "max_count": 1},
+            {"path": "ns://text", "name": "text", "max_count": 1, "writable": true,
+             "alias": {"TextContent": "text"}, "resolve_language": resolver,
+             "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "ns://text", "target": "value"}]}
+        ]
+    });
+    let (mut p, _, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    p.register_shape_json(&thing.to_string(), &ctx)
+        .await
+        .unwrap();
+    p.register_shape_json(&linked.to_string(), &ctx)
+        .await
+        .unwrap();
+    // No purpose holds `lang`.
+    let base = format!("{lang}://t1");
+    for target in ["mounttest://MountThing", "ns://Linked"] {
+        p.add_link(
+            Link {
+                source: base.clone(),
+                predicate: Some("rdf://type".to_string()),
+                target: target.to_string(),
+            },
+            LinkStatus::Local,
+            None,
+            &ctx,
+        )
+        .await
+        .unwrap();
+    }
+
+    let err = p
+        .update_subject_raw(
+            class("ad4m://TextContent"),
+            base,
+            json!({"text": "some value"}),
+            None,
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no purpose in force"), "{err}");
+    let resolved = interact(&format!("{resolver}://project"), "count", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        resolved,
+        json!(0),
+        "the refused write resolved a link value"
+    );
+}
