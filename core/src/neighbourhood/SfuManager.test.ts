@@ -61,7 +61,7 @@ class FakePeerConnection {
     ontrack: ((e: unknown) => void) | null = null
     closed = false
 
-    constructor(readonly configuration?: RTCConfiguration) {
+    constructor(public configuration: RTCConfiguration = {}) {
         FakePeerConnection.instances.push(this)
     }
     addTransceiver(trackOrKind: FakeTrack | string, init: RTCRtpTransceiverInit) {
@@ -189,6 +189,16 @@ function resumeListed(overrides: Partial<SfuResumeResult> = {}): SfuResumeResult
     }
 }
 
+/** What `sfu.getConfig` returns: the call policy and the executor's ICE servers. */
+function callConfig(iceServers?: RTCIceServer[]): SfuConfig {
+    return { mode: "designated", fallback: "mesh", maxMeshParticipants: 6, sfuPeers: [], iceServers } as SfuConfig
+}
+
+/** A relay entry with the credential minted at `issue`. */
+function turn(issue: number): RTCIceServer[] {
+    return [{ urls: ["turn:relay.example.com:3478"], username: `${issue}:${ME}`, credential: `secret-${issue}` }]
+}
+
 function replaced(participantId: string, overrides: Partial<SfuSessionReplaced> = {}): SfuSessionReplaced {
     return { targetDid: ME, neighbourhoodUrl: URL, roomName: ROOM, participantId, ...overrides }
 }
@@ -231,6 +241,7 @@ function fakeApi() {
         emitRoster(event: SfuRoomRoster) {
             for (const handler of rosterHandlers) handler(event)
         },
+        sfuGetConfig: jest.fn(async (_url: string): Promise<SfuConfig> => callConfig()),
         sfuCallJoin: jest.fn(async () => {
             log.push("sfuCallJoin")
             return session()
@@ -333,21 +344,103 @@ test("the executor's ICE servers reach the connection as given, instead of the p
         username: "user",
         credential: "pass",
     }
-    const config = { iceServers: [relay] } as unknown as SfuConfig
-    await new SfuManager(fakeApi(), ROOM, ME, URL, config).join(fakeStream())
+    const api = fakeApi()
+    api.sfuGetConfig.mockResolvedValue(callConfig([relay]))
+    await new SfuManager(api, ROOM, ME, URL).join(fakeStream())
+    expect(api.sfuGetConfig).toHaveBeenCalledWith(URL)
     expect(FakePeerConnection.instances[0].configuration).toEqual({ iceServers: [relay] })
 })
 
 // An executor with none configured sends no list, or an empty one.
 test.each([
-    ["no config", undefined],
-    ["a config without a list", {}],
-    ["an empty list", { iceServers: [] }],
-])("the connection uses public STUN with %s", async (_, config) => {
-    await new SfuManager(fakeApi(), ROOM, ME, URL, config as unknown as SfuConfig | undefined).join(fakeStream())
+    ["no list", undefined],
+    ["an empty list", []],
+])("the connection uses public STUN when the executor sends %s", async (_, iceServers) => {
+    const api = fakeApi()
+    api.sfuGetConfig.mockResolvedValue(callConfig(iceServers))
+    // The session's older list does not outlive the executor's answer.
+    await new SfuManager(api, ROOM, ME, URL, callConfig(turn(1))).join(fakeStream())
     expect(FakePeerConnection.instances[0].configuration).toEqual({
         iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
     })
+})
+
+// ── Fresh ICE servers ─────────────────────────────────────────────
+//
+// A TURN credential expires, and the relay refuses a new allocation with an
+// expired one. So every new allocation asks the executor again.
+
+test("a join takes the executor's current ICE servers, not those of the session's config", async () => {
+    const api = fakeApi()
+    api.sfuGetConfig.mockResolvedValue(callConfig(turn(2)))
+    await new SfuManager(api, ROOM, ME, URL, callConfig(turn(1))).join(fakeStream())
+    expect(currentPc().configuration).toEqual({ iceServers: turn(2) })
+})
+
+test("a rebuilt connection gets ICE servers fetched for it", async () => {
+    const api = fakeApi()
+    api.sfuGetConfig.mockResolvedValueOnce(callConfig(turn(1))).mockResolvedValueOnce(callConfig(turn(2)))
+    const manager = new SfuManager(api, ROOM, ME, URL)
+    await manager.join(fakeStream())
+
+    await iceState("failed")
+    expect(FakePeerConnection.instances.map((pc) => pc.configuration)).toEqual([
+        { iceServers: turn(1) },
+        { iceServers: turn(2) },
+    ])
+    await manager.leave()
+})
+
+test("a failed ICE server fetch rebuilds with the servers the call has", async () => {
+    const api = fakeApi()
+    api.sfuGetConfig
+        .mockResolvedValueOnce(callConfig(turn(1)))
+        .mockRejectedValueOnce(new RpcError(503, "socket closed"))
+    const manager = new SfuManager(api, ROOM, ME, URL)
+    await manager.join(fakeStream())
+
+    await iceState("failed")
+    expect(FakePeerConnection.instances).toHaveLength(2)
+    expect(currentPc().configuration).toEqual({ iceServers: turn(1) })
+    expect(api.sfuCallJoin).toHaveBeenCalledTimes(2)
+    await manager.leave()
+})
+
+test("a first join whose fetch fails uses the session config's ICE servers", async () => {
+    const api = fakeApi()
+    api.sfuGetConfig.mockRejectedValue(new RpcError(408, "no reply"))
+    await new SfuManager(api, ROOM, ME, URL, callConfig(turn(1))).join(fakeStream())
+    expect(currentPc().configuration).toEqual({ iceServers: turn(1) })
+})
+
+test("an ICE server fetch with no reply does not hold the join", async () => {
+    jest.useFakeTimers({ doNotFake: ["queueMicrotask", "nextTick", "setImmediate"] })
+    try {
+        const api = fakeApi()
+        api.sfuGetConfig.mockImplementation(() => new Promise<SfuConfig>(() => {}))
+        const manager = new SfuManager(api, ROOM, ME, URL, callConfig(turn(1)))
+        const joining = manager.join(fakeStream())
+        await jest.advanceTimersByTimeAsync(5_000)
+        await joining
+        expect(currentPc().configuration).toEqual({ iceServers: turn(1) })
+        expect(api.sfuCallJoin).toHaveBeenCalledTimes(1)
+        await manager.leave()
+    } finally {
+        jest.useRealTimers()
+    }
+})
+
+test("leaving while the ICE servers are fetched builds no connection", async () => {
+    const api = fakeApi()
+    const fetched = deferred<SfuConfig>()
+    api.sfuGetConfig.mockImplementation(() => fetched.promise)
+    const manager = new SfuManager(api, ROOM, ME, URL)
+    const joining = manager.join(fakeStream())
+    await manager.leave()
+    fetched.resolve(callConfig(turn(1)))
+    await joining
+    expect(FakePeerConnection.instances).toHaveLength(0)
+    expect(api.sfuCallJoin).not.toHaveBeenCalled()
 })
 
 test("subscribes to offers and the roster before sfuCallJoin", async () => {
@@ -1445,9 +1538,14 @@ test("a reconnect whose leave never landed is not stopped by its own rejoin repl
 test("the join sends the device id; every later call names the participant id the join returned", async () => {
     const api = fakeApi()
     const { manager } = recordedManager(api)
+    const join = deferred<CallSessionInfo>()
+    api.sfuCallJoin.mockImplementationOnce(() => join.promise)
     const joining = manager.join(fakeStream())
+    await flush()
     // A candidate gathered before the join returns waits for its participant id.
     ;(currentPc() as any).onicecandidate({ candidate: { candidate: "early" } })
+    expect(api.sfuAddIceCandidate).not.toHaveBeenCalled()
+    join.resolve(session())
     await joining
     ;(currentPc() as any).onicecandidate({ candidate: { candidate: "late" } })
     api.emitOffer(offer("next"))

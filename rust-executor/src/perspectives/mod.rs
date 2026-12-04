@@ -608,10 +608,9 @@ pub async fn remove_perspective(uuid: &str) -> Option<PerspectiveInstance> {
 }
 
 pub fn handle_perspective_diff_from_link_language(diff: PerspectiveDiff, language_address: String) {
-    crate::rt::spawn(handle_perspective_diff_from_link_language_impl(
-        diff,
-        language_address,
-    ));
+    crate::languages::language_runtime_handle::spawn_host_task(
+        handle_perspective_diff_from_link_language_impl(diff, language_address),
+    );
 }
 
 /// Register a mapping from link_language address to PerspectiveHandle for fast signal routing
@@ -701,10 +700,9 @@ pub fn handle_sync_state_changed_from_link_language(
     state: PerspectiveState,
     language_address: String,
 ) {
-    crate::rt::spawn(handle_sync_state_changed_from_link_language_impl(
-        state,
-        language_address,
-    ));
+    crate::languages::language_runtime_handle::spawn_host_task(
+        handle_sync_state_changed_from_link_language_impl(state, language_address),
+    );
 }
 
 pub async fn handle_sync_state_changed_from_link_language_impl(
@@ -732,7 +730,9 @@ pub fn handle_telepresence_signal_from_link_language(
         signal.verify_signatures();
         publish_telepresence_signal(handle, signal, recipient_did);
     } else {
-        // Slow path: need to look up perspective by language address
+        // Slow path: need to look up perspective by language address. Not
+        // `spawn_host_task`: a signal must not wait behind the language's diff ingests,
+        // and signals need no order.
         crate::rt::spawn(handle_telepresence_signal_from_link_language_impl(
             signal,
             language_address,
