@@ -3,13 +3,14 @@
 //! the previous read), and a new turn still wakes it and is queued once.
 
 use super::config::{processor_node, write_processor, AutoProcessorConfig};
-use super::events::{next_event_matching, subscribe, AutoProcessorStep};
+use super::events::{next_event_matching, subscribe, AutoProcessorStep, EventReceiver};
 use super::watcher::{PendingTurn, WatcherState};
 use crate::perspectives::interpretation::{
     ensure_interpretation_overlay_classes, gather_transcript_sparql, mint_interpretation_run,
     InterpretationRunCursor, InterpretationRunMeta, BODY_AUTHOR_TIMESTAMP_SCOPE_QUERY,
 };
 use crate::perspectives::interpretation_test_support::{seed_message, setup_perspective_no_llm};
+use crate::perspectives::model_query::types::ModelShape;
 use crate::perspectives::perspective_instance::PerspectiveInstance;
 use std::time::Duration;
 
@@ -311,12 +312,20 @@ async fn reused_reads_queue_only_new_turns_and_follow_the_window() {
     );
 }
 
-/// The loop itself: after its first pass it sleeps while no link changes
-/// (the poll it replaced re-read the transcript at 0.5 s, 1.5 s, 3.5 s, …),
-/// wakes for a new turn, queues it once, and ends promptly on teardown.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_watch_loop_sleeps_until_a_link_changes() {
-    let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
+/// A perspective with one turn, "first", that `processor_id` (debounce 50 ms)
+/// has already consumed, and its watch loop running: the loop has nothing to
+/// do until a link changes. Returns once the loop's first pass has read the
+/// transcript, with the transcript reads before that pass.
+async fn a_watch_loop_with_its_turn_consumed(
+    processor_id: &str,
+) -> (
+    PerspectiveInstance,
+    Vec<ModelShape>,
+    crate::agent::AgentContext,
+    tokio::task::JoinHandle<()>,
+    usize,
+) {
+    let (mut p, shapes, ctx) = setup_perspective_no_llm(&[]).await;
     seed_message(
         &mut p,
         &ctx,
@@ -326,7 +335,7 @@ async fn the_watch_loop_sleeps_until_a_link_changes() {
         "ns://body",
     )
     .await;
-    write_processor(&mut p, &config("looped", 50, None), Some(false), &ctx)
+    write_processor(&mut p, &config(processor_id, 50, None), Some(false), &ctx)
         .await
         .expect("write_processor");
     let first = turn_ids(&p).await;
@@ -335,20 +344,17 @@ async fn the_watch_loop_sleeps_until_a_link_changes() {
         &mut p,
         &ctx,
         "run-1",
-        "looped",
+        processor_id,
         vec![first[0].id.clone()],
         now_ms,
     )
     .await;
     let before = transcript_queries(&p);
 
-    let uuid = p.uuid.clone();
-    let mut rx = subscribe().await;
     let looping = p.clone();
     let loop_ctx = ctx.clone();
     let handle = tokio::spawn(async move { looping.auto_processor_watch_loop(loop_ctx).await });
 
-    // The first pass reads the transcript once.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while transcript_queries(&p) == before {
         assert!(
@@ -357,34 +363,34 @@ async fn the_watch_loop_sleeps_until_a_link_changes() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(
-        transcript_queries(&p),
-        before + 1,
-        "no link changed, yet the idle loop read the transcript again"
-    );
+    (p, shapes, ctx, handle, before)
+}
 
-    seed_message(
-        &mut p,
-        &ctx,
-        "msg://2",
-        "did:key:alice",
-        "second",
-        "ns://body",
-    )
-    .await;
-    let second = turn_ids(&p)
+/// A new turn on `p`, as a write that wakes its loop: the loop reads it and
+/// queues it alone (the batch holds no turn it consumed before), and teardown
+/// then ends the loop promptly. `rx` was subscribed before the write.
+async fn a_new_turn_wakes_the_loop_and_is_queued_alone(
+    p: &mut PerspectiveInstance,
+    ctx: &crate::agent::AgentContext,
+    rx: &mut EventReceiver,
+    processor_id: &str,
+    wait: Duration,
+    handle: tokio::task::JoinHandle<()>,
+) {
+    let uuid = p.uuid.clone();
+    seed_message(p, ctx, "msg://2", "did:key:alice", "second", "ns://body").await;
+    let second = turn_ids(p)
         .await
         .into_iter()
         .find(|t| t.text == "second")
         .expect("second turn");
-    let ready = next_event_matching(&mut rx, Duration::from_secs(3), |e| {
+    let ready = next_event_matching(rx, wait, |e| {
         e.perspective_uuid == uuid
-            && e.processor_id == "looped"
+            && e.processor_id == processor_id
             && e.step == AutoProcessorStep::BatchReady
     })
     .await
-    .expect("the new turn woke the loop within 3 s");
+    .unwrap_or_else(|| panic!("the new turn did not wake the loop within {wait:?}"));
     assert_eq!(
         ready.item_ids,
         vec![second.id.clone()],
@@ -398,6 +404,53 @@ async fn the_watch_loop_sleeps_until_a_link_changes() {
         .expect("loop task");
 }
 
+/// The loop itself: after its first pass it sleeps while no link changes
+/// (the poll it replaced re-read the transcript at 0.5 s, 1.5 s, 3.5 s, …),
+/// wakes for a new turn, queues it once, and ends promptly on teardown.
+/// Counts reads over a 3 s window, so it runs in the nightly;
+/// `a_new_turn_wakes_the_idle_watch_loop` checks the wakeup on PRs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_watch_loop_sleeps_until_a_link_changes() {
+    let (mut p, _shapes, ctx, handle, before) = a_watch_loop_with_its_turn_consumed("looped").await;
+    let mut rx = subscribe().await;
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        transcript_queries(&p),
+        before + 1,
+        "no link changed, yet the idle loop read the transcript again"
+    );
+
+    a_new_turn_wakes_the_loop_and_is_queued_alone(
+        &mut p,
+        &ctx,
+        &mut rx,
+        "looped",
+        Duration::from_secs(3),
+        handle,
+    )
+    .await;
+}
+
+/// An idle loop (its turn consumed, no write since its first pass) wakes for
+/// a new turn, queues that turn alone, and ends on teardown. With no write
+/// the loop waits `AUTO_PROCESSOR_IDLE_FALLBACK_MS` (60 s), so a batch within
+/// 20 s is the write's wakeup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_turn_wakes_the_idle_watch_loop() {
+    let (mut p, _shapes, ctx, handle, _) = a_watch_loop_with_its_turn_consumed("woken").await;
+    let mut rx = subscribe().await;
+    a_new_turn_wakes_the_loop_and_is_queued_alone(
+        &mut p,
+        &ctx,
+        &mut rx,
+        "woken",
+        Duration::from_secs(20),
+        handle,
+    )
+    .await;
+}
+
 /// Writes that add no turn (reactions, other agents' outputs, claims, a peer
 /// syncing) wake an idle loop, but they must not make it read more often than
 /// the idle back-off it replaced: a write-woken tick waits out the back-off
@@ -408,44 +461,7 @@ async fn the_watch_loop_sleeps_until_a_link_changes() {
 async fn unrelated_writes_do_not_make_an_idle_loop_read_more_often_than_the_back_off() {
     use crate::types::{Link, LinkStatus};
 
-    let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
-    seed_message(
-        &mut p,
-        &ctx,
-        "msg://1",
-        "did:key:alice",
-        "first",
-        "ns://body",
-    )
-    .await;
-    write_processor(&mut p, &config("busy", 50, None), Some(false), &ctx)
-        .await
-        .expect("write_processor");
-    let first = turn_ids(&p).await;
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    mint_run(
-        &mut p,
-        &ctx,
-        "run-1",
-        "busy",
-        vec![first[0].id.clone()],
-        now_ms,
-    )
-    .await;
-    let before = transcript_queries(&p);
-
-    let looping = p.clone();
-    let loop_ctx = ctx.clone();
-    let handle = tokio::spawn(async move { looping.auto_processor_watch_loop(loop_ctx).await });
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while transcript_queries(&p) == before {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the loop's first pass never read the transcript"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let (mut p, _shapes, ctx, handle, _) = a_watch_loop_with_its_turn_consumed("busy").await;
     let mut reads = vec![tokio::time::Instant::now()];
     let mut seen = transcript_queries(&p);
 

@@ -44,7 +44,7 @@ impl FileLanguage {
         let counter = gets.clone();
         tokio::spawn(async move {
             while let Some(request) = requests.recv().await {
-                let LanguageOperation::Execute(script, _) = &request.operation else {
+                let LanguageOperation::Execute(script, ..) = &request.operation else {
                     let _ = request.response_tx.send(Ok("null".to_string()));
                     continue;
                 };
@@ -117,6 +117,7 @@ pub(super) fn link(source: &str, predicate: &str, target: &str, ts: &str) -> Lin
         proof: ExpressionProof {
             key: "key".to_string(),
             signature: "sig".to_string(),
+            anchor: None,
         },
         status: Some(LinkStatus::Shared),
     }

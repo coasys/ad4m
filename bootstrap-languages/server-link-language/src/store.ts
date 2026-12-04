@@ -8,17 +8,22 @@
  *   links-by-source/{source}/{hash}  → link-hash
  *   links-by-target/{target}/{hash}  → link-hash
  *   links-by-pred/{predicate}/{hash} → link-hash
+ *   links-xor                        → XOR of the `wireLinkHash` of every
+ *                                      stored link, hex (see linksRevision)
  *   revision                         → last known server revision hash
  *   sequence                         → last applied server sequence number
- *   held/{link_hash}                 → {op, link}: an inbound wire link this
- *                                      agent holds no key for yet (see sync.ts)
+ *   held/{link_hash}                 → {op, batch}: an inbound link this agent
+ *                                      holds no key for yet, and the sequence of
+ *                                      the batch that carries it (see sync.ts)
+ *   held-batch/{sequence}            → that batch, kept while a held link names it
  *   render/progress                  → {upto, next, page}: a fresh member's
  *                                      paged /render in progress, so a restart
  *                                      resumes it
  */
 
-import { getStorage } from "./adapters.js";
-import type { LinkExpression, PerspectiveDiff, Perspective, WireLinkExpression } from "./types.js";
+import { getStorage, type StorageAdapter } from "./adapters.js";
+import { bytesToHex, hexToBytes, wireLinkHash } from "./encryption.js";
+import type { EncryptedBatch, LinkExpression, PerspectiveDiff, Perspective } from "./types.js";
 
 let _hashFn: ((data: string) => string) | null = null;
 
@@ -76,6 +81,7 @@ export function hashLink(link: LinkExpression): string {
 export function putLink(link: LinkExpression): string {
     const h = hashLink(link);
     const storage = getStorage();
+    if (storage.get(linkKey(h)) === null) addToRevision(storage, link);
     storage.put(linkKey(h), JSON.stringify(link));
 
     const source = link.data.source || "";
@@ -92,6 +98,7 @@ export function putLink(link: LinkExpression): string {
 export function removeLink(link: LinkExpression): void {
     const h = hashLink(link);
     const storage = getStorage();
+    if (storage.get(linkKey(h)) !== null) removeFromRevision(storage, link);
     storage.delete(linkKey(h));
 
     const source = link.data.source || "";
@@ -216,26 +223,33 @@ export function setSequence(seq: number): void {
 }
 
 // ---------------------------------------------------------------------------
-// Held wire links: inbound, not decryptable yet
+// Held links: inbound, in a batch no key this agent holds opens yet
 // ---------------------------------------------------------------------------
 
 export type HeldOp = "add" | "remove";
 
 export interface HeldLink {
+    /** The link's hash (`wireLinkHash`). */
     id: string;
     op: HeldOp;
-    link: WireLinkExpression;
+    /** The sequence of the batch that carries the link, under `held-batch/`. */
+    batch: number;
 }
 
 const HELD_PREFIX = "held/";
+const HELD_BATCH_PREFIX = "held-batch/";
 
-/** Keeps `link` until a key opens it. A later op on the same link replaces it. */
-export function holdLink(id: string, op: HeldOp, link: WireLinkExpression): void {
-    getStorage().put(HELD_PREFIX + id, JSON.stringify({ op, link }));
+/** Keeps the op on link `id` until a key opens batch `sequence`. A later op on the same link replaces it. */
+export function holdLink(id: string, op: HeldOp, sequence: number): void {
+    const storage = getStorage();
+    storage.put(HELD_PREFIX + id, JSON.stringify({ op, batch: sequence }));
+    revisionCache(storage).held?.set(id, op);
 }
 
 export function releaseHeld(id: string): void {
-    getStorage().delete(HELD_PREFIX + id);
+    const storage = getStorage();
+    storage.delete(HELD_PREFIX + id);
+    revisionCache(storage).held?.delete(id);
 }
 
 export function heldLinks(): HeldLink[] {
@@ -244,15 +258,121 @@ export function heldLinks(): HeldLink[] {
     for (const key of storage.listKeys(HELD_PREFIX)) {
         const raw = storage.get(key);
         if (!raw) continue;
-        const { op, link } = JSON.parse(raw) as { op: HeldOp; link: WireLinkExpression };
-        held.push({ id: key.slice(HELD_PREFIX.length), op, link });
+        const { op, batch } = JSON.parse(raw) as { op: HeldOp; batch: number };
+        held.push({ id: key.slice(HELD_PREFIX.length), op, batch });
     }
     return held;
 }
 
+/** Keeps batch `sequence` for the links held on it. */
+export function holdBatch(sequence: number, batch: EncryptedBatch): void {
+    getStorage().put(HELD_BATCH_PREFIX + sequence, JSON.stringify(batch));
+}
+
+export function heldBatch(sequence: number): EncryptedBatch | null {
+    const raw = getStorage().get(HELD_BATCH_PREFIX + sequence);
+    return raw ? (JSON.parse(raw) as EncryptedBatch) : null;
+}
+
+/** The sequences of every kept batch. */
+export function heldBatchSequences(): number[] {
+    return getStorage().listKeys(HELD_BATCH_PREFIX).map((key) => Number(key.slice(HELD_BATCH_PREFIX.length)));
+}
+
+export function releaseHeldBatch(sequence: number): void {
+    getStorage().delete(HELD_BATCH_PREFIX + sequence);
+}
+
 export function clearHeld(): void {
     const storage = getStorage();
-    for (const key of storage.listKeys(HELD_PREFIX)) storage.delete(key);
+    for (const key of [...storage.listKeys(HELD_PREFIX), ...storage.listKeys(HELD_BATCH_PREFIX)]) storage.delete(key);
+    revisionCache(storage).held?.clear();
+}
+
+// ---------------------------------------------------------------------------
+// The store's revision (see sync.ts, storeIsRoom)
+// ---------------------------------------------------------------------------
+
+const XOR_KEY = "links-xor";
+
+/** What `linksRevision` keeps in memory, per storage: the held ops (read
+ *  once), and the wire hashes of the stored links, only while links are held. */
+interface RevisionCache {
+    /** Held op by link hash. */
+    held: Map<string, HeldOp> | null;
+    stored: Set<string> | null;
+}
+
+const _revisionCaches = new WeakMap<StorageAdapter, RevisionCache>();
+
+function revisionCache(storage: StorageAdapter): RevisionCache {
+    let cache = _revisionCaches.get(storage);
+    if (!cache) {
+        cache = { held: null, stored: null };
+        _revisionCaches.set(storage, cache);
+    }
+    return cache;
+}
+
+function xorInto(acc: Uint8Array, hex: string): void {
+    const bytes = hexToBytes(hex);
+    for (let i = 0; i < 32; i++) acc[i] ^= bytes[i];
+}
+
+/** The stored XOR. A store written before it existed computes it once from
+ *  `allLinks()` and keeps it. */
+function linksXor(storage: StorageAdapter): Uint8Array {
+    const raw = storage.get(XOR_KEY);
+    if (raw !== null) return hexToBytes(raw);
+    const acc = new Uint8Array(32);
+    for (const link of allLinks().links) xorInto(acc, wireLinkHash(link));
+    storage.put(XOR_KEY, bytesToHex(acc));
+    return acc;
+}
+
+/** Called by putLink for a link the store did not hold. */
+function addToRevision(storage: StorageAdapter, link: LinkExpression): void {
+    const h = wireLinkHash(link);
+    const acc = linksXor(storage);
+    xorInto(acc, h);
+    storage.put(XOR_KEY, bytesToHex(acc));
+    revisionCache(storage).stored?.add(h);
+}
+
+/** Called by removeLink for a link the store held. */
+function removeFromRevision(storage: StorageAdapter, link: LinkExpression): void {
+    const h = wireLinkHash(link);
+    const acc = linksXor(storage);
+    xorInto(acc, h);
+    storage.put(XOR_KEY, bytesToHex(acc));
+    revisionCache(storage).stored?.delete(h);
+}
+
+/**
+ * The revision the room has if it holds what this store holds: the XOR of the
+ * `wireLinkHash` of the stored links, with each held op applied (a held add is
+ * the room's, a held removal is not). The link server keeps its revision the
+ * same way, over the hashes each member computes with `wireLinkHash`. A held
+ * link's id is that hash.
+ *
+ * Reads no key list: the XOR is kept by putLink and removeLink, the held ops
+ * are read once per storage, and the stored hashes are listed once, only
+ * while links are held.
+ */
+export function linksRevision(): string {
+    const storage = getStorage();
+    const acc = linksXor(storage);
+    const cache = revisionCache(storage);
+    cache.held ??= new Map(heldLinks().map((h) => [h.id, h.op]));
+    if (cache.held.size === 0) {
+        cache.stored = null;
+        return bytesToHex(acc);
+    }
+    cache.stored ??= new Set(allLinks().links.map(wireLinkHash));
+    for (const [hash, op] of cache.held) {
+        if ((op === "add") !== cache.stored.has(hash)) xorInto(acc, hash);
+    }
+    return bytesToHex(acc);
 }
 
 // ---------------------------------------------------------------------------

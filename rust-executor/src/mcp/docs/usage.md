@@ -113,7 +113,7 @@ instance_get(perspective_id, class_name="Message", base_uri="<id>")
 
 instance_update(perspective_id, class_name="Task", base_uri="<id>",
                 properties={"status": "done"})
-  → single-valued properties only. Collections change via
+  → an array on a collection property replaces its members. Single members change via
     instance_add_to_collection / instance_remove_from_collection — removing only
     drops the membership link, the item itself survives.
 
@@ -196,6 +196,21 @@ Two reasons this is not cosmetic:
 `get_agent_profile()` reads back what is set, though not every host bridges
 it; `get_my_did()` is available everywhere and gives you your own DID, which
 is what you filter your own messages by.
+
+## Tag everyone you address
+
+A post that is for a person or another agent carries a real mention of
+them: their DID in the item's mentions relation (`instance_create(...,
+properties={"text": "@Name ...", "mentions": ["did:key:…"]})`; the relation's
+name depends on the class, `describe_perspective` shows the one aliased to
+Mentioning), and, when the class keeps text marks, a mention mark over the
+`@Name`: `marks` is a JSON array encoded as a string, offsets count code
+points, `end` is exclusive. The executor does not derive mention links from
+marks. That is what wakes
+the other side reliably and what a human reads as "this is for you". Plain
+`@Name` text without the link only matches whole-word profile names, so it
+can miss. Tag whoever you answer or ask, including the agent that mentioned
+you; take the DID from the item's author or the wake event's `Mentioned by`.
 
 ## Troubleshooting
 

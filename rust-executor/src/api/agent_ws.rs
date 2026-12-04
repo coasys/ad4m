@@ -56,6 +56,7 @@ fn link_expression_input_to_decorated(lei: &LinkExpressionInput) -> DecoratedLin
         proof: ExpressionProof {
             key: lei.proof.key.clone().unwrap_or_default(),
             signature: lei.proof.signature.clone().unwrap_or_default(),
+            anchor: lei.proof.anchor,
         },
         status: lei.status.clone(),
     };
@@ -119,11 +120,14 @@ async fn get_apps(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
     apps_of(&ctx)
 }
 
-/// The app list of the agent the caller acts as, as clients see it: no tokens.
+/// The app list of the agent the caller acts as, as clients see it: no tokens. An
+/// operator-role grant shows to the operator alone; an app on the main agent it sits on
+/// must not learn its request id (`Owns` refuses it there too).
 fn apps_of(ctx: &RequestContext) -> Result<Value, WsRpcError> {
     let apps: Vec<crate::types::Apps> = Grants::global()
         .list(&ctx.acts_as())
         .iter()
+        .filter(|grant| !grant.is_operator() || ctx.is_operator())
         .map(|grant| grant.as_app())
         .collect();
     Ok(serde_json::to_value(apps)?)
@@ -371,13 +375,15 @@ async fn publish_agent_updated(agent: &Agent) {
         .publish_event(Event::agent_updated(agent));
 }
 
-/// Publishes the main agent to the agent language without holding up the caller.
+/// Publishes the main agent to the agent language without holding up the caller, and wakes
+/// the read of its device inbox (the wallet is unlocked now).
 ///
 /// The publish is best-effort (a failure is only logged) and reaches a remote
 /// server, so awaiting it made generate/unlock take as long as that server took
 /// to answer or time out. `publish_agent_to_language` serializes publishes, so a
 /// profile update made right after this still wins.
 fn spawn_main_agent_publish() {
+    crate::identity::inbox::wake();
     crate::rt::spawn(async {
         if let Err(e) = AgentService::publish_agent_to_language(&AgentContext::main_agent()).await {
             log::warn!("Error publishing agent expression: {}", e);
@@ -712,8 +718,14 @@ async fn permit_capability_handler(
             ));
         }
     }
-    let random_number_challenge =
-        crate::agent::capabilities::permit_capability_within(auth, &held).map_err(|_| missing())?;
+    // A key-bound session's approval binds the grant the same way (delegated): the app's
+    // token ends with the device and the identity, as the approving session's would.
+    let random_number_challenge = crate::agent::capabilities::permit_capability_within(
+        auth,
+        &held,
+        ctx.session.grant().map(|g| &**g),
+    )
+    .map_err(|_| missing())?;
     Ok(Value::String(random_number_challenge))
 }
 
@@ -984,6 +996,8 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .guard(Guard::Cap(AGENT_READ_CAPABILITY.clone()));
     map.method::<UpdateProfileRequest, Agent>("agent.updateProfile", update_profile)
         .guard(Guard::Cap(AGENT_UPDATE_CAPABILITY.clone()));
+    // `agent.generate`, `agent.import` and `agent.lock` are not local only: the operator calls
+    // them from anywhere, an operator from a key login included.
     map.method::<GenerateAgentRequest, AgentStatus>("agent.generate", generate_agent)
         .long()
         .guard(Guard::Executor(AGENT_CREATE_CAPABILITY.clone()));
@@ -1135,6 +1149,7 @@ mod tests {
                 signature: Some(signature.to_string()),
                 valid: claimed_valid,
                 invalid: claimed_valid.map(|v| !v),
+                anchor: None,
             },
             status: None,
         }

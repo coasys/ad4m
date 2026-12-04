@@ -9,6 +9,7 @@ pub mod agent;
 #[path = "api/mod_wasm.rs"]
 pub mod api;
 pub mod billing;
+pub mod call_diag;
 pub mod config;
 pub mod config_file;
 pub mod db;

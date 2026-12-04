@@ -18,6 +18,9 @@ use axum::{
 };
 use futures::stream::StreamExt;
 use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -30,7 +33,7 @@ use crate::secret::Secret;
 use crate::types::RequestContext;
 
 use super::auth::AppState;
-use super::rpc_session::{serve, Connection, EventStream};
+use super::rpc_session::{caller_label, serve, ConnStats, Connection, EventStream, PONG};
 use super::ws_handler::HandlerMap;
 
 // ── Auth query param ────────────────────────────────────────────────────────
@@ -41,6 +44,13 @@ pub struct WsAuthQuery {
 
 // ── Entry point ─────────────────────────────────────────────────────────────
 
+/// Socket peer recorded by `into_make_service_with_connect_info`.
+///
+/// `Option<ConnectInfo<_>>` is not an extractor (`ConnectInfo` rejects when the
+/// extension is missing). `Extension` is optional, so a listener that did not record
+/// a peer yields `None` instead of rejecting the upgrade.
+type PeerExtension = axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>;
+
 /// Axum handler for the `/api/v1/ws` upgrade.
 ///
 /// The `HandlerMap` is built once at server startup and shared via `Arc`.
@@ -50,15 +60,99 @@ pub async fn ws_rpc(
     Query(query): Query<WsAuthQuery>,
     axum::extract::Extension(handler_map): axum::extract::Extension<Arc<HandlerMap>>,
     reach: ListenerReach,
+    headers: axum::http::HeaderMap,
+    connect: Option<PeerExtension>,
 ) -> impl IntoResponse {
+    let origin = crate::call_diag::model::bounded(
+        headers
+            .get("origin")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("-"),
+        512,
+    );
     let token = query.token.unwrap_or_default();
-    match connection_context(&token, &state.admin_credential, reach) {
-        Ok(ctx) => ws.on_upgrade(move |socket| handle_ws(socket, handler_map, ctx)),
+    // The socket's own peer: `user.sessionChallenge` budgets by it.
+    let peer = connect.as_ref().map(|info| info.0 .0.ip());
+    let remote = match connect {
+        Some(axum::extract::Extension(axum::extract::ConnectInfo(peer))) => {
+            client_ip(peer, &headers, &trusted_proxies_from_env())
+        }
+        // No socket peer: a forwarding header has nothing to be checked against.
+        None => "-".to_string(),
+    };
+    match connection_context(&token, &state.admin_credential, reach, peer) {
+        Ok(ctx) => ws.on_upgrade(move |socket| handle_ws(socket, handler_map, ctx, remote, origin)),
         Err(e) => {
             let code = e.close_code();
             ws.on_upgrade(move |socket| close_refused(socket, code, e.to_string()))
         }
     }
+}
+
+/// Address for the `ip` field of a socket's open and close lines.
+///
+/// The socket peer is that address. A loopback peer, or a peer listed in `trusted`
+/// (`AD4M_TRUSTED_PROXIES`, comma-separated IP addresses), may name the client with
+/// `X-Forwarded-For` or `X-Real-IP`. The value used is the last `X-Forwarded-For` entry,
+/// else `X-Real-IP`, and only when that value is a single IP address. A missing or
+/// malformed header leaves the socket peer.
+fn client_ip(
+    peer: std::net::SocketAddr,
+    headers: &axum::http::HeaderMap,
+    trusted: &[std::net::IpAddr],
+) -> String {
+    if is_proxy_peer(peer.ip(), trusted) {
+        if let Some(ip) = forwarding_ip(headers) {
+            return ip.to_string();
+        }
+    }
+    peer.ip().to_canonical().to_string()
+}
+
+fn is_proxy_peer(peer: std::net::IpAddr, trusted: &[std::net::IpAddr]) -> bool {
+    let peer = peer.to_canonical();
+    peer.is_loopback() || trusted.iter().any(|ip| ip.to_canonical() == peer)
+}
+
+/// The last `X-Forwarded-For` entry when that header is present, else `X-Real-IP`.
+/// `None` when the chosen header is absent or not one IP address.
+fn forwarding_ip(headers: &axum::http::HeaderMap) -> Option<std::net::IpAddr> {
+    if let Some(value) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        return last_ip(value);
+    }
+    headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(first_ip)
+}
+
+fn last_ip(value: &str) -> Option<std::net::IpAddr> {
+    value.split(',').next_back().and_then(parse_ip)
+}
+
+fn first_ip(value: &str) -> Option<std::net::IpAddr> {
+    value.split(',').next().and_then(parse_ip)
+}
+
+fn parse_ip(value: &str) -> Option<std::net::IpAddr> {
+    let value = value.trim();
+    if value.is_empty() {
+        None
+    } else {
+        value.parse().ok()
+    }
+}
+
+/// `AD4M_TRUSTED_PROXIES`: comma-separated IP addresses. Anything that is not an IP is skipped.
+fn trusted_proxies_from_env() -> Vec<std::net::IpAddr> {
+    match std::env::var("AD4M_TRUSTED_PROXIES") {
+        Ok(spec) => parse_trusted_proxies(&spec),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn parse_trusted_proxies(spec: &str) -> Vec<std::net::IpAddr> {
+    spec.split(',').filter_map(parse_ip).collect()
 }
 
 /// The context a connection keeps for its lifetime. Its session's `check` runs again on
@@ -71,10 +165,12 @@ fn connection_context(
     token: &str,
     admin_credential: &Option<Secret>,
     reach: ListenerReach,
+    peer: Option<IpAddr>,
 ) -> Result<Arc<RequestContext>, AuthError> {
     let mut ctx = RequestContext::open(token, admin_credential, reach)?;
     // Live queries opened on this connection belong to it and end when it closes.
     ctx.connection_id = Some(uuid::Uuid::new_v4().to_string());
+    ctx.peer = peer;
     Ok(Arc::new(ctx))
 }
 
@@ -94,7 +190,8 @@ pub(crate) fn token_ended_frame() -> CloseFrame {
 
 /// How long a connection whose token stopped working still waits for the replies of calls
 /// in flight before it closes. The call that ended the session (`user.logout`) gets its
-/// reply this way.
+/// reply this way. A refused socket ([`close_refused`]) waits as long, at most, for the
+/// client's close.
 const REPLY_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Close code for a connection refused because the executor's wallet is locked (RFC 6455 "try
@@ -113,6 +210,18 @@ pub(crate) async fn close_refused(mut socket: WebSocket, code: u16, reason: Stri
         reason: close_reason(&reason).into(),
     };
     let _ = socket.send(Message::Close(Some(close))).await;
+    // A client writes as soon as the socket opens. Dropping the connection now would make
+    // those writes fail, and a client whose write fails aborts the socket (1006) without
+    // reading the close above. So the connection stays until the client's close, or
+    // `REPLY_GRACE` at most; what the client sent meanwhile is read and ignored.
+    let _ = tokio::time::timeout(REPLY_GRACE, async {
+        while let Some(Ok(message)) = socket.recv().await {
+            if matches!(message, Message::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await;
 }
 
 /// Closes a socket whose token stopped working while it was open.
@@ -136,7 +245,22 @@ fn close_reason(reason: &str) -> String {
 
 // ── Connection handler ──────────────────────────────────────────────────────
 
-async fn handle_ws(socket: WebSocket, handler_map: Arc<HandlerMap>, ctx: Arc<RequestContext>) {
+async fn handle_ws(
+    socket: WebSocket,
+    handler_map: Arc<HandlerMap>,
+    ctx: Arc<RequestContext>,
+    remote: String,
+    origin: String,
+) {
+    let opened = Instant::now();
+    crate::call_diag!(
+        log::Level::Debug,
+        "ws.open",
+        "origin" => origin,
+        "did" => caller_label(&ctx),
+        "conn" => ctx.connection_id.clone().unwrap_or_default(),
+        "ip" => remote,
+    );
     // Track last_seen at connect time (also updated on each RPC call below)
     if let Some(did) = ctx.user_did() {
         track_last_seen(did).await;
@@ -145,7 +269,9 @@ async fn handle_ws(socket: WebSocket, handler_map: Arc<HandlerMap>, ctx: Arc<Req
     let (ws_sink, ws_stream) = socket.split();
     let (tx, rx) = mpsc::unbounded_channel::<String>();
 
-    let conn = Connection::new(handler_map, ctx.clone(), tx);
+    let mut conn = Connection::new(handler_map, ctx.clone(), tx);
+    conn.origin = origin;
+    let stats = conn.stats.clone();
     // An anonymous socket (no token, for example on an executor that has an admin credential)
     // gets no events: a stream that never yields. The stream carries the updates of the live
     // queries this connection opens, watched or not.
@@ -162,18 +288,45 @@ async fn handle_ws(socket: WebSocket, handler_map: Arc<HandlerMap>, ctx: Arc<Req
 
     // ── Writer task ─────────────────────────────────────────────────────
     let liveness = Arc::new(std::sync::Mutex::new(Liveness::new(Instant::now())));
+    let session_over = conn.session_over.clone();
     let mut write_handle = tokio::spawn(write_to(
         ws_sink,
         rx,
         conn.session_over.clone(),
         liveness.clone(),
+        WriterDiag {
+            stats: stats.clone(),
+            ctx: Some(ctx.clone()),
+        },
     ));
 
+    // How the socket ended, for its close line: the client's close frame, a read error,
+    // silence, or the end of the stream.
+    let ended = Arc::new(std::sync::Mutex::new(None::<(String, String, String)>));
+    let silent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let note_end = ended.clone();
     // Text frames until the socket closes, errors or goes silent; pongs, pings
     // and binary frames count as heard and are skipped.
-    let incoming = until_silent(ws_stream, liveness)
-        .take_while(|msg| {
-            futures::future::ready(matches!(msg, Ok(m) if !matches!(m, Message::Close(_))))
+    let incoming = until_silent(ws_stream, liveness, silent.clone())
+        .take_while(move |msg| {
+            let end = match msg {
+                Ok(Message::Close(frame)) => Some((
+                    "client".to_string(),
+                    frame
+                        .as_ref()
+                        .map_or("1005".to_string(), |f| f.code.to_string()),
+                    frame
+                        .as_ref()
+                        .map_or(String::new(), |f| f.reason.to_string()),
+                )),
+                Err(e) => Some(("error".to_string(), "1006".to_string(), e.to_string())),
+                Ok(_) => None,
+            };
+            let more = end.is_none();
+            if let Some(end) = end {
+                *note_end.lock().unwrap_or_else(|e| e.into_inner()) = Some(end);
+            }
+            futures::future::ready(more)
         })
         .filter_map(|msg| {
             futures::future::ready(match msg {
@@ -186,11 +339,58 @@ async fn handle_ws(socket: WebSocket, handler_map: Arc<HandlerMap>, ctx: Arc<Req
     // The writer ends once calls still in flight drop their senders and what
     // they queued is sent. A client that went silent takes nothing, and the
     // send would wait until TCP gives up on it: close the socket instead.
+    let mut writer_note = "";
     match tokio::time::timeout(SILENCE_LIMIT, &mut write_handle).await {
         Ok(Err(e)) => log::error!("WS RPC writer task failed: {}", e),
         Ok(Ok(())) => {}
-        Err(_) => write_handle.abort(),
+        Err(_) => {
+            write_handle.abort();
+            writer_note = "writer-aborted";
+        }
     }
+
+    let (by, code, reason) = ended
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_else(|| {
+            if session_over.is_cancelled() {
+                let frame = token_ended_frame();
+                (
+                    "server".into(),
+                    frame.code.to_string(),
+                    frame.reason.to_string(),
+                )
+            } else if silent.load(std::sync::atomic::Ordering::Relaxed) {
+                ("server".into(), "1006".into(), "client silent".into())
+            } else {
+                (
+                    "client".into(),
+                    "1006".into(),
+                    "stream ended without a close frame".into(),
+                )
+            }
+        });
+    crate::call_diag!(
+        log::Level::Debug,
+        "ws.close",
+        "did" => caller_label(&ctx),
+        "conn" => ctx.connection_id.clone().unwrap_or_default(),
+        "ip" => remote,
+        "lifetime_s" => opened.elapsed().as_secs(),
+        "bytes_sent" => stats.bytes_sent(),
+        "frames_sent" => stats.frames_sent(),
+        "by" => by,
+        "code" => code,
+        "reason" => reason,
+        "note" => writer_note,
+    );
+}
+
+/// What the writer needs for the connection's log lines.
+pub(crate) struct WriterDiag {
+    pub(crate) stats: Arc<ConnStats>,
+    pub(crate) ctx: Option<Arc<RequestContext>>,
 }
 
 /// How often the executor sends its client a WebSocket ping. Every client answers
@@ -274,6 +474,7 @@ async fn write_to<S>(
     mut rx: mpsc::UnboundedReceiver<String>,
     session_over: CancellationToken,
     liveness: Arc<std::sync::Mutex<Liveness>>,
+    diag: WriterDiag,
 ) where
     S: futures::Sink<Message> + Unpin,
 {
@@ -312,10 +513,16 @@ async fn write_to<S>(
             }
             msg = rx.recv() => match msg {
                 Some(msg) => {
-                    liveness.lock().unwrap().wrote(msg.len(), Instant::now());
+                    let len = msg.len();
+                    let pong = msg == PONG;
+                    liveness.lock().unwrap().wrote(len, Instant::now());
                     if sink.send(Message::Text(msg.into())).await.is_err() {
                         return;
                     }
+                    if pong {
+                        diag.stats.pong_left(diag.ctx.as_deref(), rx.len());
+                    }
+                    diag.stats.sent(len);
                 }
                 None => return,
             },
@@ -328,12 +535,14 @@ async fn write_to<S>(
 fn until_silent<S>(
     frames: S,
     liveness: Arc<std::sync::Mutex<Liveness>>,
+    silent: Arc<std::sync::atomic::AtomicBool>,
 ) -> impl futures::Stream<Item = S::Item>
 where
     S: futures::Stream + Unpin,
 {
     futures::stream::unfold(frames, move |mut frames| {
         let liveness = liveness.clone();
+        let silent = silent.clone();
         async move {
             loop {
                 let deadline = liveness.lock().unwrap().deadline();
@@ -343,6 +552,7 @@ where
                         "WS RPC: client silent for {:?}; ending the connection",
                         deadline - heard_at
                     );
+                    silent.store(true, std::sync::atomic::Ordering::Relaxed);
                     return None;
                 }
                 // Woken at the deadline, check it again: more may have been written.
@@ -396,7 +606,7 @@ mod connection_context_tests {
         for token in &refused {
             for reach in [ListenerReach::Loopback, ListenerReach::Network] {
                 assert!(
-                    connection_context(token, &Some(ADMIN.into()), reach).is_err(),
+                    connection_context(token, &Some(ADMIN.into()), reach, None).is_err(),
                     "token {token:.20}…, {reach:?}"
                 );
             }
@@ -410,10 +620,13 @@ mod connection_context_tests {
         setup_wallet();
         setup_agent();
         let admin = Some(crate::secret::Secret::from(ADMIN.to_string()));
-        let a = connection_context(ADMIN, &admin, ListenerReach::Network).unwrap();
-        let b = connection_context(ADMIN, &admin, ListenerReach::Network).unwrap();
+        let peer: IpAddr = "203.0.113.7".parse().unwrap();
+        let a = connection_context(ADMIN, &admin, ListenerReach::Network, Some(peer)).unwrap();
+        let b = connection_context(ADMIN, &admin, ListenerReach::Network, None).unwrap();
         assert!(a.connection_id.is_some());
         assert_ne!(a.connection_id, b.connection_id);
+        // The address it comes from, which `user.sessionChallenge` budgets by.
+        assert_eq!(a.peer, Some(peer));
         let http = RequestContext::open(ADMIN, &admin, ListenerReach::Network).unwrap();
         assert_eq!(http.connection_id, None);
     }
@@ -424,7 +637,8 @@ mod connection_context_tests {
         setup_agent();
         let token = jwt(Some(vec![AGENT_READ_CAPABILITY.clone()]));
 
-        let ctx = connection_context(&token, &Some(ADMIN.into()), ListenerReach::Network).unwrap();
+        let ctx =
+            connection_context(&token, &Some(ADMIN.into()), ListenerReach::Network, None).unwrap();
         assert!(ctx.session.check().is_ok());
         revoke(&token);
         assert_eq!(
@@ -451,7 +665,7 @@ mod connection_context_tests {
             crate::agent::AgentContext::managed(user_did),
         ];
         for (token, expected) in tokens.iter().zip(expected) {
-            let ctx = connection_context(token, &Some(ADMIN.into()), ListenerReach::Network)
+            let ctx = connection_context(token, &Some(ADMIN.into()), ListenerReach::Network, None)
                 .unwrap_or_else(|e| panic!("token {token:.20}… opens a session: {e}"));
             assert_eq!(ctx.acts_as(), expected, "token {token:.20}…");
         }
@@ -535,7 +749,14 @@ mod socket_tests {
         let app = crate::api::api_router(AppState {
             admin_credential: Some(ADMIN.into()),
         });
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap()
+        });
         addr
     }
 
@@ -893,6 +1114,47 @@ mod socket_tests {
         }
     }
 
+    // A client writes its first frames as soon as the socket opens, before it reads the
+    // refusal. A server that dropped the connection right after its close frame made those
+    // writes fail (broken pipe, then a reset), and a client whose write fails aborts the
+    // socket (1006) without reading the close it already received: it never learned that its
+    // token was refused. The server keeps the connection until the client's close.
+    #[tokio::test]
+    async fn the_refusal_survives_frames_the_client_sends_before_it_reads_it() {
+        let addr = start_server().await;
+        for attempt in 0..3 {
+            let mut ws = connect(addr, "invalid-jwt").await;
+            // The server has sent its close by now.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            for id in ["1", "2"] {
+                let request = json!({"id": id, "type": "agent.status", "params": {}}).to_string();
+                ws.send(WsMessage::Text(request.into()))
+                    .await
+                    .unwrap_or_else(|e| panic!("{attempt}: write {id} failed: {e}"));
+                // Time for a reset to come back from a connection that is gone.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let close = loop {
+                match tokio::time::timeout(Duration::from_secs(10), ws.next())
+                    .await
+                    .expect("the socket stayed open")
+                {
+                    Some(Ok(WsMessage::Close(frame))) => break frame,
+                    Some(Ok(WsMessage::Text(text))) => panic!("{attempt}: got a reply: {text}"),
+                    Some(Ok(_)) => continue,
+                    other => panic!("{attempt}: no close frame: {other:?}"),
+                }
+            };
+            let close = close.unwrap_or_else(|| panic!("{attempt}: a close frame without a code"));
+            assert_eq!(u16::from(close.code), CLOSE_TOKEN_ENDED, "{attempt}");
+            assert!(
+                close.reason.contains("InvalidToken"),
+                "{attempt}: {}",
+                close.reason
+            );
+        }
+    }
+
     // A wallet locked at connect says nothing about the token: before sessions, such a
     // connection opened and `agent.isLocked` answered. The socket closes with 1013, which
     // clients read as "try again later" and not as "log in again", so they keep the token.
@@ -972,6 +1234,72 @@ mod socket_tests {
 
     // With an admin credential set, a socket with no token used to get the main agent's
     // event stream.
+    /// A socket's open and close are each one `[call-diag]` line: the caller, the connection,
+    /// the client address, and on close its lifetime, the bytes the executor sent and the
+    /// close code and reason the client gave. This client connects to the loopback listener,
+    /// so the last `X-Forwarded-For` entry is that address.
+    #[tokio::test]
+    async fn a_socket_logs_its_open_and_its_close_with_the_close_code() {
+        use crate::call_diag::capture;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+
+        let addr = start_server().await;
+        // A documentation address no other test uses, to find this socket's lines.
+        let ip = format!("198.51.100.{}", rand::random::<u8>());
+        let mut request = format!("ws://{addr}/api/v1/ws?token={ADMIN}")
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            "x-forwarded-for",
+            format!("192.0.2.1, {ip}").parse().unwrap(),
+        );
+        let mut ws = tokio_tungstenite::connect_async(request).await.unwrap().0;
+        let reply = call(&mut ws, "s", "agent.status").await;
+        assert!(reply.get("result").is_some(), "{reply}");
+        let ip_field = format!("ip={ip}");
+        let opened = capture::lines("ws.open", &[&ip_field]);
+        assert_eq!(opened.len(), 1, "{opened:?}");
+        assert_eq!(opened[0].level, log::Level::Debug);
+        capture::assert_format(&opened[0].line);
+        assert_eq!(
+            capture::field(&opened[0].line, "did").as_deref(),
+            Some("admin")
+        );
+        let conn = capture::field(&opened[0].line, "conn").unwrap();
+        assert!(!conn.is_empty());
+
+        ws.close(Some(CloseFrame {
+            code: CloseCode::Library(4001),
+            reason: "leaving the call".into(),
+        }))
+        .await
+        .unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let lines = capture::lines("ws.close", &[&ip_field]);
+                if !lines.is_empty() {
+                    return lines;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a close line");
+        assert_eq!(closed.len(), 1, "{closed:?}");
+        let line = &closed[0].line;
+        assert_eq!(closed[0].level, log::Level::Debug);
+        capture::assert_format(line);
+        let field = |key| capture::field(line, key).unwrap_or_else(|| panic!("no {key} in {line}"));
+        assert_eq!(field("conn"), conn);
+        assert_eq!(field("did"), "admin");
+        assert_eq!(field("by"), "client");
+        assert_eq!(field("code"), "4001");
+        assert_eq!(field("reason"), "leaving the call");
+        assert!(field("bytes_sent").parse::<u64>().unwrap() > 0, "{line}");
+        assert!(field("lifetime_s").parse::<u64>().is_ok(), "{line}");
+    }
+
     #[tokio::test]
     async fn a_socket_without_a_token_gets_no_events() {
         let addr = start_server().await;
@@ -1040,6 +1368,13 @@ mod liveness_tests {
         Arc::new(std::sync::Mutex::new(Liveness::new(Instant::now())))
     }
 
+    fn test_diag() -> WriterDiag {
+        WriterDiag {
+            stats: Default::default(),
+            ctx: None,
+        }
+    }
+
     fn secs(s: f64) -> Duration {
         Duration::from_secs_f64(s)
     }
@@ -1071,7 +1406,11 @@ mod liveness_tests {
     #[tokio::test(start_paused = true)]
     async fn a_silent_client_is_let_go_after_the_limit() {
         let start = Instant::now();
-        let frames = until_silent(futures::stream::pending::<()>(), fresh());
+        let frames = until_silent(
+            futures::stream::pending::<()>(),
+            fresh(),
+            Default::default(),
+        );
         assert_eq!(ended_after(Box::pin(frames), start).await, SILENCE_LIMIT);
     }
 
@@ -1079,7 +1418,11 @@ mod liveness_tests {
     async fn every_frame_restarts_the_limit() {
         let start = Instant::now();
         let step = SILENCE_LIMIT.as_secs_f64() - 1.0;
-        let frames = until_silent(frames_at(vec![step, 2.0 * step, 3.0 * step]), fresh());
+        let frames = until_silent(
+            frames_at(vec![step, 2.0 * step, 3.0 * step]),
+            fresh(),
+            Default::default(),
+        );
         assert_eq!(
             ended_after(Box::pin(frames), start).await,
             secs(3.0 * step) + SILENCE_LIMIT
@@ -1093,7 +1436,7 @@ mod liveness_tests {
         let liveness = fresh();
         let start = Instant::now();
         liveness.lock().unwrap().wrote(3_200_000, start);
-        let frames = until_silent(frames_at(vec![1.0]), liveness);
+        let frames = until_silent(frames_at(vec![1.0]), liveness, Default::default());
         assert_eq!(
             ended_after(Box::pin(frames), start).await,
             secs(200.0) + PONG_RETURN
@@ -1105,7 +1448,11 @@ mod liveness_tests {
     async fn a_late_write_is_given_its_time_from_when_it_was_written() {
         let liveness = fresh();
         let start = Instant::now();
-        let frames = until_silent(futures::stream::pending::<()>(), liveness.clone());
+        let frames = until_silent(
+            futures::stream::pending::<()>(),
+            liveness.clone(),
+            Default::default(),
+        );
         tokio::spawn(async move {
             tokio::time::sleep(secs(50.0)).await;
             liveness.lock().unwrap().wrote(1_600_000, Instant::now());
@@ -1124,7 +1471,11 @@ mod liveness_tests {
         let liveness = fresh();
         let start = Instant::now();
         liveness.lock().unwrap().wrote(1_600_000, start);
-        let frames = until_silent(futures::stream::pending::<()>(), liveness.clone());
+        let frames = until_silent(
+            futures::stream::pending::<()>(),
+            liveness.clone(),
+            Default::default(),
+        );
         tokio::spawn(async move {
             for t in 1.. {
                 tokio::time::sleep_until(start + secs(t as f64)).await;
@@ -1157,9 +1508,10 @@ mod liveness_tests {
             rx,
             CancellationToken::new(),
             liveness.clone(),
+            test_diag(),
         ));
         tx.send("x".repeat(3_200_000)).unwrap();
-        let frames = until_silent(frames_at(vec![1.0, 200.5]), liveness);
+        let frames = until_silent(frames_at(vec![1.0, 200.5]), liveness, Default::default());
         assert_eq!(
             ended_after(Box::pin(frames), start).await,
             secs(200.5) + SILENCE_LIMIT
@@ -1188,7 +1540,13 @@ mod liveness_tests {
         for _ in 0..100 {
             tx.send("reply".to_string()).unwrap();
         }
-        let writer = tokio::spawn(write_to(sink, rx, CancellationToken::new(), fresh()));
+        let writer = tokio::spawn(write_to(
+            sink,
+            rx,
+            CancellationToken::new(),
+            fresh(),
+            test_diag(),
+        ));
         tokio::time::sleep(PING_INTERVAL + Duration::from_secs(2)).await;
         let first_ping = sent
             .lock()
@@ -1203,5 +1561,162 @@ mod liveness_tests {
         );
         drop(tx);
         writer.abort();
+    }
+
+    /// A pong that waits behind a large write leaves the writer late: one `ws.pong-late`
+    /// warning with the delay and the bytes written before it. An answered-at-once pong
+    /// gives none.
+    #[tokio::test(start_paused = true)]
+    async fn a_pong_queued_behind_a_slow_write_is_logged_as_late() {
+        use crate::call_diag::capture;
+        // A sink that takes 1.2 s per frame, as a slow link does for a large one.
+        let sink = futures::sink::unfold((), |(), _msg: Message| async {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            Ok::<(), std::convert::Infallible>(())
+        });
+        let sink = Box::pin(sink);
+        let stats = Arc::new(ConnStats::default());
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        let writer = tokio::spawn(write_to(
+            sink,
+            rx,
+            CancellationToken::new(),
+            fresh(),
+            WriterDiag {
+                stats: stats.clone(),
+                ctx: None,
+            },
+        ));
+        // A large live-query result is queued, then the client's ping arrives.
+        let big = "r".repeat(77_777);
+        tx.send(big).unwrap();
+        stats.ping_arrived(Instant::now());
+        tx.send(PONG.to_string()).unwrap();
+        drop(tx);
+        writer.await.unwrap();
+
+        let late = capture::lines("ws.pong-late", &["bytes_before=77777"]);
+        assert_eq!(late.len(), 1, "{late:?}");
+        assert_eq!(late[0].level, log::Level::Warn);
+        capture::assert_format(&late[0].line);
+        assert_eq!(
+            capture::field(&late[0].line, "delay_ms").as_deref(),
+            Some("2400")
+        );
+        assert_eq!(stats.bytes_sent(), 77_777 + PONG.len() as u64);
+        assert_eq!(stats.frames_sent(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pong_sent_at_once_is_not_logged() {
+        use crate::call_diag::capture;
+        use crate::types::RequestContext;
+        // This connection's id, so a late pong from another test is not this one's.
+        let ctx = RequestContext::operator_for_test().on_connection("pong-on-time");
+        let conn = "conn=pong-on-time";
+        let stats = ConnStats::default();
+        let before = capture::lines("ws.pong-late", &[conn]).len();
+        stats.ping_arrived(Instant::now());
+        tokio::time::advance(Duration::from_millis(900)).await;
+        stats.pong_left(Some(&ctx), 0);
+        assert_eq!(capture::lines("ws.pong-late", &[conn]).len(), before);
+        // A pong without a ping (a client that sent none) is not counted either.
+        stats.pong_left(Some(&ctx), 0);
+        assert_eq!(capture::lines("ws.pong-late", &[conn]).len(), before);
+    }
+}
+
+#[cfg(test)]
+mod client_ip_tests {
+    use super::{client_ip, parse_trusted_proxies};
+    use axum::http::HeaderMap;
+    use std::net::{IpAddr, SocketAddr};
+
+    fn peer(addr: &str) -> SocketAddr {
+        addr.parse().unwrap()
+    }
+
+    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.insert(*name, value.parse().unwrap());
+        }
+        headers
+    }
+
+    /// A peer that is not loopback and not configured keeps its own address.
+    #[test]
+    fn a_forwarding_header_from_a_non_proxy_peer_stays_the_socket_peer() {
+        let peer = peer("203.0.113.50:40000");
+        let headers = headers(&[
+            ("x-forwarded-for", "198.51.100.9, 192.0.2.8"),
+            ("x-real-ip", "198.51.100.8"),
+        ]);
+        assert_eq!(client_ip(peer, &headers, &[]), "203.0.113.50");
+    }
+
+    #[test]
+    fn a_loopback_proxy_uses_the_last_forwarded_address() {
+        let peer = peer("127.0.0.1:1234");
+        let headers = headers(&[("x-forwarded-for", "198.51.100.9, 192.0.2.8")]);
+        assert_eq!(client_ip(peer, &headers, &[]), "192.0.2.8");
+    }
+
+    #[test]
+    fn a_loopback_proxy_without_forwarded_for_uses_x_real_ip() {
+        let peer = peer("[::1]:1234");
+        let headers = headers(&[("x-real-ip", "192.0.2.8")]);
+        assert_eq!(client_ip(peer, &headers, &[]), "192.0.2.8");
+    }
+
+    #[test]
+    fn a_malformed_forwarding_header_from_a_proxy_stays_the_socket_peer() {
+        let peer = peer("127.0.0.1:1234");
+        let headers = headers(&[("x-forwarded-for", "not-an-ip"), ("x-real-ip", "192.0.2.8")]);
+        assert_eq!(client_ip(peer, &headers, &[]), "127.0.0.1");
+        assert_eq!(client_ip(peer, &HeaderMap::new(), &[]), "127.0.0.1");
+    }
+
+    #[test]
+    fn a_configured_proxy_may_set_the_forwarded_address() {
+        let peer = peer("192.0.2.10:443");
+        let trusted = parse_trusted_proxies("192.0.2.10, not-an-ip, ::1");
+        assert_eq!(
+            trusted,
+            vec![
+                "192.0.2.10".parse::<IpAddr>().unwrap(),
+                "::1".parse().unwrap()
+            ]
+        );
+        let headers = headers(&[("x-forwarded-for", "198.51.100.7")]);
+        assert_eq!(client_ip(peer, &headers, &trusted), "198.51.100.7");
+        assert_eq!(client_ip(peer, &headers, &[]), "192.0.2.10");
+    }
+}
+
+#[cfg(test)]
+mod rpc_timing_tests {
+    use super::rpc_timing;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    #[test]
+    fn both_durations_come_from_one_completion_instant() {
+        let received = Instant::now();
+        let started = received + Duration::from_millis(40);
+        let done = started + Duration::from_millis(2100);
+        let (queued, handler, total) = rpc_timing(received, Some(started), done);
+        assert_eq!(queued, 40);
+        assert_eq!(handler, 2100);
+        assert_eq!(total, 2140);
+        assert!(total >= handler);
+        assert_eq!(queued + handler, total);
+
+        // Cancelled before dispatch: the handler never started.
+        let (queued, handler, total) =
+            rpc_timing(received, None, received + Duration::from_millis(15));
+        assert_eq!(handler, 0);
+        assert_eq!(queued, 15);
+        assert_eq!(total, 15);
     }
 }

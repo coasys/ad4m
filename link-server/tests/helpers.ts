@@ -14,6 +14,7 @@ import {
   isEncryptedLinkData,
   linkHash as computeLinkHash,
   sha256Hex,
+  type BatchCommit,
   type LinkData,
   type LinkExpression,
 } from "../src/types.js";
@@ -47,8 +48,8 @@ export const TEST_ROOM_KEY = generateRoomKey();
 export type PlainLink = LinkExpression & { data: LinkData };
 
 /**
- * Builds a signed LinkExpression and encrypts it for the wire, as the server link language does
- * (`encryptLinkForWire`): the server receives only `{data: {ciphertext, nonce}, link_hash, key_version}`,
+ * Builds a signed LinkExpression and encrypts it for the wire per link, as server link language
+ * bundles before batch commits do: the server receives only `{data: {ciphertext, nonce}, link_hash, key_version}`,
  * where `link_hash` is the SHA-256 of the canonical plaintext fields. Open it with `openLink`.
  */
 export async function createSignedLink(
@@ -81,6 +82,24 @@ export function openLink(link: LinkExpression, roomKey: Uint8Array = TEST_ROOM_K
 
 export function linkHashOf(link: LinkExpression): string {
   return computeLinkHash(link);
+}
+
+/** A random link hash: the server cannot tell it from a real one, as it never opens a batch. */
+export function randomLinkHash(): string {
+  return randomBytes(32).toString("hex");
+}
+
+/**
+ * A batch commit naming `added` and `removed`, with a batch of `bytes` random
+ * ciphertext bytes. The server never opens a batch, so its content does not
+ * matter here; the language's tests commit real ones.
+ */
+export function makeBatchCommit(added: string[], removed: string[] = [], bytes = 64): BatchCommit {
+  return {
+    batch: { ciphertext: randomBytes(bytes).toString("base64"), nonce: randomBytes(12).toString("base64"), key_version: 1 },
+    added,
+    removed,
+  };
 }
 
 type Built = Awaited<ReturnType<typeof buildServer>>;
