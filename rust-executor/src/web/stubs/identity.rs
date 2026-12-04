@@ -11,6 +11,10 @@
 //! no `did:scid` and its links carry no anchor ([`anchor_for`]); no log is fetched
 //! ([`prepare_link_signers`], [`read_logs_of`]); `rekey::finish_moves_at_start` and
 //! [`resume_pending_unlinks`] have nothing to do.
+//!
+//! Limit (a merge condition for the language work): revocation is not enforced here. A
+//! revoked device key still signs links that count, as long as it leaves out the anchor.
+//! Harmless while only local links exist; see `web/stubs/AGENTS.md`.
 
 #[path = "../../identity/types.rs"]
 pub mod types;
@@ -127,7 +131,11 @@ fn check<T: serde::Serialize>(
         log: verdict::SignerLog::Unknown,
         entered_after_revoke,
         received_at,
-        now: 0,
+        // Unread while the log is `Unknown`; real so a later `Listed` log checks expiry.
+        now: crate::rt::time::SystemTime::now()
+            .duration_since(crate::rt::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
     });
     resolver::CheckedLink {
         verdict,
