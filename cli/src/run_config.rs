@@ -347,10 +347,12 @@ pub struct RunArgs {
     )]
     pub sfu_stun_server: Option<String>,
     /// ICE servers (STUN and TURN) callers get from `sfu.getConfig`, as a JSON
-    /// array: `[{"urls":["turn:host:3478"],"username":"u","credential":"c"}]`.
-    /// A flag is visible to other users of this machine: give a TURN credential
-    /// in the variable or the config file. Unset: none, and the SDK uses public
-    /// STUN.
+    /// array: `[{"urls":["turns:host:443?transport=tcp"],"secret":"s"}]`. With
+    /// `secret` (the relay's shared secret), each member gets their own
+    /// short-lived credential; a relay with a fixed one takes `username` and
+    /// `credential` instead. A flag is visible to other users of this machine:
+    /// give a secret or credential in the variable or the config file. Unset:
+    /// none, and the SDK uses public STUN.
     #[arg(
         long,
         env = "AD4M_SFU_ICE_SERVERS",
@@ -1096,10 +1098,9 @@ pub(crate) mod tests {
             sfu_udp_port: Some(40000),
             sfu_public_addr: Some("203.0.113.10".into()),
             sfu_stun_server: Some("stun.a.example:3478".into()),
-            sfu_ice_servers: Some(vec![rust_executor::sfu::IceServer {
+            sfu_ice_servers: Some(vec![rust_executor::sfu::IceServerSetting {
                 urls: vec!["stun:stun.a.example:3478".into()],
-                username: None,
-                credential: None,
+                ..Default::default()
             }]),
             identity: Some(rust_executor::config_file::IdentityFileSettings {
                 store_url: Some("http://127.0.0.1:8080".into()),
@@ -1265,6 +1266,46 @@ pub(crate) mod tests {
         let error = format!("{error:#}");
         assert!(error.contains("sfu_ice_servers"), "{error}");
         assert!(!error.contains("turn-secret"), "{error}");
+    }
+
+    /// A relay's shared secret given to `--sfu-ice-servers` reaches the config
+    /// whole, through the override that pins it too, and is printed and logged
+    /// by neither; beside a credential it stops the start.
+    #[test]
+    fn the_ice_servers_secret_reaches_the_config_and_is_never_shown() {
+        let _env = lock_env();
+        let json = r#"[{"urls":["turns:turn.example.org:443"],"secret":"shared-relay-secret"}]"#;
+        let resolved = resolve(&["--sfu-ice-servers", json], &[]).unwrap();
+        let servers = resolved.config.sfu_ice_servers.as_ref().expect("set");
+        assert_eq!(
+            servers[0].secret.as_ref().expect("set").expose(),
+            "shared-relay-secret"
+        );
+        assert_eq!(
+            resolved.config.config_overrides["sfu_ice_servers"][0]["secret"],
+            "shared-relay-secret"
+        );
+        let printed = resolved.redacted_json();
+        assert_eq!(printed["sfuIceServers"][0]["secret"], REDACTED);
+        assert_eq!(
+            printed["configOverrides"]["sfu_ice_servers"][0]["secret"],
+            REDACTED
+        );
+        assert!(
+            !printed.to_string().contains("shared-relay-secret"),
+            "{printed}"
+        );
+        let logged = format!("{:?}", resolved.config);
+        assert!(!logged.contains("shared-relay-secret"), "{logged}");
+
+        let both = json.replace(r#""secret""#, r#""credential":"turn-password","secret""#);
+        let error = resolve(&["--sfu-ice-servers", &both], &[])
+            .err()
+            .expect("refused");
+        let error = format!("{error:#}");
+        assert!(error.contains("sfu_ice_servers"), "{error}");
+        assert!(!error.contains("shared-relay-secret"), "{error}");
+        assert!(!error.contains("turn-password"), "{error}");
     }
 
     /// `--public-origin` (repeated or comma separated) / `AD4M_PUBLIC_ORIGINS` replace the

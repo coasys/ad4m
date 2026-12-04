@@ -4,7 +4,7 @@ version = 3
 
 [[package]]
 name = "ad4m"
-version = "0.13.1-staging.24"
+version = "0.13.1-staging.25"
 dependencies = [
  "ad4m-client",
  "ad4m-executor",
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "ad4m-client"
-version = "0.13.1-staging.24"
+version = "0.13.1-staging.25"
 dependencies = [
  "ad4m-literal",
  "anyhow",
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "ad4m-executor"
-version = "0.13.1-staging.24"
+version = "0.13.1-staging.25"
 dependencies = [
  "ad4m-client",
  "ad4m-hash-chain",
@@ -110,6 +110,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hex",
  "hkdf 0.12.4",
+ "hmac 0.12.1",
  "holochain",
  "holochain_cli_bundle",
  "holochain_timestamp",
@@ -161,6 +162,7 @@ dependencies = [
  "serde_ignored",
  "serde_json",
  "serde_yaml",
+ "sha1 0.10.7",
  "sha2 0.10.9",
  "signal-hook",
  "sodoken",
@@ -272,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "ad4m-launcher"
-version = "0.13.1-staging.24"
+version = "0.13.1-staging.25"
 dependencies = [
  "ad4m-client",
  "ad4m-executor",
@@ -336,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "ad4m-literal"
-version = "0.13.1-staging.16"
+version = "0.13.1-staging.24"
 dependencies = [
  "anyhow",
  "serde_json",
