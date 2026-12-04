@@ -223,11 +223,29 @@ const GATE_SOURCE = [
   'export async function teardown() {}',
 ].join('\n');
 
+// The init-retry bundle: `init` throws while `init-gate` is absent from
+// its storagePath, so the first install fails after the bundle imported
+// and registered. The module-level counter pins what the fix must give
+// the retry: a retry that re-entered the failed attempt's ESM-cached
+// module would run `init` on it a second time and throw again — only a
+// fresh module installs.
+const RETRY_GATE_SOURCE = [
+  'import { readStorageFile } from "ad4m:host"',
+  'export const name = "init-retry"',
+  'let moduleInitRuns = 0;',
+  'export async function init() {',
+  '  moduleInitRuns += 1;',
+  '  if (moduleInitRuns > 1) throw new Error("init re-ran on the cached module");',
+  '  readStorageFile("init-gate");',
+  '}',
+  'export async function teardown() {}',
+].join('\n');
+
 let Ad4mClient, Perspective, spawnLinkServer, buildServerLinkBundle, startWebExecutor;
 let store, neighbourhoodStoreDir, linkServer, publisher, stranger;
 let a, b, ad4mA, ad4mB, perspA, perspB;
 let addresses, sources, linkAddress, linkSource;
-let initGateDir;
+let initGateDir, initRetryDir;
 const rmDirs = [];
 
 const room = { languageRoom: 'install-test-room' };
@@ -295,6 +313,16 @@ async function setUp() {
     languageMetaData(addresses.initGate, publisher.did, 'init-gate'),
   ));
 
+  // The init-retry language: same on-demand install; its init refuses
+  // until the test writes `init-gate` into its storage dir.
+  initRetryDir = mkdtempSync(path.join(tmpdir(), 'ad4m-init-retry-'));
+  rmDirs.push(initRetryDir);
+  addresses.initRetry = languageHash(RETRY_GATE_SOURCE);
+  store.putBundle(addresses.initRetry, RETRY_GATE_SOURCE);
+  store.putMeta(addresses.initRetry, await publisher.sign(
+    languageMetaData(addresses.initRetry, publisher.did, 'init-retry'),
+  ));
+
   // The shared neighbourhood store: publish writes `neighbourhood-<addr>.json`
   // here, the joiner reads it from here (File I/O storage mode).
   neighbourhoodStoreDir = mkdtempSync(path.join(tmpdir(), 'ad4m-nh-store-'));
@@ -315,6 +343,7 @@ async function setUp() {
       [addresses.languageLanguage]: { storagePath: store.dir },
       [addresses.neighbourhoodLanguage]: { storagePath: neighbourhoodStoreDir },
       [addresses.initGate]: { storagePath: initGateDir },
+      [addresses.initRetry]: { storagePath: initRetryDir },
     },
   };
 
@@ -556,6 +585,24 @@ const cases = [
     }
     await first;
     return 'waited out the gate, then answered with the meta name';
+  }],
+  ['a failed init does not spend the address: the retry installs', async () => {
+    // init fails while `init-gate` is absent — after the bundle imported
+    // and registered, so the failure lands mid-install. The record goes
+    // Failed and the Rust retry re-runs the pipeline: the loader must
+    // give it a fresh module under a fresh specifier — the failed
+    // attempt's module sits in the ESM cache for good — not the
+    // spent-key refusal.
+    const first = await ad4mB.languages.byAddress(addresses.initRetry).then(
+      () => 'installed', (e) => `error: ${e.message}`,
+    );
+    if (!/error/.test(first)) fail(`first call: ${first}`);
+    writeFileSync(path.join(initRetryDir, 'init-gate'), 'open');
+    const handle = await ad4mB.languages.byAddress(addresses.initRetry);
+    if (handle.address !== addresses.initRetry) {
+      fail(`retry handle ${handle.address}`);
+    }
+    return 'the retry installed on a fresh module';
   }],
   ['a failed install is not cached: the retry installs', async () => {
     const retried = languageHash('// arrives late');

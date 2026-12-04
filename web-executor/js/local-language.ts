@@ -228,6 +228,13 @@ export async function loadLocalLanguage(
 // install path's bundles, so it is the one marker the rewrite looks for.
 const HOST_SPECIFIER = /(['"`])ad4m:host\1/g
 
+// The fetched path's per-address attempt count. Every install attempt
+// gets its own `data:` specifier below, so a retry after a failed init
+// imports a fresh module — native's retry is a fresh isolate — rather
+// than re-entering the failed attempt's cached one: a module once
+// imported can never be un-imported.
+const fetchedAttempts = new Map<string, number>()
+
 /**
  * Loads a bundle the install path fetched and verified. The core calls this
  * through `register_language_loader` only after the address's hash — and, for
@@ -256,13 +263,21 @@ export async function loadFetchedLanguage(
     }
     const shimUrl = new URL('./ad4m-host-shim.mjs', import.meta.url)
     shimUrl.searchParams.set('key', address)
-    const rewritten = source.replace(HOST_SPECIFIER, JSON.stringify(shimUrl.href))
+    const attempt = (fetchedAttempts.get(address) ?? 0) + 1
+    fetchedAttempts.set(address, attempt)
+    // The attempt marker makes every install's specifier distinct: the
+    // ESM cache keys on it, so the retry a failed install gets from the
+    // Rust side runs a fresh module instead of the cached failed one.
+    const rewritten =
+        source.replace(HOST_SPECIFIER, JSON.stringify(shimUrl.href)) +
+        `\n// ad4m install attempt ${attempt}`
     hosts().set(address, makeHost(core, address, settingsJson))
     try {
         const module = (await import(
             `data:text/javascript;charset=utf-8,${encodeURIComponent(rewritten)}`
         )) as LanguageModule & HostedLanguage
-        spentKeys.add(address)
+        // Registering before `init` runs is what makes a diff emitted
+        // during `init` routable.
         languageHost.register(address, module)
         try {
             await module.init?.()
@@ -270,6 +285,10 @@ export async function loadFetchedLanguage(
             languageHost.unregister(address)
             throw error
         }
+        // Only a load that completed spends the key: a failed attempt's
+        // module never entered service, and the install path's retry
+        // re-runs the pipeline under the next attempt's specifier.
+        spentKeys.add(address)
     } catch (error) {
         hosts().delete(address)
         throw error
