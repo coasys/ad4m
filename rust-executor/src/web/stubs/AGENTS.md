@@ -33,14 +33,14 @@ Every signer's log is `SignerLog::Unknown` (the tab holds no key map):
 | Link | Verdict |
 |---|---|
 | bad, empty or non-hex signature; author not a `did:key` | `invalid:badSignature` (as native) |
-| good signature, no anchor | `valid`, `person: None` (native judges a listed key by its log; its import path gives `cantCheck` for an unknown signer) |
+| good signature, no anchor, signed by one of this executor's agents in the write call (`check_signed_own`) | `valid`, `person: None` |
+| good signature, no anchor, any other signer or path (`check_signed`, `_entered`, `_import`, an `addLinkExpression` or import of a link signed elsewhere) | `cantCheck`, as native import judges a signer whose log it does not hold |
 | good signature, with anchor | `cantCheck`, permanently |
 
-**Merge condition for the language work:** revocation is not enforced in the tab. A device
-key that a `did:scid` log has revoked still signs links the web executor counts, and anchored
-links never count. Harmless while no link language runs in the tab (only local links). Before
-a neighbourhood syncs into a web executor, either fetch signer logs from the identity store or
-return `cantCheck` for every signer that is not the tab's own agent.
+**Merge condition for the language work:** revocation is not enforced in the tab. A link
+from another signer never counts (`cantCheck`), anchored links never count, and a link the
+tab's own agent signs counts with no revocation check. Before a neighbourhood syncs into a web
+executor, fetch signer logs from the identity store, so that peers' links can count.
 - A copied helper says which native function it copies; keep the two the same.
 
 Check: `bash scripts/web-executor/check.sh` (from the repo root).
