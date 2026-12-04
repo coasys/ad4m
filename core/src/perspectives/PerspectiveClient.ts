@@ -364,11 +364,12 @@ export class PerspectiveClient {
      * retries on parse failure), so it can legitimately take minutes on slower
      * or CPU-only models, so it defaults to {@link LONG_TIMEOUT_MS}.
      *
-     * `existingScope` and `mintScope` match the AutoProcessor semantics:
+     * `existingScope` and `mintScopes` match the AutoProcessor semantics:
      * `existingScope` constrains the dedup lookup to instances under a
-     * subtree; `mintScope` links every FRESHLY-created base as a child of
-     * `mintScope.id` via its predicate (upserts of pre-existing instances
-     * are NOT re-parented — same rule as the watcher).
+     * subtree; `mintScopes` links every FRESHLY-created base from each
+     * scope's `id` via its predicate, in the same commit as the record
+     * (upserts of pre-existing instances are NOT re-parented — same rule
+     * as the watcher).
      */
     async runInterpretation(
         uuid: string,
@@ -376,14 +377,14 @@ export class PerspectiveClient {
         basePrefix: string,
         classes?: string[],
         existingScope?: RawScope,
-        mintScope?: RawScope,
+        mintScopes?: RawScope[],
         observe?: RunInterpretationObserveOptions,
         options?: CallOptions,
     ): Promise<string[]> {
         return this.#wrote(uuid, this.#apiClient.call(
             'perspective.runInterpretation',
             {
-                uuid, transcript, basePrefix, classes, existingScope, mintScope,
+                uuid, transcript, basePrefix, classes, existingScope, mintScopes,
                 observationId: observe?.observationId,
                 emitDebugEvents: observe?.emitDebugEvents,
             },
@@ -490,10 +491,12 @@ export class PerspectiveClient {
         ))
     }
 
-    /** Pending interpretation overlays (LLM suggestions awaiting human accept/reject). */
-    async interpretationOverlays(uuid: string): Promise<InterpretationOverlayInfo[]> {
+    /** Pending interpretation overlays (LLM suggestions awaiting human accept/reject).
+     *  With a `scope`, only the overlays on the records the links `<scope.id> <scope.predicate> ?`
+     *  point to; the executor filters, so the other overlays are never sent. */
+    async interpretationOverlays(uuid: string, scope?: RawScope): Promise<InterpretationOverlayInfo[]> {
         const overlays = await this.#apiClient.call(
-            'perspective.interpretationOverlays', { uuid },
+            'perspective.interpretationOverlays', { uuid, scope },
         )
         return overlays.map(({ base, kind, run, inferred }) => ({
             base, run, inferred, kind: kind === 'create' ? 'create' : 'update',

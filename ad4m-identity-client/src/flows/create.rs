@@ -210,7 +210,7 @@ pub async fn create_from_seed<R: ExecutorRpc>(
     )
     .await;
     if written.is_ok() && vault.custody_epoch(&created.scid)? != epoch {
-        written = crate::flows::master::hold_mark(
+        written = crate::flows::master::hold_mark_as(
             executor,
             vault,
             &created.did,

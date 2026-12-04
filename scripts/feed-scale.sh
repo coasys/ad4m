@@ -50,6 +50,9 @@
 #   FEED_SCALE_NO_BUILD=1   fail instead of building an executor that is not published
 #   EXECUTOR_PUBLISH_DIR    the published executors (/mnt/hdd/executor-artifacts)
 #   FEED_SCALE_MESSAGES     messages seeded (1000000); a run at another size is its own series
+#   FEED_SCALE_TEST_TIMEOUT the longest the test step lets the suite's process live (60m; a
+#                           timeout(1) duration). A passing run at a million takes under 10
+#                           minutes. At the limit the step ends the suite and exits 124
 #   FEED_SCALE_MIN_FREE_GB  free GB on <work> the test step insists on before it seeds (40; a
 #                           million-message store is ~12 GB on disk, and its links file ~6 GB,
 #                           twice that while the file is put together)
@@ -68,6 +71,7 @@ ARTIFACTS="${FEED_SCALE_ARTIFACTS:-$WORK/artifacts}"
 STATE="${FEED_SCALE_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/ad4m-ci/feed-scale}"
 MESSAGES="${FEED_SCALE_MESSAGES:-1000000}"
 MIN_FREE_GB="${FEED_SCALE_MIN_FREE_GB:-40}"
+TEST_TIMEOUT="${FEED_SCALE_TEST_TIMEOUT:-60m}"
 JOB=feed-scale
 
 WE_DIR="$WORK/we"
@@ -89,6 +93,7 @@ is_sha() { printf '%s' "$1" | grep -Eq '^[0-9a-f]{40}$'; }
 
 [[ $MESSAGES =~ ^[1-9][0-9]*$ ]] || die "FEED_SCALE_MESSAGES '$MESSAGES' is not a positive whole number"
 [[ $MIN_FREE_GB =~ ^[0-9]+$ ]] || die "FEED_SCALE_MIN_FREE_GB '$MIN_FREE_GB' is not a whole number"
+[[ $TEST_TIMEOUT =~ ^[1-9][0-9]*[smh]?$ ]] || die "FEED_SCALE_TEST_TIMEOUT '$TEST_TIMEOUT' is not a duration such as 60m"
 
 # $DATA and $ARTIFACTS get rm -rf, whatever the subcommand. Refuse the values that would make
 # that rm -rf disastrous — a relative path, / or $HOME itself.
@@ -268,6 +273,9 @@ cmd_test() {
     # setsid gives the suite a session — and so a process group — of its own, so
     # suite_cleanup's kill reaches the executor and the browser, not just pnpm. -w: if setsid
     # has to fork (its caller leads a group), it still waits, so $! lives as long as the suite.
+    # timeout bounds the suite: a Node process kept alive after its test (a socket that
+    # reconnects and prints) never trips CircleCI's no_output_timeout, and holds the runner
+    # until the job's maximum run time.
     suite_pid=
     trap suite_cleanup EXIT
     trap 'exit 143' TERM
@@ -276,7 +284,7 @@ cmd_test() {
     AD4M_EXECUTOR="$EXECUTOR" \
     FEED_SCALE_MESSAGES="$MESSAGES" \
     FEED_SCALE_ARTIFACTS="$ARTIFACTS" \
-        setsid -w bash -c '
+        setsid -w timeout --kill-after=30 "$TEST_TIMEOUT" bash -c '
             cd "$1" || exit 1
             pnpm --filter "$2" test:feed-scale 2>&1 | tee "$3"
             st=("${PIPESTATUS[@]}")
@@ -285,6 +293,9 @@ cmd_test() {
         ' -- "$WE_DIR" "$WE_PACKAGE" "$ARTIFACTS/test-feed-scale.log" &
     suite_pid=$!
     wait "$suite_pid" || rc=$?
+    # 124 is timeout's own status.
+    [ "$rc" != 124 ] ||
+        echo "feed-scale: ERROR: the suite did not exit within FEED_SCALE_TEST_TIMEOUT=$TEST_TIMEOUT; ended it" >&2
     # Not disarmed: the launcher can return while the suite's group still holds a child. The
     # EXIT trap, suite_cleanup, ends the group if it is alive, empties the data dir and keeps
     # this status.

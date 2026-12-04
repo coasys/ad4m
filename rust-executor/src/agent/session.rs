@@ -809,6 +809,8 @@ mod resolution_tests {
     #[test]
     fn the_custody_credential_is_no_operator_off_loopback_or_outside_the_custody_calls() {
         ensure_db();
+        // A network listener reads the credential as a token, which needs the wallet.
+        setup_wallet();
         let saved = crate::config::GLOBAL_AD4M_CONFIG
             .lock()
             .unwrap_or_else(|e| e.into_inner())

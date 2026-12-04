@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 mod ai_sessions;
 mod bots;
+mod commit_batches;
 mod endpoints;
 pub(crate) mod grants;
 mod identity;
@@ -32,11 +33,12 @@ mod model_migration;
 mod rekey;
 mod tasks;
 pub use bots::{BotActivityRow, BotGrantRow, BotRow};
+pub use commit_batches::split_off_commit_batch;
 pub use endpoints::InvalidEndpoint;
 pub use grants::{GrantKeyRow, GrantRow};
-#[cfg(test)]
-pub(crate) use identity::operator_record_in;
 pub(crate) use identity::set_operator_record_if_empty_in;
+#[cfg(test)]
+pub(crate) use identity::{operator_record_in, FAIL_NEXT_JOIN_CANCEL};
 pub use identity::{JoinAccept, JoinAdded, JoinCancel, JoinRow, OperatorRecordRow, OperatorSetBy};
 
 #[derive(Serialize, Deserialize)]
@@ -4443,7 +4445,7 @@ mod tests {
     use fake::{Fake, Faker};
     use uuid::Uuid;
 
-    fn construct_dummy_link_expression(status: LinkStatus) -> LinkExpression {
+    pub(super) fn construct_dummy_link_expression(status: LinkStatus) -> LinkExpression {
         LinkExpression {
             data: Link {
                 source: Faker.fake::<String>(),

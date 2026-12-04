@@ -814,6 +814,62 @@ mod audience_matrix_tests {
         tags
     }
 
+    /// `link-ticket` and `inbox-message` reach the operator on this machine and the custody
+    /// service, and neither an operator over the network nor an app. Its own sessions and
+    /// fences: the custody service gets no event for [`Audience::Everyone`].
+    #[tokio::test]
+    async fn local_operator_events_reach_the_operator_here_and_the_custody_service() {
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
+        let operator = || Session::for_test(Principal::Operator);
+        let sessions: Vec<(&'static str, Arc<Session>)> = [
+            ("local operator", operator()),
+            ("custody", operator().as_custody()),
+            ("network operator", operator().on_network()),
+            ("app", app("local-app", vec![ALL_CAPABILITY.clone()])),
+        ]
+        .into_iter()
+        .map(|(name, session)| (name, Arc::new(session)))
+        .collect();
+        let streams = open_all(&sessions).await;
+        assert_eq!(streams.len(), sessions.len(), "every session has a stream");
+
+        let run = uuid::Uuid::new_v4().to_string();
+        let fence = format!("{run}:fence");
+        let topics = [
+            ("link-ticket", Topic::LinkTicket),
+            ("inbox-message", Topic::InboxMessage),
+        ];
+        let pubsub = get_global_pubsub().await;
+        for (name, topic) in topics {
+            let tag = serde_json::json!(format!("{run}:{name}"));
+            pubsub.publish_event(Event::new(topic, Audience::LocalOperator, &tag));
+        }
+        // The fence of the two that get the events under test, then the others'.
+        pubsub.publish_event(Event::new(
+            Topic::LinkTicket,
+            Audience::LocalOperator,
+            &fence,
+        ));
+        publish_fence(serde_json::json!(fence)).await;
+
+        for (name, mut stream) in streams {
+            let expected: BTreeSet<String> = if ["local operator", "custody"].contains(&name) {
+                topics
+                    .iter()
+                    .map(|(tag, _)| format!("{run}:{tag}"))
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
+            assert_eq!(
+                delivered(&mut stream, &run, &fence).await,
+                expected,
+                "{name}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn each_audience_reaches_exactly_its_sessions() {
         crate::test_utils::setup_wallet();

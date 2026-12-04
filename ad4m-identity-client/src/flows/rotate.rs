@@ -34,7 +34,9 @@
 //!    vault staged since is left); one whose answer was lost, or a flow cut off before the
 //!    promote, leaves it staged, and [`super::master::refresh_master`] promotes it when the
 //!    log's current master index is *n*+1, leaves it while the log is behind it, and discards
-//!    it once the log is past it. A promote that fails is reported in [`Rotated::kept`]: the
+//!    it once the log is past it. A publish that another flow of the vault signed first
+//!    ([`ClientError::SignedMeanwhile`]) leaves it staged too: that flow may rotate to the
+//!    same master. A promote that fails is reported in [`Rotated::kept`]: the
 //!    rotation stands.
 //! 4. The record's master-signed write comes first: it re-attests the recovery key with
 //!    master *n*+1 — until it lands, the stored attestation is stale and every device write
@@ -58,11 +60,12 @@ use ad4m_identity_core::{event_hash, x25519_multikey_of, Event, KelChain, KeyId,
 use ad4m_ldk::identity::SignedHead;
 
 use crate::executor::{ExecutorRpc, ViaExecutor};
-use crate::flows::master::{self, transient};
+use crate::flows::master::{self, unanswered, Sealer};
 use crate::flows::revoke::check_keys;
 use crate::record::{self, Change, Reader};
 use crate::request::{
-    chain_of, mark_published, master_log_for, master_log_of, publish_by_master, scid_of, Publishing,
+    chain_of, mark_published, master_log_for, master_log_of, publish_by_master, scid_of, Ending,
+    Publishing,
 };
 use crate::secret::Secret;
 use crate::vault::{KeySigner, MasterSigner, StageToken, Stored, Vault, VaultError};
@@ -85,7 +88,8 @@ pub struct Rotated {
     /// Rotations built: more than 1 when another event landed first.
     pub tries: usize,
     /// Master *n*+1 put into each kept holder's inbox, by device key id: the message id, or why
-    /// the push failed (a failure that may pass later stays on the vault's retry list).
+    /// the push failed (one that failed before the put, or that may pass later, stays on the
+    /// vault's retry list).
     pub pushes: Vec<(KeyId, Result<String, ClientError>)>,
     /// The record write: the one before the pushes (none go when it fails), or the marking
     /// write after them when a push went out. The rotation stands either way.
@@ -190,15 +194,18 @@ pub(crate) struct Published {
 /// `unlink` valid at the head (a key already revoked or unlinked is left out), and publishes it
 /// (`request::publish_by_master`: kept in `vault` first, then the head mark, though the words
 /// sign it); a `409`, or an answer that never came, reads the log and builds it again, at most
-/// [`MAX_TRIES`] times. `revokes` are the keys the caller revokes after it: the rotation may
-/// replace a kept `revoke` of them that cannot land (`request::master_log_for`).
+/// [`MAX_TRIES`] times. `revokes` are the keys the caller revokes after it, as far as `how`: the
+/// rotation may replace a kept `revoke` of them that cannot land and does not end them further
+/// (`request::master_log_for`).
 ///
 /// **Custody before publish**: each build stages its master *n*+1 in `vault` (for `scid`)
 /// before the publish, so a vault that refuses leaves nothing public. On `Ok` the staged key is
 /// left for the caller to promote. On an error the staged key is discarded only when every
 /// publish was answered (refused): after one whose answer never came the outcome is unknown and
 /// the answer may still land, so it stays staged, and `master::refresh_master` promotes it once
-/// the log's current master is its index (or discards it once the log is past it).
+/// the log's current master is its index (or discards it once the log is past it). It stays
+/// staged also on [`ClientError::SignedMeanwhile`]: the flow that signed first may rotate to the
+/// same master with the same words, and needs it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn publish_rotation<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
@@ -208,12 +215,13 @@ pub(crate) async fn publish_rotation<R: ExecutorRpc>(
     seed: &Seed,
     unlink: &[KeyId],
     revokes: &[KeyId],
+    how: Ending,
     random: &dyn Random,
 ) -> Result<Published, ClientError> {
     let mut attempt = Attempt {
         owner: StageToken::new(random),
         staged: None,
-        unanswered: false,
+        keep: false,
     };
     let published = publish_staged(
         executor,
@@ -223,10 +231,11 @@ pub(crate) async fn publish_rotation<R: ExecutorRpc>(
         seed,
         unlink,
         revokes,
+        how,
         &mut attempt,
     )
     .await;
-    if published.is_err() && !attempt.unanswered {
+    if published.is_err() && !attempt.keep {
         if let Some(index) = attempt.staged {
             // Best effort, and only the key this flow staged: another app sharing the vault
             // may have staged its own since. A key left staged is discarded by a refresh once
@@ -237,13 +246,13 @@ pub(crate) async fn publish_rotation<R: ExecutorRpc>(
     published
 }
 
-/// What [`publish_staged`] left behind: the index it staged last, and whether any of its
-/// publishes went unanswered (that one may still land, so the staged key must stay), and the
+/// What [`publish_staged`] left behind: the index it staged last, whether the staged key must
+/// stay (a publish went unanswered and may still land, or another flow signed first), and the
 /// token it stages with.
 struct Attempt {
     owner: StageToken,
     staged: Option<u32>,
-    unanswered: bool,
+    keep: bool,
 }
 
 /// [`publish_rotation`]'s builds, staging each one's master before its publish.
@@ -256,6 +265,7 @@ async fn publish_staged<R: ExecutorRpc>(
     seed: &Seed,
     unlink: &[KeyId],
     revokes: &[KeyId],
+    how: Ending,
     attempt: &mut Attempt,
 ) -> Result<Published, ClientError> {
     let mut sent: Vec<(Event, Vec<KeyId>)> = Vec::new();
@@ -291,8 +301,9 @@ async fn publish_staged<R: ExecutorRpc>(
             return Err(ClientError::LogBehind { index });
         }
         // A log short of an event that is no rotation, which the key index does not show.
-        let next = Publishing::Rotation { revokes };
-        let (_, chain) = master_log_for(executor, vault, did, next).await?;
+        let next = Publishing::Rotation { revokes, how };
+        let checked = master_log_for(executor, vault, did, next).await?;
+        let chain = checked.chain;
         if current_index(&chain, seed)? + 1 != index {
             // Another rotation reached the log between the two reads.
             continue;
@@ -310,7 +321,8 @@ async fn publish_staged<R: ExecutorRpc>(
         // The new master is in the vault before anything names it publicly.
         stage(vault, scid, seed, index, &attempt.owner)?;
         attempt.staged = Some(index);
-        match publish_by_master(executor, vault, &chain, &event).await {
+        let replaces = checked.replaces.as_ref();
+        match publish_by_master(executor, vault, &chain, &event, replaces).await {
             Ok(head) => {
                 return Ok(Published {
                     head,
@@ -322,8 +334,12 @@ async fn publish_staged<R: ExecutorRpc>(
             Err(ClientError::Rpc(e)) if e.code == 409 => {
                 sent.push((event, unlinked));
             }
-            Err(e) if transient(&e) => {
-                attempt.unanswered = true;
+            Err(e @ ClientError::SignedMeanwhile { .. }) => {
+                attempt.keep = true;
+                return Err(e);
+            }
+            Err(e) if unanswered(&e) => {
+                attempt.keep = true;
                 sent.push((event, unlinked));
             }
             Err(e) => return Err(e),
@@ -375,7 +391,7 @@ pub(crate) struct ThisDevice {
 /// without it. `fence_epoch` is the custody epoch the caller's store or promote of the key
 /// produced ([`Vault::custody_epoch`], read right after it): when `this` marks the device
 /// holding it and the epoch moved under the write — a removal won — the entry is written to
-/// the vault's custody again ([`master::hold_mark`]). Then master `signer` (now current) to
+/// the vault's custody again ([`master::hold_mark_as`]). Then master `signer` (now current) to
 /// every kept holder, then the pushes' marks. Answers the pushes and the last record write.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn hand_over<R: ExecutorRpc>(
@@ -399,11 +415,11 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
         Err(e) => return (Vec::new(), Err(e)),
     };
     // Read after the rotation landed: the keeper check sees the post-rotation log.
-    let (events, chain) = match master_log_of(executor, vault, did).await {
+    let (events, mut chain) = match master_log_of(executor, vault, did).await {
         Ok(log) => log,
         Err(e) => return (Vec::new(), Err(e)),
     };
-    let opened = match record::read_as(executor, vault, did, &chain, reader, random).await {
+    let opened = match record::read_as(executor, vault, did, &mut chain, reader, random).await {
         Ok(opened) => opened,
         // A distrusted writer's record names no holders; the write below goes over it.
         Err(ClientError::Record(RecordError::Distrusted(_))) => None,
@@ -476,7 +492,8 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
             Ok(now) if now == epoch => {}
             Ok(_) => {
                 written =
-                    master::hold_mark(executor, vault, did, &scid, &key_id, reader, random).await;
+                    master::hold_mark_as(executor, vault, did, &scid, &key_id, reader, random)
+                        .await;
             }
             Err(e) => written = Err(e.into()),
         }
@@ -498,19 +515,29 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
     let mut marks = Vec::new();
     for key_id in holders {
         let sent = master::push(
-            executor, vault, &events, &chain, did, signer, &key_id, clock, random,
+            executor,
+            vault,
+            &events,
+            &chain,
+            did,
+            Sealer::Words(signer),
+            &key_id,
+            clock,
+            random,
         )
         .await;
         // Offered, unless the device took it and wrote so before the marking write lands:
         // that write builds on the newest version, and `Change::Offered` keeps a take of
-        // `index` (or a later master) as it is. A push the store refused for good: not held.
+        // `index` (or a later master) as it is. Any other failure: not held.
         marks.push(match &sent {
-            // On the retry list when transient: it goes when the store takes it.
+            // An unanswered push is on the retry list and may already be in the inbox. Of the
+            // others, one that failed before the put stays on the list too (unless the vault
+            // could not keep it): `retry_pushes` marks it offered once the store takes it.
             Ok(_) => Change::Offered {
                 key_id: key_id.clone(),
                 index,
             },
-            Err(e) if transient(e) => Change::Offered {
+            Err(e) if unanswered(e) => Change::Offered {
                 key_id: key_id.clone(),
                 index,
             },
@@ -555,7 +582,8 @@ pub async fn rotate<R: ExecutorRpc>(
     clock: &dyn Clock,
     random: &dyn Random,
 ) -> Result<Rotated, ClientError> {
-    rotate_excluding(executor, vault, did, words, unlink, &[], clock, random).await
+    let how = Ending::Unlink;
+    rotate_excluding(executor, vault, did, words, unlink, &[], how, clock, random).await
 }
 
 /// The vault keeps master `index` of `seed` for `scid` once the log made it current: promoted
@@ -588,7 +616,8 @@ pub(crate) fn keep(
 /// [`rotate`] that never sends master *n*+1 to the devices `exclude` (key ids), whatever the
 /// record says of them: the devices a `revoke` follows ([`super::revoke::revoke_and_rotate`],
 /// restore's lock-out), which must not receive the key that replaces the one they may hold.
-/// `exclude` is a list of keys of the log, not checked here.
+/// `exclude` is a list of keys of the log, not checked here. `how` is how far that `revoke` ends
+/// them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn rotate_excluding<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
@@ -597,6 +626,7 @@ pub(crate) async fn rotate_excluding<R: ExecutorRpc>(
     words: &Words,
     unlink: &[KeyId],
     exclude: &[KeyId],
+    how: Ending,
     clock: &dyn Clock,
     random: &dyn Random,
 ) -> Result<Rotated, ClientError> {
@@ -619,8 +649,10 @@ pub(crate) async fn rotate_excluding<R: ExecutorRpc>(
         ));
     }
     current_index(&chain, &seed)?;
-    let published =
-        publish_rotation(executor, vault, &scid, did, &seed, unlink, exclude, random).await?;
+    let published = publish_rotation(
+        executor, vault, &scid, did, &seed, unlink, exclude, how, random,
+    )
+    .await?;
     let index = published.signer.index();
     // The rotation is public from here: what fails after it is reported, not returned.
     let kept = keep(vault, &scid, &seed, index);

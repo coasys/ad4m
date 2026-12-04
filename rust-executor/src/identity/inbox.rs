@@ -13,7 +13,8 @@
 //! - **The joined inbox** of the main agent is read at start, whenever the wallet unlocks or
 //!   the agent is bound to an identity ([`wake`]), and every [`PULL_EVERY`]
 //!   ([`run_pull`]). On an executor with the custody channel each message stays in the store
-//!   and `inbox-message {id}` goes to the operator on this machine once per message. Every
+//!   and `inbox-message {id}` goes to the operator on this machine once per message and run
+//!   of the executor ([`Inbox::seen`] is in memory). Every
 //!   other executor keeps no master key (a master key must not rest on a server), and the
 //!   only message a joined inbox carries is a master key, so it deletes each message unopened
 //!   and logs an alarm.
@@ -51,11 +52,12 @@ use ad4m_identity_core::inbox::{
     InboxError, InboxPayload,
 };
 use ad4m_identity_core::link::{self, DeviceString};
-use ad4m_ldk::identity::{InboxAddress, InboxAuth, InboxMessage, InboxWrite};
-use tokio::sync::Notify;
+use ad4m_ldk::identity::{ForbiddenReason, InboxAddress, InboxAuth, InboxMessage, InboxWrite};
+use tokio::sync::{Notify, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroize;
 
+use super::backend::IdentityError;
 use super::cache::CacheError;
 use super::claim::ClaimService;
 use super::device::{device_key, enc_key_of, WalletSigner, REQUEST_TTL_S};
@@ -105,6 +107,9 @@ pub struct Inbox {
     /// [`PREPARED_KEPT_S`] after it expires (dropped on the next access after that) or until
     /// [`PREPARED_KEPT`] newer ones were made: `identity.endPrepared` ends one by its string.
     prepared: Mutex<Vec<Arc<Prepared>>>,
+    /// Held through one `identity.acceptJoin`, until the other held claims are cancelled
+    /// ([`IdentityService::accept_turn`]).
+    accepting: Arc<tokio::sync::Mutex<()>>,
     /// Wakes [`run_pull`].
     wake: Notify,
 }
@@ -171,6 +176,17 @@ enum Unopened {
     Sealed(String),
 }
 
+impl From<anyhow::Error> for Unopened {
+    /// What a failed [`crate::wallet::WalletBackend::open_sealed`] says of the message.
+    fn from(e: anyhow::Error) -> Self {
+        if e.is::<crate::wallet::KeyUnavailable>() {
+            Unopened::NoKey
+        } else {
+            Unopened::Sealed(e.to_string())
+        }
+    }
+}
+
 /// Opens `sealed`, a message for `address`, with `agent`'s wallet key; `r` is the device
 /// string's `r` for a pre-join address (a message sealed without it does not open).
 fn open(
@@ -187,7 +203,7 @@ fn open(
     wallet
         .open_sealed(&name, address, r, sealed)
         .map(Opened)
-        .map_err(|e| Unopened::Sealed(e.to_string()))
+        .map_err(Unopened::from)
 }
 
 /// The event to the operator on this machine.
@@ -256,8 +272,8 @@ impl IdentityService {
 
     /// Reads `agent`'s joined inbox: the messages waiting, by id and times, never a body.
     /// With `custody` (the custody channel) each message stays in the store and a new one is
-    /// announced (`inbox-message`) once; the executor opens none, as none is sealed to a key
-    /// it holds. Without it each message is deleted unopened.
+    /// announced (`inbox-message`) once per run; the executor opens none, as none is sealed
+    /// to a key it holds. Without it each message is deleted unopened.
     pub(crate) async fn pull_inbox(
         &self,
         agent: &AgentContext,
@@ -404,12 +420,15 @@ pub async fn prepare_device(
         )
     })?;
     service.refuse_without_store_keys()?;
-    let store = service
+    let stores: Vec<String> = service
         .cache
         .store_keys()
-        .first()
+        .iter()
         .map(|key| format!("did:key:{key}"))
-        .ok_or_else(|| WsRpcError::internal("identity.storeKeys is empty"))?;
+        .collect();
+    if stores.is_empty() {
+        return Err(WsRpcError::internal("identity.storeKeys is empty"));
+    }
     let enc = enc_key_of(&sign).map_err(WsRpcError::internal)?;
     let r = bs58::encode(rand::random::<[u8; link::DEVICE_R_LEN]>()).into_string();
     let expires = now() + DEVICE_STRING_TTL_S;
@@ -446,7 +465,7 @@ pub async fn prepare_device(
         sign: sign.clone(),
         r,
         address,
-        store,
+        stores,
         expires,
     };
     tokio::spawn(read_pre_inbox(service.clone(), read, prepared, custody_enc));
@@ -464,8 +483,10 @@ struct PreRead {
     sign: String,
     r: String,
     address: String,
-    /// The store's `did:key`, which a pre-join read names.
-    store: String,
+    /// `identity.storeKeys` as `did:key`s, at least one. A pre-join read names the first;
+    /// no signed answer names the store's key before the read, so a store that refuses the
+    /// name (its key rotates) moves the read to the next one.
+    stores: Vec<String>,
     expires: u64,
 }
 
@@ -480,7 +501,7 @@ impl PreRead {
         let nonce = bs58::encode(rand::random::<[u8; 16]>()).into_string();
         let auth = sign_pre_auth(
             &self.r,
-            &self.store,
+            &self.stores[0],
             method,
             path,
             &nonce,
@@ -516,7 +537,7 @@ struct HeldClaim {
 /// [`MAX_HELD_TICKETS`] claims wait for one, it takes no further ticket.
 async fn read_pre_inbox(
     service: Arc<IdentityService>,
-    read: PreRead,
+    mut read: PreRead,
     prepared: Arc<Prepared>,
     custody_enc: Option<String>,
 ) {
@@ -540,6 +561,12 @@ async fn read_pre_inbox(
                 Ok(auth) => tokio::select! {
                     _ = done.cancelled() => break,
                     listed = service.backend.inbox_list(&address, &auth, wait, after) => {
+                        if matches!(
+                            listed,
+                            Err(IdentityError::Forbidden(ForbiddenReason::Store))
+                        ) {
+                            read.stores.rotate_left(1);
+                        }
                         listed.map_err(|e| e.to_string())
                     }
                 },
@@ -634,17 +661,10 @@ impl IdentityService {
             if !waits {
                 continue;
             }
-            let state = self
-                .backend
-                .offer_state(&claim.did, &claim.offer_id, &key, 0)
+            let ended = self
+                .claims()
+                .offer_ended(&claim.did, &claim.offer_id, &key)
                 .await;
-            let ended = match state {
-                Ok(progress) => matches!(
-                    progress.state.as_str(),
-                    "expired" | "cancelled" | "superseded" | "contested"
-                ),
-                Err(e) => matches!(e, super::backend::IdentityError::NotFound),
-            };
             if !ended {
                 held.push(claim);
             }
@@ -699,7 +719,7 @@ impl IdentityService {
             Err(e @ (CacheError::Behind { .. } | CacheError::Conflict(_))) => {
                 match self.cache.trusted(&scid).await {
                     Ok(Some((chain, _))) => {
-                        log::info!(
+                        log::debug!(
                             "identity: the store is behind for {} ({e}); checking the pre-join \
                              ticket against the cached log",
                             did_of(&scid)
@@ -729,7 +749,7 @@ impl IdentityService {
             // The ticket was signed after the log copy at hand ends: it waits like one whose
             // log cannot be read.
             Err(e @ InboxError::Behind(_)) => {
-                log::info!(
+                log::debug!(
                     "identity: pre-join message {} waits for a newer log of {} ({e})",
                     message.id,
                     did_of(&scid)
@@ -747,6 +767,11 @@ impl IdentityService {
             }
         };
         drop(opened);
+        // The page or the log read may have outlasted the device string: no claim after it.
+        if now() >= read.expires {
+            ticket.s.zeroize();
+            return Taken::Nothing;
+        }
         let mut offer = ticket.offer_string();
         ticket.s.zeroize();
         let did = did_of(&ticket.scid);
@@ -765,9 +790,8 @@ impl IdentityService {
         let taken = match claimed {
             Ok(claim) => {
                 log::info!(
-                    "identity: claimed offer {} of {did} from the pre-join inbox. Match code: {}",
-                    claim.offer_id,
-                    claim.match_code
+                    "identity: claimed offer {} of {did} from the pre-join inbox",
+                    claim.offer_id
                 );
                 let taken = if claim.needs_accept {
                     Taken::Held(HeldClaim {
@@ -838,23 +862,48 @@ impl IdentityService {
         .map_err(|e| WsRpcError::internal(format!("ending the device string failed: {e}")))?
     }
 
+    /// The turn of one `identity.acceptJoin`: of two tickets of one read accepted at once, the
+    /// second waits here and then finds its claim cancelled.
+    pub(crate) async fn accept_turn(&self) -> OwnedMutexGuard<()> {
+        self.inbox.accepting.clone().lock_owned().await
+    }
+
     /// `identity.acceptJoin` accepted the claim of `accepted`: every pre-join read ends, and
     /// every other claim the reads made that still waits for an accept is cancelled, once the
-    /// round under way finished. It runs in a task of its own, so a dropped call still cancels.
-    pub(crate) async fn end_reads_for_accept(&self, accepted: &str) -> Result<(), WsRpcError> {
-        let reads: Vec<Arc<Prepared>> = self.inbox.prepared().clone();
+    /// round under way finished. `again` (the claim was accepted before) ends no read: it
+    /// finishes that work on the reads ended since. It runs in a task of its own, which holds
+    /// `turn`, so a dropped call still cancels.
+    pub(crate) async fn end_reads_for_accept(
+        &self,
+        accepted: &str,
+        again: bool,
+        turn: OwnedMutexGuard<()>,
+    ) -> Result<(), WsRpcError> {
+        let mut reads: Vec<Arc<Prepared>> = self.inbox.prepared().clone();
+        if again {
+            reads.retain(|read| read.done.is_cancelled());
+        }
         for read in &reads {
             read.done.cancel();
         }
-        tokio::spawn(drop_other_claims(reads, accepted.to_string()))
+        tokio::spawn(drop_other_claims(reads, accepted.to_string(), turn))
             .await
             .map_err(|e| WsRpcError::internal(format!("ending the pre-join read failed: {e}")))?
     }
 }
 
-/// Cancels every claim of `reads` that waits for an accept, except `accepted`'s.
-async fn drop_other_claims(reads: Vec<Arc<Prepared>>, accepted: String) -> Result<(), WsRpcError> {
+/// Cancels every claim of `reads` that waits for an accept, except `accepted`'s. A claim
+/// that fails does not stop the pass; the first failure is the answer.
+async fn drop_other_claims(
+    reads: Vec<Arc<Prepared>>,
+    accepted: String,
+    _turn: OwnedMutexGuard<()>,
+) -> Result<(), WsRpcError> {
     let (agent_did, _) = device_key(&AgentContext::main_agent()).map_err(WsRpcError::internal)?;
+    let winner = db(|db| db.join(&accepted))?
+        .map(|join| join.scid)
+        .ok_or_else(|| WsRpcError::internal("an accepted claim has no row"))?;
+    let mut failed = None;
     for read in reads {
         drop(read.turn.lock().await);
         let offers = read.offers().clone();
@@ -862,16 +911,43 @@ async fn drop_other_claims(reads: Vec<Arc<Prepared>>, accepted: String) -> Resul
             if offer_id == accepted {
                 continue;
             }
-            let Some(join) = db(|db| db.join(&offer_id))? else {
-                continue;
-            };
-            if ClaimService::held(&join)? {
-                db(|db| db.cancel_join(&offer_id, &agent_did))?;
-                log::info!(
-                    "identity: the held claim of offer {offer_id} is dropped: another one is \
-                     accepted"
+            if let Err(e) = drop_if_held(&offer_id, &winner, &agent_did) {
+                log::warn!(
+                    "identity: the claim of offer {offer_id} could not be dropped: {}",
+                    e.message
                 );
+                failed.get_or_insert(e);
             }
+        }
+    }
+    failed.map_or(Ok(()), Err)
+}
+
+/// Cancels the claim of `offer_id` if it waits for an accept. One whose identity the main
+/// agent joined already cannot be cancelled: nothing to do when that is `winner`, the accepted
+/// claim's identity, else `already-joined`, as the accepted claim cannot bind.
+fn drop_if_held(offer_id: &str, winner: &str, agent_did: &str) -> Result<(), WsRpcError> {
+    let Some(join) = db(|db| db.join(offer_id))? else {
+        return Ok(());
+    };
+    if !ClaimService::held(&join)? {
+        return Ok(());
+    }
+    match db(|db| db.cancel_join(offer_id, agent_did))? {
+        JoinCancel::Cancelled => log::info!(
+            "identity: the held claim of offer {offer_id} is dropped: another one is accepted"
+        ),
+        JoinCancel::NoClaim => {}
+        JoinCancel::AlreadyJoined if join.scid == winner => {}
+        JoinCancel::AlreadyJoined => {
+            return Err(error(
+                409,
+                format!(
+                    "already-joined: the main agent speaks for {} already, not for the \
+                     identity of the accepted claim",
+                    did_of(&join.scid)
+                ),
+            ))
         }
     }
     Ok(())
@@ -929,20 +1005,21 @@ pub async fn run_pull(service: Arc<IdentityService>) {
     .await
 }
 
-/// Runs `pull` at once, at each notification of `wake`, and `every` after the last run.
+/// Runs `pull` at once, at each notification of `wake`, and `every` after the last run ended.
 pub(crate) async fn run_schedule<F, Fut>(wake: &Notify, every: Duration, mut pull: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
     let mut tick = tokio::time::interval(every);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = tick.tick() => {}
-            _ = wake.notified() => tick.reset(),
+            _ = wake.notified() => {}
         }
         pull().await;
+        // `every` from the end of this run, however long it took.
+        tick.reset();
     }
 }
 
@@ -1250,6 +1327,33 @@ mod tests {
         schedule.abort();
     }
 
+    /// The period counts from the end of a pull, so a slow one shortens no pause.
+    #[tokio::test(start_paused = true)]
+    async fn the_period_counts_from_the_end_of_a_pull() {
+        let wake = Arc::new(Notify::new());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let every = Duration::from_secs(15 * 60);
+        let takes = Duration::from_secs(10);
+        let schedule = {
+            let (wake, runs) = (wake.clone(), runs.clone());
+            tokio::spawn(async move {
+                run_schedule(&wake, every, || {
+                    let runs = runs.clone();
+                    async move {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(takes).await;
+                    }
+                })
+                .await
+            })
+        };
+        tokio::time::sleep(takes + every - Duration::from_secs(1)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        schedule.abort();
+    }
+
     /// The pull's first run comes at start, which may be before the agent service exists: it
     /// reads nothing, and neither panics nor poisons the agent service's lock (an executor
     /// that did failed to start).
@@ -1286,10 +1390,18 @@ mod tests {
 
     /// A service over a store that holds `log`, the holder's identity.
     fn holder_store(log: &TestLog) -> (Arc<IdentityService>, Arc<FakeStore>) {
+        holder_store_with(log, trusting())
+    }
+
+    /// [`holder_store`] with `cache`, which holds the `identity.storeKeys` of the test.
+    fn holder_store_with(
+        log: &TestLog,
+        cache: crate::identity::cache::KelCache,
+    ) -> (Arc<IdentityService>, Arc<FakeStore>) {
         crate::test_utils::setup_wallet();
         crate::test_utils::setup_agent();
         let store = Arc::new(FakeStore::new(log.events.clone()));
-        let cache = Arc::new(trusting());
+        let cache = Arc::new(cache);
         let backend: Arc<dyn crate::identity::backend::IdentityBackend> = store.clone();
         let service = Arc::new(IdentityService {
             resolver: Arc::new(crate::identity::resolver::Resolver::new(
@@ -1449,6 +1561,58 @@ mod tests {
             );
         }
         ends(&service);
+    }
+
+    /// `identity.storeKeys` holds two keys while a store's key rotates, in either order. A
+    /// pre-join read the store refuses for naming the other one names the next, so the ticket
+    /// is read, claimed and acknowledged.
+    #[tokio::test]
+    async fn a_pre_join_read_finds_the_stores_key_among_two() {
+        let log = TestLog::new(95);
+        let other = ad4m_identity_core::build::Signer::key(&TestLog::new(96).master);
+        let keys = vec![other, crate::identity::cache::tests::store_key().multikey()];
+        let cache = crate::identity::cache::tests::in_memory(keys);
+        let (service, store) = holder_store_with(&log, cache);
+        let _record = OperatorRecord::set(&did_of(&log.scid()));
+        let prepared = prepare_device(&service, None).await.unwrap();
+        let device = DeviceString::parse(&prepared.device).unwrap();
+        push_ticket(&log, &store, &device);
+
+        until("the acknowledgement", || {
+            !store.acks.lock().unwrap().is_empty()
+        })
+        .await;
+        assert_eq!(store.claims.lock().unwrap().len(), 1);
+        ends(&service);
+    }
+
+    /// A page or a log read can outlast the device string: a ticket taken after it expired is
+    /// not claimed, announced or acknowledged.
+    #[tokio::test]
+    async fn a_ticket_taken_after_the_string_expired_is_not_claimed() {
+        let log = TestLog::new(97);
+        let (service, store) = holder_store(&log);
+        let _record = OperatorRecord::set(&did_of(&log.scid()));
+        let prepared = prepare_device(&service, None).await.unwrap();
+        let kept = service.inbox.prepared()[0].clone();
+        // The test takes the ticket itself.
+        ends(&service);
+        let device = DeviceString::parse(&prepared.device).unwrap();
+        push_ticket(&log, &store, &device);
+        let read = PreRead {
+            agent: AgentContext::main_agent(),
+            sign: device.sign.clone(),
+            r: device.r.clone(),
+            address: pre_address(&device.sign, &device.r).unwrap(),
+            stores: vec![format!("did:key:{}", store.key.multikey())],
+            expires: now(),
+        };
+        let message = store.inbox.lock().unwrap()[0].1.clone();
+
+        let taken = service.take_ticket(&read, &kept, &message, None).await;
+        assert_eq!(taken, Taken::Nothing);
+        assert!(store.claims.lock().unwrap().is_empty());
+        assert!(store.acks.lock().unwrap().is_empty());
     }
 
     /// A store behind the cache (restored from a backup: it answers no log of an identity whose
@@ -1826,6 +1990,17 @@ mod tests {
             .map(|j| j.accept)
     }
 
+    /// An address is one of its two forms: one that names both is refused, not read as the
+    /// pre-join one while its request is signed for the joined one.
+    #[test]
+    fn an_inbox_address_of_both_forms_is_refused() {
+        use crate::identity::types::InboxAddress;
+        let read = |json| serde_json::from_value::<InboxAddress>(json);
+        read(serde_json::json!({"pre": "zPre"})).unwrap();
+        read(serde_json::json!({"scid": "Qm", "keyId": "d1"})).unwrap();
+        read(serde_json::json!({"pre": "zPre", "scid": "Qm", "keyId": "d1"})).unwrap_err();
+    }
+
     /// A holder's pre-join write names its bound offer without `r`, as the store's `bind` does,
     /// and passes through to the agent language.
     #[tokio::test]
@@ -1954,6 +2129,198 @@ mod tests {
         assert_eq!(accept_of(&second), Some(JoinAccept::Accepted));
         assert_eq!(accept_of(&first), Some(JoinAccept::Cancelled));
         ends(&service);
+    }
+
+    /// "Show my code" at a first run and `count` tickets, all claimed and held: their offers, in
+    /// the order claimed.
+    async fn held_claims(
+        log: &TestLog,
+        service: &Arc<IdentityService>,
+        store: &FakeStore,
+        count: usize,
+    ) -> Vec<String> {
+        let prepared = prepare_device(service, Some(custody_key(44).1))
+            .await
+            .unwrap();
+        let device = DeviceString::parse(&prepared.device).unwrap();
+        let mut offers = vec![];
+        for i in 1..=count {
+            let offer = push_ticket_as(log, store, &device, &format!("t{i}"));
+            until("the claim", || accept_of(&offer).is_some()).await;
+            offers.push(offer);
+        }
+        offers
+    }
+
+    /// Of two accepts at once for two tickets of one read, one wins and the other finds its
+    /// claim cancelled.
+    #[tokio::test]
+    async fn two_accepts_of_one_read_at_once_accept_one_claim() {
+        use crate::db::JoinAccept;
+        let log = TestLog::new(106);
+        let (service, store) = holder_store(&log);
+        let _first_run = FirstRun::new();
+        let held = held_claims(&log, &service, &store, 2).await;
+        let (claims, main) = (service.claims(), AgentContext::main_agent());
+
+        let (first, second) = tokio::join!(
+            claims.accept_join(&main, &held[0]),
+            claims.accept_join(&main, &held[1]),
+        );
+
+        first.unwrap();
+        let refused = second.unwrap_err();
+        assert!(refused.message.starts_with("cancelled"), "{refused:?}");
+        assert_eq!(accept_of(&held[0]), Some(JoinAccept::Accepted));
+        assert_eq!(accept_of(&held[1]), Some(JoinAccept::Cancelled));
+        ends(&service);
+    }
+
+    /// A claim that cannot be cancelled at an accept does not keep the others held; it cannot
+    /// be accepted beside the winner, and the same accept again cancels it.
+    #[tokio::test]
+    async fn a_failed_cancel_at_accept_is_reported_and_finished_by_the_next_accept() {
+        use crate::db::JoinAccept;
+        let log = TestLog::new(107);
+        let (service, store) = holder_store(&log);
+        let _first_run = FirstRun::new();
+        let held = held_claims(&log, &service, &store, 3).await;
+        let (claims, main) = (service.claims(), AgentContext::main_agent());
+
+        crate::db::FAIL_NEXT_JOIN_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+        claims.accept_join(&main, &held[2]).await.unwrap_err();
+        assert_eq!(accept_of(&held[0]), Some(JoinAccept::Awaiting));
+        assert_eq!(accept_of(&held[1]), Some(JoinAccept::Cancelled));
+
+        let refused = claims.accept_join(&main, &held[0]).await.unwrap_err();
+        assert_eq!(refused.code, 409, "{refused:?}");
+        assert!(
+            refused.message.starts_with("another-accepted") && refused.message.contains(&held[2]),
+            "{refused:?}"
+        );
+        assert_eq!(accept_of(&held[0]), Some(JoinAccept::Awaiting));
+
+        claims.accept_join(&main, &held[2]).await.unwrap();
+        assert_eq!(accept_of(&held[0]), Some(JoinAccept::Cancelled));
+        assert_eq!(accept_of(&held[2]), Some(JoinAccept::Accepted));
+        ends(&service);
+    }
+
+    /// The winner is kept in the join rows, so it holds after a restart, for a claim of any
+    /// read, until it can no longer bind: its offer ended at the store, or it is cancelled here.
+    #[tokio::test]
+    async fn an_accepted_claim_refuses_another_until_it_can_no_longer_bind() {
+        use crate::db::JoinAccept;
+        for end in [
+            "expired",
+            "cancelled",
+            "superseded",
+            "contested",
+            "cancelJoin",
+        ] {
+            let log = TestLog::new(108);
+            let (service, store) = holder_store(&log);
+            let _first_run = FirstRun::new();
+            let (claims, main) = (service.claims(), AgentContext::main_agent());
+            let first = held_claims(&log, &service, &store, 1).await.remove(0);
+            claims.accept_join(&main, &first).await.unwrap();
+            let second = held_claims(&log, &service, &store, 1).await.remove(0);
+            // As after a restart: nothing in memory says which reads made the claims.
+            ends(&service);
+
+            for live in ["claimed", "spent"] {
+                store
+                    .offer_states
+                    .lock()
+                    .unwrap()
+                    .insert(first.clone(), live.to_string());
+                let refused = claims.accept_join(&main, &second).await.unwrap_err();
+                assert!(
+                    refused.message.starts_with("another-accepted"),
+                    "{live}: {refused:?}"
+                );
+                assert_eq!(accept_of(&second), Some(JoinAccept::Awaiting));
+            }
+
+            if end == "cancelJoin" {
+                claims.cancel_join(&main, &first).unwrap();
+            } else {
+                store
+                    .offer_states
+                    .lock()
+                    .unwrap()
+                    .insert(first.clone(), end.to_string());
+            }
+            claims
+                .accept_join(&main, &second)
+                .await
+                .unwrap_or_else(|e| panic!("after {end}: {}", e.message));
+            assert_eq!(accept_of(&second), Some(JoinAccept::Accepted));
+            // The store does not pick the winner: a claim it called ended is cancelled here,
+            // so it never binds, even when the store later serves its offer as spent.
+            assert_eq!(
+                accept_of(&first),
+                Some(JoinAccept::Cancelled),
+                "after {end}"
+            );
+        }
+    }
+
+    /// A held claim whose identity the main agent joined already cannot be cancelled. That is
+    /// no failure when the accepted claim is of the same identity; of another one, the accept
+    /// says so: the accepted claim cannot bind.
+    #[tokio::test]
+    async fn an_accept_reports_a_sibling_of_another_identity_that_already_joined() {
+        use crate::db::{JoinAccept, JoinRow};
+        let log = TestLog::new(109);
+        let (service, store) = holder_store(&log);
+        let _first_run = FirstRun::new();
+        let (claims, main) = (service.claims(), AgentContext::main_agent());
+
+        let held = held_claims(&log, &service, &store, 2).await;
+        {
+            let _joined = Joined::to(&log.scid());
+            claims.accept_join(&main, &held[0]).await.unwrap();
+        }
+        assert_eq!(accept_of(&held[1]), Some(JoinAccept::Awaiting));
+        claims.cancel_join(&main, &held[0]).unwrap();
+
+        let winner = held_claims(&log, &service, &store, 1).await.remove(0);
+        let sibling = format!("{winner}-other");
+        Ad4mDb::with_global_instance(|db| {
+            db.add_join(&JoinRow {
+                offer_id: sibling.clone(),
+                scid: "QmOther".into(),
+                claimed_at: now(),
+                accept: JoinAccept::Awaiting,
+            })
+        })
+        .unwrap();
+        service
+            .inbox
+            .prepared()
+            .last()
+            .unwrap()
+            .offers()
+            .push(sibling.clone());
+        let _joined = Joined::to("QmOther");
+
+        let refused = claims.accept_join(&main, &winner).await.unwrap_err();
+        assert_eq!(refused.code, 409, "{refused:?}");
+        assert!(refused.message.starts_with("already-joined"), "{refused:?}");
+        assert_eq!(accept_of(&sibling), Some(JoinAccept::Awaiting));
+        ends(&service);
+    }
+
+    /// A key the wallet cannot read (locked since the check, or gone) is no verdict on the
+    /// message: it is kept for a later read, not acknowledged as one that does not open.
+    #[test]
+    fn a_key_the_wallet_cannot_read_keeps_the_message() {
+        crate::test_utils::setup_wallet();
+        let gone = crate::wallet::wallet_backend()
+            .open_sealed("no-such-key", &SealedAt::Pre("a".into()), None, "x")
+            .unwrap_err();
+        assert!(matches!(Unopened::from(gone), Unopened::NoKey));
     }
 
     /// A ticket left for the next round (here: its identity's log cannot be read now) comes

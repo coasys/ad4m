@@ -56,7 +56,7 @@ use crate::flows::rotate::{
     current_index, hand_over, master_of, promote, publish_rotation, recovery_key_of, ThisDevice,
 };
 use crate::record::{self, Reader};
-use crate::request::{chain_of, log_of, scid_of};
+use crate::request::{chain_of, log_of, scid_of, Ending};
 use crate::secret::Secret;
 use crate::vault::{MasterSigner, Stored, Vault, VaultError};
 use crate::{ClientError, Clock, Random};
@@ -190,7 +190,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
                     "no identity has the master key they derive; check each word".into(),
                 )
             })?;
-        let (events, chain) = log_of(executor, &owner.did).await?;
+        let (events, mut chain) = log_of(executor, &owner.did).await?;
         if chain.state().masters.first().map(|m| &m.sign) != Some(&m0) {
             return Err(ClientError::NotTheseWords(
                 "the log does not list their master key as master #0".into(),
@@ -206,7 +206,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             clock,
         };
         let (record, record_error) =
-            match record::read_as(executor, vault, &owner.did, &chain, &reader, random).await {
+            match record::read_as(executor, vault, &owner.did, &mut chain, &reader, random).await {
                 Ok(opened) => (opened.map(|o| o.record), None),
                 Err(e) => (None, Some(e)),
             };
@@ -287,6 +287,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             &self.seed,
             lock_out,
             lock_out,
+            Ending::revoking(since),
             self.random,
         )
         .await?;
@@ -481,6 +482,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             &self.did,
             OfferKind::Device,
             Some(&status.device_key),
+            None,
             None,
             &store_url,
             self.clock,

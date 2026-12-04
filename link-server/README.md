@@ -240,7 +240,7 @@ The server cannot see inside a box, so a member could grant a key that opens but
 - **ACL** gates every room endpoint. Only the admin can add/remove DIDs.
 - **Links** are stored as an append-only diff log (`PerspectiveDiff` = additions/removals of signed `LinkExpression`s) plus a derived active-set table. The diff log is never pruned: it is what `/sync?since=N` answers from, and a member whose cursor is N gets every diff after N. Rooms on a server that ran an earlier version may already have lost early diffs to its pruning; their active set is complete, so `/render` still gives a member behind that gap the room's whole state. Compacting the log would need an answer that tells a client its cursor is too old, so that client re-renders; the server has none. Each commit adds one row, so a deployment's disk grows with its rooms' history: size the volume for it, since a write fails once SQLite cannot grow its file. The **revision** is a content hash of the active set's link hashes — order-independent, so two servers with the same active links converge to the same revision regardless of how they got there.
 - **WebSocket** push delivers committed diffs and telepresence events in real time.
-- **E2E encryption** is on from creation in every room: the entire `LinkExpression` (author, timestamp, proof, and data) becomes an opaque ciphertext blob. The server sees only `{ciphertext, nonce}` (base64) plus a client-computed `link_hash` for OR-Set dedup, stores and sends them as the client wrote them, and rejects plaintext commits.
+- **E2E encryption** is on from creation in every room: the entire `LinkExpression` (author, timestamp, proof, and data) becomes an opaque ciphertext blob. The server sees only `{ciphertext, nonce}` (base64) plus a client-computed `link_hash` for OR-Set dedup (in a batch room, one ciphertext per commit plus the hashes of its links), stores and sends them as the client wrote them, and rejects plaintext commits.
 
 See [`AGENTS.md`](./AGENTS.md) for architecture, file layout, and implementation decisions made where the spec was ambiguous.
 
@@ -251,10 +251,13 @@ All endpoints except `/rooms/:roomId/auth` require `Authorization: Bearer <jwt>`
 ```text
 POST /rooms/:roomId/auth      { did } -> { challenge }
                                { did, challenge, signature } -> { token, expiresAt }
-POST /rooms/:roomId/commit    { additions: LinkExpression[], removals: LinkExpression[] } -> { sequence, revision }
-                               (400 unless every link has data exactly { ciphertext, nonce } (strings; base64 by client convention, not checked) and a link_hash, and key_version, when sent, is a positive integer)
-GET  /rooms/:roomId/sync      ?since=<sequence>[&limit=<n>] -> { diffs: (PerspectiveDiff & {sequence})[], revision, sequence, next }
-GET  /rooms/:roomId/render    ?[limit=<n>][&next=<cursor>] -> { links: LinkExpression[], revision, sequence, upto, next }
+POST /rooms/:roomId/commit    { batch: { ciphertext, nonce, key_version }, added: string[], removed: string[] } -> { sequence, revision }
+                               (a batch commit; added and removed are link hashes, 64 lowercase hex; 400 for any other field)
+                               { additions: LinkExpression[], removals: LinkExpression[] } -> { sequence, revision }
+                               (a per-link commit; 400 unless every link has data exactly { ciphertext, nonce } (strings; base64 by client convention, not checked) and a link_hash, and key_version, when sent, is a positive integer)
+                               (either: -> { revision } with no sequence when the commit changes nothing)
+GET  /rooms/:roomId/sync      ?since=<sequence> -> { diffs: (commit & {sequence})[], revision, sequence, next }
+GET  /rooms/:roomId/render    ?[next=<cursor>] -> { links: LinkExpression[], batches: [{sequence, batch, hashes}], revision, sequence, upto, next }
 GET  /rooms/:roomId/revision  -> { revision, sequence }
 GET  /rooms/:roomId/peers     -> { peers: string[] }               (currently online agents)
 POST /rooms/:roomId/acl       { action: "add"|"remove", did } (admin only)
@@ -283,14 +286,25 @@ GET  /api/logs                  -> text/event-stream; the last 1000 lines, then 
                                      (404 when logging is off, 429 past 8 open streams)
 ```
 
-JSON answers over 1 kB are compressed (br or gzip) when the request sends `Accept-Encoding`, and sent plain when it does not. `/render` and `/sync` always answer one page: `limit` is 1 to 5000 (anything else is a 400), and a request without it gets a page of 500. See the next section.
+JSON answers over 1 kB are compressed (br or gzip) when the request sends `Accept-Encoding`, and sent plain when it does not. `/render` and `/sync` always answer one page of about 1 MB (UTF-8 bytes) of stored JSON and at most 5000 items; the server sizes pages and ignores a `limit` parameter. A batch counts with all its active hashes, so a diff or batch larger than a page is sent alone in its own page and never split. See the next section.
+
+### Commits: per link or per batch
+
+The server keeps two commit formats side by side, one per room in practice:
+
+- **Per link** (rooms made before batches): each `LinkExpression` is encrypted on its own and carries its `link_hash`.
+- **Batch** (rooms made since): one commit is one sealed blob, `batch` = AES-256-GCM over the compressed JSON `{additions, removals}`, plus the link hashes it adds (`added`) and removes (`removed`) in the clear. The server stores the blob once in the diff log at the commit's sequence and an active-set row per added hash with no data. `/render` returns the batches that still hold an active link, each with the hashes of it that are still active; a client applies only those links of the opened batch.
+
+A commit that changes nothing (every added hash already active or removed by the same commit, every removed hash absent) is not logged and not broadcast; its reply carries the revision and no sequence. A partly new commit logs and broadcasts only what changes: the new links of a per-link commit, or the batch with only its new hashes.
+
+An agent that signs in while it lacks a version of the room's key is announced to the room's online members as `key-needed {did}`, so a member holding the key grants it even when the joiner never opens a WebSocket. `key-needed` is not presence: only a WebSocket connection sends `peer-joined`.
 
 ### Paged snapshot, then tail
 
 A large room's full link set does not fit one request: 30 000 encrypted links are 28 MB of JSON, more than a client's 10 s fetch deadline receives on a slow link, and the server serialises it on its one event loop while every other member waits. So a client loads a room in two bounded phases. This is the pattern for any HTTP link language that syncs through this server:
 
-1. **Snapshot, pinned at a sequence.** `GET /render?limit=N` returns the first page and `upto`, the room's latest sequence at that moment. Each later `GET /render?limit=N&next=<cursor>` returns the next page of the same snapshot: links added at or before `upto`, ordered by `(sequence, link_hash)`, after the cursor. `next` is `null` on the last page. The cursor is opaque and carries `upto`, so a client stores it and resumes after a restart at the page it reached.
-2. **Tail the log from `upto`.** `GET /sync?since=<upto>&limit=M` returns at most `M` diffs after `since`, each with its `sequence`; `next` is the `since` of the following page, `null` on the last. The revision of the last page belongs to the room's latest sequence.
+1. **Snapshot, pinned at a sequence.** `GET /render` returns the first page and `upto`, the room's latest sequence at that moment. Each later `GET /render?next=<cursor>` returns the next page of the same snapshot: links added at or before `upto`, ordered by `(sequence, link_hash)`, after the cursor. `next` is `null` on the last page. The cursor is opaque and carries `upto`, so a client stores it and resumes after a restart at the page it reached.
+2. **Tail the log from `upto`.** `GET /sync?since=<upto>` returns the diffs after `since` that fit a page, each with its `sequence`; `next` is the `since` of the following page, `null` on the last. The revision of the last page belongs to the room's latest sequence.
 
 The snapshot is for a client's first load only. A client that has applied anything holds a cursor, and on every later start it tails `/sync` from that cursor instead: the diff log after it carries every add and remove. That relies on the server keeping the whole diff log.
 
@@ -302,11 +316,11 @@ What a client does:
 - Leave WebSocket pushes that arrive before the last page to the render: one before the first page is inside the snapshot, one after it is in the tail.
 - Then tail `/sync?since=upto` page by page, moving its cursor to each entry's `sequence` as it applies it. Nothing needs removing: the store held nothing before the snapshot but the client's own commits, which are in the snapshot or the tail.
 
-`npm run bench` measures a 30 000-link room (`LINKS=` to change it): bytes and time for every page of `/render` and `/sync`, and for the largest and slowest one, with and without compression.
+`pnpm run bench` measures a 30 000-link room (`LINKS=` to change it): bytes and time for every page of `/render` and `/sync`, and for the largest and slowest one, with and without compression. With `PERF_RESULTS_DIR` set it writes the totals and the largest and slowest page as `link-server-bench.json`, which the nightly `link-scale` job records.
 
 ### WebSocket messages
 
-Server -> client: `diff`, `telepresence-signal`, `telepresence-broadcast`, `online-agents`, `peer-joined`, `peer-left`, `status-changed`, `keys-granted {versions}` (to the grantee's sockets after a stored grant), `auth-error`.
+Server -> client: `diff`, `telepresence-signal`, `telepresence-broadcast`, `online-agents`, `peer-joined`, `peer-left`, `status-changed`, `key-needed {did}` (a member signed in without every room key version), `keys-granted {versions}` (to the grantee's sockets after a stored grant), `auth-error`.
 Client -> server: `auth { token }` (first message only), `telepresence-signal { toDid, payload }`, `telepresence-broadcast { payload }`, `set-online-status { status }`.
 
 ### Rate limits
