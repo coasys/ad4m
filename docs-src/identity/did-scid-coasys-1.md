@@ -859,7 +859,8 @@ marks only when the record opens. The core functions store none: the client libr
 identity's `Seen` in its vault and writes over no record that falls below the marks, a refused
 writer's included. A record write also refuses a log that does not hold what the app used the
 master key at or signed with it (below, "The holder's side"): such a log could seal the record
-key to a device revoked since. A receipt past the head of the log read makes the library read
+key to a device revoked since. The check runs after the write's last read and right before the
+put, so a revoke that another flow of the app makes while the write waits is not missed. A receipt past the head of the log read makes the library read
 the log once more before it judges the writer. It also raises them from its own write, to the version, the receipt `seq` and
 the attestation `n`, so a receipt backdated under that `seq` is refused with no read in between.
 It does so only when the answer proves the write: it names the version written, and its receipt

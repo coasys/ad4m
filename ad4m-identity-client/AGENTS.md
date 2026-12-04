@@ -124,9 +124,10 @@ master key for the person.
   nothing): built on an empty record that lists this device alone (`generic_entry`),
   with the recovery key that counts, since the store keeps only the newest version and the
   client keeps no content. The other entries and pending revocations are lost.
-- **A record write checks its log** (`record::write`, `check_used`) before it seals: a log
-  below the vault's mark or kept event, or on another branch, would seal the record key to a
-  device that has since been revoked. Pending revocations leave the record only once their key
+- **A record write checks its log** (`record::write`, `check_used`) after its last await and
+  right before `recordPut`: a log below the vault's mark or kept event, or on another branch,
+  would seal the record key to a device that has since been revoked, and another flow of the
+  vault can raise the mark while the write waits. No await goes between that check and the put. Pending revocations leave the record only once their key
   is revoked (an `unlink` keeps them).
 - **Custody before the push.** A push is on the vault's retry list before the inbox write and
   forgotten once the store takes it, or refuses it for good (any 4xx but 429), or its device

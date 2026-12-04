@@ -83,8 +83,8 @@ pub struct Opened {
 
 /// The store's newest record, as [`read_at`] found it.
 enum Newest {
-    /// Nothing written yet.
-    Missing,
+    /// Nothing written yet; `key_id` is this device's key, which the first write lists.
+    Missing { key_id: KeyId },
     /// Opened through this device's entry (`key_id`).
     Opened { opened: Opened, key_id: KeyId },
     /// A revoke's `since` covers the write of its writer `writer` (K17), so nothing in it is
@@ -166,7 +166,7 @@ pub async fn read<R: ExecutorRpc>(
 ) -> Result<Option<Opened>, ClientError> {
     let mut chain = chain_of(executor, did).await?;
     match read_at(executor, vault, did, &mut chain).await? {
-        Newest::Missing => Ok(None),
+        Newest::Missing { .. } => Ok(None),
         Newest::Opened { opened, .. } => Ok(Some(opened)),
         Newest::Distrusted { writer, .. } => Err(RecordError::Distrusted(writer).into()),
     }
@@ -205,7 +205,7 @@ async fn read_at<R: ExecutorRpc>(
                 seen: seen.version,
             });
         }
-        return Ok(Newest::Missing);
+        return Ok(Newest::Missing { key_id });
     };
     if stored.receipt.seq > chain.head().seq {
         *chain = chain_of(executor, did).await?;
@@ -326,9 +326,6 @@ async fn write_from<R: ExecutorRpc>(
         let mut chain = chain_of(executor, did).await?;
         // The record the next version builds on (`None` before the first write).
         let newest = read_at(executor, vault, did, &mut chain).await?;
-        // Before anything is sealed: an older log, where a since-revoked device still stands,
-        // would seal the new record key to it.
-        check_used(vault, chain.id(), &chain, None)?;
         let (version, base, recovery, key_id) = match newest {
             Newest::Opened { opened, key_id } => (
                 opened.version + 1,
@@ -346,12 +343,7 @@ async fn write_from<R: ExecutorRpc>(
                 own.devices.insert(key_id.clone(), generic_entry(&key_id));
                 (version + 1, Some(own), recovery, key_id)
             }
-            Newest::Missing => {
-                let key_id = executor.status().await?.key_id.ok_or_else(|| {
-                    ClientError::Protocol("the executor's device key is in no log".into())
-                })?;
-                (1, None, None, key_id)
-            }
+            Newest::Missing { key_id } => (1, None, None, key_id),
         };
         check(base.as_ref(), &chain)?;
         let mut record = base.unwrap_or_default();
@@ -377,6 +369,10 @@ async fn write_from<R: ExecutorRpc>(
         )?;
         // Read before the put: a failure here writes nothing.
         let stores = trusted_stores(store_of(executor, did).await?);
+        // After the last await and before the put: a log older than one this vault used (a
+        // revoke another flow kept or published while this one waited) still lists a
+        // since-revoked device, and the sealed record key would reach it.
+        check_used(vault, chain.id(), &chain, None)?;
         match executor.record_put(&sealed).await {
             Ok(stored) => {
                 // The log may have grown between its read and the store's receipt.

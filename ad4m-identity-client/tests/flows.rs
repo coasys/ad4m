@@ -6521,6 +6521,46 @@ async fn a_record_write_refuses_a_log_below_the_vaults_mark() {
     assert_eq!(a.fake().record_puts.get(), puts);
 }
 
+/// A write reads the store's key after it seals and before it puts. Another flow of the vault
+/// can revoke a device in that wait: the vault then used the key on a newer log, and the write
+/// puts nothing sealed on the log it read.
+#[tokio::test]
+async fn a_record_write_puts_nothing_when_the_vault_moves_on_while_it_waits() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 66).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap();
+    let events = a.events(&did).await.unwrap();
+    let newest = events.last().unwrap();
+    let ahead = Head {
+        seq: newest.seq + 1,
+        hash: ad4m_identity_core::event_hash(newest).unwrap(),
+    };
+    // The write reads the log, then the store key from the log again after it seals.
+    let reads = Cell::new(0);
+    let slow = ViaExecutor::new(Meanwhile {
+        inner: a.rpc(),
+        before: Box::new(|method| {
+            if method == "identity.log" {
+                reads.set(reads.get() + 1);
+                if reads.get() == 2 {
+                    vault.mark_head_used(&scid, &ahead).unwrap();
+                }
+            }
+        }),
+        after: Box::new(|_, _| {}),
+    });
+    let puts = a.fake().record_puts.get();
+    let refused = record::write(&slow, &vault, &did, &[], &OsRandom).await;
+    assert!(
+        matches!(refused, Err(ClientError::ServedLog { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(reads.get(), 2);
+    assert_eq!(a.fake().record_puts.get(), puts);
+}
+
 /// One read the vault fails does not hide what it does answer: the mark still refuses an older
 /// log to an `unlink`.
 #[tokio::test]
