@@ -145,3 +145,36 @@ async fn remote_unmount_during_local_first_mirror_write_wins() {
     assert!(lang_links(&p, &lang).await.is_empty());
     assert!(!crate::perspectives::perspectives_for_mount(&lang).contains(&p.uuid));
 }
+
+/// Final review P2-1: an unmount dated before the entry in force would
+/// lose the log rule, yet remove the purpose's shapes. It is refused
+/// before it writes anything when the entry in force is dated in the
+/// future.
+#[tokio::test]
+async fn unmount_refuses_while_the_entry_in_force_is_dated_in_the_future() {
+    let lang = load_mount_test_language().await;
+    let (mut p, ctx) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    let purpose = p.purpose_of(&lang).await.unwrap().unwrap();
+    let classes = p.purposes_in_force().await.unwrap()[&purpose]
+        .classes()
+        .to_vec();
+    let ahead = chrono::Utc::now() + chrono::Duration::minutes(3);
+    p.hold_purpose_at(&purpose, &lang, classes.clone(), ahead)
+        .await;
+    let before = p.get_links(&LinkQuery::default()).await.unwrap().len();
+
+    let error = p
+        .unmount_purpose_by(&purpose, &ctx)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("dated in the future"), "{error}");
+    assert_eq!(p.purpose_of(&lang).await.unwrap(), Some(purpose));
+    assert_eq!(
+        p.get_links(&LinkQuery::default()).await.unwrap().len(),
+        before,
+        "the refused unmount wrote or removed links"
+    );
+    assert!(p.get_shape(&classes[0]).is_ok(), "the shapes were removed");
+}

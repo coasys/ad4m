@@ -477,6 +477,20 @@ impl PerspectiveInstance {
         self.authorise_mount_change(caller, &entry).await?;
         let in_force = self.purposes_in_force().await?;
         let held = in_force.get(purpose);
+        // The log rule takes the newest entry, and counts one dated up to
+        // `future_slack` ahead. An empty entry signed now would lose to
+        // such an entry, yet its diff would remove the purpose's shapes
+        // (final review P2-1): refuse before writing anything.
+        if let Some(dated) = held
+            .and_then(|p| p.entry.as_ref())
+            .map(|e| e.timestamp)
+            .filter(|t| *t >= chrono::Utc::now())
+        {
+            return Err(anyhow!(
+                "cannot unmount purpose {purpose}: the entry in force is dated in the future \
+                 ({dated}); retry after {dated}"
+            ));
+        }
         let language = held.and_then(|p| p.language().map(str::to_string));
         let classes: Vec<String> = held.map(|p| p.classes().to_vec()).unwrap_or_default();
         let extra = LinkMutations {
@@ -485,6 +499,19 @@ impl PerspectiveInstance {
         };
         self.register_shapes_with(Vec::new(), extra, &classes, caller)
             .await?;
+        // Check that the empty entry won: an entry that arrived meanwhile
+        // can still be dated after it.
+        if let Some(still) = self
+            .purposes_in_force()
+            .await?
+            .get(purpose)
+            .and_then(|p| p.language().map(str::to_string))
+        {
+            return Err(anyhow!(
+                "unmount of purpose {purpose} did not take effect: a newer entry keeps \
+                 {still} in force"
+            ));
+        }
         if let Some(lang) = language {
             self.deactivate_if_obsolete(&lang).await?;
         }
@@ -1694,6 +1721,23 @@ impl PerspectiveInstance {
     /// Test support: put in force, as a remote member's signed entry,
     /// `purpose` holding `lang` and claiming `classes`.
     pub(crate) async fn hold_purpose(&self, purpose: &str, lang: &str, classes: Vec<String>) {
+        self.hold_purpose_at(
+            purpose,
+            lang,
+            classes,
+            chrono::Utc::now() - chrono::Duration::seconds(1),
+        )
+        .await
+    }
+
+    /// [`Self::hold_purpose`] with an entry dated `at`.
+    pub(crate) async fn hold_purpose_at(
+        &self,
+        purpose: &str,
+        lang: &str,
+        classes: Vec<String>,
+        at: chrono::DateTime<chrono::Utc>,
+    ) {
         use super::mount_entry::SharedMount;
         use crate::agent::signatures::TestSigner;
         use crate::types::LinkStatus;
@@ -1716,7 +1760,7 @@ impl PerspectiveInstance {
             .unwrap();
         let mut link = LinkExpression::from(
             TestSigner::generate()
-                .sign_at(entry, chrono::Utc::now() - chrono::Duration::seconds(1)),
+                .sign_at(entry, at),
         );
         link.status = Some(LinkStatus::Shared);
         assert!(link.compute_proof_valid());
