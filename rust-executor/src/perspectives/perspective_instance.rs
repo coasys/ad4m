@@ -143,7 +143,7 @@ mod telepresence_tests;
 /// The most one commit from the pending-diff queue, or of the shared links sent after a
 /// publish or by the fallback sync, carries, serialized: about 3 s of upload at 0.36 MB/s,
 /// so a failed commit loses little and the language's queue frees soon. A single link above
-/// it goes alone. An immediate commit (empty queue) is not split.
+/// it goes alone. `commit` sends a larger diff to the queue, which splits it.
 pub(crate) static MAX_COMMIT_BYTES: usize = 1_000_000;
 static MAX_PENDING_DIFFS_COUNT: usize = 150;
 static MAX_PENDING_SECONDS: u64 = 3;
