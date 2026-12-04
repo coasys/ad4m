@@ -6,7 +6,10 @@
 //! unregistered one, or no host at all, answers `NotAvailable`/`NotFound` as
 //! native does for a language that is not there), `Language` (the host-reported
 //! capability set: `has()` for what the language advertised, the native absent
-//! answer for the rest). Still absent: install-by-address, the system languages.
+//! answer for the rest). Install-by-address and the system-language load live
+//! in `crate::language_host::install` — `language_by_ref`, `install_language`
+//! and `load_core_system_languages` delegate to it. Still absent: the icon
+//! eval (`get_language_icons` answers `None`s) and the settings writes.
 
 #[path = "../../../languages/byte_array.rs"]
 pub mod byte_array;
