@@ -145,22 +145,18 @@ describe("static update() writes the fields it is given (round 6: Acorn Untag)",
   // old value, so a read-assign-diff update whose value equals that stale
   // read (Untag: tags = []) sent nothing, and the language kept the tag.
   //
-  // KNOWN REGRESSION, pinned with it.failing: 888cebb21 fixed this (the
-  // fields given were dirty on a call-backed class). The move to
-  // perspective.mutate on dev removed hasCallActions/ownShape, and the fix
-  // with them; static update() diffs against the read again. Restoring it
-  // needs a design call (which classes skip the diff), not a test change.
-  // When it is fixed, these turn red: change them back to `it`.
+  // Fixed: static update() sends every field given, for every class (the
+  // executor's set is idempotent for an unchanged value).
   const Thing = Ad4mModel.fromSHACL(callShape("mounttest://Thing"), "MountThing");
   const key = Thing.queriedAs();
 
-  it.failing("sends tags = [] even when the read already shows []", async () => {
+  it("sends tags = [] even when the read already shows []", async () => {
     const { proxy, sent } = proxyWith({ id: MINTED, title: "a", tags: [] });
     await (Thing as any).update(proxy, MINTED, { tags: [] });
     expect(ops(sent)).toEqual([{ op: "update", class: key, id: MINTED, set: { tags: [] } }]);
   });
 
-  it.failing("sends only the given fields", async () => {
+  it("sends only the given fields", async () => {
     const { proxy, sent } = proxyWith({ id: MINTED, title: "a", tags: ["x"] });
     await (Thing as any).update(proxy, MINTED, { title: "a" });
     expect(ops(sent)).toEqual([{ op: "update", class: key, id: MINTED, set: { title: "a" } }]);
@@ -244,10 +240,10 @@ describe("an ordinary link-backed class writes through the same op", () => {
     }
   });
 
-  it("a static update() of an unchanged value writes nothing", async () => {
+  it("a static update() sends the fields it is given, even unchanged (the executor's set is idempotent)", async () => {
     const { proxy, sent } = proxyWith({ id: "ad4m://n1", title: "a" });
     await (Note as any).update(proxy, "ad4m://n1", { title: "a" });
-    expect(ops(sent)).toEqual([]);
+    expect(ops(sent)).toEqual([{ op: "update", class: "plain://Note", id: "ad4m://n1", set: { title: "a" } }]);
   });
 });
 
