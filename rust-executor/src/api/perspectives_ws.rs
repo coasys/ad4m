@@ -1012,6 +1012,12 @@ async fn mount_handler(params: Value, ctx: Arc<RequestContext>) -> Result<Value,
         .and_then(|v| v.as_str())
         .map(str::to_string);
     if let Some(template) = params.get("template").filter(|t| !t.is_null()) {
+        // Building from a template creates and installs a language for the
+        // whole executor, as `language.applyTemplateLocal` does: it needs the
+        // same capability (final review P2-4). Peers that build it from the
+        // entry in reconcile go through the trust rule instead.
+        ctx.require(&LANGUAGE_CREATE_CAPABILITY)
+            .map_err(WsRpcError::forbidden)?;
         let template = serde_json::from_value(template.clone())
             .map_err(|e| WsRpcError::bad_request(format!("template: {e}")))?;
         perspective

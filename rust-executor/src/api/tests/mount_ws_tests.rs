@@ -274,3 +274,43 @@ async fn m2d_mount_cleanup_retry_requires_the_owner_even_for_the_operator() {
         .unwrap()
         .is_empty());
 }
+
+/// Final review P2-4: `perspective.mount` with a template builds and
+/// installs a language, as `language.applyTemplateLocal` does, so it needs
+/// the language-create capability too. Without it nothing is mounted.
+#[tokio::test]
+async fn a_template_mount_needs_the_language_create_capability() {
+    let source = load_mount_test_language().await;
+    let p = registered_perspective(&[]).await;
+    let perspective = crate::perspectives::get_perspective(&p.0).unwrap();
+    let params = json!({
+        "uuid": p.0,
+        "purpose": "things",
+        "template": {"source": source, "data": {"uid": uuid::Uuid::new_v4().to_string()}},
+    });
+
+    let (status, error) = call_as(
+        RequestContext::app_for_test(update_everywhere()),
+        "perspective.mount",
+        params.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(status, 403, "{error}");
+    assert!(perspective.mounts().await.unwrap().is_empty());
+
+    let mut caps = update_everywhere();
+    caps.push(crate::agent::capabilities::LANGUAGE_CREATE_CAPABILITY.clone());
+    call_as(
+        RequestContext::app_for_test(caps),
+        "perspective.mount",
+        params,
+    )
+    .await
+    .unwrap();
+    let mounts = perspective.mounts().await.unwrap();
+    for m in &mounts {
+        crate::perspectives::unregister_mount(m, &p.0);
+    }
+    assert_eq!(mounts.len(), 1);
+}
