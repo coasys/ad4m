@@ -6,7 +6,9 @@ import {
   authenticateAgent,
   createTestAgent,
   getJson,
+  makeBatchCommit,
   postJson,
+  randomLinkHash,
   startTestServer,
   type TestServerHandle,
 } from "./helpers.js";
@@ -62,6 +64,47 @@ test("SlidingWindowLimiter allows again once the window has elapsed", async () =
   }
 });
 
+test("SlidingWindowLimiter with costs: a burst under the budget passes, the cost that would pass it is refused until the window frees enough, and nothing passes ahead of it", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  const limiter = new SlidingWindowLimiter(1000, 60_000);
+  try {
+    assert.equal(limiter.check("k", 400).allowed, true);
+    t.mock.timers.tick(10_000);
+    assert.equal(limiter.check("k", 400).allowed, true);
+    assert.equal(limiter.check("k", 150).remaining, 50, "the budget left is the limit less the window's costs");
+
+    // 400 more needs the first 400 out of the window: 50 s from now.
+    const refused = limiter.check("k", 400);
+    assert.equal(refused.allowed, false);
+    assert.equal(refused.retryAfterSec, 50);
+    const after = limiter.check("k", 50);
+    assert.equal(after.allowed, false, "a cost that fits does not pass ahead of the refused one");
+    assert.equal(after.retryAfterSec, 50);
+
+    t.mock.timers.tick(50_000);
+    assert.equal(limiter.check("k", 400).remaining, 50, "the first cost has left the window; the refused ones spent nothing");
+    assert.equal(limiter.check("other", 1000).allowed, true, "a different key has its own budget");
+  } finally {
+    limiter.close();
+  }
+});
+
+test("SlidingWindowLimiter lets a cost above the whole limit into an empty window only", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  const limiter = new SlidingWindowLimiter(1000, 60_000);
+  try {
+    assert.equal(limiter.check("k", 1500).allowed, true, "alone in its window");
+    t.mock.timers.tick(1_000);
+    const refused = limiter.check("k", 1);
+    assert.equal(refused.allowed, false);
+    assert.equal(refused.retryAfterSec, 59);
+    t.mock.timers.tick(59_000);
+    assert.equal(limiter.check("k", 1500).allowed, true, "the window is empty again");
+  } finally {
+    limiter.close();
+  }
+});
+
 // ---- wired into the HTTP layer ----
 
 test("auth endpoint enforces the per-IP limiter and returns 429 with Retry-After", async () => {
@@ -107,36 +150,61 @@ test("room endpoints enforce the per-JWT limiter, independently per agent", asyn
   });
 });
 
-test("commit has its own stricter per-JWT limiter on top of the general room limiter", async () => {
+test("a chunked commit body (no Content-Length) spends the bytes the server received, whitespace included", async () => {
+  // Valid JSON whose trailing whitespace is most of the body.
+  const padded = () => JSON.stringify(makeBatchCommit([randomLinkHash()])) + " ".repeat(20_000);
+  const received = Buffer.byteLength(padded());
+  await withServer({ rateLimits: { commitBytes: { limit: 2 * received - 1, windowMs: 60_000 } } }, async (server) => {
+    const roomId = randomUUID();
+    const token = await authenticateAgent(server.url, roomId, await createTestAgent());
+    const chunked = (body: string) =>
+      fetch(`${server.url}/rooms/${roomId}/commit`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+        body: new Blob([body]).stream(),
+        duplex: "half",
+      } as RequestInit);
+
+    assert.equal((await chunked(padded())).status, 200);
+    assert.equal((await chunked(padded())).status, 429, "two bodies of the received size pass the budget");
+  });
+});
+
+test("commits spend a per-JWT budget of body bytes: a burst under it passes, the commit past it gets 429 with retryAfterSec and holds back the later ones, the window frees it", async (t) => {
+  // Date only: the limiter's clock moves when the test says, the sockets keep real timers.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const commit = () => makeBatchCommit([randomLinkHash(), randomLinkHash()], [], 20_000);
+  const bodyBytes = Buffer.byteLength(JSON.stringify(commit()));
   await withServer(
-    {
-      rateLimits: {
-        roomJwt: { limit: 1000, windowMs: 60_000 },
-        commitJwt: { limit: 2, windowMs: 60_000 },
-      },
-    },
+    { rateLimits: { commitBytes: { limit: 3 * bodyBytes + bodyBytes / 2, windowMs: 60_000 } } },
     async (server) => {
       const roomId = randomUUID();
-      const agent = await createTestAgent();
-      const token = await authenticateAgent(server.url, roomId, agent);
+      const token = await authenticateAgent(server.url, roomId, await createTestAgent());
+      const url = `${server.url}/rooms/${roomId}/commit`;
 
-      let lastStatus = 0;
-      let retryAfterHeader: string | null = null;
       for (let i = 0; i < 3; i++) {
-        const res = await fetch(`${server.url}/rooms/${roomId}/commit`, {
-          method: "POST",
-          headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
-          body: JSON.stringify({ additions: [], removals: [] }),
-        });
-        lastStatus = res.status;
-        retryAfterHeader = res.headers.get("retry-after");
+        assert.equal((await postJson(url, commit(), token)).status, 200, `commit ${i + 1} is under the budget`);
       }
-      assert.equal(lastStatus, 429);
-      assert.ok(retryAfterHeader && Number(retryAfterHeader) >= 1);
+      const small = () => makeBatchCommit([randomLinkHash()]);
+      assert.equal((await postJson(url, small(), token)).status, 200, "a fourth, small commit passes: the budget counts bytes, not commits");
 
-      // The general (much higher) room limiter is unaffected -- reads still work.
-      const revisionRes = await getJson(`${server.url}/rooms/${roomId}/revision`, token);
-      assert.equal(revisionRes.status, 200);
+      t.mock.timers.tick(20_000);
+      const refused = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+        body: JSON.stringify(commit()),
+      });
+      assert.equal(refused.status, 429);
+      const body = (await refused.json()) as { error: string; retryAfterSec: number };
+      assert.equal(body.retryAfterSec, 40, "the burst leaves the window 60 s after it began");
+      assert.equal(refused.headers.get("retry-after"), "40");
+      assert.equal((await postJson(url, small(), token)).status, 429, "a small commit does not pass ahead of the refused one");
+
+      // The budget is the commit's alone: reads still pass.
+      assert.equal((await getJson(`${server.url}/rooms/${roomId}/revision`, token)).status, 200);
+
+      t.mock.timers.tick(40_000);
+      assert.equal((await postJson(url, commit(), token)).status, 200, "the window has freed the burst's bytes");
     }
   );
 });
