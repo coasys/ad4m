@@ -8,8 +8,9 @@
 # Usage: scripts/fmt.sh          (format)
 #        scripts/fmt.sh --check  (check only; what CI runs)
 set -euo pipefail
+# ${check[@]+...}: an empty array under set -u is an unbound variable in bash 3.2 (macOS).
 cd "$(git rev-parse --show-toplevel)"
 check=()
 if [ "${1:-}" = "--check" ]; then check=(--check); fi
-cargo fmt --all -- "${check[@]}"
-rustfmt --edition 2021 "${check[@]}" rust-executor/src/lib_native.rs rust-executor/src/lib_wasm.rs
+cargo fmt --all -- ${check[@]+"${check[@]}"}
+rustfmt --edition 2021 ${check[@]+"${check[@]}"} rust-executor/src/lib_native.rs rust-executor/src/lib_wasm.rs
