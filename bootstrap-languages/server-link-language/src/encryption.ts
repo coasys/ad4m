@@ -20,9 +20,7 @@
  * the whole diff (every LinkExpression with its author, timestamp, proof and
  * data) and encrypts it with one AES-256-GCM under the room's latest key.
  * Beside the batch go only the link hashes it adds and removes, in the
- * clear, for the server's OR-Set. `openBatch` reverses it. The local store
- * always holds decrypted links (see src/sync.ts); only the wire
- * representation is ciphertext.
+ * clear, for the server's OR-Set. `openBatch` reverses it.
  */
 
 import { ed25519, x25519 } from "@noble/curves/ed25519";
@@ -311,8 +309,12 @@ export function statusField(status: string | undefined): { status?: string } {
  * A link's hash on the wire, in a batch's `added` and `removed`: SHA-256 of
  * the canonical plaintext fields, the same inputs as the server's linkHash.
  * The server's OR-Set and revision work on these hashes alone.
+ *
+ * WebCrypto, not a JS SHA-256: the executor runs language JS without V8's
+ * optimising tiers (`--max-opt=0`), where a JS SHA-256 costs some 0.15 ms a
+ * link and a large room's join spends most of its time hashing.
  */
-export function wireLinkHash(link: LinkExpression): string {
+export async function wireLinkHash(link: LinkExpression): Promise<string> {
     const canonical = JSON.stringify({
         source: link.data.source,
         predicate: link.data.predicate ?? null,
@@ -320,7 +322,7 @@ export function wireLinkHash(link: LinkExpression): string {
         author: link.author,
         timestamp: link.timestamp,
     });
-    return bytesToHex(sha256(utf8ToBytes(canonical)));
+    return bytesToHex(new Uint8Array(await crypto.subtle.digest("SHA-256", utf8ToBytes(canonical) as Uint8Array<ArrayBuffer>)));
 }
 
 /**
@@ -374,6 +376,26 @@ async function transform(
 const BROTLI = "brotli" as CompressionFormat;
 
 /**
+ * AES-256-GCM over a batch, through WebCrypto: a JS AES costs some 0.3 ms a
+ * KB where the executor runs language JS without V8's optimising tiers. The
+ * same cipher as `gcm` (nonce of `AES_NONCE_BYTES`, 16-byte tag appended).
+ * A wrong key or a changed ciphertext rejects.
+ */
+async function batchCipher(
+    direction: "encrypt" | "decrypt",
+    key: Uint8Array,
+    nonce: Uint8Array,
+    data: Uint8Array,
+): Promise<Uint8Array> {
+    const cryptoKey = await crypto.subtle.importKey("raw", key as Uint8Array<ArrayBuffer>, "AES-GCM", false, [direction]);
+    const params = { name: "AES-GCM", iv: nonce as Uint8Array<ArrayBuffer> };
+    const out = direction === "encrypt"
+        ? await crypto.subtle.encrypt(params, cryptoKey, data as Uint8Array<ArrayBuffer>)
+        : await crypto.subtle.decrypt(params, cryptoKey, data as Uint8Array<ArrayBuffer>);
+    return new Uint8Array(out);
+}
+
+/**
  * Seals `diff` for the wire as one batch commit: the JSON of the whole diff,
  * brotli-compressed, then AES-256-GCM under `roomKey` with a fresh nonce.
  * The server sees only the ciphertext and the hashes (`wireLinkHash`) of the
@@ -386,12 +408,12 @@ export async function sealBatch(diff: PerspectiveDiff, roomKey: Uint8Array, keyV
     const nonce = randomBytes(AES_NONCE_BYTES);
     return {
         batch: {
-            ciphertext: bytesToBase64(gcm(roomKey, nonce).encrypt(compressed)),
+            ciphertext: bytesToBase64(await batchCipher("encrypt", roomKey, nonce, compressed)),
             nonce: bytesToBase64(nonce),
             key_version: keyVersion,
         },
-        added: diff.additions.map(wireLinkHash),
-        removed: diff.removals.map(wireLinkHash),
+        added: await Promise.all(diff.additions.map(wireLinkHash)),
+        removed: await Promise.all(diff.removals.map(wireLinkHash)),
     };
 }
 
@@ -423,7 +445,7 @@ export async function openBatch(batch: EncryptedBatch, ring: KeyRing): Promise<P
     if (!key) {
         throw new Error(`openBatch: no key for version ${batch.key_version} (have ${[...ring.keys()].join(", ")})`);
     }
-    const compressed = gcm(key, base64ToBytes(batch.nonce)).decrypt(base64ToBytes(batch.ciphertext));
+    const compressed = await batchCipher("decrypt", key, base64ToBytes(batch.nonce), base64ToBytes(batch.ciphertext));
     const json = await transform(compressed, new DecompressionStream(BROTLI), MAX_BATCH_BYTES);
     const parsed = JSON.parse(bytesToUtf8(json)) as {
         additions?: unknown;
