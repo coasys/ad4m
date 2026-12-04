@@ -304,7 +304,7 @@ it, F its fixed traffic. Constants (measured with the e2e source below):
   from the selector or a gap. A receiver's own PLI is not limited.
 - F: per audio track the larger of `AUDIO_RESERVE_BPS` 64 kbit/s and its
   measured rate, plus each video without simulcast; it is never touched.
-- `UPGRADE_HEADROOM` H = 1.25, `UPGRADE_HOLD` 4 s, `STEP_DOWN_IMMEDIATE`
+- `UPGRADE_HEADROOM` H = 1.25, `UPGRADE_HOLD` 2 s, `STEP_DOWN_IMMEDIATE`
   0.50, `STEP_DOWN_CONFIRM` 4 s (`2 * RATE_WINDOW`). A shortfall is an
   estimate strictly under the traffic (E < C + F). At the traffic a link
   with no bottleneck settles, and that is not a cap. At or under 0.50 of
@@ -313,10 +313,10 @@ it, F its fixed traffic. Constants (measured with the e2e source below):
   and under the traffic the same step waits until two fresh rate windows
   have both shown the shortfall. Downlink NACKs are not a separate signal:
   str0m emits `MediaEgressStats` on this same 30 s stats timer, and a NACK
-  in that interval can predate the shortfall. The upgrade line is
-  E >= H * (C + F + step). An estimate under the
-  traffic cannot meet it, so a step does not oscillate with the climb back.
-  With no bottleneck, str0m's estimate settles near the traffic it carries
+  in that interval can predate the shortfall. An upgrade hold starts at
+  E >= H * (C + F + step), and the step is granted at its end only if the
+  latest estimate is at E >= C + F + step, so an earlier reading alone never
+  buys a layer. With no bottleneck, str0m's estimate settles near the traffic it carries
   (about 1.5 times at full state). An overuse sets the estimate to 0.85 of
   the observed throughput and holds it there. That reading is under the
   traffic, so a cap that holds it for two windows is stepped down, and a
@@ -348,23 +348,30 @@ the moment a live layer's rate is first measured) lowers the loop's timeout.
   wait again. One fresh window under the traffic, including a reading on
   the 0.85 floor, does not step down. No estimate, or zero traffic, clears
   the timers and never steps.
-- Upgrades: the receiver has one hold (`hold_since`). It runs while the
-  cheapest step fits E >= H * (C + F + step), is re-checked at every run, and
-  a dip, ceiling change, track-set change or completed switch resets it. When
-  it ends, every step the headroom covers is granted in one run, cheapest
-  first, one layer per track, each checked with the steps granted before it;
-  then the hold starts again. Upgrades wait while the target layer, a
-  forwarded video or an audio track has no measured rate (its first packet +
-  `RATE_WINDOW` wakes the allocation), while a switch is pending, before the
-  first estimate and while the last one has `can_probe: false`. A peer that
-  never reports stays on the lowest layer.
+- Upgrades: the receiver has one hold (`hold_since`), and one hold grants one
+  step. It starts when the estimate fits the cheapest step,
+  E >= H * (C + F + step), and lasts `UPGRADE_HOLD`. A dip does not end it,
+  because a loaded host's estimate is a sawtooth: a probe reads far above the
+  line and overuse drops it within a second or two. At its end only the
+  cheapest step is granted, and only if the latest estimate covers
+  E >= C + F + step (no headroom); str0m reports only changes, so the latest
+  report is the current one. This check is for a capped link, whose estimate
+  sits over the traffic and under the traffic with a step: one probe spike
+  must not buy that layer. Else nothing is granted, and a later estimate that
+  fits starts a new hold. A further step needs a new hold. A collapse
+  (`STEP_DOWN_IMMEDIATE`), a ceiling change, a track-set change, a completed
+  switch, or no step left to take ends the hold. So does anything that blocks
+  upgrades: the target layer, a forwarded video or an audio track without a
+  measured rate (its first packet + `RATE_WINDOW` wakes the allocation), a
+  pending switch, no estimate yet, or a last one with `can_probe: false`. A
+  peer that never reports stays on the lowest layer.
 - A switch commits on a keyframe of the new layer. The old layer's cost counts
   until then, and a track with a pending switch is not switched again.
 - New tracks start on the lowest live layer, which is also the floor (video is
   never paused).
 - When a switch commits on a layer below the receiver's cap (the layer it
   wanted stopped), the cap drops to that layer: a layer that returns is
-  measured again (2 s) and earns its upgrade again (4 s hold, `can_probe`).
+  measured again (2 s) and earns its upgrade again (2 s hold, `can_probe`).
 - `SetQualityPreference` is a ceiling, not a choice: `high`, `auto` and unset
   let the estimate decide up to high. The estimate and the hold choose the
   layer at or below the ceiling; with no live layer there, the receiver gets
