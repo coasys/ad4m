@@ -1,0 +1,503 @@
+//! Join the HoloFuel network with a provision from the hosting index.
+//!
+//! The hosting index (coasys/adam-executor-index) holds the partner API key. It asks the
+//! Unyt joining service for this executor's Unyt agent key and returns the provision:
+//! `roles.alliance.{membrane_proof, dna_modifiers}` and `network_config`. The executor never
+//! talks to the joining service itself, so it does not trust the index blindly:
+//!
+//! 1. The proof's signer must be a joining-service signer this executor trusts (the MainNet
+//!    signer, plus `AD4M_UNYT_TRUSTED_SIGNERS` for test networks), and the same key the DNA
+//!    properties name. A provision cannot move us onto a network of the index's choice.
+//! 2. The ed25519 signature over the proof data must verify.
+//! 3. The proof must be for our Unyt agent key and for the DNA hash the provision's modifiers
+//!    give the bundled alliance DNA.
+//!
+//! Only then is the provision stored, in one setting ([`PROVISION_SETTING`]), so config and
+//! proof can never disagree.
+
+use base64::Engine;
+use deno_core::anyhow::anyhow;
+use deno_core::error::AnyError;
+use holochain::prelude::{AgentPubKey, DnaHash};
+use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
+
+use crate::unyt_service::JoiningConfig;
+
+/// The DB setting that holds the joining config and the membrane proof together.
+pub const PROVISION_SETTING: &str = "unyt_joining_provision";
+
+/// Extra trusted joining-service signers, comma-separated (test networks only).
+pub const TRUSTED_SIGNERS_ENV: &str = "AD4M_UNYT_TRUSTED_SIGNERS";
+
+/// A provision that passed [`authenticate_provision`]: what the install needs, written as one value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredProvision {
+    pub config: JoiningConfig,
+    /// Base64 (standard) msgpack `MembraneProofEnvelope`.
+    pub membrane_proof: String,
+    /// The DNA hash the proof is for, equal to the hash the config gives the bundled DNA.
+    pub dna_hash: String,
+    /// The Unyt agent key the proof is for.
+    pub agent_key: String,
+}
+
+/// The joining-service signers this executor accepts proofs from.
+pub fn trusted_signers() -> Vec<String> {
+    let mut signers = vec![JoiningConfig::mainnet().joining_server_signer];
+    if let Ok(extra) = std::env::var(TRUSTED_SIGNERS_ENV) {
+        signers.extend(
+            extra
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        );
+    }
+    signers
+}
+
+/// The decoded parts of a joining-service membrane proof
+/// (`MembraneProofEnvelope { signature, data: MembraneProofData, signer }`, msgpack, named).
+#[derive(Debug)]
+pub struct ProofEnvelope {
+    pub signature: Vec<u8>,
+    pub signer: Vec<u8>,
+    pub for_agent: Vec<u8>,
+    pub dna_hash: Vec<u8>,
+    /// The msgpack bytes of `data`, as signed.
+    pub signed_bytes: Vec<u8>,
+}
+
+fn map_get<'a>(map: &'a rmpv::Value, key: &str) -> Option<&'a rmpv::Value> {
+    map.as_map()?
+        .iter()
+        .find(|(k, _)| k.as_str() == Some(key))
+        .map(|(_, v)| v)
+}
+
+fn bytes_of(v: Option<&rmpv::Value>, what: &str) -> Result<Vec<u8>, AnyError> {
+    match v {
+        Some(rmpv::Value::Binary(b)) => Ok(b.clone()),
+        // A serializer that writes byte arrays as int arrays.
+        Some(rmpv::Value::Array(items)) => items
+            .iter()
+            .map(|i| {
+                i.as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .ok_or_else(|| anyhow!("membrane proof field {what} is not bytes"))
+            })
+            .collect(),
+        _ => Err(anyhow!("membrane proof has no {what}")),
+    }
+}
+
+/// Decode a base64 membrane proof.
+pub fn decode_proof(proof_b64: &str) -> Result<ProofEnvelope, AnyError> {
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(proof_b64.trim())
+        .map_err(|e| anyhow!("membrane proof is not base64: {e}"))?;
+    let envelope = rmpv::decode::read_value(&mut raw.as_slice())
+        .map_err(|e| anyhow!("membrane proof is not msgpack: {e}"))?;
+    let data = map_get(&envelope, "data").ok_or_else(|| anyhow!("membrane proof has no data"))?;
+    let mut signed_bytes = Vec::new();
+    rmpv::encode::write_value(&mut signed_bytes, data)?;
+    Ok(ProofEnvelope {
+        signature: bytes_of(map_get(&envelope, "signature"), "signature")?,
+        signer: bytes_of(map_get(&envelope, "signer"), "signer")?,
+        for_agent: bytes_of(map_get(data, "for_agent"), "data.for_agent")?,
+        dna_hash: bytes_of(map_get(data, "dna_hash"), "data.dna_hash")?,
+        signed_bytes,
+    })
+}
+
+/// Checks the proof's signature and binding: signed by `signer`, for `agent_key` and `dna_hash`.
+pub fn verify_proof(
+    proof_b64: &str,
+    signer: &str,
+    agent_key: &str,
+    dna_hash: &str,
+) -> Result<(), AnyError> {
+    let env = decode_proof(proof_b64)?;
+    let signer_key = AgentPubKey::try_from(signer)
+        .map_err(|e| anyhow!("joining_server_signer {signer} is not an agent key: {e:?}"))?;
+    if env.signer != signer_key.get_raw_39() {
+        return Err(anyhow!(
+            "membrane proof is signed by another key than the joining server signer {signer}"
+        ));
+    }
+    let raw32: [u8; 32] = signer_key
+        .get_raw_32()
+        .try_into()
+        .map_err(|_| anyhow!("signer key has no 32-byte core"))?;
+    let verifying = ed25519_dalek::VerifyingKey::from_bytes(&raw32)
+        .map_err(|e| anyhow!("signer key is not ed25519: {e}"))?;
+    let sig_bytes: [u8; 64] = env
+        .signature
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow!("membrane proof signature is not 64 bytes"))?;
+    verifying
+        .verify_strict(
+            &env.signed_bytes,
+            &ed25519_dalek::Signature::from_bytes(&sig_bytes),
+        )
+        .map_err(|_| anyhow!("membrane proof signature does not verify"))?;
+
+    let agent = AgentPubKey::try_from(agent_key)
+        .map_err(|e| anyhow!("agent key {agent_key} is invalid: {e:?}"))?;
+    if env.for_agent != agent.get_raw_39() {
+        return Err(anyhow!(
+            "membrane proof is for another agent than this executor's Unyt key {agent_key}"
+        ));
+    }
+    let dna =
+        DnaHash::try_from(dna_hash).map_err(|e| anyhow!("DNA hash {dna_hash} invalid: {e:?}"))?;
+    if env.dna_hash != dna.get_raw_39() {
+        return Err(anyhow!(
+            "membrane proof is for another DNA than {dna_hash} (the hash the provision's modifiers give)"
+        ));
+    }
+    Ok(())
+}
+
+/// Authenticates a provision (the hosting index's `request-membrane-proof` answer, or a raw
+/// joining-service provision). `dna_hash_for` computes the DNA hash a config gives the
+/// bundled DNA ([`crate::unyt_service::alliance_dna_hash`] in production).
+pub async fn authenticate_provision<F, Fut>(
+    response: &JsonValue,
+    agent_key: &str,
+    trusted: &[String],
+    dna_hash_for: F,
+) -> Result<StoredProvision, AnyError>
+where
+    F: FnOnce(JoiningConfig) -> Fut,
+    Fut: std::future::Future<Output = Result<String, AnyError>>,
+{
+    let config = JoiningConfig::from_response(response)?;
+    if !trusted.iter().any(|t| t == &config.joining_server_signer) {
+        return Err(anyhow!(
+            "the provision names joining_server_signer {}, which this executor does not trust (trusted: {})",
+            config.joining_server_signer,
+            trusted.join(", ")
+        ));
+    }
+    let proof = response
+        .pointer("/roles/alliance/membrane_proof")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("the provision has no roles.alliance.membrane_proof"))?
+        .to_string();
+    let dna_hash = dna_hash_for(config.clone()).await?;
+    verify_proof(&proof, &config.joining_server_signer, agent_key, &dna_hash)?;
+    Ok(StoredProvision {
+        config,
+        membrane_proof: proof,
+        dna_hash,
+        agent_key: agent_key.to_string(),
+    })
+}
+
+/// Writes config and proof as one setting.
+pub fn store_provision(provision: &StoredProvision) -> Result<(), AnyError> {
+    crate::db_backend::db_backend()
+        .set_setting(PROVISION_SETTING, &serde_json::to_string(provision)?)?;
+    Ok(())
+}
+
+/// The stored provision, if a join stored one.
+pub fn stored_provision() -> Option<StoredProvision> {
+    crate::db_backend::db_backend()
+        .get_setting(PROVISION_SETTING)
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).ok())
+}
+
+/// What `runtime.unytJoin` answers.
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UnytJoinResult {
+    pub agent_key: String,
+    pub network_seed: String,
+    pub dna_hash: String,
+    /// True when the installed DNA had another hash and is installed again.
+    pub reinstalling: bool,
+}
+
+/// Authenticates and stores a provision, then installs (or re-installs) the alliance DNA with
+/// it in the background. `runtime.unytStatus` reports the outcome.
+pub async fn join(response: &JsonValue) -> Result<UnytJoinResult, AnyError> {
+    // Shape first: a malformed provision is refused before the conductor is needed.
+    JoiningConfig::from_response(response)?;
+    if response
+        .pointer("/roles/alliance/membrane_proof")
+        .and_then(JsonValue::as_str)
+        .is_none_or(str::is_empty)
+    {
+        return Err(anyhow!(
+            "the provision has no roles.alliance.membrane_proof"
+        ));
+    }
+    let agent_key = crate::unyt_service::get_or_create_agent_key().await?;
+    let provision =
+        authenticate_provision(response, &agent_key, &trusted_signers(), |c| async move {
+            crate::unyt_service::alliance_dna_hash(&c).await
+        })
+        .await?;
+    store_provision(&provision)?;
+    crate::unyt_service::clear_install_error();
+
+    let installed_hash = crate::db_backend::db_backend()
+        .get_setting("unyt_dna_hash")
+        .ok()
+        .flatten();
+    let app_present = crate::unyt_service::app_installed().await;
+    let reinstalling = app_present && installed_hash.as_deref() != Some(&provision.dna_hash);
+    tokio::spawn(async move {
+        let result = if reinstalling {
+            crate::unyt_service::reinstall().await
+        } else {
+            crate::unyt_service::ensure_installed().await
+        };
+        match result {
+            Ok(()) => log::info!("Unyt alliance DNA installed after join"),
+            Err(e) => {
+                log::error!("Unyt install after join failed: {e}");
+                crate::unyt_service::record_install_error(e.to_string());
+            }
+        }
+    });
+    Ok(UnytJoinResult {
+        agent_key,
+        network_seed: provision.config.network_seed,
+        dna_hash: provision.dna_hash,
+        reinstalling,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use serde_json::json;
+
+    fn agent_from_core(core: [u8; 32]) -> AgentPubKey {
+        AgentPubKey::from_raw_32(core.to_vec())
+    }
+
+    fn dna_from_core(core: [u8; 32]) -> DnaHash {
+        DnaHash::from_raw_32(core.to_vec())
+    }
+
+    /// A proof built exactly as joining-service v0.0.6 `LairProofGenerator` builds it.
+    fn make_proof(signing: &SigningKey, for_agent: &AgentPubKey, dna: &DnaHash) -> String {
+        let data = rmpv::Value::Map(vec![
+            (
+                "for_agent".into(),
+                rmpv::Value::Binary(for_agent.get_raw_39().to_vec()),
+            ),
+            (
+                "dna_hash".into(),
+                rmpv::Value::Binary(dna.get_raw_39().to_vec()),
+            ),
+            ("timestamp".into(), "2026-12-04T01:00:00.000Z".into()),
+            ("nonce".into(), "00112233445566778899aabbccddeeff".into()),
+        ]);
+        let mut data_bytes = Vec::new();
+        rmpv::encode::write_value(&mut data_bytes, &data).unwrap();
+        let sig = signing.sign(&data_bytes);
+        let signer = agent_from_core(signing.verifying_key().to_bytes());
+        let env = rmpv::Value::Map(vec![
+            (
+                "signature".into(),
+                rmpv::Value::Binary(sig.to_bytes().to_vec()),
+            ),
+            ("data".into(), data),
+            (
+                "signer".into(),
+                rmpv::Value::Binary(signer.get_raw_39().to_vec()),
+            ),
+        ]);
+        let mut out = Vec::new();
+        rmpv::encode::write_value(&mut out, &env).unwrap();
+        base64::engine::general_purpose::STANDARD.encode(out)
+    }
+
+    struct Fixture {
+        signing: SigningKey,
+        signer: String,
+        agent: AgentPubKey,
+        dna: DnaHash,
+    }
+
+    fn fixture() -> Fixture {
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let signer = agent_from_core(signing.verifying_key().to_bytes()).to_string();
+        Fixture {
+            signing,
+            signer,
+            agent: agent_from_core([9u8; 32]),
+            dna: dna_from_core([5u8; 32]),
+        }
+    }
+
+    fn index_response(f: &Fixture, proof: &str, signer: &str) -> JsonValue {
+        json!({
+            "membrane_proofs": { "alliance": proof },
+            "roles": { "alliance": {
+                "membrane_proof": proof,
+                "dna_modifiers": {
+                    "network_seed": "prod-1-0-0",
+                    "properties": {
+                        "progenitor_pubkey": f.agent.to_string(),
+                        "joining_server_signer": signer,
+                    }
+                }
+            }},
+            "network_config": { "bootstrap_url": "https://bs.test", "relay_url": "https://relay.test", "auth_server_url": "https://auth.test" },
+            "linker_urls": []
+        })
+    }
+
+    async fn auth(
+        f: &Fixture,
+        resp: &JsonValue,
+        trusted: &[String],
+    ) -> Result<StoredProvision, AnyError> {
+        let dna = f.dna.to_string();
+        authenticate_provision(
+            resp,
+            &f.agent.to_string(),
+            trusted,
+            |_c| async move { Ok(dna) },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_valid_provision_authenticates() {
+        let f = fixture();
+        let proof = make_proof(&f.signing, &f.agent, &f.dna);
+        let resp = index_response(&f, &proof, &f.signer);
+        let p = auth(&f, &resp, &[f.signer.clone()]).await.unwrap();
+        assert_eq!(p.membrane_proof, proof);
+        assert_eq!(p.dna_hash, f.dna.to_string());
+        assert_eq!(p.config.network_seed, "prod-1-0-0");
+        assert_eq!(p.config.bootstrap_url, "https://bs.test");
+    }
+
+    #[tokio::test]
+    async fn an_untrusted_signer_is_refused() {
+        let f = fixture();
+        let proof = make_proof(&f.signing, &f.agent, &f.dna);
+        let resp = index_response(&f, &proof, &f.signer);
+        let err = auth(&f, &resp, &[JoiningConfig::mainnet().joining_server_signer])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("does not trust"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_proof_by_another_key_is_refused() {
+        let f = fixture();
+        let other = SigningKey::from_bytes(&[8u8; 32]);
+        let proof = make_proof(&other, &f.agent, &f.dna);
+        let resp = index_response(&f, &proof, &f.signer);
+        let err = auth(&f, &resp, &[f.signer.clone()]).await.unwrap_err();
+        assert!(err.to_string().contains("another key"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_tampered_proof_is_refused() {
+        let f = fixture();
+        let proof = make_proof(&f.signing, &f.agent, &f.dna);
+        // Same signer field, data changed after signing: re-encode with another nonce.
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(&proof)
+            .unwrap();
+        let mut env = rmpv::decode::read_value(&mut raw.as_slice()).unwrap();
+        if let rmpv::Value::Map(ref mut m) = env {
+            for (k, v) in m.iter_mut() {
+                if k.as_str() == Some("data") {
+                    if let rmpv::Value::Map(ref mut d) = v {
+                        for (dk, dv) in d.iter_mut() {
+                            if dk.as_str() == Some("nonce") {
+                                *dv = "ffff".into();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        rmpv::encode::write_value(&mut out, &env).unwrap();
+        let tampered = base64::engine::general_purpose::STANDARD.encode(out);
+        let resp = index_response(&f, &tampered, &f.signer);
+        let err = auth(&f, &resp, &[f.signer.clone()]).await.unwrap_err();
+        assert!(err.to_string().contains("does not verify"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_proof_for_another_agent_is_refused() {
+        let f = fixture();
+        let proof = make_proof(&f.signing, &agent_from_core([1u8; 32]), &f.dna);
+        let resp = index_response(&f, &proof, &f.signer);
+        let err = auth(&f, &resp, &[f.signer.clone()]).await.unwrap_err();
+        assert!(err.to_string().contains("another agent"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_proof_for_another_dna_is_refused() {
+        let f = fixture();
+        let proof = make_proof(&f.signing, &f.agent, &dna_from_core([6u8; 32]));
+        let resp = index_response(&f, &proof, &f.signer);
+        let err = auth(&f, &resp, &[f.signer.clone()]).await.unwrap_err();
+        assert!(err.to_string().contains("another DNA"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn the_old_index_shape_without_roles_is_refused() {
+        let f = fixture();
+        let proof = make_proof(&f.signing, &f.agent, &f.dna);
+        let resp = json!({ "membrane_proofs": { f.dna.to_string(): proof } });
+        assert!(auth(&f, &resp, &[f.signer.clone()]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn config_and_proof_are_stored_as_one_value() {
+        use crate::db::Ad4mDb;
+        if Ad4mDb::global_instance().lock().unwrap().is_none() {
+            Ad4mDb::init_global_instance(":memory:").unwrap();
+        }
+        let f = fixture();
+        let proof = make_proof(&f.signing, &f.agent, &f.dna);
+        let p = auth(
+            &f,
+            &index_response(&f, &proof, &f.signer),
+            &[f.signer.clone()],
+        )
+        .await
+        .unwrap();
+        store_provision(&p).unwrap();
+        assert_eq!(stored_provision(), Some(p.clone()));
+        // The install reads both halves from the same stored value.
+        assert_eq!(crate::unyt_service::joining_config(), p.config);
+        assert_eq!(crate::unyt_service::get_membrane_proof(), Some(proof));
+    }
+
+    /// The bundled v1.0.1 alliance DNA with MainNet's modifiers has the DNA hash the live
+    /// joining service publishes in `GET https://1-0-0-joining.unyt.co/v1/info`.
+    #[tokio::test]
+    async fn mainnet_modifiers_give_the_published_dna_hash() {
+        let hash = crate::unyt_service::alliance_dna_hash(&JoiningConfig::mainnet())
+            .await
+            .unwrap();
+        assert_eq!(
+            hash,
+            "uhC0kOBWuVS8XSQI7R2XR8ejKufABXyMGyTETbfEzrC6GPd_2hlSf"
+        );
+    }
+}

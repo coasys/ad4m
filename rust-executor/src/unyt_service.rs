@@ -31,7 +31,8 @@ const UNYT_ZOME: &str = "transactor";
 const ALLIANCE_DNA_VERSION: &str = env!("ALLIANCE_DNA_VERSION");
 
 /// Embedded alliance DNA bytes (downloaded by build.rs).
-const ALLIANCE_DNA_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/alliance.dna"));
+pub(crate) const ALLIANCE_DNA_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/alliance.dna"));
 
 // ---------------------------------------------------------------------------
 // Global state: the DNA hash of the installed alliance cell, used for signal routing
@@ -55,6 +56,46 @@ lazy_static! {
 /// Why the last install of the alliance DNA failed, if it did.
 pub fn install_error() -> Option<String> {
     INSTALL_ERROR.lock().unwrap().clone()
+}
+
+/// Clears the last install error (a new provision makes it stale).
+pub fn clear_install_error() {
+    set_install_error(None);
+}
+
+/// Records an install error from a background install.
+pub fn record_install_error(error: String) {
+    set_install_error(Some(error));
+}
+
+/// Whether the conductor has the Unyt app installed.
+pub async fn app_installed() -> bool {
+    match maybe_get_holochain_service().await {
+        Some(hc) => matches!(hc.get_app_info(UNYT_APP_ID.to_string()).await, Ok(Some(_))),
+        None => false,
+    }
+}
+
+/// The DNA hash `config`'s modifiers give the bundled alliance DNA: what the conductor
+/// computes when it installs with [`JoiningConfig::happ_yaml`].
+pub async fn alliance_dna_hash(config: &JoiningConfig) -> Result<String, AnyError> {
+    use holochain_types::prelude::{DnaBundle, DnaModifiersOpt, YamlProperties};
+    let bundle = DnaBundle::unpack(ALLIANCE_DNA_BYTES)?;
+    // Written in the manifest's key order: the properties' bytes, and so the hash, keep it.
+    let props_json = format!(
+        "{{\"progenitor_pubkey\":{},\"joining_server_signer\":{}}}",
+        serde_json::to_string(&config.progenitor_pubkey)?,
+        serde_json::to_string(&config.joining_server_signer)?,
+    );
+    let props: YamlProperties = serde_json::from_str(&props_json)?;
+    let modifiers = DnaModifiersOpt {
+        network_seed: Some(config.network_seed.clone()),
+        properties: Some(props),
+    }
+    .serialized()
+    .map_err(|e| anyhow::anyhow!("DNA properties do not serialize: {e:?}"))?;
+    let (dna_file, _original_hash) = bundle.into_dna_file(modifiers).await?;
+    Ok(dna_file.dna_hash().to_string())
 }
 
 fn set_install_error(error: Option<String>) {
@@ -237,8 +278,7 @@ pub async fn install_alliance_dna(data_path: &Path) -> Result<(), AnyError> {
                 Ok(_) => {
                     info!("Successfully re-enabled Unyt alliance DNA");
                     // Backfill agent key for setup_bootstrap_auth
-                    let agent_key = base64::engine::general_purpose::STANDARD
-                        .encode(app_info.agent_pub_key.get_raw_39());
+                    let agent_key = app_info.agent_pub_key.to_string();
                     let _ =
                         crate::db_backend::db_backend().set_setting("unyt_agent_key", &agent_key);
                     capture_dna_hash().await;
@@ -259,8 +299,7 @@ pub async fn install_alliance_dna(data_path: &Path) -> Result<(), AnyError> {
                 ALLIANCE_DNA_VERSION
             );
             // Backfill agent key for setup_bootstrap_auth
-            let agent_key = base64::engine::general_purpose::STANDARD
-                .encode(app_info.agent_pub_key.get_raw_39());
+            let agent_key = app_info.agent_pub_key.to_string();
             let _ = crate::db_backend::db_backend().set_setting("unyt_agent_key", &agent_key);
             capture_dna_hash().await;
             return Ok(());
@@ -272,8 +311,7 @@ pub async fn install_alliance_dna(data_path: &Path) -> Result<(), AnyError> {
             ALLIANCE_DNA_VERSION
         );
         // Backfill agent key for setup_bootstrap_auth
-        let agent_key =
-            base64::engine::general_purpose::STANDARD.encode(app_info.agent_pub_key.get_raw_39());
+        let agent_key = app_info.agent_pub_key.to_string();
         let _ = crate::db_backend::db_backend().set_setting("unyt_agent_key", &agent_key);
         capture_dna_hash().await;
         return Ok(());
@@ -527,6 +565,9 @@ pub fn set_membrane_proof(proof_base64: &str) -> Result<(), AnyError> {
 
 /// Retrieve the stored membrane proof, if any.
 pub fn get_membrane_proof() -> Option<String> {
+    if let Some(provision) = crate::unyt_join::stored_provision() {
+        return Some(provision.membrane_proof);
+    }
     crate::db_backend::db_backend()
         .get_setting("unyt_membrane_proof")
         .unwrap_or(None)
@@ -682,6 +723,9 @@ roles:
 
 /// The stored joining config, or MainNet when none is stored.
 pub fn joining_config() -> JoiningConfig {
+    if let Some(provision) = crate::unyt_join::stored_provision() {
+        return provision.config;
+    }
     crate::db_backend::db_backend()
         .get_setting("unyt_joining_config")
         .ok()
@@ -1116,11 +1160,21 @@ pub fn hf_unit_index(units: &JsonValue) -> Option<String> {
     })
 }
 
+/// The settings key of the cached HF unit index for the network with `dna_hash`.
+pub fn hf_unit_index_key(dna_hash: &str) -> String {
+    format!("unyt_hf_unit_index:{dna_hash}")
+}
+
 /// The HoloFuel unit index of this network: asked of the DNA once
 /// (`get_global_units_details`), then kept with the joining config it belongs to.
 async fn resolve_hf_unit_index() -> Result<String, AnyError> {
-    let seed = joining_config().network_seed;
-    let key = format!("unyt_hf_unit_index:{seed}");
+    // Keyed by the DNA hash: the network a unit index belongs to (seed and properties).
+    let dna_hash = crate::db_backend::db_backend()
+        .get_setting("unyt_dna_hash")
+        .ok()
+        .flatten()
+        .ok_or_else(|| anyhow::anyhow!("the Unyt DNA hash is not known yet"))?;
+    let key = hf_unit_index_key(&dna_hash);
     if let Some(index) = crate::db_backend::db_backend()
         .get_setting(&key)
         .ok()

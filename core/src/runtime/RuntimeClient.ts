@@ -1,7 +1,7 @@
 import {ApiClient, CallOptions } from '../apiClient'
 import { Perspective, PerspectiveExpression } from "../perspectives/Perspective"
 import { RuntimeInfo, SentMessage, NotificationInput, NotificationUpdate, Notification, ImportResult, UserStatistics } from "./RuntimeTypes"
-import type { HostRate, LogFilter, LogTail, RuntimeConfig, RuntimeImportPerspectiveResult, SetConfigResult, UnytVersionInfo } from "../generated/api"
+import type { HostRate, LogFilter, LogTail, RuntimeConfig, RuntimeImportPerspectiveResult, SetConfigResult, UnytJoinResult, UnytStatus, UnytVersionInfo } from "../generated/api"
 import { LanguageMeta } from "../language/LanguageMeta"
 import type { SfuStatus } from "../generated/api/SfuStatus"
 import type { Live } from "../mirror/Mirror"
@@ -281,6 +281,18 @@ export class RuntimeClient {
      *  background. Poll {@link unytVersionInfo} for the outcome. */
     async setUnytMembraneProof(proof: string): Promise<boolean> {
         return this.#apiClient.call('runtime.setUnytMembraneProof', { proof })
+    }
+
+    /** Hands the hosting index's `request-membrane-proof` answer to the executor. It checks the
+     *  proof (trusted signer, signature, our agent key, the DNA hash), stores config and proof as
+     *  one value and installs the Unyt DNA in the background. Poll {@link unytStatus}. */
+    async unytJoin(provision: Record<string, unknown>): Promise<UnytJoinResult> {
+        return this.#apiClient.call('runtime.unytJoin', { provision })
+    }
+
+    /** Network seed, DNA hash, peers and own ledger of the Unyt alliance cell. */
+    async unytStatus(): Promise<UnytStatus> {
+        return this.#apiClient.call('runtime.unytStatus', {})
     }
 
     async unytReinstallDna(): Promise<{ success: boolean; message: string }> {

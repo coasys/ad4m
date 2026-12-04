@@ -208,7 +208,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-248 methods: Cap 85, CapAnyPointer 1, Executor 43, Open 9, Operator 38, Owns 64, UserLoginOrOperator 1, UserOrOperator 7. Local only (the operator on this machine): 13.
+250 methods: Cap 85, CapAnyPointer 1, Executor 43, Open 9, Operator 40, Owns 64, UserLoginOrOperator 1, UserOrOperator 7. Local only (the operator on this machine): 13.
 
 | Method | Guard |
 |---|---|
@@ -415,8 +415,10 @@ the guard checked:
 | `runtime.tlsDomain` | `Open` |
 | `runtime.unytAgentKey` | `Operator` |
 | `runtime.unytHotAgentPubkey` | `Operator` |
+| `runtime.unytJoin` | `Operator` |
 | `runtime.unytReinstallDna` | `Operator` |
 | `runtime.unytSendHot` | `Operator` |
+| `runtime.unytStatus` | `Operator` |
 | `runtime.unytVersionInfo` | `Cap(runtime.hosting:READ)` |
 | `runtime.unytWalletBalance` | `Operator` |
 | `runtime.unytWalletHistory` | `Operator` |

@@ -24,6 +24,7 @@ mod prolog_service;
 pub mod runtime_service;
 pub mod secret;
 pub mod sfu;
+pub mod unyt_join;
 pub mod unyt_service;
 pub mod user_management;
 pub mod utils;

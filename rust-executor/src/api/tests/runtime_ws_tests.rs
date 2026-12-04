@@ -128,23 +128,55 @@ async fn operator_only_methods_refuse_an_app_holding_every_capability_and_users(
     }
 }
 
-// The unyt stubs have no implementation: the operator, the only caller the guard admits,
-// gets the 501.
+// The Unyt wallet methods need the conductor: without one the operator gets 409 at once,
+// not a 501 and not a hang.
 #[tokio::test]
-async fn unyt_stubs_answer_the_operator_not_implemented() {
+async fn unyt_wallet_methods_answer_409_without_a_conductor() {
+    let running = crate::holochain_service::interface::take_holochain_service().await;
     for (method, params) in [
         ("runtime.unytAgentKey", json!({})),
-        (
-            "runtime.unytSendHot",
-            json!({ "recipient": "r", "amount": "1" }),
-        ),
         ("runtime.unytWalletBalance", json!({})),
         ("runtime.unytWalletHistory", json!({})),
         ("runtime.unytHotAgentPubkey", json!({})),
-        ("runtime.unytReinstallDna", json!({})),
     ] {
-        assert_eq!(error_code(method, params, true).await, 501, "{method}");
+        assert_eq!(error_code(method, params, true).await, 409, "{method}");
     }
+    if let Some(service) = running {
+        crate::holochain_service::interface::set_holochain_service(service).await;
+    }
+}
+
+// A provision without the alliance role or its proof is refused before anything is stored.
+#[tokio::test]
+async fn unyt_join_refuses_a_malformed_provision() {
+    for provision in [
+        json!({}),
+        json!({ "membrane_proofs": { "uhC0k": "cHJvb2Y=" } }),
+        json!({ "roles": { "alliance": { "dna_modifiers": {
+            "network_seed": "prod-1-0-0",
+            "properties": { "progenitor_pubkey": "uhCAkA", "joining_server_signer": "uhCAkB" }
+        } } } }),
+    ] {
+        assert_eq!(
+            error_code("runtime.unytJoin", json!({ "provision": provision }), true).await,
+            400
+        );
+    }
+    assert_eq!(error_code("runtime.unytJoin", json!({}), true).await, 400);
+}
+
+// A recipient that is no agent key is refused before a proposal is made.
+#[tokio::test]
+async fn unyt_send_hot_refuses_a_bad_recipient() {
+    assert_eq!(
+        error_code(
+            "runtime.unytSendHot",
+            json!({ "recipient": "r", "amount": "1" }),
+            true
+        )
+        .await,
+        400
+    );
 }
 
 // Free hosting is a billing decision for the whole executor: an app approved for "quit" may not

@@ -775,12 +775,155 @@ async fn unyt_version_info(_params: Value, _ctx: Arc<RequestContext>) -> Result<
     })?)
 }
 
-// ── Stubs for unyt endpoints ──
+// ── Unyt wallet and join ──
 
-async fn stub_not_impl(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    Err(WsRpcError::not_implemented(
-        "Not yet implemented on the server",
-    ))
+fn unyt_err(e: impl std::fmt::Display) -> WsRpcError {
+    let msg = e.to_string();
+    if msg.contains("Holochain is not running") || msg.contains("Holochain service not available") {
+        WsRpcError::conflict(msg)
+    } else {
+        WsRpcError::internal(msg)
+    }
+}
+
+/// The executor's Unyt agent key (created in lair on first call). The hosting index asks the
+/// joining service for a membrane proof for this key.
+async fn unyt_agent_key(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let key = crate::unyt_service::get_or_create_agent_key()
+        .await
+        .map_err(unyt_err)?;
+    Ok(Value::String(key))
+}
+
+/// Takes the hosting index's provision (`request-membrane-proof` answer), authenticates it,
+/// stores config and proof as one value, and installs or re-installs the alliance DNA with it.
+async fn unyt_join(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let body: UnytJoinParams = serde_json::from_value(params)
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    let result = crate::unyt_join::join(&body.provision).await.map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("Holochain") {
+            WsRpcError::conflict(msg)
+        } else {
+            WsRpcError::bad_request(format!("provision refused: {msg}"))
+        }
+    })?;
+    Ok(serde_json::to_value(result)?)
+}
+
+/// Network seed, DNA hash, peers and own ledger of the Unyt alliance cell.
+async fn unyt_status(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let settings = crate::db_backend::db_backend();
+    let setting = |k: &str| settings.get_setting(k).ok().flatten();
+    let provision = crate::unyt_join::stored_provision();
+    let config = crate::unyt_service::joining_config();
+    let dna_hash = setting("unyt_dna_hash");
+    let (installed, bundled) = crate::unyt_service::version_info();
+
+    let mut peers: Option<u32> = None;
+    if let (Some(hash), Some(hc)) = (
+        dna_hash.as_deref(),
+        crate::holochain_service::interface::maybe_get_holochain_service().await,
+    ) {
+        if let Ok(dna) = holochain::prelude::DnaHash::try_from(hash) {
+            let core = dna.get_raw_32();
+            let b64url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(core);
+            let b64 = base64::engine::general_purpose::STANDARD.encode(core);
+            if let Ok(infos) = hc.agent_infos().await {
+                let me = setting("unyt_agent_key");
+                let me_core = me
+                    .as_deref()
+                    .and_then(|k| holochain::prelude::AgentPubKey::try_from(k).ok())
+                    .map(|k| {
+                        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(k.get_raw_32())
+                    });
+                let count = infos
+                    .iter()
+                    .filter(|i| i.contains(&b64url) || i.contains(&b64))
+                    .filter(|i| me_core.as_ref().is_none_or(|m| !i.contains(m.as_str())))
+                    .count();
+                peers = Some(count as u32);
+            }
+        }
+    }
+    let (ledger, ledger_error) = if dna_hash.is_some() {
+        match crate::unyt_service::get_ledger().await {
+            Ok(l) => (Some(l), None),
+            Err(e) => (None, Some(e.to_string())),
+        }
+    } else {
+        (None, None)
+    };
+    Ok(serde_json::to_value(UnytStatus {
+        installed,
+        bundled,
+        install_error: crate::unyt_service::install_error(),
+        agent_key: setting("unyt_agent_key"),
+        network_seed: config.network_seed,
+        expected_dna_hash: provision.as_ref().map(|p| p.dna_hash.clone()),
+        dna_hash,
+        joined: provision.is_some(),
+        bootstrap_url: config.bootstrap_url,
+        peers,
+        ledger,
+        ledger_error,
+    })?)
+}
+
+async fn unyt_wallet_balance(
+    _params: Value,
+    _ctx: Arc<RequestContext>,
+) -> Result<Value, WsRpcError> {
+    crate::unyt_service::get_ledger().await.map_err(unyt_err)
+}
+
+async fn unyt_wallet_history(
+    params: Value,
+    _ctx: Arc<RequestContext>,
+) -> Result<Value, WsRpcError> {
+    let body: RuntimeUnytWalletHistoryParams = serde_json::from_value(params)
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    crate::unyt_service::get_history(
+        body.page.map(u64::from),
+        body.per_page.map(u64::from).unwrap_or(50),
+    )
+    .await
+    .map_err(unyt_err)
+}
+
+async fn unyt_hot_agent_pubkey(
+    _params: Value,
+    _ctx: Arc<RequestContext>,
+) -> Result<Value, WsRpcError> {
+    let key = crate::unyt_service::whoami().await.map_err(unyt_err)?;
+    Ok(Value::String(key))
+}
+
+async fn unyt_send_hot(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let body: RuntimeUnytSendHotParams = serde_json::from_value(params)
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    if body.recipient.is_empty() || body.amount.is_empty() {
+        return Err(WsRpcError::bad_request(
+            "'recipient' and 'amount' must not be empty",
+        ));
+    }
+    if holochain::prelude::AgentPubKey::try_from(body.recipient.as_str()).is_err() {
+        return Err(WsRpcError::bad_request(
+            "'recipient' is not a Holochain agent key (uhCAk…)",
+        ));
+    }
+    let hash = crate::unyt_service::send_hot(&body.recipient, &body.amount, None)
+        .await
+        .map_err(unyt_err)?;
+    Ok(Value::String(hash))
+}
+
+async fn unyt_reinstall_dna(
+    _params: Value,
+    _ctx: Arc<RequestContext>,
+) -> Result<Value, WsRpcError> {
+    crate::unyt_service::reinstall().await.map_err(unyt_err)?;
+    Ok(Value::Bool(true))
 }
 
 pub fn register_ws_handlers(map: &mut HandlerMap) {
@@ -956,28 +1099,71 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<NoParams, UnytVersionInfo>("runtime.unytVersionInfo", unyt_version_info)
         .read()
         .guard(Guard::Cap(RUNTIME_HOSTING_READ_CAPABILITY.clone()));
-    // Always error: the remaining unyt endpoints have no implementation yet. The operator
-    // gets the 501, every other caller the guard's 403.
-    // Operator until implemented: set the real guard with the handler.
-    map.method::<NoParams, ()>("runtime.unytAgentKey", stub_not_impl)
+    map.method::<NoParams, String>("runtime.unytAgentKey", unyt_agent_key)
+        .guard(Guard::Operator);
+    map.method::<UnytJoinParams, crate::unyt_join::UnytJoinResult>("runtime.unytJoin", unyt_join)
+        .long()
+        .guard(Guard::Operator);
+    map.method::<NoParams, UnytStatus>("runtime.unytStatus", unyt_status)
         .read()
+        .long()
         .guard(Guard::Operator);
-    map.method::<RuntimeUnytSendHotParams, ()>("runtime.unytSendHot", stub_not_impl)
+    map.method::<RuntimeUnytSendHotParams, String>("runtime.unytSendHot", unyt_send_hot)
+        .long()
         .guard(Guard::Operator);
-    map.method::<NoParams, ()>("runtime.unytWalletBalance", stub_not_impl)
+    map.method::<NoParams, Value>("runtime.unytWalletBalance", unyt_wallet_balance)
         .read()
+        .long()
         .guard(Guard::Operator);
-    map.method::<RuntimeUnytWalletHistoryParams, ()>("runtime.unytWalletHistory", stub_not_impl)
+    map.method::<RuntimeUnytWalletHistoryParams, Value>(
+        "runtime.unytWalletHistory",
+        unyt_wallet_history,
+    )
+    .read()
+    .long()
+    .guard(Guard::Operator);
+    map.method::<NoParams, String>("runtime.unytHotAgentPubkey", unyt_hot_agent_pubkey)
         .read()
+        .long()
         .guard(Guard::Operator);
-    map.method::<NoParams, ()>("runtime.unytHotAgentPubkey", stub_not_impl)
-        .read()
-        .guard(Guard::Operator);
-    map.method::<NoParams, ()>("runtime.unytReinstallDna", stub_not_impl)
+    map.method::<NoParams, bool>("runtime.unytReinstallDna", unyt_reinstall_dna)
+        .long()
         .guard(Guard::Operator);
 }
 
 // ── Contracts ──
+
+/// `runtime.unytJoin` params: the hosting index's `request-membrane-proof` answer as it came.
+#[derive(Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UnytJoinParams {
+    #[ts(type = "Record<string, unknown>")]
+    pub provision: Value,
+}
+
+/// `runtime.unytStatus` result.
+#[derive(Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UnytStatus {
+    pub installed: Option<String>,
+    pub bundled: String,
+    pub install_error: Option<String>,
+    pub agent_key: Option<String>,
+    pub network_seed: String,
+    /// DNA hash of the installed alliance cell.
+    pub dna_hash: Option<String>,
+    /// DNA hash the stored provision's proof is for; equals `dna_hash` once installed.
+    pub expected_dna_hash: Option<String>,
+    /// A provision from the hosting index is stored.
+    pub joined: bool,
+    pub bootstrap_url: String,
+    /// Other agents of the alliance DNA this node knows of.
+    pub peers: Option<u32>,
+    #[ts(type = "unknown")]
+    pub ledger: Option<Value>,
+    pub ledger_error: Option<String>,
+}
 
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
