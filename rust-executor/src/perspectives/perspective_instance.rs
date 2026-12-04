@@ -4083,9 +4083,7 @@ impl PerspectiveInstance {
                 total_count: query_input.count.unwrap_or(false).then_some(0),
                 next_cursor: None,
             })
-            .map_err(|e| {
-                anyhow::anyhow!("Failed to serialize model query result: {}", e)
-            });
+            .map_err(|e| anyhow::anyhow!("Failed to serialize model query result: {}", e));
         }
         for class_name in classes.names() {
             // A built-in abstract class is not stored (#1446).
