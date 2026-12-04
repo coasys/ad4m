@@ -5,16 +5,19 @@
 //! (`check_signed*`): the signature is verified for real, by `ad4m-identity-core` over the
 //! bytes the proof names (`agent::signatures::signature_holds`), and judged by the native
 //! [`verdict::judge`]. The tab holds no key map, so every signer's log is unknown
-//! ([`verdict::SignerLog::Unknown`]): a valid signature without an anchor is `valid` (as for a
-//! device-only key on native), a bad one `invalid`, and one with an anchor `cantCheck`.
+//! ([`verdict::SignerLog::Unknown`]): a bad signature is `invalid`, and one with an anchor
+//! `cantCheck`. A good unanchored signature is `valid` only for a link this executor signs in
+//! the write call ([`check_signed_own`], one of its own agents). From any other signer it is
+//! `cantCheck`, as native import judges a signer whose log it does not hold: nothing here can
+//! tell whether a log revokes that key.
 //! Stubbed: `service()` is always the native "not started" answer, so an agent speaks for
 //! no `did:scid` and its links carry no anchor ([`anchor_for`]); no log is fetched
 //! ([`prepare_link_signers`], [`read_logs_of`]); `rekey::finish_moves_at_start` and
 //! [`resume_pending_unlinks`] have nothing to do.
 //!
-//! Limit (a merge condition for the language work): revocation is not enforced here. A
-//! revoked device key still signs links that count, as long as it leaves out the anchor.
-//! Harmless while only local links exist; see `web/stubs/AGENTS.md`.
+//! Limit (a merge condition for the language work): revocation is not enforced here. A link
+//! from another signer never counts (`cantCheck`), and a link this executor signs counts
+//! without a revocation check. See `web/stubs/AGENTS.md`.
 
 #[path = "../../identity/types.rs"]
 pub mod types;
@@ -118,10 +121,13 @@ pub mod custody {
 /// The one judgement behind the `check_signed*` calls: the signature for real, the signer's log
 /// unknown. Whatever the caller knows of the order or the receipt cannot change a verdict
 /// without a log, so it is passed on for the record only.
+/// `own`: whether a good unanchored signature from `expr.author` counts. Without a log, only
+/// a link this executor signs in the write call does; any other is `cantCheck`.
 fn check<T: serde::Serialize>(
     expr: &Expression<T>,
     entered_after_revoke: Option<bool>,
     received_at: Option<u64>,
+    own: bool,
 ) -> resolver::CheckedLink {
     let signer = expr.author.strip_prefix("did:key:").unwrap_or_default();
     let verdict = verdict::judge(&verdict::LinkFacts {
@@ -137,6 +143,10 @@ fn check<T: serde::Serialize>(
             .map(|d| d.as_secs())
             .unwrap_or(0),
     });
+    let verdict = match verdict {
+        verdict::LinkVerdict::Valid if !own => verdict::LinkVerdict::CantCheck,
+        verdict => verdict,
+    };
     resolver::CheckedLink {
         verdict,
         person: None,
@@ -145,7 +155,7 @@ fn check<T: serde::Serialize>(
 
 /// The verdict of a signed expression (native: from the key map, with no I/O).
 pub fn check_signed<T: serde::Serialize>(expr: &Expression<T>) -> resolver::CheckedLink {
-    check(expr, None, None)
+    check(expr, None, None, false)
 }
 
 /// [`check_signed`] with what the caller knows of the order.
@@ -154,7 +164,7 @@ pub fn check_signed_entered<T: serde::Serialize>(
     entered_after_revoke: Option<bool>,
     received_at: Option<u64>,
 ) -> resolver::CheckedLink {
-    check(expr, entered_after_revoke, received_at)
+    check(expr, entered_after_revoke, received_at, false)
 }
 
 /// [`check_signed`] for the bulk import.
@@ -162,16 +172,37 @@ pub fn check_signed_import<T: serde::Serialize>(
     expr: &Expression<T>,
     received_at: Option<u64>,
 ) -> resolver::CheckedLink {
-    check(expr, None, received_at)
+    check(expr, None, received_at, false)
 }
 
-/// [`check_signed`] for a link this executor signs during the call that writes it.
+/// [`check_signed`] for a link this executor signs during the call that writes it. A good
+/// unanchored signature counts only when one of this executor's agents is the author.
 pub fn check_signed_own<T: serde::Serialize>(
     expr: &Expression<T>,
     entered_after_revoke: Option<bool>,
     received_at: Option<u64>,
 ) -> resolver::CheckedLink {
-    check(expr, entered_after_revoke, received_at)
+    check(
+        expr,
+        entered_after_revoke,
+        received_at,
+        is_local_agent(&expr.author),
+    )
+}
+
+/// Whether `did` is one of this executor's agents: the main agent, or a managed user's (native
+/// `identity::is_local_agent`). `false` before the agent service or the database opens.
+pub(crate) fn is_local_agent(did: &str) -> bool {
+    let main = crate::agent::AgentService::global_instance()
+        .lock()
+        .ok()
+        .and_then(|agent| agent.as_ref().and_then(|agent| agent.did.clone()));
+    main.as_deref() == Some(did)
+        || crate::db_backend::db_backend()
+            .get_username_by_did(did)
+            .ok()
+            .flatten()
+            .is_some()
 }
 
 /// No log to read back: there is no key map.
@@ -209,9 +240,23 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
-    fn a_good_signature_is_valid_and_a_bad_one_invalid() {
+    fn a_good_signature_from_another_signer_cant_be_checked_and_a_bad_one_is_invalid() {
+        // No log in the tab: a link that is not this executor's own never counts.
         let signed = TestSigner::generate().sign(link());
-        assert_eq!(check_signed(&signed).verdict, LinkVerdict::Valid);
+        assert_eq!(check_signed(&signed).verdict, LinkVerdict::CantCheck);
+        assert_eq!(
+            check_signed_entered(&signed, None, None).verdict,
+            LinkVerdict::CantCheck
+        );
+        assert_eq!(
+            check_signed_import(&signed, Some(1)).verdict,
+            LinkVerdict::CantCheck
+        );
+        // Not one of this executor's agents, so the own path does not count it either.
+        assert_eq!(
+            check_signed_own(&signed, None, None).verdict,
+            LinkVerdict::CantCheck
+        );
 
         let mut forged = TestSigner::generate().sign(link());
         forged.author = TestSigner::generate().did;
