@@ -175,6 +175,32 @@ async fn wait_ready(record: &Arc<InstallRecord>) -> Result<(), String> {
     }
 }
 
+/// The address's install record, when an install ever ran or runs for it
+/// (`Running`, `Loaded` or `Failed`). `None` for a language that reached
+/// the registry without install-by-address — the test fixture's local
+/// load, or an address nobody asked for.
+fn install_record(address: &str) -> Option<Arc<InstallRecord>> {
+    INSTALLS.with(|installs| installs.borrow().get(address).cloned())
+}
+
+/// Whether an install is mid-run for `address`. The loader registers the
+/// bundle before `init` runs — an init-time emit must route — so the
+/// record is the clock that says "loaded": an address that answers
+/// `is_registered` while its record is `Running` is a language whose init
+/// is still pending. `is_language_loaded`, `language_by_address` and
+/// `language.get` read this to match native, where the runtime only
+/// enters the controller's map once init has completed.
+pub fn install_running(address: &str) -> bool {
+    install_record(address)
+        .map(|record| {
+            matches!(
+                &*record.state.lock().unwrap(),
+                InstallState::Running { .. }
+            )
+        })
+        .unwrap_or(false)
+}
+
 // ── Entry points ──
 
 /// `LanguageController::install_language`: dedup on the record and wait out
@@ -191,7 +217,13 @@ pub async fn install_language(address: &str) -> Result<(), String> {
 /// verified, or the empty meta of a bundle that reached the registry
 /// without one (the language language, a direct local load).
 pub async fn language_by_address(address: &str) -> Result<LanguageMeta, String> {
-    let record = if super::is_registered(address) {
+    // A language that registered without an install record (a local load)
+    // answers at once. Anything an install record tracks waits out the
+    // record — the loader registers before `init` runs, so "registered"
+    // alone cannot answer "loaded" while the install is still pending
+    // (native's concurrent `language.get` waits on the install lock the
+    // same way).
+    let record = if super::is_registered(address) && install_record(address).is_none() {
         None
     } else {
         Some(ensure_install(address, Pipeline::Trusted))

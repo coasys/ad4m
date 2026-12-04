@@ -85,9 +85,15 @@ impl LanguageController {
         }
     }
 
-    /// Whether `language_address` is a language the host registered.
+    /// Whether `language_address` is a language the host serves calls on:
+    /// registered and not mid-install. The loader registers a bundle
+    /// before `init` runs — an init-time emit must route — so an address
+    /// whose install record is still `Running` answers `is_registered`
+    /// while its init is pending; native's answer (the runtime enters
+    /// `runtimes` only once init completed) is `false` for it.
     pub async fn is_language_loaded(&self, language_address: &str) -> bool {
         crate::language_host::is_registered(language_address)
+            && !crate::language_host::install::install_running(language_address)
     }
 
     /// `language_by_ref` on native: installs the address under the
@@ -112,10 +118,14 @@ impl LanguageController {
             .map_err(|e| anyhow::anyhow!(e))
     }
 
-    /// `Some` for a registered language, `None` when the host serves none
-    /// under the address (native's answer for a language not loaded).
+    /// `Some` for a loaded language — registered and not mid-install, as
+    /// `is_language_loaded` answers it — `None` while its install still
+    /// runs or when the host serves none under the address (native's
+    /// answer for a language not loaded).
     pub async fn language_by_address(address: Address) -> Result<Option<Language>, AnyError> {
-        if crate::language_host::is_registered(&address) {
+        if crate::language_host::is_registered(&address)
+            && !crate::language_host::install::install_running(&address)
+        {
             return Ok(Some(Language::new(address)));
         }
         if crate::language_host::host_registered() {

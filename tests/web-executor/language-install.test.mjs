@@ -38,7 +38,7 @@
 //     not the load — the DROPPABLE/Nico rule.
 
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, existsSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
@@ -205,10 +205,29 @@ const DEDUPE_SOURCE = [
   'export async function teardown() {}',
 ].join('\n');
 
+// The init-gate bundle: `init` marks `init-started` inside its own
+// storagePath, then waits on a `gate-open` file there — a language whose
+// pending-init window the test can observe from the outside. Its storage
+// file calls resolve inside the seed-named `storagePath` (the scoped File
+// I/O grant), and a relative name is inside it.
+const GATE_SOURCE = [
+  'import { readStorageFile, writeStorageFile } from "ad4m:host"',
+  'export const name = "init-gate"',
+  'export async function init() {',
+  '  writeStorageFile("init-started", "1");',
+  '  for (;;) {',
+  '    try { if (readStorageFile("gate-open") === "open") return; } catch (_) {}',
+  '    await new Promise((resolve) => setTimeout(resolve, 25));',
+  '  }',
+  '}',
+  'export async function teardown() {}',
+].join('\n');
+
 let Ad4mClient, Perspective, spawnLinkServer, buildServerLinkBundle, startWebExecutor;
 let store, neighbourhoodStoreDir, linkServer, publisher, stranger;
 let a, b, ad4mA, ad4mB, perspA, perspB;
 let addresses, sources, linkAddress, linkSource;
+let initGateDir;
 const rmDirs = [];
 
 const room = { languageRoom: 'install-test-room' };
@@ -266,6 +285,16 @@ async function setUp() {
   ));
   addresses.dedupe = dedupeAddress;
 
+  // The init-gate language: installs on demand, and its init holds the
+  // load open until the test writes `gate-open` into its storage dir.
+  initGateDir = mkdtempSync(path.join(tmpdir(), 'ad4m-init-gate-'));
+  rmDirs.push(initGateDir);
+  addresses.initGate = languageHash(GATE_SOURCE);
+  store.putBundle(addresses.initGate, GATE_SOURCE);
+  store.putMeta(addresses.initGate, await publisher.sign(
+    languageMetaData(addresses.initGate, publisher.did, 'init-gate'),
+  ));
+
   // The shared neighbourhood store: publish writes `neighbourhood-<addr>.json`
   // here, the joiner reads it from here (File I/O storage mode).
   neighbourhoodStoreDir = mkdtempSync(path.join(tmpdir(), 'ad4m-nh-store-'));
@@ -285,6 +314,7 @@ async function setUp() {
     languageSettings: {
       [addresses.languageLanguage]: { storagePath: store.dir },
       [addresses.neighbourhoodLanguage]: { storagePath: neighbourhoodStoreDir },
+      [addresses.initGate]: { storagePath: initGateDir },
     },
   };
 
@@ -497,6 +527,35 @@ const cases = [
     );
     if (!/error/.test(answer)) fail(`templated swap answer: ${answer}`);
     return 'refused';
+  }],
+  ['language.get waits out a pending init', async () => {
+    // The loader registers the bundle before `init` runs — an init-time
+    // emit must route — so "registered" alone cannot answer "loaded": a
+    // get served on registration succeeds while init is still pending,
+    // before the meta name is even set (it lands after `load_bundle`). The
+    // gate bundle writes `init-started` then blocks on `gate-open`.
+    const startedFile = path.join(initGateDir, 'init-started');
+    const openFile = path.join(initGateDir, 'gate-open');
+    const first = ad4mB.languages.byAddress(addresses.initGate);
+    await waitFor('init to start', async () => existsSync(startedFile) || null, 10000);
+    const second = ad4mB.languages.byAddress(addresses.initGate).then(
+      (handle) => ({ handle }), (e) => ({ error: e.message }),
+    );
+    const early = await Promise.race([second, sleep(500).then(() => 'pending')]);
+    if (early !== 'pending') {
+      fail(`a get during pending init answered: ${JSON.stringify(early)}`);
+    }
+    writeFileSync(openFile, 'open');
+    const outcome = await Promise.race([
+      second,
+      sleep(10000).then(() => ({ error: 'the waiting get never answered' })),
+    ]);
+    if (outcome.error) fail(`the waiting get: ${outcome.error}`);
+    if (outcome.handle.name !== 'init-gate') {
+      fail(`the handle should carry the meta name: ${JSON.stringify(outcome.handle)}`);
+    }
+    await first;
+    return 'waited out the gate, then answered with the meta name';
   }],
   ['a failed install is not cached: the retry installs', async () => {
     const retried = languageHash('// arrives late');
