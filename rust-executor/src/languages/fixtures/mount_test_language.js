@@ -33,7 +33,8 @@ const expressions = new Map();
 
 export async function init() {}
 
-// A write that stores a property through this language (resolve_language)
+// A write that stores a property through this language (resolve_language,
+// also the mutation admission tests)
 // makes one expression per value; each is logged in `calls` as
 // { address: "expression", name: "expressionCreate", params: content }, so
 // tests can count them.
@@ -241,8 +242,3 @@ export async function expressionGet(address) {
   return { author: "did:key:mount-test", timestamp: new Date(0).toISOString(), data, proof: { signature: "", key: "" } };
 }
 
-// Observable custom value resolution for mutation admission tests.
-export async function expressionCreate(content) {
-  calls.push({ address: "resolver", name: "resolve", params: content });
-  return "resolved";
-}
