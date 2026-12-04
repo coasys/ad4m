@@ -83,6 +83,7 @@ async fn m1c_fixed_endpoint_does_not_make_required_membership_fresh() {
         )
         .await
         .unwrap();
+    perspective.hold_call_purposes(&shape.to_string()).await;
     let result = call(
         "perspective.mutate",
         json!({"uuid":p.0,"ops":[

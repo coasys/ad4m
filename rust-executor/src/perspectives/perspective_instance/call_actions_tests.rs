@@ -46,6 +46,7 @@ async fn mounted(class_name: &str, shape: String) -> (PerspectiveInstance, Agent
         "{class_name} is not the target class name"
     );
     p.register_shape_json(&shape, &ctx).await.unwrap();
+    p.hold_call_purposes(&shape).await;
     (p, ctx)
 }
 
@@ -854,4 +855,112 @@ async fn execute_commands_refuses_a_call_before_writing_anything() {
     p.commit_batch(batch, &ctx).await.unwrap();
     assert_eq!(link_count(&p).await, before, "the batch staged the addLink");
     assert!(calls(&lang).await.is_empty(), "the call ran");
+}
+
+/// Final review P1-1: a call knows the classes it writes for, so the
+/// mount engine can check that the call's language is held by a purpose
+/// that claims each of them.
+#[test]
+fn a_call_run_names_the_classes_it_writes_for() {
+    let command: Command = serde_json::from_value(json!({
+        "action": "call",
+        "source": "lang://project",
+        "predicate": "update",
+        "target": "{}",
+    }))
+    .unwrap();
+    let run = PerspectiveInstance::call_run(&command, None, Map::new(), "Task.title").unwrap();
+    assert_eq!(run.classes, vec!["Task".to_string()]);
+
+    let mut groups = BTreeMap::new();
+    PerspectiveInstance::group_call(&mut groups, &command, None, Map::new(), "Task.title").unwrap();
+    PerspectiveInstance::group_call(&mut groups, &command, None, Map::new(), "Note.body").unwrap();
+    let runs: Vec<call_actions::CallRun> = groups
+        .into_values()
+        .map(call_actions::CallGroup::into_run)
+        .collect();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        runs[0].classes,
+        vec!["Note".to_string(), "Task".to_string()]
+    );
+}
+
+/// An identical call two classes make is one call that keeps both
+/// classes (the destructor dedup must ignore the class).
+#[test]
+fn an_identical_call_of_two_classes_is_one_call() {
+    let command: Command = serde_json::from_value(json!({
+        "action": "call", "source": "this", "predicate": "update", "target": "{}",
+    }))
+    .unwrap();
+    let mut a =
+        PerspectiveInstance::call_run(&command, Some("l://x"), Map::new(), "Task.destructor")
+            .unwrap();
+    let b = PerspectiveInstance::call_run(&command, Some("l://x"), Map::new(), "Note.destructor")
+        .unwrap();
+    assert!(a.same_call(&b));
+    a.add_classes(&b);
+    assert_eq!(a.classes, vec!["Note".to_string(), "Task".to_string()]);
+}
+
+/// Final review P1-1: a shape's call goes only to a language a purpose in
+/// force holds. Registered by hand with no purpose, the call is refused
+/// before the language sees it.
+#[tokio::test]
+async fn a_call_on_a_language_no_purpose_holds_is_refused() {
+    let lang = load_mount_test_language().await;
+    interact(&format!("{lang}://project"), "reset", json!({}))
+        .await
+        .unwrap();
+    let (mut p, _, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    p.register_shape_json(&thing_shape(&lang).await, &ctx)
+        .await
+        .unwrap();
+    let error = p
+        .create_subject_raw(
+            class("MountThing"),
+            "ignored".to_string(),
+            Some(json!({"title": "a"})),
+            None,
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(&lang), "{error}");
+    assert!(error.contains("no purpose in force"), "{error}");
+    assert!(calls(&lang).await.is_empty(), "the language was called");
+}
+
+/// Final review P1-1: a purpose holds the language but does not claim
+/// the class being written: the call is refused.
+#[tokio::test]
+async fn a_call_for_a_class_its_purpose_does_not_claim_is_refused() {
+    let lang = load_mount_test_language().await;
+    interact(&format!("{lang}://project"), "reset", json!({}))
+        .await
+        .unwrap();
+    let (mut p, _, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    p.register_shape_json(&thing_shape(&lang).await, &ctx)
+        .await
+        .unwrap();
+    p.hold_purpose("tasks", &lang, vec!["mounttest://Other".to_string()])
+        .await;
+    let error = p
+        .create_subject_raw(
+            class("MountThing"),
+            "ignored".to_string(),
+            Some(json!({"title": "a"})),
+            None,
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("mounttest://MountThing"), "{error}");
+    assert!(error.contains("does not claim"), "{error}");
+    assert!(calls(&lang).await.is_empty(), "the language was called");
 }

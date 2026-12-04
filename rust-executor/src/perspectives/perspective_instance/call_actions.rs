@@ -165,12 +165,49 @@ pub(crate) fn check_call_caller(_context: &AgentContext) -> Result<(), AnyError>
 
 /// One language call a write makes: the interaction `name` on the
 /// expression URL `source` with the merged JSON object `params`.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub(super) struct CallRun {
     constructor: bool,
     pub(super) source: String,
     pub(super) name: String,
     pub(super) params: Map<String, Value>,
+    /// The classes whose actions contributed this call, sorted, each
+    /// once: the class part of each `where_` ("{class}.{member}").
+    pub(super) classes: Vec<String>,
+}
+
+impl CallRun {
+    /// The same interaction on the same source with the same params:
+    /// one call, whichever classes asked for it.
+    pub(super) fn same_call(&self, other: &CallRun) -> bool {
+        self.constructor == other.constructor
+            && self.source == other.source
+            && self.name == other.name
+            && self.params == other.params
+    }
+
+    /// Add `other`'s classes to this call's.
+    pub(super) fn add_classes(&mut self, other: &CallRun) {
+        for class in &other.classes {
+            add_class(&mut self.classes, class.clone());
+        }
+    }
+}
+
+/// The class a `where_` label ("{class}.{member}") names.
+fn class_of_where(where_: &str) -> String {
+    where_
+        .rsplit_once('.')
+        .map(|(class, _)| class)
+        .unwrap_or(where_)
+        .to_string()
+}
+
+/// Add `class` to the sorted, deduplicated `classes`.
+fn add_class(classes: &mut Vec<String>, class: String) {
+    if let Err(at) = classes.binary_search(&class) {
+        classes.insert(at, class);
+    }
 }
 
 /// A `(source, interaction)` call group under accumulation: every
@@ -183,6 +220,7 @@ pub(super) struct CallGroup {
     name: String,
     defaults: Map<String, Value>,
     values: Map<String, Value>,
+    classes: Vec<String>,
 }
 
 impl CallGroup {
@@ -196,6 +234,7 @@ impl CallGroup {
             source: self.source,
             name: self.name,
             params,
+            classes: self.classes,
         }
     }
 }
@@ -429,6 +468,7 @@ impl PerspectiveInstance {
             source,
             name,
             params,
+            classes: vec![class_of_where(where_)],
         })
     }
 
@@ -454,12 +494,14 @@ impl PerspectiveInstance {
             .and_modify(|g| {
                 g.defaults.extend(defaults.clone());
                 g.values.extend(values.clone());
+                add_class(&mut g.classes, class_of_where(where_));
             })
             .or_insert(CallGroup {
                 source,
                 name,
                 defaults,
                 values,
+                classes: vec![class_of_where(where_)],
             });
         Ok(())
     }
@@ -495,6 +537,7 @@ impl PerspectiveInstance {
             return Ok(Vec::new());
         }
         Self::check_call_admission(batch_id, context)?;
+        self.authorise_call_sources(calls).await?;
         if calls.iter().all(|run| !run.constructor)
             && DEFERRED_CALLS
                 .try_with(|pending| pending.borrow_mut().extend_from_slice(calls))
@@ -526,6 +569,56 @@ impl PerspectiveInstance {
             answers.push(answer);
         }
         Ok(answers)
+    }
+
+    /// Refuse, before the first call, a call whose language this
+    /// perspective has not given to the class it writes for: the call's
+    /// language must be held by a purpose in force here, and that purpose
+    /// must claim the class whose shape the write uses (resolved as the
+    /// write resolves it, so a bare name checks the IRI it reaches).
+    ///
+    /// A shape is a shared link any member may write, so a member can
+    /// give a class a setter that calls any interaction on any installed
+    /// language; another member's ordinary write would then make that
+    /// call under their own identity (final review P1-1). This check
+    /// narrows that to the languages and classes `perspective.mounts`
+    /// shows. It does not close it: a member who can write a shape can
+    /// also write a mount entry for the language, and activating an
+    /// installed language needs no prompt. Full closure needs governance
+    /// to check DNA links (mount entries and shapes) before they count.
+    async fn authorise_call_sources(&self, calls: &[CallRun]) -> Result<(), AnyError> {
+        if calls.is_empty() {
+            return Ok(());
+        }
+        let purposes = self.purposes_in_force().await?;
+        for run in calls {
+            let (lang, _) = LanguageController::parse_expr_url(&run.source)
+                .map_err(|e| anyhow!("call action source {:?}: {e}", run.source))?;
+            let classes = run.classes.join(", ");
+            let purpose = purposes
+                .values()
+                .find(|p| p.language() == Some(lang.as_str()))
+                .ok_or_else(|| {
+                    anyhow!(
+                        "call action of {classes} refused: language {lang} is held by no purpose \
+                         in force in this perspective (no purpose in force holds it)"
+                    )
+                })?;
+            for class in &run.classes {
+                let iri = self
+                    .get_shape(class)
+                    .map(|shape| shape.target_class.clone())
+                    .unwrap_or_else(|_| class.clone());
+                if !purpose.classes().iter().any(|claimed| *claimed == iri) {
+                    return Err(anyhow!(
+                        "call action of {iri} refused: purpose {} holds language {lang} but \
+                         does not claim class {iri}",
+                        purpose.purpose
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// One call: `run.name` on `run.source` with `run.params` as the

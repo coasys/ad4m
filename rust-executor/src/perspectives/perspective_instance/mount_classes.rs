@@ -101,14 +101,18 @@ impl PerspectiveInstance {
     pub(super) async fn mount_own_classes(
         &self,
         lang_address: &str,
-    ) -> Result<HashSet<String>, AnyError> {
+    ) -> Result<HashMap<String, String>, AnyError> {
+        // Each claimed class by its IRI and by its bare name, both mapped
+        // to the IRI: a record names its class by either, and is expanded
+        // with the claimed class's shape, never with another class of the
+        // same name (final review P2-2).
         Ok(self
             .purposes_in_force()
             .await?
             .into_values()
             .filter(|p| p.language() == Some(lang_address))
             .flat_map(|p| p.classes().to_vec())
-            .flat_map(|iri| [class_name_of(&iri), iri])
+            .flat_map(|iri| [(class_name_of(&iri), iri.clone()), (iri.clone(), iri)])
             .collect())
     }
 

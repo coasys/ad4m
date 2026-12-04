@@ -26,7 +26,7 @@
 //! anyone else's link there, and a peer cannot write into the mirror
 //! (remote diffs never touch `Local` links).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -597,6 +597,20 @@ impl PerspectiveInstance {
         self.authorise_mount_change(caller, &entry).await?;
         let in_force = self.purposes_in_force().await?;
         let held = in_force.get(purpose);
+        // The log rule takes the newest entry, and counts one dated up to
+        // `future_slack` ahead. An empty entry signed now would lose to
+        // such an entry, yet its diff would remove the purpose's shapes
+        // (final review P2-1): refuse before writing anything.
+        if let Some(dated) = held
+            .and_then(|p| p.entry.as_ref())
+            .map(|e| e.timestamp)
+            .filter(|t| *t >= chrono::Utc::now())
+        {
+            return Err(anyhow!(
+                "cannot unmount purpose {purpose}: the entry in force is dated in the future \
+                 ({dated}); retry after {dated}"
+            ));
+        }
         let language = held.and_then(|p| p.language().map(str::to_string));
         let classes: Vec<String> = held.map(|p| p.classes().to_vec()).unwrap_or_default();
         let extra = LinkMutations {
@@ -605,6 +619,19 @@ impl PerspectiveInstance {
         };
         self.register_shapes_with(Vec::new(), extra, &classes, caller)
             .await?;
+        // Check that the empty entry won: an entry that arrived meanwhile
+        // can still be dated after it.
+        if let Some(still) = self
+            .purposes_in_force()
+            .await?
+            .get(purpose)
+            .and_then(|p| p.language().map(str::to_string))
+        {
+            return Err(anyhow!(
+                "unmount of purpose {purpose} did not take effect: a newer entry keeps \
+                 {still} in force"
+            ));
+        }
         if let Some(lang) = language {
             self.deactivate_if_obsolete(&lang).await?;
         }
@@ -697,7 +724,7 @@ impl PerspectiveInstance {
     fn stage_records(
         &self,
         lang_address: &str,
-        own: &HashSet<String>,
+        own: &HashMap<String, String>,
         entries: &[MountEntry],
     ) -> (Vec<StagedRecord>, Vec<SkippedRecord>) {
         let mut staged = Vec::with_capacity(entries.len());
@@ -708,15 +735,15 @@ impl PerspectiveInstance {
                 class: entry.r#class.clone(),
                 reason,
             };
-            if !own.contains(&entry.r#class) {
+            let Some(class_iri) = own.get(&entry.r#class) else {
                 skipped.push(skip(format!(
                     "class {} is not a class {lang_address} installed",
                     entry.r#class
                 )));
                 continue;
-            }
+            };
             let source = format!("{lang_address}://{}", entry.address);
-            match self.expand_entry(entry, &source) {
+            match self.expand_entry(class_iri, entry, &source) {
                 Ok(links) => staged.push(StagedRecord {
                     address: entry.address.clone(),
                     source,
@@ -1551,8 +1578,15 @@ impl PerspectiveInstance {
     /// null writes nothing, an array writes one link per element, a string
     /// that is an absolute IRI writes that IRI, anything else lands at its
     /// deterministic `literal:` IRI.
-    fn expand_entry(&self, entry: &MountEntry, source: &str) -> Result<Vec<Link>, AnyError> {
-        let shape = self.get_shape(&entry.r#class)?;
+    /// `class_iri` is the IRI of the class the purpose claims; a bare
+    /// name could match another app's class (final review P2-2).
+    fn expand_entry(
+        &self,
+        class_iri: &str,
+        entry: &MountEntry,
+        source: &str,
+    ) -> Result<Vec<Link>, AnyError> {
+        let shape = self.get_shape(class_iri)?;
         let mut links = Vec::new();
         let mut resolve_logged = false;
         for prop in &shape.properties {
@@ -1864,4 +1898,83 @@ pub(super) fn untrusted_author(message: &str) -> Option<String> {
     let rest = message.split("not created by trusted agent: ").nth(1)?;
     let author = rest.split(" and is not templated").next()?.trim();
     (!author.is_empty()).then(|| author.to_string())
+}
+
+#[cfg(test)]
+impl PerspectiveInstance {
+    /// Test support for call actions (final review P1-1): put in force, as a
+    /// remote member's signed entry, a purpose per language a call source of
+    /// `shape_json` names (not "this"), claiming the shape's target class.
+    /// Nothing is read or mirrored: the shape stays as registered.
+    pub(crate) async fn hold_call_purposes(&self, shape_json: &str) {
+        let shape: Value = serde_json::from_str(shape_json).unwrap();
+        let target = shape["target_class"].as_str().unwrap().to_string();
+        let mut actions: Vec<&Value> = Vec::new();
+        for key in ["constructor_actions", "destructor_actions"] {
+            actions.extend(shape[key].as_array().into_iter().flatten());
+        }
+        for property in shape["properties"].as_array().into_iter().flatten() {
+            for key in ["setter", "adder", "remover"] {
+                actions.extend(property[key].as_array().into_iter().flatten());
+            }
+        }
+        let languages: BTreeSet<String> = actions
+            .into_iter()
+            .filter(|a| a["action"] == "call")
+            .filter_map(|a| a["source"].as_str())
+            .filter(|s| *s != "this")
+            .filter_map(|s| LanguageController::parse_expr_url(s).ok().map(|(l, _)| l))
+            .collect();
+        for lang in languages {
+            self.hold_purpose(&format!("calls-{lang}"), &lang, vec![target.clone()])
+                .await;
+        }
+    }
+
+    /// Test support: put in force, as a remote member's signed entry,
+    /// `purpose` holding `lang` and claiming `classes`.
+    pub(crate) async fn hold_purpose(&self, purpose: &str, lang: &str, classes: Vec<String>) {
+        self.hold_purpose_at(
+            purpose,
+            lang,
+            classes,
+            chrono::Utc::now() - chrono::Duration::seconds(1),
+        )
+        .await
+    }
+
+    /// [`Self::hold_purpose`] with an entry dated `at`.
+    pub(crate) async fn hold_purpose_at(
+        &self,
+        purpose: &str,
+        lang: &str,
+        classes: Vec<String>,
+        at: chrono::DateTime<chrono::Utc>,
+    ) {
+        use super::mount_entry::SharedMount;
+        use crate::agent::signatures::TestSigner;
+        use crate::types::LinkStatus;
+        // Claims add up: a later entry of the purpose keeps the classes an
+        // earlier one claimed.
+        let mut claimed: Vec<String> = self
+            .purposes_in_force()
+            .await
+            .unwrap()
+            .get(purpose)
+            .map(|p| p.classes().to_vec())
+            .unwrap_or_default();
+        for class in classes {
+            if !claimed.contains(&class) {
+                claimed.push(class);
+            }
+        }
+        let entry = SharedMount::mount(purpose, lang, None, claimed)
+            .to_link()
+            .unwrap();
+        let mut link = LinkExpression::from(TestSigner::generate().sign_at(entry, at));
+        link.status = Some(LinkStatus::Shared);
+        assert!(link.compute_proof_valid());
+        self.persist_remote_diff(crate::types::PerspectiveDiff::from_additions(vec![link]))
+            .unwrap();
+    }
 }

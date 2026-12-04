@@ -83,6 +83,10 @@ async fn m1e_required_collection_accepts_call_set_with_link_remove() {
         )
         .await
         .unwrap();
+    crate::perspectives::get_perspective(&p.0)
+        .unwrap()
+        .hold_call_purposes(&shape.to_string())
+        .await;
     // Without a replacement, removing the last member still fails before any call.
     let refused = call(
         "perspective.mutate",
@@ -120,6 +124,7 @@ async fn m1e_changed_collection_action_cannot_silently_drop_members() {
                 .register_shape_json(&shape, &crate::agent::AgentContext::main_agent())
                 .await
                 .unwrap();
+            other.hold_call_purposes(&shape).await;
         })
     }));
     let result = call(

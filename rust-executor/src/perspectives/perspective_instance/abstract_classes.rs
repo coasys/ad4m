@@ -763,7 +763,7 @@ impl PerspectiveInstance {
         context: &AgentContext,
     ) -> Result<(), AnyError> {
         let mut commands: Vec<Command> = Vec::new();
-        let mut calls = Vec::new();
+        let mut calls: Vec<CallRun> = Vec::new();
         for class in &classes {
             let destructor = match self
                 .get_shape_actions_from_shacl(class, "ad4m://destructor")
@@ -811,8 +811,11 @@ impl PerspectiveInstance {
             for command in &call_commands {
                 // Only its own `target` params: there are no values.
                 let call = Self::call_run(command, Some(&base), serde_json::Map::new(), &where_)?;
-                if !calls.contains(&call) {
-                    calls.push(call);
+                // An identical call of another class is one call that
+                // writes for both: it keeps both classes.
+                match calls.iter_mut().find(|c| c.same_call(&call)) {
+                    Some(existing) => existing.add_classes(&call),
+                    None => calls.push(call),
                 }
             }
             for command in link_commands {
