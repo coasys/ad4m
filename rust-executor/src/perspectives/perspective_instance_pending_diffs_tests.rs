@@ -1622,6 +1622,64 @@ async fn the_attach_after_a_publish_queues_the_shared_set_for_the_loop() {
     );
 }
 
+/// After a publish, the attach's queue write fails once, after the first row.
+/// The state stays `NeighbourhoodCreationInitiated` and the attach retries:
+/// after this state, a fallback pass refuses most of the shared set
+/// (`fallback_push_refused`), so links not queued here are never sent. The
+/// retry queues each shared link once, then the state moves on.
+#[tokio::test(start_paused = true)]
+async fn a_failed_queue_write_in_the_attach_is_retried_before_the_state_moves_on() {
+    let prefix = format!("{}-", link_pad());
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = published_perspective(&fake).await;
+    let mut shared: Vec<String> = store_many_shared(&perspective, &prefix, 3_000)
+        .into_iter()
+        .map(|l| l.data.target)
+        .collect();
+    shared.sort();
+    let remote = MissingRemote::holding(vec![]);
+    // The state change goes through the registered instance.
+    crate::perspectives::register_perspective(perspective.uuid.clone(), perspective.clone());
+    let sql = |sql: &str| Ad4mDb::with_global_instance(|db| db.execute_batch(sql)).unwrap();
+    // RAISE(FAIL) keeps the trigger's own insert, so the write fails once.
+    sql("CREATE TEMP TABLE failed_writes (n INTEGER); \
+         CREATE TEMP TRIGGER fail_second_queue_write BEFORE INSERT ON perspective_diff \
+         WHEN (SELECT count(*) FROM perspective_diff) = 1 \
+         AND NOT EXISTS (SELECT 1 FROM failed_writes) \
+         BEGIN INSERT INTO failed_writes VALUES (1); \
+         SELECT RAISE(FAIL, 'disk I/O error'); END;");
+
+    let nh = DecoratedNeighbourhoodExpression::default();
+    let attach = perspective.attach_link_language(&nh, missing_language(&fake, &remote));
+    // An attempt writes its rows with no await between them: one row queued
+    // is the state between the failed attempt and the retry.
+    let while_failed = async {
+        run_until(Duration::from_secs(60), || pending(&perspective) == 1)
+            .await
+            .expect("the second queue write fails");
+        assert_eq!(
+            perspective.persisted.load().state,
+            PerspectiveState::NeighbourhoodCreationInitiated,
+            "the state waits for the shared links to be queued"
+        );
+    };
+    tokio::join!(attach, while_failed);
+    let state = perspective.persisted.load().state.clone();
+    crate::perspectives::unregister_perspective(&perspective.uuid);
+
+    assert_eq!(state, PerspectiveState::LinkLanguageInstalledButNotSynced);
+    let rows = queued_rows(&perspective);
+    assert!(rows.len() >= 3, "{} rows", rows.len());
+    let mut queued: Vec<String> = rows.into_iter().flatten().collect();
+    queued.sort();
+    assert_eq!(queued, shared, "each shared link is queued once");
+    assert!(
+        remote.ask_sizes().is_empty(),
+        "the language is asked nothing"
+    );
+    assert_eq!(fake.attempts(), 0, "the attach sends nothing itself");
+}
+
 /// A fallback pass that sends 3,000 large links (several batches), half the
 /// shared set, and whose first commit, while in flight, sees the user remove a
 /// link of a later batch: the store drops it and its removal is queued, as

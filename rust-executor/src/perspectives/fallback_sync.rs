@@ -332,19 +332,21 @@ impl PerspectiveInstance {
     /// each (a larger link alone), so the queue never reads or rewrites one
     /// row holding the whole set (`queue_still_shared`). Holds
     /// `share_links_mutex` until the rows are written, so a fallback pass never
-    /// finds the links neither sent nor queued. Every failure is logged where
-    /// it happens.
-    pub(crate) async fn queue_unsent_shared_links(&self) {
+    /// finds the links neither sent nor queued. False when the store or the
+    /// queue could not be read or written; every failure is logged where it
+    /// happens. The rows written before a failure stay queued, and the next
+    /// call does not queue their links again.
+    pub(crate) async fn queue_unsent_shared_links(&self) -> bool {
         let _sharing = self.share_links_mutex.lock().await;
         let Some(shared) = self.shared_links("queue_unsent_shared_links") else {
-            return;
+            return false;
         };
         let Some(unsent) = self.unsent_additions("queue_unsent_shared_links") else {
-            return;
+            return false;
         };
         let additions = links_missing_remotely(&shared, &[], &unsent);
         if additions.is_empty() {
-            return;
+            return true;
         }
         let count = additions.len();
         match commit_batches(
@@ -352,16 +354,20 @@ impl PerspectiveInstance {
             MAX_COMMIT_BYTES,
         ) {
             Ok(batches) => self.queue_still_shared(&batches),
-            Err(e) => log::error!(
-                "queue_unsent_shared_links: could not split {} shared links of perspective {} into commits: {}",
-                count, self.uuid, e
-            ),
+            Err(e) => {
+                log::error!(
+                    "queue_unsent_shared_links: could not split {} shared links of perspective {} into commits: {}",
+                    count, self.uuid, e
+                );
+                false
+            }
         }
     }
 
     /// Queues `batches` for the pending-diffs loop, one row each, without the
     /// links the store no longer holds as Shared (`still_shared`); an emptied
-    /// batch is skipped. A store or queue failure is logged.
+    /// batch is skipped. False, after logging, when the store or the queue
+    /// could not be read or written.
     ///
     /// The check and the queue write hold `persist_lock`, so a local removal
     /// of a link lands wholly before the check or wholly after the write.
@@ -377,7 +383,7 @@ impl PerspectiveInstance {
     /// addition, and the addition, kept as the newest, brings the link back
     /// for every member. No await happens under the lock; the caller's
     /// `share_links_mutex` is taken before it, never after.
-    fn queue_still_shared(&self, batches: &[PerspectiveDiff]) {
+    fn queue_still_shared(&self, batches: &[PerspectiveDiff]) -> bool {
         let _persisting = self
             .persist_lock
             .lock()
@@ -387,7 +393,7 @@ impl PerspectiveInstance {
             .map(|b| self.still_shared(b, "queue_unsent_shared_links"))
             .collect::<Option<Vec<_>>>()
         else {
-            return;
+            return false;
         };
         #[cfg(test)]
         test_hooks::run_between_check_and_queue();
@@ -398,14 +404,20 @@ impl PerspectiveInstance {
             .filter(|batch| !batch.additions.is_empty())
             .try_for_each(|batch| db.add_pending_diff(&self.uuid, batch))
         {
-            Ok(()) => log::info!(
-                "queue_unsent_shared_links: queued {} shared links of perspective {} for the pending-diffs loop",
-                count, self.uuid
-            ),
-            Err(e) => log::error!(
-                "queue_unsent_shared_links: could not queue {} shared links of perspective {}: {}",
-                count, self.uuid, e
-            ),
+            Ok(()) => {
+                log::info!(
+                    "queue_unsent_shared_links: queued {} shared links of perspective {} for the pending-diffs loop",
+                    count, self.uuid
+                );
+                true
+            }
+            Err(e) => {
+                log::error!(
+                    "queue_unsent_shared_links: could not queue {} shared links of perspective {}: {}",
+                    count, self.uuid, e
+                );
+                false
+            }
         }
     }
 }
