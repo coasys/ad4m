@@ -6,7 +6,7 @@
 //! survive that fold (#1046 §3, §4):
 //!
 //! - **Annotation links.** A link on the instance whose predicate the shape does
-//!   not declare is never fetched (the instance query binds `VALUES ?predicate`
+//!   not declare is never fetched (the instance query filters `?predicate`
 //!   to the shape's predicates) and would be ignored by hydration anyway. A
 //!   role-revocation tombstone (`ad4m://flow/role_grant_revoked`) is exactly
 //!   such a link, so a class-layer read could not see a revocation — the
@@ -51,7 +51,7 @@ use std::collections::BTreeMap;
 
 use super::sparql_builder::{link_status_filter, local_status_filter, proof_valid_filter};
 use super::types::{IncludeValue, ModelQueryInput, ModelShape, ShapeResolver};
-use super::utils::{emittable_iri, values_or_str_filter};
+use super::utils::{emittable_iri, predicate_in_filter, values_or_str_filter};
 use crate::perspectives::sparql_store::{status_from_str, EvalStop, SparqlStore};
 use crate::types::LinkStatus;
 
@@ -222,28 +222,26 @@ pub(super) async fn attach_links(
     let mut found: BTreeMap<String, BTreeMap<String, Vec<Value>>> = BTreeMap::new();
     if !ids.is_empty() {
         let source_constraint = values_or_str_filter("source", &ids);
-        let predicate_values = predicates
-            .iter()
-            .map(|p| format!("<{p}>"))
-            .collect::<Vec<_>>()
-            .join(" ");
+        // A filter, not `VALUES`: see `predicate_in_filter`.
+        let predicate_filter = predicate_in_filter(&predicates);
         let local_status = local_status_filter(shape);
         let link_status = link_status_filter(link_status);
         let proof_valid = proof_valid_filter(include_unverified);
         // Required patterns before the first OPTIONAL: oxigraph does not reorder joins inside
         // an OPTIONAL chain that a required pattern follows, so they run as cartesian products.
         let sparql = format!(
-            r#"SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proofSig ?proofValid ?rowStatus WHERE {{
+            r#"SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proofSig ?proofAnchor ?proofValid ?person ?rowStatus WHERE {{
     {source_constraint}
-    VALUES ?predicate {{ {predicate_values} }}
-    ?source ?predicate ?target .
+{predicate_filter}    ?source ?predicate ?target .
     ?_reifier <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?predicate ?target )>> .
     ?_reifier <ad4m://ontology/author> ?author .
     ?_reifier <ad4m://ontology/timestamp> ?timestamp .
 {link_status}{proof_valid}    OPTIONAL {{ ?_reifier <ad4m://ontology/proofKey> ?proofKey . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/proofSignature> ?proofSig . }}
+    OPTIONAL {{ ?_reifier <ad4m://ontology/proofAnchor> ?proofAnchor . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/proofValid> ?proofValid . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/wireTarget> ?wireTarget . }}
+    OPTIONAL {{ ?_reifier <ad4m://ontology/person> ?person . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/status> ?rowStatus . }}
 {local_status}}}"#
         );
@@ -293,8 +291,8 @@ pub(super) async fn attach_links(
 }
 
 /// One `__links` row from a result row binding `source`, `predicate`,
-/// `target`, `wireTarget`, `author`, `timestamp`, `proofKey`, `proofSig` and
-/// `proofValid`, shaped as a `DecoratedLinkExpression`.
+/// `target`, `wireTarget`, `author`, `timestamp`, `proofKey`, `proofSig`,
+/// `proofAnchor` and `proofValid`, shaped as a `DecoratedLinkExpression`.
 pub(super) fn decorated_link(row: &Value) -> Value {
     let s = |var: &str| row[var].as_str().unwrap_or("").to_string();
     // Same decoding as `sparql_store::decode_proof_valid`: only a
@@ -303,7 +301,7 @@ pub(super) fn decorated_link(row: &Value) -> Value {
     // a failed signature, a missing verdict and a missing proof alike;
     // an empty `signature` is what tells an unsigned link apart.
     let valid = s("proofValid") == "true";
-    json!({
+    let mut row = json!({
         "author": s("author"),
         "timestamp": s("timestamp"),
         "data": {
@@ -322,7 +320,21 @@ pub(super) fn decorated_link(row: &Value) -> Value {
             "valid": valid,
             "invalid": !valid,
         },
-    })
+    });
+    // The anchor is part of the signed bytes when present (`ExpressionProof::anchor`): a row
+    // read here and signed again, or forwarded, verifies only with it. Absent when the proof
+    // has none, as the typed expression serialises it.
+    if let Some(anchor) = s("proofAnchor").parse::<u64>().ok() {
+        row["proof"]["anchor"] = json!(anchor);
+    }
+    // The person the store derived for the signing device key, on a valid row only (as
+    // `perspective.get` returns it): a flow reader counts a device-signed vote or proposer
+    // link that names the person by it.
+    let person = s("person");
+    if valid && !person.is_empty() {
+        row["person"] = json!(person);
+    }
+    row
 }
 
 /// Order one predicate's rows by timestamp, then target, author and
@@ -400,7 +412,7 @@ fn collect_links_predicates(
         let target = shape
             .and_then(|s| s.include_relations.iter().find(|r| r.name == *name))
             .filter(|r| !r.target_class_name.is_empty())
-            .and_then(|r| resolver.get_shape(&r.target_class_name).ok());
+            .and_then(|r| resolver.get_shape(r.target()).ok());
         collect_links_predicates(target.as_deref(), sub, resolver, out);
     }
 }
@@ -435,6 +447,7 @@ mod tests {
             max_count: None,
             target_class_name: target.into(),
             target_class_uri: String::new(),
+            target_class: String::new(),
             polymorphic: false,
         };
         let mut top = shape("Top", vec![relation("mids", "we://mids")]);
@@ -568,6 +581,75 @@ mod tests {
             status: None,
         };
         assert!(link.compute_proof_valid(), "the row verifies as returned");
+    }
+
+    /// A `__links` row of a link a person's device signed carries the person the store
+    /// derived, as `perspective.get` does: a flow reader counts a vote or proposer link that
+    /// names the person by it.
+    #[tokio::test]
+    async fn a_links_row_carries_the_stored_person() {
+        use super::super::test_helpers::{prop, shape};
+        use crate::identity::cache::tests::TestLog;
+        use crate::identity::cache::{global_key_map, TrustedLog};
+        use crate::types::{ExpressionProof, Link, LinkExpression};
+        use ad4m_identity_core::build::Signer;
+
+        let log = TestLog::new(67);
+        let map = global_key_map();
+        map.publish(
+            &log.scid(),
+            TrustedLog {
+                state: log.chain().state().clone(),
+                trusted: 0,
+            },
+        );
+        map.note_confirmed(&log.scid(), chrono::Utc::now().timestamp() as u64);
+        let key = log.device.key();
+        let data = Link {
+            source: "we://proposal".into(),
+            predicate: Some("we://acceptedBy".into()),
+            target: "we://someone".into(),
+        };
+        let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let bytes = crate::agent::signatures::anchored_signing_bytes(&data, &timestamp, 0).unwrap();
+        let link = LinkExpression {
+            author: format!("did:key:{key}"),
+            timestamp,
+            data,
+            proof: ExpressionProof {
+                key: format!("did:key:{key}#{key}"),
+                signature: hex::encode(log.device.sign(&bytes)),
+                anchor: Some(0),
+            },
+            status: Some(LinkStatus::Shared),
+        };
+        let store = SparqlStore::new(None).unwrap();
+        store.add_link(&link).unwrap();
+        let person = store.get_all_links(&EvalStop::none()).unwrap()[0]
+            .person
+            .clone();
+        assert!(person.is_some(), "the store derived the person");
+
+        let shape = shape("Proposal", vec![prop("name", "we://name")]);
+        let keys = vec![("votes".to_string(), "we://acceptedBy".to_string())];
+        let mut instances = vec![json!({ "id": "we://proposal" })];
+        attach_links(
+            &EvalStop::none(),
+            &store,
+            &shape,
+            &keys,
+            None,
+            None,
+            &mut instances,
+        )
+        .await
+        .unwrap();
+        let row = &instances[0][LINKS_KEY]["votes"][0];
+        assert_eq!(row["person"].as_str(), person.as_deref(), "{row}");
+        let decorated: crate::types::DecoratedLinkExpression =
+            serde_json::from_value(row.clone()).unwrap();
+        assert_eq!(decorated.person, person);
+        map.forget(&log.scid());
     }
 
     /// The `__links` read for one instance stays an indexed lookup on a large

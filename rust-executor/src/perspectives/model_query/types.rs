@@ -281,7 +281,7 @@ where
 /// Reusable across contexts that need to identify "the subtree under node X
 /// linked via predicate P": query-time filtering (e.g. "all Messages belonging
 /// to Channel X" as a `parent` filter on `ModelQueryInput`) AND write-time
-/// scoping (e.g. AutoProcessor's `existing_scope` / `mint_scope` fields — the
+/// scoping (e.g. AutoProcessor's `existing_scope` / `mint_scopes` fields — the
 /// former constrains dedup lookups; the latter turns each new mint into a
 /// child link under the given node).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -530,6 +530,11 @@ pub struct ModelQueryInput {
     pub offset: Option<usize>,
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Keyset cursor: `""` for the first page, then the previous reply's
+    /// `nextCursor`. Top-level queries in the timestamp order only; any other
+    /// query that sends it is refused. See [`super::cursor`].
+    #[serde(default)]
+    pub after: Option<String>,
     #[serde(default)]
     pub count: Option<bool>,
     /// When true, evaluate **property** getters (@Property with `getter`) during
@@ -626,6 +631,10 @@ pub struct ModelQueryResult {
     /// COUNT query on a paged read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_count: Option<usize>,
+    /// Only in cursor mode (`after` sent), and only while a full page came
+    /// back: pass it as the next query's `after`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// The `where: { producedByFlow: { flow, state? } }` filter, extracted from
@@ -816,18 +825,15 @@ pub(super) struct SparqlPagination {
     pub(super) direction: OrderDirection,
     pub(super) offset: Option<usize>,
     pub(super) limit: Option<usize>,
+    /// Cursor mode: order ties by `?source` too, and when set, keep only rows
+    /// after this position. Timestamp sort key only.
+    pub(super) keyset: Option<Option<super::cursor::KeysetCursor>>,
 }
 
 /// What to sort by when pagination is pushed to SPARQL.
 pub(super) enum SortKey {
     /// Sort by reifier timestamp (MIN(?_ts) per source).
     Timestamp,
-    /// Sort by the hydrated row's `timestamp` / `createdAt`: the earliest of
-    /// the links hydration reads, under its filters, bound as `?_first_ts`.
-    /// Not [`Self::Timestamp`], whose probe reads one conformance link (the
-    /// flag) and so can be later. A union over several classes pages on this,
-    /// so every class's creation time is the value its rows carry.
-    CreatedAt,
     /// Sort by a property value extracted from its literal IRI.
     Property(String), // predicate IRI
     /// Sort by a projection count — uses `COUNT(DISTINCT ?_proj_t)` in the
@@ -1007,15 +1013,32 @@ pub struct ShapeRelation {
     pub(crate) direction: String, // "forward" or "reverse"
     pub(crate) kind: String,      // "hasMany", "hasOne", "belongsToOne", "belongsToMany"
     pub(crate) max_count: Option<usize>,
+    /// The target class's name, for people and prompts.
     pub(crate) target_class_name: String,
     /// Original `sh:class` URI as emitted by the SHACL writer.  Preserved
     /// alongside `target_class_name` so the MCP layer (which exposes the
     /// node-shape URI to clients) can return the full IRI rather than the
     /// bare class name.  Empty when no `sh:class` was set on the property.
     pub(crate) target_class_uri: String,
+    /// The target class IRI: the registered class holding the `sh:class`
+    /// shape. Empty when no registered class holds it.
+    pub(crate) target_class: String,
     /// The relation's declared `polymorphic` (`ad4m://polymorphic` in SHACL):
     /// the default for an include of it when the query does not say.
     pub(crate) polymorphic: bool,
+}
+
+impl ShapeRelation {
+    /// The key the target's shape is read by: its class IRI when a
+    /// registered class holds the relation's shape, else its name. Two
+    /// classes may share a name; the IRI reads the one the relation names.
+    pub(crate) fn target(&self) -> &str {
+        if self.target_class.is_empty() {
+            &self.target_class_name
+        } else {
+            &self.target_class
+        }
+    }
 }
 
 /// Complete shape of a model class — the set of all properties, relations,
@@ -1097,15 +1120,17 @@ pub(super) enum InstanceQueryPlan {
 }
 
 impl InstanceQueryPlan {
-    /// Extract the SPARQL string for non-paginated queries (Single variant).
-    /// Panics for TwoPhase. Used only in unit tests.
+    /// The patterns of a non-paginated read as one string: the single query, or for a kind with
+    /// a membership check its ids query and the predicate filter its links are read under.
+    /// Used only in unit tests.
     #[cfg(test)]
     pub(super) fn into_single(self) -> String {
         match self {
             InstanceQueryPlan::Single(s) => s,
-            InstanceQueryPlan::TwoPhase { .. } => {
-                panic!("Expected Single query plan, got TwoPhase")
-            }
+            InstanceQueryPlan::TwoPhase {
+                pagination_subquery,
+                predicate_filter,
+            } => format!("{pagination_subquery}\n{predicate_filter}"),
         }
     }
 }

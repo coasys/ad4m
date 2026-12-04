@@ -6,11 +6,9 @@
 //! not fit is recorded the same way, with the error on `debug_response` and
 //! not the prompt, so the next tick does not queue it again.
 //!
-//! A caller that must attach each committed slice under a scope before the
-//! next slice reads existing records passes a [`SliceScopeLink`]. The link
-//! uses that caller's snapshot from before the batch, so a slice's new bases
-//! are still fresh. A later failure leaves those edges in place. The sources
-//! are already consumed, so a retry would not write them.
+//! A caller that must attach created bases under scopes passes `mint_scopes`.
+//! Each slice writes its scope links in the commit that writes its bases, so
+//! a later slice's failure leaves earlier slices complete.
 //!
 //! The split lives on the interpretation run. The watch loop only needs a
 //! failure `InterpretationRun` to stop queueing that source; it does not
@@ -24,20 +22,7 @@ use super::{
 use crate::agent::AgentContext;
 use crate::perspectives::model_query::types::{ModelShape, Scope};
 use crate::perspectives::perspective_instance::PerspectiveInstance;
-use std::collections::HashSet;
 use std::ops::Range;
-
-/// Where to attach the bases a slice has just committed, before the next
-/// slice loads existing records.
-///
-/// `pre_existing` is the snapshot taken before any slice runs. Replacing it
-/// after a slice would make that slice's bases look pre-existing, and the
-/// parent edge would be skipped.
-pub(crate) struct SliceScopeLink<'a> {
-    pub mint_scope: &'a Scope,
-    pub pre_existing: &'a HashSet<String>,
-    pub processor_id: &'a str,
-}
 
 /// Run `transcript`, splitting it in half whenever the prompt does not fit
 /// the model window. A transient error stops the walk: halves already
@@ -56,7 +41,7 @@ pub(super) async fn split_overflowing_batch(
     emit_debug_events: bool,
     emit_ctx: Option<&crate::perspectives::auto_processor::events::InterpretationEmitContext>,
     flow_filter: Option<&[String]>,
-    slice_link: Option<&SliceScopeLink<'_>>,
+    mint_scopes: &[Scope],
 ) -> anyhow::Result<InterpretationOutcome> {
     if transcript.is_empty()
         || cursor.is_some_and(|cursor| cursor.sources.len() != transcript.len())
@@ -81,6 +66,7 @@ pub(super) async fn split_overflowing_batch(
             emit_debug_events,
             emit_ctx,
             flow_filter,
+            mint_scopes,
         )
         .await;
     }
@@ -121,23 +107,11 @@ pub(super) async fn split_overflowing_batch(
             emit_debug_events,
             emit_for_slice,
             flow_filter,
+            mint_scopes,
         )
         .await;
         match result {
-            Ok(outcome) => {
-                if let Some(link) = slice_link {
-                    crate::perspectives::auto_processor::watcher::link_fresh_bases(
-                        perspective,
-                        Some(link.mint_scope),
-                        &outcome.bases,
-                        link.pre_existing,
-                        context,
-                        link.processor_id,
-                    )
-                    .await?;
-                }
-                outcomes.push(outcome);
-            }
+            Ok(outcome) => outcomes.push(outcome),
             Err(error)
                 if crate::ai_service::prompt_does_not_fit(&error) && range_len(&range) > 1 =>
             {
@@ -250,12 +224,11 @@ mod tests {
     use crate::perspectives::interpretation::decode_literal_string;
     use crate::perspectives::interpretation::gather_transcript_sparql;
     use crate::perspectives::interpretation_test_support::{
-        ensure_db_init, graph_titles_lower, setup_perspective_no_llm, TASK_SDNA,
+        completion, ensure_db_init, graph_titles_lower, llama_model, setup_perspective_no_llm,
+        task_reply, TASK_SDNA,
     };
     use crate::perspectives::model_query::types::Scope;
-    use crate::types::{
-        AITask, AITaskInput, Endpoint, EndpointKind, LinkQuery, ModelInput, ModelType,
-    };
+    use crate::types::{AITask, AITaskInput, Endpoint, EndpointKind, LinkQuery};
 
     /// Per-message and per-request overhead in [`crate::ai_service`] `estimate_turns_tokens`.
     const MESSAGE_OVERHEAD_TOKENS: usize = 8;
@@ -279,41 +252,14 @@ mod tests {
         estimated.saturating_mul(11).saturating_add(9) / 10
     }
 
+    /// A parsed empty answer. A pass that has transcript items and receives
+    /// this is asked once more, so a test that counts one request per half
+    /// and is not about that retry answers with [`task_reply`] instead.
     const EMPTY_REPLY: &str =
         r#"{"choices":[{"message":{"content":"[]"},"finish_reason":"stop"}]}"#;
 
     fn body_text(request: &mockito::Request) -> String {
         String::from_utf8(request.body().unwrap().to_vec()).unwrap()
-    }
-
-    async fn llama_model(base_url: &str, max_num_ctx: u32) -> (AIService, String) {
-        AIService::init_global_instance().await.expect("AIService");
-        let service = AIService::global_instance()
-            .await
-            .expect("AIService instance");
-        service.wait_loaded().await;
-        // The name and the key are unique per call. Tests share one in-memory
-        // database, and mockito reuses a server address, which the endpoint
-        // table refuses to store twice under the same key.
-        let name = format!("overflow-{}", uuid::Uuid::new_v4());
-        let mut endpoint = Endpoint::for_test(&name, EndpointKind::LlamaServer, base_url, &name);
-        endpoint.max_num_ctx = Some(max_num_ctx);
-        Ad4mDb::with_global_instance(|db| db.insert_endpoint(&endpoint)).expect("insert endpoint");
-        let model_id = service
-            .add_model(ModelInput {
-                name: format!("overflow-{}", uuid::Uuid::new_v4()),
-                model_type: ModelType::Llm,
-                endpoint_id: endpoint.id,
-                remote_model: "m".into(),
-                native_tools: None,
-            })
-            .await
-            .expect("add model");
-        service
-            .set_default_model(ModelType::Llm, model_id.clone())
-            .await
-            .expect("default model");
-        (service, model_id)
     }
 
     fn user_prompt(
@@ -433,13 +379,21 @@ mod tests {
         );
 
         let mut upstream = mockito::Server::new_async().await;
+        // A flow proposal, not `[]` and not a new Task. This test counts the
+        // split, and its window is the floor for one turn: a Task from the
+        // first half is shown to the second and that prompt no longer fits.
+        // A proposal writes no instance, so the second prompt stays the size
+        // measured above. An empty answer would be asked once more.
+        let proposal = completion(
+            r#"{"instances":[],"flow_proposals":[{"instance":"ad4m://flow/instance/1","toState":"scoped"}]}"#,
+        );
         let alpha = upstream
             .mock("POST", "/v1/chat/completions")
             .match_request(|request| {
                 let body = body_text(request);
                 body.contains("TURN_ALPHA") && !body.contains("TURN_BETA")
             })
-            .with_body(EMPTY_REPLY)
+            .with_body(proposal.clone())
             .expect(1)
             .create_async()
             .await;
@@ -449,7 +403,7 @@ mod tests {
                 let body = body_text(request);
                 body.contains("TURN_BETA") && !body.contains("TURN_ALPHA")
             })
-            .with_body(EMPTY_REPLY)
+            .with_body(proposal)
             .expect(1)
             .create_async()
             .await;
@@ -519,13 +473,15 @@ mod tests {
         // the server is what refuses it.
         let window = 200_000u32;
         let mut upstream = mockito::Server::new_async().await;
+        // A record, not `[]`: this test counts the split. A half that has
+        // transcript items and answers with nothing is asked once more.
         let alpha = upstream
             .mock("POST", "/v1/chat/completions")
             .match_request(|request| {
                 let body = body_text(request);
                 body.contains("TURN_ALPHA") && !body.contains("TURN_BETA")
             })
-            .with_body(EMPTY_REPLY)
+            .with_body(task_reply("Split alpha"))
             .expect(1)
             .create_async()
             .await;
@@ -535,7 +491,7 @@ mod tests {
                 let body = body_text(request);
                 body.contains("TURN_BETA") && !body.contains("TURN_ALPHA")
             })
-            .with_body(EMPTY_REPLY)
+            .with_body(task_reply("Split beta"))
             .expect(1)
             .create_async()
             .await;
@@ -687,20 +643,6 @@ mod tests {
         }
     }
 
-    fn completion(content: &str) -> String {
-        serde_json::json!({
-            "choices": [{
-                "message": { "content": content },
-                "finish_reason": "stop"
-            }]
-        })
-        .to_string()
-    }
-
-    fn task_reply(title: &str) -> String {
-        completion(&format!(r#"[{{"class":"Task","title":"{title}"}}]"#))
-    }
-
     /// `window` leaves room for one half and refuses the two halves together.
     fn window_where_only_a_half_fits(raw_half: usize, raw_whole: usize, slack: usize) -> usize {
         let half = margin(raw_half);
@@ -831,7 +773,7 @@ mod tests {
             batch_min: 1,
             batch_max: 8,
             claim_ttl_ms: 60_000,
-            mint_scope: Some(mint.clone()),
+            mint_scopes: vec![mint.clone()],
             existing_scope: same_scope.then_some(mint),
             emit_debug_events: emit_debug,
             ..Default::default()
@@ -860,7 +802,7 @@ mod tests {
     }
 
     /// Half 1 commits a task. Half 2's transport error fails the call.
-    /// Half 1's task must still carry the mint_scope parent edge.
+    /// Half 1's task must still carry the mint-scope parent edge.
     #[tokio::test]
     async fn overflow_review_transport_error_still_links_the_committed_half() {
         let mut batch = prepare_split(
@@ -928,12 +870,12 @@ mod tests {
         assert_eq!(
             targets.len(),
             1,
-            "half 1's new record must have the mint_scope parent edge after the tick: {targets:?}"
+            "half 1's new record must have the mint-scope parent edge after the tick: {targets:?}"
         );
     }
 
     /// Half 1 commits a task. Half 2 is one item that still does not fit.
-    /// Half 1's task must still carry the mint_scope parent edge.
+    /// Half 1's task must still carry the mint-scope parent edge.
     #[tokio::test]
     async fn overflow_review_singleton_overflow_still_links_the_committed_half() {
         let mut batch =
@@ -973,11 +915,11 @@ mod tests {
         assert_eq!(
             targets.len(),
             1,
-            "half 1's new record must have the mint_scope parent edge after the tick: {targets:?}"
+            "half 1's new record must have the mint-scope parent edge after the tick: {targets:?}"
         );
     }
 
-    /// existing_scope and mint_scope are the same parent. Half 2 must see the
+    /// existing_scope and the mint scope are the same parent. Half 2 must see the
     /// record half 1 minted, and must not mint a second one with the same title.
     ///
     /// The `existing` block only gets a quarter of what the window leaves after
@@ -1044,7 +986,7 @@ mod tests {
         assert_eq!(
             scope_targets(&batch.perspective).await.len(),
             1,
-            "the one record has one mint_scope parent edge"
+            "the one record has one mint-scope parent edge"
         );
     }
 
@@ -1054,13 +996,15 @@ mod tests {
         let mut batch =
             prepare_split("overflow-events", 12_000, 12_000, 2_000, false, true, false).await;
         let mut upstream = mockito::Server::new_async().await;
+        // A record, not `[]`: this test counts one request per half. A half
+        // that has transcript items and answers with nothing is asked once more.
         let alpha = upstream
             .mock("POST", "/v1/chat/completions")
             .match_request(|request| {
                 let body = body_text(request);
                 body.contains("TURN_ALPHA") && !body.contains("TURN_BETA")
             })
-            .with_body(EMPTY_REPLY)
+            .with_body(task_reply("Split alpha"))
             .expect(1)
             .create_async()
             .await;
@@ -1070,7 +1014,7 @@ mod tests {
                 let body = body_text(request);
                 body.contains("TURN_BETA") && !body.contains("TURN_ALPHA")
             })
-            .with_body(EMPTY_REPLY)
+            .with_body(task_reply("Split beta"))
             .expect(1)
             .create_async()
             .await;

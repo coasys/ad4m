@@ -3,9 +3,10 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   EMPTY_REVISION,
+  isBatchCommit,
   linkHash,
   xorHex,
-  type PerspectiveDiff,
+  type CommitEntry,
 } from "./types.js";
 
 const SCHEMA = `
@@ -107,7 +108,8 @@ export interface AclChangeRow {
 export interface LinkRow {
   room_id: string;
   link_hash: string;
-  link_data: string;
+  /** The link's JSON; null for a link of a batch commit, whose data is in the batch at `sequence`. */
+  link_data: string | null;
   sequence: number;
 }
 
@@ -199,10 +201,13 @@ export class LinkServerDB {
          VALUES (?, ?, ?, ?)`
       ),
       removeLink: this.raw.prepare("DELETE FROM links WHERE room_id = ? AND link_hash = ?"),
-      getActiveLinkPage: this.raw.prepare(
+      getActiveLinksAfter: this.raw.prepare(
         `SELECT * FROM links
          WHERE room_id = ? AND sequence <= ? AND (sequence > ? OR (sequence = ? AND link_hash > ?))
-         ORDER BY sequence ASC, link_hash ASC LIMIT ?`
+         ORDER BY sequence ASC, link_hash ASC`
+      ),
+      countLinksAt: this.raw.prepare(
+        "SELECT COUNT(*) AS count FROM links WHERE room_id = ? AND sequence = ?"
       ),
 
       getNextSequence: this.raw.prepare(
@@ -215,9 +220,10 @@ export class LinkServerDB {
         `INSERT INTO diffs (room_id, sequence, diff_data, timestamp, author_did)
          VALUES (?, ?, ?, ?, ?)`
       ),
-      getDiffPageSince: this.raw.prepare(
-        "SELECT * FROM diffs WHERE room_id = ? AND sequence > ? ORDER BY sequence ASC LIMIT ?"
+      getDiffsSince: this.raw.prepare(
+        "SELECT * FROM diffs WHERE room_id = ? AND sequence > ? ORDER BY sequence ASC"
       ),
+      getDiff: this.raw.prepare("SELECT * FROM diffs WHERE room_id = ? AND sequence = ?"),
 
       createSession: this.raw.prepare(
         "INSERT OR REPLACE INTO sessions (token, room_id, did, expires_at) VALUES (?, ?, ?, ?)"
@@ -341,7 +347,7 @@ export class LinkServerDB {
   insertLink(
     roomId: string,
     linkHash: string,
-    linkData: string,
+    linkData: string | null,
     sequence: number
   ): boolean {
     const info = this.stmts.insertLink.run(roomId, linkHash, linkData, sequence);
@@ -355,22 +361,27 @@ export class LinkServerDB {
   }
 
   /**
-   * One page of the active links that were added at or before `upto`, in
+   * The active links that were added at or before `upto`, in
    * `(sequence, link_hash)` order, strictly after the cursor `after`
-   * (`{sequence: 0, hash: ""}` for the first page). A link added after
-   * `upto` gets a sequence above it, so the pages of one `upto` never shift:
-   * links removed meanwhile drop out, and the diff log after `upto` carries
-   * every change the pages miss.
+   * (`{sequence: 0, hash: ""}` for the first page), read lazily: the caller
+   * stops when its page is full. A link added after `upto` gets a sequence
+   * above it, so the pages of one `upto` never shift: links removed meanwhile
+   * drop out, and the diff log after `upto` carries every change the pages
+   * miss.
    */
-  getActiveLinkPage(
+  activeLinksAfter(
     roomId: string,
     upto: number,
-    after: { sequence: number; hash: string },
-    limit: number
-  ): LinkRow[] {
-    return this.stmts.getActiveLinkPage.all(
-      roomId, upto, after.sequence, after.sequence, after.hash, limit
-    ) as LinkRow[];
+    after: { sequence: number; hash: string }
+  ): IterableIterator<LinkRow> {
+    return this.stmts.getActiveLinksAfter.iterate(
+      roomId, upto, after.sequence, after.sequence, after.hash
+    ) as IterableIterator<LinkRow>;
+  }
+
+  /** How many active links the commit at `sequence` added: for a batch commit, the hashes of its links still active. */
+  countLinksAt(roomId: string, sequence: number): number {
+    return (this.stmts.countLinksAt.get(roomId, sequence) as { count: number }).count;
   }
 
   // ---- diffs (append-only log) ----
@@ -394,15 +405,24 @@ export class LinkServerDB {
     this.stmts.appendDiff.run(roomId, sequence, diffData, new Date().toISOString(), authorDid);
   }
 
-  /** At most `limit` diffs after `since`, in sequence order. */
-  getDiffPageSince(roomId: string, since: number, limit: number): DiffRow[] {
-    return this.stmts.getDiffPageSince.all(roomId, since, limit) as DiffRow[];
+  /** The diffs after `since`, in sequence order, read lazily: the caller stops when its page is full. */
+  diffsSince(roomId: string, since: number): IterableIterator<DiffRow> {
+    return this.stmts.getDiffsSince.iterate(roomId, since) as IterableIterator<DiffRow>;
+  }
+
+  getDiff(roomId: string, sequence: number): DiffRow | undefined {
+    return this.stmts.getDiff.get(roomId, sequence) as DiffRow | undefined;
   }
 
   /**
-   * Applies a PerspectiveDiff's additions/removals to the active link set
-   * (OR-Set: add-wins insert, remove-by-hash) and appends it to the
-   * append-only diff log, all in one transaction.
+   * Applies a commit's additions/removals to the active link set (OR-Set:
+   * add-wins insert, remove-by-hash) and appends to the append-only diff log
+   * the part that changed it, all in one transaction. A link already active
+   * is not added again, a link not active is not removed, and a link the
+   * commit also removes is not added, so a resent commit, or one whose
+   * additions and removals cancel out, appends nothing: the answer then carries `entry: null` and the
+   * room's current sequence and revision. A batch commit's links are stored
+   * without data; their data is the batch, kept in the diff log.
    *
    * Revision is maintained incrementally via XOR — O(1) per link, regardless
    * of room size. XOR is commutative and self-inverse: adding a hash XORs
@@ -410,25 +430,45 @@ export class LinkServerDB {
    */
   applyDiffAndAppend(
     roomId: string,
-    diff: PerspectiveDiff,
+    commit: CommitEntry,
     authorDid: string
-  ): { sequence: number; revision: string } {
+  ): { sequence: number; revision: string; entry: CommitEntry | null } {
+    const additions = isBatchCommit(commit)
+      ? commit.added.map((hash) => ({ hash, data: null }))
+      : commit.additions.map((link) => ({ hash: linkHash(link), data: JSON.stringify(link) }));
+    const removals = isBatchCommit(commit) ? commit.removed : commit.removals.map(linkHash);
+    const removing = new Set(removals);
     const run = this.raw.transaction(() => {
       const sequence = this.getNextSequence(roomId);
       let revision = this.getRoomRevision(roomId);
-      for (const link of diff.additions) {
-        const hash = linkHash(link);
-        const inserted = this.insertLink(roomId, hash, JSON.stringify(link), sequence);
+      const added = additions.map(({ hash, data }) => {
+        // The removal wins: a hash this commit also removes is not inserted,
+        // so an absent hash in both lists changes nothing.
+        const inserted = !removing.has(hash) && this.insertLink(roomId, hash, data, sequence);
         if (inserted) revision = xorHex(revision, hash);
+        return inserted;
+      });
+      const removed = removals.map((hash) => {
+        const deleted = this.removeLink(roomId, hash);
+        if (deleted) revision = xorHex(revision, hash);
+        return deleted;
+      });
+      if (!added.includes(true) && !removed.includes(true)) {
+        return { sequence: this.getMaxSequence(roomId), revision, entry: null };
       }
-      for (const link of diff.removals) {
-        const hash = linkHash(link);
-        const removed = this.removeLink(roomId, hash);
-        if (removed) revision = xorHex(revision, hash);
-      }
-      this.appendDiff(roomId, sequence, JSON.stringify(diff), authorDid);
+      const entry: CommitEntry = isBatchCommit(commit)
+        ? {
+          batch: commit.batch,
+          added: commit.added.filter((_, i) => added[i]),
+          removed: commit.removed.filter((_, i) => removed[i]),
+        }
+        : {
+          additions: commit.additions.filter((_, i) => added[i]),
+          removals: commit.removals.filter((_, i) => removed[i]),
+        };
+      this.appendDiff(roomId, sequence, JSON.stringify(entry), authorDid);
       this.stmts.updateRevision.run(revision, roomId);
-      return { sequence, revision };
+      return { sequence, revision, entry };
     });
     return run();
   }

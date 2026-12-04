@@ -4,6 +4,9 @@
   "description": "AD4M link language that syncs through a self-hosted link-server",
   "type": "module",
   "main": "index.ts",
+  "engines": {
+    "node": "^22.20.0 || >=24.7.0"
+  },
   "scripts": {
     "build": "deno run --allow-all esbuild.ts",
     "typecheck": "tsc --noEmit",

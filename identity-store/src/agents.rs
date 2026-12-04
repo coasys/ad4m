@@ -33,12 +33,12 @@
 use ad4m_hash_chain::{decode_ed25519_multikey, decode_proof_value};
 use ad4m_identity_core::{scid_of, verify_signed, AGENT_RECORD_DOMAIN};
 use ad4m_ldk::identity::AgentRecord;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 use crate::db::{self, from_sql, to_sql};
 use crate::error::ApiError;
-use crate::request::{Incoming, Signer};
+use crate::request::{Incoming, SignedTx, Signer};
 use crate::Store;
 
 /// How far a record's `version` (unix milliseconds) may lie ahead of the store's clock.
@@ -103,7 +103,7 @@ impl Store {
         }
         let text = serde_json::to_string(record).map_err(|e| ApiError::internal(e.to_string()))?;
         let mut conn = self.db.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = SignedTx::begin(&mut conn)?;
         if let Some(key) = did.strip_prefix("did:key:") {
             if decode_ed25519_multikey(key).is_none() {
                 return Err(ApiError::invalid(
