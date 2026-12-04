@@ -1,0 +1,84 @@
+//! The link verdicts of the web executor, through its public entry points (`boot`,
+//! `dispatch`), as a page sees them. The signature is checked for real on wasm32; every
+//! signer's log is unknown (no key map in the tab). See `web/stubs/AGENTS.md`.
+#![cfg(target_arch = "wasm32")]
+
+use rust_executor::agent::{create_signed_expression_anchored, AgentContext};
+use rust_executor::types::Link;
+use rust_executor::web::boot::{boot, dispatch};
+use serde_json::{json, Value};
+use wasm_bindgen_test::wasm_bindgen_test;
+
+async fn call(method: &str, params: Value) -> Value {
+    let frame = json!({ "id": 1, "type": method, "params": params }).to_string();
+    let reply: Value = serde_json::from_str(&dispatch(frame).await).expect("a JSON reply frame");
+    match reply.get("result") {
+        Some(result) => result.clone(),
+        None => panic!("{method} failed: {reply}"),
+    }
+}
+
+fn verdict(link: &Value) -> Value {
+    link.get("verdict").cloned().unwrap_or(Value::Null)
+}
+
+/// Adds `link` as a link expression and returns the verdict the executor gave it.
+async fn add_expression(uuid: &str, link: Value) -> Value {
+    let added = call(
+        "perspective.addLinkExpression",
+        json!({ "uuid": uuid, "link": link }),
+    )
+    .await;
+    verdict(&added)
+}
+
+#[wasm_bindgen_test]
+async fn links_get_the_verdict_their_signature_earns() {
+    boot("{}").expect("boot");
+    call("agent.generate", json!({ "passphrase": "p" })).await;
+    let uuid = call("perspective.create", json!({ "name": "verdicts" })).await["uuid"]
+        .as_str()
+        .expect("a perspective uuid")
+        .to_string();
+
+    // A link the agent signs: valid.
+    let own = call(
+        "perspective.addLink",
+        json!({ "uuid": uuid, "link": { "source": "s", "predicate": "p", "target": "t-own" } }),
+    )
+    .await;
+    let read = call(
+        "perspective.queryLinks",
+        json!({ "uuid": uuid, "target": "t-own" }),
+    )
+    .await;
+    assert_eq!(verdict(&read[0]), json!({ "kind": "valid" }), "{read}");
+
+    let bad = json!({ "kind": "invalid", "reason": "badSignature" });
+
+    // The agent's link, re-targeted after signing: the signature no longer holds.
+    let mut tampered = own.clone();
+    tampered["data"]["target"] = json!("t-tampered");
+    tampered.as_object_mut().unwrap().remove("verdict");
+    assert_eq!(add_expression(&uuid, tampered).await, bad);
+
+    // The agent's signature under another author.
+    let mut swapped = own.clone();
+    swapped["data"]["target"] = json!("t-swapped");
+    swapped["author"] = json!("did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK");
+    assert_eq!(add_expression(&uuid, swapped).await, bad);
+
+    // A good signature over an anchor: no log is known, so it cannot be checked.
+    let link = Link {
+        source: "s".into(),
+        predicate: Some("p".into()),
+        target: "t-anchored".into(),
+    };
+    let anchored = create_signed_expression_anchored(link, &AgentContext::main_agent(), Some(1))
+        .expect("sign with an anchor");
+    let anchored = serde_json::to_value(anchored).expect("serialize");
+    assert_eq!(
+        add_expression(&uuid, anchored).await,
+        json!({ "kind": "cantCheck" })
+    );
+}
