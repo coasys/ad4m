@@ -2394,6 +2394,9 @@ mod tests {
         let (main_did, _) = device_key(&main).unwrap();
         Ad4mDb::with_global_instance(|db| db.set_operator_record_for_test(None)).unwrap();
         Ad4mDb::with_global_instance(|db| db.clear_agent_identity_for_test(&main_did)).unwrap();
+        // Claims left by other tests: this store answers one state for every offer, so an
+        // accepted one would read as live.
+        Ad4mDb::with_global_instance(|db| db.clear_joins()).unwrap();
         let incept = test_service()
             .cosign_incept(&main, &incept_listing(&main, seed), false)
             .await
@@ -2402,7 +2405,7 @@ mod tests {
         let backend = Arc::new(RecordingStore::new(vec![incept.clone()], false));
         let service = service_on(backend.clone());
         let channel = crate::config::CustodyChannelForTest::on();
-        for id in offers {
+        for (i, id) in offers.iter().enumerate() {
             let offer = OfferString {
                 store: "https://store.example".into(),
                 scid: incept.scid.clone(),
@@ -2414,12 +2417,17 @@ mod tests {
                 .claim_for_main(&offer, Some(CUSTODY_ENC), None)
                 .await
                 .expect("a desktop's claim before the join goes ahead");
-            if accept {
+            if accept && i == 0 {
                 service
                     .claims()
                     .accept_join(&main, &offer.offer_id)
                     .await
                     .expect("the person here accepts");
+            } else if accept {
+                // `acceptJoin` takes one claim at a time; the further rows are written as
+                // they are, so a test can race two first-run bindings.
+                db(|db| db.set_join_accept(&offer.offer_id, crate::db::JoinAccept::Accepted))
+                    .unwrap();
             }
         }
         *backend.offer.lock().unwrap() = "claimed".into();
@@ -2879,6 +2887,8 @@ mod tests {
         let (main_did, _) = device_key(&main).unwrap();
         Ad4mDb::with_global_instance(|db| db.set_operator_record_for_test(None)).unwrap();
         Ad4mDb::with_global_instance(|db| db.clear_agent_identity_for_test(&main_did)).unwrap();
+        // Only this test's claims: its store would call another test's accepted one live.
+        Ad4mDb::with_global_instance(|db| db.clear_joins()).unwrap();
         let channel = crate::config::CustodyChannelForTest::on();
         let log = TestLog::new(69);
         let backend = Arc::new(RecordingStore::new(log.events.clone(), false));
@@ -2932,6 +2942,8 @@ mod tests {
         let (main_did, _) = device_key(&main).unwrap();
         Ad4mDb::with_global_instance(|db| db.set_operator_record_for_test(None)).unwrap();
         Ad4mDb::with_global_instance(|db| db.clear_agent_identity_for_test(&main_did)).unwrap();
+        // Only this test's claims: its store would call another test's accepted one live.
+        Ad4mDb::with_global_instance(|db| db.clear_joins()).unwrap();
         let channel = crate::config::CustodyChannelForTest::on();
         let log = TestLog::new(70);
         let service = service_on(Arc::new(RecordingStore::new(log.events.clone(), false)));

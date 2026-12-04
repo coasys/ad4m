@@ -6,7 +6,7 @@
 //! ```text
 //! {"cmd":"connect","url":"http://127.0.0.1:12000","token":""}  -> {"ok":true}
 //! {"cmd":"connect","url":"…","token":"","custody":true}         -> {"ok":true,"enc"}
-//! {"cmd":"prepareDevice"}                                       -> {"deviceString",…}
+//! {"cmd":"prepareDevice"}                                       -> {"sign","enc","device","expires"}
 //! {"cmd":"create","name":"Home","kind":"desktop-app"}           -> {"did","scid","seq","words","record"}
 //! {"cmd":"open","did":"did:scid:…","store":"http://…"}           -> {"link","offerString","offerId"}
 //! {"cmd":"scan","did":"…","store":"http://…","device":"coasys:device:1:…"} -> {"offerId"}
@@ -33,10 +33,13 @@
 //! `scan` is the holder scanning a device string: a bound offer whose ticket goes into the
 //! device's pre-join inbox; `waitClaim` and `confirm` then follow it as for `open`. `confirm`
 //! names the device's record entry (`kind` defaults to `server` for an `open` offer and to
-//! `desktop-app` for a scan) and with `keepMaster` puts the master key into its inbox.
-//! `sendMaster` answers the secret too, from the words this holder made it with, so a test
-//! can compare what the device takes. `record` and `master`/`record` fields answer a record
-//! write's version, or `{"error"}`.
+//! `desktop-app` for a scan) and with `keepMaster` puts the master key into its inbox; its
+//! `master` answers that message's id, `{"error"}`, or null when no key was to be sent.
+//! `sendMaster` answers the secret too, from the words this holder made it with (null for an
+//! identity another holder made), so a test can compare what the device takes. Every `record`
+//! field answers a record write's version, or `{"error"}`; the `record` command's `record`
+//! is the opened record itself. `answer` of a `confirm-revoke` answers the `revoke`'s `seq`
+//! in place of `id`.
 //!
 //! With `"custody": true` the holder is the device's custody service: it makes an enc key of its
 //! own (answered as `enc`) and reaches the executor through `WithEncKey`, which lists that key
@@ -68,7 +71,8 @@ use ad4m_identity_client::flows::revoke::revoke;
 use ad4m_identity_client::flows::rotate::rotate;
 use ad4m_identity_client::record::{self, Change};
 use ad4m_identity_client::{
-    ClientError, MemoryVault, OsRandom, Random, SoftEncKey, SystemClock, ViaExecutor, WithEncKey,
+    ClientError, MemoryVault, OsRandom, Random, Secret, SoftEncKey, SystemClock, ViaExecutor,
+    WithEncKey,
 };
 use ad4m_identity_core::link::{DeviceString, OfferKind};
 use ad4m_identity_core::record::{DeviceEntry, DeviceKind, HoldsMaster};
@@ -146,9 +150,10 @@ fn done(step: &Result<(), ClientError>) -> Value {
     }
 }
 
-/// The master #0 secret of each identity this holder made, base58btc, from the words: what
-/// `sendMaster` answers so a test can compare what the device takes. The flows never see it.
-type Masters = HashMap<String, String>;
+/// The master #0 secret of each identity this holder made, from the words: what
+/// `sendMaster` answers, base58btc, so a test can compare what the device takes. The flows
+/// never see it.
+type Masters = HashMap<String, Secret<[u8; 32]>>;
 
 /// The words of each identity this holder made, for `rotate`.
 type Phrases = HashMap<String, String>;
@@ -201,10 +206,7 @@ async fn create(
         .finish(executor, vault, this, &SystemClock, &OsRandom)
         .await
         .map_err(|e| e.to_string())?;
-    masters.insert(
-        created.did.clone(),
-        bs58::encode(master.to_bytes()).into_string(),
-    );
+    masters.insert(created.did.clone(), Secret::new(master.to_bytes()));
     let phrase = words.join(" ");
     phrases.insert(created.did.clone(), phrase.clone());
     Ok(json!({
@@ -512,7 +514,9 @@ async fn main() {
                         .map_err(|e| e.to_string())?;
                     Ok(json!({
                         "id": sent.message_id,
-                        "secret": masters.get(did),
+                        "secret": masters
+                            .get(did)
+                            .map(|secret| bs58::encode(secret.expose()).into_string()),
                         "record": written(&sent.record),
                     }))
                 }

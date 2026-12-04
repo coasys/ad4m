@@ -12,9 +12,9 @@
 //! over `true`: a device that took the key before that write landed stays `true`.
 //!
 //! **The retry list.** Each push is kept on the vault's retry list before the put and forgotten
-//! once the store takes it, or when the store refuses it for good. [`retry_pushes`], at each
-//! start and unlock, pushes what is left again until the store takes it or the key is no longer
-//! a device of the log.
+//! once the store takes it, or when the store refuses it for good. The caller calls
+//! [`retry_pushes`] at each start and unlock (nothing in this crate does), which pushes what is
+//! left again until the store takes it or the key is no longer a device of the log.
 //!
 //! The device's side ([`take_master`]): its custody service opens the key with its own enc key
 //! (`identity.takeMaster`, answered by [`crate::WithEncKey`] from the sealed inbox; the executor
@@ -55,7 +55,7 @@
 use ad4m_identity_core::build::Signer;
 use ad4m_identity_core::inbox::{InboxAddress, InboxError, MASTER_TTL_S};
 use ad4m_identity_core::link::may_keep_master;
-use ad4m_identity_core::record::{held_master, HoldsMaster, PrivateRecord};
+use ad4m_identity_core::record::{held_master, HoldsMaster, PrivateRecord, RecordError};
 use ad4m_identity_core::{Event, KelChain, KeyId};
 use ad4m_ldk::identity::InboxWrite;
 
@@ -65,7 +65,9 @@ use crate::request::{
     body_bytes, chain_of, check_used, log_of, master_at_head, master_log_of, master_request,
     scid_of, store_of, MasterPosition,
 };
-use crate::vault::{Forgot, KeySigner, MasterSigner, MasterUse, PendingPush, Stored, Vault};
+use crate::vault::{
+    Forgot, KeySigner, MasterSigner, MasterUse, PendingPush, Stored, Unlocked, Vault, VaultError,
+};
 use crate::{ClientError, Clock, Random};
 
 /// A master key put into a device's inbox.
@@ -110,14 +112,40 @@ pub struct Taken {
     pub record_pending: bool,
 }
 
-/// A refusal that a later try may pass: the store or the executor unreachable or busy, or a
-/// served log without what the master key was used at or signed (`request::check_used`).
-pub(crate) fn transient(e: &ClientError) -> bool {
+/// An answer a later try may change: the store or the executor unreachable or busy, or a served
+/// log without what the master key was used at or signed (`request::check_used`). A publish
+/// answered so may still land.
+pub(crate) fn unanswered(e: &ClientError) -> bool {
     matches!(e, ClientError::Rpc(RpcError { code, .. }) if *code >= 500 || *code == 429)
         || matches!(
             e,
             ClientError::ServedLog { .. } | ClientError::ForkedLog { .. }
         )
+}
+
+/// A refusal of a push that a later try may pass: [`unanswered`], or a vault that could not
+/// answer or whose unlock expired.
+fn transient(e: &ClientError) -> bool {
+    unanswered(e) || matches!(e, ClientError::Vault(_))
+}
+
+/// Who seals a push.
+#[derive(Clone, Copy)]
+pub(crate) enum Sealer<'a> {
+    /// The vault's master key, for as long as its unlock lasts.
+    Unlocked(&'a Unlocked),
+    /// The master key the 12 words derive: a rotation's hand-over, which opens no unlock.
+    Words(&'a KeySigner),
+}
+
+impl<'a> Sealer<'a> {
+    /// The signer at `now`.
+    fn signer(self, now: u64) -> Result<&'a dyn MasterSigner, VaultError> {
+        match self {
+            Sealer::Unlocked(unlocked) => unlocked.signer(now),
+            Sealer::Words(signer) => Ok(signer),
+        }
+    }
 }
 
 /// The device key `key_id` of `chain` that may be sent the master key: valid at the head,
@@ -138,7 +166,7 @@ fn keeper<'c>(
         .ok_or_else(|| ClientError::NotAKeeper(key_id.to_string()))
 }
 
-/// Puts the master key `signer` (the current one at `chain`'s head) into the joined inbox of
+/// Puts the master key of `sealer` (the current one at `chain`'s head) into the joined inbox of
 /// device `key_id` of `did`, sealed to its `enc` key in the log; refused unless the log
 /// `events` lets the device keep it ([`keeper`]). The push is on the vault's
 /// retry list from the start, and stays there when it fails in a way a later try may pass (the
@@ -150,7 +178,7 @@ pub(crate) async fn push<R: ExecutorRpc>(
     events: &[Event],
     chain: &KelChain,
     did: &str,
-    signer: &dyn MasterSigner,
+    sealer: Sealer<'_>,
     key_id: &str,
     clock: &dyn Clock,
     random: &dyn Random,
@@ -163,10 +191,12 @@ pub(crate) async fn push<R: ExecutorRpc>(
     };
     vault.keep_push(&pending)?;
     let put = async {
-        let by = master_at_head(chain, signer)?;
         let store = store_of(executor, did).await?;
         // Another flow may have used the master key at a later head since `chain` was read.
         check_used(vault, &scid, chain, None)?;
+        // After the last read: the unlock may have expired while the executor answered.
+        let signer = sealer.signer(clock.now())?;
+        let by = master_at_head(chain, signer)?;
         let address = InboxAddress::Joined {
             scid: scid.clone(),
             key_id: key_id.to_string(),
@@ -211,9 +241,8 @@ pub async fn send_master<R: ExecutorRpc>(
     let (events, chain) = master_log_of(executor, vault, did).await?;
     check_keeper(&events, &chain, key_id)?;
     let unlocked = vault.unlock(&scid, MasterUse::SendMaster, clock.now())?;
-    let signer = unlocked.signer(clock.now())?;
     send_with(
-        executor, vault, &events, &chain, did, signer, key_id, clock, random,
+        executor, vault, &events, &chain, did, &unlocked, key_id, clock, random,
     )
     .await
 }
@@ -237,13 +266,21 @@ pub(crate) async fn send_with<R: ExecutorRpc>(
     events: &[Event],
     chain: &KelChain,
     did: &str,
-    signer: &dyn MasterSigner,
+    unlocked: &Unlocked,
     key_id: &str,
     clock: &dyn Clock,
     random: &dyn Random,
 ) -> Result<Sent, ClientError> {
     let message_id = push(
-        executor, vault, events, chain, did, signer, key_id, clock, random,
+        executor,
+        vault,
+        events,
+        chain,
+        did,
+        Sealer::Unlocked(unlocked),
+        key_id,
+        clock,
+        random,
     )
     .await?;
     let record = mark_offered(executor, vault, did, vec![key_id.to_string()], random).await;
@@ -316,10 +353,13 @@ pub(crate) async fn mark_offered<R: ExecutorRpc>(
 /// Pushes again what the retry list keeps for `did`, the executor's identity, with one unlock
 /// when anything is left: a push whose device key is no longer a device of the log is
 /// forgotten; each push that passes marks its device `holdsMaster: "offered"` in one record
-/// write. A push whose device the record does not list (its entry write and its fallback both
-/// failed when it first ran) writes the entry first, `holdsMaster: false`: a device that took
-/// the key could not mark an entry that is not there, and would hold it with no record of it.
-/// When that entry write fails the push is skipped and stays on the retry list.
+/// write. A key goes only to a device the record lists when it is sent: right before each push,
+/// a device the record does not list (its entry write and its fallback both failed when it
+/// first ran, or a later version left it out) gets its entry written, `holdsMaster: false`: a
+/// device that took the key could not mark an entry that is not there, and would hold it with
+/// no record of it. When that entry write fails the push is skipped and stays on the retry list.
+/// A record that cannot be read stops the retry before the unlock; a distrusted writer's does
+/// not, as the entry write replaces it (`crate::record`).
 pub async fn retry_pushes<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -353,47 +393,53 @@ pub async fn retry_pushes<R: ExecutorRpc>(
     if live.is_empty() {
         return Ok(retried);
     }
-    let listed: Vec<KeyId> = record::read(executor, vault, did)
-        .await?
-        .map(|opened| opened.record.devices.into_keys().collect())
-        .unwrap_or_default();
+    // Before the unlock: a record that does not read is not worth a prompt.
+    match record::read(executor, vault, did).await {
+        Ok(_) | Err(ClientError::Record(RecordError::Distrusted(_))) => {}
+        Err(e) => return Err(e),
+    }
     let unlocked = vault.unlock(&scid, MasterUse::SendMaster, clock.now())?;
-    let signer = unlocked.signer(clock.now())?;
     let mut offered: Vec<KeyId> = Vec::new();
     for key_id in live {
-        if !listed.contains(&key_id) {
-            // Insert the entry only while the record still lacks it, checked on every attempt
-            // of the write: a device whose entry landed in between (holding the key, say)
-            // keeps it, and the push goes on.
-            let absent = |record: Option<&PrivateRecord>, _: &KelChain| match record
-                .and_then(|r| r.devices.get(key_id.as_str()))
-            {
-                Some(_) => Err(ClientError::Listed(key_id.clone())),
-                None => Ok(()),
-            };
-            let entry = record::write_if(
-                executor,
-                vault,
-                did,
-                &[Change::Device {
-                    key_id: key_id.clone(),
-                    // The confirm's name and kind were lost with its failed write.
-                    entry: record::generic_entry(&key_id),
-                }],
-                &absent,
-                random,
-            )
-            .await;
-            match entry {
-                Ok(_) | Err(ClientError::Listed(_)) => {}
-                Err(e) => {
-                    retried.pushes.push((key_id, Err(e)));
-                    continue;
-                }
+        // Insert the entry only while the record lacks it, checked on every attempt of the
+        // write: a device whose entry is there (holding the key, say) keeps it, and nothing is
+        // written.
+        let absent = |record: Option<&PrivateRecord>, _: &KelChain| match record
+            .and_then(|r| r.devices.get(key_id.as_str()))
+        {
+            Some(_) => Err(ClientError::Listed(key_id.clone())),
+            None => Ok(()),
+        };
+        let entry = record::write_if(
+            executor,
+            vault,
+            did,
+            &[Change::Device {
+                key_id: key_id.clone(),
+                // The confirm's name and kind were lost with its failed write.
+                entry: record::generic_entry(&key_id),
+            }],
+            &absent,
+            random,
+        )
+        .await;
+        match entry {
+            Ok(_) | Err(ClientError::Listed(_)) => {}
+            Err(e) => {
+                retried.pushes.push((key_id, Err(e)));
+                continue;
             }
         }
         let sent = push(
-            executor, vault, &events, &chain, did, signer, &key_id, clock, random,
+            executor,
+            vault,
+            &events,
+            &chain,
+            did,
+            Sealer::Unlocked(&unlocked),
+            &key_id,
+            clock,
+            random,
         )
         .await;
         if sent.is_ok() {

@@ -165,7 +165,7 @@ fn take_secret(value: &mut Value, method: &str, field: &str) -> Result<Secret<[u
         code: 502,
         message: format!("{method} answered no 32-byte {field}"),
     };
-    let Value::String(mut text) = value[field].take() else {
+    let Value::String(mut text) = value.get_mut(field).map(Value::take).unwrap_or_default() else {
         return Err(bad());
     };
     let decoded = bs58::decode(&text).into_vec();

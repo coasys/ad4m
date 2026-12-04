@@ -36,6 +36,9 @@ node --experimental-vm-modules --import tsx --test tests/*.test.ts
 npx tsc --noEmit
 ```
 
+The tests need Node 22.20+ on 22.x or 24.7+ (`engines` in `package.json`):
+`sealBatch` uses `CompressionStream("brotli")`, which older Node lacks.
+
 `AD4M_LDK_ENTRY` env var overrides the default `../../ad4m-ldk/js/lib/index.js`
 resolution (both in `esbuild.ts` and `tsconfig.json`'s `paths`) — same
 override mechanism as the standalone repo, just a different default target.
@@ -52,9 +55,9 @@ src/store.ts               — local link store (indexed) + sync cursor (revisio
 src/api.ts                  — typed HTTP client, one function per server endpoint
 src/auth.ts                  — DID challenge-response + JWT-expiry-driven token refresh
 src/ws-client.ts               — WebSocket lifecycle: typed dispatch, send queue, exponential-backoff reconnect
-src/sync.ts                     — commit / catch-up / bootstrap; the ONE inbound path (openOrHold → applyAndEmit), held links (retryHeld)
+src/sync.ts                     — commit / catch-up / bootstrap; the ONE inbound path (applyInboundCommit → openedOrHeld → applyAndEmit), held links (retryHeld)
 src/telepresence.ts              — online-agent roster + outbound signal/broadcast/status
-src/encryption.ts                 — room keys sealed to DIDs via the executor, key ring, AES-256-GCM link encryption
+src/encryption.ts                 — room keys sealed to DIDs via the executor, key ring, commit batches (sealBatch/openBatch)
 src/room-keys.ts                   — admin rotation (seals to every ACL member) and any member's grants
 tests/*.test.ts                    — node:test + tsx, one file per pure module, all use mock adapters (no real network/WS/Deno)
 ```
@@ -77,17 +80,24 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
 - **`applyAndEmit` (src/sync.ts) is the only place that calls `emitDiff`.**
   The AD4M executor discards `perspectiveSyncSync()`'s return value —
   `emitPerspectiveDiff` is the only thing that makes an inbound link
-  queryable. HTTP catch-up (`catchUp()` → `applyInboundWireDiff`), the
+  queryable. HTTP catch-up (`catchUp()` → `applyInboundCommit`), the
   WebSocket `"diff"` handler (wired in `index.ts`), the startup snapshot
-  (`bootstrap()`) and `retryHeld()` all go through `openOrHold` and
-  `applyAndEmit`. It emits the change to the store (additions it lacked,
+  (`bootstrap()`) and `retryHeld()` all go through `openedOrHeld` and
+  `applyAndEmit`. Opening a batch is async, so this work runs one item at a
+  time in arrival order (`inOrder`): a small push must not overtake a large
+  batch before it. It emits the change to the store (additions it lacked,
   removals of links it held), so every link that enters the store is
   emitted once and repeats emit nothing. If you add a new inbound-diff
   source, route it through these — do not call `store.applyDiff` + emit
   separately.
-- **A link no key opens yet is held, never dropped.** `openOrHold` stores it
-  under `held/<link_hash>` with its op; a later op on the same link replaces
-  it. `retryHeld()` opens what the key ring opens: `setupKeyRing` calls it
+- **A link no key opens yet is held, never dropped.** `openedOrHeld` stores
+  the batch under `held-batch/<sequence>` and each hash it names under
+  `held/<link_hash>` with its op and that sequence; a later op on the same
+  link replaces it (an accepted local `commit` too: it releases the held ops
+  of older batches on its links), and a batch no held link names any more is
+  dropped. `retryHeld()` opens what the key ring opens, then releases each
+  record still held and applies its op with no `await` between them, so the host never
+  stores one without the other: `setupKeyRing` calls it
   after every successful load, `catchUp` at the end of every cycle (re-reading
   `/keys` first while anything is held). Because nothing is lost the cursor
   may move past held links; there is no recovery re-bootstrap, key-ring-size
@@ -113,12 +123,14 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   does not hash to the room's revision renders again (below). The host's
   `httpFetch` deadline is a fixed 10 s for every call, and the language
   cannot raise it for `/render`.
-- **A link the key it names does not open costs that link only.** Its
+- **A batch the key it names does not open costs that batch only.** Its
   ciphertext or payload is malformed, and a key version is fixed by its
-  rotation's commitment, so no key ever opens it: `openWireLink` logs it and
-  returns `UNOPENABLE`, inbound skips it and `retryHeld` releases it. It must
-  never throw: a throw aborts the rest of a catch-up batch whose cursor has
-  already moved, and the held links `retryHeld` released before it.
+  rotation's commitment, so no key ever opens it: `openWireBatch` logs it and
+  returns `UNOPENABLE`, inbound skips it and `retryHeld` releases its links.
+  It must never throw: a throw aborts the rest of a catch-up page whose
+  cursor has already moved, and the held links `retryHeld` released before
+  it. An entry that is not a batch commit (a per-link diff) is skipped the
+  same way, with a log line.
 - **Commit: the store follows the server, nothing is echoed.**
   `sync.commit()` writes a diff to the language's store only after the
   server accepted the POST, so a failed commit leaves no local-only links.
@@ -127,11 +139,12 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   re-index and re-publish every link). When the server's answer puts the
   commit at exactly cursor + 1 the cursor moves past it, so catch-up does
   not fetch our own links back; otherwise another agent's diff is in
-  between and the cursor stays.
+  between and the cursor stays. A commit that changed nothing on the
+  server (a resend) gets a reply with no sequence and leaves the cursor.
 - **The first-load snapshot is paged and resumable.** `bootstrap()` stores
   `render/progress` before the first `/render` page and after each one.
   While a render is stored, `catchUp()` does not tail `/sync`: the snapshot
-  replaces the log up to its `upto`. `applyInboundWireDiff` applies nothing then either: a WebSocket
+  replaces the log up to its `upto`. `applyInboundCommit` applies nothing then either: a WebSocket
   push before the first page is inside the snapshot, one after it is in the
   tail. The render's last page is followed by the tail from `upto`, inside
   the same single flight. Nothing is removed after the last page: a fresh
@@ -166,9 +179,24 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   0 never rendered again. The render only adds, so a link the store holds
   and the room does not (or one no key opens) keeps it unknown until the
   next start's heal.
-- **Encrypted links are base64.** `encryptLinkForWire` writes ciphertext and
-  nonce in base64, `decryptLinkFromWire` reads base64. (Sealed key boxes are
-  hex: that is the host contract's format, not the link wire format.)
+- **A commit is one sealed batch.** `sealBatch` brotli-compresses the JSON
+  `{additions, removals}` (the `CompressionStream` the runtime provides:
+  Deno's runs at quality 6, Node's in the tests at 11, which is slower),
+  then seals it once with AES-256-GCM under the newest key version. JSON
+  past `MAX_BATCH_BYTES` (10 MiB of diff JSON, before compression) is not
+  sealed, and `openBatch` stops decompressing there, so a brotli bomb from another
+  member fails instead of filling the memory. The
+  commit posts `{batch: {ciphertext, nonce, key_version}, added, removed}`:
+  the link hashes (`wireLinkHash`) travel in the clear for the server's
+  OR-Set, the links do not. Ciphertext and nonce are base64. The server's
+  request limit (10 MiB by default) is a different limit: it counts the whole
+  request body, base64 ciphertext and hash lists included. A batch can
+  carry links the server already held; the hash lists name the ones this
+  commit or render applies (`named`), so a link is applied only where its
+  hash is listed. This language speaks only batches, so it serves rooms
+  made with it; a room an older bundle wrote per link stays with that
+  bundle. (Sealed key boxes are hex: that is the host contract's format,
+  not the link wire format.)
 - **The executor owns the outbox; the language keeps none.** `commit`
   (index.ts) awaits the POST and throws on any failure (server down,
   refused, key ring not ready). The executor then keeps the diff in its
@@ -198,10 +226,10 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   branch — it duplicates state that's already correctly tracked by the
   sequence cursor and is an easy place to reintroduce a missed-diff bug.
 - **Local store is always plaintext.** E2E encryption operates only at the
-  wire boundary (`encryptLinkForWire`/`decryptLinkFromWire` in
-  `src/encryption.ts`, called from `src/sync.ts`'s `toWireLink`/
-  `openWireLink`). Every room is E2E: `toWireLink` throws without a key
-  ring and `openWireLink` skips a plaintext link. `render()`/`queryLinks()`
+  wire boundary (`sealBatch`/`openBatch` in `src/encryption.ts`, called from
+  `src/sync.ts`'s `commit` and `openWireBatch`). Every room is E2E: `commit`
+  throws without a key ring and inbound skips an entry that is not a sealed
+  batch. `render()`/`queryLinks()`
   never deal with ciphertext — if you're touching decryption logic outside
   `sync.ts`'s wire-translation functions, you're probably in the wrong
   place.
@@ -244,7 +272,8 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   It does NOT fire on presence events (`onPeerJoined` is reconnect/wake, not
   ACL change — rotating there would mint a new version on every reconnect).
   `performKeyGrants()` runs on every member that holds keys (at init, after
-  every sync, on `onPeerJoined`) and seals the versions it holds to ACL
+  every sync, also one whose catch-up failed, and on `onPeerJoined`, which
+  the server also sends when a member lacking a key signs in) and seals the versions it holds to ACL
   members lacking them (idempotent; the server keeps the first box per member
   and version and refuses versions the granter lacks). A member whose key
   status is `pending` (no box it holds opens: no member holding a key has
@@ -268,10 +297,9 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   `tests/encryption.test.ts` is pinned in
   `rust-executor/src/agent/sealed_box.rs` too: changing the format orphans
   every sealed room key.
-- **E2E encryption wire format is unified.** Both client and server use
-  the same `EncryptedLinkData` shape (`{ciphertext, nonce}`) in the link's
-  `data` field for encrypted rooms — no separate `encrypted` field. The
-  server treats link data as opaque (no E2E validation at commit time)
+- **E2E encryption wire format.** Client and server share the
+  `EncryptedBatch` shape (`{ciphertext, nonce, key_version}`) of a batch
+  commit. The server treats the batch as opaque (it checks only its shape)
   and stores only sealed `encryptedKey` boxes (the executor's sealed box:
   ephemeral X25519 ECDH + HKDF-SHA256 + AES-256-GCM). Key generation and
   sealing happen exclusively client-side. The server stores no member keys:

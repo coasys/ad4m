@@ -92,12 +92,15 @@ fn holds_named_key(vault: &dyn Vault, kept: &Event, chain: &KelChain) -> Result<
 /// What a flow is about to publish, which decides the kept event it may replace.
 #[derive(Clone, Copy)]
 pub(crate) enum Publishing<'a> {
-    /// A `revoke` or `unlink` of these keys; empty for any other use of the master key.
-    Ending(&'a [KeyId]),
+    /// A `revoke` or `unlink` of these keys, as far as the [`Ending`]; empty for any other use
+    /// of the master key.
+    Ending(&'a [KeyId], Ending),
     /// A `rotate`, from the words.
     Rotation {
         /// The keys the flow revokes after it.
         revokes: &'a [KeyId],
+        /// How far that `revoke` ends them.
+        how: Ending,
     },
 }
 
@@ -162,11 +165,14 @@ pub(crate) fn check_used(
     chain: &KelChain,
     replaces: Option<&Head>,
 ) -> Result<(), ClientError> {
-    let kept = match vault.pending_publish(scid)? {
-        Some(event) => Some(place_of(&event)?).filter(|place| Some(place) != replaces),
-        None => None,
+    // Each is read on its own: what one read fails to answer does not hide what the other does.
+    let kept = vault.pending_publish(scid);
+    let used = vault.head_used(scid);
+    let kept_place = match &kept {
+        Ok(Some(event)) => Some(place_of(event)?).filter(|place| Some(place) != replaces),
+        _ => None,
     };
-    let named = [vault.head_used(scid)?, kept];
+    let named = [used.as_ref().ok().cloned().flatten(), kept_place];
     let served = chain.head().seq;
     if let Some(used) = named.iter().flatten().map(|n| n.seq).max() {
         if served < used {
@@ -176,7 +182,28 @@ pub(crate) fn check_used(
     if let Some(other) = named.iter().flatten().find(|n| !shows(chain, n)) {
         return Err(ClientError::ForkedLog { seq: other.seq });
     }
+    kept?;
+    used?;
     Ok(())
+}
+
+/// [`check_used`] before a record write seals on `chain`. A kept `rotate` that ends no key and is
+/// the next event of `chain` does not count: it is on its way to the log (another app of this vault
+/// rotates), and a record sealed on `chain` reaches the same devices as one sealed after it. So a
+/// device write, such as the one that removes the master key, does not wait for that rotation.
+pub(crate) fn check_used_for_seal(vault: &dyn Vault, chain: &KelChain) -> Result<(), ClientError> {
+    let head = chain.head();
+    let on_its_way = match vault.pending_publish(chain.id())? {
+        Some(kept)
+            if matches!(&kept.op, Op::Rotate { unlink, .. } if unlink.is_empty())
+                && kept.seq == head.seq + 1
+                && kept.prev.as_ref() == Some(&head.hash) =>
+        {
+            Some(place_of(&kept)?)
+        }
+        _ => None,
+    };
+    check_used(vault, chain.id(), chain, on_its_way.as_ref())
 }
 
 /// [`log_of`] for a use of the master key, so a flow calls it before its unlock, and again for
@@ -187,18 +214,57 @@ pub(crate) async fn master_log_of<R: ExecutorRpc>(
     vault: &dyn Vault,
     did: &str,
 ) -> Result<(Vec<Event>, KelChain), ClientError> {
-    master_log_ending(executor, vault, did, &[]).await
+    let log = master_log_ending(executor, vault, did, &[], Ending::Unlink).await?;
+    Ok((log.events, log.chain))
 }
 
-/// [`master_log_of`] for a flow about to end the keys `ends` with a `revoke` or `unlink`
-/// ([`master_log_for`]).
+/// How far an event ends the trust in a key, the least first. An event replaces a kept one that
+/// cannot land only when it ends at least as far: an `unlink` leaves what the key signed before
+/// it valid, and a `revoke` without a `since` what it signed up to the `revoke`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Ending {
+    Unlink,
+    Revoke,
+    RevokeSince,
+}
+
+impl Ending {
+    /// How far a `revoke` with this `since` ends its keys.
+    pub(crate) fn revoking(since: Option<u64>) -> Self {
+        match since {
+            Some(_) => Ending::RevokeSince,
+            None => Ending::Revoke,
+        }
+    }
+
+    /// How far the event `op` ends. One that ends no key is the least.
+    fn of(op: &Op) -> Self {
+        match op {
+            Op::Revoke { since, .. } => Ending::revoking(*since),
+            _ => Ending::Unlink,
+        }
+    }
+}
+
+/// A log read for a use of the master key ([`master_log_for`]).
+pub(crate) struct MasterLog {
+    pub events: Vec<Event>,
+    pub chain: KelChain,
+    /// The place of the kept event that cannot land and that the flow may replace: what it hands
+    /// to [`publish_by_master`].
+    pub replaces: Option<Head>,
+}
+
+/// [`master_log_of`] for a flow about to end the keys `ends`, as far as `how`, with a `revoke`
+/// or `unlink` ([`master_log_for`]).
 pub(crate) async fn master_log_ending<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
     did: &str,
     ends: &[KeyId],
-) -> Result<(Vec<Event>, KelChain), ClientError> {
-    master_log_for(executor, vault, did, Publishing::Ending(ends)).await
+    how: Ending,
+) -> Result<MasterLog, ClientError> {
+    master_log_for(executor, vault, did, Publishing::Ending(ends, how)).await
 }
 
 /// [`master_log_of`] for a flow about to publish `next`.
@@ -213,31 +279,31 @@ pub(crate) async fn master_log_ending<R: ExecutorRpc>(
 /// publish was refused as an event ([`publish_marking_refusal`]) is not sent again. A kept
 /// `rotate` goes out only while the vault holds its key ([`holds_named_key`]), and never from a
 /// rotation, which builds its own (one sent again would rotate twice, and another flow sharing
-/// the vault may still be sending it). The kept event
-/// cannot land when it does not go out (marked refused included), when the executor refuses
-/// that publish for good, or when the log holds another event at its seq (a device's
-/// self-`unlink`, or another holder of the master key, was first). Then a kept event with no key left to end ([`still_to_end`]) is
-/// forgotten: its work is done or it can never land, and a kept `add` ends no key, so a log
-/// without it holds no key that a log with it revoked. A kept `revoke` or `unlink` with keys
-/// left is replaced by a flow that ends every one of them (so the person can sign it again on
-/// the served head, also a `since` the store refused, one before the key's `add`), or by a
-/// rotation after which the flow revokes them; only that event, so one another flow kept
-/// meanwhile still counts. A kept `rotate` to a master the log does not list is replaced by a
-/// rotation only. When another event holds its seq, a flow that narrows trust also goes past it
-/// ([`passes_a_taken_rotate`]): the rotate stays kept and the mark stays where it is, so every
-/// other flow is still refused [`ClientError::ForkedLog`]. A kept event is forgotten only after
-/// the log passed [`check_used`] and the mark was raised to its head, also where the log shows
-/// the event. The mark gives way to none of this.
+/// the vault may still be sending it). The kept event cannot land when it does not go out
+/// (marked refused included), when the executor refuses that publish for good, or when the log
+/// holds another event at its seq (a device's self-`unlink`, or another holder of the master
+/// key, was first). Then a kept event with no key left to end ([`still_to_end`]) is forgotten:
+/// its work is done or it can never land, and a kept `add` ends no key, so a log without it
+/// holds no key that a log with it revoked. A kept `revoke` or `unlink` with keys left is
+/// replaced by a flow that ends every one of them and reaches at least as far ([`Ending`]), or
+/// by a rotation that revokes them so after it. The person can then sign it again on the served
+/// head (also a `since` the store refused, one before the key's `add`). Only that event is
+/// replaced, so one another flow kept meanwhile still counts. A kept `rotate` to a master the
+/// log does not list is replaced by a rotation only. When another event holds its seq, a flow
+/// that narrows trust also goes past it ([`passes_a_taken_rotate`]): the rotate stays kept and
+/// the mark stays where it is, so every other flow is still refused [`ClientError::ForkedLog`].
+/// A kept event is forgotten only after the log passed [`check_used`] and the mark was raised
+/// to its head, also where the log shows the event. The mark gives way to none of this.
 pub(crate) async fn master_log_for<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
     did: &str,
     next: Publishing<'_>,
-) -> Result<(Vec<Event>, KelChain), ClientError> {
+) -> Result<MasterLog, ClientError> {
     let (mut events, mut chain) = log_of(executor, did).await?;
-    let (ends, rotates) = match next {
-        Publishing::Ending(ends) => (ends, false),
-        Publishing::Rotation { revokes } => (revokes, true),
+    let (ends, how, rotates) = match next {
+        Publishing::Ending(ends, how) => (ends, how, false),
+        Publishing::Rotation { revokes, how } => (revokes, how, true),
     };
     let narrows = !rotates && !ends.is_empty();
     let mut replaces = None;
@@ -266,7 +332,9 @@ pub(crate) async fn master_log_for<R: ExecutorRpc>(
         if refused || taken {
             match still_to_end(&kept, &chain) {
                 Some(left) => {
-                    if left.iter().all(|id| ends.contains(id)) {
+                    let covers =
+                        how >= Ending::of(&kept.op) && left.iter().all(|id| ends.contains(id));
+                    if left.is_empty() || covers {
                         replaces = Some(place.clone());
                     }
                     done = left.is_empty().then_some(place);
@@ -286,7 +354,11 @@ pub(crate) async fn master_log_for<R: ExecutorRpc>(
         other => other.map(|()| true)?,
     };
     if passes {
-        return Ok((events, chain));
+        return Ok(MasterLog {
+            events,
+            chain,
+            replaces,
+        });
     }
     let marked = vault.mark_head_used(chain.id(), &chain.head());
     let noted = marked.is_ok();
@@ -301,7 +373,11 @@ pub(crate) async fn master_log_for<R: ExecutorRpc>(
             }
         }
     }
-    Ok((events, chain))
+    Ok(MasterLog {
+        events,
+        chain,
+        replaces,
+    })
 }
 
 /// Sends `event`, kept at `place`, to the executor. A 400 refuses the event itself, so the vault
@@ -323,24 +399,33 @@ async fn publish_marking_refusal<R: ExecutorRpc>(
 }
 
 /// Publishes `event`, which a master key signed on the log `on`: kept in the vault first
-/// ([`Vault::keep_publish`]), so the mark stands whatever the executor answers. Once the
-/// executor takes it, the head mark holds it instead ([`mark_published`]). A `revoke` or
-/// `unlink` is published also when the vault cannot keep it ([`unless_narrowing`]); an `add` or
-/// a `rotate` is not. A `revoke` or `unlink` that goes past a taken kept `rotate`
-/// ([`passes_a_taken_rotate`]) is neither kept nor marked: the vault holds one kept event per
-/// identity, and the rotate stays. The same for an event the words signed.
+/// ([`Vault::keep_publish`], with `replaces` from the flow's [`MasterLog`]), so the mark stands
+/// whatever the executor answers. When another flow signed first, nothing is published
+/// ([`ClientError::SignedMeanwhile`]). Once the executor takes it, the head mark holds it
+/// instead ([`mark_published`]). A `revoke` or `unlink` is published also when the vault cannot
+/// keep it ([`unless_narrowing`]); an `add` or a `rotate` is not. A `revoke` or `unlink` that
+/// goes past a taken kept `rotate` ([`passes_a_taken_rotate`]) is neither kept nor marked: the
+/// vault holds one kept event per identity, and the rotate stays. The same for an event the
+/// words signed.
 pub(crate) async fn publish_by_master<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
     on: &KelChain,
     event: &Event,
+    replaces: Option<&Head>,
 ) -> Result<SignedHead, ClientError> {
+    let place = place_of(event)?;
     let narrows = matches!(event.op, Op::Revoke { .. } | Op::Unlink { .. });
     if narrows && passes_a_taken_rotate(vault, on)? {
         return Ok(executor.publish(std::slice::from_ref(event)).await?);
     }
-    unless_narrowing(vault.keep_publish(event), narrows)?;
-    let head = publish_marking_refusal(executor, vault, event, &place_of(event)?).await?;
+    match vault.keep_publish(event, replaces) {
+        Ok(true) => {}
+        Ok(false) => return Err(ClientError::SignedMeanwhile { seq: event.seq }),
+        Err(_) if narrows => {}
+        Err(e) => return Err(e.into()),
+    }
+    let head = publish_marking_refusal(executor, vault, event, &place).await?;
     mark_published(vault, event);
     Ok(head)
 }

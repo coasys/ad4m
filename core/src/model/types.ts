@@ -87,14 +87,14 @@ export type Order = { [propertyName: string]: "ASC" | "DESC" };
  * Reusable across contexts that need to identify "the subtree under node X
  * linked via predicate P": query-time filtering as a `parent` filter on a
  * `ModelQuery` (the "all Messages belonging to Channel X" case) AND
- * AutoProcessor's `existingScope` / `mintScope` fields — the former
+ * AutoProcessor's `existingScope` / `mintScopes` fields — the former
  * constrains dedup lookups; the latter turns each new mint into a child
- * link under the given node.
+ * link under each given node.
  *
  * **Model form** (preferred for parent-filter queries) — predicate
  * auto-resolved from the parent model's relation metadata. Use `field` to
  * disambiguate when the parent has multiple relations targeting the same
- * child class. AutoProcessor `mintScope` requires the **Raw form** because
+ * child class. AutoProcessor `mintScopes` entries require the **Raw form** because
  * only Raw carries an explicit linking predicate; `Model` scopes have no
  * predicate to write.
  *

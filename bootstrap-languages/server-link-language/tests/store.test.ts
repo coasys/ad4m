@@ -295,12 +295,11 @@ class CountingStorage extends MockStorage {
 
 /** The revision as sync.ts computed it before the running XOR, from the
  *  whole store and every held op: the value linksRevision must keep. */
-function revisionFromScratch(): string | null {
+function revisionFromScratch(): string {
     const hashes = new Set(store.allLinks().links.map(wireLinkHash));
     for (const held of store.heldLinks()) {
-        if (!held.link.link_hash) return null;
-        if (held.op === "add") hashes.add(held.link.link_hash);
-        else hashes.delete(held.link.link_hash);
+        if (held.op === "add") hashes.add(held.id);
+        else hashes.delete(held.id);
     }
     const acc = new Uint8Array(32);
     for (const h of hashes) {
@@ -352,7 +351,7 @@ describe("store: linksRevision", () => {
         assert.equal(storage.listings, 0, "no list after the migration");
     });
 
-    it("applies held ops as before: a held add counts, a held removal does not, no link_hash is null", () => {
+    it("applies held ops as before: a held add counts, a held removal does not", () => {
         const storage = new CountingStorage();
         initAdapters({ storage });
         store.putLink(a);
@@ -360,9 +359,9 @@ describe("store: linksRevision", () => {
         store.linksRevision();
 
         const c = makeLink({ target: "expr://c" });
-        store.holdLink(wireLinkHash(c), "add", { link_hash: wireLinkHash(c) });
-        store.holdLink(wireLinkHash(a), "remove", { link_hash: wireLinkHash(a) });
-        store.holdLink(wireLinkHash(b), "add", { link_hash: wireLinkHash(b) });
+        store.holdLink(wireLinkHash(c), "add", 1);
+        store.holdLink(wireLinkHash(a), "remove", 1);
+        store.holdLink(wireLinkHash(b), "add", 1);
         const expected = revisionFromScratch();
         assert.equal(store.linksRevision(), expected);
 
@@ -373,16 +372,12 @@ describe("store: linksRevision", () => {
         store.releaseHeld(wireLinkHash(a));
         assert.equal(store.linksRevision(), revisionFromScratch(), "a released op no longer counts");
 
-        store.holdLink("nonce-x", "add", { data: { ciphertext: "x", nonce: "x" } as any });
-        assert.equal(store.linksRevision(), null);
-        assert.equal(revisionFromScratch(), null);
-
         store.clearHeld();
         assert.equal(store.linksRevision(), revisionFromScratch());
 
         storage.listings = 0;
         store.linksRevision();
-        store.holdLink(wireLinkHash(a), "remove", { link_hash: wireLinkHash(a) });
+        store.holdLink(wireLinkHash(a), "remove", 1);
         store.linksRevision();
         assert.equal(storage.listings, 1, "held again: the stored hashes are listed once, then kept");
         store.linksRevision();
