@@ -9,6 +9,7 @@ pub mod agent;
 #[path = "api/mod_wasm.rs"]
 pub mod api;
 pub mod billing;
+pub mod call_diag;
 pub mod config;
 pub mod config_file;
 pub mod db;
@@ -17,7 +18,9 @@ mod events;
 mod globals;
 pub mod helpers;
 pub mod log_files;
+pub mod log_filter;
 pub mod logging;
+pub mod metrics;
 pub mod perspectives;
 pub mod presence;
 #[path = "web/prolog_service/mod.rs"]

@@ -20,7 +20,7 @@
 use log::{LevelFilter, Log, Metadata, Record};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, RwLock};
-use std::time::{Duration, Instant};
+use crate::rt::time::{Duration, Instant};
 
 /// How long an override lasts when the caller names no time.
 pub const DEFAULT_TTL: Duration = Duration::from_secs(1800);
