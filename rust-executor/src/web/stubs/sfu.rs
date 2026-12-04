@@ -1,9 +1,16 @@
 //! `crate::sfu` on wasm32: no call hosting (str0m) in the web executor. Only the event
-//! payload types and the config types (`IceServer`), the native `sfu/types.rs` by path, so the
+//! payload types and the config types (`IceServer`, `IceServerSetting`), the native `sfu/types.rs` by path, so the
 //! event list keeps its topics and the config file parses as on native.
 
 #[path = "../../sfu/types.rs"]
 mod types;
+
+/// The configured ICE server entry (`sfu_ice_servers`), the native file by path, so the config
+/// file parses as on native. Nothing mints TURN credentials here: no call is hosted.
+#[path = "../../sfu/ice_servers.rs"]
+mod ice_servers;
+
+pub use ice_servers::IceServerSetting;
 
 pub use types::{
     IceServer, SfuCallRenegotiationOffer, SfuDataMessage, SfuMigrateEvent, SfuRoomRoster,

@@ -21,11 +21,11 @@
 //!
 //! [`PerspectiveInstance`]: crate::perspectives::perspective_instance::PerspectiveInstance
 
+use crate::rt::time::{Duration, Instant};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
-use crate::rt::time::{Duration, Instant};
 
 /// Counters of one perspective.
 #[derive(Debug, Default)]

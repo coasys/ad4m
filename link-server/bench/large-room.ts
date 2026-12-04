@@ -1,35 +1,57 @@
 /**
  * Large-room benchmark for the paged /render and /sync: bytes and time for
  * the whole room and for its largest and slowest page, with and without
- * compression.
+ * compression, and the bytes the server stores per link, at BATCH links per
+ * commit and at BULK_BATCH (a sync or a publish sends batches of about that
+ * many).
  *
- *   pnpm run bench                 # 30 000 links, one link per diff
- *   LINKS=10000 pnpm run bench
+ *   pnpm run bench                 # 30 000 links, one link per commit
+ *   LINKS=10000 BATCH=100 pnpm run bench
  *
  * With PERF_RESULTS_DIR set it also writes <dir>/link-server-bench.json for the nightly
  * history (scripts/perf/perf.mjs): each number below as `link_scale.bench.*`, params
- * {links, encoding, page_bytes, page_items}: the server's page limits (PAGE_BYTES, MAX_PAGE_ITEMS
- * in src/routes.ts), so other limits make another series. The nightly link-scale job runs it.
+ * {links, batch, encoding, page_bytes, page_items} (`server_bytes_per_link` without
+ * encoding and page limits): the server's page limits (PAGE_BYTES, MAX_PAGE_ITEMS in
+ * src/routes.ts), so other limits make another series. The nightly link-scale job runs it.
  *
- * Each link is a real AES-256-GCM encryption of a ~575-byte link JSON (the
- * mean size of a team-room link), in base64 as the language writes it.
- * Requests go over loopback HTTP, so times are the server's work plus local
- * transfer, not a WAN round trip.
+ * Each commit is a batch as the language seals it: the brotli-compressed JSON
+ * `{additions, removals}` of BATCH links of ~575 bytes (the mean size of a
+ * team-room link), AES-256-GCM, in base64. One link per commit is a chat
+ * room's worst case: a batch's overhead for each link. Requests go over
+ * loopback HTTP, so times are the server's work plus local transfer, not a
+ * WAN round trip.
  */
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { brotliDecompressSync, gunzipSync } from "node:zlib";
+import { brotliCompressSync, brotliDecompressSync, gunzipSync } from "node:zlib";
 import { MAX_PAGE_ITEMS, PAGE_BYTES } from "../src/routes.js";
 import { authenticateAgent, createTestAgent, startTestServer, type TestServerHandle } from "../tests/helpers.js";
+import type { BatchCommit } from "../src/types.js";
 
-const LINKS = Number(process.env.LINKS ?? 30_000);
+/** The positive integer in environment variable `name`, or `fallback` when it is unset; exits on anything else. */
+function positiveInteger(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const value = Number(raw);
+  if (raw.trim() === "" || !Number.isSafeInteger(value) || value < 1) {
+    console.error(`${name} must be a positive integer, got "${raw}"`);
+    process.exit(2);
+  }
+  return value;
+}
+
+const LINKS = positiveInteger("LINKS", 30_000);
+/** Links per commit. */
+const BATCH = positiveInteger("BATCH", 1);
+/** Links per commit of a bulk send: the server bytes per link are also measured at this size. */
+const BULK_BATCH = 1000;
 /** Mean decrypted link size in the team room (DEFECTS PERF-48). */
 const PLAINTEXT_BYTES = 575;
 
-function plaintextLink(i: number): string {
+function plaintextLink(i: number) {
   const did = "did:key:z6Mk" + createHash("sha256").update(`agent-${i % 7}`).digest("base64url").slice(0, 44);
   const link = {
     author: did,
@@ -43,17 +65,20 @@ function plaintextLink(i: number): string {
   };
   const pad = PLAINTEXT_BYTES - JSON.stringify(link).length;
   link.data.target += "lorem-ipsum-dolor-sit-amet-".repeat(Math.ceil(pad / 27)).slice(0, Math.max(pad, 0));
-  return JSON.stringify(link);
+  return link;
 }
 
-function encryptedWireLink(i: number, key: Buffer) {
+/** The commit of links `from` to `from + count - 1`, sealed as the language seals a batch. */
+function sealedCommit(from: number, count: number, key: Buffer): BatchCommit {
+  const additions = Array.from({ length: count }, (_, k) => plaintextLink(from + k));
   const nonce = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", key, nonce);
-  const ct = Buffer.concat([cipher.update(plaintextLink(i), "utf8"), cipher.final(), cipher.getAuthTag()]);
+  const compressed = brotliCompressSync(JSON.stringify({ additions, removals: [] }));
+  const ct = Buffer.concat([cipher.update(compressed), cipher.final(), cipher.getAuthTag()]);
   return {
-    data: { ciphertext: ct.toString("base64"), nonce: nonce.toString("base64") },
-    link_hash: createHash("sha256").update(`link-${i}`).digest("hex"),
-    key_version: 1,
+    batch: { ciphertext: ct.toString("base64"), nonce: nonce.toString("base64"), key_version: 1 },
+    added: additions.map((_, k) => createHash("sha256").update(`link-${from + k}`).digest("hex")),
+    removed: [],
   };
 }
 
@@ -88,19 +113,27 @@ const mb = (n: number) => `${(n / 1e6).toFixed(2)} MB`;
 const kb = (n: number) => `${(n / 1e3).toFixed(0)} kB`;
 const ms = (n: number) => `${n.toFixed(0)} ms`;
 
-async function seedRoom(server: TestServerHandle): Promise<{ roomId: string; token: string }> {
+async function seedRoom(server: TestServerHandle, batch: number): Promise<{ roomId: string; token: string }> {
   const roomId = "bench";
   const agent = await createTestAgent();
   const token = await authenticateAgent(server.url, roomId, agent);
   const key = randomBytes(32);
   const db = server.built.db;
   const seed = db.raw.transaction(() => {
-    for (let i = 0; i < LINKS; i++) {
-      db.applyDiffAndAppend(roomId, { additions: [encryptedWireLink(i, key)], removals: [] }, agent.did);
+    for (let from = 0; from < LINKS; from += batch) {
+      db.commit(roomId, sealedCommit(from, Math.min(batch, LINKS - from), key), agent.did);
     }
   });
   seed();
   return { roomId, token };
+}
+
+/** The bytes of the server's database file per link, after a checkpoint, free pages left out. */
+function serverBytesPerLink(server: TestServerHandle): number {
+  const db = server.built.db.raw;
+  db.pragma("wal_checkpoint(TRUNCATE)");
+  const used = (db.pragma("page_count", { simple: true }) as number) - (db.pragma("freelist_count", { simple: true }) as number);
+  return (used * (db.pragma("page_size", { simple: true }) as number)) / LINKS;
 }
 
 function decoded(res: Measured): Buffer {
@@ -109,38 +142,19 @@ function decoded(res: Measured): Buffer {
   return res.body;
 }
 
-async function pagedRender(server: TestServerHandle, roomId: string, token: string, acceptEncoding?: string) {
-  let next: string | null = null;
+/** Pages a route to its end: `path(next)` is the page's path and query, `next` null for the first. */
+async function paged(server: TestServerHandle, token: string, path: (next: number | null) => string, acceptEncoding?: string) {
+  let next: number | null = null;
   let pages = 0, maxBytes = 0, maxMs = 0, totalBytes = 0;
   const started = performance.now();
   do {
-    const q = next ? `?next=${encodeURIComponent(next)}` : "";
-    const res = await get(`${server.url}/rooms/${roomId}/render${q}`, token, acceptEncoding);
-    const plain = decoded(res);
-    next = (JSON.parse(plain.toString("utf8")) as { next: string | null }).next;
+    const res = await get(`${server.url}${path(next)}`, token, acceptEncoding);
+    next = (JSON.parse(decoded(res).toString("utf8")) as { next: number | null }).next;
     pages++;
     totalBytes += res.bytes;
     maxBytes = Math.max(maxBytes, res.bytes);
     maxMs = Math.max(maxMs, res.ms);
-  } while (next);
-  return { pages, maxBytes, maxMs, totalBytes, totalMs: performance.now() - started };
-}
-
-async function pagedSync(server: TestServerHandle, roomId: string, token: string, acceptEncoding?: string) {
-  let since = 0;
-  let pages = 0, maxBytes = 0, maxMs = 0, totalBytes = 0;
-  const started = performance.now();
-  for (;;) {
-    const res = await get(`${server.url}/rooms/${roomId}/sync?since=${since}`, token, acceptEncoding);
-    const plain = decoded(res);
-    const next = (JSON.parse(plain.toString("utf8")) as { next: number | null }).next;
-    pages++;
-    totalBytes += res.bytes;
-    maxBytes = Math.max(maxBytes, res.bytes);
-    maxMs = Math.max(maxMs, res.ms);
-    if (next === null) break;
-    since = next;
-  }
+  } while (next !== null);
   return { pages, maxBytes, maxMs, totalBytes, totalMs: performance.now() - started };
 }
 
@@ -151,22 +165,37 @@ async function main(): Promise<void> {
   });
   try {
     console.log(
-      `room: ${LINKS} encrypted links of ${plaintextLink(0).length} plaintext bytes, one per diff; ` +
+      `room: ${LINKS} encrypted links of ${JSON.stringify(plaintextLink(0)).length} plaintext bytes, ${BATCH} per commit; ` +
       `pages of up to ${PAGE_BYTES} bytes or ${MAX_PAGE_ITEMS} items\n`,
     );
     const rows: string[][] = [];
     const metrics: { metric: string; value: number; unit: string; better: "lower"; params: Record<string, number | string> }[] = [];
-    const { roomId, token } = await seedRoom(server);
+    const { roomId, token } = await seedRoom(server, BATCH);
+    const perLink = new Map([[BATCH, serverBytesPerLink(server)]]);
+    if (BATCH !== BULK_BATCH) {
+      const bulk = await startTestServer();
+      try {
+        await seedRoom(bulk, BULK_BATCH);
+        perLink.set(BULK_BATCH, serverBytesPerLink(bulk));
+      } finally {
+        await bulk.close();
+      }
+    }
+    for (const [batch, value] of perLink) {
+      metrics.push({ metric: "link_scale.bench.server_bytes_per_link", value, unit: "bytes", better: "lower", params: { links: LINKS, batch } });
+    }
+    // The snapshot every render page of one pass reads.
+    const upto = (JSON.parse(decoded(await get(`${server.url}/rooms/${roomId}/revision`, token)).toString("utf8")) as { sequence: number }).sequence;
     for (const accept of [undefined, "gzip", "br"]) {
-      const pr = await pagedRender(server, roomId, token, accept);
-      const ps = await pagedSync(server, roomId, token, accept);
+      const pr = await paged(server, token, (next) => `/rooms/${roomId}/render?after=${next ?? 0}&upto=${upto}`, accept);
+      const ps = await paged(server, token, (next) => `/rooms/${roomId}/sync?since=${next ?? 0}`, accept);
       rows.push([
         accept ?? "none",
         `${pr.pages}`, mb(pr.totalBytes), ms(pr.totalMs), kb(pr.maxBytes), ms(pr.maxMs),
         `${ps.pages}`, mb(ps.totalBytes), ms(ps.totalMs), kb(ps.maxBytes), ms(ps.maxMs),
       ]);
       // Other page limits are another workload: a series of their own.
-      const params = { links: LINKS, encoding: accept ?? "none", page_bytes: PAGE_BYTES, page_items: MAX_PAGE_ITEMS };
+      const params = { links: LINKS, batch: BATCH, encoding: accept ?? "none", page_bytes: PAGE_BYTES, page_items: MAX_PAGE_ITEMS };
       for (const [kind, p] of [["render", pr], ["sync", ps]] as const) {
         metrics.push(
           { metric: `link_scale.bench.${kind}.total_ms`, value: p.totalMs, unit: "ms", better: "lower", params },
@@ -181,6 +210,8 @@ async function main(): Promise<void> {
       "render pages", "render bytes", "render time", "max render page", "max render page time",
       "sync pages", "sync bytes", "sync time", "max sync page", "max sync page time",
     ];
+    for (const [batch, value] of perLink) console.log(`server database at ${batch} links per commit: ${value.toFixed(0)} bytes per link`);
+    console.log();
     console.log(`| ${header.join(" | ")} |`);
     console.log(`|${header.map(() => "---").join("|")}|`);
     for (const r of rows) console.log(`| ${r.join(" | ")} |`);

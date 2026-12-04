@@ -140,10 +140,18 @@ mod import_tests;
 #[path = "perspective_instance_telepresence_tests.rs"]
 mod telepresence_tests;
 
-/// The most one commit from the pending-diff queue carries, serialized: about 3 s of upload
-/// at 0.36 MB/s, so a failed commit loses little and the language's queue frees soon. A
-/// single link above it goes alone. An immediate commit (empty queue) is not split.
-static MAX_COMMIT_BYTES: usize = 1_000_000;
+/// The most one commit from the pending-diff queue, or of the shared links sent after a
+/// publish or by the fallback sync, carries, serialized. A single link above it goes alone.
+/// `commit` sends a larger diff to the queue, which splits it.
+///
+/// The limit is the Holochain entry: p-diff-sync stores a diff of up to 500 links as one
+/// entry, and an entry holds at most 4,000,000 bytes. Its msgpack is 0.93 to 1.0 times this
+/// JSON, so 3 MB keeps a margin of 25%. The other limits are far: the server link language
+/// refuses more than 10 MiB of JSON; a 3 MB commit seals (brotli, AES-GCM) in about 0.25 s
+/// against the 60 s call deadline, takes about 27 MiB of isolate heap, and posts about 0.8 MB.
+/// A larger cap does not make a publish faster: 100k links over loopback took as long at 4
+/// and 8 MB as at 1 and 3 MB.
+pub(crate) static MAX_COMMIT_BYTES: usize = 3_000_000;
 static MAX_PENDING_DIFFS_COUNT: usize = 150;
 static MAX_PENDING_SECONDS: u64 = 3;
 static IMMEDIATE_COMMITS_COUNT: usize = 20;
@@ -727,7 +735,8 @@ pub struct PerspectiveInstance {
     pub(crate) sparql_store: Arc<crate::perspectives::sparql_store::SparqlStore>,
     /// Held by every write to `sparql_store` ([`Self::persist_link_diff`]), and by
     /// [`Self::commit_batch_if`] from checking what it expects through its write, so no other
-    /// write lands in between. A std mutex: held for store calls, never across an await.
+    /// write lands in between; and by `queue_still_shared` from its store check through its
+    /// queue write. A std mutex: held for store and queue calls, never across an await.
     pub(super) persist_lock: Arc<std::sync::Mutex<()>>,
     /// In-memory cache of parsed `ModelShape` instances keyed by class name.
     /// Populated lazily from SHACL triples in `sparql_store`; invalidated by
@@ -1475,9 +1484,9 @@ impl PerspectiveInstance {
             interval.tick().await;
 
             if Instant::now() >= retry_at && self.has_link_language().await {
-                let (_, ids) = crate::db_backend::db_backend()
-                    .get_pending_diffs(&uuid, Some(MAX_PENDING_DIFFS_COUNT))
-                    .unwrap_or((PerspectiveDiff::empty(), Vec::new()));
+                let ids = crate::db_backend::db_backend()
+                    .pending_diff_ids(&uuid, MAX_PENDING_DIFFS_COUNT)
+                    .unwrap_or_default();
 
                 if ids.is_empty() {
                     continue;
@@ -1568,8 +1577,7 @@ impl PerspectiveInstance {
                     match Self::send_pending_row(&mut link_language, id, &pending_diffs).await {
                         Ok(rest) => Self::checkpoint_pending_row(&uuid, id, rest)?,
                         Err(failure) => {
-                            let (_, ids) = crate::db_backend::db_backend()
-                                .get_pending_diffs(&uuid, Some(2))?;
+                            let ids = crate::db_backend::db_backend().pending_diff_ids(&uuid, 2)?;
                             let Some(&next) = ids.iter().find(|&&other| other != id) else {
                                 return Err(failure);
                             };
@@ -1760,21 +1768,32 @@ impl PerspectiveInstance {
         let _commit_order = self.commit_order.lock().await;
 
         // Seeing if we already have pending diffs, to not overtake older commits but instead add this one to the queue
-        let (_, pending_ids) = crate::db_backend::db_backend()
-            .get_pending_diffs(&handle.uuid, Some(1))
-            .unwrap_or((PerspectiveDiff::empty(), Vec::new()));
+        let queued = self.has_queued_diffs();
 
         log::debug!(
-            "commit({}): state={:?} link_language={} pending_ids={} adds={} removes={}",
+            "commit({}): state={:?} link_language={} queued={} adds={} removes={}",
             handle.uuid,
             handle.state,
             self.has_link_language().await,
-            pending_ids.len(),
+            queued,
             diff.additions.len(),
             diff.removals.len(),
         );
 
-        let commit_result = if pending_ids.is_empty() {
+        // A diff queued by choice, not after a failure: logged at debug.
+        let mut queue_reason = if queued {
+            Some("older diffs are queued")
+        } else if crate::db::split_off_commit_batch(diff, MAX_COMMIT_BYTES)?.is_some() {
+            // Only the queue splits a diff into commits of at most
+            // `MAX_COMMIT_BYTES` (a larger link alone): queue it at once.
+            Some("the diff is above MAX_COMMIT_BYTES, the queue splits it")
+        } else {
+            None
+        };
+
+        let commit_result = if queue_reason.is_some() {
+            Ok(None)
+        } else {
             // No pending diffs, let's try
             // Clone link_language without holding the lock
             let link_language_clone = {
@@ -1814,17 +1833,20 @@ impl PerspectiveInstance {
                 if immediate {
                     link_language.commit(diff.clone()).await
                 } else {
-                    Err(anyhow!("Debouncing commit burst"))
+                    queue_reason = Some("a commit burst is debounced");
+                    Ok(None)
                 }
             } else {
                 Err(anyhow!("LinkLanguage not available"))
             }
-        } else {
-            Err(anyhow!("Other pending diffs already in queue"))
         };
 
-        let ok = match commit_result {
-            Ok(Some(rev)) => {
+        let ok = match (queue_reason, commit_result) {
+            (Some(reason), _) => {
+                log::debug!("commit({}): queued, {}", handle.uuid, reason);
+                false
+            }
+            (None, Ok(Some(rev))) => {
                 if rev.trim().is_empty() {
                     log::warn!("LinkLanguage.commit returned an empty revision string; treating as success");
                     true
@@ -1833,8 +1855,8 @@ impl PerspectiveInstance {
                     true
                 }
             }
-            Ok(None) => true,
-            Err(e) => {
+            (None, Ok(None)) => true,
+            (None, Err(e)) => {
                 log::warn!(
                     "Error trying to commit diff: {:?}\nStoring in pending diffs for later",
                     e
@@ -1943,9 +1965,17 @@ impl PerspectiveInstance {
 
         // Write to SPARQL store (primary storage for links). Only what was
         // applied is decorated and published, with what the diff's
-        // tombstones did folded in.
-        let (applied, effects) = self.persist_remote_diff(store_diff)?;
-        drop(signers);
+        // tombstones did folded in. The write is synchronous (SQLite and the
+        // SPARQL store, under `persist_lock`): on the blocking pool, so many
+        // neighbourhoods catching up at once hold no runtime worker. The
+        // signer hold goes with it and ends when the store has judged the links.
+        let this = self.clone();
+        let (applied, effects) = tokio::task::spawn_blocking(move || {
+            let persisted = this.persist_remote_diff(store_diff);
+            drop(signers);
+            persisted
+        })
+        .await??;
         // Synced links count like a local write, for no caller: the
         // perspective's added/removed counters, no user's
         // (`metrics::record_link_writes`).
@@ -4053,9 +4083,7 @@ impl PerspectiveInstance {
                 total_count: query_input.count.unwrap_or(false).then_some(0),
                 next_cursor: None,
             })
-            .map_err(|e| {
-                anyhow::anyhow!("Failed to serialize model query result: {}", e)
-            });
+            .map_err(|e| anyhow::anyhow!("Failed to serialize model query result: {}", e));
         }
         for class_name in classes.names() {
             // A built-in abstract class is not stored (#1446).
@@ -6868,7 +6896,12 @@ impl PerspectiveInstance {
                         result
                     };
 
-                    if !link_lang_available {
+                    if !link_lang_available || self.has_queued_diffs() {
+                        // While the queue drains, it sends its own links. A
+                        // pass then would ask the language about every link
+                        // sent so far and hold `share_links_mutex`, which the
+                        // queue needs for each commit. The first check that
+                        // finds the queue empty runs the pass.
                         false
                     } else {
                         // Check timing conditions
