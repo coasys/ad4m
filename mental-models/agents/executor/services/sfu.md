@@ -21,6 +21,8 @@ The **SFU** (selective forwarding unit) is a WebRTC media server inside the exec
 3. A member calls `sfu.callJoin(neighbourhoodUrl, roomName, sdpOffer)`. The handler checks that the caller is a neighbourhood member (`member_did`) and returns an SDP answer. With `acceptRedirect`, the SFU may send the caller to the least-loaded SFU in the cascade.
 4. Cascade SFUs announce their capacity over TCP gossip (`sfu_cascade_listen`, `sfu_cascade_peers`, a static list of peers). They move media over str0m-to-str0m pipe transports. An SFU's identity in the cascade is the config string `sfu_local_did`, read in `run()` ([lib.rs](../../../../rust-executor/src/lib.rs)); it is separate from the executor's agent DID.
 
+`sfu.getConfig` also returns the **ICE servers** callers use, from the executor setting `sfu_ice_servers`. For an entry that holds a TURN relay's shared `secret`, the executor mints the caller their own pair (TURN REST API: username `<expiry>:<DID>`, credential an HMAC-SHA1 of it, valid 24 hours); the relay checks it with the same secret and never asks the executor. The secret stays in the executor, and the SFU's own media path does not use the list.
+
 Two checks decide who controls calls:
 
 | What | Who | Code |
@@ -56,5 +58,6 @@ A simulcast sender sends one video as up to three layers, and the SFU forwards o
 - [rust-executor/src/sfu/cascade.rs](../../../../rust-executor/src/sfu/cascade.rs), [gossip/](../../../../rust-executor/src/sfu/gossip), [relay.rs](../../../../rust-executor/src/sfu/relay.rs), [reachability.rs](../../../../rust-executor/src/sfu/reachability.rs).
 - [rust-executor/src/api/sfu_ws.rs](../../../../rust-executor/src/api/sfu_ws.rs): `sfu.*` RPC, `member_did`, `require_owner`.
 - [rust-executor/src/sfu/types.rs](../../../../rust-executor/src/sfu/types.rs): `SfuConfig` and wire types.
+- [rust-executor/src/sfu/ice_servers.rs](../../../../rust-executor/src/sfu/ice_servers.rs): `IceServerSetting`, TURN credential minting.
 
 </details>

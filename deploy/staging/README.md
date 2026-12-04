@@ -384,10 +384,12 @@ from a STUN server at startup.
    public address.
 
    Optional, next to `sfu_stun_server`: `"sfu_ice_servers": [{"urls":
-   ["turn:<host>:3478"], "username": "<user>", "credential":
-   "<password>"}]` is the relay callers use when UDP to the SFU fails (it
-   replaces their public STUN; the build's `run --help` must list
-   `--sfu-ice-servers`). Staging configures none today.
+   ["turns:<host>:443?transport=tcp"], "secret": "<coturn
+   static-auth-secret>"}]` is the relay callers use when UDP to the SFU fails
+   (it replaces their public STUN; the build's `run --help` must list
+   `--sfu-ice-servers`). The relay's own setup is under `sfu_ice_servers` in
+   `docs-src/pages/developer-guides/executor-config.mdx`. Staging configures
+   none today.
 
    Check the file:
 

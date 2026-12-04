@@ -52,9 +52,10 @@ pub struct SfuConfig {
     #[ts(optional)]
     pub preferred_sfu_did: Option<String>,
     /// ICE servers (STUN + TURN) for calls, mesh and SFU: the executor's
-    /// `sfu_ice_servers`, as `sfu.getConfig` reports them. Empty: the SDK
-    /// uses public STUN. Never stored in the neighbourhood, where every
-    /// member would sync every credential: `sfu.setConfig` refuses it.
+    /// `sfu_ice_servers`, as `sfu.getConfig` reports them to the caller.
+    /// Empty: the SDK uses public STUN. Never stored in the neighbourhood,
+    /// where every member would sync every credential: `sfu.setConfig`
+    /// refuses it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<IceServer>>", optional)]
     pub ice_servers: Vec<IceServer>,
@@ -72,7 +73,9 @@ pub struct IceServer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub username: Option<String>,
-    /// TURN long-term credential, when applicable.
+    /// TURN credential, when applicable: a relay's fixed password, or one the
+    /// executor minted for this caller that expires at the time `username`
+    /// starts with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub credential: Option<String>,
