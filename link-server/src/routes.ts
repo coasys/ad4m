@@ -1,19 +1,11 @@
-import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest, RequestPayload } from "fastify";
+import { Transform } from "node:stream";
 import { didToPublicKey, hashMessageForVerify, verifyHex, type AuthManager, type ChallengeStore } from "./auth.js";
 import type { LinkServerDB } from "./db.js";
 import type { SealedBox } from "./encryption.js";
 import type { SlidingWindowLimiter } from "./rate-limit.js";
 import type { TelepresenceManager } from "./telepresence.js";
-import {
-  isBatchCommit,
-  isEncryptedLinkData,
-  type BatchCommit,
-  type CommitEntry,
-  type EncryptedBatch,
-  type LinkExpression,
-  type PerspectiveDiff,
-  type RoomParams,
-} from "./types.js";
+import type { BatchCommit, LogEntry, RoomParams } from "./types.js";
 import type { WsManager } from "./ws.js";
 
 export interface RouteContext {
@@ -26,7 +18,9 @@ export interface RouteContext {
   rateLimits: {
     authIp: SlidingWindowLimiter;
     roomJwt: SlidingWindowLimiter;
-    commitJwt: SlidingWindowLimiter;
+    /** Commit body bytes per JWT and window. */
+    commitBytes: SlidingWindowLimiter;
+    missingJwt: SlidingWindowLimiter;
   };
 }
 
@@ -101,9 +95,13 @@ export function removeMember(ctx: Pick<RouteContext, "db" | "auth" | "ws">, room
   return removed;
 }
 
-function rateLimitHook(limiter: SlidingWindowLimiter, keyOf: (request: FastifyRequest) => string) {
+function rateLimitHook(
+  limiter: SlidingWindowLimiter,
+  keyOf: (request: FastifyRequest) => string,
+  costOf: (request: FastifyRequest) => number = () => 1
+) {
   return async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
-    const check = limiter.check(keyOf(request));
+    const check = limiter.check(keyOf(request), costOf(request));
     if (!check.allowed) {
       reply
         .header("Retry-After", String(check.retryAfterSec))
@@ -117,119 +115,110 @@ function ipRateLimit(limiter: SlidingWindowLimiter) {
   return rateLimitHook(limiter, (request) => request.ip);
 }
 
-function jwtRateLimit(limiter: SlidingWindowLimiter) {
-  return rateLimitHook(limiter, (request) => request.authClaims?.token ?? request.ip);
+function jwtRateLimit(limiter: SlidingWindowLimiter, costOf?: (request: FastifyRequest) => number) {
+  return rateLimitHook(limiter, (request) => request.authClaims?.token ?? request.ip, costOf);
 }
 
 /**
- * The JSON one `/render` or `/sync` page carries, in UTF-8 bytes of the
- * stored rows. A page is about 3 s at the 0.36 MB/s one connection to a far
- * server gets, before compression. The server sizes pages; a client's `limit` is ignored. A page stops before the
- * diff, link or batch that would cross it, unless the page is empty: a diff
- * or batch larger than this goes alone, never split. A batch counts with
- * all its hashes.
+ * Counts the bytes of a request's body as they arrive (`receivedBytes`), so
+ * a body is charged its size on the wire, with or without Content-Length.
+ */
+async function countBody(request: FastifyRequest, _reply: FastifyReply, payload: RequestPayload): Promise<RequestPayload> {
+  request.receivedBytes = 0;
+  const counted = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      request.receivedBytes! += chunk.length;
+      callback(null, chunk);
+    },
+  });
+  payload.on("error", (err) => counted.destroy(err));
+  return payload.pipe(counted);
+}
+
+/** The bytes of a request's body, as `countBody` counted them. */
+function bodyBytes(request: FastifyRequest): number {
+  return request.receivedBytes ?? 0;
+}
+
+/**
+ * The JSON one `/render` or `/sync` page carries, in bytes. A page is about
+ * 3 s at the 0.36 MB/s one connection to a far server gets, before
+ * compression. The server sizes pages; a client cannot. A page stops before
+ * the entry that would cross it, unless the page is empty: an entry larger
+ * than this goes alone, never split.
  */
 export const PAGE_BYTES = 1_000_000;
 
 /**
- * The most links (`/render`) or diffs (`/sync`) one page carries, however
- * small they are. A batch counts one item per hash; a batch with more
- * hashes than this goes alone on a page, never split.
+ * The most link hashes one page carries, however small its entries are. An
+ * entry with more hashes than this goes alone on a page, never split.
  */
 export const MAX_PAGE_ITEMS = 5000;
 
-/** Whether a page holding `items` items and `bytes` bytes is full before `count` more items of `size` bytes. */
-function pageFull(items: number, bytes: number, count: number, size: number): boolean {
-  return items > 0 && (items + count > MAX_PAGE_ITEMS || bytes + size > PAGE_BYTES);
+/** The most hashes one `/missing` call asks about. */
+export const MAX_MISSING_HASHES = 10_000;
+
+/** Pages `entries`: stops before the entry that would make the page full, and names the last sequence sent as `next`. */
+function page(entries: IterableIterator<LogEntry>): { entries: LogEntry[]; next: number | null } {
+  const out: LogEntry[] = [];
+  let items = 0;
+  let bytes = 0;
+  for (const entry of entries) {
+    const count = entry.added.length + entry.removed.length;
+    // The entry's JSON: its batch, and each hash quoted with a comma.
+    const size = entry.batch.ciphertext.length + entry.batch.nonce.length + count * 67 + 200;
+    if (out.length > 0 && (items + count > MAX_PAGE_ITEMS || bytes + size > PAGE_BYTES)) {
+      return { entries: out, next: out[out.length - 1].sequence };
+    }
+    items += count;
+    bytes += size;
+    out.push(entry);
+  }
+  return { entries: out, next: null };
 }
 
 const LINK_HASH = /^[0-9a-f]{64}$/;
 
-/** A batch commit's body, or an error message. Only the batch fields: anything beside them would be stored in the clear. */
-function parseBatchCommit(body: Record<string, unknown>): BatchCommit | string {
+function isHashList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((h) => typeof h === "string" && LINK_HASH.test(h));
+}
+
+/** Whether `value` is canonical base64 (padded): the database keeps it as sent and serves it to every member. */
+function isBase64(value: unknown): value is string {
+  return typeof value === "string" && Buffer.from(value, "base64").toString("base64") === value;
+}
+
+/** A commit's body, or an error message. Only the batch fields: anything beside them would be stored in the clear. */
+function parseCommit(body: Record<string, unknown>): BatchCommit | string {
   const { batch, added, removed } = body as Partial<BatchCommit>;
   if (Object.keys(body).some((key) => key !== "batch" && key !== "added" && key !== "removed")) {
-    return "a batch commit carries only batch, added and removed";
+    return "a commit carries only batch, added and removed";
   }
   if (
     !batch || typeof batch !== "object" || Object.keys(batch).length !== 3 ||
-    typeof batch.ciphertext !== "string" || typeof batch.nonce !== "string" ||
+    !isBase64(batch.ciphertext) || !isBase64(batch.nonce) ||
     !(Number.isSafeInteger(batch.key_version) && batch.key_version > 0)
   ) {
-    return "batch must be exactly {ciphertext, nonce, key_version} with a positive integer key_version";
+    return "batch must be exactly {ciphertext, nonce, key_version}: base64, base64 and a positive integer";
   }
-  for (const hashes of [added, removed]) {
-    if (!Array.isArray(hashes) || !hashes.every((h) => typeof h === "string" && LINK_HASH.test(h))) {
-      return "added and removed must be arrays of link hashes (64 lowercase hex characters)";
-    }
+  if (!isHashList(added) || !isHashList(removed)) {
+    return "added and removed must be arrays of link hashes (64 lowercase hex characters)";
   }
-  if (added!.length === 0 && removed!.length === 0) {
+  if (added.length === 0 && removed.length === 0) {
     return "commit must contain at least one addition or removal";
   }
-  return { batch, added: added!, removed: removed! };
+  return { batch, added, removed };
 }
 
-/** A per-link commit's body (rooms made before batches), or an error message. */
-function parsePerLinkCommit(body: Record<string, unknown>): PerspectiveDiff | string {
-  if (body.additions !== undefined && !Array.isArray(body.additions)) return "additions must be an array";
-  if (body.removals !== undefined && !Array.isArray(body.removals)) return "removals must be an array";
-  const additions = (body.additions as LinkExpression[] | undefined) ?? [];
-  const removals = (body.removals as LinkExpression[] | undefined) ?? [];
-  if (additions.length === 0 && removals.length === 0) {
-    return "commit must contain at least one addition or removal";
-  }
-  // Every room is end-to-end encrypted from creation: refuse plaintext links.
-  for (const link of [...additions, ...removals]) {
-    if (!link || typeof link !== "object") return "each link must be an object";
-    if (!link.data || typeof link.data !== "object") return "each link must have a data object";
-    // Only ciphertext and nonce: a plaintext key beside them would be stored and served in the clear.
-    if (!isEncryptedLinkData(link.data) || Object.keys(link.data).length !== 2) {
-      return "this room requires end-to-end encryption; link data must be exactly {ciphertext, nonce}";
-    }
-    if (!link.link_hash || typeof link.link_hash !== "string") return "encrypted links must include a link_hash";
-    if (link.key_version !== undefined && !(Number.isSafeInteger(link.key_version) && link.key_version > 0)) {
-      return "key_version must be a positive integer";
-    }
-  }
-  return { additions, removals };
+/** A non-negative integer query parameter, `fallback` when absent, null when malformed. */
+function sequenceParam(raw: string | undefined, fallback: number): number | null {
+  if (raw === undefined) return fallback;
+  return /^\d+$/.test(raw) && Number.isSafeInteger(Number(raw)) ? Number(raw) : null;
 }
 
 /** Whether `did` lacks a version of the room's key, so a member holding it has to grant it. */
 function lacksRoomKey(ctx: Pick<RouteContext, "db">, roomId: string, did: string): boolean {
   return ctx.db.getAllRoomKeys(roomId, did).length < ctx.db.getLatestKeyVersion(roomId);
-}
-
-/** The batch of the batch commit at `sequence`, from the diff log. */
-function batchAt(ctx: Pick<RouteContext, "db">, roomId: string, sequence: number): EncryptedBatch {
-  const row = ctx.db.getDiff(roomId, sequence);
-  const entry = row ? (JSON.parse(row.diff_data) as CommitEntry) : null;
-  if (!entry || !isBatchCommit(entry)) {
-    throw new Error(`room ${roomId}: links without data at sequence ${sequence}, which holds no batch`);
-  }
-  return entry.batch;
-}
-
-/** Where a paged `/render` resumes: the snapshot's `upto` and the last `(sequence, link_hash)` sent. */
-interface RenderCursor {
-  upto: number;
-  sequence: number;
-  hash: string;
-}
-
-function encodeRenderCursor(cursor: RenderCursor): string {
-  return Buffer.from(JSON.stringify([cursor.upto, cursor.sequence, cursor.hash])).toString("base64url");
-}
-
-function decodeRenderCursor(raw: string): RenderCursor | null {
-  try {
-    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as unknown;
-    if (!Array.isArray(parsed) || parsed.length !== 3) return null;
-    const [upto, sequence, hash] = parsed as unknown[];
-    if (!Number.isSafeInteger(upto) || !Number.isSafeInteger(sequence) || typeof hash !== "string") return null;
-    return { upto: upto as number, sequence: sequence as number, hash };
-  } catch {
-    return null;
-  }
 }
 
 export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
@@ -316,10 +305,11 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
   app.post(
     "/rooms/:roomId/commit",
     {
+      preParsing: countBody,
       preHandler: [
         requireAuth(ctx),
         jwtRateLimit(ctx.rateLimits.roomJwt),
-        jwtRateLimit(ctx.rateLimits.commitJwt),
+        jwtRateLimit(ctx.rateLimits.commitBytes, bodyBytes),
       ],
     },
     async (request, reply) => {
@@ -328,23 +318,17 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
       if (!body || typeof body !== "object" || Array.isArray(body)) {
         return reply.code(400).send({ error: "request body must be a commit object" });
       }
-      const commit = "batch" in body ? parseBatchCommit(body) : parsePerLinkCommit(body);
+      const commit = parseCommit(body);
       if (typeof commit === "string") return reply.code(400).send({ error: commit });
 
-      const { sequence, revision, entry } = ctx.db.applyDiffAndAppend(claims.roomId, commit, claims.did);
-      // A commit that changed nothing (a resend) has no place in the log. Its
-      // answer names no sequence: a member's cursor moves to a commit's
-      // sequence when it is the next one, and the room's latest could be
-      // another member's diff it has not applied yet.
-      if (!entry) return reply.send({ revision });
+      const entry = ctx.db.commit(claims.roomId, commit, claims.did);
+      // A commit that changed nothing (a resend) has no place in the log, so
+      // its answer names no sequence.
+      if (!entry) return reply.send({});
 
-      ctx.ws.broadcast(
-        claims.roomId,
-        { type: "diff", payload: entry, revision, sequence },
-        { excludeDid: claims.did }
-      );
+      ctx.ws.broadcast(claims.roomId, { type: "diff", entry }, { excludeDid: claims.did });
 
-      return reply.send({ sequence, revision });
+      return reply.send({ sequence: entry.sequence, revision: entry.revision });
     }
   );
 
@@ -356,25 +340,10 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
     { preHandler: [requireAuth(ctx), jwtRateLimit(ctx.rateLimits.roomJwt)] },
     async (request, reply) => {
       const claims = request.authClaims!;
-      const query = request.query as { since?: string };
-      const parsedSince = query.since !== undefined ? Number.parseInt(query.since, 10) : 0;
-      const since = Number.isFinite(parsedSince) ? Math.max(parsedSince, 0) : 0;
-      const revision = ctx.db.getRoomRevision(claims.roomId);
-      const sequence = ctx.db.getMaxSequence(claims.roomId);
-      // Each entry names its sequence, so a client's cursor never runs ahead of what it applied.
-      const diffs: Array<CommitEntry & { sequence: number }> = [];
-      let bytes = 0;
-      let next: number | null = null;
-      for (const row of ctx.db.diffsSince(claims.roomId, since)) {
-        const size = Buffer.byteLength(row.diff_data, "utf8");
-        if (pageFull(diffs.length, bytes, 1, size)) {
-          next = diffs[diffs.length - 1].sequence;
-          break;
-        }
-        bytes += size;
-        diffs.push({ ...(JSON.parse(row.diff_data) as CommitEntry), sequence: row.sequence });
-      }
-      return reply.send({ diffs, revision, sequence, next });
+      const since = sequenceParam((request.query as { since?: string }).since, 0);
+      if (since === null) return reply.code(400).send({ error: "since must be a non-negative integer" });
+      const { sequence } = ctx.db.head(claims.roomId);
+      return reply.send({ ...page(ctx.db.entriesSince(claims.roomId, since)), sequence });
     }
   );
 
@@ -383,50 +352,32 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
     { preHandler: [requireAuth(ctx), jwtRateLimit(ctx.rateLimits.roomJwt)] },
     async (request, reply) => {
       const claims = request.authClaims!;
-      const query = request.query as { next?: string };
-      const revision = ctx.db.getRoomRevision(claims.roomId);
-      const sequence = ctx.db.getMaxSequence(claims.roomId);
-      // The first page pins the snapshot at the room's current sequence; the
-      // cursor carries it to every later page.
-      let cursor: RenderCursor = { upto: sequence, sequence: 0, hash: "" };
-      if (query.next !== undefined) {
-        const decoded = decodeRenderCursor(query.next);
-        if (!decoded) return reply.code(400).send({ error: "malformed next cursor" });
-        cursor = decoded;
+      const query = request.query as { after?: string; upto?: string };
+      const head = ctx.db.head(claims.roomId).sequence;
+      // The first page pins the snapshot at the room's head; the client sends it back as `upto`.
+      const after = sequenceParam(query.after, 0);
+      const upto = sequenceParam(query.upto, head);
+      if (after === null || upto === null) {
+        return reply.code(400).send({ error: "after and upto must be non-negative integers" });
       }
-      // Per-link rows carry their link. A batch commit's rows share its batch:
-      // the page sends the batch once with the hashes of its links still
-      // active, all in one page.
-      const links: LinkExpression[] = [];
-      const batches: Array<{ sequence: number; batch: EncryptedBatch; hashes: string[] }> = [];
-      let items = 0;
-      let bytes = 0;
-      let last: { sequence: number; hash: string } | null = null;
-      let next: string | null = null;
-      for (const row of ctx.db.activeLinksAfter(claims.roomId, cursor.upto, cursor)) {
-        const open = batches[batches.length - 1];
-        if (row.link_data === null && open?.sequence === row.sequence) {
-          // The batch already on this page, counted whole when it was admitted.
-          open.hashes.push(row.link_hash);
-        } else {
-          const batch = row.link_data === null ? batchAt(ctx, claims.roomId, row.sequence) : null;
-          // A batch is admitted with all its active hashes (each quoted, with a comma).
-          const count = batch ? ctx.db.countLinksAt(claims.roomId, row.sequence) : 1;
-          const size = batch
-            ? Buffer.byteLength(JSON.stringify(batch), "utf8") + count * (row.link_hash.length + 3)
-            : Buffer.byteLength(row.link_data!, "utf8");
-          if (pageFull(items, bytes, count, size)) {
-            next = encodeRenderCursor({ upto: cursor.upto, ...last! });
-            break;
-          }
-          items += count;
-          bytes += size;
-          if (batch) batches.push({ sequence: row.sequence, batch, hashes: [row.link_hash] });
-          else links.push(JSON.parse(row.link_data!) as LinkExpression);
-        }
-        last = { sequence: row.sequence, hash: row.link_hash };
+      const pinned = Math.min(upto, head);
+      const { entries, next } = page(ctx.db.liveEntries(claims.roomId, after, pinned));
+      return reply.send({ entries, upto: pinned, revision: ctx.db.revisionAt(claims.roomId, pinned), next });
+    }
+  );
+
+  app.post(
+    "/rooms/:roomId/missing",
+    { preHandler: [requireAuth(ctx), jwtRateLimit(ctx.rateLimits.missingJwt)] },
+    async (request, reply) => {
+      const claims = request.authClaims!;
+      const hashes = (request.body as { hashes?: unknown } | null)?.hashes;
+      if (!isHashList(hashes) || hashes.length > MAX_MISSING_HASHES) {
+        return reply.code(400).send({ error: `hashes must be an array of at most ${MAX_MISSING_HASHES} link hashes` });
       }
-      return reply.send({ links, batches, revision, sequence, upto: cursor.upto, next });
+      // The head names the state the answer is of: a member trusts it only at the same sequence.
+      const { sequence } = ctx.db.head(claims.roomId);
+      return reply.send({ missing: ctx.db.missing(claims.roomId, hashes), sequence });
     }
   );
 
@@ -435,9 +386,7 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
     { preHandler: [requireAuth(ctx), jwtRateLimit(ctx.rateLimits.roomJwt)] },
     async (request, reply) => {
       const claims = request.authClaims!;
-      const revision = ctx.db.getRoomRevision(claims.roomId);
-      const sequence = ctx.db.getMaxSequence(claims.roomId);
-      return reply.send({ revision, sequence });
+      return reply.send(ctx.db.head(claims.roomId));
     }
   );
 

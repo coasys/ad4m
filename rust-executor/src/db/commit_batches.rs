@@ -4,7 +4,7 @@
 use rusqlite::params;
 
 use super::{Ad4mDb, Ad4mDbResult};
-use crate::types::PerspectiveDiff;
+use crate::types::{LinkExpression, PerspectiveDiff};
 
 /// The first commit batch of `diff`, at most `max_bytes` as `serde_json` writes it (the
 /// measure of `get_pending_diffs_by_size`), and the rest; `None` when the whole diff fits.
@@ -15,36 +15,67 @@ pub fn split_off_commit_batch(
     diff: &PerspectiveDiff,
     max_bytes: usize,
 ) -> Ad4mDbResult<Option<(PerspectiveDiff, PerspectiveDiff)>> {
-    if serde_json::to_string(diff)?.len() <= max_bytes {
+    let (removals, additions) = first_batch(&diff.removals, &diff.additions, max_bytes)?;
+    if removals == diff.removals.len() && additions == diff.additions.len() {
         return Ok(None);
     }
-    let mut batch = PerspectiveDiff::empty();
-    let mut size = serde_json::to_string(&batch)?.len();
-    let ops = diff
-        .removals
-        .iter()
-        .map(|link| (true, link))
-        .chain(diff.additions.iter().map(|link| (false, link)));
-    for (is_removal, link) in ops {
-        let batch_empty = batch.removals.is_empty() && batch.additions.is_empty();
-        let list = if is_removal {
-            &mut batch.removals
-        } else {
-            &mut batch.additions
-        };
-        // A comma before every entry but a list's first.
-        let link_size = serde_json::to_string(link)?.len() + usize::from(!list.is_empty());
-        if size + link_size > max_bytes && !batch_empty {
-            break;
-        }
-        size += link_size;
-        list.push(link.clone());
-    }
+    let batch = PerspectiveDiff {
+        removals: diff.removals[..removals].to_vec(),
+        additions: diff.additions[..additions].to_vec(),
+    };
     let rest = PerspectiveDiff {
-        removals: diff.removals[batch.removals.len()..].to_vec(),
-        additions: diff.additions[batch.additions.len()..].to_vec(),
+        removals: diff.removals[removals..].to_vec(),
+        additions: diff.additions[additions..].to_vec(),
     };
     Ok(Some((batch, rest)))
+}
+
+/// All of `diff` as the commit batches `split_off_commit_batch` takes one after another,
+/// in one pass: each link is measured once, whatever the diff's size. An empty diff
+/// makes no batch.
+pub fn commit_batches(
+    diff: &PerspectiveDiff,
+    max_bytes: usize,
+) -> Ad4mDbResult<Vec<PerspectiveDiff>> {
+    let (mut removals, mut additions) = (0, 0);
+    let mut batches = Vec::new();
+    while removals < diff.removals.len() || additions < diff.additions.len() {
+        let (r, a) = first_batch(
+            &diff.removals[removals..],
+            &diff.additions[additions..],
+            max_bytes,
+        )?;
+        batches.push(PerspectiveDiff {
+            removals: diff.removals[removals..removals + r].to_vec(),
+            additions: diff.additions[additions..additions + a].to_vec(),
+        });
+        removals += r;
+        additions += a;
+    }
+    Ok(batches)
+}
+
+/// How many of `removals`, then of `additions`, the first batch of at most `max_bytes`
+/// takes. It measures only the links it takes and the one that ends the batch.
+fn first_batch(
+    removals: &[LinkExpression],
+    additions: &[LinkExpression],
+    max_bytes: usize,
+) -> Ad4mDbResult<(usize, usize)> {
+    let mut size = serde_json::to_string(&PerspectiveDiff::empty())?.len();
+    let mut taken = [0, 0];
+    for (list, links) in [removals, additions].into_iter().enumerate() {
+        for link in links {
+            // A comma before every entry but a list's first.
+            let link_size = serde_json::to_string(link)?.len() + usize::from(taken[list] > 0);
+            if size + link_size > max_bytes && taken != [0, 0] {
+                return Ok((taken[0], taken[1]));
+            }
+            size += link_size;
+            taken[list] += 1;
+        }
+    }
+    Ok((taken[0], taken[1]))
 }
 
 impl Ad4mDb {
@@ -122,5 +153,35 @@ mod tests {
         .unwrap();
         assert_eq!(batch.additions, vec![big]);
         assert_eq!(left.additions, vec![links[0].clone()]);
+    }
+
+    /// `commit_batches` gives the batches `split_off_commit_batch` takes one after another,
+    /// and an empty diff makes none.
+    #[test]
+    fn commit_batches_are_the_split_off_batches_in_order() {
+        let links: Vec<LinkExpression> = (0..40)
+            .map(|_| construct_dummy_link_expression(LinkStatus::Shared))
+            .collect();
+        let whole = PerspectiveDiff {
+            additions: links[10..].to_vec(),
+            removals: links[..10].to_vec(),
+        };
+        let max = serde_json::to_string(&whole).unwrap().len() / 4;
+        let mut expected = Vec::new();
+        let mut rest = whole.clone();
+        while let Some((batch, left)) = split_off_commit_batch(&rest, max).unwrap() {
+            expected.push(batch);
+            rest = left;
+        }
+        expected.push(rest);
+        assert!(expected.len() >= 4);
+        assert_eq!(commit_batches(&whole, max).unwrap(), expected);
+        assert_eq!(
+            commit_batches(&whole, usize::MAX).unwrap(),
+            vec![whole.clone()]
+        );
+        assert!(commit_batches(&PerspectiveDiff::empty(), max)
+            .unwrap()
+            .is_empty());
     }
 }
