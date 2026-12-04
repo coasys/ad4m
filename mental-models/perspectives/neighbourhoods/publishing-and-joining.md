@@ -13,7 +13,7 @@ Publish (`neighbourhood.publish(perspectiveUuid, linkLanguage, meta)`):
 1. `LanguageController::install_language(linkLanguage)`. The client normally creates a unique link language from a template first ([Language trust and templates](../../languages/runtime/installing/trust-and-templates.md)).
 2. `create_neighbourhood_with_context` stores `Neighbourhood { link_language, meta }`, signed as the caller's agent.
 3. Set `shared_url`, `neighbourhood`, state `NeighbourhoodCreationInitiated`; add the caller's DID to `owners`.
-4. The publish returns. The state update wakes `ensure_link_language`, which attaches the link language. While the state is `NeighbourhoodCreationInitiated`, `attach_link_language` queues every shared link that no queued or parked diff holds (`queue_unsent_shared_links`), in pending diffs of up to 3 MB (a larger link alone), without the links removed meanwhile. It does not ask the language which links it lacks: the new room is empty. The pending-diffs loop sends them ([Neighbourhood sync](sync.md)).
+4. In the background, the state update wakes `ensure_link_language`, which attaches the link language. While the state is `NeighbourhoodCreationInitiated`, `attach_link_language` queues every shared link that no queued or parked diff holds (`queue_unsent_shared_links`), in pending diffs of up to 3 MB (a larger link alone), without the links removed meanwhile. It does not ask the language which links it lacks: the new room is empty. The pending-diffs loop sends them ([Neighbourhood sync](sync.md)).
 
 Join (`neighbourhood.join(url)`):
 

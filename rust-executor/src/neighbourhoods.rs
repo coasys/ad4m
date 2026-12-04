@@ -77,10 +77,6 @@ pub async fn neighbourhood_publish_from_perspective_with_context(
     .await
     .map_err(|e| anyhow!(e))?;
     drop(updating);
-
-    // The shared links made before the neighbourhood existed go out once the
-    // perspective's own task attaches the link language, woken by this state
-    // update: `attach_link_language` queues them for the pending-diffs loop.
     Ok(neighbourhood_url)
 }
 
