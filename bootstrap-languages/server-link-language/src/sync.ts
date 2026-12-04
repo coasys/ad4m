@@ -18,7 +18,8 @@
  * the room's log and the entries it could not open yet (see store.ts). An
  * entry is applied once: when its sequence is the one after the cursor (a
  * `/render` entry: past the cursor), and in the same step the cursor moves
- * to it. Its links go to the executor as
+ * to it. While a render runs, a WebSocket push applies nothing: the render
+ * or the tail after it brings that entry. An applied entry's links go to the executor as
  * the batch has them, removals included, so a removal needs no lookup of the
  * link it removes. The executor's store is idempotent, so a link that
  * arrives twice (our own commit, read back from the log) changes nothing.
@@ -122,18 +123,25 @@ class Rerun {
             this.again = true;
             return this.flight;
         }
+        // The step that finds no rerun asked for also ends the flight, so a
+        // call after that step starts a new run instead of joining one that
+        // no longer checks `again`.
+        const end = () => {
+            if (this.flight === flight) this.flight = null;
+        };
         const flight = (async () => {
-            do {
+            for (;;) {
                 this.again = false;
                 try {
                     await this.run();
                 } catch (err) {
-                    if (!this.again) throw err;
+                    if (this.again) continue;
+                    end();
+                    throw err;
                 }
-            } while (this.again);
-        })().finally(() => {
-            if (this.flight === flight) this.flight = null;
-        });
+                if (!this.again) return end();
+            }
+        })();
         this.flight = flight;
         return flight;
     }
@@ -150,6 +158,9 @@ class Rerun {
 
 /** The tail of the inbound work: each entry starts once the one before it settled. */
 let _inbound: Promise<unknown> = Promise.resolve();
+
+/** Whether `renderRoom` runs: a `/sync` or WebSocket entry applies nothing then (see `receive`). */
+let _rendering = false;
 
 /** Runs `work` after every inbound entry queued before it, so two entries never interleave. */
 function inOrder<T>(work: () => Promise<T>): Promise<T> {
@@ -235,7 +246,12 @@ function emit(diff: PerspectiveDiff): void {
  * undo a later entry; one further ahead waits for the pull, which brings
  * the entries in between first. A `/render` entry (`fromRender`) is applied
  * when it is past the cursor: the snapshot leaves out entries whose links
- * the room no longer holds, and nothing in them is needed.
+ * the room no longer holds, and nothing in them is needed. While a render
+ * runs, a WebSocket entry applies nothing: the render reads the links it
+ * leaves live when it is at or below `upto`, and the tail after the render
+ * brings it when it is above. Applied during the render, it could emit a link
+ * that a later entry at or below `upto` removes, and the cursor would pass
+ * that removal when the render ends at `upto`.
  *
  * The cursor moves to the entry in the same step, whether its links were
  * emitted, held (no key yet, see `retryHeld`) or skipped (no key ever opens
@@ -245,7 +261,7 @@ function emit(diff: PerspectiveDiff): void {
 function receive(entry: Entry, fromRender: boolean): Promise<void> {
     return inOrder(async () => {
         const at = store.cursorSequence();
-        if (fromRender ? entry.sequence <= at : entry.sequence !== at + 1) return;
+        if (fromRender ? entry.sequence <= at : _rendering || entry.sequence !== at + 1) return;
         const commit = isBatchCommit(entry) ? entry : null;
         if (!commit) console.error(`[server-link-language] skipping entry ${entry.sequence}: it is not a batch commit`);
         const opened = commit ? await openWireBatch(entry.sequence, commit.batch) : UNOPENABLE;
@@ -444,21 +460,26 @@ async function renderRoom(): Promise<void> {
     let after = 0;
     let upto: number | null = null;
     let pages = 0;
-    for (;;) {
-        const from = after;
-        const pinned: number | null = upto;
-        const page: RenderResponse = await withToken((token) => api.fetchRender(config, token, from, pinned));
-        pages++;
-        upto = page.upto;
-        for (const entry of page.entries) await receive(entry, true);
-        if (page.next === null) {
-            const end = { sequence: page.upto, revision: page.revision };
-            await inOrder(async () => {
-                if (store.cursorSequence() <= end.sequence) store.setCursor(end);
-            });
-            break;
+    _rendering = true;
+    try {
+        for (;;) {
+            const from = after;
+            const pinned: number | null = upto;
+            const page: RenderResponse = await withToken((token) => api.fetchRender(config, token, from, pinned));
+            pages++;
+            upto = page.upto;
+            for (const entry of page.entries) await receive(entry, true);
+            if (page.next === null) {
+                const end = { sequence: page.upto, revision: page.revision };
+                await inOrder(async () => {
+                    if (store.cursorSequence() <= end.sequence) store.setCursor(end);
+                });
+                break;
+            }
+            after = page.next;
         }
-        after = page.next;
+    } finally {
+        _rendering = false;
     }
     console.info(`[server-link-language] render: snapshot at sequence ${upto} loaded in ${pages} page(s)`);
 }
@@ -561,6 +582,7 @@ export async function performSync(): Promise<PerspectiveDiff> {
 /** Test-only: clear the inbound queue and the pull's single flight, so one test's state does not leak into the next. */
 export function _resetSyncStateForTests(): void {
     _inbound = Promise.resolve();
+    _rendering = false;
     _pull.reset();
 }
 

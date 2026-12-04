@@ -116,8 +116,8 @@ self-hosted HTTP+WebSocket server. One "room" = one AD4M neighbourhood.
 |---|---|
 | `POST /rooms/:roomId/auth` | DID challenge-response. Step 1: `{did}` → `{challenge}`. Step 2: `{did, challenge, signature}` → `{token}`; the call that creates the room makes the caller its admin |
 | `POST /rooms/:roomId/commit` | Push one sealed batch `{batch: {ciphertext, nonce, key_version}, added, removed}`, the link hashes in the clear → `{sequence, revision}`, or `{}` when the commit changed nothing |
-| `GET /rooms/:roomId/sync?since=<sequence>` | One page (about 1 MB, at most 5000 entries) of the log entries after `sequence` → `{entries[] ({sequence, batch, added, removed, revision}), sequence (the head), next}` |
-| `GET /rooms/:roomId/render?after=<sequence>[&upto=<sequence>]` | One page of the snapshot pinned at `upto` (the head when absent): the entries after `after` that still add a live link, each with only those hashes in `added` and `removed: []` → `{entries[], upto, revision (at upto), next}` |
+| `GET /rooms/:roomId/sync?since=<sequence>` | One page of the log entries after `sequence`: about 1 MB and at most 5000 link hashes (`added` plus `removed`), except that an entry larger than either limit goes alone on its page → `{entries[] ({sequence, batch, added, removed, revision}), sequence (the head), next}` |
+| `GET /rooms/:roomId/render?after=<sequence>[&upto=<sequence>]` | One page (the same limits as `/sync`) of the room's live links at the time of the request, from the entries in `(after, upto]` (`upto` is the head when absent): the entries that still add a live link, each with only those hashes in `added` and `removed: []` → `{entries[], upto, revision (at upto), next}` |
 | `POST /rooms/:roomId/missing` | `{hashes}` (at most 10000) → `{missing (the hashes the room does not hold), sequence (the head)}` |
 | `GET /rooms/:roomId/peers` | Connected agent DIDs → `{peers: string[]}` |
 | `GET /rooms/:roomId/revision` | `{revision, sequence}` |
@@ -180,7 +180,8 @@ alike) goes through one function in `src/sync.ts`, `receive`, and `emit` is
 the only place that calls it. `receive` runs one entry at a time in arrival
 order, since opening a batch is async. It applies an entry once: a `/sync`
 or pushed entry when its sequence is the cursor + 1, a `/render` entry when
-it is past the cursor. In one step it moves the cursor to the entry and
+it is past the cursor. While a render runs, a pushed entry applies nothing:
+the render or the `/sync` tail after it brings that entry. In one step it moves the cursor to the entry and
 emits the entry's links as the batch has them, removals included. The
 executor's store is idempotent, so a link delivered twice changes nothing.
 A push further ahead than cursor + 1 starts a pull, which brings the
@@ -210,21 +211,31 @@ key ever opens it, and it costs that one entry only.
 ### Sync strategy
 
 - `init()` runs the pull (`catchUp`). A member without a cursor first loads
-  the room's current state as a paged `/render` snapshot pinned at `upto`
-  (link-server README, "Paged snapshot, then tail"), far cheaper than
-  replaying the whole log. Each entry moves the cursor, and after the last
+  the room's current state as paged `/render` answers (link-server README,
+  "Paged snapshot, then tail"), far cheaper than replaying the whole log.
+  The first page pins `upto`, a sequence bound, not a fixed snapshot: each
+  page reads the links live at the time of its request, from the entries
+  at or below `upto`. A link that an entry after `upto` removes can be
+  missing from a later page; the `/sync` tail from `upto` applies every
+  change after `upto`. Each entry moves the cursor, and after the last
   page the cursor is `upto`. A member with a cursor tails
   `/sync?since=<cursor>` a page at a time, which brings every change since
   (the server keeps the whole log). A render cut off part way is resumed by
   the next pull from `/sync`, like any member with a cursor: nothing else
   is stored for it. A room whose head is below the `since` of a `/sync`
   (the server lost its data) gets the cursor dropped and one render again.
+  That render does not remove from the executor the links the server lost,
+  and the executor's fallback sync sends them back to the room. The key
+  ring stays as it is: when the server lost its room keys, the entries of
+  the rebuilt room do not open. Such a room needs a new start: publish the
+  neighbourhood again.
 - `commit()` posts the batch and leaves the cursor: the room's log is the
   order, so the pull or a push applies our own entry after the entries the
   server put before it, like any other. The executor already holds our
   links, so reading them back changes nothing.
-- The language's storage is the cursor and the held entries, a few hundred
-  bytes, whatever the room's size.
+- The language's storage is the cursor (about 100 bytes, whatever the
+  room's size) and one small record per held entry: a member that waits
+  for a key holds one record for each entry it cannot open yet.
 - `render()` returns null (unknown) and `currentRevision()` the revision at
   the cursor. The executor's fallback sync asks `missing(links)`, which asks
   the server (`POST /missing`) and returns null unless the answer is of the
@@ -276,9 +287,10 @@ summary:
   is `pending` or `error` and `commit()` throws, so the executor keeps the
   diff and retries; `commit` throws without a key ring. Inbound, an entry
   that is not a sealed batch is skipped with a log line.
-- **Rate limit.** A commit the server rate-limits (429) waits the
-  `retryAfterSec` the server asks for (at most 30 s, under the host's 60 s
-  call deadline) and is sent once more. A second failure throws.
+- **Rate limit.** A commit the server rate-limits (429) with a
+  `retryAfterSec` in the body waits that time (at most 30 s, under the
+  host's 60 s call deadline) and is sent once more. A 429 without
+  `retryAfterSec`, or a second failure, throws.
 
 The `encryptedKey` wire framing (JSON `SealedBox`) is the executor's sealed
 box; `link-server` only checks its shape.

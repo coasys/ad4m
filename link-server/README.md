@@ -287,7 +287,7 @@ GET  /api/logs                  -> text/event-stream; the last 1000 lines, then 
                                      (404 when logging is off, 429 past 8 open streams)
 ```
 
-JSON answers over 1 kB are compressed (br or gzip) when the request sends `Accept-Encoding`, and sent plain when it does not. `/render` and `/sync` always answer one page of about 1 MB of entries and at most 5000 entries; the server sizes pages. An entry larger than a page is sent alone in its own page and never split. See the next section.
+JSON answers over 1 kB are compressed (br or gzip) when the request sends `Accept-Encoding`, and sent plain when it does not. `/render` and `/sync` always answer one page of about 1 MB of entries and at most 5000 link hashes (`added` plus `removed`); the server sizes pages. An entry larger than either limit is sent alone in its own page and never split. See the next section.
 
 ### Commits are sealed batches
 
@@ -301,7 +301,7 @@ An agent that signs in while it lacks a version of the room's key is announced t
 
 A large room's full link set does not fit one request: 30 000 encrypted links are 28 MB of JSON, more than a client's 10 s fetch deadline receives on a slow link, and the server serialises it on its one event loop while every other member waits. So a client loads a room in two bounded phases. This is the pattern for any HTTP link language that syncs through this server:
 
-1. **Snapshot, pinned at a sequence.** `GET /render?after=0` returns the first page and `upto`, the room's latest sequence at that moment. Each later `GET /render?after=<next>&upto=<upto>` returns the next page of the same snapshot. The snapshot is the log entries up to `upto` that still add a live link, in sequence order, each naming in `added` only its hashes still live and nothing in `removed`; an entry whose links were all removed is left out. `next` is the last sequence of the page, `null` on the last page. `revision` is the room's revision at `upto`.
+1. **Snapshot, pinned at a sequence.** `GET /render?after=0` returns the first page and `upto`, the room's latest sequence at that moment. Each later `GET /render?after=<next>&upto=<upto>` returns the next page under the same `upto`. `upto` is a sequence bound, not a fixed snapshot: each page reads the links live at the time of its request. The pages are the log entries up to `upto` that still add a live link, in sequence order, each naming in `added` only its hashes still live and nothing in `removed`; an entry whose links were all removed is left out. `next` is the last sequence of the page, `null` on the last page. `revision` is the room's revision at `upto`.
 2. **Tail the log from `upto`.** `GET /sync?since=<upto>` returns the entries after `since` that fit a page; `next` is the `since` of the following page, `null` on the last. `sequence` is the room's head.
 
 The snapshot is for a client's first load only. A client that has applied anything holds a cursor (a sequence), and on every later start it tails `/sync` from that cursor instead: the log after it carries every add and remove. That relies on the server keeping the whole log.
@@ -310,7 +310,7 @@ Why this is correct under concurrent writes: a link added after `upto` gets a la
 
 What a client does:
 
-- On its first load (no cursor), apply and emit each entry of each page as it arrives, and move its cursor to the entry's sequence. A load cut off part way resumes from `/sync?since=<cursor>`: every entry after the cursor is in the log.
+- On its first load (no cursor), apply and emit each entry of each page as it arrives, and move its cursor to the entry's sequence. Apply no WebSocket push while the pages are read: the pages or the tail bring that entry, and a push applied before the cursor moves to `upto` can add a link whose removal at or below `upto` the client then skips. A load cut off part way resumes from `/sync?since=<cursor>`: every entry after the cursor is in the log.
 - After the last page, set its cursor to `upto`.
 - Then tail `/sync?since=<cursor>` page by page, applying an entry only when its sequence is the cursor + 1 and moving the cursor to it. A WebSocket push further ahead means pushes were missed: pull `/sync` first.
 - To tell which of its links the room no longer holds, ask `POST /missing` with their hashes. The answer's `sequence` says which state it is of: it matches the client's state only when it equals the client's cursor.
@@ -324,7 +324,7 @@ Client -> server: `auth { token }` (first message only), `telepresence-signal { 
 
 ### Rate limits
 
-100 req/min per IP on `/auth`, 300 req/min per JWT on room endpoints (`/commit` included), 2000 req/min per JWT on `/missing`, and 32 MiB of request bodies per minute per JWT on `/commit`. The commit budget counts bytes, not commits: a publish of 100 000 links sends about 19 MB of commit bodies and does not wait, while one member cannot write more than 32 MiB a minute into a room. A single commit up to the 10 MiB body limit always fits an empty window. After a refused commit, the JWT's later commits are refused too until the refused one fits, so a smaller commit never passes ahead of a larger one. Sliding window, in-memory. `429` responses carry `Retry-After` in seconds and `retryAfterSec` in the body.
+100 req/min per IP on `/auth`, 300 req/min per JWT on room endpoints (`/commit` included), 2000 req/min per JWT on `/missing`, and 32 MiB of request bodies per minute per JWT on `/commit`. The commit budget counts the body bytes the server receives, with or without `Content-Length`, not commits: a publish of 100 000 links sends about 19 MB of commit bodies and does not wait, while one member cannot write more than 32 MiB a minute into a room. A single commit up to the 10 MiB body limit always fits an empty window. After a refused commit, the JWT's later commits are refused too until the refused one fits, so a smaller commit never passes ahead of a larger one. Sliding window, in-memory. `429` responses carry `Retry-After` in seconds and `retryAfterSec` in the body.
 
 ## Development
 

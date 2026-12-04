@@ -1,4 +1,5 @@
-import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest, RequestPayload } from "fastify";
+import { Transform } from "node:stream";
 import { didToPublicKey, hashMessageForVerify, verifyHex, type AuthManager, type ChallengeStore } from "./auth.js";
 import type { LinkServerDB } from "./db.js";
 import type { SealedBox } from "./encryption.js";
@@ -119,12 +120,24 @@ function jwtRateLimit(limiter: SlidingWindowLimiter, costOf?: (request: FastifyR
 }
 
 /**
- * The bytes of a request's body. Fastify has checked that the body it read
- * matches Content-Length; a chunked body has none and counts as its JSON.
+ * Counts the bytes of a request's body as they arrive (`receivedBytes`), so
+ * a body is charged its size on the wire, with or without Content-Length.
  */
+async function countBody(request: FastifyRequest, _reply: FastifyReply, payload: RequestPayload): Promise<RequestPayload> {
+  request.receivedBytes = 0;
+  const counted = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      request.receivedBytes! += chunk.length;
+      callback(null, chunk);
+    },
+  });
+  payload.on("error", (err) => counted.destroy(err));
+  return payload.pipe(counted);
+}
+
+/** The bytes of a request's body, as `countBody` counted them. */
 function bodyBytes(request: FastifyRequest): number {
-  const length = Number(request.headers["content-length"]);
-  return Number.isFinite(length) ? length : Buffer.byteLength(JSON.stringify(request.body ?? null));
+  return request.receivedBytes ?? 0;
 }
 
 /**
@@ -292,6 +305,7 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
   app.post(
     "/rooms/:roomId/commit",
     {
+      preParsing: countBody,
       preHandler: [
         requireAuth(ctx),
         jwtRateLimit(ctx.rateLimits.roomJwt),

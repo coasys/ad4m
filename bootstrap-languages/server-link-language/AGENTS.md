@@ -104,7 +104,11 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   one further ahead waits for the pull. A push further ahead starts a pull
   (`catchUp`), which brings the entries in between. A `/render` entry is
   applied when it is past the cursor: the snapshot leaves out entries whose
-  links the room no longer holds.
+  links the room no longer holds. While a render runs, a WebSocket entry
+  applies nothing: the render brings what it leaves live when it is at or
+  below `upto`, the tail after the render when it is above. Applied during
+  the render, it could emit a link that a later entry at or below `upto`
+  removes, and the render's end would move the cursor past that removal.
 - **The pull (`catchUp`): a render once, then the log from the cursor.**
   A member without a cursor renders: `/render` pages pinned at the room's
   head (`upto`), each entry through `receive`, and after the last page the
@@ -115,7 +119,13 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   room's head is below the request's `since` (the server lost entries: a
   data reset; a push that moved the cursor while the request was out is
   no loss), the pull drops the cursor and held entries and renders once
-  again; a second time fails the pull. One pull runs at a time (`Rerun`):
+  again; a second time fails the pull. This reset does not make the
+  executor match the rebuilt room: links the room lost get no removal, and
+  the executor's fallback sync sends them back to the room (`missing`
+  names them). The key ring stays as it is, so a key version the server
+  lost and then made again with a different key does not open the new
+  entries. A server that lost its room keys needs a new room: publish the
+  neighbourhood again. One pull runs at a time (`Rerun`):
   a call while one runs makes it run once more, also when the run fails,
   so every caller waits for a pull that started after its call and
   settles from it. The pull keeps none of the links it emits
@@ -155,10 +165,14 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   the room's log is the order, and the pull or a push applies our entry
   like any other, after the entries the server put before it (the pull may
   apply those while the POST is out). Reading our own links back changes
-  nothing in the executor. A commit the server rate-limits (429) waits the `retryAfterSec`
-  it asks for (at most 30 s, under the host's 60 s call deadline) and is
-  sent once more: a rejection would make the executor's pending-diffs queue
-  send the next diff and park this one as refused.
+  nothing in the executor. A commit the server rate-limits (429) with a
+  `retryAfterSec` waits that time (at most 30 s, under the host's 60 s call
+  deadline) and is sent once more: a rejection would make the executor's
+  pending-diffs queue send the next diff and park this one as refused. A
+  429 without `retryAfterSec`, or a second 429, rejects. With the server's
+  60 s windows the executor's next call for the same diff starts at least
+  30 s after the first 429, so its one wait reaches the time the server
+  named.
 - **`render()` is null; `missing(links)` asks the server.** The language
   holds no link, so `render()` always returns null (unknown).
   `currentRevision()` is the revision stored with the cursor, `""` before
@@ -212,10 +226,12 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   re-authenticates and retries once. A WebSocket `auth-error` drops the
   token before the reconnect for the same reason.
 - **The KV write cost is the host's.** `ad4m:host`'s KV
-  (rust-executor/src/js_core/host.js) keeps the store in memory and
-  rewrites its file once at the end of the turn that changed it. The store
-  is a cursor and the held entries, so each `receive` writes one or two
-  small keys.
+  (rust-executor/src/js_core/host.js, js_core/language_kv.rs) stores each
+  key as a row of one SQLite file per language, and each write is its own
+  transaction. The store is a cursor and the held entries, so each
+  `receive` writes one or two small keys. Two writes in one `receive`
+  (`hold`, then `setCursor`) are two transactions: a stop between them
+  leaves the hold and the old cursor, and the entry applies again.
 - **`sync.sync()` always pulls over HTTP**, regardless of WebSocket
   connection state. This is deliberate, not a missing optimization: the
   cursor moves only when an entry is applied, so after a live WebSocket

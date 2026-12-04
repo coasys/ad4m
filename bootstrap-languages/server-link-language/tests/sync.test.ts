@@ -14,7 +14,7 @@ import type { RoomConfig } from "../src/adapters.js";
 import { initAdapters, resetAdapters } from "../src/adapters.js";
 import * as store from "../src/store.js";
 import * as syncModule from "../src/sync.js";
-import { base64ToBytes, bytesToBase64, generateRoomKey, openBatch, wireLinkHash, type KeyRing } from "../src/encryption.js";
+import { base64ToBytes, bytesToBase64, generateRoomKey, openBatch, sealBatch, wireLinkHash, type KeyRing } from "../src/encryption.js";
 import type { Entry, LinkExpression, PerspectiveDiff } from "../src/types.js";
 import { EMPTY_REVISION, FakeLinkServer, MockStorage, MockTransport, jsonResponse } from "./fake-link-server.js";
 
@@ -118,18 +118,26 @@ describe("sync: receivePush (the emitPerspectiveDiff trap)", () => {
         assert.deepEqual(storage.listKeys(""), ["cursor"], "the language keeps its cursor, no link");
     });
 
-    it("a push ahead of the next entry starts a pull, which brings the entries between in order", async () => {
+    it("a push ahead of the next entry starts a pull, which brings the entries between in order", { timeout: 5_000 }, async () => {
         const { server, transport } = setup();
         cursorAt(server, 0);
         const link = makeLink({ source: "added-then-removed" });
         await server.commit({ additions: [link] }, TEST_KEY);
         await server.commit({ removals: [link] }, TEST_KEY);
         const third = await server.commit({ additions: [makeLink({ source: "third" })] }, TEST_KEY);
+        let pulled!: () => void;
+        const pullStarted = new Promise<void>((resolve) => (pulled = resolve));
+        const fetch = transport.fetch.bind(transport);
+        transport.fetch = (url, method, headers, body) => {
+            if (new URL(url).pathname.endsWith("/sync")) pulled();
+            return fetch(url, method, headers, body);
+        };
 
         await syncModule.receivePush(third); // entries 1 and 2 come first: it starts a pull
-        await syncModule.catchUp(); // joins the pull the push started
+        await pullStarted; // the push's own pull: the test fails on its timeout without it
+        await syncModule.catchUp(); // joins that pull
 
-        assert.equal(transport.callsTo("/sync").length >= 1, true);
+        assert.equal(new URL(transport.callsTo("/sync")[0].url).search, "?since=0");
         assert.equal(store.cursorSequence(), 3);
         assert.deepEqual(await executorView(), roomView(server));
         assert.deepEqual(emittedDiffs[1].removals, [link], "the removal follows the add");
@@ -699,6 +707,28 @@ describe("sync: the pull", () => {
         assert.deepEqual(await executorView(), roomView(server));
     });
 
+    it("a push that arrives while a render runs applies nothing: the tail after the render brings it, so a later removal is not lost", async () => {
+        const { server, transport } = setup();
+        const link = makeLink({ source: "added-then-removed" });
+        const added = await server.commit({ additions: [link] }, TEST_KEY);
+        const removed = await server.commit({ removals: [link] }, TEST_KEY);
+        // Entry 1 is pushed while the /render page is out. The page is pinned
+        // at 2, where the room no longer holds the link: it has no entry.
+        transport.route(
+            (url) => new URL(url).pathname.endsWith("/render"),
+            async () => {
+                await syncModule.receivePush(added);
+                return jsonResponse({ entries: [], next: null, upto: 2, revision: server.revisionAt(2) });
+            },
+        );
+
+        await syncModule.catchUp();
+        await syncModule.receivePush(removed);
+
+        assert.deepEqual(store.getCursor(), server.head());
+        assert.deepEqual(await executorView(), roomView(server), "the executor does not keep the removed link");
+    });
+
     it("a member with a cursor sends no /render: it tails /sync from its cursor, page by page", async () => {
         const { server, transport } = setup();
         server.pageEntries = 2;
@@ -788,6 +818,35 @@ describe("sync: the pull", () => {
         assert.deepEqual(await executorView(), [await wireLinkHash(late)]);
     });
 
+    it("a pull asked for at any step after the running pull's last rerun check gets a pull that starts after its call", async () => {
+        const late = makeLink({ source: "late" });
+        const sealed = await sealBatch({ additions: [late], removals: [] }, TEST_KEY, 1);
+        // The call comes `ticks` microtasks after the first pull's last step.
+        for (let ticks = 0; ticks <= 12; ticks++) {
+            let armed = true;
+            let joined!: (pull: Promise<void>) => void;
+            const second = new Promise<Promise<void>>((resolve) => (joined = resolve));
+            const harness: Harness = setup({
+                emitSyncState: (state) => {
+                    if (state !== "Synced" || !armed) return;
+                    armed = false;
+                    let step = Promise.resolve();
+                    for (let i = 0; i < ticks; i++) step = step.then(() => undefined);
+                    void step.then(() => {
+                        harness.server.append(sealed);
+                        joined(syncModule.catchUp());
+                    });
+                },
+            });
+            cursorAt(harness.server, 0);
+
+            await syncModule.catchUp();
+            await (await second);
+
+            assert.deepEqual(await executorView(), [await wireLinkHash(late)], `the call ${ticks} microtask(s) after the last step`);
+        }
+    });
+
     it("a /sync answer whose head is below the cursor a push moved meanwhile is not a data reset: the held entries stay", async () => {
         const { server, transport } = setup();
         const rk2 = generateRoomKey();
@@ -859,11 +918,19 @@ describe("sync: the pull", () => {
         it(`performSync runs the key grants (onPostSync) when its pull ${what}`, { timeout: 5_000 }, async () => {
             let granted!: () => void;
             const grants = new Promise<void>((resolve) => { granted = resolve; });
-            const { transport } = setup({ onPostSync: async () => granted() });
+            const { transport, server } = setup({ onPostSync: async () => granted() });
             if (what === "fails") transport.route(() => true, () => jsonResponse({ error: "down" }, 500));
 
             await syncModule.performSync();
             await grants; // the test fails on its timeout when onPostSync never runs
+
+            if (what === "fails") {
+                assert.deepEqual(syncStates, ["LinkLanguageInstalledButNotSynced"]);
+                assert.equal(store.getCursor(), null);
+            } else {
+                assert.deepEqual(syncStates, ["Synced"]);
+                assert.deepEqual(store.getCursor(), server.head(), "the pull rendered the room");
+            }
         });
     }
 

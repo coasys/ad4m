@@ -97,6 +97,8 @@ export interface AuthClaims {
 declare module "fastify" {
   interface FastifyRequest {
     authClaims?: AuthClaims;
+    /** The bytes of the body received so far (routes.ts, `countBody`). */
+    receivedBytes?: number;
   }
 }
 

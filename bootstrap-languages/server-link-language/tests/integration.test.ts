@@ -78,13 +78,15 @@ class FetchTransport implements Transport {
   }
 }
 
-/** A FetchTransport that records each request path and can fail chosen requests. */
+/** A FetchTransport that records each request (all methods, and the GET paths) and can fail chosen requests. */
 class RecordingTransport extends FetchTransport {
+  requests: string[] = [];
   gets: string[] = [];
   failIf: ((url: string) => boolean) | null = null;
 
   async fetch(url: string, method: string, headers: Record<string, string>, body: string): Promise<TransportResponse> {
     const path = new URL(url).pathname.replace(/^.*\/rooms\/[^/]+/, "") + new URL(url).search;
+    this.requests.push(`${method} ${path}`);
     if (method === "GET") this.gets.push(path);
     if (this.failIf?.(url)) throw new Error("httpFetch GET timed out after 10000 ms");
     return super.fetch(url, method, headers, body);
@@ -461,7 +463,7 @@ describe("integration: a fresh member renders, a member with a cursor tails", ()
     const transport = new RecordingTransport();
     const { emittedDiffs } = wireClient(server.url, roomId, agentB, new MemoryStorage(), transport);
     await syncModule.catchUp();
-    transport.gets = [];
+    transport.requests = [];
 
     const link = linkOf(agentA, "pushed");
     const sealed = await sealBatch({ additions: [link], removals: [] }, SHARED_RING.get(1)!, 1);
@@ -469,7 +471,7 @@ describe("integration: a fresh member renders, a member with a cursor tails", ()
     await syncModule.receivePush(JSON.parse(JSON.stringify(entry)));
 
     assert.deepEqual(sourcesOf(emittedDiffs, "additions"), ["pushed"]);
-    assert.deepEqual(transport.gets, []);
+    assert.deepEqual(transport.requests, [], "no HTTP request of any method");
     assert.deepEqual(store.getCursor(), { sequence: entry.sequence, revision: entry.revision });
   });
 

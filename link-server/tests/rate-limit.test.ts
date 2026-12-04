@@ -150,6 +150,26 @@ test("room endpoints enforce the per-JWT limiter, independently per agent", asyn
   });
 });
 
+test("a chunked commit body (no Content-Length) spends the bytes the server received, whitespace included", async () => {
+  // Valid JSON whose trailing whitespace is most of the body.
+  const padded = () => JSON.stringify(makeBatchCommit([randomLinkHash()])) + " ".repeat(20_000);
+  const received = Buffer.byteLength(padded());
+  await withServer({ rateLimits: { commitBytes: { limit: 2 * received - 1, windowMs: 60_000 } } }, async (server) => {
+    const roomId = randomUUID();
+    const token = await authenticateAgent(server.url, roomId, await createTestAgent());
+    const chunked = (body: string) =>
+      fetch(`${server.url}/rooms/${roomId}/commit`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+        body: new Blob([body]).stream(),
+        duplex: "half",
+      } as RequestInit);
+
+    assert.equal((await chunked(padded())).status, 200);
+    assert.equal((await chunked(padded())).status, 429, "two bodies of the received size pass the budget");
+  });
+});
+
 test("commits spend a per-JWT budget of body bytes: a burst under it passes, the commit past it gets 429 with retryAfterSec and holds back the later ones, the window frees it", async (t) => {
   // Date only: the limiter's clock moves when the test says, the sockets keep real timers.
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
