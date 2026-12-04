@@ -73,8 +73,59 @@ const nodeFs = (): typeof import('node:fs') => {
     return fs
 }
 
+const nodePath = (): typeof import('node:path') => {
+    const path = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } })
+        .process?.getBuiltinModule?.('node:path') as typeof import('node:path') | undefined
+    if (!path) {
+        throw new Error(
+            '[ad4m:host] the Storage File I/O extension is not available in the web executor',
+        )
+    }
+    return path
+}
+
+// The File I/O extension's scope: the language's own directory — the
+// `storagePath` its settings name. A fetched language's settings are the
+// seed's `languageSettings[address]`, never the bundle's own words, so the
+// operator's pin is the grant. Native scopes the same calls through Deno
+// permissions to the language's storage dir (plus the working dir for a
+// system language); here every path that resolves outside the granted
+// directory — absolute or through `..` — is refused, and a language whose
+// settings name no `storagePath` gets no file IO at all.
+const storageDir = (settingsJson: string): string | null => {
+    try {
+        const settings = JSON.parse(settingsJson || 'null') as { storagePath?: unknown } | null
+        return settings &&
+            typeof settings === 'object' &&
+            typeof settings.storagePath === 'string' &&
+            settings.storagePath !== ''
+            ? settings.storagePath
+            : null
+    } catch {
+        return null
+    }
+}
+
 function makeHost(core: WebExecutorCore, address: string, settingsJson = '{}') {
     const storage = new Map<string, string>()
+    const root = storageDir(settingsJson)
+    const scopedStoragePath = (path: string): string => {
+        const node = nodePath()
+        if (root === null) {
+            throw new Error(
+                '[ad4m:host] the Storage File I/O extension is not available in the web executor: ' +
+                    'the language names no storagePath in its settings',
+            )
+        }
+        const base = node.resolve(root)
+        const resolved = node.resolve(base, path)
+        if (resolved !== base && !resolved.startsWith(base + node.sep)) {
+            throw new Error(
+                `[ad4m:host] ${path} is outside the language's storage directory`,
+            )
+        }
+        return resolved
+    }
     return {
         agentDid: () => core.host_agent_did(),
         agentSigningKeyId: () => core.host_agent_signing_key_id(),
@@ -86,9 +137,10 @@ function makeHost(core: WebExecutorCore, address: string, settingsJson = '{}') {
         hash: (data: string) => core.host_hash(data),
         languageAddress: () => address,
         languageSettings: () => settingsJson,
-        readStorageFile: (path: string) => nodeFs().readFileSync(path, 'utf8'),
+        readStorageFile: (path: string) =>
+            nodeFs().readFileSync(scopedStoragePath(path), 'utf8'),
         writeStorageFile: (path: string, data: string) =>
-            void nodeFs().writeFileSync(path, data),
+            void nodeFs().writeFileSync(scopedStoragePath(path), data),
         async httpFetch(
             url: string,
             method: string,
