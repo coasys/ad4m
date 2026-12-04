@@ -13,8 +13,8 @@ use ad4m_hash_chain::{canonical_json, encode_proof_value, hash_bytes};
 use ad4m_identity_client::flows::create::{resume, CreateFlow, CreateScreen};
 use ad4m_identity_client::flows::link::{Claimed, LinkFlow};
 use ad4m_identity_client::flows::master::{
-    complete_pending_mark, reattest_recovery, refresh_master, remove_master, retry_pushes,
-    send_master, take_master, Refreshed, Taken,
+    complete_pending_mark, hold_mark, reattest_recovery, refresh_master, remove_master,
+    retry_pushes, send_master, take_master, Refreshed, Taken,
 };
 use ad4m_identity_client::flows::requests::{
     answer, answer_with_words, ask_confirm_revoke, ask_for_master, check_poster, finish_answer,
@@ -14807,4 +14807,92 @@ async fn a_rotation_push_that_fails_before_the_put_stays_on_the_retry_list() {
         opened.record.devices[&d2].holds_master,
         HoldsMaster::Offered
     );
+}
+
+/// What a refused `hold_mark` must leave as it was: the vault's custody and record marks, and
+/// the count of record writes that reached the store through `executor`.
+fn mark_state(executor: &Custody, vault: &MemoryVault, scid: &str) -> String {
+    format!(
+        "{:?}",
+        (
+            vault.custody_epoch(scid).unwrap(),
+            vault.master_index(scid).unwrap(),
+            vault.record_seen(scid).unwrap(),
+            executor.fake().record_puts.get(),
+        )
+    )
+}
+
+/// `hold_mark` marks the executor's own device: one that speaks for another identity has a
+/// key id of that identity's log, which in `did`'s record names some other device. Refused,
+/// even with a reader that could write the record without a device of `did` (the recovery
+/// entry, signed by the master).
+#[tokio::test]
+async fn a_mark_by_an_executor_of_another_identity_writes_nothing() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let b = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 91).await;
+    create(&b, &MemoryVault::new(), 92).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    let before = record::read(&a, &vault, &did).await.unwrap().unwrap();
+    let state = mark_state(&b, &vault, &scid);
+
+    let unlocked = vault
+        .unlock(&scid, MasterUse::Record, SystemClock.now())
+        .unwrap();
+    let secret = words::recovery_secret(&words::seed(&words::from_entropy(&[91; 16])));
+    let reader = record::Reader::Recovery {
+        secret: &secret,
+        master: unlocked.signer(SystemClock.now()).unwrap(),
+        clock: &SystemClock,
+    };
+    let refused = hold_mark(&b, &vault, &did, &reader, &OsRandom).await;
+    assert!(
+        matches!(&refused, Err(ClientError::Protocol(m)) if m.contains("is no device of")),
+        "{refused:?}"
+    );
+    assert_eq!(mark_state(&b, &vault, &scid), state);
+    let after = record::read(&a, &vault, &did).await.unwrap().unwrap();
+    assert_eq!(after.version, before.version);
+}
+
+/// An executor whose `identity.status` names no key id.
+struct NoKeyId<'a>(&'a Adapted);
+
+#[async_trait(?Send)]
+impl ExecutorRpc for NoKeyId<'_> {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let mut answer = self.0.call(method, params).await?;
+        if method == "identity.status" {
+            answer["keyId"] = Value::Null;
+        }
+        Ok(answer)
+    }
+}
+
+#[tokio::test]
+async fn a_mark_by_an_executor_with_no_key_id_writes_nothing() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 93).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    let state = mark_state(&a, &vault, &scid);
+
+    let unlisted = ViaExecutor::new(NoKeyId(a.rpc()));
+    let refused = hold_mark(
+        &unlisted,
+        &vault,
+        &did,
+        &record::Reader::Executor,
+        &OsRandom,
+    )
+    .await;
+    assert!(
+        matches!(&refused, Err(ClientError::Protocol(m)) if m.contains("is in no log")),
+        "{refused:?}"
+    );
+    assert_eq!(mark_state(&a, &vault, &scid), state);
 }

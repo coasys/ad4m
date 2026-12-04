@@ -391,7 +391,7 @@ pub(crate) struct ThisDevice {
 /// without it. `fence_epoch` is the custody epoch the caller's store or promote of the key
 /// produced ([`Vault::custody_epoch`], read right after it): when `this` marks the device
 /// holding it and the epoch moved under the write — a removal won — the entry is written to
-/// the vault's custody again ([`master::hold_mark`]). Then master `signer` (now current) to
+/// the vault's custody again ([`master::hold_mark_as`]). Then master `signer` (now current) to
 /// every kept holder, then the pushes' marks. Answers the pushes and the last record write.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn hand_over<R: ExecutorRpc>(
@@ -492,7 +492,8 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
             Ok(now) if now == epoch => {}
             Ok(_) => {
                 written =
-                    master::hold_mark(executor, vault, did, &scid, &key_id, reader, random).await;
+                    master::hold_mark_as(executor, vault, did, &scid, &key_id, reader, random)
+                        .await;
             }
             Err(e) => written = Err(e.into()),
         }

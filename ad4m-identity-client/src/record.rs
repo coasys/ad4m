@@ -325,7 +325,7 @@ pub async fn read<R: ExecutorRpc>(
 }
 
 /// The executor's device key id, when its status says it speaks for `did`.
-async fn device_key_id<R: ExecutorRpc>(
+pub(crate) async fn device_key_id<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     did: &str,
 ) -> Result<KeyId, ClientError> {

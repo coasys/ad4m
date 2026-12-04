@@ -505,7 +505,7 @@ pub async fn take_master<R: ExecutorRpc>(
         Stored::AlreadyNewer { kept } => kept,
     };
     executor.inbox_ack(&taken.message_id).await?;
-    let record = hold_mark(
+    let record = hold_mark_as(
         executor,
         vault,
         &taken.did,
@@ -526,7 +526,7 @@ pub async fn take_master<R: ExecutorRpc>(
     }))
 }
 
-/// This device's `holdsMaster` as the vault's custody of `scid`, fenced by the custody
+/// This device's `holdsMaster` of `did` as the vault's custody, fenced by the custody
 /// epoch. Only the operation that kept the key (a take's [`Vault::store_master`], a
 /// [`Vault::promote_master`]) writes through here — never a bare re-attestation, which
 /// asserts no custody. Each write names the index [`Vault::master_index`] authenticates
@@ -538,8 +538,23 @@ pub async fn take_master<R: ExecutorRpc>(
 /// device's holder fact for the same index, signed by its device key, when the caller is
 /// the custody service ([`ViaExecutor::sign_holder_fact`]). Public for a custody service whose
 /// keep landed but whose mark write failed: it calls this again later, and the write follows
-/// what the vault keeps then.
+/// what the vault keeps then. The device marked is the executor's own: refused
+/// [`ClientError::Protocol`], with nothing written, when the executor's status does not
+/// speak for `did` or names no key id.
 pub async fn hold_mark<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    did: &str,
+    reader: &Reader<'_>,
+    random: &dyn Random,
+) -> Result<u64, ClientError> {
+    let scid = scid_of(did)?;
+    let key_id = record::device_key_id(executor, did).await?;
+    hold_mark_as(executor, vault, did, &scid, &key_id, reader, random).await
+}
+
+/// [`hold_mark`] for a flow that already has `did`'s `scid` and this device's `key_id`.
+pub(crate) async fn hold_mark_as<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
     did: &str,
@@ -636,7 +651,7 @@ pub async fn complete_pending_mark<R: ExecutorRpc>(
     master_log_of(executor, vault, did).await?;
     let unlocked = vault.unlock(&scid, MasterUse::Record, clock.now())?;
     let signer = unlocked.signer(clock.now())?;
-    hold_mark(
+    hold_mark_as(
         executor,
         vault,
         did,
@@ -728,7 +743,7 @@ pub async fn refresh_master<R: ExecutorRpc>(
                 let key_id = executor.status().await?.key_id.ok_or_else(|| {
                     ClientError::Protocol("the executor's device key is in no log".into())
                 })?;
-                match hold_mark(
+                match hold_mark_as(
                     executor,
                     vault,
                     did,
@@ -860,7 +875,8 @@ pub async fn remove_master<R: ExecutorRpc>(
         // here) may have written `true` back: mark again from what the vault keeps now, so the
         // record matches the vault once the key is gone. A copy installed since (a take, a
         // promote) moved the epoch and is marked `true` with its index.
-        version = hold_mark(executor, vault, did, &scid, &own, &Reader::Executor, random).await?;
+        version =
+            hold_mark_as(executor, vault, did, &scid, &own, &Reader::Executor, random).await?;
     }
     // A stage at or behind the log would be promoted or kept by the next refresh, bringing back
     // the key the person just removed. One ahead is a rotation in flight: its owner decides.
