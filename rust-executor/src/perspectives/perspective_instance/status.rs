@@ -99,7 +99,8 @@ pub struct InboundStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub last_diff_at: Option<u64>,
-    /// Links written to and removed from the store, from local writes and inbound diffs.
+    /// Links added to and removed from the store by local writes and inbound diffs. An
+    /// inbound diff counts only the links it changed: not a link the store held already.
     #[ts(type = "number")]
     pub links_added: u64,
     #[ts(type = "number")]
@@ -119,7 +120,7 @@ pub struct StoreStatus {
 }
 
 /// The neighbourhood's link language and what it costs.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct LanguageStatus {
@@ -133,7 +134,8 @@ pub struct LanguageStatus {
     /// The size of the language's storage directory on disk.
     #[ts(type = "number")]
     pub storage_bytes: u64,
-    /// Calls into the language since its runtime started.
+    /// Calls into the language since its runtime started. The status's own read of the
+    /// language (`report`) is not one of them.
     #[ts(type = "number")]
     pub calls: u64,
     #[ts(type = "number")]
@@ -274,21 +276,15 @@ impl PerspectiveInstance {
         let Some(runtime) = runtime else {
             return LanguageStatus {
                 address: address.to_string(),
-                loaded: false,
-                heap: None,
                 storage_bytes,
-                calls: 0,
-                errors: 0,
-                in_flight: 0,
-                mean_call_ms: 0.0,
-                report: None,
+                ..Default::default()
             };
         };
         let attached = self.link_language.read().await.clone();
         let heap = tokio::time::timeout(LANGUAGE_ANSWER_DEADLINE, runtime.heap());
         let report = async {
             let language = attached?;
-            tokio::time::timeout(LANGUAGE_ANSWER_DEADLINE, language.sync_status())
+            tokio::time::timeout(LANGUAGE_ANSWER_DEADLINE, language.sync_status(&runtime))
                 .await
                 .ok()?
                 .ok()?

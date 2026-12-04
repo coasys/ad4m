@@ -100,7 +100,8 @@ async fn the_sync_record_follows_a_failed_and_a_good_sync() {
 
 /// An inbound diff sets the inbound record, the counters, the store counts and the activity
 /// time (a client query and a local write set it too: `metrics` tests them). Reading the
-/// status is not activity.
+/// status is not activity. A diff that changes no link held (the room sends an agent's own
+/// commit back) counts no link.
 #[tokio::test]
 async fn an_inbound_diff_is_recorded_and_the_status_read_is_not_activity() {
     let (perspective, _, _) = setup_perspective_no_llm(&[]).await;
@@ -126,7 +127,7 @@ async fn an_inbound_diff_is_recorded_and_the_status_read_is_not_activity() {
     );
     link.status = Some(LinkStatus::Shared);
     perspective
-        .diff_from_link_language(PerspectiveDiff::from_additions(vec![link]))
+        .diff_from_link_language(PerspectiveDiff::from_additions(vec![link.clone()]))
         .await
         .unwrap();
 
@@ -144,4 +145,21 @@ async fn an_inbound_diff_is_recorded_and_the_status_read_is_not_activity() {
         }
     );
     assert!(after.last_activity_at >= Some(diff_at));
+
+    let echo = PerspectiveDiff::from_additions(vec![link.clone()]);
+    perspective.diff_from_link_language(echo).await.unwrap();
+    let removal = PerspectiveDiff::from_removals(vec![link]);
+    for _ in 0..2 {
+        perspective
+            .diff_from_link_language(removal.clone())
+            .await
+            .unwrap();
+    }
+    let last = perspective.status().await.unwrap();
+    assert_eq!(
+        (last.inbound.links_added, last.inbound.links_removed),
+        (after.inbound.links_added, after.inbound.links_removed + 1),
+        "a link held already, and a removal of a link not held, count nothing"
+    );
+    assert_eq!(last.store, before.store);
 }

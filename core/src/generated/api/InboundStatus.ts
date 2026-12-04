@@ -9,6 +9,7 @@ export type InboundStatus = {
  */
 lastDiffAt?: number, 
 /**
- * Links written to and removed from the store, from local writes and inbound diffs.
+ * Links added to and removed from the store by local writes and inbound diffs. An
+ * inbound diff counts only the links it changed: not a link the store held already.
  */
 linksAdded: number, linksRemoved: number, };

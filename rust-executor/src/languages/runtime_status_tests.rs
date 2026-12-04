@@ -2,6 +2,9 @@
 //! `perspective.languageLog`: its heap, and its log ring.
 use super::call_deadline_tests::{spawn_warm_runtime, until};
 use super::language_log::LanguageLogLevel;
+use super::language_runtime::CallKind;
+use crate::agent::AgentContext;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -14,6 +17,27 @@ async fn the_heap_request_answers_on_a_live_language() {
     assert!(heap.used_bytes > 0, "{heap:?}");
     assert!(heap.total_bytes >= heap.used_bytes, "{heap:?}");
     assert!(heap.limit_bytes >= heap.total_bytes, "{heap:?}");
+}
+
+/// A script call counts in the language's call counters; the status's own read of the
+/// language (`call_uncounted`) does not, so a status read leaves the figures it reports.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_uncounted_call_leaves_the_call_counters() {
+    let (handle, _dir) = spawn_warm_runtime("uncounted-language").await;
+    let calls = || handle.call_stats.calls.load(Ordering::Relaxed);
+    let before = calls();
+    let script = || r#"(() => "done")()"#.to_string();
+    let main = AgentContext::main_agent;
+    handle
+        .call_uncounted(script(), main(), CallKind::Concurrent)
+        .await
+        .unwrap();
+    assert_eq!(calls(), before, "the uncounted call is not counted");
+    handle
+        .call(script(), main(), CallKind::Concurrent)
+        .await
+        .unwrap();
+    assert_eq!(calls(), before + 1, "a call is counted");
 }
 
 /// Two languages log at once: each one's console lines land in its own ring, at the level the

@@ -1134,10 +1134,24 @@ fn is_stored_local(tx: &Transaction<'_>, link: &LinkExpression) -> Result<bool, 
         .any(|s| s == local))
 }
 
+/// What a link language's write did to the store
+/// ([`SparqlStore::add_remote_link`], [`SparqlStore::remove_remote_link`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteWrite {
+    /// The store holds the link as `Local`: left alone (#1146).
+    Local,
+    /// Applied, but the store held the link before an addition, or did not
+    /// hold it before a removal: the links it holds are the same.
+    Unchanged,
+    /// The link was added or removed.
+    Changed,
+}
+
 /// Remove all quads of `link` in `tx`: its reifier with its annotations,
 /// and the direct triple unless another reifier still references it. The
 /// transaction reads its own removals, so this reifier no longer counts.
-fn remove_link_quads(tx: &mut Transaction<'_>, link: &LinkExpression) -> Result<(), Error> {
+/// Returns whether `tx` held the reifier.
+fn remove_link_quads(tx: &mut Transaction<'_>, link: &LinkExpression) -> Result<bool, Error> {
     let reifier_iri = make_reifier_iri(link);
 
     // 1. Remove all quads where reifier is subject (metadata + rdf:reifies)
@@ -1174,7 +1188,7 @@ fn remove_link_quads(tx: &mut Transaction<'_>, link: &LinkExpression) -> Result<
             Term::NamedNode(n) => TermRef::NamedNode(n.as_ref()),
             Term::Literal(l) => TermRef::Literal(l.as_ref()),
             Term::BlankNode(b) => TermRef::BlankNode(b.as_ref()),
-            Term::Triple(_) => return Ok(()),
+            Term::Triple(_) => return Ok(!quads.is_empty()),
         };
         tx.remove(QuadRef::new(
             source.as_ref(),
@@ -1183,7 +1197,7 @@ fn remove_link_quads(tx: &mut Transaction<'_>, link: &LinkExpression) -> Result<
             GraphNameRef::DefaultGraph,
         ));
     }
-    Ok(())
+    Ok(!quads.is_empty())
 }
 
 /// The storage footprint of a link write: the quads it stores, and the
@@ -2489,7 +2503,7 @@ impl SparqlStore {
     }
 
     /// [`Self::insert_link_triples`]; with `skip_local`, a link this store
-    /// holds as `Local` is left alone and `false` returned (#1146). The
+    /// holds as `Local` is left alone (#1146). The
     /// check and the write are one transaction under the writer lock, so no
     /// other write lands between them.
     fn write_link(
@@ -2497,7 +2511,7 @@ impl SparqlStore {
         link: &LinkExpression,
         skip_local: bool,
         own: bool,
-    ) -> Result<bool, Error> {
+    ) -> Result<RemoteWrite, Error> {
         // Status must be decided by the caller, not defaulted here. A silent
         // `None => Shared` fallback would let any write path that forgot to
         // set it mislabel a local link as shared — the kind of quiet
@@ -2520,13 +2534,17 @@ impl SparqlStore {
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
         let mut tx = self.store.start_transaction()?;
         if skip_local && is_stored_local(&tx, link)? {
-            return Ok(false);
+            return Ok(RemoteWrite::Local);
         }
         let delta = added_delta(&tx, std::slice::from_ref(link))?;
+        let write = match delta {
+            WriteDelta::Added(_) => RemoteWrite::Changed,
+            WriteDelta::Other => RemoteWrite::Unchanged,
+        };
         write_link_quads(&mut tx, link, status, own)?;
         tx.commit()?;
         self.note_write(delta);
-        Ok(true)
+        Ok(write)
     }
 
     /// Insert triples for a link into the store, as this executor's own write:
@@ -2548,8 +2566,9 @@ impl SparqlStore {
     }
 
     /// A link language's addition: insert `link` unless this store holds it
-    /// as `Local` (#1146). Returns whether it was inserted.
-    pub(crate) fn add_remote_link(&self, link: &LinkExpression) -> Result<bool, Error> {
+    /// as `Local` (#1146). A link the store held already is written again: its
+    /// proof may be judged anew.
+    pub(crate) fn add_remote_link(&self, link: &LinkExpression) -> Result<RemoteWrite, Error> {
         self.write_link(link, true, false)
     }
 
@@ -2584,8 +2603,8 @@ impl SparqlStore {
     }
 
     /// A link language's removal: remove `link` unless this store holds it
-    /// as `Local` (#1146). Returns whether it was applied.
-    pub(crate) fn remove_remote_link(&self, link: &LinkExpression) -> Result<bool, Error> {
+    /// as `Local` (#1146).
+    pub(crate) fn remove_remote_link(&self, link: &LinkExpression) -> Result<RemoteWrite, Error> {
         self.delete_link(link, true)
     }
 
@@ -2638,9 +2657,9 @@ impl SparqlStore {
     }
 
     /// [`Self::remove_link`]; with `skip_local`, a link this store holds as
-    /// `Local` is left alone and `false` returned (#1146), checked in the
-    /// same transaction as the removal.
-    fn delete_link(&self, link: &LinkExpression, skip_local: bool) -> Result<bool, Error> {
+    /// `Local` is left alone (#1146), checked in the same transaction as the
+    /// removal.
+    fn delete_link(&self, link: &LinkExpression, skip_local: bool) -> Result<RemoteWrite, Error> {
         // No link in the metadata vocabulary was stored, and removing one
         // would delete the annotation it names on another link's reifier.
         refuse_link_metadata(link)?;
@@ -2652,12 +2671,16 @@ impl SparqlStore {
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
         let mut tx = self.store.start_transaction()?;
         if skip_local && is_stored_local(&tx, link)? {
-            return Ok(false);
+            return Ok(RemoteWrite::Local);
         }
-        remove_link_quads(&mut tx, link)?;
+        let held = remove_link_quads(&mut tx, link)?;
         tx.commit()?;
         self.note_write(WriteDelta::Other);
-        Ok(true)
+        Ok(if held {
+            RemoteWrite::Changed
+        } else {
+            RemoteWrite::Unchanged
+        })
     }
 
     /// Apply a diff in one transaction, removals before additions. Removal
@@ -5253,8 +5276,8 @@ mod tests {
             let since = now_ms();
             pause();
             if remote {
-                assert!(svc.remove_remote_link(&link).unwrap());
-                assert!(svc.add_remote_link(&link).unwrap());
+                assert_eq!(svc.remove_remote_link(&link).unwrap(), RemoteWrite::Changed);
+                assert_eq!(svc.add_remote_link(&link).unwrap(), RemoteWrite::Changed);
             } else {
                 let one = std::slice::from_ref(&link);
                 svc.apply_diff(one, one, false).unwrap();
@@ -5858,7 +5881,7 @@ mod tests {
             )
         };
         let counted = (Some(LinkVerdict::Valid), Some(true), Some(person.clone()));
-        assert!(svc.add_remote_link(&link).unwrap());
+        assert_eq!(svc.add_remote_link(&link).unwrap(), RemoteWrite::Changed);
         assert_eq!(judged(&svc), counted);
 
         // The log leaves the key map: the link alone would judge `cantCheck` now.
@@ -5867,7 +5890,7 @@ mod tests {
             link.check_entered(None, None).verdict,
             LinkVerdict::CantCheck
         );
-        assert!(svc.add_remote_link(&link).unwrap());
+        assert_eq!(svc.add_remote_link(&link).unwrap(), RemoteWrite::Unchanged);
         assert_eq!(judged(&svc), counted, "the stored valid stays");
         svc.rejudge_link(&link).unwrap();
         assert_eq!(judged(&svc), counted, "a re-check write keeps it too");
@@ -5875,7 +5898,7 @@ mod tests {
         // The log comes back with the device revoked at seq 1, after the anchor.
         log.revoke_d1();
         publish(&log, 1);
-        assert!(svc.add_remote_link(&link).unwrap());
+        assert_eq!(svc.add_remote_link(&link).unwrap(), RemoteWrite::Unchanged);
         assert_eq!(judged(&svc), counted, "counted before the revocation");
         map.forget(&log.scid());
     }
@@ -5920,7 +5943,7 @@ mod tests {
             status: Some(LinkStatus::Shared),
         };
         let svc = new_service();
-        assert!(svc.add_remote_link(&link).unwrap());
+        assert_eq!(svc.add_remote_link(&link).unwrap(), RemoteWrite::Changed);
         let links = svc.get_all_links(&EvalStop::none()).unwrap();
         assert_eq!(links[0].verdict, Some(LinkVerdict::Flagged));
         assert_eq!(links[0].person, None);

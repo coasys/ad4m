@@ -318,8 +318,6 @@ impl LanguageRuntimeHandle {
             self.language_address,
             op_summary(&operation)
         );
-        // A call refused below (busy, channel closed) counts as an error.
-        let counted = kind.is_some().then(|| self.call_stats.start());
         if kind == Some(CallKind::Ordered) {
             // Not queued behind a call that has run past the deadline: retries during a hang
             // would pile up in the channel. A concurrent call does not wait for that call.
@@ -377,9 +375,6 @@ impl LanguageRuntimeHandle {
         crate::call_diag::phase("language_call", ended.saturating_duration_since(ran_from));
         let result =
             response.map_err(|e| format!("Language runtime dropped without responding: {}", e))?;
-        if let Some(call) = counted {
-            call.finish(result.is_ok());
-        }
 
         match &result {
             Ok(_) => debug!("[handle:{}] Operation completed OK", self.language_address),
@@ -410,6 +405,21 @@ impl LanguageRuntimeHandle {
     /// that changes no state a later call depends on and needs no position in the send
     /// order. On a WASM language every call runs ordered (`is_wasm_bundle`).
     pub(crate) async fn call(
+        &self,
+        script: String,
+        agent_context: AgentContext,
+        kind: CallKind,
+    ) -> Result<String, String> {
+        // A call refused (busy, channel closed) or dropped by its caller counts as an error.
+        let counted = self.call_stats.start();
+        let result = self.call_uncounted(script, agent_context, kind).await;
+        counted.finish(result.is_ok());
+        result
+    }
+
+    /// [`Self::call`], left out of `call_stats`: for the executor's own read of the language
+    /// in `perspective.status`, which reports those counters and must not change them.
+    pub(crate) async fn call_uncounted(
         &self,
         script: String,
         agent_context: AgentContext,

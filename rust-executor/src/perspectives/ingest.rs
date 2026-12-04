@@ -19,6 +19,7 @@
 
 use super::monotonic::RetractionEffects;
 use super::perspective_instance::{touches_shape, PerspectiveInstance};
+use super::sparql_store::RemoteWrite;
 #[cfg(doc)]
 use super::sparql_store::SparqlStore;
 use crate::identity::verdict::LinkVerdict;
@@ -53,7 +54,8 @@ pub(crate) fn retain_ingestible(additions: &mut Vec<LinkExpression>) {
 impl PerspectiveInstance {
     /// Write a link language's diff, removals first like
     /// [`Self::persist_link_diff`] and under the same `persist_lock`,
-    /// skipping every link this store holds as `Local` (#1146). Returns what
+    /// skipping every link this store holds as `Local` (#1146), and counts the
+    /// links it added and removed (`metrics::record_link_writes`). Returns what
     /// was applied, and what the diff's `ad4m://retracted` tombstones did
     /// (`monotonic::RetractionEffects`): the links they end are removed, and
     /// additions they cover are not written. A link whose write fails, or
@@ -68,17 +70,27 @@ impl PerspectiveInstance {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let effects = self.retraction_effects(&diff.additions)?;
-        let applied = |kind: &str, link: &LinkExpression, result: Result<bool, AnyError>| {
-            result.unwrap_or_else(|e| {
-                log::warn!(
-                    "Dropping remote {kind} of {} -[{}]-> {}: {e:?}",
-                    link.data.source,
-                    link.data.predicate.as_deref().unwrap_or(""),
-                    link.data.target
-                );
-                false
-            })
-        };
+        // Only a write that changed the links held counts: the room sends an
+        // agent's own commit back, and that write changes nothing.
+        let changed = std::cell::Cell::new(0);
+        let applied =
+            |kind: &str, link: &LinkExpression, result: Result<RemoteWrite, AnyError>| match result
+            {
+                Ok(RemoteWrite::Local) => false,
+                Ok(write) => {
+                    changed.set(changed.get() + usize::from(write == RemoteWrite::Changed));
+                    true
+                }
+                Err(e) => {
+                    log::warn!(
+                        "Dropping remote {kind} of {} -[{}]-> {}: {e:?}",
+                        link.data.source,
+                        link.data.predicate.as_deref().unwrap_or(""),
+                        link.data.target
+                    );
+                    false
+                }
+            };
         // A tombstone ends only a Shared link (`monotonic::ends`), so its
         // removals need no Local check; `fold_into` publishes them.
         for retracted in &effects.retracted {
@@ -94,12 +106,20 @@ impl PerspectiveInstance {
             .into_iter()
             .filter(|l| applied("removal", l, self.sparql_store.remove_remote_link(l)))
             .collect();
+        let removed = changed.replace(0);
         let additions = diff
             .additions
             .into_iter()
             .filter(|l| !effects.covers(l))
             .filter(|l| applied("addition", l, self.sparql_store.add_remote_link(l)))
             .collect();
+        // Synced links count like a local write, for no caller: the
+        // perspective's added/removed counters, no user's.
+        crate::metrics::record_link_writes(
+            &self.metrics,
+            changed.get(),
+            removed + effects.retracted.len(),
+        );
         let applied = PerspectiveDiff {
             additions,
             removals,

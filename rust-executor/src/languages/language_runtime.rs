@@ -509,20 +509,13 @@ impl LanguageRuntime {
             // `[hc-actor] … waited` line.
             let waited = queued_at.elapsed();
             if waited > Duration::from_secs(1) {
-                warn!(
-                    "⚠️ 📚 [lang:{}] {} waited {} ms in queue",
-                    addr,
+                let line = format!(
+                    "{} waited {} ms in queue",
                     operation.name(),
                     waited.as_millis()
                 );
-                push_on_thread(
-                    log::Level::Warn,
-                    &format!(
-                        "{} waited {} ms in queue",
-                        operation.name(),
-                        waited.as_millis()
-                    ),
-                );
+                warn!("⚠️ 📚 [lang:{}] {}", addr, line);
+                push_on_thread(log::Level::Warn, &line);
             } else {
                 debug!(
                     "📚 [lang:{}] {} waited {} ms in queue",
@@ -716,15 +709,15 @@ impl LanguageRuntime {
 
                         maybe_request = rx.recv(), if !closed => {
                             match maybe_request {
-                                // Queued: the next pass of the loop starts it — or
-                                // not — by the same rule as the requests already
-                                // waiting.
                                 // A heap read runs no JS: answered now, beside
                                 // whatever runs or waits.
                                 Some(request) if matches!(request.operation, LanguageOperation::HeapStats) => {
                                     queued.lock().unwrap().remove(&request.id);
                                     let _ = request.response_tx.send(LanguageHeap::of(&js_core));
                                 }
+                                // Queued: the next pass of the loop starts it — or
+                                // not — by the same rule as the requests already
+                                // waiting.
                                 Some(request) => queue.push_back(request),
                                 None => closed = true,
                             }

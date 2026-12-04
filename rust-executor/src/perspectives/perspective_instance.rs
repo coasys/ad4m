@@ -1978,14 +1978,6 @@ impl PerspectiveInstance {
         self.record_inbound_diff();
         let (applied, effects) = self.persist_remote_diff(store_diff)?;
         drop(signers);
-        // Synced links count like a local write, for no caller: the
-        // perspective's added/removed counters, no user's
-        // (`metrics::record_link_writes`).
-        crate::metrics::record_link_writes(
-            &self.metrics,
-            applied.additions.len(),
-            applied.removals.len() + effects.retracted.len(),
-        );
         let mut decorated_diff = DecoratedPerspectiveDiff {
             additions: applied
                 .additions
@@ -8794,7 +8786,10 @@ mod tests {
                 },
                 status: Some(LinkStatus::Shared),
             };
-            assert!(perspective.sparql_store.add_remote_link(&link).unwrap());
+            assert_eq!(
+                perspective.sparql_store.add_remote_link(&link).unwrap(),
+                crate::perspectives::sparql_store::RemoteWrite::Changed
+            );
             let stored = perspective
                 .sparql_store
                 .get_all_links(&EvalStop::none())
@@ -8883,7 +8878,10 @@ mod tests {
             },
             status: Some(LinkStatus::Shared),
         };
-        assert!(perspective.sparql_store.add_remote_link(&link).unwrap());
+        assert_eq!(
+            perspective.sparql_store.add_remote_link(&link).unwrap(),
+            crate::perspectives::sparql_store::RemoteWrite::Changed
+        );
 
         // The log leaves the key map (an eviction, a reset) and the re-check for the key runs.
         map.forget(&log.scid());
@@ -8977,7 +8975,10 @@ mod tests {
         // links come from a peer: a link this executor writes itself is exempt (see below).
         let links = [signed(Some(0)), signed(None)];
         for link in &links {
-            assert!(perspective.sparql_store.add_remote_link(link).unwrap());
+            assert_eq!(
+                perspective.sparql_store.add_remote_link(link).unwrap(),
+                crate::perspectives::sparql_store::RemoteWrite::Changed
+            );
         }
         for stored in perspective
             .sparql_store
@@ -9090,7 +9091,10 @@ mod tests {
         let mine = signed("mine");
         let theirs = signed("theirs");
         perspective.sparql_store.add_link(&mine).unwrap();
-        assert!(perspective.sparql_store.add_remote_link(&theirs).unwrap());
+        assert_eq!(
+            perspective.sparql_store.add_remote_link(&theirs).unwrap(),
+            crate::perspectives::sparql_store::RemoteWrite::Changed
+        );
         let verdict_of = |target: &str| {
             perspective
                 .sparql_store
@@ -10212,7 +10216,10 @@ mod tests {
             },
             status: Some(LinkStatus::Shared),
         };
-        assert!(perspective.sparql_store.add_remote_link(&link).unwrap());
+        assert_eq!(
+            perspective.sparql_store.add_remote_link(&link).unwrap(),
+            crate::perspectives::sparql_store::RemoteWrite::Changed
+        );
         let stored = perspective
             .sparql_store
             .get_all_links(&EvalStop::none())
@@ -10304,7 +10311,10 @@ mod tests {
             },
             status: Some(LinkStatus::Shared),
         };
-        assert!(perspective.sparql_store.add_remote_link(&link).unwrap());
+        assert_eq!(
+            perspective.sparql_store.add_remote_link(&link).unwrap(),
+            crate::perspectives::sparql_store::RemoteWrite::Changed
+        );
         let stored = perspective
             .sparql_store
             .get_all_links(&EvalStop::none())

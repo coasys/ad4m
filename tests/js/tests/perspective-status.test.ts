@@ -197,9 +197,9 @@ describe("perspective.status and perspective.languageLog [multi-user, server-lin
         await cid.perspective.addLink(cidJoined.uuid, new Link({ source: "ad4m://cid", predicate: "ad4m://says", target: "literal://string:hi" }));
         const inbound = await statusWhen(ben, shared.uuid, (s) => s.store.links === afterAnn.store.links + 1, "Cid's link in the store");
         expect(inbound.inbound.lastDiffAt).to.be.a("number");
-        // The room also sends Ann's own commit back, as an entry like any other, so the
-        // counter may count her link a second time; the store holds it once.
-        expect(inbound.inbound.linksAdded).to.be.at.least(afterAnn.inbound.linksAdded + 1);
+        // The room also sends Ann's own commit back: the store holds her link already, so
+        // only Cid's link counts.
+        expect(inbound.inbound.linksAdded).to.equal(afterAnn.inbound.linksAdded + 1);
         const annInbound = await ann.perspective.status(shared.uuid);
         expect(annInbound.store).to.deep.equal(inbound.store);
         expect(annInbound.inbound.lastDiffAt).to.equal(inbound.inbound.lastDiffAt);

@@ -12,16 +12,16 @@
 |---|---|
 | `sync` | `nh_sync_loop`: the last good `sync()`, the last failed one and its error, the next run (`record_sync`) |
 | `outbound` | the pending-diff table (queued diffs and bytes, parked diffs); the last accepted commit and the last commit error (`commit_to_language`, the one path every commit takes) |
-| `inbound` | the last diff the language delivered (`diff_from_link_language`); links added and removed by local writes and inbound diffs |
+| `inbound` | the last diff the language delivered (`diff_from_link_language`); links added and removed by local writes and inbound diffs (an inbound link the store held already, as the room's echo of an own commit, does not count) |
 | `store` | the links the perspective's store holds, and how many of them are shared |
-| `language` | the link language: `loaded`, its V8 heap and its report (each waits at most 1 s), storage bytes, calls, errors, calls in flight, mean call time |
+| `language` | the link language: `loaded`, its V8 heap and its report (each waits at most 1 s), storage bytes, calls, errors, calls in flight, mean call time (the report's own call not counted) |
 | `sharedWith` | the local agents that own the perspective |
 | `lastActivityAt` | the last client query, local link write or inbound diff; the status read itself does not count |
 
 1. Both methods are read methods with the `query()` guard: the owners and the operator get an answer; any other caller gets "not found".
 2. A language report is optional: a link language that exports `perspectiveSyncStatus` returns named values (the [server link language](../../languages/link-languages/server-link-language.md) reports its cursor, room head, held entries, last pull and socket).
 3. The records are in memory and start empty at every executor start.
-4. **The link language's log** is a ring in each language runtime: at most 2,000 lines or 512 KB, the oldest dropped. Each line is `{seq, at, level, text}`. The language's `console.*` calls feed it, through a thread-local set when the runtime's thread starts, so a line reaches only its own language's ring. The executor adds its own lines about that language: an operation that failed, a long wait in the queue, a call past its deadline, a full or closed request channel, an event-loop error. The log is not written to disk: a restart or an unload empties it.
+4. **The link language's log** is a ring in each language runtime: at most 2,000 lines or 512 KB, the oldest dropped. Each line is `{seq, at, level, text}`. The language's `console.*` calls feed it, through a thread-local set when the runtime's thread starts, so a line reaches only its own language's ring. The executor adds its own lines about that language: an operation that failed, a long wait in the queue, a call past its deadline, a call refused (the running call is past its deadline, or the request channel is closed), an event-loop error, a failed bootstrap. The log is not written to disk: a restart or an unload empties it.
 5. `languageLog({uuid, after?, minLevel?})` returns the lines after `after`, at `minLevel` or more severe, with `next` (the cursor of the next call) and `dropped` (lines after `after` that the ring no longer holds). It answers only for a neighbourhood's link language; a private perspective has none. The agent language and system languages are not in it: their lines stay in `runtime.logTail`.
 
 </details>

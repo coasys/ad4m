@@ -24,6 +24,7 @@
 use super::byte_array::ByteArray;
 use super::capability::{get_capabilities, Capability};
 use super::language_runtime::CallKind;
+use super::language_runtime_handle::LanguageRuntimeHandle;
 use super::LanguageController;
 use crate::{
     agent::AgentContext,
@@ -310,24 +311,26 @@ impl Language {
 
     /// The language's own report on its sync (`perspectiveSyncStatus`): named values read
     /// from its local state. `None` when the language lacks `Capability::PerspectiveStatus`
-    /// or reports nothing. The caller bounds the wait: a language busy in a long call
-    /// answers late.
-    pub async fn sync_status(&self) -> Result<Option<SyncReport>, AnyError> {
+    /// or reports nothing. Asked of `runtime`, the language's loaded runtime. The caller
+    /// bounds the wait: a language busy in a long call answers late.
+    pub async fn sync_status(
+        &self,
+        runtime: &LanguageRuntimeHandle,
+    ) -> Result<Option<SyncReport>, AnyError> {
         if !self.has(Capability::PerspectiveStatus) {
             return Ok(None);
         }
-        let controller = LanguageController::global_instance();
         let script = r#"JSON.stringify((await language.perspectiveSyncStatus()) ?? null)"#;
-        // Concurrent: it reads local state, and must not wait behind a commit.
-        let result = controller
-            .call_language(
-                &self.address,
-                script,
+        // Concurrent: it reads local state, and must not wait behind a commit. Uncounted:
+        // the status reports the language's call counters.
+        let result = runtime
+            .call_uncounted(
+                script.to_string(),
                 AgentContext::main_agent(),
                 CallKind::Concurrent,
             )
             .await
-            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            .map_err(|e| anyhow::anyhow!(e))?;
         Ok(serde_json::from_str(&result)?)
     }
 }

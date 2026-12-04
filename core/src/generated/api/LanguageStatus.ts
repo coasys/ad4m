@@ -15,7 +15,8 @@ loaded: boolean, heap?: LanguageHeap,
  */
 storageBytes: number, 
 /**
- * Calls into the language since its runtime started.
+ * Calls into the language since its runtime started. The status's own read of the
+ * language (`report`) is not one of them.
  */
 calls: number, errors: number, inFlight: number, meanCallMs: number, 
 /**
