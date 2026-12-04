@@ -35,7 +35,8 @@ function withoutLimitsInSection(section: string): string {
             if (!vp9.has(payloadType)) return line
             const kept = parameters
                 .split(";")
-                .filter((parameter) => !RECEIVE_LIMITS.has(parameter.split("=")[0].trim()))
+                // Parameter names are case-insensitive (RFC 8866).
+                .filter((parameter) => !RECEIVE_LIMITS.has(parameter.split("=")[0].trim().toLowerCase()))
             return kept.length > 0 ? `a=fmtp:${payloadType} ${kept.join(";")}${end}` : ""
         },
     )

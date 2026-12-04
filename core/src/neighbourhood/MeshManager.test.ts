@@ -2459,7 +2459,7 @@ describe("an unordered transport", () => {
         ].join("\r\n")
         bus.deliver("did:aaron", {
             ...offerFrom("did:aaron"),
-            description: { type, sdp: sdp(["a=fmtp:121 max-fs=12288;max-fr=60", "a=fmtp:123 profile-id=2;max-fs=12288;max-fr=60"]) },
+            description: { type, sdp: sdp(["a=fmtp:121 max-fs=12288;max-fr=60", "a=fmtp:123 profile-id=2;MAX-FS=12288;Max-Fr=60"]) },
         })
         await settle()
         await settle()
