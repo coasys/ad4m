@@ -72,6 +72,7 @@ use uuid::Uuid;
 mod abstract_classes;
 // `call` actions: shape actions that call into a language (design §3).
 mod call_actions;
+pub(crate) use call_actions::SetterKind;
 // Mounted languages: the language's records mirrored as Local links
 // (design §1, §2).
 mod mounts;
@@ -160,6 +161,10 @@ mod mount_ownership_tests;
 #[cfg(test)]
 #[path = "perspective_instance/mount_shared_tests.rs"]
 mod mount_shared_tests;
+
+#[cfg(test)]
+#[path = "perspective_instance/mount_expression_tests.rs"]
+mod mount_expression_tests;
 
 #[cfg(test)]
 #[path = "perspective_instance_join_tests.rs"]
@@ -5790,7 +5795,11 @@ impl PerspectiveInstance {
 
     /// The shape node of `class_name`'s property `property`: the one its
     /// shape lists under `sh://property` with that name.
-    fn property_node(&self, class_name: &str, property: &str) -> Result<Option<String>, AnyError> {
+    pub(crate) fn property_node(
+        &self,
+        class_name: &str,
+        property: &str,
+    ) -> Result<Option<String>, AnyError> {
         let Some(class) = find_class(&self.sparql_store, class_name)? else {
             return Ok(None);
         };
@@ -5855,11 +5864,15 @@ impl PerspectiveInstance {
             } else if let Some(rest) = target.strip_prefix("literal:string:") {
                 rest
             } else {
-                return Ok(Some(target.clone()));
+                return self.resolve_language_ref(target.clone()).await.map(Some);
             };
             let decoded = urlencoding::decode(encoded_value)
                 .map_err(|e| anyhow!("Failed to decode resolve language value: {}", e))?;
-            return Ok(Some(decoded.to_string()));
+            // `purpose:<name>` names the language a mount holds (mounts.rs).
+            return self
+                .resolve_language_ref(decoded.to_string())
+                .await
+                .map(Some);
         }
 
         Ok(None)
@@ -5911,6 +5924,10 @@ impl PerspectiveInstance {
                     .await
                 {
                     Ok(url) => Ok(url),
+                    // A language a purpose holds (a mount) refuses the write: the raw
+                    // content must not land in the graph in its place (#1915). Any other
+                    // language keeps the old fallback to the value as text.
+                    Err(e) if self.holds_purpose_language(lang).await => Err(e.into()),
                     Err(e) => {
                         log::warn!("Failed to create expression on {}: {}", lang, e);
                         Ok(value.to_string())

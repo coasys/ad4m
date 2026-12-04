@@ -5,8 +5,9 @@
 //! (`install_mount_shapes`). Every node computes the mounts in force from
 //! the entries (`mount_entry::mounts_in_force`) and `reconcile_mounts`
 //! makes its local state follow: it activates each language in force
-//! (install under the trust rule, read the snapshot as this perspective's
-//! owner, mirror the records as `Local` links), and deactivates every
+//! (install under the trust rule, and when both mirror exports exist, read
+//! the snapshot as this perspective's owner and mirror records as `Local`
+//! links), and deactivates every
 //! language that is no longer in force (mirror links removed, retried each
 //! tick until none is left). Reconcile runs at start, after a local mount or
 //! unmount, when a remote diff brings an entry (`touches_mount`), and on
@@ -35,8 +36,8 @@ use serde_json::Value;
 
 use super::mount_classes::parse_mount_shapes;
 use super::mount_entry::{
-    languages_in_force, mounts_in_force, EntryLink, PurposeInForce, SharedMount,
-    MOUNT_ENTRY_PREDICATE, MOUNT_ENTRY_SOURCE,
+    languages_in_force, mounts_in_force, EntryLink, MountTemplate, PurposeInForce, SharedMount,
+    MOUNT_ENTRY_PREDICATE, MOUNT_ENTRY_SOURCE, PURPOSE_PREFIX,
 };
 use super::mount_gates::{pause, MountPoint};
 use super::mount_lifecycle::{next_mount_seq, MountPhase, MountSlot};
@@ -187,23 +188,87 @@ impl PerspectiveInstance {
                 self.uuid
             ));
         }
-        self.mount_purpose(lang_address, &purpose).await
+        self.mount_purpose(lang_address, &purpose, caller).await
     }
 
-    /// Mount a language as this perspective's single owner, in the purpose that
-    /// already holds it or else its default purpose ([`Self::mount_purpose`]).
+    /// `perspective.mount` with a template instead of an address (design
+    /// §3.4): build the language on this node with
+    /// `apply_template_local(source, data)` (the source installs under the
+    /// trust rule), mount it, and put the template in the entry so every
+    /// member builds the same address. Template data is public metadata and
+    /// holds no secrets. Returns the language address.
+    pub async fn mount_template_by(
+        &mut self,
+        template: MountTemplate,
+        purpose: Option<&str>,
+        caller: &AgentContext,
+    ) -> Result<String, AnyError> {
+        // The default purpose is not known until the clone exists. Use the source
+        // as a provisional name for H1, before any source install or template build.
+        self.authorise_mount_change(
+            caller,
+            &SharedMount::empty(purpose.unwrap_or(&template.source)),
+        )
+        .await?;
+        self.mount_owner().await?;
+        let lang_address = build_from_template(&template).await.map_err(|state| {
+            anyhow!("cannot mount from template {}: {state:?}", template.source)
+        })?;
+        let purpose = match purpose {
+            Some(p) => p.to_string(),
+            None => default_purpose(&lang_address).await,
+        };
+        self.mount_purpose_from(&lang_address, &purpose, Some(template), caller)
+            .await?;
+        Ok(lang_address)
+    }
+
+    /// The language a `resolveLanguage` value names: `purpose:<name>` is the
+    /// language the purpose holds in this perspective (design §3.3), any
+    /// other value is an address as before. A purpose with no language in
+    /// force is an error that names it.
+    /// Whether a purpose in force in this perspective holds `language`.
+    pub(crate) async fn holds_purpose_language(&self, language: &str) -> bool {
+        self.purposes_in_force()
+            .await
+            .map(|purposes| purposes.values().any(|p| p.language() == Some(language)))
+            .unwrap_or(false)
+    }
+
+    pub(crate) async fn resolve_language_ref(&self, value: String) -> Result<String, AnyError> {
+        let Some(purpose) = value.strip_prefix(PURPOSE_PREFIX) else {
+            return Ok(value);
+        };
+        self.purposes_in_force()
+            .await?
+            .get(purpose)
+            .and_then(|p| p.language().map(str::to_string))
+            .ok_or_else(|| {
+                anyhow!(
+                    "resolveLanguage {value}: no language is mounted for purpose {purpose} in \
+                     perspective {}",
+                    self.uuid
+                )
+            })
+    }
+
+    /// Mount a language as this perspective's owner, in the purpose that
+    /// already holds it or else its default purpose
+    /// ([`Self::mount_purpose`]).
     pub async fn mount(&mut self, lang_address: &str) -> Result<(), AnyError> {
         let purpose = match self.purpose_of(lang_address).await? {
             Some(purpose) => purpose,
             None => default_purpose(lang_address).await,
         };
-        self.mount_purpose(lang_address, &purpose).await
+        let owner = self.mount_owner().await?;
+        self.mount_purpose(lang_address, &purpose, &owner).await
     }
 
     /// [`Self::mount`] in `purpose`: read the language as this
-    /// perspective's owner, refuse a language that does not answer or whose
-    /// classes are not free (`check_class_ownership`), write the shapes and
-    /// the entry in one diff, then mirror the snapshot it read. While it
+    /// perspective's owner and write the entry. When both mirror exports
+    /// exist, refuse a language that does not answer or whose classes are
+    /// not free (`check_class_ownership`), write its shapes with the entry
+    /// in one diff, then mirror the snapshot it read. While it
     /// runs the mount is `Mounting`: no sync or delta applies, and an
     /// `unmount` meanwhile wins. A dropped `mount` future is cleaned up like
     /// a failed mount (`AbandonedMount`).
@@ -211,6 +276,20 @@ impl PerspectiveInstance {
         &mut self,
         lang_address: &str,
         purpose: &str,
+        caller: &AgentContext,
+    ) -> Result<(), AnyError> {
+        self.mount_purpose_from(lang_address, purpose, None, caller)
+            .await
+    }
+
+    /// [`Self::mount_purpose`] for a language built from `template`, which
+    /// the entry then carries (design §3.4).
+    async fn mount_purpose_from(
+        &mut self,
+        lang_address: &str,
+        purpose: &str,
+        template: Option<MountTemplate>,
+        caller: &AgentContext,
     ) -> Result<(), AnyError> {
         let generation = {
             let _membership = self.mount_membership_lock().await;
@@ -232,7 +311,7 @@ impl PerspectiveInstance {
         }
         let Some(generation) = generation else {
             return match self.purpose_of(lang_address).await? {
-                Some(p) if p == purpose => self.adopt_shapes(lang_address, purpose).await,
+                Some(p) if p == purpose => self.adopt_shapes(lang_address, purpose, caller).await,
                 Some(p) => Err(anyhow!(
                     "{lang_address} is mounted in purpose {p}; unmount it first"
                 )),
@@ -244,7 +323,9 @@ impl PerspectiveInstance {
             lang_address: lang_address.to_string(),
             generation,
         };
-        let result = self.mount_as(lang_address, purpose, generation).await;
+        let result = self
+            .mount_as(lang_address, purpose, template, generation, caller)
+            .await;
         abandoned.perspective = None;
         if result.is_err() {
             let mut slot = self.mount_lifecycles.lock(lang_address).await;
@@ -284,7 +365,15 @@ impl PerspectiveInstance {
     /// version than the entry in force, write its shapes and a new entry in
     /// the same purpose (one diff). This is how a member adopts a new
     /// version; a sync never writes shapes.
-    async fn adopt_shapes(&mut self, lang_address: &str, purpose: &str) -> Result<(), AnyError> {
+    async fn adopt_shapes(
+        &mut self,
+        lang_address: &str,
+        purpose: &str,
+        caller: &AgentContext,
+    ) -> Result<(), AnyError> {
+        if !self.mount_lifecycles.lock(lang_address).await.mirrors {
+            return Ok(());
+        }
         let owner = self.mount_owner().await?;
         let shapes = {
             let (l, o) = (lang_address.to_string(), owner.clone());
@@ -300,16 +389,22 @@ impl PerspectiveInstance {
         };
         self.note_shapes_behind(lang_address, &shapes.version).await;
         let in_force = self.purposes_in_force().await?;
-        let current = in_force
-            .get(purpose)
-            .and_then(|p| p.entry.as_ref())
-            .and_then(|e| e.entry.shapes_version.clone());
-        if current.as_deref() == Some(shapes.version.as_str()) {
+        let current = in_force.get(purpose).and_then(|p| p.entry.as_ref());
+        if current.and_then(|e| e.entry.shapes_version.as_deref()) == Some(shapes.version.as_str())
+        {
             return Ok(());
         }
-        self.install_mount_shapes(lang_address, purpose, &shapes, &owner)
-            .await
-            .map(|_| ())
+        // The new entry keeps the template of the one it replaces.
+        let template = current.and_then(|e| e.entry.template.clone());
+        self.install_mount_shapes(
+            lang_address,
+            purpose,
+            Some(&shapes),
+            caller,
+            template.as_ref(),
+        )
+        .await
+        .map(|_| ())
     }
 
     /// `mount`'s work for the mount `generation` names (design §2.5).
@@ -317,12 +412,14 @@ impl PerspectiveInstance {
         &mut self,
         lang_address: &str,
         purpose: &str,
+        template: Option<MountTemplate>,
         generation: u64,
+        caller: &AgentContext,
     ) -> Result<(), AnyError> {
         let seq = next_mount_seq();
         let owner = self.mount_owner().await?;
         // Only preparation is retried: never replay local writes or user actions.
-        let (shapes, snapshot) = read_language(lang_address, &owner).await?;
+        let mirror = read_language(lang_address, &owner).await?;
         pause(lang_address, MountPoint::InitialSnapshotFetched).await;
 
         let mut slot = self.mount_lifecycles.lock(lang_address).await;
@@ -331,12 +428,27 @@ impl PerspectiveInstance {
                 "{lang_address} was unmounted while it was being mounted"
             ));
         }
-        slot.observed_shapes_version = Some(shapes.version.clone());
+        slot.mirrors = mirror.is_some();
+        slot.observed_shapes_version = mirror.as_ref().map(|(shapes, _)| shapes.version.clone());
         // From here the mount is in force: the entry is written.
+        // Signed by the caller; the language is read as the owner.
         let entry = self
-            .install_mount_shapes(lang_address, purpose, &shapes, &owner)
+            .install_mount_shapes(
+                lang_address,
+                purpose,
+                mirror.as_ref().map(|(shapes, _)| shapes),
+                caller,
+                template.as_ref(),
+            )
             .await?;
         slot.entry_revision = Some(entry.hash.clone());
+        let Some((_, snapshot)) = mirror else {
+            slot.phase = MountPhase::Active;
+            slot.queued.clear();
+            slot.queue_overflowed = false;
+            unregister_mount(lang_address, &self.uuid);
+            return Ok(());
+        };
         match self
             .write_first_snapshot(lang_address, &mut slot, &snapshot.entries, seq)
             .await
@@ -421,6 +533,14 @@ impl PerspectiveInstance {
     /// Remove every link the mount wrote under `<lang>://`, read through the
     /// ledger mark.
     async fn remove_written_under(&mut self, lang_address: &str) -> Result<(), AnyError> {
+        if !self
+            .sparql_store
+            .mounted_languages()?
+            .iter()
+            .any(|lang| lang == lang_address)
+        {
+            return Ok(());
+        }
         let doomed: Vec<LinkExpression> = self
             .owned_links(lang_address)
             .await?
@@ -534,6 +654,12 @@ impl PerspectiveInstance {
     /// now reports another shapes version than the entry in force is logged
     /// and keeps the neighbourhood's shapes.
     pub async fn sync_mount(&mut self, lang_address: &str) -> Result<MountSyncReport, AnyError> {
+        {
+            let slot = self.mount_lifecycles.lock(lang_address).await;
+            if slot.phase == MountPhase::Active && !slot.mirrors {
+                return Ok(MountSyncReport::default());
+            }
+        }
         let Some(generation) = self.active_mount_generation(lang_address).await else {
             return Err(anyhow!(
                 "language {lang_address} is not mounted in perspective {}",
@@ -542,7 +668,9 @@ impl PerspectiveInstance {
         };
         let seq = next_mount_seq();
         let owner = self.mount_owner().await?;
-        let (shapes, snapshot) = read_language(lang_address, &owner).await?;
+        let Some((shapes, snapshot)) = read_language(lang_address, &owner).await? else {
+            return Ok(MountSyncReport::default());
+        };
         pause(lang_address, MountPoint::SnapshotFetched).await;
         self.note_shapes_behind(lang_address, &shapes.version).await;
 
@@ -937,7 +1065,8 @@ impl PerspectiveInstance {
     /// Make this node follow the mount entries in force (design §4.1): each
     /// language a purpose in force names is activated, unless its slot is
     /// active already or a note says why not (pending the user's approval:
-    /// until its author is trusted; refused: until a new entry). Each
+    /// until its author is trusted, the language installs, or the entry changes;
+    /// refused: until a new entry). Each
     /// language that is active here or owns mirror links, and that no
     /// purpose in force names, is deactivated and its mirror removed. Never
     /// fails; what does not work is logged, noted on the slot and retried on
@@ -1003,8 +1132,15 @@ impl PerspectiveInstance {
                 return;
             }
             match &slot.note {
-                Some((MountState::PendingApproval { author, .. }, _))
-                    if !author_is_trusted(author) =>
+                Some((MountState::PendingApproval { author, language }, hash))
+                    if *hash == entry.hash
+                        && !author_is_trusted(author)
+                        && !LanguageController::global_instance()
+                            .is_language_loaded(lang_address)
+                            .await
+                        && !LanguageController::global_instance()
+                            .is_language_loaded(language)
+                            .await =>
                 {
                     return
                 }
@@ -1053,11 +1189,23 @@ impl PerspectiveInstance {
             {
                 return Err(waiting("the language is still loading".to_string()));
             }
-            // The install path joining a neighbourhood uses: a trusted
-            // author, or a template of a trusted source, installs with no
-            // prompt; anything else publishes the "agent is untrusted"
-            // exception the UI turns into the install prompt.
-            if let Err(e) = controller.language_by_ref(lang_address).await {
+            // A local clone: build it from the entry's template. The
+            // source installs under the trust rule; the same data gives the
+            // same address, so another address is refused until a new entry.
+            if let Some(template) = &entry.entry.template {
+                let built = build_from_template(template).await?;
+                if built != lang_address {
+                    return Err(MountState::Refused {
+                        reason: format!(
+                            "the template gives language {built}, the entry names {lang_address}"
+                        ),
+                    });
+                }
+            } else if let Err(e) = controller.language_by_ref(lang_address).await {
+                // The install path joining a neighbourhood uses: a trusted
+                // author, or a template of a trusted source, installs with no
+                // prompt; anything else publishes the "agent is untrusted"
+                // exception the UI turns into the install prompt.
                 let message = e.to_string();
                 return Err(match untrusted_author(&message) {
                     Some(author) => MountState::PendingApproval {
@@ -1073,24 +1221,26 @@ impl PerspectiveInstance {
             .await
             .map_err(|e| waiting(e.to_string()))?;
         let seq = next_mount_seq();
-        let (shapes, snapshot) = read_language(lang_address, &owner)
+        let mirror = read_language(lang_address, &owner)
             .await
             .map_err(|e| waiting(format!("reading the language failed: {e}")))?;
         pause(lang_address, MountPoint::SnapshotFetched).await;
-        if entry.entry.shapes_version.as_deref() != Some(shapes.version.as_str()) {
-            log::info!(
+        if let Some((shapes, _)) = &mirror {
+            if entry.entry.shapes_version.as_deref() != Some(shapes.version.as_str()) {
+                log::info!(
                 "perspective {}: {lang_address} reports shapes version {}, the entry names {:?}; \
                  keeping the neighbourhood's shapes",
                 self.uuid,
                 shapes.version,
                 entry.entry.shapes_version
             );
-        }
-        for class in &entry.entry.classes {
-            if self.get_shape(class).is_err() {
-                return Err(waiting(format!(
-                    "the shapes of {class} have not arrived yet"
-                )));
+            }
+            for class in &entry.entry.classes {
+                if self.get_shape(class).is_err() {
+                    return Err(waiting(format!(
+                        "the shapes of {class} have not arrived yet"
+                    )));
+                }
             }
         }
         let mut slot = self.mount_lifecycles.lock(lang_address).await;
@@ -1098,7 +1248,8 @@ impl PerspectiveInstance {
             // Unmounted meanwhile: that wins.
             return Ok(());
         }
-        slot.observed_shapes_version = Some(shapes.version.clone());
+        slot.mirrors = mirror.is_some();
+        slot.observed_shapes_version = mirror.as_ref().map(|(shapes, _)| shapes.version.clone());
         if !self
             .mount_entry_is_current(entry)
             .await
@@ -1106,6 +1257,13 @@ impl PerspectiveInstance {
         {
             return Err(waiting("mount entry changed during activation".into()));
         }
+        let Some((_, snapshot)) = mirror else {
+            slot.phase = MountPhase::Active;
+            slot.queued.clear();
+            slot.queue_overflowed = false;
+            unregister_mount(lang_address, &self.uuid);
+            return Ok(());
+        };
         let needs_sync = self
             .write_first_snapshot(lang_address, &mut slot, &snapshot.entries, seq)
             .await
@@ -1261,17 +1419,22 @@ impl PerspectiveInstance {
         &mut self,
         lang_address: &str,
         purpose: &str,
-        shapes: &MountShapes,
+        shapes: Option<&MountShapes>,
         context: &AgentContext,
+        template: Option<&MountTemplate>,
     ) -> Result<EntryLink, AnyError> {
-        let parsed = parse_mount_shapes(lang_address, shapes)?;
+        let parsed = shapes
+            .map(|shapes| parse_mount_shapes(lang_address, shapes))
+            .transpose()?
+            .unwrap_or_default();
         let classes: Vec<String> = parsed.iter().map(|s| s.target_class.clone()).collect();
-        let entry = SharedMount::mount(
+        let mut entry = SharedMount::mount(
             purpose,
             lang_address,
-            Some(shapes.version.clone()),
+            shapes.map(|shapes| shapes.version.clone()),
             classes.clone(),
         );
+        entry.template = template.cloned();
         let lifecycles = self.mount_lifecycles.clone();
         let _installing = lifecycles.install_lock().await;
         let sdna = self.sdna_change_mutex.clone();
@@ -1628,20 +1791,63 @@ impl PerspectiveInstance {
     }
 }
 
-/// Read `mountShapes()` and `mountSnapshot()` of `lang` as `owner`, bounded
+/// Build the language a template describes on this node: install its
+/// source under the trust rule (an untrusted author waits for the install
+/// prompt, `PendingApproval`), then `apply_template_local`.
+async fn build_from_template(template: &MountTemplate) -> Result<String, MountState> {
+    let controller = LanguageController::global_instance();
+    if !controller.is_language_loaded(&template.source).await {
+        if let Err(e) = controller.language_by_ref(&template.source).await {
+            let message = e.to_string();
+            return Err(match untrusted_author(&message) {
+                Some(author) => MountState::PendingApproval {
+                    language: template.source.clone(),
+                    author,
+                },
+                None => MountState::Waiting {
+                    reason: format!(
+                        "installing template source {} failed: {message}",
+                        template.source
+                    ),
+                },
+            });
+        }
+    }
+    let data = match &template.data {
+        serde_json::Value::Object(map) => map.clone(),
+        other => {
+            return Err(MountState::Refused {
+                reason: format!("template data is not an object: {other}"),
+            })
+        }
+    };
+    controller
+        .apply_template_local(&template.source, data)
+        .await
+        .map_err(|e| MountState::Refused {
+            reason: format!("applying the template of {} failed: {e}", template.source),
+        })
+}
+
+/// Install the language under the trust rule, then read both mirror exports if present.
+/// Reads run as `owner`, bounded
 /// and single-flight per language (`mount_init::read_mount`).
 async fn read_language(
     lang_address: &str,
     owner: &AgentContext,
-) -> Result<(MountShapes, crate::languages::mount_types::MountSnapshot), AnyError> {
+) -> Result<Option<(MountShapes, crate::languages::mount_types::MountSnapshot)>, AnyError> {
     let (l, o) = (lang_address.to_string(), owner.clone());
     crate::languages::mount_init::read_mount(lang_address, move || {
         let (l, o) = (l.clone(), o.clone());
         async move {
             let controller = LanguageController::global_instance();
+            let language = controller.language_by_ref(&l).await?;
+            if !language.mirrors() {
+                return Ok(None);
+            }
             let shapes = controller.mount_shapes(&l, &o).await?;
             let snapshot = controller.mount_snapshot(&l, &o).await?;
-            Ok((shapes, snapshot))
+            Ok(Some((shapes, snapshot)))
         }
     })
     .await

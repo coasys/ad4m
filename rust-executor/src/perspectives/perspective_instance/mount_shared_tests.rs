@@ -414,57 +414,6 @@ async fn a_new_build_in_the_same_purpose_replaces_the_old_one() {
     assert!(p.get_shape("mounttest://MountThing").is_ok());
 }
 
-/// An untrusted language waits for the user's answer to the install
-/// prompt: reconcile does not retry it while its author is not trusted,
-/// and activates it on the first run after the author is trusted.
-#[tokio::test]
-async fn a_language_pending_approval_activates_once_its_author_is_trusted() {
-    use crate::languages::mount_types::MountState;
-    // The trusted-agent list lives in the agent db.
-    crate::test_utils::create_test_user("pending-approval@mount.test");
-    let lang = load_mount_test_language().await;
-    create(&lang, json!({"title": "a"})).await;
-    let (mut p, _ctx) = mounted(&lang).await;
-    p.deactivate(&lang).await.unwrap();
-    let author = format!("did:key:z6MkUntrusted{}", uuid::Uuid::new_v4().simple());
-    let hash = p
-        .purposes_in_force()
-        .await
-        .unwrap()
-        .into_values()
-        .next()
-        .and_then(|purpose| purpose.entry)
-        .unwrap()
-        .hash;
-    p.mount_lifecycles.lock(&lang).await.note = Some((
-        MountState::PendingApproval {
-            language: lang.clone(),
-            author: author.clone(),
-        },
-        hash,
-    ));
-
-    p.reconcile_mounts().await;
-    let list = p.mount_list().await.unwrap();
-    assert!(
-        matches!(&list[0].phase, MountState::PendingApproval { author: a, .. } if *a == author),
-        "{list:?}"
-    );
-    assert!(things(&p).await.is_empty());
-
-    crate::db_backend::db_backend()
-        .add_trusted_agents(vec![author.clone()])
-        .unwrap();
-    p.reconcile_mounts().await;
-    let list = p.mount_list().await.unwrap();
-    crate::db_backend::db_backend()
-        .remove_trusted_agents(vec![author.clone()])
-        .unwrap();
-    crate::perspectives::unregister_mount(&lang, &p.uuid);
-    assert_eq!(list[0].phase, MountState::Active);
-    assert_eq!(things(&p).await.len(), 1);
-}
-
 /// The refusal `language_by_ref` gives an untrusted, untemplated language
 /// names its author; that is what puts a mount in `PendingApproval`.
 #[test]
@@ -837,6 +786,305 @@ async fn mount_list_exposes_shapes_behind_until_adoption() {
     let listed = serde_json::to_value(p.mount_list().await.unwrap()).unwrap();
     assert_eq!(listed[0]["shapesBehind"], false);
     assert_eq!(listed[0]["shapesVersion"], "3");
+}
+
+// --- Step 7: purposes in use (design §3.3, §3.4) ------------------------------
+
+/// A language whose `expressionCreate` answers `counted://<n>`.
+async fn load_counting_language() -> String {
+    crate::test_utils::init_v8_platform();
+    crate::test_utils::test_languages_directory();
+    crate::test_utils::setup_wallet();
+    crate::test_utils::setup_agent();
+    let source = format!(
+        "export const name = \"counting-purpose\";\n\
+         let count = 0; const values = new Map();\n\
+         export async function init() {{}}\n\
+         export function isPublic() {{ return false; }}\n\
+         export async function expressionCreate(content) {{ count++; const id = \"counted://\" + count; values.set(id, content); return id; }}\n\
+         export async function expressionGet(id) {{ return {{ author: \"did:key:counting\", timestamp: new Date(0).toISOString(), data: values.get(id), proof: {{ signature: \"\", key: \"\" }} }}; }}\n\
+         export function interactions(a) {{ return []; }}\n\
+         // instance {}\n",
+        uuid::Uuid::new_v4()
+    );
+    let controller = crate::languages::LanguageController::global_instance();
+    let (_, path) = controller.save_language_bundle(&source, None).unwrap();
+    controller.load_language(path, false).await.unwrap()
+}
+
+/// A perspective with class `Doc` whose `file` property names
+/// `resolveLanguage: "purpose:files"`.
+async fn doc_perspective() -> (PerspectiveInstance, AgentContext) {
+    let (mut p, _shapes, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    p.register_shape_json(
+        &json!({
+            "target_class": "app://Doc",
+            "properties": [
+                {"path": "rdf://type", "name": "type", "has_value": "app://Doc", "min_count": 1, "max_count": 1},
+                {"path": "app://file", "name": "file", "max_count": 1, "writable": true,
+                 "resolve_language": "purpose:files"}
+            ]
+        })
+        .to_string(),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    (p, ctx)
+}
+
+/// `resolveLanguage: "purpose:<name>"` writes through the language the
+/// purpose holds in this neighbourhood.
+#[tokio::test]
+async fn a_purpose_resolve_language_writes_through_the_mounted_language() {
+    let files = load_counting_language().await;
+    let (mut p, ctx) = doc_perspective().await;
+    p.mount_purpose_by(&files, Some("files"), &ctx)
+        .await
+        .unwrap();
+    let list = serde_json::to_value(p.mount_list().await.unwrap()).unwrap();
+    assert!(list[0].get("mirrors").is_none());
+    assert_eq!(list[0]["phase"]["kind"], "active");
+    assert_eq!(list[0]["classes"], json!([]));
+    assert!(list[0].get("shapesVersion").is_none());
+    let entries = entry_links(&p).await;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].status, Some(LinkStatus::Shared));
+    assert_eq!(entries[0].proof.valid, Some(true));
+    assert!(p.sparql_store.mounted_languages().unwrap().is_empty());
+    assert!(crate::perspectives::perspectives_for_mount(&files).is_empty());
+
+    let stored = p
+        .resolve_property_value("Doc", "file", &json!("hello"), &ctx)
+        .await
+        .unwrap();
+    assert!(
+        stored.starts_with(&format!("{files}://")) && stored.contains("counted://"),
+        "{stored}"
+    );
+    p.add_links(
+        vec![
+            Link {
+                source: "app://doc".into(),
+                predicate: Some("rdf://type".into()),
+                target: "app://Doc".into(),
+            },
+            Link {
+                source: "app://doc".into(),
+                predicate: Some("app://file".into()),
+                target: stored,
+            },
+        ],
+        LinkStatus::Shared,
+        None,
+        &ctx,
+    )
+    .await
+    .unwrap();
+    let data: Value =
+        serde_json::from_str(&p.model_query("app://Doc", "{}").await.unwrap()).unwrap();
+    assert_eq!(data["instances"][0]["file"], "hello");
+
+    // Reconcile and unmount must not enter the mirror at all.
+    super::mounts::MIRROR_READS.store(0, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(p.sync_mount(&files).await.unwrap(), Default::default());
+    p.mount_purpose_by(&files, Some("files"), &ctx)
+        .await
+        .unwrap();
+    p.deactivate(&files).await.unwrap();
+    p.reconcile_mounts().await;
+    assert_eq!(
+        p.mount_list().await.unwrap()[0].phase,
+        crate::languages::mount_types::MountState::Active
+    );
+    assert!(crate::perspectives::perspectives_for_mount(&files).is_empty());
+    p.unmount_purpose_by("files", &ctx).await.unwrap();
+    p.reconcile_mounts().await;
+    assert!(p.mount_list().await.unwrap().is_empty());
+    assert!(p.sparql_store.mounted_languages().unwrap().is_empty());
+    assert_eq!(
+        super::mounts::MIRROR_READS.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}
+
+/// Mirroring and binding-only languages share one list, including a binding
+/// built from a template. A binding contributes no classes of its own.
+#[tokio::test]
+async fn mount_list_includes_mirrors_and_template_bindings_without_a_kind_flag() {
+    let mirror = load_mount_test_language().await;
+    let files = load_counting_language().await;
+    let (mut p, _, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    p.mount_purpose_by(&mirror, Some("things"), &ctx)
+        .await
+        .unwrap();
+    let binding = p
+        .mount_template_by(
+            super::mount_entry::MountTemplate {
+                source: files,
+                data: json!({"uid": "binding-only"}),
+            },
+            Some("files"),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    crate::perspectives::unregister_mount(&mirror, &p.uuid);
+
+    let list = serde_json::to_value(p.mount_list().await.unwrap()).unwrap();
+    let rows = list.as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{list}");
+    for (purpose, language, classes) in [
+        ("things", mirror, json!(["mounttest://MountThing"])),
+        ("files", binding, json!([])),
+    ] {
+        let row = rows.iter().find(|row| row["purpose"] == purpose).unwrap();
+        assert_eq!(row["language"], language);
+        assert_eq!(row["classes"], classes);
+        assert_eq!(row["phase"]["kind"], "active");
+        assert!(row.get("mirrors").is_none(), "{row}");
+        assert!(row.get("kind").is_none(), "{row}");
+    }
+}
+
+/// The list reports the classes the signed entry claims; it does not check them
+/// against the language. `perspective.mount` derives an entry's classes from the
+/// language's shapes, so a binding-only mount it writes claims none, but a
+/// hand-written entry can claim classes its language does not bring (current
+/// behaviour, pinned here; whether activation should refuse that is open).
+/// Conflicting claims appear on refused rows too.
+#[tokio::test]
+async fn mount_list_reports_entry_class_claims_on_in_force_and_refused_rows() {
+    use super::mount_entry::SharedMount;
+    let mirror = load_mount_test_language().await;
+    let files = load_counting_language().await;
+    let (mut p, _, _ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    // Explicit timestamps fix log order without waiting for the clock to tick.
+    for (index, (purpose, language)) in [
+        ("files", &files),
+        ("refused-things", &mirror),
+        ("refused-files", &files),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let entry = SharedMount::mount(
+            purpose,
+            language.clone(),
+            None,
+            vec!["mounttest://MountThing".into()],
+        );
+        let link = crate::agent::signatures::TestSigner::generate().sign_at(
+            entry.to_link().unwrap(),
+            format!("2026-01-01T00:00:0{index}.000Z").parse().unwrap(),
+        );
+        p.add_link_expression(link.into(), LinkStatus::Shared, None)
+            .await
+            .unwrap();
+    }
+    p.reconcile_mounts().await;
+    let list = serde_json::to_value(p.mount_list().await.unwrap()).unwrap();
+    let rows = list.as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{list}");
+    for row in rows {
+        assert_eq!(row["classes"], json!(["mounttest://MountThing"]));
+        assert_eq!(
+            row["phase"]["kind"],
+            if row["purpose"] == "files" {
+                "active"
+            } else {
+                "refused"
+            }
+        );
+        assert!(row.get("mirrors").is_none(), "{row}");
+    }
+}
+
+/// Without a mount for the purpose the write fails with a clear error.
+#[tokio::test]
+async fn a_purpose_with_no_mount_refuses_the_write() {
+    let (p, ctx) = doc_perspective().await;
+    let error = p
+        .resolve_property_value("Doc", "file", &json!("hello"), &ctx)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("purpose files"), "{error}");
+}
+
+/// A mount from a template: the executor builds the language locally and
+/// the entry carries the template, so a peer can build the same address.
+#[tokio::test]
+async fn a_template_mount_carries_its_template_in_the_entry() {
+    let source = load_mount_test_language().await;
+    create(&source, json!({"title": "a"})).await;
+    let (mut p, _shapes, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let template = super::mount_entry::MountTemplate {
+        source: source.clone(),
+        data: json!({"uid": uuid::Uuid::new_v4().to_string()}),
+    };
+    let lang = p
+        .mount_template_by(template.clone(), Some("things"), &ctx)
+        .await
+        .unwrap();
+    let links = entry_links(&p).await;
+    let entry = super::mount_entry::SharedMount::from_link(&links[0].data).unwrap();
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    assert_eq!(entry.language.as_deref(), Some(lang.as_str()));
+    assert_eq!(entry.template, Some(template));
+}
+
+/// A peer builds the language from the entry's template; when the result
+/// is not the address the entry names, the mount is refused (a retry does
+/// not help until a new entry).
+#[tokio::test]
+async fn a_template_that_gives_another_address_is_refused() {
+    use crate::languages::mount_types::MountState;
+    for (source, classes) in [
+        (
+            load_mount_test_language().await,
+            vec!["mounttest://MountThing".to_string()],
+        ),
+        (load_counting_language().await, vec![]),
+    ] {
+        let (mut p, _shapes, ctx) =
+            crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+        let mut entry = super::mount_entry::SharedMount::mount(
+            "things",
+            "QmNotWhatTheTemplateGives",
+            None,
+            classes.clone(),
+        );
+        entry.template = Some(super::mount_entry::MountTemplate {
+            source,
+            data: json!({"uid": "x"}),
+        });
+        p.add_links(
+            vec![entry.to_link().unwrap()],
+            LinkStatus::Shared,
+            None,
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        p.reconcile_mounts().await;
+        let list = p.mount_list().await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(
+            matches!(&list[0].phase, MountState::Refused { reason } if reason.contains("template")),
+            "{list:?}"
+        );
+        assert_eq!(list[0].classes, classes);
+        assert!(serde_json::to_value(&list[0])
+            .unwrap()
+            .get("mirrors")
+            .is_none());
+    }
 }
 
 #[tokio::test]

@@ -1,7 +1,7 @@
 import { expect } from "chai";
 import { ChildProcess } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { Ad4mClient, LanguageMetaInput, Perspective } from "@coasys/ad4m";
+import { Ad4mClient, Ad4mModel, Flag, InteractionCall, LanguageMetaInput, LinkQuery, Literal, Model, Perspective, Property, RpcError } from "@coasys/ad4m";
 import { startExecutor, baseUrl, gracefulShutdown } from "../utils/utils";
 import { getFreePorts, registerPorts, deregisterPorts } from "../helpers/ports.js";
 import path from "node:path";
@@ -9,6 +9,15 @@ import { languageAddress } from "../utils/sharedStores";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+@Model({ name: "PurposeWriteFailure", namespace: "mountfailure://" })
+class PurposeWriteFailure extends Ad4mModel {
+  @Flag({ through: "rdf://type", value: "mountfailure://PurposeWriteFailure" })
+  type!: string;
+
+  @Property({ through: "mountfailure://file", resolveLanguage: "purpose:files", transform: { type: "focus" } })
+  file!: { name: string; data_base64: string };
+}
 
 describe("Mount integration", () => {
   let ad4m: Ad4mClient;
@@ -49,12 +58,65 @@ describe("Mount integration", () => {
     if (directory) rmSync(directory, { recursive: true, force: true });
   });
 
+  describe("Purpose expression failures", () => {
+    let throwingLanguage: string;
+    const raw = { name: "private.txt", data_base64: "cHJpdmF0ZSBjb250ZW50" };
+
+    before(async () => {
+      const fixture = path.resolve(__dirname,
+        "../../../rust-executor/src/languages/fixtures/expression_failure_test_language.js");
+      throwingLanguage = (await ad4m.languages.publish(fixture,
+        new LanguageMetaInput("expression-failure-test", "Throwing expression writer"))).address;
+      await ad4m.languages.byAddress(throwingLanguage);
+    });
+
+    for (const unavailable of [true, false]) {
+      for (const operation of ["create", "setter", "update"]) {
+        for (const existing of operation === "create" ? [false] : [false, true]) {
+          it(`${operation} rejects ${unavailable ? "unavailable" : "throwing"} storage with ${existing ? "an existing" : "no"} property`, async () => {
+            const perspective = await ad4m.perspective.add("failed purpose expression");
+            try {
+              await PurposeWriteFailure.register(perspective);
+              const language = unavailable ? "QmUnavailableExpressionWriter" : throwingLanguage;
+              // Model a signed binding received before local installation. Selection
+              // still comes from the executor's in-force entry, not an SDK lookup.
+              await perspective.add({ source: "ad4m://dna", predicate: "ad4m://mount",
+                target: Literal.from({ v: 1, purpose: "files", language }).toUrl() });
+              expect((await perspective.mounts()).find(m => m.purpose === "files")?.language).to.equal(language);
+              const row = new PurposeWriteFailure(perspective);
+              if (operation !== "create") await row.save();
+              if (existing) await perspective.add({ source: row.id, predicate: "mountfailure://file",
+                target: Literal.from({ name: "old.txt", data_base64: "b2xk" }).toUrl() });
+              const before = await perspective.get(new LinkQuery({ source: row.id }));
+              let error: unknown;
+              try {
+                if (operation === "setter") {
+                  await (row as any).setProperty("file", raw);
+                } else {
+                  row.file = raw;
+                  await row.save();
+                }
+              } catch (e) { error = e; }
+              // Check persistence even if hydration happened to throw after a write.
+              expect(await perspective.get(new LinkQuery({ source: row.id }))).to.deep.equal(before);
+              expect(error).to.be.instanceOf(RpcError);
+              expect((error as RpcError).data).to.have.property("kind", "failed");
+              expect(String(error)).to.contain(unavailable ? "Language not found" : "expression writer refused content");
+            } finally {
+              await ad4m.perspective.remove(perspective.uuid);
+            }
+          });
+        }
+      }
+    }
+  });
+
   describe("Mounted record provenance", () => {
     let language: string;
     const timestamp = "2026-11-20T10:00:00.000Z";
     const author = "mounttest://user/original";
-    const interact = (name: string, params: unknown) => ad4m.expression.interact(
-      `${language}://project`, { name, parametersStringified: JSON.stringify(params) },
+    const interact = (name: string, params: object) => ad4m.expression.interact(
+      `${language}://project`, new InteractionCall(name, params),
     );
 
     before(async () => {
@@ -100,6 +162,33 @@ describe("Mount integration", () => {
         await ad4m.perspective.remove(perspective.uuid);
         joiner.close();
         await interact("setSnapshotFault", {});
+      }
+    });
+
+    it("lists mirroring and binding-only mounts together with their classes", async () => {
+      const fixture = path.resolve(__dirname,
+        "../../../rust-executor/src/languages/fixtures/expression_failure_test_language.js");
+      const files = (await ad4m.languages.publish(fixture,
+        new LanguageMetaInput("binding-only", "Expression-only mount fixture"))).address;
+      const perspective = await ad4m.perspective.add("mixed mounts");
+      try {
+        await perspective.mount(language, "things");
+        await perspective.mount(files, "files");
+        const mounts = await perspective.mounts();
+        expect(mounts).to.have.length(2);
+        for (const [purpose, address, classes] of [
+          ["things", language, ["mounttest://MountThing"]],
+          ["files", files, []],
+        ] as const) {
+          const mount = mounts.find(entry => entry.purpose === purpose)!;
+          expect(mount.language).to.equal(address);
+          expect(mount.classes).to.deep.equal(classes);
+          expect(mount.phase.kind).to.equal("active");
+          expect(mount).not.to.have.property("mirrors");
+          expect(mount).not.to.have.property("kind");
+        }
+      } finally {
+        await ad4m.perspective.remove(perspective.uuid);
       }
     });
 

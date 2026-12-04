@@ -745,14 +745,14 @@ pub(crate) async fn property_target(
     property_name: &str,
     value: &str,
     agent_context: &AgentContext,
-) -> String {
+) -> Result<String, deno_core::anyhow::Error> {
     // Short-circuit only when the value is a well-formed absolute IRI — the same predicate the
     // SPARQL query builder uses to gate its `UNION { ?s <pred> <val> }` IRI arm. Sharing the
     // check keeps write and read agreeing on what "already a URI" means; otherwise values like
     // `"Note: buy milk"` would slip through and become invalid `NamedNode::new_unchecked`
     // targets that no query can match.
     if is_safe_iri_target(value) {
-        return value.to_string();
+        return Ok(value.to_string());
     }
 
     // Try to parse as JSON to recover native types (bool, number). MCP tool schemas declare all
@@ -779,13 +779,9 @@ pub(crate) async fn property_value_target(
     property_name: &str,
     value: &Value,
     agent_context: &AgentContext,
-) -> String {
-    let text = match value {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    };
-    if value.is_string() && is_safe_iri_target(&text) {
-        return text;
+) -> Result<String, deno_core::anyhow::Error> {
+    if let Some(text) = value.as_str().filter(|s| is_safe_iri_target(s)) {
+        return Ok(text.to_string());
     }
 
     // Resolve the original-cased property name from SHACL. Dynamic tools lowercase the property
@@ -802,21 +798,9 @@ pub(crate) async fn property_value_target(
             .unwrap_or_else(|| property_name.to_string())
     };
 
-    match perspective
+    perspective
         .resolve_property_value(class_name, &original_property_name, value, agent_context)
         .await
-    {
-        Ok(url) => url,
-        Err(e) => {
-            log::warn!(
-                "Failed to resolve property value for {}.{}: {}, falling back to encode_literal",
-                class_name,
-                original_property_name,
-                e
-            );
-            encode_literal(&text)
-        }
-    }
 }
 
 // ============================================================================

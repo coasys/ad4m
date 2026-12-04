@@ -1012,6 +1012,19 @@ impl Ad4mMcpHandler {
                 Err(e) => return format!("Error resolving property '{}': {}", key, e),
             };
 
+            let target = match Self::create_property_expression(
+                &perspective,
+                class_name,
+                key,
+                &value_str,
+                &agent_context,
+            )
+            .await
+            {
+                Ok(target) => target,
+                Err(e) => return format!("Error resolving property '{}': {}", key, e),
+            };
+
             // Use batch to atomically remove old + add new for this property.
             // Without batching, the remove can propagate to other nodes before the add,
             // causing the property to appear as "uninitialized" temporarily.
@@ -1038,15 +1051,6 @@ impl Ad4mMcpHandler {
                     }
                 }
             }
-
-            let target = Self::create_property_expression(
-                &perspective,
-                class_name,
-                key,
-                &value_str,
-                &agent_context,
-            )
-            .await;
 
             let link = Link {
                 source: expression_address.clone(),
@@ -1166,14 +1170,18 @@ impl Ad4mMcpHandler {
             Err(e) => return format!("Error resolving property '{}': {}", property_name, e),
         };
 
-        let target = Self::create_property_expression(
+        let target = match Self::create_property_expression(
             &perspective,
             class_name,
             property_name,
             &value,
             &agent_context,
         )
-        .await;
+        .await
+        {
+            Ok(target) => target,
+            Err(e) => return format!("Error resolving property '{}': {}", property_name, e),
+        };
 
         // Use batch to atomically remove old + add new (setSingleTarget pattern).
         // Without batching, the remove can propagate to other nodes before the add,
@@ -1318,14 +1326,18 @@ impl Ad4mMcpHandler {
             Err(e) => return format!("Error resolving collection '{}': {}", collection_name, e),
         };
 
-        let target = Self::create_property_expression(
+        let target = match Self::create_property_expression(
             &perspective,
             class_name,
             collection_name,
             &value,
             &agent_context,
         )
-        .await;
+        .await
+        {
+            Ok(target) => target,
+            Err(e) => return format!("Error resolving collection '{}': {}", collection_name, e),
+        };
 
         let link = Link {
             source: expression_address.clone(),

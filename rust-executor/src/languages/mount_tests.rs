@@ -98,7 +98,7 @@ async fn update_and_delete_are_offered_on_a_record_address() {
         .into_iter()
         .map(|i| i.name)
         .collect();
-    assert_eq!(names, ["update", "delete"]);
+    assert_eq!(names, ["update", "addTags", "removeTags", "delete"]);
 
     let updated = interact(&format!("{addr}://t1"), "update", json!({"done": true}))
         .await
@@ -238,7 +238,7 @@ async fn mount_snapshot_lists_the_records() {
 }
 
 #[tokio::test]
-async fn a_language_without_mount_exports_cannot_be_mounted() {
+async fn a_language_without_mount_exports_cannot_mirror_records() {
     crate::test_utils::init_v8_platform();
     crate::test_utils::test_languages_directory();
     crate::test_utils::setup_wallet();
@@ -257,7 +257,7 @@ async fn a_language_without_mount_exports_cannot_be_mounted() {
         .await
         .unwrap_err();
     assert!(
-        error.to_string().contains("language cannot be mounted"),
+        error.to_string().contains("language cannot mirror records"),
         "{error}"
     );
     let error = controller
@@ -265,7 +265,7 @@ async fn a_language_without_mount_exports_cannot_be_mounted() {
         .await
         .unwrap_err();
     assert!(
-        error.to_string().contains("language cannot be mounted"),
+        error.to_string().contains("language cannot mirror records"),
         "{error}"
     );
 }

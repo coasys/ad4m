@@ -22,6 +22,7 @@ import type { AgentReply } from "../generated/api/AgentReply";
 import type { PerspectiveQueryLinksParams } from "../generated/api/PerspectiveQueryLinksParams";
 import type { MountSyncReport } from "../generated/api/MountSyncReport";
 import type { MountInfo } from "../generated/api/MountInfo";
+import type { MountTemplate } from "../generated/api/MountTemplate";
 import type { JsonValue } from "../generated/api/serde_json/JsonValue";
 import type { FlowFiredEntry } from "../generated/api/FlowFiredEntry";
 import type {
@@ -287,6 +288,16 @@ export class PerspectiveClient {
             'perspective.mount', purpose === undefined
                 ? { uuid, languageAddress }
                 : { uuid, languageAddress, purpose }
+        )
+    }
+
+    /** Mount a local clone: the executor builds the language from `template`
+     *  and the neighbourhood's mount entry carries the template. */
+    async mountTemplate(uuid: string, template: MountTemplate, purpose?: string): Promise<boolean> {
+        return await this.#apiClient.call(
+            'perspective.mount', purpose === undefined
+                ? { uuid, languageAddress: "", template }
+                : { uuid, languageAddress: "", template, purpose }
         )
     }
 

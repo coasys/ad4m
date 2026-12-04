@@ -278,3 +278,84 @@ async fn a_source_that_is_not_a_plain_address_is_refused() {
     }
     std::fs::remove_dir_all(&outside).unwrap();
 }
+
+#[tokio::test]
+async fn non_owner_template_mount_builds_and_installs_nothing() {
+    let controller = setup();
+    let base = save_base(&controller);
+    controller
+        .load_language(languages_directory().join(&base).join("bundle.js"), false)
+        .await
+        .unwrap();
+    let (mut perspective, _, _) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let outsider = crate::agent::AgentContext::managed("did:key:non-owner".into());
+    for purpose in [Some("files"), None] {
+        let before: std::collections::BTreeSet<_> = controller
+            .get_installed_languages(None)
+            .await
+            .into_iter()
+            .map(|l| l.address)
+            .collect();
+        let before_files: std::collections::BTreeSet<_> = std::fs::read_dir(languages_directory())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        let error = perspective
+            .mount_template_by(
+                crate::perspectives::perspective_instance::mount_entry::MountTemplate {
+                    source: base.clone(),
+                    data: json!({"dataset": Uuid::new_v4().to_string()}),
+                },
+                purpose,
+                &outsider,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("only an owner"), "{error}");
+        let after: std::collections::BTreeSet<_> = controller
+            .get_installed_languages(None)
+            .await
+            .into_iter()
+            .map(|l| l.address)
+            .collect();
+        assert_eq!(after, before, "a non-owner installed a template clone");
+        let after_files: std::collections::BTreeSet<_> = std::fs::read_dir(languages_directory())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            after_files, before_files,
+            "a non-owner built a template clone"
+        );
+        assert!(perspective.mounts().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn non_owner_template_mount_never_requests_a_source_install() {
+    let controller = setup();
+    let (ll, previous, counts) = install_fake_language_language(&controller).await;
+    let (mut perspective, _, _) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let outsider = crate::agent::AgentContext::managed("did:key:non-owner".into());
+    let result = perspective
+        .mount_template_by(
+            crate::perspectives::perspective_instance::mount_entry::MountTemplate {
+                source: format!("QmCold{}", Uuid::new_v4().simple()),
+                data: json!({"dataset": "denied"}),
+            },
+            None,
+            &outsider,
+        )
+        .await;
+    controller.system_addresses.lock().await.language_language = previous;
+    controller.set_runtime_for_test(&ll, None).await;
+    let error = result.unwrap_err();
+    assert_eq!(
+        counts.any.load(Ordering::SeqCst),
+        0,
+        "a non-owner started source installation"
+    );
+    assert!(error.to_string().contains("only an owner"), "{error}");
+}

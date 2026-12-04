@@ -20,6 +20,8 @@ use std::sync::{Arc, RwLock};
 pub enum Capability {
     ExpressionCreate,
     ExpressionGet,
+    MountShapes,
+    MountSnapshot,
     PerspectiveCommit,
     PerspectiveSync,
     PerspectiveRender,
@@ -65,9 +67,11 @@ pub enum Capability {
 
 impl Capability {
     /// Every capability, in declaration order.
-    pub const ALL: [Capability; 40] = [
+    pub const ALL: [Capability; 42] = [
         Capability::ExpressionCreate,
         Capability::ExpressionGet,
+        Capability::MountShapes,
+        Capability::MountSnapshot,
         Capability::PerspectiveCommit,
         Capability::PerspectiveSync,
         Capability::PerspectiveRender,
@@ -113,6 +117,8 @@ impl Capability {
         match self {
             Capability::ExpressionCreate => "expression-create",
             Capability::ExpressionGet => "expression-get",
+            Capability::MountShapes => "mount-shapes",
+            Capability::MountSnapshot => "mount-snapshot",
             Capability::PerspectiveCommit => "perspective-commit",
             Capability::PerspectiveSync => "perspective-sync",
             Capability::PerspectiveRender => "perspective-render",
@@ -161,6 +167,8 @@ impl Capability {
         match self {
             Capability::ExpressionCreate => "expressionCreate",
             Capability::ExpressionGet => "expressionGet",
+            Capability::MountShapes => "mountShapes",
+            Capability::MountSnapshot => "mountSnapshot",
             Capability::PerspectiveCommit => "perspectiveCommit",
             Capability::PerspectiveSync => "perspectiveSyncSync",
             Capability::PerspectiveRender => "perspectiveSyncRender",
@@ -240,6 +248,8 @@ impl Capability {
         match name {
             "expression-create" => Some(Capability::ExpressionCreate),
             "expression-get" => Some(Capability::ExpressionGet),
+            "mount-shapes" => Some(Capability::MountShapes),
+            "mount-snapshot" => Some(Capability::MountSnapshot),
             "perspective-commit" => Some(Capability::PerspectiveCommit),
             "perspective-sync" => Some(Capability::PerspectiveSync),
             "perspective-render" => Some(Capability::PerspectiveRender),

@@ -461,8 +461,27 @@ pub(crate) async fn create_with(
             };
             // The validated value, not its text: re-parsing would turn the string "false" of
             // a string collection into a boolean.
-            let target =
-                property_value_target(perspective, &class_name, collection, item, agent).await;
+            let target = match property_value_target(
+                perspective,
+                &class_name,
+                collection,
+                item,
+                agent,
+            )
+            .await
+            {
+                Ok(target) => target,
+                Err(e) => {
+                    return Err(failed(
+                        &class_name,
+                        WriteStep::AddCollectionItem {
+                            collection: collection.clone(),
+                            item: item_str,
+                        },
+                        e,
+                    ))
+                }
+            };
             let link = Link {
                 source: base_uri.clone(),
                 predicate: Some(predicate.clone()),
@@ -836,7 +855,17 @@ pub(crate) async fn add_to_collection_with(
         .await
     } else {
         property_value_target(perspective, &class_name, &collection, &coerced, agent).await
-    };
+    }
+    .map_err(|e| {
+        failed(
+            &class_name,
+            WriteStep::AddCollectionItem {
+                collection: collection.clone(),
+                item: params.item_uri.clone(),
+            },
+            e,
+        )
+    })?;
     let members: Vec<(String, String)> = existing
         .iter()
         .map(|e| (e.link.data.target.clone(), e.link.timestamp.clone()))
