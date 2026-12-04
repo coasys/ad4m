@@ -329,26 +329,8 @@ async fn do_install(
     let happ_dir = unyt_dir.join("happ");
     std::fs::create_dir_all(&happ_dir)?;
 
-    // Write happ.yaml manifest with network seed and properties for the test network
-    let happ_yaml = format!(
-        r#"---
-manifest_version: "0"
-name: unyt-mhot
-roles:
-  - name: alliance
-    provisioning:
-      strategy: create
-      deferred: false
-    dna:
-      path: {}
-      modifiers:
-        network_seed: "Ga-FM2jL7uq3NDI9QX1Zl"
-        properties:
-          progenitor_pubkey: "uhCAkdeTV-5BNlhK4pC9tVpVwlUhzcOA8zqn3lEhtkN41qWGo0PWr"
-          joining_server_signer: "uhCAk_Jbtn_3RR-VCLPtJdhcQvVrpM7Vw5vHGog8_CwW5tO0_Cf37"
-"#,
-        dna_path.to_string_lossy()
-    );
+    // The manifest names the network: seed and properties from the joining config.
+    let happ_yaml = joining_config().happ_yaml(&dna_path.to_string_lossy());
     let happ_yaml_path = happ_dir.join("happ.yaml");
     std::fs::write(&happ_yaml_path, &happ_yaml)?;
 
@@ -589,10 +571,144 @@ pub async fn get_or_create_agent_key() -> Result<String, AnyError> {
 // HC Auth — bootstrap authentication for the unyt network
 // ---------------------------------------------------------------------------
 
-const HC_AUTH_URL: &str = "https://hc-auth-iroh-unyt.holochain.org";
-pub const UNYT_BOOTSTRAP_URL: &str = "https://dev-test-bootstrap2.holochain.org/";
-pub const UNYT_SIGNAL_URL: &str = "wss://dev-test-bootstrap2.holochain.org/";
-pub const UNYT_RELAY_URL: &str = "https://use1-1.relay.n0.iroh-canary.iroh.link./";
+// ---------------------------------------------------------------------------
+// Joining config: the network the alliance DNA joins
+// ---------------------------------------------------------------------------
+
+/// The HoloFuel MainNet joining service (unyt-release v1.0.1).
+pub const MAINNET_JOINING_URL: &str = "https://1-0-0-joining.unyt.co/v1";
+
+/// The network the alliance DNA joins: its DNA modifiers and its network services. It comes
+/// from the joining service (the provision of a join, `GET /v1/join/{session}/provision`, or
+/// `GET /v1/info`), stored by [`set_joining_response`]. Until one is stored, the MainNet values
+/// the joining service published for v1.0.1 ([`JoiningConfig::mainnet`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoiningConfig {
+    pub network_seed: String,
+    pub progenitor_pubkey: String,
+    pub joining_server_signer: String,
+    pub bootstrap_url: String,
+    pub relay_url: String,
+    pub auth_server_url: String,
+}
+
+impl JoiningConfig {
+    /// MainNet, as `GET https://1-0-0-joining.unyt.co/v1/info` and the v1.0.1 release name it.
+    pub fn mainnet() -> Self {
+        JoiningConfig {
+            network_seed: "prod-1-0-0".into(),
+            progenitor_pubkey: "uhCAk3jW_cYLD_rOZ9uDe9lWH9S2ItYpSVzW6QftJQsgaol4PfA7K".into(),
+            joining_server_signer: "uhCAkhBegasX6Q3X_scPipYUZ-58pgAZCMYiY1HRSX_sEJIW7nta-".into(),
+            bootstrap_url: "https://1-0-0-relay.unyt.co".into(),
+            relay_url: "https://1-0-0-relay.unyt.co".into(),
+            auth_server_url: "https://1-0-0-auth.unyt.co".into(),
+        }
+    }
+
+    /// The config a joining-service response names: `roles.alliance.dna_modifiers` (seed and
+    /// properties) and `network_config` (bootstrap, relay, auth server). A field the response
+    /// leaves out keeps its MainNet value; a response without the alliance role's seed or its
+    /// two keys is an error, since installing without them makes another network.
+    pub fn from_response(response: &JsonValue) -> Result<Self, AnyError> {
+        let modifiers = response
+            .pointer(&format!("/roles/{UNYT_CELL_NAME}/dna_modifiers"))
+            .ok_or_else(|| {
+                anyhow::anyhow!("joining response has no roles.{UNYT_CELL_NAME}.dna_modifiers")
+            })?;
+        let text = |v: Option<&JsonValue>, what: &str| -> Result<String, AnyError> {
+            v.and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| anyhow::anyhow!("joining response has no {what}"))
+        };
+        let mut config = JoiningConfig::mainnet();
+        config.network_seed = text(modifiers.get("network_seed"), "network_seed")?;
+        let props = modifiers.get("properties");
+        config.progenitor_pubkey = text(
+            props.and_then(|p| p.get("progenitor_pubkey")),
+            "properties.progenitor_pubkey",
+        )?;
+        config.joining_server_signer = text(
+            props.and_then(|p| p.get("joining_server_signer")),
+            "properties.joining_server_signer",
+        )?;
+        if let Some(net) = response.get("network_config") {
+            let url = |key: &str| {
+                net.get(key)
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty())
+            };
+            if let Some(u) = url("bootstrap_url") {
+                config.bootstrap_url = u.to_string();
+            }
+            if let Some(u) = url("relay_url") {
+                config.relay_url = u.to_string();
+            }
+            if let Some(u) = url("auth_server_url") {
+                config.auth_server_url = u.to_string();
+            }
+        }
+        Ok(config)
+    }
+
+    /// The hApp manifest that installs the alliance DNA at `dna_path` on this network.
+    pub fn happ_yaml(&self, dna_path: &str) -> String {
+        // Quoted as JSON strings: valid YAML whatever the values hold.
+        let q = |s: &str| serde_json::to_string(s).unwrap_or_default();
+        format!(
+            r#"---
+manifest_version: "0"
+name: {UNYT_APP_ID}
+roles:
+  - name: {UNYT_CELL_NAME}
+    provisioning:
+      strategy: create
+      deferred: false
+    dna:
+      path: {}
+      modifiers:
+        network_seed: {}
+        properties:
+          progenitor_pubkey: {}
+          joining_server_signer: {}
+"#,
+            q(dna_path),
+            q(&self.network_seed),
+            q(&self.progenitor_pubkey),
+            q(&self.joining_server_signer),
+        )
+    }
+}
+
+/// The stored joining config, or MainNet when none is stored.
+pub fn joining_config() -> JoiningConfig {
+    crate::db_backend::db_backend()
+        .get_setting("unyt_joining_config")
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_else(JoiningConfig::mainnet)
+}
+
+/// Stores the network a joining-service response names ([`JoiningConfig::from_response`]),
+/// and the alliance role's membrane proof when it carries one. The next install uses both.
+pub fn set_joining_response(response: &JsonValue) -> Result<JoiningConfig, AnyError> {
+    let config = JoiningConfig::from_response(response)?;
+    crate::db_backend::db_backend()
+        .set_setting("unyt_joining_config", &serde_json::to_string(&config)?)?;
+    if let Some(proof) = response
+        .pointer(&format!("/roles/{UNYT_CELL_NAME}/membrane_proof"))
+        .and_then(JsonValue::as_str)
+    {
+        set_membrane_proof(proof)?;
+    }
+    set_install_error(None);
+    info!(
+        "Stored Unyt joining config: seed {}, bootstrap {}",
+        config.network_seed, config.bootstrap_url
+    );
+    Ok(config)
+}
 
 /// Fetch a challenge from the hc-auth `/now` endpoint, sign it with the unyt
 /// agent key, and return the base64-encoded auth material JSON for the
@@ -635,7 +751,10 @@ async fn create_auth_material() -> Result<String, AnyError> {
     let raw_pubkey: Vec<u8> = raw_39[3..35].to_vec();
 
     // GET /now — returns base64url-encoded 32-byte challenge
-    let now_url = format!("{}/now", HC_AUTH_URL);
+    let now_url = format!(
+        "{}/now",
+        joining_config().auth_server_url.trim_end_matches('/')
+    );
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
@@ -980,6 +1099,45 @@ pub async fn get_ledger() -> Result<JsonValue, AnyError> {
     call_zome("get_ledger", None).await
 }
 
+/// The symbol of HoloFuel in the network's global units.
+pub const HF_UNIT_SYMBOL: &str = "HF";
+
+/// The index of HoloFuel in a `get_global_units_details` answer (a list of
+/// `UnitDefinitionExt { index, unit_symbol, .. }`), as the `UnitMap` key a transaction uses.
+/// `None` when no unit has the symbol [`HF_UNIT_SYMBOL`].
+pub fn hf_unit_index(units: &JsonValue) -> Option<String> {
+    units.as_array()?.iter().find_map(|unit| {
+        let symbol = unit.get("unit_symbol")?.as_str()?;
+        if !symbol.eq_ignore_ascii_case(HF_UNIT_SYMBOL) {
+            return None;
+        }
+        let index = unit.get("index")?.as_u64()?;
+        u8::try_from(index).ok().map(|i| i.to_string())
+    })
+}
+
+/// The HoloFuel unit index of this network: asked of the DNA once
+/// (`get_global_units_details`), then kept with the joining config it belongs to.
+async fn resolve_hf_unit_index() -> Result<String, AnyError> {
+    let seed = joining_config().network_seed;
+    let key = format!("unyt_hf_unit_index:{seed}");
+    if let Some(index) = crate::db_backend::db_backend()
+        .get_setting(&key)
+        .ok()
+        .flatten()
+    {
+        return Ok(index);
+    }
+    let units = call_zome("get_global_units_details", None).await?;
+    let index = hf_unit_index(&units).ok_or_else(|| {
+        anyhow::anyhow!("the network's global units name no {HF_UNIT_SYMBOL} unit: {units}")
+    })?;
+    if let Err(e) = crate::db_backend::db_backend().set_setting(&key, &index) {
+        warn!("Failed to store the HF unit index: {}", e);
+    }
+    Ok(index)
+}
+
 /// Create a payment proposal targeting a user's mHOT agent key.
 /// Returns the proposal action hash.
 pub async fn create_proposal(
@@ -988,8 +1146,8 @@ pub async fn create_proposal(
     note: Option<&str>,
 ) -> Result<String, AnyError> {
     let mut amount = BTreeMap::new();
-    // "0" is the base unit index in the UnitMap (not the symbol "HOT")
-    amount.insert("0".to_string(), amount_hot.to_string());
+    // The UnitMap is keyed by unit index (a symbol is refused): HoloFuel's, from the network.
+    amount.insert(resolve_hf_unit_index().await?, amount_hot.to_string());
 
     let input = ProposalInput {
         counterparty: counterparty_agent_key.to_string(),
@@ -1314,21 +1472,25 @@ pub async fn handle_signal(payload_json: &JsonValue) {
     }
 
     // Extract amount from the transaction
-    let amount = tx.get("amount");
-    let hot_amount = amount
-        .and_then(|a| a.get("HOT"))
+    // Only the HoloFuel unit pays: the amount under its index, never another unit's.
+    let hf_index = match resolve_hf_unit_index().await {
+        Ok(index) => index,
+        Err(e) => {
+            warn!("Unyt signal: could not resolve the HF unit index: {}", e);
+            return;
+        }
+    };
+    let hot_amount = match tx
+        .get("amount")
+        .and_then(|a| a.get(&hf_index))
         .and_then(|v| v.as_str())
-        .or_else(|| {
-            amount.and_then(|a| {
-                a.as_object()
-                    .and_then(|obj| obj.values().next().and_then(|v| v.as_str()))
-            })
-        });
-
-    let hot_amount = match hot_amount {
+    {
         Some(a) => a,
         None => {
-            warn!("Unyt signal: could not extract HOT amount from transaction");
+            warn!(
+                "Unyt signal: the transaction carries no amount under the HF unit index {}",
+                hf_index
+            );
             return;
         }
     };
@@ -1625,6 +1787,139 @@ pub async fn check_pending_sends() {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod joining_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A provision as `GET /v1/join/{session}/provision` returns it (JOINING_SERVICE_API.md 3.5).
+    fn provision() -> JsonValue {
+        json!({
+            "roles": { "alliance": {
+                "membrane_proof": "gqNPa6RkYXRh",
+                "dna_modifiers": {
+                    "network_seed": "prod-1-0-0",
+                    "properties": {
+                        "progenitor_pubkey": "uhCAkPROG",
+                        "joining_server_signer": "uhCAkSIGN"
+                    }
+                }
+            }},
+            "network_config": {
+                "auth_server_url": "https://auth.example",
+                "bootstrap_url": "https://bootstrap.example",
+                "relay_url": "https://relay.example"
+            }
+        })
+    }
+
+    #[test]
+    fn the_seed_properties_and_urls_come_from_the_joining_response() {
+        let config = JoiningConfig::from_response(&provision()).unwrap();
+        assert_eq!(
+            config,
+            JoiningConfig {
+                network_seed: "prod-1-0-0".into(),
+                progenitor_pubkey: "uhCAkPROG".into(),
+                joining_server_signer: "uhCAkSIGN".into(),
+                bootstrap_url: "https://bootstrap.example".into(),
+                relay_url: "https://relay.example".into(),
+                auth_server_url: "https://auth.example".into(),
+            }
+        );
+    }
+
+    /// `GET /v1/info` has the role's modifiers but no network_config: the URLs stay MainNet's.
+    #[test]
+    fn a_response_without_network_config_keeps_the_mainnet_urls() {
+        let mut info = provision();
+        info.as_object_mut().unwrap().remove("network_config");
+        let config = JoiningConfig::from_response(&info).unwrap();
+        let mainnet = JoiningConfig::mainnet();
+        assert_eq!(config.bootstrap_url, mainnet.bootstrap_url);
+        assert_eq!(config.relay_url, mainnet.relay_url);
+        assert_eq!(config.auth_server_url, mainnet.auth_server_url);
+        assert_eq!(config.network_seed, "prod-1-0-0");
+    }
+
+    /// Without the seed or a key the install would make another network: refused.
+    #[test]
+    fn a_response_missing_the_seed_or_a_key_is_refused() {
+        for pointer in [
+            "/roles/alliance/dna_modifiers/network_seed",
+            "/roles/alliance/dna_modifiers/properties/progenitor_pubkey",
+            "/roles/alliance/dna_modifiers/properties/joining_server_signer",
+        ] {
+            let mut response = provision();
+            let (parent, key) = pointer.rsplit_once('/').unwrap();
+            response
+                .pointer_mut(parent)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove(key);
+            assert!(
+                JoiningConfig::from_response(&response).is_err(),
+                "{pointer}"
+            );
+        }
+        assert!(JoiningConfig::from_response(&json!({})).is_err());
+    }
+
+    #[test]
+    fn the_manifest_names_the_joined_network() {
+        let config = JoiningConfig::from_response(&provision()).unwrap();
+        let yaml = config.happ_yaml("/data/unyt/alliance.dna");
+        let manifest: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+        let modifiers = &manifest["roles"][0]["dna"]["modifiers"];
+        assert_eq!(modifiers["network_seed"].as_str(), Some("prod-1-0-0"));
+        assert_eq!(
+            modifiers["properties"]["progenitor_pubkey"].as_str(),
+            Some("uhCAkPROG")
+        );
+        assert_eq!(
+            modifiers["properties"]["joining_server_signer"].as_str(),
+            Some("uhCAkSIGN")
+        );
+        assert_eq!(
+            manifest["roles"][0]["dna"]["path"].as_str(),
+            Some("/data/unyt/alliance.dna")
+        );
+    }
+
+    /// The MainNet default is the network `GET https://1-0-0-joining.unyt.co/v1/info` names.
+    #[test]
+    fn mainnet_is_the_published_holofuel_network() {
+        let mainnet = JoiningConfig::mainnet();
+        assert_eq!(mainnet.network_seed, "prod-1-0-0");
+        assert_eq!(
+            mainnet.joining_server_signer,
+            "uhCAkhBegasX6Q3X_scPipYUZ-58pgAZCMYiY1HRSX_sEJIW7nta-"
+        );
+        assert_eq!(mainnet.relay_url, "https://1-0-0-relay.unyt.co");
+        assert_eq!(mainnet.auth_server_url, "https://1-0-0-auth.unyt.co");
+    }
+
+    #[test]
+    fn the_hf_unit_index_is_found_by_symbol() {
+        let units = json!([
+            { "index": 0, "unit_symbol": "Z", "unit_name": "base" },
+            { "index": 3, "unit_symbol": "HF", "unit_name": "HoloFuel" }
+        ]);
+        assert_eq!(hf_unit_index(&units).as_deref(), Some("3"));
+        assert_eq!(
+            hf_unit_index(&json!([{ "index": 0, "unit_symbol": "Z" }])),
+            None
+        );
+        assert_eq!(hf_unit_index(&json!({})), None);
+        // A unit index is a u8 in the DNA: anything larger is not one.
+        assert_eq!(
+            hf_unit_index(&json!([{ "index": 300, "unit_symbol": "HF" }])),
+            None
+        );
     }
 }
 

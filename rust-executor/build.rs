@@ -2,9 +2,13 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::process::Command;
 
-const ALLIANCE_DNA_VERSION: &str = "0.61.0";
+/// The Unyt alliance DNA (HoloFuel MainNet), as unyt-release publishes it. To take a new
+/// release, set the version and the sha256 from that release's `SHA256SUMS`.
+const ALLIANCE_DNA_VERSION: &str = "1.0.1";
 const ALLIANCE_DNA_URL: &str =
-    "https://github.com/unytco/unyt-sandbox/releases/download/v0.61.0/alliance.dna";
+    "https://github.com/unytco/unyt-release/releases/download/v1.0.1/alliance.dna";
+const ALLIANCE_DNA_SHA256: &str =
+    "5ef488a86689d4135004937b691b4896e9d2a53ede64de43a0165896e152658e";
 
 /// WE's agent tools (`@we/agent-tools`), as a WE release publishes them: the bundle and its
 /// manifest, which `src/tool_bundles/builtin.rs` compiles in. To take a new release, set the
@@ -90,12 +94,9 @@ fn download_alliance_dna() {
     let out_dir = std::env::var("OUT_DIR").unwrap();
     let dest = Path::new(&out_dir).join("alliance.dna");
 
-    // Skip download if the file already exists (cached across incremental builds).
-    if dest.exists() {
-        let metadata = std::fs::metadata(&dest).unwrap();
-        if metadata.len() > 0 {
-            return;
-        }
+    // A cached file is kept only when it has the pinned hash (an older version's DNA does not).
+    if sha256_of(&dest).as_deref() == Some(ALLIANCE_DNA_SHA256) {
+        return;
     }
 
     println!(
@@ -103,6 +104,9 @@ fn download_alliance_dna() {
         ALLIANCE_DNA_VERSION
     );
 
+    // Into a file of its own first, so a download that fails or does not match is never
+    // taken for the cached file.
+    let partial = Path::new(&out_dir).join("alliance.dna.part");
     let status = Command::new("curl")
         .args([
             "-L",
@@ -110,7 +114,7 @@ fn download_alliance_dna() {
             "--silent",
             "--show-error",
             "-o",
-            dest.to_str().unwrap(),
+            partial.to_str().unwrap(),
             ALLIANCE_DNA_URL,
         ])
         .status()
@@ -121,6 +125,17 @@ fn download_alliance_dna() {
         "Failed to download alliance DNA from {}",
         ALLIANCE_DNA_URL
     );
+
+    let got = sha256_of(&partial).unwrap_or_default();
+    if got != ALLIANCE_DNA_SHA256 {
+        let _ = std::fs::remove_file(&partial);
+        panic!(
+            "alliance.dna from {} has sha256 {}, but build.rs pins {} for v{}. \
+             Set ALLIANCE_DNA_SHA256 to the hash in that release's SHA256SUMS.",
+            ALLIANCE_DNA_URL, got, ALLIANCE_DNA_SHA256, ALLIANCE_DNA_VERSION
+        );
+    }
+    std::fs::rename(&partial, &dest).unwrap();
 
     let size = std::fs::metadata(&dest).unwrap().len();
     println!(

@@ -1,6 +1,6 @@
 # Billing and hosting
 
-**Billing** charges **compute credits** to managed agents for link writes and AI calls. Credits sit on the agent's `users` row, found by DID, and every charge goes into `compute_log`. **Hosting** is the executor's offer to managed agents: **host rates** per operation, a hot wallet, and credit top-ups paid through the **Unyt** DNA on the [Holochain service](holochain.md). **Free hosting** is on by default, and then nothing is billed.
+**Billing** charges **compute credits** to managed agents for link writes and AI calls. Credits sit on the agent's `users` row, found by DID, and every charge goes into `compute_log`. **Hosting** is the executor's offer to managed agents: **host rates** per operation, a hot wallet, and credit top-ups paid through the **Unyt** DNA on the [Holochain service](holochain.md). **Free hosting** is on by default, and then nothing is billed. The Unyt DNA joins **HoloFuel MainNet** by default.
 
 **Why:** A hosted executor serves many managed agents on the operator's hardware and AI keys. Billing makes that cost visible and bounded per agent. Free hosting as the default means a personal executor never bills. Payments use a Holochain currency DNA, so they need no payment provider.
 
@@ -26,6 +26,12 @@ Top-up:
 1. Unyt signals from the alliance cell go to `unyt_service::handle_signal`.
 2. That handler and the 30 s poll `check_pending_payments` read transactions where this executor is the payee, and `payment_requests` rows. They credit users.
 3. The transaction's counterparty is the payer's wallet address (its agent key). `get_user_by_hot_wallet_address` finds the `users` row with that address; a payment from an unknown address credits nobody.
+
+Network and settlement:
+
+- **MainNet is the default.** With nothing stored, the alliance DNA v1.0.1 joins MainNet (`JoiningConfig::mainnet()`, the values `GET https://1-0-0-joining.unyt.co/v1/info` publishes). The DNA file is pinned to a sha256 in `build.rs`.
+- **The joining data is persisted config.** Network seed, progenitor and joining-server keys, and the bootstrap, relay and auth URLs come from a joining-service response (`roles.alliance.dna_modifiers` + `network_config`). `set_joining_response` stores them in the `unyt_joining_config` setting. The hApp manifest, the space override and hc-auth `/now` read that config; no network constants remain in code.
+- **Settlement is HF-only.** The unit index comes from `get_global_units_details` for symbol `HF`, cached per network seed (`unyt_hf_unit_index:{seed}`). Proposals write it and settlement reads only it. There is no `HOT` key and no first-value fallback; a missing HF symbol fails loudly.
 
 Settings: `runtime.setHostRates` (operator only), `runtime.setFreeHostingEnabled` (the operator, or a grant on the main agent that holds `*`), `hosting.wallet` (refuses user sessions). A user sets its own hot-wallet address with `hosting.setHotWallet` and reads its own hosting info with `hosting.info`.
 
