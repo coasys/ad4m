@@ -165,7 +165,7 @@ pub(crate) fn check_call_caller(_context: &AgentContext) -> Result<(), AnyError>
 
 /// One language call a write makes: the interaction `name` on the
 /// expression URL `source` with the merged JSON object `params`.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub(super) struct CallRun {
     constructor: bool,
     pub(super) source: String,
@@ -174,6 +174,24 @@ pub(super) struct CallRun {
     /// The classes whose actions contributed this call, sorted, each
     /// once: the class part of each `where_` ("{class}.{member}").
     pub(super) classes: Vec<String>,
+}
+
+impl CallRun {
+    /// The same interaction on the same source with the same params:
+    /// one call, whichever classes asked for it.
+    pub(super) fn same_call(&self, other: &CallRun) -> bool {
+        self.constructor == other.constructor
+            && self.source == other.source
+            && self.name == other.name
+            && self.params == other.params
+    }
+
+    /// Add `other`'s classes to this call's.
+    pub(super) fn add_classes(&mut self, other: &CallRun) {
+        for class in &other.classes {
+            add_class(&mut self.classes, class.clone());
+        }
+    }
 }
 
 /// The class a `where_` label ("{class}.{member}") names.

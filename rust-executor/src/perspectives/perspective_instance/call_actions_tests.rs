@@ -884,3 +884,21 @@ fn a_call_run_names_the_classes_it_writes_for() {
         vec!["Note".to_string(), "Task".to_string()]
     );
 }
+
+/// An identical call two classes make is one call that keeps both
+/// classes (the destructor dedup must ignore the class).
+#[test]
+fn an_identical_call_of_two_classes_is_one_call() {
+    let command: Command = serde_json::from_value(json!({
+        "action": "call", "source": "this", "predicate": "update", "target": "{}",
+    }))
+    .unwrap();
+    let mut a =
+        PerspectiveInstance::call_run(&command, Some("l://x"), Map::new(), "Task.destructor")
+            .unwrap();
+    let b = PerspectiveInstance::call_run(&command, Some("l://x"), Map::new(), "Note.destructor")
+        .unwrap();
+    assert!(a.same_call(&b));
+    a.add_classes(&b);
+    assert_eq!(a.classes, vec!["Note".to_string(), "Task".to_string()]);
+}
