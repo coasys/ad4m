@@ -697,28 +697,31 @@ users at once.
 
 ### 7.4 Persistent key/value storage (core)
 
-Per-Language scoped key/value persistence. The runtime namespaces every
-key by `languageAddress()`, so two Language instances cannot read each
-other's values even if they pick the same key. Values are arbitrary
-strings — Languages serialize structured data themselves.
+Per-Language scoped key/value persistence. Each Language has its own
+store, so two Languages cannot read each other's values even if they
+pick the same key. Values are arbitrary well-formed strings — Languages
+serialize structured data themselves. A key, value or prefix with a
+lone surrogate (not well-formed UTF-16) throws.
 
 | Import | Parameters | Returns |
 |---|---|---|
 | `storageGet(key)` | `string` | `string \| null` |
 | `storagePut(key, value)` | `string, string` | `void` |
 | `storageDelete(key)` | `string` | `void` |
-| `storageListKeys(prefix?)` | `string?` | `string[]` (un-namespaced — the language address scope is stripped before return) |
+| `storageListKeys(prefix?)` | `string?` | `string[]`: every key that starts with `prefix` (all keys when absent), in key order |
 
 Storage operations are synchronous from the Language's perspective.
-The runtime is free to back them with any persistent store; Languages
-must not assume durability semantics beyond "writes are visible to
-subsequent reads from the same Language instance."
+A `storagePut` or `storageDelete` that returns is durable: the
+Language finds it after a restart of the runtime. One that fails
+throws; the runtime does not keep the write in memory instead. Reads
+go to the store per key, so a large store costs no isolate memory.
+`storageListKeys` returns the whole list in one array: a Language that
+may hold very many keys under one prefix splits them under narrower
+prefixes.
 
-This API is **core** — every compliant runtime provides it. A runtime
-that has no persistent backend may still implement the KV as
-in-memory-only; writes will be visible to subsequent reads within the
-same Language instance but won't survive restarts. Languages must not
-rely on cross-instance durability.
+This API is **core** — every compliant runtime provides it. The Deno
+executor keeps each Language's store in one SQLite file in the
+Language's storage directory (`host-contract.md`, "Storage KV").
 
 ### 7.5 Event emission (the language pushes events to the runtime)
 
@@ -754,13 +757,12 @@ don't.
 
 | Import | Parameters | Returns |
 |---|---|---|
-| `readStorageFile(path)` | `string` | `string` (UTF-8). Throws if the path is absent; error message contains `"NotFound"` or `"No such file"` so the KV layer can distinguish missing from broken. |
-| `writeStorageFile(path, content)` | `string, string` | `void`. Creates parent directories as needed. |
+| `readStorageFile(path)` | `string` | `string` (UTF-8). Throws if the path is absent; error message contains `"NotFound"` or `"No such file"` so a caller can distinguish missing from broken. |
+| `writeStorageFile(path, content)` | `string, string` | `void`. Replaces the file atomically (a reader never sees part of it) and throws if the write fails. Hosts may create parent directories; the Deno executor does not. |
 
 **When to use:** only when the core KV (§7.4) can't express what you
 need — for example a custom storage layout with one file per
-expression, large blobs where the KV's full-rewrite-on-put is wasteful,
-or shared paths outside the per-Language storage scope (test fixtures
+expression, or shared paths outside the per-Language storage scope (test fixtures
 storing Language bundles). **Default to the KV**; this extension is
 for the rest.
 
@@ -768,10 +770,8 @@ for the rest.
 install this extension, calling `readStorageFile` or `writeStorageFile`
 throws `"[ad4m:host] Storage File I/O extension is not installed …"` —
 the same pattern as Holochain imports on non-Holochain runtimes. The
-core KV is deliberately decoupled from this: it uses the same
-underlying runtime methods *when available* for its persistence, but
-falls back to in-memory-only when they aren't, so `storageGet` /
-`storagePut` keep working even without the extension.
+core KV does not depend on this extension: `storageGet` /
+`storagePut` work on a runtime without it.
 
 **Permissions.** The runtime's sandbox (e.g. Deno's filesystem
 permission allow-list) governs which paths a Language can actually
