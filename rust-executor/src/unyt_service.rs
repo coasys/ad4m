@@ -850,7 +850,9 @@ async fn create_auth_material(auth_server_url: &str) -> Result<String, AnyError>
     Ok(auth_material)
 }
 
-const AUTH_BINDING_KEY: &str = "unyt_auth_material_for";
+/// One value: "<binding>\n<material>". The older keys `unyt_auth_material` (plain) and
+/// `unyt_auth_material_for` are ignored, so material from before counts as absent.
+const AUTH_MATERIAL_KEY: &str = "unyt_auth_bound";
 
 /// A settings value, with an empty string read as absent (there is no delete).
 fn non_empty_setting(key: &str) -> Option<String> {
@@ -871,30 +873,27 @@ fn auth_binding(dna_hash: &str, auth_server_url: &str) -> String {
 /// another auth server counts as absent.
 pub fn bound_auth_material(dna_hash: &str) -> Option<String> {
     let expected = auth_binding(dna_hash, &joining_config().auth_server_url);
-    if non_empty_setting(AUTH_BINDING_KEY)? != expected {
-        return None;
-    }
-    non_empty_setting("unyt_auth_material")
+    let stored = non_empty_setting(AUTH_MATERIAL_KEY)?;
+    let (binding, material) = stored.split_once('\n')?;
+    (binding == expected && !material.is_empty()).then(|| material.to_string())
 }
 
+/// Binding and material go into one setting, in one write, so a crash cannot leave
+/// material from one auth server next to the binding of another.
 fn store_bound_auth_material(
     dna_hash: &str,
     auth_server_url: &str,
     material: &str,
 ) -> Result<(), AnyError> {
-    let db = crate::db_backend::db_backend();
-    db.set_setting("unyt_auth_material", material)?;
-    db.set_setting(AUTH_BINDING_KEY, &auth_binding(dna_hash, auth_server_url))?;
+    let value = format!("{}\n{material}", auth_binding(dna_hash, auth_server_url));
+    crate::db_backend::db_backend().set_setting(AUTH_MATERIAL_KEY, &value)?;
     Ok(())
 }
 
 /// Drops the stored auth material, so the next setup asks the current auth server.
 fn forget_bootstrap_auth() {
-    let db = crate::db_backend::db_backend();
-    for key in ["unyt_auth_material", AUTH_BINDING_KEY] {
-        if let Err(e) = db.set_setting(key, "") {
-            warn!("Failed to clear {}: {}", key, e);
-        }
+    if let Err(e) = crate::db_backend::db_backend().set_setting(AUTH_MATERIAL_KEY, "") {
+        warn!("Failed to clear {}: {}", AUTH_MATERIAL_KEY, e);
     }
 }
 
@@ -2167,7 +2166,7 @@ mod tests {
         let db = crate::db_backend::db_backend();
         db.set_setting("unyt_auth_material", "old-testnet-material")
             .unwrap();
-        db.set_setting(AUTH_BINDING_KEY, "").unwrap();
+        db.set_setting(AUTH_MATERIAL_KEY, "").unwrap();
         db.set_setting("unyt_dna_hash", "uhC0kMAINNET").unwrap();
         assert_eq!(bound_auth_material("uhC0kMAINNET"), None);
 

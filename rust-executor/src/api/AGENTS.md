@@ -208,7 +208,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-250 methods: Cap 85, CapAnyPointer 1, Executor 43, Open 9, Operator 40, Owns 64, UserLoginOrOperator 1, UserOrOperator 7. Local only (the operator on this machine): 16.
+250 methods: Cap 85, CapAnyPointer 1, Executor 43, Open 9, Operator 40, Owns 64, UserLoginOrOperator 1, UserOrOperator 7. Local only (the operator on this machine): 17.
 
 | Method | Guard |
 |---|---|
@@ -411,7 +411,7 @@ the guard checked:
 | `runtime.setHostRates` | `Operator` |
 | `runtime.setLogFilter` | `Operator` |
 | `runtime.setStatus` | `Cap(runtime.my_status:UPDATE)` |
-| `runtime.setUnytMembraneProof` | `Operator`, local only, admin credential |
+| `runtime.setUnytMembraneProof` | `Operator`, local only |
 | `runtime.tlsDomain` | `Open` |
 | `runtime.unytAgentKey` | `Operator` |
 | `runtime.unytHotAgentPubkey` | `Operator` |
