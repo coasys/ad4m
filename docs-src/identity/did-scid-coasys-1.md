@@ -868,7 +868,13 @@ an `n` below that device's mark, and they raise the marks only when the record o
 that its entry's own device key signed raises a mark or is refused as old. The core functions
 store none: the client library keeps each identity's `Seen` in its vault and writes over no record
 that falls below the marks, a refused writer's included. Of a refused writer's record, which is not
-opened, only the envelope's marks (version, receipt `seq` and attestation) are checked. The client
+opened, only the envelope's marks (version, receipt `seq` and attestation) are checked. A record
+write also refuses a log that does not hold what the app used the master key at or signed with it
+(below, "The holder's side"): such a log could seal the record key to a device revoked since.
+The check runs after the write's last read and right before the put, so a revoke that another
+flow of the app makes while the write waits is not missed. One signed event does not stop the write: a `rotate` that ends no key and is the next event after
+the log's head. A record sealed on that log reaches the same devices. A receipt past the head of
+the log read makes the library read the log once more before it judges the writer. The client
 also raises the marks from its own write, to the version, the receipt `seq`, the attestation `n`
 and the holder facts, so a receipt backdated under that `seq` is refused with no read in between.
 It does so only when the answer proves the write: it names the version written, and its receipt
@@ -880,10 +886,12 @@ reader uses it. A writer still writes the version after it: the host keeps only 
 version and takes only that one plus one, so the record would take no write again. The writer
 builds that version on content it trusts and takes nothing from the refused one. A writer that
 keeps no record content starts from an empty record that lists its own device, and carries the
-recovery key and attestation that count (a device-signed write must copy them). When the refused
-version's recovery pair is also stale after a rotation, only the distrusted writer vouches for its
-key: no writer attests it, and the writer follows that version only with a master-signed write
-that brings the recovery key from the words.
+recovery key and attestation that count (a device-signed write must copy them). With no record
+stored, such a writer starts the first version in the same way, from a record that lists its own
+device. A device key that has no id in the log gets no entry. When the refused version's
+recovery pair is also stale after a rotation, only the distrusted writer vouches for its key: no
+writer attests it, and the writer follows that version only with a master-signed write that
+brings the recovery key from the words.
 
 A device entry's `holdsMaster` is `false`, `"offered"` or `true`; with `true` it carries
 `masterIndex`, the index *n* of the master key the device's
@@ -1059,7 +1067,14 @@ ends the read. A claim held for accept (below) does not end it.
   the person's own, the read goes on after a held claim, with at most 3 of its claims held at
   once: each is announced with its own match code, and further tickets wait at the host until
   a held claim is cancelled or its offer ends unspent. `acceptJoin` ends the read and cancels
-  every other held claim the executor's reads made. `identity.cancelJoin {offerId}` → `{cancelled: true}` cancels any claim:
+  every other held claim the executor's reads made. One claim is accepted at a time:
+  `acceptJoin` answers 409 `another-accepted`, naming the offer, while an accepted claim's
+  offer is not `expired`, `cancelled`, `superseded`, `contested` or gone at the store (also
+  when the store cannot answer), until `cancelJoin` cancels that claim. An accepted claim
+  whose offer the store reports ended is cancelled at that check, so it never binds, even if
+  the store later serves its offer as `spent`. A held claim whose
+  identity the main agent joined already cannot be cancelled: when that identity is not the
+  accepted claim's, `acceptJoin` answers 409 `already-joined`. `identity.cancelJoin {offerId}` → `{cancelled: true}` cancels any claim:
   it never binds, even if the holder confirms later, `joinStatus` answers `cancelled`, and a
   later accept is refused (409 `cancelled`). Both calls are the operator's on this machine
   (Operator, local only: an app, a network listener and a device-key login get 403), the
@@ -1108,7 +1123,14 @@ current master key:
   published for a use of the master key. It does not use the key on a log whose head is below
   the mark's seq, or whose event at that seq has another hash. Before it publishes an event the
   master key signed, it keeps that event, which counts the same way until a served log holds it
-  at its seq: an answer that is lost does not lower the mark. A served log that ends under the
+  at its seq: an answer that is lost does not lower the mark. The keep is a compare-and-set:
+  when another flow of the app already kept or marked another event at that seq or past it (the
+  kept event chosen for replacement excepted), the keep is refused and nothing is published.
+  Raising the mark is a compare-and-set too: when the mark already holds another hash at that
+  seq, it does not change, and the app does not use the key (this stops a `revoke` or `unlink`
+  as well).
+  Apps or devices with separate stores are not covered: there the store takes one event per
+  seq. A served log that ends under the
   kept event's seq gets it published again first, unless a publish of it was answered with a
   refusal of the event itself (400). The app records that with the kept event and does not send
   it again: the store takes later some of what it refused once (a `since` ahead of its clock),
@@ -1124,8 +1146,9 @@ current master key:
   `since` goes with it), and an `unlink` whose key is no longer valid at the served head. A
   key's `unlink` of itself does not make a kept `revoke` of it done: a `revoke` also ends what
   the key signed after `since`. Any other kept `revoke` or `unlink` may be replaced only by one
-  the master key signs on the served head that ends every key it has left to end (a key the log
-  already revokes is not named again); until then the key stays unused on that log. The mark
+  the master key signs on the served head that ends every key it has left to end, at least as far
+  (a key the log already revokes is not named again; an `unlink` does not replace a `revoke`, and
+  a `revoke` without `since` does not replace one with a `since`); until then the key stays unused on that log. The mark
   has no such exit. A `rotate` is kept and marked in the same way, although the words sign it.
   A kept `rotate` is forgotten only when the served log already rotated to its master. When
   the served log holds another event at its seq, that log may be a fork of the one the
@@ -1169,8 +1192,11 @@ current master key:
   the `add`, the master key seals itself into a `master` body, signed by itself, to the `enc` key the log
   lists for the device key, and writes it to the device's joined inbox. Before the write the
   app keeps the push on a retry list of its own; it forgets it once the host takes it, or when
-  the host refuses it for good, or when the device key has left the log, and retries what is
-  left at each start and unlock. The holder marks the device `holdsMaster: "offered"`; the
+  the host refuses it for good, or when the device key has left the log. Every failure before
+  the write (the log, the app's own store, a master key that is not the log's current one, an
+  expired unlock) keeps it on the list. The app retries what is left at each start and unlock.
+  A key goes only to a device the record lists: before each send the app makes sure of that,
+  and sends nothing when it cannot. The holder marks the device `holdsMaster: "offered"`; the
   device marks itself `true` with the key's `masterIndex`, and signs its `holderFact` saying so,
   once its vault keeps the key, and only the operation that keeps it does so, fenced by the vault's custody epoch: the mark
   names the index the vault keeps, and once it lands the epoch is read again — moved, a
@@ -1183,7 +1209,7 @@ current master key:
   entry is not `true`, and checks again on every newer version it reads after a stale one, so
   a device that took the key before the holder's write landed stays `true`. At a first link
   the device's entry (`false`) is written before the push, so a device that takes the key at
-  once finds its entry to mark.
+  once finds its entry to mark; that write too never replaces an entry that says `true`.
 - *Removes the master key from a device* only while another copy of the current master key
   remains in another vault: another device valid at the head that the log lets keep it, listed
   `holdsMaster: true` with `masterIndex` equal to the index of the log's current master and a
@@ -1269,8 +1295,9 @@ current master key:
   message, and the holder refuses a `confirm-revoke` naming a key no longer valid at the
   head before it signs anything.
 - *Writes the record* by reading the newest version, applying its own changes (a device's
-  entry, a name, `holdsMaster`, a pending revocation) and dropping the entries of keys no
-  longer valid at the head, sealing the result as the next version to every reader of the
+  entry, a name, `holdsMaster`, a pending revocation), dropping the entries of keys no
+  longer valid at the head and the pending revocations of keys that are revoked (an `unlink`
+  leaves a pending revocation), sealing the result as the next version to every reader of the
   log, and writing it. When the host answers a stale version, or that the readers changed, it
   reads and merges again. The holder writes after each link and each revocation.
 - *Answers the request box* only on the person's yes, after checking that the device named
@@ -1278,5 +1305,6 @@ current master key:
   holds, covers `JCS({body, expires})`) and that it still holds (not past `expires`; a
   `confirm-revoke` names keys valid at the head): `send-master` as above, `confirm-revoke` with a
   `revoke` signed by the master key (one with `rotate` needs the 12 words: a `rotate` that unlinks the keys to revoke that are still valid comes first, so the log itself shows them ended at the rotation (a key already unlinked ended earlier), then the `revoke` of all of them signed by master *n*+1 (a revoke wins over an unlink), so a log a rival event froze, which accepts only a `rotate`, recovers; the keys being revoked are not sent master *n*+1. A rotation that landed with the `revoke` failed is reported as such (the master is replaced, the keys are not revoked), and a separate resume publishes only the revoke, signed by the master that rotation made current, with a `since` the caller may correct; once the log moved to another master the resume is refused and a new revoke-with-rotation starts over. A restore's device is enrolled only after its lock-out is revoked). It then deletes the
-  request with a store request the master key signs (after a rotation, master *n*+1; a delete
-  that fails then is reported with the rotation, which stands).
+  request with a store request the master key signs (after a rotation, master *n*+1). A deletion
+  that fails (an unlock that expired by then signs none) does not undo the answer: the app
+  reports both, and the request stays in the box.

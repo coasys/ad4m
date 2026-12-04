@@ -8,7 +8,8 @@
  *      batch instead of one read per base, so this checks the batched read
  *      against a hand-written expectation.
  *   2. Concurrent callers share one RPC and each gets its own array.
- *   3. Nothing is cached on the client: a change is visible on the next call,
+ *   3. With a scope, only the overlays on the targets of its link are listed.
+ *   4. Nothing is cached on the client: a change is visible on the next call,
  *      and the TTL cache API from the first #1017 version (`{ fresh }`,
  *      `invalidateOverlaysCache()`) does not exist.
  *
@@ -121,8 +122,31 @@ describe("PerspectiveProxy.interpretationOverlays()", function () {
     expect(title.map((l) => l.data.target)).to.deep.equal(["literal:string:Human"]);
   });
 
+  it("lists only the overlays under a scope's parent when a scope is given", async () => {
+    const HAS_CHILD = "ad4m://has_child";
+    await p.addLinks([
+      new Link({ source: "test://list/one", predicate: HAS_CHILD, target: "test://task/a" }),
+      new Link({ source: "test://list/one", predicate: HAS_CHILD, target: "test://task/plain" }),
+      new Link({ source: "test://list/two", predicate: HAS_CHILD, target: "test://task/b" }),
+    ]);
+    const bases = async (id: string, predicate = HAS_CHILD) =>
+      (await p.interpretationOverlays({ id, predicate })).map((o) => o.base);
+
+    expect(await bases("test://list/one")).to.deep.equal(["test://task/a"]);
+    expect(await bases("test://list/two")).to.deep.equal(["test://task/b"]);
+    expect(await bases("test://list/none")).to.deep.equal([]);
+    expect(await bases("test://list/one", "ad4m://other")).to.deep.equal([]);
+    expect((await p.interpretationOverlays()).map((o) => o.base)).to.deep.equal([
+      "test://task/a",
+      "test://task/b",
+    ]);
+    // The scoped entry is the same as the unscoped one.
+    expect((await p.interpretationOverlays({ id: "test://list/one", predicate: HAS_CHILD }))[0]).to.deep.equal(
+      (await p.interpretationOverlays()).find((o) => o.base === "test://task/a"),
+    );
+  });
+
   it("has no client-side cache API", () => {
     expect((p as any).invalidateOverlaysCache).to.equal(undefined);
-    expect(p.interpretationOverlays.length, "takes no options").to.equal(0);
   });
 });

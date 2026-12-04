@@ -625,7 +625,8 @@ impl ViaStore {
     }
 
     /// Sends one request to the store and answers `(status, body)`. A transport failure is
-    /// `unavailable` (503); a body over [`MAX_REPLY_BYTES`] is `invalid: too-large`.
+    /// `unavailable` (503); a body over [`MAX_REPLY_BYTES`] is `invalid: too-large`, except
+    /// on a 5xx or 429: that body is dropped and the status stands, since a flow retries on it.
     async fn send(
         &self,
         method: &str,
@@ -658,6 +659,9 @@ impl ViaStore {
             .await
             .map_err(|e| unavailable(e.0))?;
         if reply.body.len() > MAX_REPLY_BYTES {
+            if reply.status >= 500 || reply.status == 429 {
+                return Ok((reply.status, Vec::new()));
+            }
             return Err(bad_request("too-large"));
         }
         Ok((reply.status, reply.body))

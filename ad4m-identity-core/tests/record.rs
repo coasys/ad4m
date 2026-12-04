@@ -192,12 +192,31 @@ fn the_record_key_unwrapped_alone_decrypts_its_version_only() {
     assert_eq!(seen, marks);
     let mut unsigned = v1.clone();
     unsigned.sig = String::new();
-    let mut unsigned_receipt = receipt(&v1, &log.chain);
-    unsigned_receipt.envelope = envelope_hash(&scid(&log), &unsigned).unwrap();
-    assert!(decrypt(&unsigned, &unsigned_receipt, &mut Seen::default()).is_err());
+    // The store signed a receipt for each changed envelope, so the envelope check refuses it,
+    // not a receipt for another envelope.
+    assert_eq!(
+        decrypt(
+            &unsigned,
+            &receipt(&unsigned, &log.chain),
+            &mut Seen::default()
+        ),
+        Err(RecordError::Signature)
+    );
     let mut renamed = v1.clone();
     renamed.signer = "d2".into();
-    assert!(decrypt(&renamed, &receipt(&v1, &log.chain), &mut Seen::default()).is_err());
+    assert_eq!(
+        decrypt(
+            &renamed,
+            &receipt(&renamed, &log.chain),
+            &mut Seen::default()
+        ),
+        Err(RecordError::Signature)
+    );
+    // The unchanged envelope with its receipt still opens.
+    assert_eq!(
+        decrypt(&v1, &receipt(&v1, &log.chain), &mut Seen::default()),
+        Ok(record_fixture())
+    );
 }
 
 /// A writer whose key signs elsewhere (an app whose device key is in its executor's wallet)

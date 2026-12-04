@@ -1698,7 +1698,7 @@ async fn a_restore_reads_and_writes_the_record_with_the_recovery_key() {
     let fresh = phone(&router, 8, None);
     let fresh_vault = MemoryVault::new();
     let events = fresh.events(&did).await.unwrap();
-    let chain = ad4m_identity_core::fold(&events).unwrap();
+    let mut chain = ad4m_identity_core::fold(&events).unwrap();
 
     // The recovery reader sees the record through the restore's master-signed request.
     let reader = Reader::Recovery {
@@ -1706,7 +1706,7 @@ async fn a_restore_reads_and_writes_the_record_with_the_recovery_key() {
         master: &signer,
         clock: &SystemClock,
     };
-    let opened = record::read_as(&fresh, &fresh_vault, &did, &chain, &reader, &OsRandom)
+    let opened = record::read_as(&fresh, &fresh_vault, &did, &mut chain, &reader, &OsRandom)
         .await
         .unwrap()
         .expect("the record is readable before this device joins");
@@ -2522,6 +2522,47 @@ async fn a_log_past_the_byte_budget_is_refused() {
         .message;
     assert!(message.contains("bytes"), "{message}");
     assert_eq!(served.get(), 2);
+}
+
+/// Answers every request with `status` and a body one byte past the per-reply maximum.
+struct OversizedHttp {
+    status: u16,
+}
+
+#[async_trait(?Send)]
+impl HttpClient for OversizedHttp {
+    async fn send(&self, _: HttpRequest) -> Result<HttpResponse, HttpError> {
+        Ok(HttpResponse {
+            status: self.status,
+            headers: Vec::new(),
+            body: vec![b' '; ad4m_ldk::identity::MAX_LOG_PAGE_BYTES + 1],
+        })
+    }
+}
+
+/// A server error or a rate limit stays one whatever its body's size: a flow keeps a push for
+/// retry on 5xx and 429 only, so an oversized error page must not read as a refusal.
+#[tokio::test]
+async fn an_oversized_server_error_keeps_its_status() {
+    let (router, _dir) = store();
+    let did = create(&phone(&router, 1, None), &MemoryVault::new(), 95).await;
+    // The code a call answers over a store whose every reply is oversized.
+    let code = |status: u16| {
+        let e = phone_with(OversizedHttp { status }, 31, None);
+        let did = did.clone();
+        async move {
+            e.rpc()
+                .call("identity.log", json!({ "did": did }))
+                .await
+                .expect_err("an oversized reply is no answer")
+                .code
+        }
+    };
+    assert_eq!(code(500).await, 503);
+    assert_eq!(code(503).await, 503);
+    assert_eq!(code(429).await, 429);
+    // Any other status: the size is the refusal.
+    assert_eq!(code(200).await, 400);
 }
 
 /// Review coasys/ad4m#1673 (Lal P3): a `HttpRequest` derives `Debug`, printing the signed

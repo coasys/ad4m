@@ -569,15 +569,15 @@ pub struct RunInterpretationRequest {
     #[serde(default)]
     #[ts(optional, type = "any")]
     pub existing_scope: Option<crate::perspectives::model_query::types::Scope>,
-    /// Optional parent-scope target for newly minted instances: when set,
-    /// every base URI the pass CREATES is additionally linked as a child of
-    /// `mintScope.id` via the scope's predicate. Upserts of pre-existing
-    /// instances are NOT linked (would multi-parent unrelated graph state).
-    /// Must be the `Raw` variant of `Scope` (id + predicate). Same semantics
-    /// as `AutoProcessorConfig.mintScope`.
+    /// Parent-scope targets for newly minted instances: every base URI the
+    /// pass CREATES is additionally linked from each scope's `id` via that
+    /// scope's predicate, in the same commit as the record. Upserts of
+    /// pre-existing instances are NOT linked (would multi-parent unrelated
+    /// graph state). Every entry must be the `Raw` variant of `Scope` (id +
+    /// predicate). Same semantics as `AutoProcessorConfig.mintScopes`.
     #[serde(default)]
-    #[ts(optional, type = "any")]
-    pub mint_scope: Option<crate::perspectives::model_query::types::Scope>,
+    #[ts(optional, type = "any[]")]
+    pub mint_scopes: Vec<crate::perspectives::model_query::types::Scope>,
     /// Opt into live observability for this one-shot pass, under an id the
     /// **caller** chooses.
     ///

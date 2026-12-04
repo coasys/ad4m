@@ -1091,8 +1091,8 @@ impl KelCache {
         !self.store_keys.is_empty()
     }
 
-    /// `identity.storeKeys` (multikeys): the first names the store a request is for when no
-    /// head names it yet (a pre-join read).
+    /// `identity.storeKeys` (multikeys): the keys a store head counts under. A pre-join read,
+    /// which has no head to name its store, names one of them.
     pub fn store_keys(&self) -> &[String] {
         &self.store_keys
     }
@@ -1175,6 +1175,17 @@ impl KelCache {
             )
             .optional()
             .map_err(storage)?;
+        drop(meta);
+        #[cfg(test)]
+        {
+            let next = tests::ADVANCE_AFTER_HEAD_READ
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(next) = next {
+                self.accept_head(&next)?;
+            }
+        }
         row.map(|head| serde_json::from_str(&head).map_err(storage))
             .transpose()
     }
@@ -1215,6 +1226,18 @@ impl KelCache {
     /// to its person reads the log only up to this seq. Events past it (from a foreign `src`,
     /// or not yet under a store head) are for resolution display only.
     pub async fn trusted(&self, scid: &str) -> Result<Option<(KelChain, u64)>, CacheError> {
+        Ok(self
+            .trusted_head(scid)
+            .await?
+            .map(|(chain, head)| (chain, head.seq)))
+    }
+
+    /// [`KelCache::trusted`] with the accepted head itself, for a caller that signs over it:
+    /// both come from one read, so a head accepted meanwhile cannot split them.
+    pub async fn trusted_head(
+        &self,
+        scid: &str,
+    ) -> Result<Option<(KelChain, SignedHead)>, CacheError> {
         #[cfg(test)]
         if tests::FAIL_TRUSTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
             return Err(CacheError::Storage("the read was made to fail".into()));
@@ -1239,7 +1262,7 @@ impl KelCache {
         if matches {
             self.publish_trusted(scid, chain.state(), head.seq, None);
         }
-        Ok(matches.then_some((chain, head.seq)))
+        Ok(matches.then_some((chain, head)))
     }
 
     fn accept_head(&self, head: &SignedHead) -> Result<(), CacheError> {
@@ -2056,6 +2079,10 @@ pub(crate) mod tests {
     /// Test seam: the next `trusted` fails as a cache whose storage cannot be read.
     pub(crate) static FAIL_TRUSTED: AtomicBool = AtomicBool::new(false);
 
+    /// Test seam: the head accepted right after the next `accepted_head` read, as a refresh
+    /// that runs between two reads would.
+    pub(crate) static ADVANCE_AFTER_HEAD_READ: StdMutex<Option<SignedHead>> = StdMutex::new(None);
+
     /// Takes `events` (a log from seq 0) into `cache` as the configured store would answer
     /// them: with a head signed by [`store_key`] at their last event, so that event is the log's
     /// trusted seq. The events may continue what the cache holds.
@@ -2124,6 +2151,32 @@ pub(crate) mod tests {
         }
     }
 
+    /// Two messages and a deleted one never share an id.
+    #[tokio::test]
+    async fn the_fake_store_gives_each_message_its_own_id() {
+        let world = crate::identity::record::tests::Bound::new(74).await;
+        let position = world.service.bound_position(&world.agent).await.unwrap();
+        let signed = position.request("PUT", "/v1/inbox/a", b"").unwrap();
+        let request: SignedRequest = crate::identity::types::convert(&signed).unwrap();
+        let store = FakeStore::new(vec![]);
+        let address = InboxAddress::Pre { pre: "a".into() };
+        let write = InboxWrite {
+            sealed: "s".into(),
+            bind: None,
+            ttl: None,
+        };
+        let first = store
+            .inbox_put(&address, &write, &request)
+            .await
+            .unwrap()
+            .id;
+        store.inbox_put(&address, &write, &request).await.unwrap();
+        store.inbox.lock().unwrap().retain(|(_, m)| m.id != first);
+        store.inbox_put(&address, &write, &request).await.unwrap();
+        let held = store.inbox.lock().unwrap();
+        assert_ne!(held[0].1.id, held[1].1.id);
+    }
+
     /// A store that serves one log through the backend interface and signs its heads.
     pub(crate) struct FakeStore {
         pub key: TestStoreKey,
@@ -2157,6 +2210,8 @@ pub(crate) mod tests {
         pub claim_down_for: StdMutex<HashSet<String>>,
         /// The inbox messages it holds, with their address.
         pub inbox: StdMutex<Vec<(InboxAddress, InboxMessage)>>,
+        /// The id the next inbox write gets: never one given before.
+        next_inbox_id: AtomicUsize,
         /// The ids of the inbox messages acknowledged, in order.
         pub acks: StdMutex<Vec<String>>,
         /// Each inbox read's and acknowledgement's authentication.
@@ -2200,6 +2255,7 @@ pub(crate) mod tests {
                 claim_down: AtomicBool::new(false),
                 claim_down_for: StdMutex::new(HashSet::new()),
                 inbox: StdMutex::new(vec![]),
+                next_inbox_id: AtomicUsize::new(0),
                 acks: StdMutex::new(vec![]),
                 inbox_auths: StdMutex::new(vec![]),
                 inbox_page_limit: StdMutex::new(None),
@@ -2239,6 +2295,19 @@ pub(crate) mod tests {
                     expires: u64::MAX / 2,
                 },
             ));
+        }
+
+        /// A pre-join read names the store it is for; one that names another is refused, as
+        /// the identity store refuses it.
+        fn check_pre_store(&self, auth: &InboxAuth) -> Result<(), IdentityError> {
+            match auth {
+                InboxAuth::Pre(pre) if pre.store != format!("did:key:{}", self.key.multikey()) => {
+                    Err(IdentityError::Forbidden(
+                        ad4m_ldk::identity::ForbiddenReason::Store,
+                    ))
+                }
+                _ => Ok(()),
+            }
         }
 
         /// The page from seq `from` with a signed head; `None` while it holds no log. Also
@@ -2450,7 +2519,7 @@ pub(crate) mod tests {
             write: &InboxWrite,
             _: &SignedRequest,
         ) -> Result<InboxStored, IdentityError> {
-            let id = format!("m{}", self.inbox.lock().unwrap().len());
+            let id = format!("m{}", self.next_inbox_id.fetch_add(1, Ordering::SeqCst));
             self.deliver(address.clone(), &id, write.sealed.clone());
             Ok(InboxStored {
                 id,
@@ -2467,6 +2536,7 @@ pub(crate) mod tests {
             // Answers after a yield, as a store over the network does: reads at once interleave.
             tokio::task::yield_now().await;
             self.inbox_auths.lock().unwrap().push(auth.clone());
+            self.check_pre_store(auth)?;
             self.inbox_afters.lock().unwrap().push(after);
             let page = self.inbox_page_limit.lock().unwrap().unwrap_or(usize::MAX);
             Ok(self
@@ -2486,6 +2556,7 @@ pub(crate) mod tests {
             auth: &InboxAuth,
         ) -> Result<(), IdentityError> {
             self.inbox_auths.lock().unwrap().push(auth.clone());
+            self.check_pre_store(auth)?;
             let mut inbox = self.inbox.lock().unwrap();
             let before = inbox.len();
             inbox.retain(|(at, m)| !(at == address && m.id == id));

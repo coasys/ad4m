@@ -1,9 +1,11 @@
 //! The private details record and the request box, through the agent language (spec section
-//! 17). The executor never decrypts a record: an app does. An app on this machine whose device
-//! is this executor (the desktop's custody service) has no `enc` key of its own, so the operator
-//! may have the executor unwrap the record key of its entry (`identity.unwrapRecordKey`), in
-//! the wallet, and decrypts the record with it. The device signs its own holder fact for its
-//! record entry (`identity.signHolderFact`, for the custody channel only). A read, a
+//! 17). The executor never decrypts a record: an app does. The log lists as this device's `enc`
+//! key either the wallet's or one an app on this machine holds (the desktop's custody service,
+//! when it claimed with `canKeepMaster`). For an entry sealed to the wallet's key the operator
+//! may have the executor unwrap the record key (`identity.unwrapRecordKey`), and the app
+//! decrypts the record with it; an app unwraps an entry sealed to its own key itself. The device
+//! signs its own holder fact for its record entry (`identity.signHolderFact`, for the custody
+//! channel only). A read, a
 //! record write and a deletion pass the request the caller signed with the identity's master
 //! key (the custody service, a restoring app), or, when the caller gives none, sign one with
 //! this agent's device key at its [`DevicePosition`]. A post is the device key's only: the
@@ -104,21 +106,15 @@ impl IdentityService {
         let Some(scid) = db(|db| db.agent_identity(&agent_did))? else {
             return Ok(None);
         };
-        let Some((chain, trusted)) = self.cache.trusted(&scid).await.map_err(cache_error)? else {
+        let Some((chain, head)) = self.cache.trusted_head(&scid).await.map_err(cache_error)? else {
             return Ok(None);
         };
-        let state = chain.state();
+        let (state, trusted) = (chain.state(), head.seq);
         let Some(key_id) = super::resolver::device_key_id(state, &key).filter(|id| {
             state.bot_scope_at(id, trusted).is_none() && state.key_valid_at_time(id, trusted, now())
         }) else {
             return Ok(None);
         };
-        let head = self
-            .cache
-            .accepted_head(&scid)
-            .map_err(cache_error)?
-            .filter(|head| head.seq == trusted)
-            .ok_or_else(|| WsRpcError::internal("the accepted head moved while signing"))?;
         Ok(Some(DevicePosition {
             agent: agent.clone(),
             did: did_of(&scid),
@@ -889,5 +885,32 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert_eq!(refused.code, 409, "{}", refused.message);
+    }
+
+    /// A refresh that accepts a newer head while a position is read does not fail the read:
+    /// the position is the one of the snapshot it started from.
+    #[tokio::test]
+    async fn a_head_accepted_while_a_position_is_read_does_not_fail_it() {
+        let world = Bound::new(73).await;
+        let chain = world.log.chain();
+        let head = chain.head();
+        let newer = world
+            .store
+            .key
+            .sign_head(chain.id(), head.seq + 1, &head.hash, 2);
+        *crate::identity::cache::tests::ADVANCE_AFTER_HEAD_READ
+            .lock()
+            .unwrap() = Some(newer);
+
+        let position = world.service.bound_position(&world.agent).await.unwrap();
+
+        assert!(
+            crate::identity::cache::tests::ADVANCE_AFTER_HEAD_READ
+                .lock()
+                .unwrap()
+                .is_none(),
+            "the head read took the newer head"
+        );
+        assert_eq!(position.head.seq, head.seq);
     }
 }

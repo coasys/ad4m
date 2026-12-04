@@ -189,11 +189,16 @@ pub enum ClientError {
     #[error("the record lists no device {0}, so its master key cannot be marked")]
     NotListed(ad4m_identity_core::KeyId),
     /// Not written: the record already lists device `key_id`, and the write was to insert its
-    /// entry only while it was missing (a retry whose device got its entry in between).
+    /// entry only while it was missing (before a master-key push to a device that has one).
     #[error("the record already lists device {0}")]
     Listed(ad4m_identity_core::KeyId),
+    /// Not published: since this flow read the log, another flow of this vault signed an event
+    /// at `seq` or past it. The flow runs again on the newer log.
+    #[error("another flow signed the event at seq {seq} first: run this one again")]
+    SignedMeanwhile { seq: u64 },
     /// The store served the record's version `served`, under the highest version `seen` this
-    /// client already opened for the identity: a replayed older version, refused.
+    /// client accepted for the identity (a read that opened it, or a write the store's receipt
+    /// proved): a replayed older version, refused.
     #[error("the store served version {served} of the record, under version {seen} read before")]
     ServedRecordVersion { served: u64, seen: u64 },
     /// Not written: the stored record's recovery key waits for the current master to re-attest

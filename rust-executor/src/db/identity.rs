@@ -214,6 +214,12 @@ pub(crate) fn set_operator_record_if_empty_in(
         .ok_or_else(|| anyhow::anyhow!("operator_record is empty right after the insert"))
 }
 
+/// Test seam: the next [`Ad4mDb::cancel_join`] fails, so a caller that cancels several claims
+/// sees one write the table did not take.
+#[cfg(test)]
+pub(crate) static FAIL_NEXT_JOIN_CANCEL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// The SCID the local agent `agent_did` speaks for in `conn`, if any.
 fn agent_identity_in(conn: &Connection, agent_did: &str) -> Ad4mDbResult<Option<String>> {
     Ok(conn
@@ -520,6 +526,10 @@ impl Ad4mDb {
     /// is refused ([`Ad4mDb::set_agent_identity_of_join`]). Cancelling twice is `Cancelled`, also
     /// after the agent joined the claim's identity through another claim.
     pub fn cancel_join(&self, offer_id: &str, agent_did: &str) -> Ad4mDbResult<JoinCancel> {
+        #[cfg(test)]
+        if FAIL_NEXT_JOIN_CANCEL.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(rusqlite::Error::InvalidQuery.into());
+        }
         let tx = self.conn.unchecked_transaction()?;
         let scid: Option<String> = tx
             .query_row(
@@ -545,6 +555,18 @@ impl Ad4mDb {
         )?;
         tx.commit()?;
         Ok(JoinCancel::Cancelled)
+    }
+
+    /// The offer and SCID of every claim accepted here (`identity.acceptJoin`), oldest first.
+    pub fn accepted_joins(&self) -> Ad4mDbResult<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT offer_id, scid FROM identity_joins WHERE accept = ?1
+             ORDER BY claimed_at, offer_id",
+        )?;
+        let rows = stmt.query_map(params![JoinAccept::Accepted.as_str()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<(String, String)>>>()?)
     }
 
     /// The claim this executor made on `offer_id`, if any.

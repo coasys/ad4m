@@ -252,6 +252,69 @@ describe('PerspectiveProxy.interpretationOverlays coalescing', () => {
     expect(await after).toEqual([]);
     expect(await joiner).toEqual([]);
   });
+
+  describe('scope', () => {
+    const parentA = { id: 'soa://parent-a', predicate: 'ad4m://has_child' };
+    const parentB = { id: 'soa://parent-b', predicate: 'ad4m://has_child' };
+
+    function deferredClient() {
+      const resolvers: Array<(v: any) => void> = [];
+      const client: any = {
+        interpretationOverlays: jest.fn(() => new Promise(r => { resolvers.push(r); })),
+      };
+      return { client, resolvers };
+    }
+
+    it('passes the scope to the client, and none when omitted', async () => {
+      const client: any = { interpretationOverlays: jest.fn(async () => overlayA) };
+      const proxy = createProxy(client);
+      await proxy.interpretationOverlays(parentA);
+      await proxy.interpretationOverlays();
+      expect(client.interpretationOverlays).toHaveBeenNthCalledWith(1, 'test-uuid', parentA);
+      expect(client.interpretationOverlays).toHaveBeenNthCalledWith(2, 'test-uuid', undefined);
+    });
+
+    it('sends one request per scope: different scopes, and a scoped and an unscoped call, do not share', async () => {
+      const { client, resolvers } = deferredClient();
+      const proxy = createProxy(client);
+      const a = proxy.interpretationOverlays(parentA);
+      const b = proxy.interpretationOverlays(parentB);
+      const all = proxy.interpretationOverlays();
+      expect(resolvers.length).toBe(3);
+      resolvers[0](overlayA);
+      resolvers[1](overlayB);
+      resolvers[2]([...overlayA, ...overlayB]);
+      expect(await a).toEqual(overlayA);
+      expect(await b).toEqual(overlayB);
+      expect(await all).toHaveLength(2);
+    });
+
+    it('shares one request between concurrent calls with the same scope', async () => {
+      const { client, resolvers } = deferredClient();
+      const proxy = createProxy(client);
+      const first = proxy.interpretationOverlays(parentA);
+      const second = proxy.interpretationOverlays({ ...parentA });
+      expect(resolvers.length).toBe(1);
+      resolvers[0](overlayA);
+      expect(await first).toEqual(overlayA);
+      expect(await second).toEqual(overlayA);
+      expect(client.interpretationOverlays).toHaveBeenCalledTimes(1);
+    });
+
+    it('a read after acceptInterpretation does not join an older scoped request', async () => {
+      const { client, resolvers } = deferredClient();
+      client.acceptInterpretation = jest.fn(async () => true);
+      const proxy = createProxy(client);
+      const before = proxy.interpretationOverlays(parentA);
+      await proxy.acceptInterpretation('a');
+      const after = proxy.interpretationOverlays(parentA);
+      expect(resolvers.length).toBe(2);
+      resolvers[0](overlayA);
+      resolvers[1]([]);
+      expect(await before).toEqual(overlayA);
+      expect(await after).toEqual([]);
+    });
+  });
 });
 
 // ── fix #1008: PerspectiveProxy.remove accepts bare Link ────────────────────

@@ -102,6 +102,8 @@ mod stored_judgements;
 mod import;
 // Remote telepresence broadcasts, off the link-language queue's critical path.
 mod language_broadcasts;
+// Committing one queued pending-diff row, a batch at a time.
+mod commit_pending_row;
 
 #[cfg(test)]
 #[path = "perspective_instance_subscription_tests.rs"]
@@ -138,7 +140,10 @@ mod import_tests;
 #[path = "perspective_instance_telepresence_tests.rs"]
 mod telepresence_tests;
 
-static MAX_COMMIT_BYTES: usize = 3_000_000; //3MiB
+/// The most one commit from the pending-diff queue carries, serialized: about 3 s of upload
+/// at 0.36 MB/s, so a failed commit loses little and the language's queue frees soon. A
+/// single link above it goes alone. An immediate commit (empty queue) is not split.
+static MAX_COMMIT_BYTES: usize = 1_000_000;
 static MAX_PENDING_DIFFS_COUNT: usize = 150;
 static MAX_PENDING_SECONDS: u64 = 3;
 static IMMEDIATE_COMMITS_COUNT: usize = 20;
@@ -1558,6 +1563,54 @@ impl PerspectiveInstance {
                 // rest. It holds this lock across its read and commit, and never
                 // waits on this loop.
                 let _sharing = self.share_links_mutex.lock().await;
+                // A row the size cap selects alone (one above the cap, or one that
+                // does not fit with the next) is isolated like a batch below: if the
+                // language fails it twice (the first failure can be transient) and
+                // then takes the next row, it is parked before the next row's
+                // checkpoint, so a failed park leaves the next row queued, to go again
+                // after it; if it takes neither, it is down. A failed database write
+                // is not a refusal: it returns.
+                if let [id] = pending_ids[..] {
+                    match Self::send_pending_row(&mut link_language, id, &pending_diffs).await {
+                        Ok(rest) => Self::checkpoint_pending_row(&uuid, id, rest)?,
+                        Err(failure) => {
+                            let (_, ids) = crate::db_backend::db_backend()
+                                .get_pending_diffs(&uuid, Some(2))?;
+                            let Some(&next) = ids.iter().find(|&&other| other != id) else {
+                                return Err(failure);
+                            };
+                            match Self::send_pending_row(&mut link_language, id, &pending_diffs)
+                                .await
+                            {
+                                Ok(rest) => Self::checkpoint_pending_row(&uuid, id, rest)?,
+                                Err(refusal) => {
+                                    let next_diff = crate::db_backend::db_backend()
+                                        .get_pending_diffs_among(&uuid, &[next])?;
+                                    let Ok(next_rest) = Self::send_pending_row(
+                                        &mut link_language,
+                                        next,
+                                        &next_diff,
+                                    )
+                                    .await
+                                    else {
+                                        return Err(refusal);
+                                    };
+                                    log::error!(
+                                        "💾 perspective {}: the link language failed pending diff {} twice and accepted the one after it; parked it (kept, no longer sent), its links stay local only: {:#}",
+                                        uuid,
+                                        id,
+                                        refusal
+                                    );
+                                    crate::db_backend::db_backend()
+                                        .park_pending_diffs(&uuid, vec![id])?;
+                                    Self::checkpoint_pending_row(&uuid, next, next_rest)?;
+                                }
+                            }
+                        }
+                    }
+                    self.set_immediate_commits(IMMEDIATE_COMMITS_COUNT).await;
+                    return Ok(());
+                }
                 log::debug!("💾 committing {} pending diffs...", pending_ids.len());
                 let committed_ids = match link_language.commit(pending_diffs.clone()).await {
                     // Spec §5.2 splits perspective-commit (write) from
@@ -1579,7 +1632,7 @@ impl PerspectiveInstance {
                     // either, since that would reorder it behind newer diffs.
                     // If it takes neither, it is down: keep the batch and back
                     // off.
-                    Err(e) if pending_ids.len() > 1 => {
+                    Err(e) => {
                         let (oldest, oldest_ids) =
                             crate::db_backend::db_backend().get_pending_diffs(&uuid, Some(1))?;
                         match link_language.commit(oldest.clone()).await {
@@ -1613,11 +1666,6 @@ impl PerspectiveInstance {
                                 rest_ids
                             }
                         }
-                    }
-                    // The batch this commit sent: the size cap can make it smaller
-                    // than the queue.
-                    Err(e) => {
-                        return Err(e.context(format!("a batch of {} diffs", pending_ids.len())))
                     }
                 };
                 crate::db_backend::db_backend().clear_pending_diffs(&uuid, committed_ids)?;

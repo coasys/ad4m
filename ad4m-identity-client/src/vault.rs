@@ -389,24 +389,27 @@ pub trait Vault: Send + Sync {
     /// the mark's hash at the mark's seq (`crate::request`).
     fn head_used(&self, scid: &str) -> Result<Option<Head>, VaultError>;
     /// Notes `head`, an event of `scid`'s key log (its seq and hash), as served or published for
-    /// a use of the master key. The mark only rises: a head at or below its seq leaves it.
-    fn mark_head_used(&self, scid: &str, head: &Head) -> Result<(), VaultError>;
+    /// a use of the master key. A compare-and-set in one step: it changes nothing and answers
+    /// `false` when the mark holds another hash at `head.seq` (another flow of this vault used
+    /// the master key on another branch since this flow's check), and the flow then stops. Else
+    /// it answers `true`. The mark only rises: a head below its seq leaves it.
+    fn mark_head_used(&self, scid: &str, head: &Head) -> Result<bool, VaultError>;
     /// Keeps `event`, which a master key signed (the vault's, or the one the words derive: a
-    /// `rotate`, or a `revoke` after the unlock), before it is published. The vault holds one
-    /// slot per identity, and this call overwrites it. A flow signs only after its log check has
-    /// dealt with the kept event (published it, forgotten it, or chosen to replace it), so one
-    /// flow never overwrites an event that still needs a publish. Two flows that share a vault
-    /// and sign at the same time can overwrite each other's event; both sign at the same seq, so
-    /// the log takes at most one of them, and the mark only rises. A publish can land while its
-    /// answer is an error or lost, so until a served log holds the event at its seq the master
-    /// key is not used on that log, and a log that ends under that seq gets it published again,
-    /// unless it is marked refused (a kept `rotate` also only while [`crate::request`] lets it go
-    /// out)
-    /// (`crate::request`). It holds public data
+    /// `rotate`, or a `revoke` after the unlock), before it is published; the vault holds one
+    /// slot per identity. A compare-and-set in one step: it keeps nothing and answers `false`
+    /// when another flow signed first, so that of two flows of one vault that signed on the same
+    /// log only one publishes. Another flow signed first when the mark ([`Vault::head_used`])
+    /// is at `event.seq` or past it with another event, or when the slot holds another event at
+    /// `event.seq` or past it that is not at `replaces` (the kept event this flow's log check
+    /// chose to replace). The event already kept or marked is taken again. A publish can land
+    /// while its answer is an error or lost, so until a served log holds the event at its seq
+    /// the master key is not used on that log, and a log that ends under that seq gets it
+    /// published again, unless it is marked refused (a kept `rotate` also only while
+    /// [`crate::request`] lets it go out). It holds public data
     /// only, no secret. An error here, or from the mark's calls, stops every flow that hands out
     /// trust; a `revoke` or `unlink` goes on without it. The event kept is not marked refused
     /// ([`Vault::mark_publish_refused`]), also when it is the one the slot held.
-    fn keep_publish(&self, event: &Event) -> Result<(), VaultError>;
+    fn keep_publish(&self, event: &Event, replaces: Option<&Head>) -> Result<bool, VaultError>;
     /// The event of `scid` kept and not yet seen in a served log.
     fn pending_publish(&self, scid: &str) -> Result<Option<Event>, VaultError>;
     /// A served log holds the event of `scid` at `done` (its seq and event hash), or that event
@@ -1029,18 +1032,35 @@ mod memory {
             Ok(self.head_used.lock().map_err(poisoned)?.get(scid).cloned())
         }
 
-        fn mark_head_used(&self, scid: &str, head: &Head) -> Result<(), VaultError> {
+        fn mark_head_used(&self, scid: &str, head: &Head) -> Result<bool, VaultError> {
             let mut marks = self.head_used.lock().map_err(poisoned)?;
-            if marks.get(scid).is_none_or(|mark| mark.seq < head.seq) {
-                marks.insert(scid.to_string(), head.clone());
+            match marks.get(scid) {
+                Some(mark) if mark.seq == head.seq => return Ok(mark.hash == head.hash),
+                Some(mark) if mark.seq > head.seq => {}
+                _ => {
+                    marks.insert(scid.to_string(), head.clone());
+                }
             }
-            Ok(())
+            Ok(true)
         }
 
-        fn keep_publish(&self, event: &Event) -> Result<(), VaultError> {
+        fn keep_publish(&self, event: &Event, replaces: Option<&Head>) -> Result<bool, VaultError> {
+            // Both locks for the whole check and write: the one step the trait asks for.
             let mut publishes = self.publishes.lock().map_err(poisoned)?;
+            let marks = self.head_used.lock().map_err(poisoned)?;
+            let marked = marks
+                .get(&event.scid)
+                .is_some_and(|mark| mark.seq >= event.seq && !is_at(event, mark));
+            let kept = publishes.get(&event.scid).is_some_and(|(kept, _)| {
+                kept.seq >= event.seq
+                    && kept != event
+                    && !replaces.is_some_and(|place| is_at(kept, place))
+            });
+            if marked || kept {
+                return Ok(false);
+            }
             publishes.insert(event.scid.clone(), (event.clone(), false));
-            Ok(())
+            Ok(true)
         }
 
         fn pending_publish(&self, scid: &str) -> Result<Option<Event>, VaultError> {
@@ -1257,6 +1277,24 @@ mod memory {
             ));
         }
 
+        /// The head mark takes a higher head, keeps its head against a lower one, and answers
+        /// `false`, unchanged, to another hash at its seq.
+        #[test]
+        fn the_head_mark_refuses_another_head_at_its_seq() {
+            let vault = MemoryVault::new();
+            let head = |seq, of: &str| Head {
+                seq,
+                hash: ad4m_hash_chain::hash_bytes(of.as_bytes()),
+            };
+            assert!(vault.mark_head_used("Qm", &head(2, "a")).unwrap());
+            assert!(vault.mark_head_used("Qm", &head(2, "a")).unwrap());
+            assert!(!vault.mark_head_used("Qm", &head(2, "b")).unwrap());
+            assert!(vault.mark_head_used("Qm", &head(1, "b")).unwrap());
+            assert_eq!(vault.head_used("Qm").unwrap(), Some(head(2, "a")));
+            assert!(vault.mark_head_used("Qm", &head(3, "b")).unwrap());
+            assert_eq!(vault.head_used("Qm").unwrap(), Some(head(3, "b")));
+        }
+
         /// Each identity's marks only rise, one by one, whatever order they are noted in;
         /// `record_seen_reset` clears them.
         #[test]
@@ -1272,7 +1310,7 @@ mod memory {
             vault.mark_record_seen("Qm", &marks(3, 1, 2)).unwrap();
             vault.mark_record_seen("Qm", &marks(2, 4, 1)).unwrap();
             assert_eq!(vault.record_seen("Qm").unwrap(), marks(3, 4, 2));
-            // A write notes no seq and may carry no attestation: neither mark falls.
+            // A version-only update notes no seq and no attestation: neither mark falls.
             vault
                 .mark_record_seen(
                     "Qm",
