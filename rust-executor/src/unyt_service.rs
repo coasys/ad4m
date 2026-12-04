@@ -527,6 +527,9 @@ pub async fn reinstall() -> Result<(), AnyError> {
         )
     };
 
+    // The old material belongs to the old DNA hash and maybe another auth server.
+    forget_bootstrap_auth();
+
     do_install(&data_path, &hc).await?;
 
     // After reinstall: set up bootstrap auth (same as fresh install)
@@ -761,16 +764,15 @@ pub fn set_joining_response(response: &JsonValue) -> Result<JoiningConfig, AnyEr
 /// The resulting string is suitable for `base64_auth_material` in the
 /// conductor config's space override.
 pub async fn get_or_create_auth_material() -> Result<String, AnyError> {
-    if let Some(existing) = crate::db_backend::db_backend()
-        .get_setting("unyt_auth_material")
-        .unwrap_or(None)
-    {
+    let dna_hash = non_empty_setting("unyt_dna_hash")
+        .ok_or_else(|| deno_core::anyhow::anyhow!("the Unyt DNA hash is not known yet"))?;
+    if let Some(existing) = bound_auth_material(&dna_hash) {
         return Ok(existing);
     }
 
-    let auth_material = create_auth_material(&joining_config().auth_server_url).await?;
-
-    crate::db_backend::db_backend().set_setting("unyt_auth_material", &auth_material)?;
+    let auth_server_url = joining_config().auth_server_url;
+    let auth_material = create_auth_material(&auth_server_url).await?;
+    store_bound_auth_material(&dna_hash, &auth_server_url, &auth_material)?;
     info!("Stored unyt bootstrap auth material");
 
     Ok(auth_material)
@@ -850,14 +852,51 @@ async fn create_auth_material(auth_server_url: &str) -> Result<String, AnyError>
 
 const AUTH_BINDING_KEY: &str = "unyt_auth_material_for";
 
-/// Auth material stored for the space of `dna_hash`.
-pub fn bound_auth_material(_dna_hash: &str) -> Option<String> {
+/// A settings value, with an empty string read as absent (there is no delete).
+fn non_empty_setting(key: &str) -> Option<String> {
     crate::db_backend::db_backend()
-        .get_setting("unyt_auth_material")
+        .get_setting(key)
         .unwrap_or(None)
+        .filter(|v| !v.is_empty())
 }
 
-fn forget_bootstrap_auth() {}
+/// What a piece of auth material was made for: the space (DNA hash) and the hc-auth
+/// server that issued the challenge.
+fn auth_binding(dna_hash: &str, auth_server_url: &str) -> String {
+    format!("{dna_hash} {}", auth_server_url.trim_end_matches('/'))
+}
+
+/// Auth material stored for the space of `dna_hash` and the current auth server.
+/// Material without a binding (stored before it existed), for another DNA hash or from
+/// another auth server counts as absent.
+pub fn bound_auth_material(dna_hash: &str) -> Option<String> {
+    let expected = auth_binding(dna_hash, &joining_config().auth_server_url);
+    if non_empty_setting(AUTH_BINDING_KEY)? != expected {
+        return None;
+    }
+    non_empty_setting("unyt_auth_material")
+}
+
+fn store_bound_auth_material(
+    dna_hash: &str,
+    auth_server_url: &str,
+    material: &str,
+) -> Result<(), AnyError> {
+    let db = crate::db_backend::db_backend();
+    db.set_setting("unyt_auth_material", material)?;
+    db.set_setting(AUTH_BINDING_KEY, &auth_binding(dna_hash, auth_server_url))?;
+    Ok(())
+}
+
+/// Drops the stored auth material, so the next setup asks the current auth server.
+fn forget_bootstrap_auth() {
+    let db = crate::db_backend::db_backend();
+    for key in ["unyt_auth_material", AUTH_BINDING_KEY] {
+        if let Err(e) = db.set_setting(key, "") {
+            warn!("Failed to clear {}: {}", key, e);
+        }
+    }
+}
 
 /// What [`setup_bootstrap_auth_with`] needs from the outside world. Lets a test run the
 /// decision logic without an auth server or a conductor.
@@ -918,54 +957,73 @@ async fn setup_bootstrap_auth() {
 }
 
 async fn setup_bootstrap_auth_with(effects: &dyn BootstrapAuthEffects) {
-    let db = crate::db_backend::db_backend();
-    // Skip if auth material is already stored (previous run already set it up)
-    let has_auth = db.get_setting("unyt_auth_material").unwrap_or(None).is_some();
-    let has_dna_hash = db.get_setting("unyt_dna_hash").unwrap_or(None).is_some();
-
-    if has_auth && has_dna_hash {
-        info!("Bootstrap auth material and DNA hash already exist, skipping setup");
-        return;
-    }
-
-    info!("Setting up hc-auth bootstrap credentials for unyt DNA...");
-    let auth_server_url = joining_config().auth_server_url;
-
-    if !has_auth {
-        let mut auth_ok = false;
-        for attempt in 1..=3 {
-            match effects.create_auth_material(&auth_server_url).await {
-                Ok(auth_material) => {
-                    if let Err(e) = db.set_setting("unyt_auth_material", &auth_material) {
-                        error!("Failed to store auth material: {}", e);
-                        return;
-                    }
-                    info!("Stored unyt bootstrap auth material");
-                    auth_ok = true;
-                    break;
-                }
-                Err(e) => {
-                    warn!("Failed to create hc-auth material (attempt {}/3): {}", attempt, e);
-                    if attempt < 3 {
-                        effects.retry_pause().await;
-                    }
+    // The DNA hash of the cell installed now (do_install captured it; capture again if not).
+    let dna_hash = match non_empty_setting("unyt_dna_hash") {
+        Some(h) => h,
+        None => {
+            effects.capture_dna_hash().await;
+            match non_empty_setting("unyt_dna_hash") {
+                Some(h) => h,
+                None => {
+                    error!(
+                        "Failed to capture DNA hash after install — cannot set up space override"
+                    );
+                    return;
                 }
             }
         }
-        if !auth_ok {
-            error!("Failed to create hc-auth material after 3 attempts. The unyt DNA will not have network access until this is resolved.");
-            return;
-        }
+    };
+
+    // Material made for this DNA hash and this auth server: the conductor already
+    // started with this override, nothing to do.
+    if bound_auth_material(&dna_hash).is_some() {
+        info!(
+            "Bootstrap auth material for DNA {} already exists, skipping setup",
+            dna_hash
+        );
+        return;
     }
 
-    if !has_dna_hash {
-        effects.capture_dna_hash().await;
-        if db.get_setting("unyt_dna_hash").unwrap_or(None).is_none() {
-            error!("Failed to capture DNA hash after install — cannot set up space override");
-            return;
+    info!(
+        "Setting up hc-auth bootstrap credentials for unyt DNA {}...",
+        dna_hash
+    );
+    let auth_server_url = joining_config().auth_server_url;
+    let mut auth_ok = false;
+    for attempt in 1..=3 {
+        match effects.create_auth_material(&auth_server_url).await {
+            Ok(auth_material) => {
+                if let Err(e) =
+                    store_bound_auth_material(&dna_hash, &auth_server_url, &auth_material)
+                {
+                    error!("Failed to store auth material: {}", e);
+                    return;
+                }
+                info!(
+                    "Stored unyt bootstrap auth material for {}",
+                    auth_server_url
+                );
+                auth_ok = true;
+                break;
+            }
+            Err(e) => {
+                warn!(
+                    "Failed to create hc-auth material (attempt {}/3): {}",
+                    attempt, e
+                );
+                if attempt < 3 {
+                    effects.retry_pause().await;
+                }
+            }
         }
     }
+    if !auth_ok {
+        error!("Failed to create hc-auth material after 3 attempts. The unyt DNA will not have network access until this is resolved.");
+        return;
+    }
 
+    // New material (and, after a reinstall, a new DNA hash): the running conductor's
+    // space override is stale, restart it.
     effects.restart_conductor().await;
 }
 
@@ -2078,7 +2136,8 @@ mod tests {
         }
         let db = crate::db_backend::db_backend();
         // Old node: material from the old test-net auth server, old DNA hash.
-        db.set_setting("unyt_auth_material", "old-testnet-material").unwrap();
+        db.set_setting("unyt_auth_material", "old-testnet-material")
+            .unwrap();
         db.set_setting("unyt_dna_hash", "uhC0kOLDTESTNET").unwrap();
         // The replace-join path, as reinstall() runs it.
         forget_bootstrap_auth();
@@ -2106,7 +2165,8 @@ mod tests {
             Ad4mDb::init_global_instance(":memory:").unwrap();
         }
         let db = crate::db_backend::db_backend();
-        db.set_setting("unyt_auth_material", "old-testnet-material").unwrap();
+        db.set_setting("unyt_auth_material", "old-testnet-material")
+            .unwrap();
         db.set_setting(AUTH_BINDING_KEY, "").unwrap();
         db.set_setting("unyt_dna_hash", "uhC0kMAINNET").unwrap();
         assert_eq!(bound_auth_material("uhC0kMAINNET"), None);

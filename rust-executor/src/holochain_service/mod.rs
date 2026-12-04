@@ -300,15 +300,14 @@ impl HolochainService {
         let dna_hash_opt = crate::db_backend::db_backend()
             .get_setting("unyt_dna_hash")
             .ok()
-            .flatten();
+            .flatten()
+            .filter(|h| !h.is_empty());
         if let Some(dna_hash) = dna_hash_opt {
             // Grab the auth material stashed by setup_bootstrap_auth().
             // Without this the authenticated Unyt bootstrap will refuse the
             // connection. CodeRabbit review PR #907 finding #5.
-            let auth_material = crate::db_backend::db_backend()
-                .get_setting("unyt_auth_material")
-                .ok()
-                .flatten();
+            // Only material made for this DNA hash and the current auth server.
+            let auth_material = crate::unyt_service::bound_auth_material(&dna_hash);
             if auth_material.is_none() {
                 info!(
                     "Applying unyt space override for DNA {} (no auth material \
