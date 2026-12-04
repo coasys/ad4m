@@ -32,17 +32,20 @@ export interface ServerOptions {
    */
   autoAdmit?: boolean;
   /**
-   * Override the sliding-window rate limiter thresholds. Defaults match the
-   * project brief exactly (100/min per-IP auth, 300/min per-JWT room
-   * endpoints, 60/min per-JWT commits, 2000/min per-JWT `/missing` calls:
-   * a member's fallback sync of a large room asks about 500 links a call);
-   * tests use small windows here to
-   * exercise 429 behavior in milliseconds instead of real minutes.
+   * Override the sliding-window rate limiter thresholds. Defaults: 100/min
+   * per-IP auth, 300/min per-JWT room endpoints (commits included), 32 MiB/min
+   * of commit bodies per JWT, 2000/min per-JWT `/missing` calls (a member's
+   * fallback sync of a large room asks about 500 links a call). The commit
+   * budget counts bytes, not commits: a publish of 100 000 links sends about
+   * 19 MB of commit bodies and passes without a wait, while one member cannot
+   * write more than 32 MiB a minute into a room. Tests use small windows here
+   * to exercise 429 behavior in milliseconds instead of real minutes.
    */
   rateLimits?: {
     authIp?: { limit: number; windowMs: number };
     roomJwt?: { limit: number; windowMs: number };
-    commitJwt?: { limit: number; windowMs: number };
+    /** `limit` is in bytes of commit bodies. */
+    commitBytes?: { limit: number; windowMs: number };
     missingJwt?: { limit: number; windowMs: number };
   };
   /** Maximum HTTP request body size. Default "10mb". */
@@ -119,9 +122,9 @@ export async function buildServer(opts: ServerOptions): Promise<BuiltServer> {
       opts.rateLimits?.roomJwt?.limit ?? 300,
       opts.rateLimits?.roomJwt?.windowMs ?? 60_000
     ),
-    commitJwt: new SlidingWindowLimiter(
-      opts.rateLimits?.commitJwt?.limit ?? 60,
-      opts.rateLimits?.commitJwt?.windowMs ?? 60_000
+    commitBytes: new SlidingWindowLimiter(
+      opts.rateLimits?.commitBytes?.limit ?? 32 * 1024 * 1024,
+      opts.rateLimits?.commitBytes?.windowMs ?? 60_000
     ),
     missingJwt: new SlidingWindowLimiter(
       opts.rateLimits?.missingJwt?.limit ?? 2000,
@@ -158,7 +161,7 @@ export async function buildServer(opts: ServerOptions): Promise<BuiltServer> {
     telepresence.close();
     rateLimits.authIp.close();
     rateLimits.roomJwt.close();
-    rateLimits.commitJwt.close();
+    rateLimits.commitBytes.close();
     rateLimits.missingJwt.close();
     ws.closeAll();
     db.close();

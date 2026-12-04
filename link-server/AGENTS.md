@@ -24,7 +24,7 @@ types.ts        shared types + pure hash/canonicalization helpers, no deps
 db.ts           better-sqlite3 wrapper, schema, all queries incl. commit (the OR-Set merge transaction)
 auth.ts         did:key <-> raw ed25519 pubkey (base58btc hand-rolled, no bs58 dep), sign/verify, challenge store, JWT session manager
 encryption.ts   the SealedBox type (the AD4M executor's sealed box); tests/sealed-box.ts seals and opens it as clients do
-rate-limit.ts   sliding-window limiter, fully standalone
+rate-limit.ts   sliding-window limiter of requests or bytes per key, fully standalone
 telepresence.ts online/offline + grace-period timers; DOES NOT import ws.ts (returns state, caller broadcasts) to avoid a cycle
 ws.ts           WebSocket connection registry + telepresence message routing; imports auth.ts + telepresence.ts
 routes.ts       all HTTP handlers; imports everything above

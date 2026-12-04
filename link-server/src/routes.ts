@@ -17,7 +17,8 @@ export interface RouteContext {
   rateLimits: {
     authIp: SlidingWindowLimiter;
     roomJwt: SlidingWindowLimiter;
-    commitJwt: SlidingWindowLimiter;
+    /** Commit body bytes per JWT and window. */
+    commitBytes: SlidingWindowLimiter;
     missingJwt: SlidingWindowLimiter;
   };
 }
@@ -93,9 +94,13 @@ export function removeMember(ctx: Pick<RouteContext, "db" | "auth" | "ws">, room
   return removed;
 }
 
-function rateLimitHook(limiter: SlidingWindowLimiter, keyOf: (request: FastifyRequest) => string) {
+function rateLimitHook(
+  limiter: SlidingWindowLimiter,
+  keyOf: (request: FastifyRequest) => string,
+  costOf: (request: FastifyRequest) => number = () => 1
+) {
   return async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
-    const check = limiter.check(keyOf(request));
+    const check = limiter.check(keyOf(request), costOf(request));
     if (!check.allowed) {
       reply
         .header("Retry-After", String(check.retryAfterSec))
@@ -109,8 +114,17 @@ function ipRateLimit(limiter: SlidingWindowLimiter) {
   return rateLimitHook(limiter, (request) => request.ip);
 }
 
-function jwtRateLimit(limiter: SlidingWindowLimiter) {
-  return rateLimitHook(limiter, (request) => request.authClaims?.token ?? request.ip);
+function jwtRateLimit(limiter: SlidingWindowLimiter, costOf?: (request: FastifyRequest) => number) {
+  return rateLimitHook(limiter, (request) => request.authClaims?.token ?? request.ip, costOf);
+}
+
+/**
+ * The bytes of a request's body. Fastify has checked that the body it read
+ * matches Content-Length; a chunked body has none and counts as its JSON.
+ */
+function bodyBytes(request: FastifyRequest): number {
+  const length = Number(request.headers["content-length"]);
+  return Number.isFinite(length) ? length : Buffer.byteLength(JSON.stringify(request.body ?? null));
 }
 
 /**
@@ -281,7 +295,7 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
       preHandler: [
         requireAuth(ctx),
         jwtRateLimit(ctx.rateLimits.roomJwt),
-        jwtRateLimit(ctx.rateLimits.commitJwt),
+        jwtRateLimit(ctx.rateLimits.commitBytes, bodyBytes),
       ],
     },
     async (request, reply) => {

@@ -324,7 +324,7 @@ Client -> server: `auth { token }` (first message only), `telepresence-signal { 
 
 ### Rate limits
 
-100 req/min per IP on `/auth`, 300 req/min per JWT on room endpoints, 60 req/min per JWT on `/commit` specifically (stacked on top of the general room limit). Sliding window, in-memory. `429` responses carry `Retry-After` in seconds.
+100 req/min per IP on `/auth`, 300 req/min per JWT on room endpoints (`/commit` included), 2000 req/min per JWT on `/missing`, and 32 MiB of request bodies per minute per JWT on `/commit`. The commit budget counts bytes, not commits: a publish of 100 000 links sends about 19 MB of commit bodies and does not wait, while one member cannot write more than 32 MiB a minute into a room. A single commit up to the 10 MiB body limit always fits an empty window. After a refused commit, the JWT's later commits are refused too until the refused one fits, so a smaller commit never passes ahead of a larger one. Sliding window, in-memory. `429` responses carry `Retry-After` in seconds and `retryAfterSec` in the body.
 
 ## Development
 
