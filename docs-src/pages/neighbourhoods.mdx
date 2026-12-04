@@ -306,8 +306,19 @@ A session's STUN and TURN servers are the executor's
 ([`sfu_ice_servers`](/developer-guides/executor-config)). An app passes the
 call config it read, `createSession(room, { neighbourhoodUrl, sfuConfig:
 await proxy.sfuConfig(neighbourhoodUrl) })` (with `topology: "auto"`, the config's
-`mode` then decides between mesh and SFU). Without one, the call uses public
-STUN.
+`mode` then decides between mesh and SFU). A call through the SFU also reads the
+servers itself, before each connection it builds (a join or a rebuild); the
+config's list serves only while no such read has answered. An ICE restart keeps
+the connection's servers. A mesh call keeps the
+config's list, and uses public STUN without one.
+
+A TURN relay in that list is how a caller whose UDP is blocked gets into a call
+(`turns:` on port 443 also passes networks that allow TLS only). Where the
+executor mints the relay's credentials, they are the caller's own and expire
+after 24 hours. A call already running is not cut off, and an SFU call gets a
+new pair with each new connection. If that read fails or takes over 5 s, the
+connection uses the pair it has, which may have expired. For mesh, read `sfuConfig` when creating a
+session, not once per app install or page that lives for days.
 
 `createSession` reads the caller's DID (`client.agent.status()`) and the SFU
 status (`client.runtime.sfuStatus()`) together. The client keeps both: a later

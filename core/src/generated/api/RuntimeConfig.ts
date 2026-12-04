@@ -8,7 +8,8 @@ export type RuntimeConfig = {
 /**
  * The file's keys and values: what the next start reads. The file holds no secret of the
  * executor's own (each is named by a `*_file` path), and one pasted into it is left out.
- * A TURN credential in `sfu_ice_servers` is included: `sfu.getConfig` hands it to callers.
+ * A TURN `credential` or shared `secret` in `sfu_ice_servers` is included: only the operator
+ * reads this, and writing `sfu_ice_servers` back needs them.
  */
 values: Record<string, unknown>, 
 /**
