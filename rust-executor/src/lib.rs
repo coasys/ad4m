@@ -7,6 +7,14 @@
 /// calling module. Values are anything `Display`.
 #[macro_export]
 macro_rules! call_diag {
+    (target: $target:expr, $level:expr, $event:expr $(, $key:literal => $value:expr)* $(,)?) => {
+        $crate::call_diag::emit(
+            $level,
+            $target,
+            $event,
+            &[$(($key, ($value).to_string())),*],
+        )
+    };
     ($level:expr, $event:expr $(, $key:literal => $value:expr)* $(,)?) => {
         $crate::call_diag::emit(
             $level,

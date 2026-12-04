@@ -14,6 +14,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Log target for this module's lines. The message loop moved here from `ws_rpc`, but
+/// operators filter on `ws_rpc` (LOGGING.md: `runtime.setLogFilter` with `ws_rpc=debug`),
+/// so the target name stays `rust_executor::api::ws_rpc`.
+const LOG_TARGET: &str = "rust_executor::api::ws_rpc";
+
 use crate::rt::time::Instant;
 use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
@@ -101,6 +106,7 @@ impl ConnStats {
         let late = arrived.elapsed();
         if late > LATE_PONG {
             crate::call_diag!(
+                target: LOG_TARGET,
                 log::Level::Warn,
                 "ws.pong-late",
                 "did" => ctx.map_or("-".to_string(), caller_label),
@@ -465,7 +471,7 @@ impl Connection {
                     fields.push(("sparql_ms", crate::call_diag::phase_ms(&phases, "sparql").to_string()));
                     fields.push(("sparql_n", sparql_n.to_string()));
                 }
-                crate::call_diag::emit(log::Level::Warn, module_path!(), "rpc.slow", &fields);
+                crate::call_diag::emit(log::Level::Warn, LOG_TARGET, "rpc.slow", &fields);
             }
             let _ = tx.send(response);
         });
@@ -542,7 +548,7 @@ where
                 // Inspect routing metadata only, never update payloads.
                 if let Ok(value) = serde_json::from_str::<Value>(&msg) {
                     if value["type"] == "query-subscription-update" {
-                        crate::call_diag!(log::Level::Warn, "rpc.slow",
+                        crate::call_diag!(target: LOG_TARGET, log::Level::Warn, "rpc.slow",
                             "reason" => "size", "kind" => "update",
                             "method" => "query-subscription-update",
                             "did" => caller_label(&event_ctx),
