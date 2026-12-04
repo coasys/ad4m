@@ -2256,6 +2256,13 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("after {end}: {}", e.message));
             assert_eq!(accept_of(&second), Some(JoinAccept::Accepted));
+            // The store does not pick the winner: a claim it called ended is cancelled here,
+            // so it never binds, even when the store later serves its offer as spent.
+            assert_eq!(
+                accept_of(&first),
+                Some(JoinAccept::Cancelled),
+                "after {end}"
+            );
         }
     }
 

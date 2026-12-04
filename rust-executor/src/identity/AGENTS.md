@@ -192,7 +192,9 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   credential too) sets `accepted`, before or after `spent`, and ends the pre-join reads,
   cancelling their other held claims (`end_reads_for_accept`). One claim is accepted at a
   time: 409 `another-accepted` while a join row reads `accepted` and its offer has not ended
-  (`offer_ended`; a store that cannot answer ends nothing). Only once accepted does the main agent join
+  (`offer_ended`; a store that cannot answer ends nothing). An accepted claim the store
+  reports ended is cancelled at that check (`accepted_that_may_bind`), so a store cannot
+  call it gone now and serve it as `spent` later. Only once accepted does the main agent join
   (`join_status` on `spent`, `bind_agent_if_listed` with `Binding::FirstRun`) and that
   identity get recorded as operator (`OperatorSetBy::FirstRun`). The binding and the record
   are one transaction (`set_agent_identity_and_first_run_operator`, which also requires

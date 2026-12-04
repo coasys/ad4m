@@ -964,7 +964,9 @@ ends the read. A claim held for accept (below) does not end it.
   every other held claim the executor's reads made. One claim is accepted at a time:
   `acceptJoin` answers 409 `another-accepted`, naming the offer, while an accepted claim's
   offer is not `expired`, `cancelled`, `superseded`, `contested` or gone at the store (also
-  when the store cannot answer), until `cancelJoin` cancels that claim. A held claim whose
+  when the store cannot answer), until `cancelJoin` cancels that claim. An accepted claim
+  whose offer the store reports ended is cancelled at that check, so it never binds, even if
+  the store later serves its offer as `spent`. A held claim whose
   identity the main agent joined already cannot be cancelled: when that identity is not the
   accepted claim's, `acceptJoin` answers 409 `already-joined`. `identity.cancelJoin {offerId}` → `{cancelled: true}` cancels any claim:
   it never binds, even if the holder confirms later, `joinStatus` answers `cancelled`, and a

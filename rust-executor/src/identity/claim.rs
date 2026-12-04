@@ -306,16 +306,22 @@ impl ClaimService<'_> {
         }
     }
 
-    /// The offer of an accepted claim that may still bind.
+    /// The offer of an accepted claim that may still bind. An accepted claim whose offer the
+    /// store calls ended is cancelled here, so the store cannot revive it later (a hostile
+    /// store could answer "gone" now and serve the offer as spent after another accept). One
+    /// that bound while the store answered still counts.
     async fn accepted_that_may_bind(
         &self,
         agent: &AgentContext,
     ) -> Result<Option<String>, WsRpcError> {
-        let (_, key) = device_key(agent).map_err(WsRpcError::internal)?;
+        let (agent_did, key) = device_key(agent).map_err(WsRpcError::internal)?;
         for (offer_id, scid) in db(|db| db.accepted_joins())? {
-            if !self.offer_ended(&did_of(&scid), &offer_id, &key).await {
+            if !self.offer_ended(&did_of(&scid), &offer_id, &key).await
+                || db(|db| db.cancel_join(&offer_id, &agent_did))? == JoinCancel::AlreadyJoined
+            {
                 return Ok(Some(offer_id));
             }
+            log::info!("identity: the accepted claim of offer {offer_id} is cancelled: its offer ended at the store");
         }
         Ok(None)
     }

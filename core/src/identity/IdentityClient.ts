@@ -162,7 +162,8 @@ export class IdentityClient {
      * accept, 409 `cancelled` once cancelled. Accepting ends the device string's read and
      * cancels the other claims it holds for accept. One claim is accepted at a time: 409
      * `another-accepted` (the message names its offer) until that offer ends at the store or
-     * `cancelJoin` cancels the claim. The operator on this machine only.
+     * `cancelJoin` cancels the claim; a claim whose offer ended at the store is cancelled then.
+     * The operator on this machine only.
      */
     async acceptJoin(offerId: string): Promise<JoinAccepted> {
         return this.#apiClient.call("identity.acceptJoin", { offerId });
