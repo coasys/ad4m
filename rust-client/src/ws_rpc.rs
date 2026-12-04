@@ -631,8 +631,14 @@ impl WsRpcClient {
                     Err(_) => continue,
                 };
 
-                // RPC responses have an "id" field; events do not.
-                if let Some(id) = parsed.get("id").and_then(|v| v.as_str()).map(str::to_owned) {
+                // Events carry a `type`, RPC responses never do. An event's payload may
+                // hold an `id` of its own (`inbox-message`).
+                let reply_id = parsed
+                    .get("id")
+                    .filter(|_| parsed.get("type").is_none())
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                if let Some(id) = reply_id {
                     let resp: RpcResponse = match serde_json::from_value(parsed) {
                         Ok(r) => r,
                         Err(_) => continue,
@@ -2330,6 +2336,42 @@ mod tests {
             client.shared.pending.lock().await.is_empty(),
             "the watch's pending entry was left behind"
         );
+        client.close().await;
+    }
+
+    /// A reply is a frame without `type`. An event whose payload has a string `id`
+    /// (`inbox-message`) reaches the watcher, also while a call with that id waits.
+    #[tokio::test]
+    async fn an_event_with_an_id_is_an_event_and_not_a_reply() {
+        use crate::testkit::FakeExecutor;
+        let fake = FakeExecutor::start().await;
+        let client = WsRpcClient::connect(fake.url(), "").await.unwrap();
+
+        let caller = client.handle();
+        let watch = tokio::spawn(async move {
+            caller
+                .watch_events(serde_json::json!({"inbox-message": null}))
+                .await
+        });
+        let req = fake.next_request().await;
+        assert_eq!(req["type"], "events.watch");
+        fake.reply(&req, serde_json::json!({})).await;
+        let mut events = watch.await.unwrap().unwrap();
+
+        let caller = client.handle();
+        let call =
+            tokio::spawn(async move { caller.call_value("x.y", serde_json::json!({})).await });
+        let req = fake.next_request().await;
+        let event = serde_json::json!({ "type": "inbox-message", "id": req["id"] });
+        fake.send(event.clone()).await;
+        fake.reply(&req, serde_json::json!("answer")).await;
+
+        assert_eq!(call.await.unwrap().unwrap(), serde_json::json!("answer"));
+        let received = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("the event never reached the watcher")
+            .unwrap();
+        assert_eq!(received, event);
         client.close().await;
     }
 

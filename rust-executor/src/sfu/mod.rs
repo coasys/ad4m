@@ -16,6 +16,7 @@ pub mod cascade;
 pub mod config_store;
 pub mod gossip;
 pub mod hosts;
+pub mod ice_servers;
 pub(crate) mod pipe_bus;
 pub mod reachability;
 pub mod relay;
@@ -33,6 +34,7 @@ pub use gossip::{
     tcp::TcpGossip,
     CascadeGossip, GossipTarget, NoopGossip,
 };
+pub use ice_servers::IceServerSetting;
 pub use reachability::{is_private_ip, SfuReachability};
 pub use service::{
     get_sfu_service, CallJoinError, SfuCallError, SfuService, MAX_MESH_PARTICIPANTS,
