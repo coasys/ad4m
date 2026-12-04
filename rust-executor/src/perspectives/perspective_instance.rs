@@ -10134,7 +10134,7 @@ mod tests {
         let device = DeviceKey {
             id: chain.state().next_device_id(),
             sign: bot.key(),
-            enc: ad4m_identity_core::encode_x25519_multikey(&[seed + 1; 32]),
+            enc: crate::identity::device::enc_key_of(&bot.key()).unwrap(),
             life: KeyLife::Bot(BotScope {
                 can: vec!["read".into()],
                 expires: start + 2,
