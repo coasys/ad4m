@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
-use std::time::{Duration, Instant};
+use crate::rt::time::{Duration, Instant};
 
 /// Counters of one perspective.
 #[derive(Debug, Default)]
@@ -290,6 +290,7 @@ impl LanguageRow {
 /// directory of tens of files, so this is a few `stat`s per perspective. `None` when the walk
 /// cannot finish (an unreadable directory, entry, file or recursive size): a partial total
 /// is no measurement, so the renderer publishes no `store_bytes` for it.
+#[cfg(not(target_arch = "wasm32"))]
 fn dir_bytes(dir: &std::path::Path) -> Option<u64> {
     let mut total = 0;
     for entry in std::fs::read_dir(dir).ok()? {
@@ -345,6 +346,10 @@ pub async fn snapshot() -> Snapshot {
             store_bytes: None,
         });
     }
+    // No store directories in the web executor (the stores live in the browser): no sizes.
+    #[cfg(target_arch = "wasm32")]
+    let _ = app_data;
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(base) = app_data {
         perspectives = tokio::task::spawn_blocking(move || {
             for row in &mut perspectives {

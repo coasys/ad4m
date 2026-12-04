@@ -4,7 +4,7 @@
 //! no peers, no telepresence). A perspective with a link language then works as a private one.
 
 use super::capability::Capability;
-use crate::types::{OnlineAgent, Perspective, PerspectiveDiff, PerspectiveExpression};
+use crate::types::{LinkExpression, OnlineAgent, Perspective, PerspectiveDiff, PerspectiveExpression};
 use anyhow::Error as AnyError;
 
 #[derive(Clone)]
@@ -44,6 +44,14 @@ impl Language {
 
     pub async fn set_local_agents(&mut self, _agents: Vec<String>) -> Result<(), AnyError> {
         Ok(())
+    }
+
+    /// `None`: without `Capability::PerspectiveMissing` no remote is known.
+    pub async fn missing(
+        &mut self,
+        _links: &[LinkExpression],
+    ) -> Result<Option<Vec<LinkExpression>>, AnyError> {
+        Ok(None)
     }
 
     pub async fn others(&mut self) -> Result<Vec<String>, AnyError> {
