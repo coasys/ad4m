@@ -185,7 +185,6 @@ fn params(method: &str, fx: &Fixture) -> Value {
     let uuid = fx.perspective.as_str();
     match method {
         "agent.byDid" | "runtime.friendStatus" => json!({ "did": fx.main_did }),
-        "ai.session" => json!({ "id": fx.ai_session }),
         "ai.sessionMessages" => json!({ "sessionId": fx.ai_session }),
         "agent.byDIDs" => json!({ "dids": [fx.main_did] }),
         "agent.entanglementProofPreflight" => {
@@ -206,17 +205,13 @@ fn params(method: &str, fx: &Fixture) -> Value {
         | "neighbourhood.onlineAgents"
         | "neighbourhood.otherAgents"
         | "perspective.get"
-        | "perspective.getAllShacl"
-        | "perspective.getShaclNames"
+        | "perspective.shapes"
         | "perspective.interpretationOverlays"
         | "perspective.queryLinks"
         | "perspective.snapshot"
         | "perspective.flowStates"
         | "perspective.subjectClassesOf" => json!({ "uuid": uuid }),
         "perspective.flowFired" => json!({ "uuid": uuid, "instances": ["test://leak"] }),
-        "perspective.getShacl" | "perspective.getShaclTargetClass" => {
-            json!({ "uuid": uuid, "name": "Leak" })
-        }
         "perspective.getSubjectData" => {
             json!({ "uuid": uuid, "subjectClass": "Leak", "expressionAddress": "test://leak" })
         }
@@ -243,7 +238,6 @@ fn params(method: &str, fx: &Fixture) -> Value {
         "identity.resolve" => {
             json!({ "didUrl": "did:scid:coasys:1:QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG" })
         }
-        "identity.joinStatus" => json!({ "offerId": "leak-offer" }),
         "identity.offers" => json!({ "request": {
             "req": {
                 "did": "did:scid:coasys:1:QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG",
@@ -375,7 +369,7 @@ async fn no_read_method_or_event_carries_a_seeded_secret() {
 
     let main_perspective = perspective(None);
     let user_perspective = perspective(Some(vec![user_did.clone()]));
-    // An AI session of the main agent: the `ai.session`/`ai.sessionMessages` reads name it.
+    // An AI session of the main agent: the `ai.sessionMessages` read names it.
     let ai_session = id();
     Ad4mDb::with_global_instance(|db| {
         db.create_ai_session(&crate::ai_sessions::types::AiSession {

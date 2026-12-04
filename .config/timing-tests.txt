@@ -1,0 +1,43 @@
+# The rust-executor tests whose pass depends on wall-clock time: each asserts a ratio of
+# elapsed times, a time budget for its work, or a count over a fixed window, or holds a
+# fixed period past a production time bound. They keep their production values. CI runs
+# them in the nightly (job rust-tests-timing); the PR job rust-tests runs every other test.
+# Where a listed test also checks behaviour, a test off this list checks the same behaviour
+# with condition waits on PRs (named below, "PR:"). Locally `cargo test` and
+# `cargo nextest run` still run them all.
+#
+# One full test path per line; `#` starts a comment. .circleci/scripts/timing-tests.sh
+# turns this list into the nextest filter of both jobs. rust-tests runs `not (<filter>)`,
+# so every test runs in one job.
+
+# The indexed lookup is twice as fast as the scan, and ten times for a non-IRI base.
+perspectives::interpretation::overlay::accept::tests::list_overlays_300_overlays_same_result_and_faster
+perspectives::interpretation::overlay::accept::tests::list_overlays_non_iri_base_does_not_scan
+# Reading by id list is ten times faster than the full read.
+perspectives::model_query::id_list_plan_tests::test_perf_id_list_read_seeks_each_id
+# Time budgets: the filter under 30 s, a query under 1 s; a page under 5 s; the guard under 1 s.
+# PR: walks::exists_guard_drops_a_forged_link_and_keeps_the_join_rows.
+prolog_service::filtered_pool::tests::test_performance_with_large_datasets
+perspectives::model_query::selection_guard_tests::walks::test_perf_guarded_selection_paginated_query
+perspectives::model_query::selection_guard_tests::walks::test_perf_exists_guard_binds_the_reifier
+# Reads counted over a 3 s window against the loop's production poll and back-off.
+# PR: event_driven_tests::a_new_turn_wakes_the_idle_watch_loop (a new turn wakes the loop
+# and is queued alone) and a_model_becoming_ready_wakes_a_loop_waiting_for_one (a loop with
+# no model asks for one; teardown ends it).
+perspectives::auto_processor::event_driven_tests::the_watch_loop_sleeps_until_a_link_changes
+perspectives::auto_processor::event_driven_tests::unrelated_writes_do_not_make_an_idle_loop_read_more_often_than_the_back_off
+perspectives::auto_processor::event_driven_tests::with_no_model_the_watch_loop_stops_polling
+# A handler held 2.1 s in total, 0.1 s past the 2 s slow-RPC bound; its queue time under 1 s.
+# PR: connection_tests::a_large_reply_logs_one_rpc_slow_warning_with_its_timings (the same
+# warning, reached by reply size).
+api::tests::connection_tests::a_slow_rpc_logs_one_warning_with_its_timings
+# A lock held 1.2 s, 0.2 s past the 1 s slow-broadcast bound.
+# PR: neighbourhoods_ws::tests::a_slow_broadcast_line_names_each_phase (the line's fields).
+perspectives::perspective_instance::broadcast_diag_tests::a_slow_broadcast_logs_its_phases_and_names_the_largest
+# Two waits spend one budget: elapsed at least the budget and under 1.4 times it.
+perspectives::perspective_instance::tests::test_model_query_include_waits_share_one_budget
+# Fewer than 300 signal-loop iterations over a fixed period.
+holochain_service::tests::test_signal_loop_performance
+# Eight reads of 250 ms to one language end in under 1 s.
+# PR: call_deadline_tests::a_read_answers_while_other_calls_to_its_language_are_pending.
+languages::call_deadline_tests::reads_to_one_language_overlap

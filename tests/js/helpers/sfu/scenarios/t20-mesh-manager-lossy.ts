@@ -7,17 +7,20 @@
  * a `MeshManager` on `@roamhq/wrtc` peer connections. The channel between them
  * models telepresence as it behaves: delivery is delayed and reordered, the
  * publisher hears a result for every send, the first description each agent
- * sends to each peer is lost, and so is one renegotiating offer sent after its
- * pair has connected.
+ * sends to each peer is lost, and so is the first renegotiating offer sent on
+ * a connection whose handshake is through.
  *
  *   3 agents join → every pair connects despite the lost handshakes →
- *   audio flows on every pair, both ways → one pair is rebuilt by hand and its
- *   audio comes back → one agent leaves → the other two stay connected.
+ *   audio flows on every pair, both ways → one agent's network changes and one
+ *   of its ICE restart offers is lost, then sent again and answered → one pair
+ *   is rebuilt by hand and its audio comes back → one agent leaves → the other
+ *   two stay connected.
  *
- * Both ways matters: the answerer's media travels in a second offer, sent once
- * the pair is up. Reordered behind the answer it follows, an impolite peer
- * reads that offer as glare and ignores it, and the pair stays `connected`
- * with media in one direction only — which this scenario caught.
+ * The opening offer and answer carry both sides' media, so a connected pair
+ * renegotiates only when something asks it to: here a network change, which
+ * restarts ICE on each of that agent's pairs. A pair whose restart offer is
+ * lost still reads `connected`, and only the offerer can see the offer is
+ * pending, so its sweep has to send it again.
  *
  * No executor: the signalling is in-process, so what is under test is the
  * negotiation, the recovery ladder and the media, not the transport.
@@ -26,6 +29,8 @@
  *   - Every pair reaches `connected` with the opening descriptions dropped.
  *   - The mesh repaired at least one pair to get there.
  *   - Every agent receives audio from both others.
+ *   - The renegotiating offer the channel lost is answered by its peer, on the
+ *     same connection, and audio still flows on every pair, both ways.
  *   - `reconnect()` rebuilds a pair and its audio comes back both ways.
  *   - After one agent leaves, the remaining pair is still connected.
  */
@@ -47,6 +52,8 @@ try {
 const CALL_ID = "t20-mesh-manager-lossy";
 const AGENTS = ["did:test:t20-alice", "did:test:t20-bob", "did:test:t20-carol"];
 const CONNECT_TIMEOUT_MS = 90_000;
+/** How long the audio frames of each pair are counted for the nightly history. */
+const FRAME_WINDOW_MS = 3_000;
 
 /**
  * A `@roamhq/wrtc` peer connection with the spec behaviours the binding lacks
@@ -114,34 +121,41 @@ export function specPeerConnection(configuration: RTCConfiguration): RTCPeerConn
 /**
  * Telepresence as the mesh meets it. Every message is delivered after a random
  * delay, so messages overtake each other. The first description each agent
- * sends to each peer is lost. Every send is reported to its publisher, lost or
- * not — the executor took it, which is all the real transport confirms.
+ * sends to each peer is lost, and so is the first renegotiating offer. Every
+ * send is reported to its publisher, lost or not — the executor took it, which
+ * is all the real transport confirms.
  */
 class LossyHub {
   private listeners = new Map<string, Set<(from: string, payload: unknown) => void>>();
   private results = new Map<string, Set<(result: { ok: boolean; ms: number }) => void>>();
   private droppedPairs = new Set<string>();
+  /** The connections (`gen`) at either end of a delivered answer: an offer from one renegotiates. */
+  private negotiated = new Set<string>();
   dropped = 0;
   delivered = 0;
-  renegotiationsDropped = 0;
+  /** The renegotiating offer this channel lost, and whether an answer to it has arrived since. */
+  lostRenegotiation: { from: string; to: string; gen: string; offer: number; answered: boolean } | null = null;
   private timers = new Set<ReturnType<typeof setTimeout>>();
 
   channel(selfId: string): SignallingChannel {
     return {
       publish: (payload) => {
         const delay = 20 + Math.random() * 400;
-        const to = (payload as { to?: unknown }).to;
-        const kind = (payload as { kind?: unknown }).kind;
-        const pair = `${selfId}->${String(to)}`;
+        const { to, kind, gen, peerGen, offer, description } = payload as {
+          to?: string;
+          kind?: string;
+          gen?: string;
+          peerGen?: string;
+          offer?: number;
+          description?: RTCSessionDescriptionInit;
+        };
+        const pair = `${selfId}->${to}`;
         let lose = kind === "description" && typeof to === "string" && !this.droppedPairs.has(pair);
         if (lose) this.droppedPairs.add(pair);
-        // And once, the first renegotiating offer on any pair: the offer that
-        // carries the answerer's media, sent after the pair reads `connected`.
-        const description = (payload as { description?: RTCSessionDescriptionInit }).description;
-        const mlines = description?.sdp?.match(/^m=/gm)?.length ?? 0;
-        if (!lose && description?.type === "offer" && mlines > 2 && !this.renegotiationsDropped) {
+        // And once, the first renegotiating offer on any pair.
+        if (!lose && !this.lostRenegotiation && description?.type === "offer" && this.negotiated.has(gen!)) {
           lose = true;
-          this.renegotiationsDropped += 1;
+          this.lostRenegotiation = { from: selfId, to: to!, gen: gen!, offer: offer!, answered: false };
         }
 
         const timer = setTimeout(() => {
@@ -150,6 +164,13 @@ class LossyHub {
           if (lose) {
             this.dropped += 1;
             return;
+          }
+          if (description?.type === "answer") {
+            this.negotiated.add(gen!).add(peerGen!);
+            // Naming the lost offer's connection and number: that offer was
+            // sent again, not replaced by a rebuilt pair's.
+            const lost = this.lostRenegotiation;
+            if (lost && selfId === lost.to && peerGen === lost.gen && offer === lost.offer) lost.answered = true;
           }
           for (const [id, cbs] of this.listeners) {
             if (id === selfId) continue;
@@ -182,6 +203,8 @@ interface Agent {
   id: string;
   mesh: MeshManager;
   stopAudio: () => void;
+  /** Tell this agent's mesh the network changed, as the API client does. */
+  changeNetwork: () => void;
   recoveries: { peer: string; rung: string }[];
   /** Audio frames received, per remote agent. */
   frames: Map<string, number>;
@@ -229,9 +252,8 @@ async function waitFor(condition: () => boolean, timeoutMs: number, what: string
 
 /**
  * Count audio frames arriving from each remote agent, on whatever audio
- * tracks that agent's stream holds now. Called repeatedly: a pair's media in
- * the answerer's direction arrives with a second negotiation, after the pair
- * already reads `connected`.
+ * tracks that agent's stream holds now. Called repeatedly: a rebuilt pair has
+ * a new stream, and its tracks arrive as it negotiates.
  */
 function listen(agent: Agent): void {
   // A sink left on a track whose connection a rebuild closed is another way
@@ -319,14 +341,22 @@ export async function runLossyMesh(branch: string): Promise<ScenarioResult> {
   try {
     for (const [i, id] of AGENTS.entries()) {
       const audio = syntheticAudio(440 + 220 * i);
+      const networkListeners = new Set<() => void>();
       const mesh = new MeshManager({
         channel: hub.channel(id),
         callId: CALL_ID,
         selfId: id,
         createPeerConnection: specPeerConnection,
         sweepMs: 500,
+        onNetworkChange: (callback) => {
+          networkListeners.add(callback);
+          return () => networkListeners.delete(callback);
+        },
       });
-      const agent: Agent = { id, mesh, stopAudio: audio.stop, recoveries: [], frames: new Map(), sinks: [] };
+      const changeNetwork = () => {
+        for (const callback of networkListeners) callback();
+      };
+      const agent: Agent = { id, mesh, stopAudio: audio.stop, changeNetwork, recoveries: [], frames: new Map(), sinks: [] };
       mesh.on("peer-recovery", (peer: string, attempt: { rung: string }) => {
         agent.recoveries.push({ peer, rung: attempt.rung });
       });
@@ -349,28 +379,46 @@ export async function runLossyMesh(branch: string): Promise<ScenarioResult> {
     if (repairs.length === 0) failures.push("every pair connected without a repair, despite lost descriptions");
 
     // ── Audio flows on every pair, both ways ─────────────────────────
-    // Including the pair whose renegotiating offer the channel lost
-    // after the pair had already connected.
     try {
       const audioMs = await waitFor(() => hearsEveryone(agents), CONNECT_TIMEOUT_MS, "audio on every pair");
       samples.push({ name: "audio_everywhere", durationMs: connectMs + audioMs, timestamp: Date.now() });
     } catch (error) {
       failures.push(error instanceof Error ? error.message : String(error));
     }
+    // A rate, over a window the same length every run. The count at the moment the
+    // last pair is first heard is the poll's, not the mesh's: it reads about ten frames.
+    for (const agent of agents) agent.frames.clear();
+    await new Promise((resolve) => setTimeout(resolve, FRAME_WINDOW_MS));
     for (const agent of agents) {
       for (const other of agents) {
-        if (other !== agent) metrics[`frames_${short(agent.id)}_from_${short(other.id)}`] = agent.frames.get(other.id) ?? 0;
+        if (other !== agent) metrics[`window_frames_${short(agent.id)}_from_${short(other.id)}`] = agent.frames.get(other.id) ?? 0;
       }
     }
-    metrics["renegotiations_dropped"] = hub.renegotiationsDropped;
-    // Without this the scenario could pass having never lost the
-    // renegotiation it exists to test, if the negotiation order shifted.
-    if (hub.renegotiationsDropped !== 1) {
-      failures.push(`expected one renegotiating offer to be lost, lost ${hub.renegotiationsDropped}`);
+
+    // ── A connected pair recovers a lost renegotiating offer ─────────
+    // Carol is the polite side of both her pairs: the repair of a connected
+    // pair does not wait for the impolite one, which cannot see the offer.
+    const [alice, bob, carol] = agents;
+    try {
+      carol.changeNetwork();
+      // Without this wait failing, the scenario could pass having never lost
+      // the renegotiation it exists to test.
+      await waitFor(() => hub.lostRenegotiation !== null, CONNECT_TIMEOUT_MS, "a renegotiating offer to lose");
+      const recoveryMs = await waitFor(
+        () => hub.lostRenegotiation!.answered,
+        CONNECT_TIMEOUT_MS,
+        "the lost renegotiating offer to be answered",
+      );
+      samples.push({ name: "renegotiation_recovery", durationMs: recoveryMs, timestamp: Date.now() });
+      for (const agent of agents) agent.frames.clear();
+      await waitFor(() => hearsEveryone(agents), CONNECT_TIMEOUT_MS, "audio on every pair after the renegotiation");
+    } catch (error) {
+      failures.push(error instanceof Error ? error.message : String(error));
     }
+    metrics["renegotiations_dropped"] = hub.lostRenegotiation ? 1 : 0;
+    metrics["renegotiation_answered"] = hub.lostRenegotiation?.answered ?? false;
 
     // ── A pair rebuilt by hand reconnects, and its audio comes back ──
-    const [alice, bob, carol] = agents;
     const before = alice.mesh.getParticipants().find((p) => p.did === bob.id)?.stream;
     // Off the tracks this rebuild is about to close (see `listen`).
     for (const agent of [alice, bob]) {
@@ -421,7 +469,7 @@ export async function runLossyMesh(branch: string): Promise<ScenarioResult> {
     metrics,
     samples,
     summary: passed
-      ? `3-agent mesh connected over a lossy channel (${metrics["repairs"]} repairs), audio on every pair, reconnect and leave clean`
+      ? `3-agent mesh connected over a lossy channel (${metrics["repairs"]} repairs), audio on every pair, a lost renegotiation recovered, reconnect and leave clean`
       : `FAILED: ${failures.join("; ")} — ${JSON.stringify(metrics)}`,
   };
 }

@@ -33,8 +33,8 @@ use tokio::sync::OnceCell;
 
 use crate::ai_sessions::types::{AiSession, AiSessionMessage, AiSessionUpdate};
 use crate::db::{
-    Ad4mDb, Ad4mDbResult, ComputeLogEntry, FlowReplicaStateRow, GrantRow, JoinRow,
-    OperatorRecordRow, PaymentRequest,
+    Ad4mDb, Ad4mDbResult, ComputeLogEntry, FlowReplicaStateRow, GrantRow, JoinAccept, JoinAdded,
+    JoinCancel, JoinRow, OperatorRecordRow, OperatorSetBy, PaymentRequest,
 };
 use crate::secret::Secret;
 use crate::types::{
@@ -175,6 +175,17 @@ macro_rules! ad4m_db_methods {
             fn revoke_grants(&self, ids: &[String]) -> Ad4mDbResult<()>;
             fn delete_grants(&self, ids: &[String]) -> Ad4mDbResult<()>;
             fn delete_grants_expired_before(&self, cutoff: u64) -> Ad4mDbResult<()>;
+            fn renew_grant(
+                &self,
+                id: &str,
+                expires_at: u64,
+                head_seq: u64,
+                checked_at: u64
+            ) -> Ad4mDbResult<usize>;
+            fn note_key_check(&self, id: &str, head_seq: u64, checked_at: u64) -> Ad4mDbResult<usize>;
+            fn note_pending_grant_writes(&self, ids: &[String], op: &str) -> Ad4mDbResult<()>;
+            fn pending_grant_writes(&self) -> Ad4mDbResult<Vec<(String, String)>>;
+            fn clear_pending_grant_writes(&self, ids: &[String], op: &str) -> Ad4mDbResult<()>;
 
             // AI: tasks, models
             fn add_task(
@@ -381,17 +392,29 @@ macro_rules! ad4m_db_methods {
             ) -> Ad4mDbResult<(PerspectiveDiff, Vec<u64>)>;
             fn get_pending_diffs_among(&self, perspective_uuid: &str, ids: &[u64]) -> Ad4mDbResult<PerspectiveDiff>;
             fn clear_pending_diffs(&self, perspective_uuid: &str, ids: Vec<u64>) -> Ad4mDbResult<()>;
+            fn replace_pending_diff(&self, perspective_uuid: &str, id: u64, diff: &PerspectiveDiff) -> Ad4mDbResult<()>;
             fn park_pending_diffs(&self, perspective_uuid: &str, ids: Vec<u64>) -> Ad4mDbResult<()>;
             fn get_unsent_additions(&self, perspective_uuid: &str) -> Ad4mDbResult<Vec<LinkExpression>>;
 
             // Identity: the operator record, the identity each local agent speaks for, the
             // claims this executor made (`db/identity.rs`)
             fn operator_record(&self) -> Ad4mDbResult<Option<OperatorRecordRow>>;
+            fn set_operator_record_if_empty(&self, scid: &str, set_at: u64, set_by: OperatorSetBy) -> Ad4mDbResult<OperatorRecordRow>;
             fn agent_identity(&self, agent_did: &str) -> Ad4mDbResult<Option<String>>;
             fn set_agent_identity(&self, agent_did: &str, scid: &str, set_at: u64) -> Ad4mDbResult<()>;
+            fn set_agent_identity_of_join(&self, agent_did: &str, scid: &str, set_at: u64, offer_id: &str) -> Ad4mDbResult<()>;
+            fn set_agent_identity_and_first_run_operator(&self, agent_did: &str, scid: &str, operator_did: &str, set_at: u64, offer_id: &str) -> Ad4mDbResult<OperatorRecordRow>;
             fn agents_of_identity(&self, scid: &str) -> Ad4mDbResult<Vec<String>>;
-            fn add_join(&self, join: &JoinRow) -> Ad4mDbResult<()>;
+            fn local_identities(&self) -> Ad4mDbResult<Vec<String>>;
+            fn add_join(&self, join: &JoinRow) -> Ad4mDbResult<JoinAdded>;
             fn join(&self, offer_id: &str) -> Ad4mDbResult<Option<JoinRow>>;
+            fn set_join_accept(&self, offer_id: &str, accept: JoinAccept) -> Ad4mDbResult<bool>;
+            fn cancel_join(&self, offer_id: &str, agent_did: &str) -> Ad4mDbResult<JoinCancel>;
+            // The pending unlinks of local agents' device keys (`identity.unlinkSelf`)
+            fn set_unlink_intent(&self, agent_did: &str, scid: &str, set_at: u64) -> Ad4mDbResult<()>;
+            fn unlink_intent(&self, agent_did: &str) -> Ad4mDbResult<Option<String>>;
+            fn unlink_intents(&self) -> Ad4mDbResult<Vec<(String, String)>>;
+            fn clear_unlink_intent(&self, agent_did: &str) -> Ad4mDbResult<()>;
 
             // Re-key of the main agent: the rows that move to its new DID (`db/rekey.rs`)
             fn move_notification_owner(&self, old: &str, new: &str) -> Ad4mDbResult<usize>;
@@ -457,7 +480,7 @@ macro_rules! ad4m_db_methods {
             fn interrupt_running_ai_messages(
                 &self,
                 session_id: Option<&str>
-            ) -> Result<u64, rusqlite::Error>;
+            ) -> Result<(u64, Vec<AiSessionMessage>), rusqlite::Error>;
 
             // Expression cache
             fn _add_expression(&self, url: &str, expression: &Expression<Value>) -> Ad4mDbResult<()>;
@@ -1006,6 +1029,7 @@ impl DbBackend for SharedDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::GrantKeyRow;
 
     #[test]
     fn test_shared_db_get() {
@@ -1343,6 +1367,7 @@ mod tests {
             revoked: false,
             expires_at: u64::MAX / 4,
             created_at: 1,
+            ..GrantRow::default()
         };
         db.add_grant(&grant).expect("add_grant runs on SQLite");
         assert!(db.grants().unwrap().contains(&grant));
@@ -1355,6 +1380,37 @@ mod tests {
             .find(|row| row.id == grant.id)
             .expect("the grant stays, revoked");
         assert!(stored.revoked);
+
+        // A key-bound grant: a renewal moves its expiry and the verdict it was read at.
+        let key_grant = GrantRow {
+            id: format!("key-grant-{tag}"),
+            request_id: format!("key-request-{tag}"),
+            agent_did: Some(did.clone()),
+            auth_info: "{}".to_string(),
+            expires_at: 100,
+            created_at: 1,
+            key: Some(GrantKeyRow {
+                scid: format!("did:scid:coasys:1:{tag}"),
+                signing_key: format!("z6MkKey{tag}"),
+                key_id: "d2".to_string(),
+                head_seq: 1,
+                checked_at: 10,
+                delegated: false,
+            }),
+            ..GrantRow::default()
+        };
+        db.add_grant(&key_grant).expect("add_grant runs on SQLite");
+        db.renew_grant(&key_grant.id, 5_000, 3, 4_000)
+            .expect("renew_grant runs on SQLite");
+        let renewed = db
+            .grants()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == key_grant.id)
+            .expect("the key grant stays");
+        assert_eq!(renewed.expires_at, 5_000);
+        let key = renewed.key.expect("the key binding stays");
+        assert_eq!((key.head_seq, key.checked_at), (3, 4_000));
 
         // Tasks, owned by the user's agent
         let task_id = db
