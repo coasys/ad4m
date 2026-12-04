@@ -871,7 +871,8 @@ that falls below the marks, a refused writer's included. Of a refused writer's r
 opened, only the envelope's marks (version, receipt `seq` and attestation) are checked. A record
 write also refuses a log that does not hold what the app used the master key at or signed with it
 (below, "The holder's side"): such a log could seal the record key to a device revoked since.
-One signed event does not stop the write: a `rotate` that ends no key and is the next event after
+The check runs after the write's last read and right before the put, so a revoke that another
+flow of the app makes while the write waits is not missed. One signed event does not stop the write: a `rotate` that ends no key and is the next event after
 the log's head. A record sealed on that log reaches the same devices. A receipt past the head of
 the log read makes the library read the log once more before it judges the writer. The client
 also raises the marks from its own write, to the version, the receipt `seq`, the attestation `n`

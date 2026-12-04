@@ -182,9 +182,10 @@ master key for the person.
   (`record::next_fact_n`). A write whose next fact would pass it is
   `RecordError::HolderFactExhausted`: the executor is asked to sign nothing, nothing is put and
   the vault's marks do not move.
-- **A record write checks its log** (`record::write`, `check_used`) before it seals: a log
-  below the vault's mark or kept event, or on another branch, would seal the record key to a
-  device that has since been revoked. Pending revocations leave the record only once their key
+- **A record write checks its log** (`record::write`, `check_used`) after its last await and
+  right before the put: a log below the vault's mark or kept event, or on another branch,
+  would seal the record key to a device that has since been revoked, and another flow of the
+  vault can raise the mark while the write waits. No await goes between that check and the put. Pending revocations leave the record only once their key
   is revoked (an `unlink` keeps them). One kept event does not stop the write
   (`request::check_used_for_seal`): a `rotate` that ends no key and is the next event after the
   served head. Another app of the vault is then in a rotation, and a record sealed on this log

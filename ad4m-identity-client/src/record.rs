@@ -704,9 +704,6 @@ async fn write_checked<R: ExecutorRpc>(
         let mut chain = write_log(executor, vault, did, reader).await?;
         // The record the next version builds on (`None` before the first write).
         let found = newest(executor, vault, did, &mut chain, reader, random).await?;
-        // Before anything is sealed: an older log, where a since-revoked device still stands,
-        // would seal the new record key to it.
-        check_used_for_seal(vault, &chain)?;
         let (version, base, carried, stored_key) = match found {
             Newest::Opened(opened) => (
                 opened.version + 1,
@@ -778,6 +775,10 @@ async fn write_checked<R: ExecutorRpc>(
                     key_id,
                     &mut RandomRng(random),
                 )?;
+                // After the last await and right before the put: a log older than one this
+                // vault used (a revoke another flow kept or published while this one waited)
+                // still lists a since-revoked device, and the sealed record key would reach it.
+                check_used_for_seal(vault, &chain)?;
                 executor
                     .record_put(&sealed)
                     .await
@@ -789,7 +790,7 @@ async fn write_checked<R: ExecutorRpc>(
                 // or the stale key the stored record names — attested by `master` (a
                 // rotation re-attests it with the new master).
                 // Another flow may have used the master key at a later head while the record
-                // was read.
+                // was read: checked before the master signs, and again right before the put.
                 check_used(vault, chain.id(), &chain, None)?;
                 let recovery = match carried {
                     Some(kept) => Some(kept),
@@ -823,6 +824,8 @@ async fn write_checked<R: ExecutorRpc>(
                     random,
                 )
                 .await?;
+                // The store lookup above awaited: checked again, with no await before the put.
+                check_used(vault, chain.id(), &chain, None)?;
                 executor
                     .record_put_with(&sealed, &request)
                     .await
