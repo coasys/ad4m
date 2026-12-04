@@ -27,7 +27,7 @@ impl PerspectiveInstance {
     /// The import publishes nothing to the link language. In a
     /// neighbourhood perspective the imported Shared links sit in the
     /// store like links written while offline: the normal sync
-    /// (`share_links_missing_remotely`) may publish the ones peers lack
+    /// (`ensure_public_links_are_shared`) may publish the ones peers lack
     /// later. Local links never leave the store.
     ///
     /// A task of its own runs the load and everything after it: the RPC that

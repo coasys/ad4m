@@ -1,5 +1,5 @@
 //! How many of a perspective's shared links one pass of
-//! `share_links_missing_remotely` may send. The fallback sync catches up the
+//! `ensure_public_links_are_shared` may send. The fallback sync catches up the
 //! few links a commit missed; when it finds most of the shared set missing,
 //! the link language's view of the remote is wrong (an empty or partial
 //! mirror), and sending would push the room's whole set again.
@@ -7,6 +7,10 @@
 //! A link language with `perspectiveSyncMissing` says which links it lacks
 //! (`ask_missing`); one without it renders the whole room
 //! (`rendered_remote_links`).
+//!
+//! After a publish, `queue_unsent_shared_links` asks the language nothing: the
+//! new room is empty, so it queues the whole shared set for the pending-diffs
+//! loop.
 
 use super::perspective_instance::{links_missing_remotely, PerspectiveInstance, MAX_COMMIT_BYTES};
 use super::sparql_store::EvalStop;
@@ -16,17 +20,6 @@ use crate::languages::language::Language;
 use crate::types::{LinkExpression, LinkStatus, PerspectiveDiff};
 use std::collections::HashSet;
 use std::sync::PoisonError;
-use tokio::sync::MutexGuard;
-
-/// Who asks for the shared links the remote lacks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ShareScope {
-    /// The background fallback sync (`fallback_sync_loop`).
-    Fallback,
-    /// The neighbourhood's creator, at publish: the links made before the
-    /// neighbourhood existed were never sent, so all of them may be missing.
-    Publish,
-}
 
 /// A fallback pass may always send up to this many links.
 pub(crate) const FALLBACK_ALWAYS_SENDS: usize = 20;
@@ -37,10 +30,10 @@ pub(crate) const FALLBACK_ALWAYS_SENDS: usize = 20;
 pub(crate) const MISSING_BATCH: usize = 500;
 
 /// Whether a pass that finds `missing` of the perspective's `shared` links
-/// absent remotely must send nothing: a fallback pass that would send more
-/// than `FALLBACK_ALWAYS_SENDS` links and more than half the shared set.
-pub(crate) fn fallback_push_refused(missing: usize, shared: usize, scope: ShareScope) -> bool {
-    scope == ShareScope::Fallback && missing > FALLBACK_ALWAYS_SENDS && missing * 2 > shared
+/// absent remotely must send nothing: more than `FALLBACK_ALWAYS_SENDS` links
+/// and more than half the shared set.
+pub(crate) fn fallback_push_refused(missing: usize, shared: usize) -> bool {
+    missing > FALLBACK_ALWAYS_SENDS && missing * 2 > shared
 }
 
 /// The links of `links` the link language lacks, asked in calls of
@@ -130,53 +123,24 @@ async fn rendered_remote_links(
 }
 
 impl PerspectiveInstance {
-    /// The background fallback sync: commits the shared links the link
-    /// language lacks, unless that is most of them
-    /// (`fallback_push_refused`). False when it sent nothing it should have,
-    /// so the caller's backoff retries.
+    /// The background fallback sync: commits the Shared links the link
+    /// language lacks, unless that is most of them (`fallback_push_refused`).
+    /// A language with `perspectiveSyncMissing` is asked which links it lacks,
+    /// in batches (`ask_missing`), and asked again before the commit; one
+    /// without it is compared with its whole `render()`
+    /// (`rendered_remote_links`). Holds `share_links_mutex` for the whole
+    /// pass. False when it sent nothing it should have, so the caller's
+    /// backoff retries; every false return is logged where it is decided.
     pub async fn ensure_public_links_are_shared(&self) -> bool {
-        let sharing = self.share_links_mutex.lock().await;
-        self.share_links_missing_remotely(ShareScope::Fallback, &sharing)
-            .await
-    }
-
-    /// The creator's first push after publishing a perspective as a
-    /// neighbourhood: every shared link the new room lacks, however many.
-    /// When a commit of that push fails, it and the commits after it go to the
-    /// pending-diffs queue; when the language cannot say yet what the room
-    /// holds, every shared link no queued diff holds goes there. The
-    /// background fallback refuses a push of the whole set, and the queue
-    /// retries with backoff, across restarts, until the language takes them.
-    /// The lock covers the queueing too: a fallback pass between the push and
-    /// the queueing would find the links neither sent nor queued, and ask the
-    /// language about the whole set while the commit loop waits for the lock.
-    /// Any failure of the push queues every unsent shared link, the batches
-    /// the room took included: a batch sent twice costs a resend, as the link
-    /// server takes each hash once, and no link stays neither sent nor queued.
-    pub async fn share_links_after_publish(&self) -> bool {
-        let sharing = self.share_links_mutex.lock().await;
-        self.share_links_missing_remotely(ShareScope::Publish, &sharing)
-            .await
-            || self.queue_unsent_shared_links()
-    }
-
-    /// Commits the Shared links the link language lacks. Callers:
-    /// `ensure_public_links_are_shared` and `share_links_after_publish`;
-    /// `scope` says how many it may send. A language with
-    /// `perspectiveSyncMissing` is asked which links it lacks, in batches
-    /// (`ask_missing`), and asked again before the commit; one without it is
-    /// compared with its whole `render()` (`rendered_remote_links`).
-    /// `_sharing` is the caller's guard of `share_links_mutex`, held for the
-    /// whole pass.
-    async fn share_links_missing_remotely(
-        &self,
-        scope: ShareScope,
-        _sharing: &MutexGuard<'_, ()>,
-    ) -> bool {
+        let _sharing = self.share_links_mutex.lock().await;
         let uuid = self.uuid.clone();
 
         // Clone link_language without holding the lock
         let Some(mut link_language) = self.link_language.read().await.clone() else {
+            log::warn!(
+                "ensure_public_links_are_shared: perspective {} has no link language - skipping this sync attempt",
+                uuid
+            );
             return false;
         };
         let Some(local_links) = self.shared_links("ensure_public_links_are_shared") else {
@@ -207,7 +171,7 @@ impl PerspectiveInstance {
         // the shared set missing means the language's view of the remote is
         // wrong (an empty or partial mirror): sending would push the room's
         // whole set again. Send nothing; the caller's backoff retries.
-        if fallback_push_refused(links_to_commit.len(), local_links.len(), scope) {
+        if fallback_push_refused(links_to_commit.len(), local_links.len()) {
             log::error!(
                 "ensure_public_links_are_shared: refusing to commit {} of {} local shared links for perspective {}: the link language lacks most of them, so its view of the remote is incomplete, not the remote",
                 links_to_commit.len(), local_links.len(), uuid
@@ -243,9 +207,8 @@ impl PerspectiveInstance {
 
         // In batches of at most `MAX_COMMIT_BYTES`, a larger link alone: the
         // whole set of a large perspective is more than one commit carries. A
-        // failure leaves the batches before it sent. A fallback pass asks about
-        // the rest again; at publish the rest goes to the queue. Each batch,
-        // and the rest when it is queued, keeps only the links the store still
+        // failure leaves the batches before it sent; the next pass asks about
+        // the rest again. Each batch keeps only the links the store still
         // holds as Shared (`still_shared`): the language was asked, and each
         // commit awaited.
         let links_count = links_to_commit.len();
@@ -262,8 +225,8 @@ impl PerspectiveInstance {
                 return false;
             }
         };
-        for (index, batch) in batches.iter().enumerate() {
-            let Some(batch) = self.still_shared(batch) else {
+        for batch in &batches {
+            let Some(batch) = self.still_shared(batch, "ensure_public_links_are_shared") else {
                 return false;
             };
             if batch.additions.is_empty() {
@@ -274,7 +237,7 @@ impl PerspectiveInstance {
                     "Error calling link language's commit in ensure_public_links_are_shared: {:?}",
                     e
                 );
-                return scope == ShareScope::Publish && self.queue_still_shared(&batches[index..]);
+                return false;
             }
         }
         log::debug!(
@@ -289,8 +252,8 @@ impl PerspectiveInstance {
     /// tombstone, so sending it would bring it back for every member. One
     /// index lookup per link (`holds_shared`), so the check costs the batch,
     /// not the store. The commit await after it still leaves a short window.
-    /// None, after logging, when the store cannot be read.
-    fn still_shared(&self, batch: &PerspectiveDiff) -> Option<PerspectiveDiff> {
+    /// None, after logging for `caller`, when the store cannot be read.
+    fn still_shared(&self, batch: &PerspectiveDiff, caller: &str) -> Option<PerspectiveDiff> {
         let mut kept = Vec::with_capacity(batch.additions.len());
         for link in &batch.additions {
             match self.sparql_store.holds_shared(link) {
@@ -298,7 +261,8 @@ impl PerspectiveInstance {
                 Ok(false) => {}
                 Err(e) => {
                     log::error!(
-                        "ensure_public_links_are_shared: could not read the links of perspective {}: {}",
+                        "{}: could not read the links of perspective {}: {}",
+                        caller,
                         self.uuid,
                         e
                     );
@@ -359,17 +323,25 @@ impl PerspectiveInstance {
         }
     }
 
-    /// Queues every Shared link that no queued or parked diff holds, as pending
-    /// diffs of at most `MAX_COMMIT_BYTES` each (a larger link alone), so the
-    /// queue never reads or rewrites one row holding the whole set
-    /// (`queue_still_shared`). A link the room already has is sent again; the
-    /// link language drops the duplicate. False when the queue could not be
-    /// written.
-    fn queue_unsent_shared_links(&self) -> bool {
-        let Some(shared) = self.shared_links("share_links_after_publish") else {
+    /// After a publish, when the link language attaches
+    /// (`attach_link_language` in `NeighbourhoodCreationInitiated`): queues
+    /// every Shared link that no queued or parked diff holds, for the
+    /// pending-diffs loop to send. The links made before the neighbourhood
+    /// existed were never sent, and the new room is empty, so the language is
+    /// not asked which links it lacks. The rows hold at most `MAX_COMMIT_BYTES`
+    /// each (a larger link alone), so the queue never reads or rewrites one
+    /// row holding the whole set (`queue_still_shared`). Holds
+    /// `share_links_mutex` until the rows are written, so a fallback pass never
+    /// finds the links neither sent nor queued. False when the store or the
+    /// queue could not be read or written; every failure is logged where it
+    /// happens. The rows written before a failure stay queued, and the next
+    /// call does not queue their links again.
+    pub(crate) async fn queue_unsent_shared_links(&self) -> bool {
+        let _sharing = self.share_links_mutex.lock().await;
+        let Some(shared) = self.shared_links("queue_unsent_shared_links") else {
             return false;
         };
-        let Some(unsent) = self.unsent_additions("share_links_after_publish") else {
+        let Some(unsent) = self.unsent_additions("queue_unsent_shared_links") else {
             return false;
         };
         let additions = links_missing_remotely(&shared, &[], &unsent);
@@ -384,7 +356,7 @@ impl PerspectiveInstance {
             Ok(batches) => self.queue_still_shared(&batches),
             Err(e) => {
                 log::error!(
-                    "share_links_after_publish: could not split {} shared links of perspective {} into commits: {}",
+                    "queue_unsent_shared_links: could not split {} shared links of perspective {} into commits: {}",
                     count, self.uuid, e
                 );
                 false
@@ -394,8 +366,8 @@ impl PerspectiveInstance {
 
     /// Queues `batches` for the pending-diffs loop, one row each, without the
     /// links the store no longer holds as Shared (`still_shared`); an emptied
-    /// batch is skipped. False when the store or the queue could not be read
-    /// or written.
+    /// batch is skipped. False, after logging, when the store or the queue
+    /// could not be read or written.
     ///
     /// The check and the queue write hold `persist_lock`, so a local removal
     /// of a link lands wholly before the check or wholly after the write.
@@ -418,7 +390,7 @@ impl PerspectiveInstance {
             .unwrap_or_else(PoisonError::into_inner);
         let Some(batches) = batches
             .iter()
-            .map(|b| self.still_shared(b))
+            .map(|b| self.still_shared(b, "queue_unsent_shared_links"))
             .collect::<Option<Vec<_>>>()
         else {
             return false;
@@ -433,15 +405,15 @@ impl PerspectiveInstance {
             .try_for_each(|batch| db.add_pending_diff(&self.uuid, batch))
         {
             Ok(()) => {
-                log::warn!(
-                    "share_links_after_publish: the push to the new neighbourhood failed; queued {} shared links of perspective {} for the pending-diffs loop",
+                log::info!(
+                    "queue_unsent_shared_links: queued {} shared links of perspective {} for the pending-diffs loop",
                     count, self.uuid
                 );
                 true
             }
             Err(e) => {
                 log::error!(
-                    "share_links_after_publish: could not queue {} shared links of perspective {}: {}",
+                    "queue_unsent_shared_links: could not queue {} shared links of perspective {}: {}",
                     count, self.uuid, e
                 );
                 false
@@ -450,8 +422,9 @@ impl PerspectiveInstance {
     }
 }
 
-/// A test's step between the store check of the links a push queues and their
-/// queue write, where a concurrent write could land.
+/// A test's step between the store check of the links
+/// `queue_unsent_shared_links` queues and their queue write, where a
+/// concurrent write could land.
 #[cfg(test)]
 pub(crate) mod test_hooks {
     use std::cell::RefCell;
@@ -479,24 +452,19 @@ mod tests {
     #[test]
     fn a_fallback_pass_short_of_most_of_the_shared_set_is_refused() {
         // Staging, 2026-11-10: the mirror held about 500 of 12,803 links.
-        assert!(fallback_push_refused(12_303, 12_803, ShareScope::Fallback));
+        assert!(fallback_push_refused(12_303, 12_803));
         // An empty mirror (staging.6, 2026-11-05).
-        assert!(fallback_push_refused(74_838, 74_838, ShareScope::Fallback));
-        assert!(fallback_push_refused(21, 41, ShareScope::Fallback));
+        assert!(fallback_push_refused(74_838, 74_838));
+        assert!(fallback_push_refused(21, 41));
     }
 
     #[test]
     fn a_small_catch_up_is_sent() {
-        assert!(!fallback_push_refused(0, 12_803, ShareScope::Fallback));
-        assert!(!fallback_push_refused(5, 12_803, ShareScope::Fallback));
-        assert!(!fallback_push_refused(30, 100, ShareScope::Fallback));
+        assert!(!fallback_push_refused(0, 12_803));
+        assert!(!fallback_push_refused(5, 12_803));
+        assert!(!fallback_push_refused(30, 100));
         // Half the set exactly, or at most 20 links, is still a catch-up.
-        assert!(!fallback_push_refused(21, 42, ShareScope::Fallback));
-        assert!(!fallback_push_refused(20, 20, ShareScope::Fallback));
-    }
-
-    #[test]
-    fn the_push_after_publish_sends_the_whole_set() {
-        assert!(!fallback_push_refused(12_803, 12_803, ShareScope::Publish));
+        assert!(!fallback_push_refused(21, 42));
+        assert!(!fallback_push_refused(20, 20));
     }
 }

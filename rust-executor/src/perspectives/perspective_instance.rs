@@ -1379,8 +1379,11 @@ impl PerspectiveInstance {
         }
     }
 
-    /// Make `language` this perspective's link language, then let the sync
-    /// loop run its first sync at once.
+    /// Make `language` this perspective's link language, queue the shared
+    /// links after a publish, then let the sync loop run its first sync at
+    /// once. While the shared links cannot be queued, it retries with the
+    /// backoff of `ensure_link_language` and the state does not change; it
+    /// stops at teardown.
     async fn attach_link_language(
         &self,
         nh: &crate::types::DecoratedNeighbourhoodExpression,
@@ -1404,8 +1407,28 @@ impl PerspectiveInstance {
                 );
             })
             .await;
+        // After a publish: the links made before the neighbourhood existed
+        // were never sent. The pending-diffs loop polls the queue every tick,
+        // so it needs no wake. The state stays `NeighbourhoodCreationInitiated`
+        // until they are queued: after it, a fallback pass refuses to send
+        // most of the shared set (`fallback_push_refused`), and a restart
+        // queues them again only in this state.
         if self.persisted.load().state == PerspectiveState::NeighbourhoodCreationInitiated {
-            self.share_links_after_publish().await;
+            let mut retry = LINK_LANGUAGE_RETRY_MIN;
+            while !self.queue_unsent_shared_links().await {
+                if self.is_teardown.load(Ordering::Acquire) {
+                    return;
+                }
+                log::error!(
+                    "attach_link_language: could not queue the shared links of perspective {}, retrying in {:?}",
+                    self.uuid, retry
+                );
+                tokio::select! {
+                    _ = sleep(retry) => retry = std::cmp::min(retry * 2, LINK_LANGUAGE_RETRY_MAX),
+                    // Teardown wakes this loop.
+                    _ = self.wakes.link_language.notified() => {}
+                }
+            }
         }
         self.update_perspective_state_log_error(
             PerspectiveState::LinkLanguageInstalledButNotSynced,
