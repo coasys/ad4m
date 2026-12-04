@@ -461,22 +461,27 @@ pub(crate) async fn create_with(
             };
             // The validated value, not its text: re-parsing would turn the string "false" of
             // a string collection into a boolean.
-            let target =
-                match property_value_target(perspective, &class_name, collection, item, agent)
-                    .await
-                {
-                    Ok(target) => target,
-                    Err(e) => {
-                        return Err(failed(
-                            &class_name,
-                            WriteStep::AddCollectionItem {
-                                collection: collection.clone(),
-                                item: item_str,
-                            },
-                            e,
-                        ))
-                    }
-                };
+            let target = match property_value_target(
+                perspective,
+                &class_name,
+                collection,
+                item,
+                agent,
+            )
+            .await
+            {
+                Ok(target) => target,
+                Err(e) => {
+                    return Err(failed(
+                        &class_name,
+                        WriteStep::AddCollectionItem {
+                            collection: collection.clone(),
+                            item: item_str,
+                        },
+                        e,
+                    ))
+                }
+            };
             let link = Link {
                 source: base_uri.clone(),
                 predicate: Some(predicate.clone()),
