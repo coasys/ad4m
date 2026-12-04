@@ -22,6 +22,7 @@ mod neighbourhoods;
 mod perspectives;
 mod repl;
 mod runtime;
+mod unyt;
 
 use crate::{
     agent::*, expression::*, languages::*, neighbourhoods::*, perspectives::*, runtime::*,
@@ -111,6 +112,11 @@ enum Domain {
     },
     /// Print the executor log
     Log,
+    /// Join the HoloFuel (Unyt) network through the AD4M hosting index
+    Unyt {
+        #[command(subcommand)]
+        command: unyt::UnytFunctions,
+    },
 }
 
 async fn get_ad4m_client(args: &ClapApp) -> Result<Ad4mClient> {
@@ -146,6 +152,15 @@ async fn get_ad4m_client(args: &ClapApp) -> Result<Ad4mClient> {
 async fn main() -> Result<()> {
     let args = ClapApp::parse();
 
+    if let Domain::Unyt { command } = &args.domain {
+        if command.index_only() {
+            if let Domain::Unyt { command } = args.domain {
+                unyt::run(None, command).await?;
+            }
+            return Ok(());
+        }
+    }
+
     let ad4m_client = get_ad4m_client(&args).await?;
 
     match args.domain {
@@ -155,6 +170,7 @@ async fn main() -> Result<()> {
         Domain::Neighbourhoods { command } => neighbourhoods::run(ad4m_client, command).await?,
         Domain::Runtime { command } => runtime::run(ad4m_client, command).await?,
         Domain::Expression { command } => expression::run(ad4m_client, command).await?,
+        Domain::Unyt { command } => unyt::run(Some(ad4m_client), command).await?,
         Domain::Log => {
             let file = executor_data_path().join("ad4m.log");
             let log = std::fs::read_to_string(file.clone()).with_context(|| {
