@@ -32,7 +32,7 @@ Sandbox (`JsCore::new_for_language`):
 
 Key-value store: one SQLite file per language, `language-kv.sqlite` in its storage directory, opened by the isolate's thread on the first storage call. Each put and delete is one WAL transaction; a failed write throws to the language. Reads go per key, so the store does not live in the isolate's heap.
 
-Heap limit: each isolate may use `LANGUAGE_HEAP_LIMIT` (1 GiB) of V8 heap. Near the limit its callback stops the running script. The runtime then logs one error naming the language, fails the calls in flight and queued, and drops the isolate; every later call fails at once with the same error. The other languages and the executor go on.
+Heap limit: each isolate may use `LANGUAGE_HEAP_LIMIT` (1 GiB) of V8 heap. Near the limit its callback stops the running script and raises the limit once, by 64 MiB, so V8 can unwind it. The runtime then logs one error naming the language, fails the calls in flight and queued, and drops the isolate; every later call fails at once with the same error. The language stays stopped until the executor restarts: nothing reloads it. The other languages and the executor go on.
 
 Threading:
 

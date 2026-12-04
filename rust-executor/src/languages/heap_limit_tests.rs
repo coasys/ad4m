@@ -113,3 +113,41 @@ async fn a_timer_past_the_heap_limit_fails_the_calls_waiting() {
     .expect_err("the waiting call fails");
     assert_stopped_alone(greedy, error, &other).await;
 }
+
+/// The script the limit stopped tries to grow the heap again while it unwinds (a `finally`),
+/// and the call queued behind it would too. Termination runs no more of the script,
+/// so the one headroom (`OutOfMemory::near_heap_limit`) is enough: the language fails alone
+/// and the process goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_that_allocates_while_it_unwinds_still_stops_alone() {
+    let (other, _other_dir) = spawn_runtime("QmHeapLimitBystander3");
+    within(
+        Duration::from_secs(10),
+        "the bystander's start",
+        other.execute("0".into()),
+    )
+    .await
+    .unwrap();
+    let (greedy, _dir) = spawn_runtime("QmHeapLimitUnwind");
+
+    let (error, queued) = within(
+        Duration::from_secs(60),
+        "the call that grows the heap",
+        async {
+            tokio::join!(
+                greedy.execute(format!(
+                    "(() => {{ try {{ {GROW_FOREVER} }} finally {{ {GROW_FOREVER} }} }})()"
+                )),
+                greedy.execute(GROW_FOREVER.into()),
+            )
+        },
+    )
+    .await;
+    let error = error.expect_err("the call fails");
+    assert_eq!(
+        queued.expect_err("the queued call never runs"),
+        error,
+        "the queued call gets the same error"
+    );
+    assert_stopped_alone(greedy, error, &other).await;
+}

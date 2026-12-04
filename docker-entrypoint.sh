@@ -269,7 +269,7 @@ stamp_bootstrap_language_authors() {
     # Only the bootstrap languages' meta: a language published at runtime
     # keeps the author that signed it.
     local seed_meta target
-    for seed_meta in /opt/ad4m/language-language-store/meta-*.json; do
+    for seed_meta in "${LL_SEED}"/meta-*.json; do
         target="${LL_STORE}/$(basename "${seed_meta}")"
         if ! jq -c --arg did "${did}" '.author = $did | .data.author = $did' \
             "${seed_meta}" > "${target}.tmp"; then

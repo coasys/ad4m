@@ -13,7 +13,7 @@ as well. Split plan: spec item 9 (languages), item 1 (delete dead `main.js`).
 | `host.js` | `ad4m:host` shim: ~28 functions (agent, holochain, http, hashing, language ctx, emit, storage) backed by ops. `httpFetch`: 10 s for headers and body; the body is read as a stream and refused (`code` `"too-large"`) past `HTTP_FETCH_MAX_BYTES` (32 MiB) or the call's lower `maxBytes` (5th argument). The limit counts decompressed bytes: Deno's fetch decompresses a `Content-Encoding: gzip` reply and the stream yields only those (`host_http_fetch_tests.rs`) |
 | `*_extension.rs` + `.js` | `#[op2]` ops per area: agent (16), languages (8, plus the 4 of `language_kv.rs`), utils (6; the language `console`), signature (2), pubsub (1). Holochain (15), runtime (3), entanglement (5) ops live in their service dirs |
 | `language_kv.rs` | the language's key-value store (`storageGet` etc.): one SQLite file per language, `language-kv.sqlite` in its storage directory; WAL, one transaction per write, a failed write throws (`host_storage_tests.rs`) |
-| `string_module_loader.rs`, `options.rs`, `futures.rs`, `error.rs` | module loading from strings, worker options (`LANGUAGE_HEAP_LIMIT`: the isolate's heap limit; `JsCore::out_of_memory` reports reaching it, `heap_limit_tests.rs`), future bridging |
+| `string_module_loader.rs`, `options.rs`, `futures.rs`, `error.rs` | module loading from strings, worker options (`LANGUAGE_HEAP_LIMIT`: the isolate's heap limit; `JsCore::out_of_memory` reports reaching it; the language then stays stopped until the executor restarts, `heap_limit_tests.rs`), future bridging |
 | `residual_lazy.rs`, `../../CUSTOM_DENO_SNAPSHOT.bin` | snapshot artifacts; `pnpm build` in `rust-executor/` rebuilds them when an input changed |
 
 ## Rules

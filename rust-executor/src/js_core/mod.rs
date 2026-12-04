@@ -54,12 +54,33 @@ pub struct JsCore {
 }
 
 /// The isolate reached its heap limit: its near-heap-limit callback stopped the script that
-/// ran and gave V8 just the headroom to unwind it. The isolate is not used again: its owner
-/// waits for [`JsCore::out_of_memory`] and drops it.
+/// ran and gave V8 [`HEAP_LIMIT_HEADROOM`] once, to unwind it. The isolate is not used again:
+/// its owner waits for [`JsCore::out_of_memory`] and drops it.
 #[derive(Default)]
 struct OutOfMemory {
     hit: std::sync::atomic::AtomicBool,
+    /// Wakes the one waiter, the language runtime's loop. `notify_one` keeps a permit when
+    /// that loop is not waiting yet; a second waiter would never wake.
     notify: tokio::sync::Notify,
+}
+
+/// The heap V8 gets past [`LANGUAGE_HEAP_LIMIT`], once, to unwind the script the limit
+/// stopped. A later hit gets none: the limit stays bounded, and V8 aborts the process
+/// rather than let one isolate grow without end.
+const HEAP_LIMIT_HEADROOM: usize = 64 * 1024 * 1024;
+
+impl OutOfMemory {
+    /// Records the hit and wakes the waiter. Returns the new heap limit for V8:
+    /// `current` plus the headroom the first time, `current` after.
+    fn near_heap_limit(&self, current: usize) -> usize {
+        let first = !self.hit.swap(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_one();
+        if first {
+            current + HEAP_LIMIT_HEADROOM
+        } else {
+            current
+        }
+    }
 }
 
 /// Per-language-instance runtime state.
@@ -219,8 +240,8 @@ impl JsCore {
             worker_options,
         );
 
-        // The headroom returned is what lets V8 unwind the terminated script instead of
-        // aborting the process; the isolate is dropped right after.
+        // The headroom returned (`OutOfMemory::near_heap_limit`) is what lets V8 unwind the
+        // terminated script instead of aborting the process; the isolate is dropped right after.
         let out_of_memory = Arc::<OutOfMemory>::default();
         {
             let isolate = worker.js_runtime.v8_isolate().thread_safe_handle();
@@ -228,12 +249,8 @@ impl JsCore {
             worker
                 .js_runtime
                 .add_near_heap_limit_callback(move |current, _initial| {
-                    out_of_memory
-                        .hit
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                    out_of_memory.notify.notify_one();
                     isolate.terminate_execution();
-                    current * 2
+                    out_of_memory.near_heap_limit(current)
                 });
         }
 
@@ -436,5 +453,27 @@ impl JsCore {
             self.event_loop_errors.clone(),
             resolve_fut,
         ))
+    }
+}
+
+#[cfg(test)]
+mod out_of_memory_tests {
+    use super::{OutOfMemory, HEAP_LIMIT_HEADROOM};
+
+    /// The isolate gets headroom past its limit once. If it reached the new limit again (the
+    /// terminated script or a later turn allocating), more headroom each time would let one
+    /// language grow the heap without end.
+    #[test]
+    fn the_heap_limit_grows_once_by_the_headroom() {
+        let oom = OutOfMemory::default();
+        let limit = super::LANGUAGE_HEAP_LIMIT;
+        assert_eq!(oom.near_heap_limit(limit), limit + HEAP_LIMIT_HEADROOM);
+        assert!(oom.hit.load(std::sync::atomic::Ordering::SeqCst));
+        let raised = limit + HEAP_LIMIT_HEADROOM;
+        assert_eq!(
+            oom.near_heap_limit(raised),
+            raised,
+            "no headroom a second time"
+        );
     }
 }
