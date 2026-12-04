@@ -636,7 +636,7 @@ pub fn handle_mount_delta_from_language(
     agent: crate::agent::AgentContext,
 ) {
     let seq = perspective_instance::next_mount_seq();
-    tokio::spawn(apply_pushed_mount_delta(
+    crate::languages::language_runtime_handle::spawn_host_task(apply_pushed_mount_delta(
         delta,
         language_address,
         seq,
