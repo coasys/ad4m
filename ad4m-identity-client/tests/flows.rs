@@ -1801,7 +1801,10 @@ async fn a_confirm_of_a_spent_offer_whose_add_is_another_claim_is_refused() {
     assert_eq!((linked.head.seq, linked.key_id.as_str()), (1, "d2"));
     assert_eq!(linked.record.unwrap(), 1);
     let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
-    assert_eq!(opened.record.devices.len(), 1);
+    assert_eq!(
+        opened.record.devices.keys().collect::<Vec<_>>(),
+        ["d1", "d2"]
+    );
     assert_eq!(opened.record.devices["d2"].name, "b.example");
 }
 
@@ -1963,7 +1966,7 @@ async fn revoke_ends_the_second_executors_key() {
     // The record leaves the revoked device out, and is no longer wrapped to it.
     assert_eq!(revoked.record.unwrap(), 4);
     let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
-    assert!(opened.record.devices.is_empty());
+    assert_eq!(opened.record.devices.keys().collect::<Vec<_>>(), ["d1"]);
     assert!(opened.record.pending_revocations.is_empty());
     let sealed = a.record().await.unwrap().unwrap();
     assert_eq!(sealed.record.wrapped.keys().collect::<Vec<_>>(), ["d1"]);
@@ -4722,6 +4725,153 @@ async fn a_record_a_revoked_writer_left_is_written_over() {
         "nothing of the refused version is kept"
     );
     assert_eq!(opened.recovery, recovery);
+}
+
+/// A push to the executor's own key waits while the newest version is a distrusted writer's:
+/// nothing of that version is used, so the entry is written before the key goes. While that
+/// write fails, nothing is sent and the push stays listed.
+#[tokio::test]
+async fn a_push_to_the_executor_over_a_distrusted_record_waits_for_its_entry() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let b = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 43).await;
+    let d2 = link_app(
+        &a,
+        &vault,
+        &did,
+        &b,
+        entry("Desk", DeviceKind::DesktopApp),
+        false,
+    )
+    .await;
+    let stolen_at = SystemClock.now() * 1000;
+    record::write(&b, &vault, &did, &[], &OsRandom)
+        .await
+        .unwrap();
+    // The revoke's own record write fails, so the stolen device's version stays the newest.
+    a.fake().refuse_record_puts.set(1);
+    revoke(
+        &a,
+        &vault,
+        &did,
+        std::slice::from_ref(&d2),
+        Some(stolen_at),
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    let pending = PendingPush {
+        scid: ad4m_identity_core::scid_of(&did).unwrap().to_string(),
+        key_id: "d1".into(),
+    };
+    vault.keep_push(&pending).unwrap();
+    let inbox_puts = || {
+        let methods = a.fake().methods();
+        methods.iter().filter(|m| *m == "identity.inboxPut").count()
+    };
+    let sent_before = inbox_puts();
+
+    a.fake().refuse_record_puts.set(1);
+    let retried = retry_pushes(&a, &vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&retried.pushes[..], [(id, Err(ClientError::Rpc(e)))] if id == "d1" && e.code == 503),
+        "{retried:?}"
+    );
+    assert_eq!(inbox_puts(), sent_before, "no key without an entry");
+    assert_eq!(vault.pending_pushes().unwrap(), vec![pending]);
+
+    let retried = retry_pushes(&a, &vault, &did, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert!(matches!(&retried.pushes[..], [(_, Ok(_))]), "{retried:?}");
+    assert!(matches!(retried.record, Some(Ok(_))), "{retried:?}");
+    assert!(vault.pending_pushes().unwrap().is_empty());
+    let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
+    assert_eq!(
+        opened.record.devices["d1"].holds_master,
+        HoldsMaster::Offered
+    );
+}
+
+/// `create` writes no record. The first write lists the executor's own device beside what it
+/// changes: a link does not leave it out.
+#[tokio::test]
+async fn the_first_record_write_lists_the_executors_device() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let b = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 61).await;
+    assert_eq!(record::read(&a, &vault, &did).await.unwrap(), None);
+
+    let d2 = link_app(
+        &a,
+        &vault,
+        &did,
+        &b,
+        entry("Desk", DeviceKind::DesktopApp),
+        false,
+    )
+    .await;
+    let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
+    assert_eq!(opened.version, 1);
+    assert_eq!(
+        opened.record.devices.keys().cloned().collect::<Vec<_>>(),
+        vec!["d1".to_string(), d2.clone()]
+    );
+    assert_eq!(opened.record.devices["d1"].name, "d1");
+    assert_eq!(opened.record.devices[&d2].name, "Desk");
+}
+
+/// A first write that names the executor's own device keeps that entry, and one that only
+/// renames or marks it finds it listed.
+#[tokio::test]
+async fn a_first_record_write_changes_the_executors_own_entry() {
+    for (entropy, change) in [
+        (
+            62,
+            Change::Device {
+                key_id: "d1".into(),
+                entry: entry("Laptop", DeviceKind::DesktopApp),
+            },
+        ),
+        (
+            63,
+            Change::Rename {
+                key_id: "d1".into(),
+                name: "Laptop".into(),
+            },
+        ),
+    ] {
+        let store = TestStore::new();
+        let a = custody(&store, 1);
+        let vault = MemoryVault::new();
+        let did = create(&a, &vault, entropy).await;
+        record::write(&a, &vault, &did, std::slice::from_ref(&change), &OsRandom)
+            .await
+            .unwrap();
+        let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
+        assert_eq!(opened.record.devices["d1"].name, "Laptop", "{change:?}");
+    }
+
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 64).await;
+    let holds = Change::HoldsMaster {
+        key_id: "d1".into(),
+        holds: HoldsMaster::Yes,
+    };
+    record::write(&a, &vault, &did, &[holds], &OsRandom)
+        .await
+        .unwrap();
+    let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
+    assert_eq!(opened.record.devices["d1"].holds_master, HoldsMaster::Yes);
 }
 
 /// A writer the receipt's seq does not let write is an error, not the K17 case: the record is

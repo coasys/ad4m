@@ -120,12 +120,16 @@ master key for the person.
   `Change`s; nothing else seals or writes a record. A step after a publish or a push (the
   record write, the push after a link) reports its own outcome in the answer (`Linked`,
   `Sent`, `Revoked`, `Taken`): the published event stands either way.
+- **With no record to build on, a write starts with this device.** Before the first write,
+  and over a distrusted writer's version, `record::write` starts from an empty record that
+  lists the executor's device (`generic_entry`), then applies its changes. A `write_if`
+  precondition sees `None` there, so it never takes that unwritten entry for a stored one.
 - **A distrusted writer does not stick the record.** When a `since` refuses the newest
   version's writer (K17), `record::read` answers `RecordError::Distrusted`, and
   `record::write` writes the next version over it (any other refusal is an error and writes
-  nothing): built on an empty record that lists this device alone (`generic_entry`),
-  with the recovery key that counts, since the store keeps only the newest version and the
-  client keeps no content. The other entries and pending revocations are lost.
+  nothing): started as above, with the recovery key that counts, since the store keeps only
+  the newest version and the client keeps no content. The other entries and pending
+  revocations are lost.
 - **A record write checks its log** (`record::write`, `check_used`) after its last await and
   right before `recordPut`: a log below the vault's mark or kept event, or on another branch,
   would seal the record key to a device that has since been revoked, and another flow of the

@@ -873,7 +873,9 @@ reader uses it. A writer still writes the version after it: the host keeps only 
 version and takes only that one plus one, so the record would take no write again. The writer
 builds that version on content it trusts and takes nothing from the refused one. A writer that
 keeps no record content starts from an empty record that lists its own device, and carries the
-recovery key and attestation that count (a device-signed write must copy them).
+recovery key and attestation that count (a device-signed write must copy them). With no record
+stored, such a writer starts the first version in the same way, from a record that lists its own
+device.
 
 A device entry's `holdsMaster` is `false`, `"offered"` or
 `true`; a pending revocation's `reason` is `left-host` or `account-deleted`. A device entry's

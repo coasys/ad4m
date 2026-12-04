@@ -17,13 +17,16 @@
 //! says the master key was used at or signed is refused before anything is sealed
 //! ([`ClientError::ServedLog`], [`ClientError::ForkedLog`]; `request::check_used`).
 //!
+//! **No record to build on.** Before the first write, and over a distrusted writer's version
+//! (below), [`write`] starts from an empty record that lists this device, with a generic entry
+//! ([`generic_entry`]), and then applies its changes.
+//!
 //! **A distrusted writer.** The newest version no longer opens when a revoke of its writer
 //! names a `since` at or before the store's receipt time (K17,
 //! [`RecordError::Distrusted`]; any other refusal stays an error). [`read`] refuses it. [`write`]
 //! still writes over it, or no later write would pass: the store keeps only the newest version
-//! and this client keeps no content, so the next version is built on an empty record that lists
-//! this device alone, with a generic entry ([`generic_entry`]) and the recovery key that counts.
-//! Nothing of the refused version is used.
+//! and this client keeps no content, so the next version starts as the first one does, with the
+//! recovery key that counts. Nothing of the refused version is used.
 //!
 //! A read checks the store's receipt before it trusts any field ([`decrypt_record`]): the
 //! store key the client trusts for signed heads signed over this identity, version and
@@ -293,8 +296,9 @@ pub async fn write<R: ExecutorRpc>(
     write_if(executor, vault, did, changes, &|_, _| Ok(()), random).await
 }
 
-/// A condition a write holds to: it sees the version the write builds on (`None` before the
-/// first write) and the log at the head, and refuses with the error the write answers.
+/// A condition a write holds to: it sees the record the write builds on (`None` before the
+/// first write, and over a distrusted writer's version) and the log at the head, and refuses
+/// with the error the write answers.
 pub type Precondition<'a> =
     &'a dyn Fn(Option<&PrivateRecord>, &KelChain) -> Result<(), ClientError>;
 
@@ -324,7 +328,6 @@ async fn write_from<R: ExecutorRpc>(
 ) -> Result<u64, ClientError> {
     for _ in 0..MAX_WRITES {
         let mut chain = chain_of(executor, did).await?;
-        // The record the next version builds on (`None` before the first write).
         let newest = read_at(executor, vault, did, &mut chain).await?;
         let (version, base, recovery, key_id) = match newest {
             Newest::Opened { opened, key_id } => (
@@ -333,20 +336,22 @@ async fn write_from<R: ExecutorRpc>(
                 opened.recovery,
                 key_id,
             ),
+            // Nothing of a refused version is used: no record to build on.
             Newest::Distrusted {
                 version,
                 recovery,
                 key_id,
                 ..
-            } => {
-                let mut own = PrivateRecord::default();
-                own.devices.insert(key_id.clone(), generic_entry(&key_id));
-                (version + 1, Some(own), recovery, key_id)
-            }
+            } => (version + 1, None, recovery, key_id),
             Newest::Missing { key_id } => (1, None, None, key_id),
         };
         check(base.as_ref(), &chain)?;
-        let mut record = base.unwrap_or_default();
+        // With no record to build on, the next one starts with this device.
+        let mut record = base.unwrap_or_else(|| {
+            let mut own = PrivateRecord::default();
+            own.devices.insert(key_id.clone(), generic_entry(&key_id));
+            own
+        });
         merge(&mut record, &chain, changes);
         // A `holdsMaster` for a device the record does not list would be a silent no-op that
         // its caller reports as done: refuse it instead.
