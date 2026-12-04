@@ -252,8 +252,8 @@ export class LinkServerDB {
         `INSERT INTO diffs (room_id, sequence, revision, author_did, timestamp, key_version, nonce, added, removed, ciphertext)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ),
-      diffsBetween: this.raw.prepare(
-        `SELECT ${DIFF_COLUMNS} FROM diffs WHERE room_id = ? AND sequence > ? AND sequence <= ? ORDER BY sequence ASC`
+      diffsAfter: this.raw.prepare(
+        `SELECT ${DIFF_COLUMNS} FROM diffs WHERE room_id = ? AND sequence > ? ORDER BY sequence ASC`
       ),
       diffAt: this.raw.prepare(`SELECT ${DIFF_COLUMNS} FROM diffs WHERE room_id = ? AND sequence = ?`),
 
@@ -426,7 +426,7 @@ export class LinkServerDB {
 
   /** The log after `since`, in sequence order, read lazily: the caller stops when its page is full. */
   *entriesSince(roomId: string, since: number): IterableIterator<LogEntry> {
-    for (const row of this.stmts.diffsBetween.iterate(roomId, since, Number.MAX_SAFE_INTEGER) as IterableIterator<DiffRow>) {
+    for (const row of this.stmts.diffsAfter.iterate(roomId, since) as IterableIterator<DiffRow>) {
       yield toEntry(row, unpackHashes(row.added), unpackHashes(row.removed));
     }
   }

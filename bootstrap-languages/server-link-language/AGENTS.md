@@ -126,21 +126,21 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   succeeding (BUG-103, BUG-115).
 - **An entry no key opens yet is held, never dropped.** `receive` stores
   `held/<sequence>` with the key version and moves the cursor past it.
-  `retryHeld()` (`setupKeyRing` calls it after every load; every pull ends
-  with it, after re-reading `/keys` while anything is held) reads the held
+  `retryHeld()` (only the pull calls it, at its end, after re-reading
+  `/keys` while anything is held; a key grant and init start a pull after
+  they load the ring) reads the held
   entries the ring now opens again from the log (`/sync` from the lowest
   held sequence − 1, a page at a time) and emits what each still decides
   in the room's present state, which later entries already set: its
   additions the room still holds and its removals the room still lacks
   (`POST /missing`). It emits a page's links, then releases its entries,
-  with no `await` between them, so two runs at once emit an entry once and
-  an emit that throws leaves the entries held. When an answer's sequence
+  with no `await` between them, so an emit that throws leaves the entries
+  held. One pull runs at a time and the data reset is the pull's own step,
+  so no other run and no reset touches the held entries while it reads
+  them. When an answer's sequence
   is below the cursor (an entry past it was applied while `/missing`
   answered, and may change a link the answer decides), it emits nothing and
-  the entries stay held for the next retry. When the cursor was reset
-  since the run read the held entries (`store.resetGeneration()` changed),
-  it stops without emitting or releasing: a held entry is known by its
-  sequence only, and the new render may hold another entry there. An entry the log no longer has, or
+  the entries stay held for the next retry. An entry the log no longer has, or
   one no key will open, is released without links.
 - **A batch the key it names does not open costs that batch only.** Its
   ciphertext or payload is malformed, and a key version is fixed by its

@@ -214,7 +214,7 @@ describe("sync: receivePush (the emitPerspectiveDiff trap)", () => {
         await syncModule.receivePush({ additions: [plain], removals: [], sequence: 5, revision: "f".repeat(64) });
 
         assert.deepEqual(emittedDiffs, []);
-        assert.equal(syncModule.hasHeldEntries(), false, "nothing is held for a key either");
+        assert.deepEqual(store.heldEntries(), [], "nothing is held for a key either");
         assert.equal(store.cursorSequence(), 5);
     });
 
@@ -269,12 +269,12 @@ describe("sync: an entry no key opens yet is held, then read again", () => {
         cursorAt(server, 0);
         await syncModule.receivePush(await server.commit({ additions: [link] }, rk2, 2)); // the ring only has 1
 
-        await syncModule.retryHeld();
+        await syncModule.catchUp();
         assert.deepEqual(emittedDiffs, [], "version 1 does not open it");
         assert.deepEqual(store.heldEntries(), [{ sequence: 1, keyVersion: 2 }]);
 
         keyRing = new Map([[1, TEST_KEY], [2, rk2]]);
-        await syncModule.retryHeld();
+        await syncModule.catchUp();
         assert.deepEqual(emittedDiffs, [{ additions: [link], removals: [] }]);
         assert.deepEqual(store.heldEntries(), []);
     });
@@ -293,11 +293,11 @@ describe("sync: an entry no key opens yet is held, then read again", () => {
         await syncModule.receivePush(await server.commit({ additions: [link] }, TEST_KEY));
         keyRing = new Map([[1, TEST_KEY]]);
 
-        await assert.rejects(() => syncModule.retryHeld(), /executor gone/);
+        await assert.rejects(() => syncModule.catchUp(), /executor gone/);
         assert.deepEqual(store.heldEntries(), [{ sequence: 1, keyVersion: 1 }]);
 
         fail = false;
-        await syncModule.retryHeld();
+        await syncModule.catchUp();
         assert.deepEqual(emittedDiffs, [{ additions: [link], removals: [] }]);
         assert.deepEqual(store.heldEntries(), []);
     });
@@ -322,7 +322,7 @@ describe("sync: an entry no key opens yet is held, then read again", () => {
 
         keyRing = new Map([[1, TEST_KEY], [2, rk2]]);
         const before = emittedDiffs.length;
-        await syncModule.retryHeld();
+        await syncModule.catchUp();
 
         assert.deepEqual(emittedDiffs.slice(before), [{ additions: [stays], removals: [goneForGood] }]);
         assert.deepEqual(store.heldEntries(), []);
@@ -340,7 +340,7 @@ describe("sync: an entry no key opens yet is held, then read again", () => {
         server.log[1] = spoiled(server.log[1]);
 
         keyRing = new Map([[1, TEST_KEY]]);
-        await syncModule.retryHeld();
+        await syncModule.catchUp();
 
         assert.deepEqual(emittedDiffs.flatMap((diff) => diff.additions), [a, b]);
         assert.deepEqual(store.heldEntries(), []);
@@ -357,12 +357,12 @@ describe("sync: an entry no key opens yet is held, then read again", () => {
         assert.equal(store.heldEntries().length, 6);
 
         keyRing = new Map([[1, TEST_KEY]]);
-        await syncModule.retryHeld();
+        await syncModule.catchUp();
 
         assert.deepEqual(await hashesOf(emittedDiffs.flatMap((diff) => diff.additions)), await hashesOf(links));
         assert.deepEqual(
             transport.callsTo("/sync").map((c) => new URL(c.url).searchParams.get("since")),
-            ["0", "2", "4"],
+            ["6", "0", "2", "4"],
         );
         assert.deepEqual(store.heldEntries(), []);
     });
@@ -423,17 +423,17 @@ describe("sync: an entry no key opens yet is held, then read again", () => {
         );
         keyRing = new Map([[1, TEST_KEY], [2, rk2]]);
 
-        await syncModule.retryHeld();
+        await syncModule.catchUp();
         assert.equal(emittedDiffs.length, 2, "only entry 3's addition: the answer is older than the cursor");
         assert.deepEqual(store.heldEntries(), [{ sequence: 2, keyVersion: 2 }]);
-        await syncModule.retryHeld();
+        await syncModule.catchUp();
         assert.equal(emittedDiffs.length, 2, "the room holds the link again: its removal is not emitted");
         assert.deepEqual(store.heldEntries(), []);
         assert.deepEqual(await executorView(), roomView(server));
         assert.deepEqual(await executorView(), [await wireLinkHash(link)]);
     });
 
-    it("a data reset while /missing answers leaves the hold the new render made at the same sequence", async () => {
+    it("a pull asked for while a held retry's /missing is out runs after it: its data reset keeps the hold its render made at the same sequence", async () => {
         const { server, transport } = setup();
         const [rk2, rk3] = [generateRoomKey(), generateRoomKey()];
         const stale = makeLink({ source: "before-reset" });
@@ -444,28 +444,29 @@ describe("sync: an entry no key opens yet is held, then read again", () => {
         keyRing = new Map([[1, TEST_KEY], [2, rk2]]);
 
         // While the retry's /missing is out, the server loses its data and
-        // gets two new entries; a pull renders the room again and holds the
-        // new entry 2, under a key version this member lacks.
-        let reset = false;
+        // gets two new entries, and a pull is asked for. It runs after the
+        // retry: it renders the room again and holds the new entry 2, under a
+        // key version this member lacks.
+        let second: Promise<void> | null = null;
         const fresh = makeLink({ source: "after-reset" });
         transport.route(
-            (url, m) => m === "POST" && new URL(url).pathname.endsWith("/missing") && !reset,
+            (url, m) => m === "POST" && new URL(url).pathname.endsWith("/missing") && second === null,
             async (_url, _m, body) => {
-                reset = true;
                 server.wipe();
                 await server.commit({ additions: [makeLink({ source: "x" })] }, TEST_KEY);
                 await server.commit({ additions: [stale, fresh] }, rk3, 3);
-                await syncModule.catchUp();
-                assert.deepEqual(store.heldEntries(), [{ sequence: 2, keyVersion: 3 }]);
+                second = syncModule.catchUp();
                 const { hashes } = JSON.parse(body) as { hashes: string[] };
                 return jsonResponse({ missing: hashes.filter((h) => !server.live.has(h)), sequence: server.head().sequence });
             },
         );
         emittedDiffs = [];
 
-        await syncModule.retryHeld();
+        await syncModule.catchUp();
+        await second;
 
-        assert.ok(reset);
+        assert.ok(second, "a pull was asked for during the retry");
+        assert.equal(transport.callsTo("/render").length, 1, "the second pull found the reset and rendered the room again");
         assert.deepEqual(store.heldEntries(), [{ sequence: 2, keyVersion: 3 }], "the new hold waits for key version 3");
         assert.deepEqual(emittedDiffs.flatMap((diff) => diff.additions), [makeLink({ source: "x" })], "only the new render's entry 1");
     });
@@ -486,7 +487,7 @@ describe("sync: an entry no key opens yet is held, then read again", () => {
         assert.equal(digest.mock.callCount(), pushed.length, "the applied entry: one hash a link");
 
         keyRing = new Map([[1, TEST_KEY], [2, rk2]]);
-        await syncModule.retryHeld();
+        await syncModule.catchUp();
         assert.equal(digest.mock.callCount(), pushed.length + held.length, "the retried entry: one hash a link");
         digest.mock.restore();
         assert.deepEqual(store.heldEntries(), []);
@@ -498,7 +499,7 @@ describe("sync: an entry no key opens yet is held, then read again", () => {
         cursorAt(server, 0);
         store.hold(7, 1);
 
-        await syncModule.retryHeld();
+        await syncModule.catchUp();
         assert.deepEqual(emittedDiffs, []);
         assert.deepEqual(store.heldEntries(), []);
     });
@@ -842,7 +843,7 @@ describe("sync: the pull", () => {
         assert.equal(store.heldEntries().length, 2, "the two live entries under version 2");
 
         keyRing = new Map([[1, TEST_KEY], [2, rk2]]);
-        await syncModule.retryHeld();
+        await syncModule.catchUp();
         assert.deepEqual(await executorView(), roomView(server));
     });
 

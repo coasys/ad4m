@@ -55,14 +55,12 @@ describe("store: held entries", () => {
         ]);
     });
 
-    it("isHeld and release work per sequence", () => {
+    it("release works per sequence", () => {
         store.hold(3, 1);
         store.hold(4, 1);
-        assert.equal(store.isHeld(3), true);
 
         store.release(3);
 
-        assert.equal(store.isHeld(3), false);
         assert.deepEqual(store.heldEntries(), [{ sequence: 4, keyVersion: 1 }]);
     });
 });

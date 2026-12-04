@@ -294,10 +294,8 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
       if (typeof commit === "string") return reply.code(400).send({ error: commit });
 
       const entry = ctx.db.commit(claims.roomId, commit, claims.did);
-      // A commit that changed nothing (a resend) has no place in the log. Its
-      // answer names no sequence: a member's cursor moves to a commit's
-      // sequence when it is the next one, and the room's latest could be
-      // another member's entry it has not applied yet.
+      // A commit that changed nothing (a resend) has no place in the log, so
+      // its answer names no sequence.
       if (!entry) return reply.send({});
 
       ctx.ws.broadcast(claims.roomId, { type: "diff", entry }, { excludeDid: claims.did });
