@@ -18,7 +18,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::anyhow;
-use anyhow::Error;
+use anyhow::Error as AnyError;
 
 use super::PerspectiveInstance;
 use crate::languages::capability::Capability;

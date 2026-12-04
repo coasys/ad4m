@@ -21,7 +21,7 @@ use crate::perspectives::flow_evaluator::RequiresQueryable;
 use crate::perspectives::model_query::QueryClasses;
 use crate::perspectives::sparql_store::{query_deadline, EvalGate, EvalStop};
 use anyhow::anyhow;
-use anyhow::Error;
+use anyhow::Error as AnyError;
 use futures::future::{BoxFuture, Shared};
 use futures::FutureExt;
 use std::collections::HashMap;

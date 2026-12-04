@@ -14,7 +14,7 @@
 //! triple stay: two peers that registered the same shape agree.
 
 use anyhow::anyhow;
-use anyhow::Error;
+use anyhow::Error as AnyError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};

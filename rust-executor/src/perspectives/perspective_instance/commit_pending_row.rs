@@ -4,7 +4,7 @@
 use super::{PerspectiveInstance, MAX_COMMIT_BYTES};
 use crate::languages::language::Language;
 use crate::types::PerspectiveDiff;
-use anyhow::Error;
+use anyhow::Error as AnyError;
 
 impl PerspectiveInstance {
     /// Send queued row `id` to the language: the whole row when it fits the cap, else
