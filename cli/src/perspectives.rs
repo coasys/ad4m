@@ -53,7 +53,7 @@ pub enum PerspectiveFunctions {
     /// Remove perspective with given uuid
     Remove { id: String },
 
-    /// Add link to perspective with given uuid
+    /// Add link to perspective with given uuid: source, target, then the optional predicate
     AddLink {
         id: String,
         source: String,
