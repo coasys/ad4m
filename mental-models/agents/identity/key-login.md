@@ -1,6 +1,6 @@
 # Key login
 
-A **key login** opens a session with a device key of a person's identity ([Person identity](person-identity.md)). The app signs a statement that holds a one-use challenge of the executor, and `user.loginWithKey` mints a grant that stays bound to that key.
+A **key login** opens a session with a device key of a person's identity ([Person identity](person-identity/README.md)). The app signs a statement that holds a one-use challenge of the executor, and `user.loginWithKey` mints a grant that stays bound to that key.
 
 **Why:** The key is the proof, so the app needs no password and no admin credential. The binding ties the session to the key log: when the key stops being valid, the session ends. The signed statement names the executor and the origin that the app connects to, so it opens a session on that executor only.
 

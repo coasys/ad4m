@@ -1,6 +1,6 @@
 # SFU
 
-The **SFU** (selective forwarding unit) is a WebRTC media server inside the executor, built on `str0m`. It holds **SFU rooms**, keyed by neighbourhood URL and room name. Each participant sends its media once, and the SFU forwards it to the others. A neighbourhood's **call policy** decides whether its calls use the SFU. The SFUs of several executors can form a **cascade** and pipe media between them.
+The **SFU** (selective forwarding unit) is a WebRTC media server inside the executor, built on `str0m`. It holds **SFU rooms**, keyed by neighbourhood URL and room name. Each participant sends its media once, and the SFU forwards it to the others. It does not transcode, so every participant's connection negotiates only codecs that every browser decodes: Opus, VP8 and VP9. A neighbourhood's **call policy** decides whether its calls use the SFU. The SFUs of several executors can form a **cascade** and pipe media between them.
 
 **Why:** In a **mesh** call every participant uploads its stream to every other participant, which fails beyond a few people. An SFU on an always-on executor needs one upload per participant. Media needs native UDP sockets and real-time code, so the SFU is in the executor, not in a language. How an app opens a call is on [Neighbourhood calls](../../../perspectives/neighbourhoods/calls.md).
 
@@ -29,6 +29,13 @@ Two checks decide who controls calls:
 | SFU room start and stop on one executor (`require_owner`) | the first local **owner** of the neighbourhood's perspective on that executor | `sfu_ws.rs` |
 
 `sfu.ensureMembership` lets the operator register any DID as a neighbourhood member, for tests and bridges.
+
+A simulcast sender sends one video as up to three layers, and the SFU forwards one of them to each receiver, within the receiver's bandwidth estimate (`LayerSelector` in [simulcast.rs](../../../../rust-executor/src/sfu/simulcast.rs)). It steps up one layer at a time:
+
+1. A 2 s hold starts when the estimate is at least 1.25 times the traffic with the cheapest step up.
+2. A dip does not end the hold. A collapse of the estimate, an estimator that cannot probe, a change of tracks or ceiling, a committed switch, or no step left does.
+3. At its end, only the cheapest step is granted, and only if the latest estimate is at least the traffic with that step. Else nothing is granted.
+4. A further step needs a new hold.
 
 | Limit | Value |
 |---|---|

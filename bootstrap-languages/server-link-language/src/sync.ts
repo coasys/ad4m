@@ -378,7 +378,7 @@ const MAX_RATE_LIMIT_WAIT_MS = 30_000;
  * A POST the server does not accept rejects, and the executor keeps the diff
  * in its pending-diffs queue (its database: retried with backoff, oldest
  * first, across restarts), so the language keeps no outbox of its own. The
- * executor batches bursts before they get here, up to about 1 MB of links
+ * executor batches bursts before they get here, up to about 3 MB of links
  * per commit.
  *
  * Nothing is written locally, nothing is emitted back and the cursor does not

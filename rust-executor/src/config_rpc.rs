@@ -334,7 +334,7 @@ fn next_start_accepts(values: &Map<String, Value>, start: &Ad4mConfig) -> Result
     merged.extend(start.config_overrides.clone());
     let file: ExecutorConfigFile =
         serde_json::from_value(Value::Object(merged)).map_err(|e| e.to_string())?;
-    let secrets = ExecutorSecrets::from_env(|name| std::env::var(name).ok(), &file)
+    let secrets = ExecutorSecrets::from_env(crate::config_file::process_env, &file)
         .map_err(|e| e.to_string())?;
     let mut next = file.to_ad4m_config(&secrets).map_err(|e| e.to_string())?;
     // `run` stops on SFU addresses it cannot use.
@@ -352,6 +352,11 @@ fn next_start_accepts(values: &Map<String, Value>, start: &Ad4mConfig) -> Result
     crate::config::refuse_custody_channel_with_multi_user(
         start.custody_channel == Some(true),
         next.enable_multi_user == Some(true),
+    )?;
+    crate::config::refuse_custody_channel_without_loopback_listener(
+        start.custody_channel == Some(true),
+        next.localhost,
+        &next.tls,
     )?;
     // The credential and the flag that allows none are not in the file: this start's.
     next.admin_credential.clone_from(&start.admin_credential);
@@ -918,6 +923,36 @@ mod tests {
             assert!(read_values(&path).unwrap().is_empty());
         }
         let written = set_config(&with_credential, true, multi_user, VALIDATOR_LIMIT)
+            .await
+            .unwrap();
+        assert!(written.refused.is_empty(), "{written:?}");
+    }
+
+    /// The custody channel needs a loopback listener: with it, a file that would bind only the
+    /// network is refused before it is written, as the next start would refuse it.
+    #[tokio::test]
+    async fn a_network_only_listener_is_invalid_with_the_custody_channel() {
+        let (_dir, path) = config_file("{}");
+        let network_only = set(json!({ "localhost": false }));
+        let mut custody = started(Some(&path), &[]);
+        custody.admin_credential = Some("operator".to_string().into());
+        custody.custody_channel = Some(true);
+
+        let refused = set_config(&custody, true, network_only.clone(), VALIDATOR_LIMIT)
+            .await
+            .unwrap();
+        assert_eq!(
+            reasons(&refused),
+            vec![("localhost".to_string(), RefusalReason::Invalid)]
+        );
+        assert_eq!(
+            refused.refused[0].detail.as_deref(),
+            Some(crate::config::CUSTODY_CHANNEL_WITHOUT_LOOPBACK_ERROR)
+        );
+        assert!(read_values(&path).unwrap().is_empty());
+
+        custody.custody_channel = None;
+        let written = set_config(&custody, true, network_only, VALIDATOR_LIMIT)
             .await
             .unwrap();
         assert!(written.refused.is_empty(), "{written:?}");

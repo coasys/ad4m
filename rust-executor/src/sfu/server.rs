@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 use log::{debug, error, info, warn};
 use str0m::change::SdpOffer;
 use str0m::channel::ChannelId;
-use str0m::format::Codec;
+use str0m::format::{Codec, FormatParams};
 use str0m::media::{
-    KeyframeRequest, KeyframeRequestKind, MediaData, MediaKind, MediaTime, Mid, Rid,
+    Frequency, KeyframeRequest, KeyframeRequestKind, MediaData, MediaKind, MediaTime, Mid, Rid,
 };
 use str0m::net::Protocol;
 use str0m::stats::PeerStats;
@@ -1424,12 +1424,31 @@ impl SfuServer {
         hosts: &[SocketAddr],
         advertised: Option<(SocketAddr, SocketAddr)>,
     ) -> Result<(Rtc, String), String> {
+        // The SFU does not transcode, and a browser may change its send codec
+        // within the negotiated list mid-call (libwebrtc does when an encoder
+        // fails). So a client leg negotiates only codecs every browser decodes:
+        // Opus, VP8, and VP9 profile 0 as the encoder's way out of VP8. H264
+        // is out because not every Firefox has it.
         // A client's downlink is estimated (TWCC) so its video layers can
         // follow it; see `simulcast`. Pipes, which this does not build, do not.
-        let mut rtc = Rtc::builder()
+        let mut config = Rtc::builder()
+            .clear_codecs()
+            .enable_opus(true, false)
+            .enable_vp8(true)
             .set_stats_interval(Some(PEER_STATS_INTERVAL))
-            .enable_bwe(Some(Bitrate::kbps(BWE_START_KBPS)))
-            .build(Instant::now());
+            .enable_bwe(Some(Bitrate::kbps(BWE_START_KBPS)));
+        config.codec_config().add_config(
+            98.into(),
+            Some(99.into()),
+            Codec::Vp9,
+            Frequency::NINETY_KHZ,
+            None,
+            FormatParams {
+                profile_id: Some(0),
+                ..FormatParams::default()
+            },
+        );
+        let mut rtc = config.build(Instant::now());
 
         if hosts.is_empty() {
             return Err("The SFU has no address to offer".to_string());
@@ -7066,8 +7085,9 @@ mod tests {
         use str0m::media::{Frequency, Pt};
 
         /// A caller whose codec config numbers PTs the way a browser does:
-        /// `firefox` gets opus 109 and VP8 120 (+RTX 121); otherwise str0m's
-        /// defaults, which are Chrome's (opus 111, VP8 96 + RTX 97).
+        /// `firefox` gets opus 109, VP8 120 (+RTX 121) and VP9 122 (+RTX
+        /// 123), and no H264; otherwise str0m's defaults, which are Chrome's
+        /// (opus 111, VP8 96 + RTX 97).
         /// `video_only` negotiates a VP8-only caller — one with no common
         /// codec for audio or for other video codecs.
         fn browser_rtc(firefox: bool, video_only: bool, addr: SocketAddr) -> Rtc {
@@ -7097,6 +7117,19 @@ mod tests {
                     None,
                     FormatParams::default(),
                 );
+                if !video_only {
+                    codecs.add_config(
+                        122.into(),
+                        Some(123.into()),
+                        Codec::Vp9,
+                        Frequency::NINETY_KHZ,
+                        None,
+                        FormatParams {
+                            profile_id: Some(0),
+                            ..FormatParams::default()
+                        },
+                    );
+                }
             }
             let mut rtc = config.build(Instant::now());
             rtc.add_local_candidate(Candidate::host(addr, "udp").unwrap());
@@ -7444,6 +7477,101 @@ mod tests {
             assert_eq!(vp8.pt, Pt::new_with_value(120));
             assert_eq!(at_b.len(), 1, "only VP8 may arrive: {at_b:?}");
             assert_eq!(b.peer.drops_logged.len(), 1, "two dropped packets log once");
+        }
+
+        /// The SFU does not transcode, so a caller's leg negotiates only codecs
+        /// every browser decodes, whatever else the caller offers.
+        #[test]
+        fn a_client_leg_negotiates_only_codecs_every_browser_decodes() {
+            let room = RoomId::new("neighbourhood://test", "room");
+            // Alice offers str0m's default codecs: opus, VP8, H264, VP9 and more.
+            let mut a = call_end(
+                false,
+                false,
+                "203.0.113.20:50000",
+                "192.168.0.10:40000",
+                "did:key:alice",
+                &room,
+            );
+            // Another caller's tracks, offered outbound by the SFU.
+            plumb(
+                &mut a,
+                &ParticipantId::next(),
+                &[
+                    (Mid::from("aud"), MediaKind::Audio),
+                    (Mid::from("vid"), MediaKind::Video),
+                ],
+            );
+
+            let codecs = |rtc: &mut Rtc, mid: Mid| -> Vec<Codec> {
+                rtc.writer(mid)
+                    .expect("a negotiated mid")
+                    .payload_params()
+                    .map(|p| p.spec().codec)
+                    .collect()
+            };
+            // What Alice may send on her own mids, in the order she tries them.
+            assert_eq!(codecs(&mut a.caller, a.mid_audio.unwrap()), [Codec::Opus]);
+            assert_eq!(codecs(&mut a.caller, a.mid_video), [Codec::Vp8, Codec::Vp9]);
+            // What the SFU may send her on the mids it offered.
+            let offered: Vec<Mid> = a.peer.tracks_out.keys().copied().collect();
+            assert_eq!(offered.len(), 2);
+            for mid in offered {
+                let negotiated = codecs(&mut a.peer.rtc, mid);
+                assert!(
+                    negotiated == [Codec::Opus] || negotiated == [Codec::Vp8, Codec::Vp9],
+                    "mid {mid} negotiated {negotiated:?}"
+                );
+            }
+        }
+
+        /// A browser whose encoder fails moves to the next codec it negotiated.
+        /// A receiver without H264 (some Firefox builds) still gets the video.
+        #[test]
+        fn a_sender_that_changes_codec_still_reaches_a_receiver_without_h264() {
+            let room = RoomId::new("neighbourhood://test", "room");
+            let mut a = call_end(
+                false,
+                false,
+                "203.0.113.20:50000",
+                "192.168.0.10:40000",
+                "did:key:alice",
+                &room,
+            );
+            let mut b = call_end(
+                true,
+                false,
+                "203.0.113.30:50000",
+                "192.168.0.10:40001",
+                "did:key:bob",
+                &room,
+            );
+            plumb(&mut b, &a.pid, &[(a.mid_video, MediaKind::Video)]);
+
+            const FRAME: &[u8] = b"alice's frame in her second codec";
+            let writer = a.caller.writer(a.mid_video).expect("Alice's video mid");
+            let second = writer
+                .payload_params()
+                .nth(1)
+                .expect("a codec to move to")
+                .pt();
+            writer
+                .write(second, Instant::now(), MediaTime::from_90khz(3_000), FRAME)
+                .unwrap();
+
+            let start = Instant::now();
+            let mut now = start;
+            for _ in 0..100 {
+                exchange(&mut a, now, start);
+                exchange(&mut b, now, start);
+                relay(&mut a, &mut b);
+                now += Duration::from_millis(1);
+            }
+            assert!(
+                b.caller_seen.media.iter().any(|d| &*d.data == FRAME),
+                "Bob never got Alice's second codec; dropped: {:?}",
+                b.peer.drops_logged
+            );
         }
     }
 }

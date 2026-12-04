@@ -141,10 +141,17 @@ mod import_tests;
 mod telepresence_tests;
 
 /// The most one commit from the pending-diff queue, or of the shared links sent after a
-/// publish or by the fallback sync, carries, serialized: about 3 s of upload at 0.36 MB/s,
-/// so a failed commit loses little and the language's queue frees soon. A single link above
-/// it goes alone. An immediate commit (empty queue) is not split.
-pub(crate) static MAX_COMMIT_BYTES: usize = 1_000_000;
+/// publish or by the fallback sync, carries, serialized. A single link above it goes alone.
+/// `commit` sends a larger diff to the queue, which splits it.
+///
+/// The limit is the Holochain entry: p-diff-sync stores a diff of up to 500 links as one
+/// entry, and an entry holds at most 4,000,000 bytes. Its msgpack is 0.93 to 1.0 times this
+/// JSON, so 3 MB keeps a margin of 25%. The other limits are far: the server link language
+/// refuses more than 10 MiB of JSON; a 3 MB commit seals (brotli, AES-GCM) in about 0.25 s
+/// against the 60 s call deadline, takes about 27 MiB of isolate heap, and posts about 0.8 MB.
+/// A larger cap does not make a publish faster: 100k links over loopback took as long at 4
+/// and 8 MB as at 1 and 3 MB.
+pub(crate) static MAX_COMMIT_BYTES: usize = 3_000_000;
 static MAX_PENDING_DIFFS_COUNT: usize = 150;
 static MAX_PENDING_SECONDS: u64 = 3;
 static IMMEDIATE_COMMITS_COUNT: usize = 20;
@@ -10154,7 +10161,7 @@ mod tests {
         let device = DeviceKey {
             id: chain.state().next_device_id(),
             sign: bot.key(),
-            enc: ad4m_identity_core::encode_x25519_multikey(&[seed + 1; 32]),
+            enc: crate::identity::device::enc_key_of(&bot.key()).unwrap(),
             life: KeyLife::Bot(BotScope {
                 can: vec!["read".into()],
                 expires: start + 2,
