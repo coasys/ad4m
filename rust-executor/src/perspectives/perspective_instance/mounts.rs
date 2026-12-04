@@ -504,8 +504,9 @@ impl PerspectiveInstance {
         };
         self.register_shapes_with(Vec::new(), extra, &classes, caller)
             .await?;
-        // Check that the empty entry won: an entry that arrived meanwhile
-        // can still be dated after it.
+        // Check that the empty entry won: an entry dated up to
+        // `future_slack` ahead can arrive between the read above and the
+        // write. Then the shapes are already gone; the error says so.
         if let Some(still) = self
             .purposes_in_force()
             .await?
@@ -514,7 +515,8 @@ impl PerspectiveInstance {
         {
             return Err(anyhow!(
                 "unmount of purpose {purpose} did not take effect: a newer entry keeps \
-                 {still} in force"
+                 {still} in force, but the shapes of its classes were removed; register \
+                 them again"
             ));
         }
         if let Some(lang) = language {
