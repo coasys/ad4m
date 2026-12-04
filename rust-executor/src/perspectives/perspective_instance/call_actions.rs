@@ -572,19 +572,52 @@ impl PerspectiveInstance {
     }
 
     /// Refuse, before the first call, a call whose language this
-    /// perspective has not given to the class it writes for.
+    /// perspective has not given to the class it writes for: the call's
+    /// language must be held by a purpose in force here, and that purpose
+    /// must claim the class whose shape the write uses (resolved as the
+    /// write resolves it, so a bare name checks the IRI it reaches).
     ///
     /// A shape is a shared link any member may write, so a member can
     /// give a class a setter that calls any interaction on any installed
-    /// language; another member's ordinary write then makes that call
-    /// under their own identity (final review P1-1). The mount engine
-    /// (#1914) narrows this: the call's language must be held by a
-    /// purpose in force, and that purpose must claim the class. Without
-    /// the mount engine there are no purposes, so this build does not
-    /// check. Even with the check the hole is only narrowed, not closed:
-    /// a member who can write a shape can also write a mount entry for
-    /// the language. Closing it needs governance to check DNA links.
-    async fn authorise_call_sources(&self, _calls: &[CallRun]) -> Result<(), AnyError> {
+    /// language; another member's ordinary write would then make that
+    /// call under their own identity (final review P1-1). This check
+    /// narrows that to the languages and classes `perspective.mounts`
+    /// shows. It does not close it: a member who can write a shape can
+    /// also write a mount entry for the language, and activating an
+    /// installed language needs no prompt. Full closure needs governance
+    /// to check DNA links (mount entries and shapes) before they count.
+    async fn authorise_call_sources(&self, calls: &[CallRun]) -> Result<(), AnyError> {
+        if calls.is_empty() {
+            return Ok(());
+        }
+        let purposes = self.purposes_in_force().await?;
+        for run in calls {
+            let (lang, _) = LanguageController::parse_expr_url(&run.source)
+                .map_err(|e| anyhow!("call action source {:?}: {e}", run.source))?;
+            let classes = run.classes.join(", ");
+            let purpose = purposes
+                .values()
+                .find(|p| p.language() == Some(lang.as_str()))
+                .ok_or_else(|| {
+                    anyhow!(
+                        "call action of {classes} refused: language {lang} is held by no purpose \
+                         in force in this perspective (no purpose in force holds it)"
+                    )
+                })?;
+            for class in &run.classes {
+                let iri = self
+                    .get_shape(class)
+                    .map(|shape| shape.target_class.clone())
+                    .unwrap_or_else(|_| class.clone());
+                if !purpose.classes().iter().any(|claimed| *claimed == iri) {
+                    return Err(anyhow!(
+                        "call action of {iri} refused: purpose {} holds language {lang} but \
+                         does not claim class {iri}",
+                        purpose.purpose
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 

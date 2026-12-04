@@ -1659,3 +1659,68 @@ pub(super) fn untrusted_author(message: &str) -> Option<String> {
     let author = rest.split(" and is not templated").next()?.trim();
     (!author.is_empty()).then(|| author.to_string())
 }
+
+#[cfg(test)]
+impl PerspectiveInstance {
+    /// Test support for call actions (final review P1-1): put in force, as a
+    /// remote member's signed entry, a purpose per language a call source of
+    /// `shape_json` names (not "this"), claiming the shape's target class.
+    /// Nothing is read or mirrored: the shape stays as registered.
+    pub(crate) async fn hold_call_purposes(&self, shape_json: &str) {
+        let shape: Value = serde_json::from_str(shape_json).unwrap();
+        let target = shape["target_class"].as_str().unwrap().to_string();
+        let mut actions: Vec<&Value> = Vec::new();
+        for key in ["constructor_actions", "destructor_actions"] {
+            actions.extend(shape[key].as_array().into_iter().flatten());
+        }
+        for property in shape["properties"].as_array().into_iter().flatten() {
+            for key in ["setter", "adder", "remover"] {
+                actions.extend(property[key].as_array().into_iter().flatten());
+            }
+        }
+        let languages: BTreeSet<String> = actions
+            .into_iter()
+            .filter(|a| a["action"] == "call")
+            .filter_map(|a| a["source"].as_str())
+            .filter(|s| *s != "this")
+            .filter_map(|s| LanguageController::parse_expr_url(s).ok().map(|(l, _)| l))
+            .collect();
+        for lang in languages {
+            self.hold_purpose(&format!("calls-{lang}"), &lang, vec![target.clone()])
+                .await;
+        }
+    }
+
+    /// Test support: put in force, as a remote member's signed entry,
+    /// `purpose` holding `lang` and claiming `classes`.
+    pub(crate) async fn hold_purpose(&self, purpose: &str, lang: &str, classes: Vec<String>) {
+        use super::mount_entry::SharedMount;
+        use crate::agent::signatures::TestSigner;
+        use crate::types::LinkStatus;
+        // Claims add up: a later entry of the purpose keeps the classes an
+        // earlier one claimed.
+        let mut claimed: Vec<String> = self
+            .purposes_in_force()
+            .await
+            .unwrap()
+            .get(purpose)
+            .map(|p| p.classes().to_vec())
+            .unwrap_or_default();
+        for class in classes {
+            if !claimed.contains(&class) {
+                claimed.push(class);
+            }
+        }
+        let entry = SharedMount::mount(purpose, lang, None, claimed)
+            .to_link()
+            .unwrap();
+        let mut link = LinkExpression::from(
+            TestSigner::generate()
+                .sign_at(entry, chrono::Utc::now() - chrono::Duration::seconds(1)),
+        );
+        link.status = Some(LinkStatus::Shared);
+        assert!(link.compute_proof_valid());
+        self.persist_remote_diff(crate::types::PerspectiveDiff::from_additions(vec![link]))
+            .unwrap();
+    }
+}

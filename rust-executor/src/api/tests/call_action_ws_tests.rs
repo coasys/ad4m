@@ -18,6 +18,7 @@ async fn mount_thing_perspective(shape: &str) -> Registered {
     let (mut p, _shapes, ctx) =
         crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
     p.register_shape_json(shape, &ctx).await.unwrap();
+    p.hold_call_purposes(shape).await;
     let uuid = p.persisted.load().uuid.clone();
     crate::perspectives::register_perspective(uuid.clone(), p);
     Registered(uuid)
@@ -327,6 +328,11 @@ async fn mutate_link_constructor_dispatches_initial_collection_calls() {
     }]);
     shape["properties"][4]["adder"] = shape["properties"][1]["setter"].clone();
     let p = mount_thing_perspective(&shape.to_string()).await;
+    // Every call is on "this": hold the language for the class by hand.
+    crate::perspectives::get_perspective(&p.0)
+        .unwrap()
+        .hold_purpose("calls", &lang, vec!["mounttest://MountThing".to_string()])
+        .await;
     let result = call(
         "perspective.mutate",
         json!({"uuid":p.0,"ops":[{
@@ -561,6 +567,7 @@ async fn m2b_mounted_collection() -> (String, Registered, String) {
         )
         .await
         .unwrap();
+    perspective.hold_call_purposes(&shape.to_string()).await;
     interact(
         &format!("{lang}://project"),
         "outsideChange",
@@ -699,6 +706,10 @@ async fn m1b_malformed_adder_precedes_remover_call() {
         )
         .await
         .unwrap();
+    crate::perspectives::get_perspective(&p.0)
+        .unwrap()
+        .hold_call_purposes(&shape.to_string())
+        .await;
     let err = call("perspective.mutate", json!({"uuid":p.0,"ops":[{"op":"update","class":"MountThing","id":id,"remove":{"children":["test://sole"]},"add":{"children":["test://replacement"]}}]})).await.unwrap_err();
     assert!(err.1.contains("mixes call and link"), "{err:?}");
     assert_eq!(call_count(&lang).await, 1);
@@ -761,6 +772,10 @@ async fn m1b_invalid_call_source_precedes_remover_call() {
         )
         .await
         .unwrap();
+    crate::perspectives::get_perspective(&p.0)
+        .unwrap()
+        .hold_call_purposes(&shape.to_string())
+        .await;
     call("perspective.mutate", json!({"uuid":p.0,"ops":[{"op":"update","class":"MountThing","id":id,"remove":{"children":["test://sole"]},"add":{"children":["test://replacement"]}}]})).await.unwrap_err();
     assert_eq!(call_count(&lang).await, 1);
 }
@@ -779,6 +794,10 @@ async fn m1b_required_collection_allows_call_add_after_link_remove() {
         )
         .await
         .unwrap();
+    crate::perspectives::get_perspective(&p.0)
+        .unwrap()
+        .hold_call_purposes(&shape.to_string())
+        .await;
     call("perspective.mutate", json!({"uuid":p.0,"ops":[{"op":"update","class":"MountThing","id":id,"remove":{"children":["test://sole"]},"add":{"children":["test://replacement"]}}]})).await.unwrap();
     let calls = interact(&format!("{lang}://project"), "calls", json!({}))
         .await
