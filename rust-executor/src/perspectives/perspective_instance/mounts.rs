@@ -1765,10 +1765,7 @@ impl PerspectiveInstance {
         let entry = SharedMount::mount(purpose, lang, None, claimed)
             .to_link()
             .unwrap();
-        let mut link = LinkExpression::from(
-            TestSigner::generate()
-                .sign_at(entry, at),
-        );
+        let mut link = LinkExpression::from(TestSigner::generate().sign_at(entry, at));
         link.status = Some(LinkStatus::Shared);
         assert!(link.compute_proof_valid());
         self.persist_remote_diff(crate::types::PerspectiveDiff::from_additions(vec![link]))
