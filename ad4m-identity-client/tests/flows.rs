@@ -18,7 +18,7 @@ use ad4m_identity_client::{
     SystemClock, Vault, ViaExecutor,
 };
 use ad4m_identity_core::build::{cosign, Signer};
-use ad4m_identity_core::link::{self, OfferKind, OfferString};
+use ad4m_identity_core::link::{self, DeviceString, OfferKind, OfferString};
 use ad4m_identity_core::words;
 use ad4m_identity_core::{did_of, Event, Op};
 use async_trait::async_trait;
@@ -107,6 +107,8 @@ struct TestExecutor {
     swap_incept: Cell<bool>,
     /// `identity.openOffer` answers another offer id.
     other_offer_id: Cell<bool>,
+    /// `identity.openOffer` calls.
+    opened: Cell<usize>,
 }
 
 impl TestExecutor {
@@ -122,6 +124,7 @@ impl TestExecutor {
             tamper_claim: Cell::new(None),
             swap_incept: Cell::new(false),
             other_offer_id: Cell::new(false),
+            opened: Cell::new(0),
         }
     }
 
@@ -150,6 +153,51 @@ impl TestExecutor {
             return Err(Self::refused(code, &page));
         }
         Ok(page)
+    }
+
+    /// Claims `offer` with the device key. `r` is set for the ticket of a device string this
+    /// executor showed, whose match code covers it; a claim of an offer string passes `None`.
+    async fn claim_offer(
+        &self,
+        offer: OfferString,
+        hint: Option<&str>,
+        r: Option<&str>,
+    ) -> Result<Value, RpcError> {
+        let s = link::decode_secret(&offer.s).unwrap();
+        let claim = link::make_claim(
+            &offer.scid,
+            &offer.offer_id,
+            *s,
+            &self.device,
+            self.device_enc(),
+            false,
+            hint.map(str::to_string),
+        )
+        .unwrap();
+        let (code, body) = self
+            .store
+            .send(
+                "POST",
+                &format!("/v1/offers/{}/{}/claim", offer.scid, offer.offer_id),
+                Some(&serde_json::to_value(&claim).unwrap()),
+                None,
+            )
+            .await;
+        if code != 201 && code != 200 {
+            return Err(Self::refused(code, &body));
+        }
+        self.joins
+            .borrow_mut()
+            .push((offer.offer_id.clone(), offer.scid.clone()));
+        Ok(json!({
+            "did": did_of(&offer.scid),
+            "offerId": offer.offer_id,
+            "matchCode": link::match_code(&offer.scid, &offer.offer_id, &self.device_key(), r),
+            "kind": body["kind"],
+            "expires": body["expires"],
+            // An executor with an operator record: its claims need no accept.
+            "needsAccept": false,
+        }))
     }
 
     /// Records the identity when its log lists this executor's key.
@@ -312,6 +360,7 @@ impl ExecutorRpc for TestExecutor {
                 }))
             }
             "identity.openOffer" => {
+                self.opened.set(self.opened.get() + 1);
                 let offer = &p["signedOffer"];
                 let scid = offer["offer"]["scid"].as_str().unwrap();
                 let (code, body) = self
@@ -359,42 +408,11 @@ impl ExecutorRpc for TestExecutor {
                 Ok(body)
             }
             "identity.claimOffer" => {
-                let offer = OfferString::parse_link(p["offer"].as_str().unwrap())
-                    .or_else(|_| OfferString::parse(p["offer"].as_str().unwrap()))
+                let link = p["offer"].as_str().unwrap();
+                let offer = OfferString::parse_link(link)
+                    .or_else(|_| OfferString::parse(link))
                     .unwrap();
-                let s = link::decode_secret(&offer.s).unwrap();
-                let claim = link::make_claim(
-                    &offer.scid,
-                    &offer.offer_id,
-                    s,
-                    &self.device,
-                    self.device_enc(),
-                    false,
-                    p["hint"].as_str().map(str::to_string),
-                )
-                .unwrap();
-                let (code, body) = self
-                    .store
-                    .send(
-                        "POST",
-                        &format!("/v1/offers/{}/{}/claim", offer.scid, offer.offer_id),
-                        Some(&serde_json::to_value(&claim).unwrap()),
-                        None,
-                    )
-                    .await;
-                if code != 201 && code != 200 {
-                    return Err(Self::refused(code, &body));
-                }
-                self.joins
-                    .borrow_mut()
-                    .push((offer.offer_id.clone(), offer.scid.clone()));
-                Ok(json!({
-                    "did": did_of(&offer.scid),
-                    "offerId": offer.offer_id,
-                    "matchCode": link::match_code(&offer.scid, &offer.offer_id, &self.device_key()),
-                    "kind": body["kind"],
-                    "expires": body["expires"],
-                }))
+                self.claim_offer(offer, p["hint"].as_str(), None).await
             }
             "identity.joinStatus" => {
                 let offer_id = p["offerId"].as_str().unwrap();
@@ -761,6 +779,7 @@ async fn link_adds_a_second_executor_with_one_unlock_and_one_match_code() {
         &vault,
         &did,
         OfferKind::Node,
+        None,
         STORE_URL,
         &SystemClock,
         &OsRandom,
@@ -797,6 +816,110 @@ async fn link_adds_a_second_executor_with_one_unlock_and_one_match_code() {
     assert_eq!(vault.unlocks(), vec![MasterUse::Link]);
 }
 
+/// An offer bound to a scanned device string: its ticket carries the offer string's fields and
+/// the signed offer bound to its key, another key's claim is refused, and the bound device
+/// links with a match code that covers the string's `r`, as the device computes it.
+#[tokio::test]
+async fn a_bound_offer_takes_only_its_device_and_gives_its_ticket() {
+    let store = TestStore::new();
+    let a = ViaExecutor::new(TestExecutor::new(&store, 1));
+    let b = ViaExecutor::new(TestExecutor::new(&store, 2));
+    let stranger = ViaExecutor::new(TestExecutor::new(&store, 3));
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 8).await;
+
+    let device_key = b.rpc().device_key();
+    let r = bs58::encode([7u8; link::DEVICE_R_LEN]).into_string();
+    let device = DeviceString {
+        sign: device_key.clone(),
+        enc: b.rpc().device_enc(),
+        r: r.clone(),
+        exp: SystemClock.now() + 300,
+        hint: None,
+        store: STORE_URL.into(),
+    };
+    let flow = LinkFlow::open(
+        &a,
+        &vault,
+        &did,
+        OfferKind::Device,
+        Some(&device),
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    let ticket = flow.ticket();
+    assert_eq!(ticket.offer_string().encode(), flow.offer_string());
+    assert_eq!(
+        ticket.signed_offer.offer.device_key.as_deref(),
+        Some(device_key.as_str())
+    );
+    let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
+    let now = SystemClock.now();
+    link::verify_offer(&ticket.signed_offer, &chain, now).unwrap();
+
+    let refused = claim(&stranger, &flow.offer_string(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, 403, "{}", refused.message);
+    // The bound device takes the ticket from its pre-join inbox, with its string's `r`.
+    let claimed_b = b
+        .rpc()
+        .claim_offer(ticket.offer_string(), None, Some(&r))
+        .await
+        .unwrap();
+    // The genuine device's claim passes the holder's bound check (`verify_claim_view`).
+    let claimed = flow.wait_for_claim().await.unwrap();
+    assert_eq!(claimed.device_key, device_key);
+    assert_eq!(claimed.match_code, claimed_b["matchCode"]);
+    assert_eq!(flow.confirm(&claimed).await.unwrap().seq, 1);
+    // What the surface signs to push the ticket uses the flow's unlock too.
+    let signer = flow.signer().unwrap();
+    assert_eq!(
+        Some(signer.key()),
+        chain.state().current_master().map(|m| m.sign.clone())
+    );
+    assert_eq!(vault.unlocks(), vec![MasterUse::Link]);
+}
+
+/// A device string past its `exp` opens no offer: the device no longer reads its inbox.
+#[tokio::test]
+async fn an_expired_device_string_opens_no_offer() {
+    let store = TestStore::new();
+    let a = ViaExecutor::new(TestExecutor::new(&store, 1));
+    let b = TestExecutor::new(&store, 2);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 9).await;
+    let device = DeviceString {
+        sign: b.device_key(),
+        enc: b.device_enc(),
+        r: bs58::encode([7u8; link::DEVICE_R_LEN]).into_string(),
+        exp: SystemClock.now() - 1,
+        hint: None,
+        store: STORE_URL.into(),
+    };
+    let refused = LinkFlow::open(
+        &a,
+        &vault,
+        &did,
+        OfferKind::Device,
+        Some(&device),
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .err()
+    .expect("an expired device string is refused");
+    assert!(
+        matches!(&refused, ClientError::Protocol(m) if m.contains("expired")),
+        "{refused}"
+    );
+    assert_eq!(a.rpc().opened.get(), 0);
+}
+
 /// A confirm whose publish fails keeps the flow: confirming again, while the claim is still
 /// `claimed`, spends it under the same unlock.
 #[tokio::test]
@@ -811,6 +934,7 @@ async fn a_confirm_after_a_failed_publish_succeeds() {
         &vault,
         &did,
         OfferKind::Node,
+        None,
         STORE_URL,
         &SystemClock,
         &OsRandom,
@@ -858,6 +982,7 @@ async fn confirm_after_the_offers_expiry_within_the_grace_signs_the_add() {
         &vault,
         &did,
         OfferKind::Node,
+        None,
         STORE_URL,
         &clock,
         &OsRandom,
@@ -887,6 +1012,7 @@ async fn waiting_past_the_offers_expiry_answers_expired_not_the_vault() {
         &vault,
         &did,
         OfferKind::Node,
+        None,
         STORE_URL,
         &clock,
         &OsRandom,
@@ -913,6 +1039,7 @@ async fn revoke_ends_the_second_executors_key() {
         &vault,
         &did,
         OfferKind::Node,
+        None,
         STORE_URL,
         &SystemClock,
         &OsRandom,
@@ -958,6 +1085,7 @@ async fn revoke_ends_the_second_executors_key() {
         &vault,
         &did,
         OfferKind::Node,
+        None,
         STORE_URL,
         &SystemClock,
         &OsRandom,
@@ -988,6 +1116,7 @@ async fn three_executors() -> (
             &vault,
             &did,
             OfferKind::Node,
+            None,
             STORE_URL,
             &SystemClock,
             &OsRandom,
@@ -1094,6 +1223,7 @@ async fn a_swapped_claim_view_is_refused(entropy: u8, tamper: fn(&mut Value)) {
         &vault,
         &did,
         OfferKind::Node,
+        None,
         STORE_URL,
         &SystemClock,
         &OsRandom,
@@ -1146,6 +1276,7 @@ async fn a_link_without_the_master_key_never_opens_an_offer() {
             &empty,
             &did,
             OfferKind::Node,
+            None,
             STORE_URL,
             &SystemClock,
             &OsRandom
@@ -1189,6 +1320,7 @@ async fn an_open_offer_answer_for_another_offer_is_refused() {
         &vault,
         &did,
         OfferKind::Node,
+        None,
         STORE_URL,
         &SystemClock,
         &OsRandom,
@@ -1219,6 +1351,7 @@ async fn a_vault_key_that_is_not_the_current_master_opens_no_offer() {
         &wrong,
         &did,
         OfferKind::Node,
+        None,
         STORE_URL,
         &SystemClock,
         &OsRandom,
