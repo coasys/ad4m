@@ -523,8 +523,10 @@ pub async fn take_master<R: ExecutorRpc>(
 /// app's store — and the entry is written again from what the vault keeps then, so a
 /// `true` never stands for a copy a `remove_master` already took. Each write carries the
 /// device's holder fact for the same index, signed by its device key, when the caller is
-/// the custody service ([`ViaExecutor::sign_holder_fact`]).
-pub(crate) async fn hold_mark<R: ExecutorRpc>(
+/// the custody service ([`ViaExecutor::sign_holder_fact`]). Public for a custody service whose
+/// keep landed but whose mark write failed: it calls this again later, and the write follows
+/// what the vault keeps then.
+pub async fn hold_mark<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
     did: &str,
