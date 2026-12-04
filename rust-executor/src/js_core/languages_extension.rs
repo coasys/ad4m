@@ -10,6 +10,7 @@ use crate::{
     types::{PerspectiveExpression, PerspectiveState},
 };
 
+use super::language_kv::{language_kv_delete, language_kv_get, language_kv_list, language_kv_put};
 use super::IsolateState;
 
 lazy_static::lazy_static! {
@@ -226,6 +227,8 @@ pub fn init_isolate_state(state: IsolateState) {
     ISOLATE_STATE.with(|cell| {
         *cell.borrow_mut() = Some(state);
     });
+    // The storage calls from now on go to this language's store.
+    super::language_kv::reset();
 }
 
 /// Read the current isolate state (for use in op functions).
@@ -288,6 +291,10 @@ deno_core::extension!(
         language_storage_directory,
         language_address,
         language_settings,
+        language_kv_get,
+        language_kv_put,
+        language_kv_delete,
+        language_kv_list,
     ],
     esm_entry_point = "ext:language_service/languages_extension.js",
     esm = [dir "src/js_core", "languages_extension.js"]

@@ -9,11 +9,12 @@ import { createInterface } from "node:readline";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sfuScenario } from "../helpers/sfu/harness.js";
-import { Call } from "../helpers/sfu/e2e/call.js";
+import { Call, connectionState } from "../helpers/sfu/e2e/call.js";
 import { Hearing, type Heard, PauseWatch, toneFor, toneSource, wrtc } from "../helpers/sfu/e2e/media.js";
 import type { Snapshot } from "../helpers/sfu/e2e/protocol.js";
 import { specPeerConnection } from "../helpers/sfu/e2e/webrtc.js";
-import type { World } from "../helpers/sfu/e2e/world.js";
+import { Participant } from "../helpers/sfu/e2e/participant.js";
+import type { World, WorldUser } from "../helpers/sfu/e2e/world.js";
 import { pollUntil } from "../utils/utils.js";
 import { e1TwoUsers } from "../helpers/sfu/e2e/scenarios/e1-two-users.js";
 import { e2ManyUsers } from "../helpers/sfu/e2e/scenarios/e2-many-users.js";
@@ -281,16 +282,19 @@ describe("SFU: end to end through the SDK", function () {
     const call = new Call({ users } as unknown as World, "space", "room", () => {}, null);
     call.present.add("u1");
     call.present.add("u2");
-    const snapshot = (from: { did: string; tone: number | null }, pausedMs = 0) => ({
+    const snapshot = (from: { did: string; tone: number | null }, pausedMs = 0, packetsSent = 100) => ({
       sessions: [{ agentDid: from.did, audioFrames: 500, audioRecent: 100, tone: from.tone, videoFrames: 0, videoRecent: 0, width: 0, height: 0 }],
       pausedMs,
+      sent: { audio: { bytes: 0, packets: packetsSent }, video: {} },
     }) as unknown as Snapshot;
     const check = (u1: Snapshot, u2: Snapshot, holding: boolean) => call.hearsEveryone()(new Map([["u1", u1], ["u2", u2]]), holding);
     const fine = snapshot({ did: users.u2.did, tone: toneFor(1) });
     const hearsSilence = (pausedMs = 0) => snapshot({ did: users.u1.did, tone: null }, pausedMs);
 
     expect(check(fine, snapshot({ did: users.u1.did, tone: toneFor(0) }), true)).to.deep.equal([]);
-    expect(check(fine, hearsSilence(), true), "silence, nobody paused").to.deep.equal([`u2 hears silence from u1, who sends ${toneFor(0)} Hz`]);
+    expect(check(fine, hearsSilence(), true), "silence, nobody paused").to.deep.equal([
+      `u2 hears silence from u1, who sends ${toneFor(0)} Hz (u1 sent 100 audio packets, stood still 0 ms; u2 sent 100 audio packets, stood still 0 ms)`,
+    ]);
     expect(check(snapshot({ did: users.u2.did, tone: toneFor(1) }, 900), hearsSilence(), true), "the sender stood still").to.deep.equal([]);
     expect(check(fine, hearsSilence(900), true), "the receiver stood still").to.deep.equal([]);
     expect(check(snapshot({ did: users.u2.did, tone: toneFor(1) }, 120), hearsSilence(), true), "a pause too short to silence anything").to.have.length(1);
@@ -298,7 +302,23 @@ describe("SFU: end to end through the SDK", function () {
     expect(
       check(snapshot({ did: users.u2.did, tone: toneFor(1) }, 900), snapshot({ did: users.u1.did, tone: toneFor(1) }), true),
       "a wrong tone always counts",
-    ).to.deep.equal([`u2 hears ${toneFor(1)} Hz (u2's tone) from u1, who sends ${toneFor(0)} Hz`]);
+    ).to.deep.equal([
+      `u2 hears ${toneFor(1)} Hz (u2's tone) from u1, who sends ${toneFor(0)} Hz (u1 sent 100 audio packets, stood still 900 ms; u2 sent 100 audio packets, stood still 0 ms)`,
+    ]);
+  });
+
+  it("a failed check names what each participant's connections were doing", () => {
+    const snapshot = {
+      state: "active",
+      peerStates: { sfu: "disconnected" },
+      recoveries: 2,
+      errors: ["boom"],
+      selectedRemotes: ["127.0.0.1:4000"],
+      sent: { audio: { bytes: 1, packets: 7 }, video: { f: { bytes: 1, packets: 3 }, h: { bytes: 1, packets: 4 } } },
+    } as unknown as Snapshot;
+    expect(connectionState(new Map([["u2", snapshot]]))).to.equal(
+      'state: u2: active, peers {"sfu":"disconnected"}, 2 recoveries, 1 errors, sent 7 audio 7 video packets, media via 127.0.0.1:4000',
+    );
   });
 
   it("the PR set runs every scenario not timed throughout, without its holds; the timing set runs every timed part", async () => {
@@ -364,6 +384,40 @@ describe("SFU: end to end through the SDK", function () {
     } finally {
       pc.close();
     }
+  });
+
+  describe("a participant process that dies before it is ready", () => {
+    const child = join(dirname(fileURLToPath(import.meta.url)), "../helpers/sfu/e2e/start-crash-child.ts");
+    const user = { name: "u1", did: "did:test:u1" } as WorldUser;
+    const start = async (mode: string) => {
+      process.env.E2E_START_CRASH = mode;
+      process.env.E2E_START_MARKER = join(mkdtempSync(join(tmpdir(), "e2e-start-crash-")), "marker");
+      try {
+        return await Participant.start(user, "u1", child);
+      } finally {
+        delete process.env.E2E_START_CRASH;
+        delete process.env.E2E_START_MARKER;
+      }
+    };
+
+    it("is started again once when a signal ended it", async () => {
+      const participant = await start("signal-once");
+      try {
+        expect(participant.exit, "the second process runs").to.equal(null);
+      } finally {
+        participant.kill();
+      }
+    });
+
+    it("is an error when the second process dies of a signal too", async () => {
+      const error = await start("signal-always").then(() => null, (e: Error) => e);
+      expect(error?.message).to.equal("u1's process ended before it was ready (SIGSEGV)");
+    });
+
+    it("is an error at once when it exited with a code", async () => {
+      const error = await start("exit").then(() => null, (e: Error) => e);
+      expect(error?.message).to.equal("u1's process ended before it was ready (3)");
+    });
   });
 
   it("a participant knows when its process stood still", async () => {

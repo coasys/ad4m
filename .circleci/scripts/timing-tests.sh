@@ -6,8 +6,6 @@
 #   timing-tests.sh filter   the nextest filterset that selects the listed tests;
 #                            rust-tests runs `not (<filter>)`, so every test runs in
 #                            one of the two jobs
-#   timing-tests.sh skip     the libtest arguments that skip them, one per line:
-#                            --exact, then --skip <name> for each
 #
 # A name that no longer names a test selects nothing: its test, if renamed, runs in
 # rust-tests. TIMING_TESTS=<file> reads another list.
@@ -32,6 +30,5 @@ names() {
 
 case "${1:-}" in
   filter) names | sed 's/.*/test(=&)/' | paste -sd'|' - ;;
-  skip) echo --exact; names | sed 's/^/--skip\n/' ;;
-  *) die "usage: timing-tests.sh filter | skip" ;;
+  *) die "usage: timing-tests.sh filter" ;;
 esac

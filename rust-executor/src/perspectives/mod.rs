@@ -353,7 +353,7 @@ pub async fn add_perspective(
         perspectives.insert(handle.uuid.clone(), RwLock::new(p));
     }
 
-    publish_to_owners(
+    publish_list_event(
         Topic::PerspectiveAdded,
         event_recipients(&handle),
         PerspectiveEvent {
@@ -381,6 +381,18 @@ pub(crate) fn event_recipients(handle: &PerspectiveHandle) -> Vec<String> {
 /// perspective's [`event_recipients`]): one event per audience, not one per owner.
 pub(crate) fn publish_to_owners(topic: Topic, owners: Vec<String>, payload: impl Serialize) {
     get_global_pubsub_sync().publish_event(Event::new(topic, Audience::Dids(owners), payload));
+}
+
+/// Publishes a perspective list event (`perspective-added`, `-updated`, `-removed`) to the
+/// owners and to the operator: `perspective.all` lists every perspective to the operator, so
+/// the operator must hear every change to that list. Link and state events use
+/// [`publish_to_owners`].
+fn publish_list_event(topic: Topic, owners: Vec<String>, payload: impl Serialize) {
+    get_global_pubsub_sync().publish_event(Event::new(
+        topic,
+        Audience::DidsAndOperator(owners),
+        payload,
+    ));
 }
 
 /// End every live query the RPC connection `connection_id` opened.
@@ -513,7 +525,7 @@ pub async fn update_perspective_with(
     }
     let handle = result?;
 
-    publish_to_owners(
+    publish_list_event(
         Topic::PerspectiveUpdated,
         event_recipients(&handle),
         PerspectiveEvent {
@@ -595,7 +607,7 @@ pub async fn remove_perspective(uuid: &str) -> Option<PerspectiveInstance> {
         }
 
         let recipients = event_recipients(&instance.persisted.snapshot());
-        publish_to_owners(
+        publish_list_event(
             Topic::PerspectiveRemoved,
             recipients,
             PerspectiveRemovedEvent {
@@ -609,10 +621,9 @@ pub async fn remove_perspective(uuid: &str) -> Option<PerspectiveInstance> {
 }
 
 pub fn handle_perspective_diff_from_link_language(diff: PerspectiveDiff, language_address: String) {
-    tokio::spawn(handle_perspective_diff_from_link_language_impl(
-        diff,
-        language_address,
-    ));
+    crate::languages::language_runtime_handle::spawn_host_task(
+        handle_perspective_diff_from_link_language_impl(diff, language_address),
+    );
 }
 
 /// A `mountDelta` a mounted language pushed through `emitSignal` (design
@@ -800,10 +811,9 @@ pub fn handle_sync_state_changed_from_link_language(
     state: PerspectiveState,
     language_address: String,
 ) {
-    tokio::spawn(handle_sync_state_changed_from_link_language_impl(
-        state,
-        language_address,
-    ));
+    crate::languages::language_runtime_handle::spawn_host_task(
+        handle_sync_state_changed_from_link_language_impl(state, language_address),
+    );
 }
 
 pub async fn handle_sync_state_changed_from_link_language_impl(
@@ -831,7 +841,9 @@ pub fn handle_telepresence_signal_from_link_language(
         signal.verify_signatures();
         publish_telepresence_signal(handle, signal, recipient_did);
     } else {
-        // Slow path: need to look up perspective by language address
+        // Slow path: need to look up perspective by language address. Not
+        // `spawn_host_task`: a signal must not wait behind the language's diff ingests,
+        // and signals need no order.
         tokio::spawn(handle_telepresence_signal_from_link_language_impl(
             signal,
             language_address,

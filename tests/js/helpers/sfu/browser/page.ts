@@ -61,7 +61,11 @@ export interface PageReport {
   outbound: { audioPt: number | null; videoPt: number | null };
   sdp: SdpPayloadTypes[];
   /** Each live connection's states and candidates, for a failure's message. */
-  connections: { connection: string; ice: string; signaling: string; local: string[]; remote: string[]; pair: string | null }[];
+  connections: {
+    connection: string; ice: string; signaling: string; local: string[]; remote: string[]; pair: string | null;
+    /** This connection's video sender, to tell a sender that stopped from a path that dropped it. */
+    sendVideo: { direction: string | null; currentDirection: string | null; track: string | null; packetsSent: number; framesEncoded: number; limit: string | null } | null;
+  }[];
   joinError: string | null;
   sessionErrors: string[];
 }
@@ -263,7 +267,27 @@ export function installCallHarness(): void {
           pair = `${describe(stats.get(s.localCandidateId))} -> ${describe(stats.get(s.remoteCandidateId))}`;
         }
       });
-      connectionReports.push({ connection: pc.connectionState, ice: pc.iceConnectionState, signaling: pc.signalingState, local, remote, pair });
+      // The video transceiver this connection sends on: its direction, its track, and what it encoded and sent.
+      let sendVideo: PageReport["connections"][number]["sendVideo"] = null;
+      const videoTransceiver = pc.getTransceivers().find((t) => t.sender.track?.kind === "video");
+      if (videoTransceiver) {
+        const sender = videoTransceiver.sender;
+        sendVideo = {
+          direction: videoTransceiver.direction,
+          currentDirection: videoTransceiver.currentDirection,
+          track: sender.track ? `${sender.track.readyState}${sender.track.muted ? " muted" : ""}${sender.track.enabled ? "" : " disabled"}` : null,
+          packetsSent: 0,
+          framesEncoded: 0,
+          limit: null,
+        };
+        (await sender.getStats()).forEach((s: any) => {
+          if (s.type !== "outbound-rtp" || s.kind !== "video") return;
+          sendVideo!.packetsSent += s.packetsSent ?? 0;
+          sendVideo!.framesEncoded += s.framesEncoded ?? 0;
+          sendVideo!.limit ??= s.qualityLimitationReason ?? null;
+        });
+      }
+      connectionReports.push({ connection: pc.connectionState, ice: pc.iceConnectionState, signaling: pc.signalingState, local, remote, pair, sendVideo });
     }
     return {
       state: session?.getState() ?? "none",

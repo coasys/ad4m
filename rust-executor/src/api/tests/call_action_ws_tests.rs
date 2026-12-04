@@ -795,3 +795,6 @@ mod m1c;
 
 #[path = "call_action_m1d_tests.rs"]
 mod m1d;
+
+#[path = "call_action_m1e_tests.rs"]
+mod m1e;

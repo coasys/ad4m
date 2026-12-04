@@ -135,6 +135,16 @@ describe("thresholds.json", () => {
     assert.equal(limitsFor({ job: "integration-tests-sfu", metric: "sfu.suite.duration_ms" }, rules).ceiling, 1800000);
   });
 
+  test("an LLM maximum, the slowest single call, needs 3 times its median; the other latencies 1.5 times", () => {
+    const rules = loadThresholds();
+    for (const suite of ["rust", "js_model"]) {
+      const limits = (stat) => limitsFor({ job: "llm-e2e", metric: `llm.${suite}.latency_ms.${stat}` }, rules);
+      assert.deepEqual(limits("max"), { factor: 3, min_delta: 1000 });
+      assert.deepEqual(limits("median"), { factor: 1.5, min_delta: 1000 });
+      assert.deepEqual(limits("p90"), { factor: 1.5, min_delta: 1000 });
+    }
+  });
+
   test("the agent-scale rules: later rules win, a growth is a ratio, a leak has a ceiling of 0", () => {
     const rules = loadThresholds();
     const limits = (metric) => limitsFor({ job: "agent-scale", metric }, rules);

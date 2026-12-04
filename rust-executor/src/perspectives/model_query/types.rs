@@ -281,7 +281,7 @@ where
 /// Reusable across contexts that need to identify "the subtree under node X
 /// linked via predicate P": query-time filtering (e.g. "all Messages belonging
 /// to Channel X" as a `parent` filter on `ModelQueryInput`) AND write-time
-/// scoping (e.g. AutoProcessor's `existing_scope` / `mint_scope` fields — the
+/// scoping (e.g. AutoProcessor's `existing_scope` / `mint_scopes` fields — the
 /// former constrains dedup lookups; the latter turns each new mint into a
 /// child link under the given node).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

@@ -1,6 +1,7 @@
 version: 2.1
 
-# Scheduled pipelines (Project Settings → Triggers) set this true.
+# The GitHub workflow nightly-trigger.yml starts the nightly pipeline every night with this set
+# true, through CircleCI's API. A scheduled pipeline (Project Settings → Triggers) can set it too.
 # In-config `triggers: schedule` is deprecated and does not show up under
 # "Scheduled Pipelines"; on the GitHub-App project it also never reaches
 # resource class `coasys/marvin` (legacy org `gh/coasys/ad4m` still fires
@@ -58,9 +59,74 @@ references:
 # halted the light jobs, so the light jobs run when a draft turns ready).
 
 commands:
+  free_disk:
+    description: "Fail at once with a clear message when the runner's disk is nearly full, after removing what this CI created and can rebuild (#2021)"
+    steps:
+      - run:
+          name: Check free disk space
+          # Runs first in `fix_workdir`, before checkout: a full disk breaks checkout and the
+          # `fix_workdir` step with "HEAD.lock" errors that hide the cause. The limit is
+          # `CI_MIN_FREE_GB` (15; a job sets its own). Below it, this step removes only paths
+          # this CI makes, stage by stage, and checks again after each:
+          #   1. leftovers of earlier runs under ~/.cache/ad4m-ci (artifacts, unpacked
+          #      packages, feed-scale's data dir),
+          #   2. this runner's own `target/` in the working directory (Cargo rebuilds it).
+          # It never removes a path that a running executor names or that changed in the last
+          # 60 minutes (a concurrent job's), and nothing outside these paths. Still below the
+          # limit: it prints the largest directories and fails. Only the runner's owner can
+          # free the rest. scripts/ci-free-disk.test.sh runs this block from the config.
+          command: |
+            min_gb="${CI_MIN_FREE_GB:-15}"
+            cache="${XDG_CACHE_HOME:-$HOME/.cache}/ad4m-ci"
+            free_gb() { df -Pk "$1" | awk 'NR == 2 { print int($4 / 1048576) }'; }
+            # The workdir and the home directory can be on different disks: the smaller counts.
+            free_now() {
+              local a b
+              a="$(free_gb .)"
+              b="$(free_gb "$HOME")"
+              echo $((a < b ? a : b))
+            }
+            enough() { [ "$(free_now)" -ge "$min_gb" ]; }
+            echo "free_disk: $(free_now) GB free, limit $min_gb GB"
+            df -h . "$HOME" /tmp || true
+            if enough; then exit 0; fi
+            echo "free_disk: below the limit -- removing what this CI created and can rebuild"
+            in_use="$(pgrep -a -f 'ad4m-executor run' || true)"
+            reclaim() {
+              [ -e "$1" ] || return 0
+              case "$in_use" in *"$1"*) echo "free_disk: kept $1 (a running executor uses it)"; return 0 ;; esac
+              # $2 = own: this runner's own workdir, which no other job uses at this moment.
+              if [ "${2:-}" != own ] && [ -n "$(find "$1" -mmin -60 -print -quit 2>/dev/null)" ]; then
+                echo "free_disk: kept $1 (changed in the last 60 minutes)"
+                return 0
+              fi
+              echo "free_disk: removing $1 ($(du -sh "$1" 2>/dev/null | cut -f1))"
+              rm -rf "$1"
+            }
+            for dir in "$cache"/*/artifacts "$cache"/*/unpacked "$cache"/feed-scale/tmp; do
+              reclaim "$dir"
+              if enough; then break; fi
+            done
+            if ! enough && [ -f Cargo.toml ] && [ -d target ]; then
+              reclaim "$PWD/target" own
+            fi
+            if enough; then
+              echo "free_disk: $(free_now) GB free now"
+              exit 0
+            fi
+            echo "free_disk: ERROR: only $(free_now) GB free; this job needs $min_gb GB (CI_MIN_FREE_GB)." >&2
+            echo "free_disk: nothing more that this CI created can go. The runner's owner must free the disk." >&2
+            df -h . "$HOME" /tmp >&2 || true
+            echo "free_disk: largest directories:" >&2
+            for dir in . "$cache" "$HOME/.cache" "$HOME/.local/state"; do
+              if [ -d "$dir" ]; then timeout 120 du -xh --max-depth=1 "$dir" 2>/dev/null | sort -rh | head -8 >&2 || true; fi
+            done
+            exit 1
+
   fix_workdir:
     description: "Recover from a corrupted or incomplete .git and stale local branches before checkout (#1325)"
     steps:
+      - free_disk
       - run:
           name: Fix corrupted working directory
           # Runs before `checkout` in every job. Each runner instance keeps one persistent
@@ -680,6 +746,11 @@ jobs:
           name: Test the fix_workdir step
           command: bash scripts/ci-fix-workdir.test.sh
       - run:
+          # Fake df, scratch home and workdir; about a second. The free_disk step above
+          # frees only CI-owned leftovers, and fails with a message when that is not enough (#2021).
+          name: Test the free_disk step
+          command: bash scripts/ci-free-disk.test.sh
+      - run:
           # Fake executor, local git repo, local HTTP server; about a second. The nightly
           # coasys-spaces job's executor fetch, skip and model check.
           name: Test coasys-spaces.sh
@@ -689,6 +760,11 @@ jobs:
           # feed-scale job's skip, data dir and calls to the performance history.
           name: Test feed-scale.sh
           command: bash scripts/feed-scale.test.sh
+      - run:
+          # Fake sudo and apt, no root, no network; about a second. The browser libraries'
+          # install waits while another job on the runner host holds apt's lock.
+          name: Test install-browser-deps.sh
+          command: bash tests/js/scripts/install-browser-deps.test.sh
       - run:
           # Fake curl with fixture PRs, no network; about a second. The heavy_gate decision.
           name: Test should-run-heavy.sh
@@ -704,6 +780,10 @@ jobs:
           # ci/heavy-suites status: CircleCI reads, the new pipeline, every pending (heavy-suites.yml).
           name: Test heavy-suites-pr.sh
           command: bash .github/scripts/heavy-suites-pr.test.sh
+      - run:
+          # Fake pnpm, no network, no waiting. The snapshot publish runs again on pkg.pr.new's 500.
+          name: Test pkg-pr-new-publish.sh
+          command: bash .github/scripts/pkg-pr-new-publish.test.sh
       - build_adam
       - build_integration_inputs
       - run:
@@ -935,15 +1015,12 @@ jobs:
           name: cargo fmt --check
           command: cargo fmt --check
 
-  # rust-executor's tests twice, on one compile: cargo-nextest first (one process per test,
-  # in parallel; .config/nextest.toml, profile `ci`), then the serial `cargo test`, which
-  # also runs the doc-tests and catches a test that fails only after other tests ran in the
-  # same process. Both use --release and the default features in rust-executor/, so the
-  # serial run reuses the test binaries nextest built. It runs when nextest failed too, and
-  # the job fails if either run failed. The JUnit report of the nextest run gives per-test
-  # times in the job's Tests tab. Neither run takes the tests that depend on wall-clock time
-  # (.config/timing-tests.txt): rust-tests-timing runs them in the nightly. The PR filter is
-  # `not (<list>)` and the nightly's is `<list>`, so every test runs in one of the two.
+  # rust-executor's tests under cargo-nextest: one process per test, in parallel
+  # (.config/nextest.toml, profile `ci`). nextest runs no doc-tests; the crate's are all
+  # `ignore`. The JUnit report gives per-test times in the job's Tests tab. The run leaves
+  # out the tests that depend on wall-clock time (.config/timing-tests.txt):
+  # rust-tests-timing runs them in the nightly. The PR filter is `not (<list>)` and the
+  # nightly's is `<list>`, so every test runs in one of the two.
   rust-tests:
     machine: true
     resource_class: coasys/marvin
@@ -966,17 +1043,6 @@ jobs:
             rm -f target/nextest/ci/junit.xml
             cd rust-executor
             cargo nextest run --release --profile ci -E "not ($(bash ../.circleci/scripts/timing-tests.sh filter))"
-          no_output_timeout: 30m
-      - run:
-          # Unit tests, the crate's integration tests and doc-tests, one at a time; the
-          # crate's `pnpm test` script, without the timing tests.
-          name: rust-executor tests
-          when: always
-          command: |
-            set -euo pipefail
-            cd rust-executor
-            mapfile -t skip < <(bash ../.circleci/scripts/timing-tests.sh skip)
-            cargo test --release -- --test-threads=1 "${skip[@]}"
           no_output_timeout: 30m
       - store_test_results:
           path: target/nextest/ci/junit.xml
@@ -1190,7 +1256,6 @@ jobs:
             # The install's own host check knows no 25.04 package names, so it is skipped
             # here; the script installs the libraries, and the launch checks them again.
             PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS=1 pnpm exec playwright-core install chromium firefox webkit
-            sudo apt-get update -qq
             ./scripts/install-browser-deps.sh
       - run:
           name: Run cross-browser SFU and mesh call tests
@@ -1224,7 +1289,6 @@ jobs:
           command: |
             cd ./tests/js
             PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS=1 pnpm exec playwright-core install chromium
-            sudo apt-get update -qq
             ./scripts/install-browser-deps.sh
       - run:
           name: Prepare the local test languages
@@ -1621,6 +1685,8 @@ jobs:
   # them in a thin executor image. Sovereign needs a privately built image and
   # skips here; every OpenClaw and Hermes route is required, so a failure or a
   # skip (e.g. an image that cannot be pulled) fails the job.
+  # It needs Docker on the runner host; no resource class provides that by
+  # itself (.circleci/AGENTS.md), so the first check fails before the build.
   integration-tests-agent-harness:
     machine: true
     resource_class: coasys/marvin
@@ -1631,11 +1697,22 @@ jobs:
       - run:
           name: Clear results and artifacts from earlier runs on this host
           command: rm -rf /tmp/agent-harness-results /tmp/agent-harness-artifacts
-      - setup_integration_test_environment:
-          build_binaries: true
       - run:
           name: Check Docker
-          command: docker info --format 'Docker {{.ServerVersion}}, {{.NCPU}} CPUs'
+          command: |
+            if ! command -v docker >/dev/null 2>&1; then
+              problem="no docker command on PATH"
+            elif ! server="$(docker info --format 'Docker {{.ServerVersion}}, {{.NCPU}} CPUs')"; then
+              problem="docker is installed, but this user cannot use the Docker daemon"
+            else
+              echo "$server"
+              exit 0
+            fi
+            echo "ERROR: $problem. Runner host $(hostname), user $(id -un), resource class coasys/marvin." >&2
+            echo "The runner owner must give this user a working Docker Engine (.circleci/AGENTS.md, Runner hosts)." >&2
+            exit 1
+      - setup_integration_test_environment:
+          build_binaries: true
       - run:
           name: Build the executor image from this commit's binaries
           command: bash tests/agent-harness/interop/executor/build-image.sh
@@ -1745,7 +1822,6 @@ jobs:
           # Usually a no-op: integration-tests-sfu-browsers installs the same libraries nightly.
           name: Install Chromium's system libraries
           command: |
-            sudo apt-get update -qq
             ./tests/js/scripts/install-browser-deps.sh
       - run:
           name: Build we-web with the Coasys seed
@@ -1791,6 +1867,9 @@ jobs:
       WE_REF: << pipeline.parameters.we-ref >>
       # Not /tmp: a million messages make a data dir of tens of GB. preflight empties it.
       FEED_SCALE_ARTIFACTS: /home/marvin/.cache/ad4m-ci/feed-scale/artifacts
+      # A run needs 40 GB (FEED_SCALE_MIN_FREE_GB); free_disk frees stale CI data first and
+      # fails at the start, not after the build.
+      CI_MIN_FREE_GB: "40"
       # The record's `pipeline` field (scripts/perf/record reads it from here only).
       PERF_PIPELINE_NUMBER: << pipeline.number >>
     steps:
@@ -1822,7 +1901,6 @@ jobs:
       - run:
           name: Install Chromium's system libraries
           command: |
-            sudo apt-get update -qq
             ./tests/js/scripts/install-browser-deps.sh
       - run:
           name: Build we-web
@@ -1896,6 +1974,57 @@ jobs:
           when: always
           path: test-artifacts
           destination: agent-scale-logs
+
+  # How the server link language and the link server hold up as a room grows
+  # (tests/js/tests/link-scale.test.ts): two executors in multi-user mode, no Holochain, one
+  # link server, over loopback and over the throttling proxy's `wan` profile. Per profile and
+  # room size (1000, 5000, 20000 links): publish, join (key, first query, all links, a small
+  # call's latency), small commits, an offline catch-up; then a ramp of diffs for the largest
+  # the other executor holds in time (`max_received_diff_links`; expects coasys/ad4m#2043's
+  # batched commits); then a large room (LINK_SCALE_LARGE, 100000 links, loopback, three
+  # executors: join, restart, catch-up, peak memory, language directory size). First the link
+  # server's large-room bench. Metrics carry `params: {links, profile}` (the large room adds
+  # `member`); scripts/perf/check judges them by the
+  # `link-scale` rules in scripts/perf/thresholds.json. The test fails only on a functional
+  # error (a link that never arrives, no key, a commit retried without end, a ramp step that
+  # hangs, an executor that exits, a language directory of 1 MB or more). Nightly only, in
+  # `nightly-llm-e2e`, in a serial group of its own; it builds its own binaries.
+  link-scale:
+    machine: true
+    resource_class: coasys/marvin
+    steps:
+      - setup_integration_test_environment:
+          local: true
+          build_binaries: true
+      - run:
+          # link-server/dist comes from build_adam (build-libs builds it); this installs the
+          # native better-sqlite3 module its runtime needs.
+          name: Install link-server dependencies
+          command: pnpm --filter @coasys/link-server install
+      - run:
+          name: Prepare the local test languages
+          command: cd ./tests/js && pnpm run prepare-test-local
+      - perf_setup
+      - run:
+          # Writes $PERF_RESULTS_DIR/link-server-bench.json.
+          name: Run the link server's large-room bench
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            set -o pipefail
+            cd ./link-server && pnpm run bench 2>&1 | tee "$TEST_ARTIFACTS/link-server-bench.log"
+      - run:
+          # The proxy's timing test, then the wind tunnel; it writes $PERF_RESULTS_DIR/link-scale.json.
+          name: Run the link-scale wind tunnel
+          command: |
+            set -o pipefail
+            cd ./tests/js && LINK_SCALE_LARGE=100000 pnpm run test:link-scale 2>&1 | tee "$TEST_ARTIFACTS/link-scale.log"
+          no_output_timeout: 60m
+      - perf_finish:
+          job: link-scale
+      - store_artifacts:
+          when: always
+          path: test-artifacts
+          destination: link-scale-logs
 
   integration-tests-cli:
     machine: true
@@ -2055,11 +2184,11 @@ workflows:
   # Same resource class (Marvin). llm-e2e and coasys-spaces both prompt
   # staging's llama-server, which already holds the GPU, and neither loads
   # a model. llm-e2e's embeddings stay on Ollama (:11434). The agent harness
-  # uses its own mock LLM. feed-scale, agent-scale and the timing tests need no model.
+  # uses its own mock LLM. feed-scale, agent-scale, link-scale and the timing tests need no model.
   # llm-e2e, the SFU wind tunnel, the SFU browsers, coasys-spaces, the agent harness,
-  # feed-scale, agent-scale and the two timing jobs start together and do not build on
-  # each other's result: one failing must not skip the others. Three API triggers fire
-  # this pipeline every night on one host.
+  # feed-scale, agent-scale, link-scale and the two timing jobs start together and do not build on
+  # each other's result: one failing must not skip the others. More than one trigger may fire
+  # this pipeline on a night (nightly-trigger.yml, a CircleCI trigger, a manual run) on one host.
   # Each job has its own serial group, so a second trigger waits instead of
   # sharing ports, DIDs and the GPU with the first. llm-e2e and coasys-spaces
   # share one group (`nightly-llm`) so they do not run at once on that one slot.
@@ -2085,6 +2214,8 @@ workflows:
           serial-group: << pipeline.project.slug >>/nightly-feed-scale
       - agent-scale:
           serial-group: << pipeline.project.slug >>/nightly-agent-scale
+      - link-scale:
+          serial-group: << pipeline.project.slug >>/nightly-link-scale
       # The timed parts the PR jobs rust-tests and integration-tests-sfu-e2e leave out.
       # A red run opens or comments the GitHub issue "dev red: <job>" (dev_red_report).
       - rust-tests-timing:

@@ -324,13 +324,81 @@ pub(super) fn evaluation_key(
     }
 }
 
-/// Test hook: how many evaluations re-check passes ran, per perspective.
+/// Test hook: how many evaluations re-check passes ran, per perspective, and a
+/// gate that holds each of them where it starts.
 #[cfg(test)]
 pub(super) mod evaluations {
     use std::collections::HashMap;
-    use std::sync::{LazyLock, Mutex};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, LazyLock, Mutex};
+    use std::time::Duration;
 
     static EVALUATIONS: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
+    static GATES: LazyLock<Mutex<HashMap<String, Arc<Gate>>>> = LazyLock::new(Default::default);
+
+    /// How long a held evaluation waits for its gate to open before it goes on
+    /// (the gate then reports it): a test that never opens it still ends.
+    const HOLD_LIMIT: Duration = Duration::from_secs(30);
+
+    /// Holds every evaluation of one perspective, on the thread that runs it,
+    /// until `open` is called. A test learns that evaluations are in progress
+    /// at the same time from `arrivals`, with no clock.
+    #[derive(Default)]
+    pub(in crate::perspectives) struct Gate {
+        arrived: AtomicUsize,
+        gave_up: AtomicBool,
+        opened: Mutex<bool>,
+        opened_changed: Condvar,
+        arrival: tokio::sync::Notify,
+    }
+
+    impl Gate {
+        /// Hold the evaluations of `perspective_uuid` until the gate opens.
+        pub(in crate::perspectives) fn install(perspective_uuid: &str) -> Arc<Gate> {
+            let gate = Arc::new(Gate::default());
+            GATES
+                .lock()
+                .unwrap()
+                .insert(perspective_uuid.to_string(), gate.clone());
+            gate
+        }
+
+        fn hold(&self) {
+            self.arrived.fetch_add(1, Ordering::AcqRel);
+            self.arrival.notify_waiters();
+            let opened = self.opened.lock().unwrap();
+            let (_opened, timeout) = self
+                .opened_changed
+                .wait_timeout_while(opened, HOLD_LIMIT, |opened| !*opened)
+                .unwrap();
+            if timeout.timed_out() {
+                self.gave_up.store(true, Ordering::Release);
+            }
+        }
+
+        /// Resolve once `n` evaluations are held at once.
+        pub(in crate::perspectives) async fn arrivals(&self, n: usize) {
+            loop {
+                let arrival = self.arrival.notified();
+                tokio::pin!(arrival);
+                arrival.as_mut().enable();
+                if self.arrived.load(Ordering::Acquire) >= n {
+                    return;
+                }
+                arrival.await;
+            }
+        }
+
+        pub(in crate::perspectives) fn open(&self) {
+            *self.opened.lock().unwrap() = true;
+            self.opened_changed.notify_all();
+        }
+
+        /// Whether a held evaluation waited out `HOLD_LIMIT` with the gate shut.
+        pub(in crate::perspectives) fn gave_up(&self) -> bool {
+            self.gave_up.load(Ordering::Acquire)
+        }
+    }
 
     pub(in crate::perspectives) fn note(perspective_uuid: &str) {
         *EVALUATIONS
@@ -338,6 +406,10 @@ pub(super) mod evaluations {
             .unwrap()
             .entry(perspective_uuid.to_string())
             .or_default() += 1;
+        let gate = GATES.lock().unwrap().get(perspective_uuid).cloned();
+        if let Some(gate) = gate {
+            gate.hold();
+        }
     }
 
     pub(in crate::perspectives) fn count(perspective_uuid: &str) -> usize {
@@ -357,7 +429,7 @@ const MAX_CONCURRENT_RECHECKS: usize = 8;
 /// at most [`MAX_CONCURRENT_RECHECKS`]. A perspective can hold many
 /// subscriptions, each perspective runs its own passes, and each running
 /// re-check holds a thread of the blocking pool the executor shares.
-fn recheck_concurrency() -> usize {
+pub(super) fn recheck_concurrency() -> usize {
     std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(MAX_CONCURRENT_RECHECKS)

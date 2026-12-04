@@ -1370,9 +1370,12 @@ the result it holds before calling your callback.
 
 #### Subscriptions and `dispose()`
 
-Each `LiveQuery` holds its own executor subscription, tied to its connection. Two
-handles on the same query (two components showing the same list, for example)
-get two subscriptions, so disposing one never stops the other's updates.
+Handles on one client with the same perspective, query and parameters (two
+components showing the same list, for example) share one executor subscription,
+tied to its connection. Each handle has its own listeners and its own result,
+built from the shared one, and its `first` is the result as it is when the handle
+opens. Disposing one never stops the other's updates; the subscription ends 30 s
+(`keepAliveMs`) after the last handle is disposed.
 
 `dispose()` ends the subscription on the client at once and tells the executor,
 and is valid before the first value. Calling it again does nothing. The executor
@@ -1780,18 +1783,22 @@ write capability. Setters sharing an expression and interaction run as one call;
 collection calls receive the complete member array, including through abstract
 classes.
 
-A call constructor receives the initial values and returns the new expression
-address. `mutate` returns that URL in `ids` and uses it for `rows`; `Ad4mModel.save()`
+A call constructor has exactly one action, receives the initial values and returns
+a nonempty expression address. `mutate` returns that URL in `ids` and uses it for `rows`; `Ad4mModel.save()`
 adopts it for subsequent writes. Within the same mutate, that URL replaces the
-provisional id in later update/delete targets, parent references, and relation or
-collection values. Scalar text is unchanged. Row reads reflect the current mirrored links.
+nonblank provisional id in later update/delete targets, parent references, and relation or
+collection values. Empty relation values still clear the relation. Scalar text is unchanged. Row reads reflect the current mirrored links.
 
 Each op validates before its calls and stages graph work first where the calls'
 results are not needed. A constructor must run before its minted id can be used.
 Language effects cannot be rolled back with links. A later failure returns
 `partialEffects`, including `mintedIds` where known and the underlying `cause`;
-the mutate is not safe to repeat. Required collection removals count additions
-in the same update and refuse when authoritative membership is unavailable.
+the mutate is not safe to repeat. A WebSocket cancellation before the first
+interaction attempt stops the mutation; after that attempt, the mutation finishes
+and returns its result or partial-effects error. Required collection removals count
+a call setter's replacement and additions in the same update, and refuse when
+authoritative membership is unavailable. A collection prepared as a language call
+is refused if a concurrent shape change removes its call actions before dispatch.
 Their preflight accepts signed members and unsigned members marked by the mount
 engine. The call's delta may refresh those members before the graph batch commits.
 Flow evidence queries still accept only signed links.

@@ -169,15 +169,26 @@ async fn m1d_empty_constructor_address_is_not_an_instance_id() {
 async fn m1d_later_constructor_failure_preserves_the_first_minted_id() {
     let lang = load_mount_test_language().await;
     let mut shape: Value = serde_json::from_str(&mount_thing_shape(&lang).await).unwrap();
-    let mut second = shape["constructor_actions"][0].clone();
-    second["target"] = json!(r#"{"fail":"second constructor"}"#);
-    shape["constructor_actions"]
-        .as_array_mut()
+    shape["target_class"] = json!("test://Failing");
+    shape["constructor_actions"][0]["target"] = json!(r#"{"fail":"second constructor"}"#);
+    let p = mount_thing_perspective(&mount_thing_shape(&lang).await).await;
+    crate::perspectives::get_perspective(&p.0)
         .unwrap()
-        .push(second);
-    let p = mount_thing_perspective(&shape.to_string()).await;
+        .register_shape_json(
+            &shape.to_string(),
+            &crate::agent::AgentContext::main_agent(),
+        )
+        .await
+        .unwrap();
     let err = build_handler_map()
-        .dispatch("perspective.mutate", create_params(&p.0), admin_ctx())
+        .dispatch(
+            "perspective.mutate",
+            json!({"uuid":p.0,"ops":[
+                {"op":"create","class":"MountThing","values":{"title":"first"}},
+                {"op":"create","class":"Failing","values":{"title":"second"}}
+            ]}),
+            admin_ctx(),
+        )
         .await
         .unwrap_err();
     let data = err.data.unwrap();

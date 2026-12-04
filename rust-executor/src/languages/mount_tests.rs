@@ -307,3 +307,33 @@ pub(crate) async fn load_counting_resolve_language() -> String {
     let (_, path) = controller.save_language_bundle(&source, None).unwrap();
     controller.load_language(path, false).await.unwrap()
 }
+
+#[tokio::test]
+async fn m1e_fixture_removes_children_from_missing_and_populated_collections() {
+    let lang = load_mount_test_language().await;
+    for (values, removed, expected) in [
+        (
+            json!({"title":"empty"}),
+            json!(["test://absent"]),
+            json!([]),
+        ),
+        (
+            json!({"children":["test://a","test://b"]}),
+            json!(["test://a"]),
+            json!(["test://b"]),
+        ),
+    ] {
+        let created = interact(&format!("{lang}://class/MountThing"), "create", values)
+            .await
+            .unwrap();
+        let delta = interact(
+            &format!("{lang}://project"),
+            "removeChildren",
+            json!({"id":created["address"],"children":removed}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(delta["changed"][0]["data"]["children"], expected);
+        assert_eq!(delta["address"], created["address"]);
+    }
+}

@@ -20,9 +20,10 @@ Built-in sets:
 |---|---|---|
 | `ALL_CAPABILITY` | operator | `{*, [*], [*]}` |
 | `anonymous_capabilities()` | no token | `agent/AUTHENTICATE`, `runtime.user_management/READ` on pointer `enabled`; plus `CREATE`, `LOGIN`, `VERIFY` on user management when multi-user mode is on |
-| `get_user_default_capabilities()` | every managed-agent login | agent read/create/update/sign/subscribe, expressions, languages, perspectives `*`, neighbourhoods, runtime social features, hosting, AI read/create/prompt/transcribe; `agent/PERMIT`, for requests on the user's own agent; not `user_management/READ` or `runtime/QUIT` |
-| the app's request | an approved app | what the approver approved, within the approver's own and, on a managed agent, within that user's |
-| a grant whose app asked for none | — | `agent/AUTHENTICATE` only |
+| `get_user_default_capabilities()` | every password or email-code login | agent read/create/update/sign/subscribe, expressions, languages, perspectives `*`, neighbourhoods, runtime social features, hosting, AI read/create/prompt/transcribe; `agent/PERMIT`, for requests on the user's own agent; not `user_management/READ` or `runtime/QUIT` |
+| the app's request | an approved app; a key login | what the approver approved, or what the key login's app named, within the approver's own and, on a managed agent, within that user's. A key login of the operator's identity gets `ALL_CAPABILITY`, whatever it requested |
+
+A key login and `agent.requestCapability` both require an explicit capability list. An omitted or empty list is refused (`Capability request must include explicit capabilities`). On a managed agent the granted list is still capped at `get_user_default_capabilities()`.
 
 Perspective capabilities take the UUID as pointer: `perspective_query_capability(vec![uuid])`, `perspective_update_capability(vec![uuid])`.
 

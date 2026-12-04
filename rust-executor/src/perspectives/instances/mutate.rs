@@ -443,7 +443,7 @@ async fn run_ops(
             }
             pending.removed(&shape.target_class, &mutated.id);
         }
-        if let Some(provisional) = provisional {
+        if let Some(provisional) = provisional.filter(|id| !id.trim().is_empty()) {
             aliases.insert(link_target(provisional.trim()), mutated.id.clone());
         }
         done.push(mutated);
@@ -469,6 +469,9 @@ async fn rewrite_aliases(
         return Ok(());
     }
     let rewrite = |id: &mut String| {
+        if id.trim().is_empty() {
+            return;
+        }
         if let Some(minted) = aliases.get(&link_target(id.trim())) {
             *id = minted.clone();
         }
@@ -693,6 +696,7 @@ async fn run_op(
             values,
             parent,
         } => {
+            let (class, _) = resolve_class(perspective, &class).await?;
             if let Some(parent) = &parent {
                 if perspective
                     .has_call_constructor(&class)
@@ -943,6 +947,18 @@ async fn run_op(
                         })
                         .map(|_| value)
                 });
+                let call_set = if set_members.is_some() {
+                    perspective
+                        .has_call_action(&target_class, &own, "ad4m://setter")
+                        .await
+                        .map_err(|error| InstanceError::Failed {
+                            class_name: target_class.clone(),
+                            step: WriteStep::UpdateSubject,
+                            error,
+                        })?
+                } else {
+                    false
+                };
                 require_members_left(
                     perspective,
                     &target_class,
@@ -950,7 +966,11 @@ async fn run_op(
                     &id,
                     batch.as_deref(),
                     pending,
-                    call_members.then_some((removed.as_slice(), added.as_slice(), set_members)),
+                    (call_members || call_set).then_some((
+                        removed.as_slice(),
+                        added.as_slice(),
+                        set_members,
+                    )),
                 )
                 .await?;
             }

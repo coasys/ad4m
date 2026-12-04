@@ -42,6 +42,13 @@ impl PreparedCollections {
     ) -> Result<HashSet<(String, String)>, InstanceError> {
         if !self.calls.is_empty() {
             super::write::check_batch(perspective, batch).await?;
+            #[cfg(test)]
+            {
+                let hook = perspective.read_gap_hook.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook().await;
+                }
+            }
             perspective
                 .run_collection_calls(self.calls, self.action, &self.stored, batch, agent)
                 .await

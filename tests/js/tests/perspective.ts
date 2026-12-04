@@ -898,26 +898,48 @@ export default function perspectiveTests(testContext: TestContext) {
                 expect(await proxy.get(all)).to.eql([])
             })
 
-            it('an on() handler fires without awaiting; dispose stops it and leaves a second proxy listening', async () => {
+            it('an on() handler fires without awaiting; its release stops it and leaves the others listening', async () => {
                 const p = await ad4mClient.perspective.add("proxy listener test")
                 try {
                     const first = sinon.fake()
-                    p.on('link-added', ({ link }) => first(link))
+                    const releaseFirst = p.on('link-added', ({ link }) => first(link))
                     await p.add(new Link({ source: 'test://listener', predicate: 'test://p', target: 'test://one' }))
-                    await pollUntil(() => first.callCount === 1, { label: 'link-added on the first proxy' })
+                    await pollUntil(() => first.callCount === 1, { label: 'link-added on the first handler' })
 
-                    const other = (await ad4mClient.perspective.byUUID(p.uuid))!
+                    const same = (await ad4mClient.perspective.byUUID(p.uuid))!
+                    expect(same).to.equal(p)
                     const second = sinon.fake()
-                    other.on('link-added', ({ link }) => second(link))
-                    p.dispose()
+                    same.on('link-added', ({ link }) => second(link))
+                    releaseFirst()
                     await p.add(new Link({ source: 'test://listener', predicate: 'test://p', target: 'test://two' }))
-                    await pollUntil(() => second.callCount === 1, { label: 'link-added on the second proxy' })
-                    // Both proxies share one socket, so the first would have seen the event by now.
+                    await pollUntil(() => second.callCount === 1, { label: 'link-added on the second handler' })
+                    // Both handlers share one socket, so the first would have seen the event by now.
                     expect(first.callCount).to.equal(1)
                     expect(second.getCall(0).args[0].data.target).to.equal('test://two')
-                    other.dispose()
+                    p.dispose()
                 } finally {
                     await ad4mClient.perspective.remove(p.uuid)
+                }
+            })
+
+            it('perspective.all() is a live list that keeps one proxy per perspective', async () => {
+                const list = ad4mClient.perspective.all()
+                const unsubscribe = list.subscribe(() => {})
+                const listed = (uuid: string) => list.getSnapshot().value?.find((x) => x.uuid === uuid)
+                const p = await ad4mClient.perspective.add("live list test")
+                try {
+                    await pollUntil(() => listed(p.uuid) !== undefined, { label: 'the new perspective in the list' })
+                    expect(listed(p.uuid)).to.equal(p)
+
+                    await ad4mClient.perspective.update(p.uuid, "live list test renamed")
+                    await pollUntil(() => p.name === "live list test renamed", { label: 'the new name on the proxy' })
+                    expect((await list).find((x) => x.uuid === p.uuid)).to.equal(p)
+
+                    await ad4mClient.perspective.remove(p.uuid)
+                    await pollUntil(() => listed(p.uuid) === undefined, { label: 'the removed perspective gone from the list' })
+                } finally {
+                    unsubscribe()
+                    if (await ad4mClient.perspective.byUUID(p.uuid)) await ad4mClient.perspective.remove(p.uuid)
                 }
             })
 

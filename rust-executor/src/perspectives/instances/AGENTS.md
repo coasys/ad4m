@@ -81,7 +81,9 @@ Invariants:
   (`BatchConflict`, 409, retryable: the caller reads again and repeats the call). Either way
   the call publishes nothing and nothing the other writer staged is lost or half-undone. The failing op's index travels
   with the error (`MutateError`) and the RPC puts it in the message and in `data.opIndex`.
-  A call cancelled by `request.cancel` or the end of its session drops the handler's future:
+  Before a language interaction is attempted, `request.cancel` or the end of its session
+  drops the handler's future; after that attempt the WebSocket dispatcher lets the mutation
+  finish so its result or partial-effects error can report its minted ids. On a drop,
   `DropDiscard` discards the fork (or the call's own batch) on a task, and stays armed
   until the awaited merge, discard or commit has returned, so a cancel that lands while that
   step waits for the batch store's lock still cleans up. A closed socket does not cancel the

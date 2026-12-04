@@ -14,7 +14,7 @@ before you work there.
 | `cli/`, `rust-client/` | `ad4m` CLI binary; Rust client for the executor's WS RPC |
 | `ad4m-hash-chain/`, `ad4m-identity-core/`, `ad4m-identity-client/` | their own `AGENTS.md` (`did:scid:coasys:1`: chain, key log, master-key side) |
 | `identity-store/` | `identity-store/AGENTS.md` (shared store of key logs) |
-| `core/` | TS SDK `@coasys/ad4m` (`Ad4mClient`, generated RPC contracts) |
+| `core/` | TS SDK `@coasys/ad4m` (`Ad4mClient`, generated RPC contracts); its client data mirror: `core/src/mirror/AGENTS.md` |
 | `connect/` | `@coasys/ad4m-connect`, browser/Node connection helper |
 | `bootstrap-languages/` | `bootstrap-languages/AGENTS.md` (system Languages) |
 | `link-server/` | `link-server/AGENTS.md` (self-hosted link server) |
@@ -119,17 +119,27 @@ There is no `executor/` package any more: ignore references to it in older docs.
 - A change the TS client can see needs integration tests under `tests/js` and
   docs, not only Rust tests.
 - Zero unresolved CodeRabbit threads before the PR goes to a human reviewer.
+- **Run the nightly suites of the area you change before the merge.** The PR
+  pipeline does not run the nightly jobs, so a regression in them shows only
+  the night after the merge. A PR that changes code a nightly job covers runs
+  that job's suite on its head, updates the suite when the change alters what
+  it measures, and puts the result in the PR's test plan: pass or fail, and
+  the job's perf numbers next to the last nightly values. The map from code
+  to job and the commands are in `.circleci/AGENTS.md` ("Nightly suites
+  before a merge").
 - Bot commits and PRs carry no `Co-Authored-By: Claude` trailer and no
   "Generated with" line.
 
 ## Where the detail lives
 
-- Integration suites, test lanes, port conflicts, rebuild requirements, AI and agent-scale wind tunnels: `tests/js/AGENTS.md`
+- Integration suites, test lanes, port conflicts, rebuild requirements, AI, agent-scale and link-scale wind tunnels: `tests/js/AGENTS.md`
 - SFU wind tunnel (e2e, browsers, cascade), and the mesh signalling and presence
   rules of `core/src/neighbourhood/` it pins: `tests/js/helpers/sfu/AGENTS.md`
 - CI, nightly `nightly-llm-e2e`, runner failures, K2 bootstrap-srv install: `.circleci/AGENTS.md`
 - Nightly performance history: `scripts/perf/AGENTS.md`
+- The SDK's client data mirror (entries, keyed caches, live queries, reconnect rules): `core/src/mirror/AGENTS.md`
 - Lib-test prerequisites, `CARGO_TARGET_DIR`: `rust-executor/AGENTS.md`
+- Runner disk check, the nightly trigger, `text file busy`: `.circleci/AGENTS.md`
 - Holochain DHT, `GetStrategy`, K2 spaces: `rust-executor/src/holochain_service/AGENTS.md`
 - `@coasys/ad4m-ldk` path in `esbuild.ts`: `bootstrap-languages/AGENTS.md`
 - Link languages (`link-server/`, `bootstrap-languages/server-link-language/`): their own `AGENTS.md`
