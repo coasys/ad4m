@@ -313,7 +313,7 @@ export function retryHeld(): Promise<PerspectiveDiff> {
  * A failed POST rejects, and the executor keeps the diff in its pending-diffs
  * queue (its database: retried with backoff, oldest first, across restarts),
  * so the language keeps no outbox of its own. The executor batches bursts
- * before they get here, up to about 1 MB of links per commit.
+ * before they get here, up to about 3 MB of links per commit.
  *
  * The store changes only after the server accepted the diff, so a failed
  * POST leaves no local-only links. Nothing is emitted back: the executor
