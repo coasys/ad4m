@@ -335,7 +335,7 @@ dependencies = [
 
 [[package]]
 name = "ad4m-literal"
-version = "0.13.1-staging.16"
+version = "0.13.1-staging.24"
 dependencies = [
  "anyhow",
  "serde_json",
