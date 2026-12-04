@@ -28,7 +28,7 @@ use super::interpretation::{
 };
 use super::model_query::shape::load_shape;
 use super::model_query::types::{ModelShape, Scope};
-use super::perspective_instance::{PerspectiveInstance, SdnaType, SubjectClassOption};
+use super::perspective_instance::{PerspectiveInstance, SubjectClassOption};
 use super::shacl_parser::parse_shacl_to_links;
 use super::sparql_store::SparqlStore;
 use crate::agent::signatures::TestSigner;
@@ -210,7 +210,7 @@ pub(crate) fn shape_from_sdna(class: &str, sdna: &str) -> ModelShape {
 /// that exercise perspective writes (upsert, `apply_interpretation_ops`) but
 /// never call a model.
 ///
-/// The `add_sdna` registration is what makes `create_subject` / `update_subject`
+/// The `register_shapes` registration is what makes `create_subject` / `update_subject`
 /// work: they read each class's `ad4m://constructor` + per-property
 /// `ad4m://setter` actions from the perspective's store, not from the in-memory
 /// `ModelShape`. Without it they error with "No SHACL constructor found".
@@ -244,17 +244,11 @@ pub(crate) async fn setup_perspective_no_llm(
         .await
         .expect("prolog engine pool");
 
-    for (class, sdna) in class_sdnas {
+    for (_, sdna) in class_sdnas {
         perspective
-            .add_sdna(
-                (*class).to_string(),
-                String::new(),
-                SdnaType::SubjectClass,
-                Some((*sdna).to_string()),
-                &ctx,
-            )
+            .register_shape_json(sdna, &ctx)
             .await
-            .expect("add_sdna");
+            .expect("register the shape");
     }
 
     let shapes: Vec<ModelShape> = class_sdnas
@@ -614,6 +608,7 @@ pub(crate) async fn run_interpretation_harness_e2e(
         None,
         // All flows visible — flow-targeting is exercised by its own tests.
         None,
+        &[],
     )
     .await
     .expect("run_interpretation_with_harness against real LLM to succeed")
@@ -785,7 +780,7 @@ pub(crate) async fn seed_instance_with_props(
     props: serde_json::Value,
 ) {
     perspective
-        .create_subject(
+        .create_subject_raw(
             SubjectClassOption {
                 class_name: Some(class_local_name(&shape.target_class).to_string()),
                 query: None,
@@ -1252,4 +1247,57 @@ pub(crate) async fn seed_flow(
             .await
             .expect("add_link(flow definition)");
     }
+}
+
+/// An OpenAI-style chat completion body carrying `content`.
+pub(crate) fn completion(content: &str) -> String {
+    serde_json::json!({
+        "choices": [{
+            "message": { "content": content },
+            "finish_reason": "stop"
+        }]
+    })
+    .to_string()
+}
+
+/// A completion proposing one `Task` titled `title`.
+pub(crate) fn task_reply(title: &str) -> String {
+    completion(&format!(r#"[{{"class":"Task","title":"{title}"}}]"#))
+}
+
+/// Register a llama-server endpoint at `base_url` and a model on it, and make
+/// it the default LLM. The name is unique per call: tests share one in-memory
+/// database, and mockito reuses a server address, which the endpoint table
+/// refuses to store twice under the same key.
+pub(crate) async fn llama_model(
+    base_url: &str,
+    max_num_ctx: u32,
+) -> (crate::ai_service::AIService, String) {
+    use crate::ai_service::AIService;
+    use crate::types::{Endpoint, EndpointKind, ModelInput, ModelType};
+
+    AIService::init_global_instance().await.expect("AIService");
+    let service = AIService::global_instance()
+        .await
+        .expect("AIService instance");
+    service.wait_loaded().await;
+    let name = format!("overflow-{}", uuid::Uuid::new_v4());
+    let mut endpoint = Endpoint::for_test(&name, EndpointKind::LlamaServer, base_url, &name);
+    endpoint.max_num_ctx = Some(max_num_ctx);
+    Ad4mDb::with_global_instance(|db| db.insert_endpoint(&endpoint)).expect("insert endpoint");
+    let model_id = service
+        .add_model(ModelInput {
+            name: format!("overflow-{}", uuid::Uuid::new_v4()),
+            model_type: ModelType::Llm,
+            endpoint_id: endpoint.id,
+            remote_model: "m".into(),
+            native_tools: None,
+        })
+        .await
+        .expect("add model");
+    service
+        .set_default_model(ModelType::Llm, model_id.clone())
+        .await
+        .expect("default model");
+    (service, model_id)
 }

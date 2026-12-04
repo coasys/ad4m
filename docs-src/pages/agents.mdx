@@ -88,11 +88,11 @@ Under the hood, AD4M uses the recipient's preferred direct message language (spe
 You can also check if an agent is available for messaging:
 
 ```js
-// Get another agent's information
+// Get another agent's information (null for a DID the executor does not know)
 const otherAgent = await ad4m.agent.byDID(someDID);
 
 // Check if they have messaging capability
-if (otherAgent.directMessageLanguage) {
+if (otherAgent?.directMessageLanguage) {
   // They can receive messages
 }
 ```
