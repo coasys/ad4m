@@ -198,15 +198,16 @@ not support an extension refuses to load a Language targeting its world.
 The core KV (`storageGet` / `storagePut` / `storageDelete` /
 `storageListKeys`) is the portable way to persist per-Language data:
 
-- It never throws — on runtimes without a persistent backend it
-  degrades to in-memory-only within an isolate.
-- It is namespace-scoped by `languageAddress()` automatically: two
-  Language instances cannot read each other's keys.
-- It works unchanged on Deno, in a browser with IndexedDB, behind an
-  HTTP API to a remote store, etc.
+- Each Language has its own store: two Languages cannot read each
+  other's keys.
+- A put or delete that returns is durable across restarts; one that
+  fails throws. Reads go per key, so a large store costs no isolate
+  memory. The Deno executor keeps it in one SQLite file per Language.
+- It works unchanged on Deno, in a browser, behind an HTTP API to a
+  remote store, etc.
 
 The File I/O extension is for the cases the KV genuinely cannot
-express: custom storage layouts, very large blobs, or shared paths
+express: custom storage layouts or shared paths
 outside per-Language scope (the two test-fixture persistence
 Languages use it, because they need to share a path across agents).
 Every other Language should use the KV.
@@ -480,7 +481,8 @@ executor:
    activate the same Language through the existing language trust checks.
 
 `unmount` writes a new entry with `language: null` and removes the purpose's
-shapes. Each executor deactivates the mount and removes its mirror. Class claims
+shapes. The caller must own the perspective, including when retrying cleanup after
+the entry is gone. Each executor deactivates the mount and removes its mirror. Class claims
 belong to the purpose while its entry holds them, so another build can replace it.
 `perspective.mounts` reports each purpose's language, classes, entry author and time,
 phase and `shapesBehind` in one list. `classes` are the classes the entry claims;
@@ -531,9 +533,13 @@ mark.
   executor reads `mountSnapshot()` again and applies the difference. A
   record that the snapshot no longer lists is removed. A new
   `mountShapes()` version sets `shapesBehind` until a member adopts it.
-  Changes received while activation is in progress are queued and applied after
-  its snapshot. Activation rechecks the entry revision before and after writing.
-- **On demand:** `syncMount` runs the same resync at once.
+  Changes received while activation is in progress are queued and applied in sequence
+  order after its snapshot. A change whose queue lock is reached after activation
+  applies immediately. The queue holds 256 changes; overflow triggers a fresh snapshot.
+  Activation rechecks the entry revision before and after writing.
+- **On demand:** `syncMount` runs the same resync at once. A read waits at most
+  75 seconds. Timeout or caller cancellation leaves its single-flight slot held
+  until the Language call settles; another read is refused and logged meanwhile.
 - **Order:** each change and each snapshot gets a sequence number when
   the executor receives it. An older change never overwrites a newer one,
   and a snapshot read before a change does not remove that change's

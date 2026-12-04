@@ -502,7 +502,8 @@ impl PerspectiveInstance {
             }
             return Err(e);
         }
-        let queued = std::mem::take(&mut slot.queued);
+        let mut queued = std::mem::take(&mut slot.queued);
+        queued.sort_by_key(|(_, seq)| *seq);
         let overflowed = std::mem::replace(&mut slot.queue_overflowed, false);
         for (delta, delta_seq) in queued {
             if let Err(e) = self
@@ -549,8 +550,8 @@ impl PerspectiveInstance {
     }
 
     /// Unmount `lang` as this perspective's owner: see
-    /// [`Self::unmount_purpose_by`]. Refused for a language no purpose in
-    /// force mounts.
+    /// [`Self::unmount_purpose_by`]. With no entry in force, retries local
+    /// mirror cleanup under the same owner check.
     pub async fn unmount(&mut self, lang_address: &str) -> Result<(), AnyError> {
         let owner = self.mount_owner().await?;
         self.unmount_by(lang_address, &owner).await
@@ -563,7 +564,9 @@ impl PerspectiveInstance {
         caller: &AgentContext,
     ) -> Result<(), AnyError> {
         let Some(purpose) = self.purpose_of(lang_address).await? else {
-            // Nothing in force: only local state may be left to clean.
+            // Cleanup can still remove private mirror data after intent is gone.
+            self.authorise_mount_change(caller, &SharedMount::empty(lang_address))
+                .await?;
             self.deactivate(lang_address).await?;
             return Ok(());
         };
@@ -934,13 +937,26 @@ impl PerspectiveInstance {
             .await
     }
 
-    /// A pushed delta for a mount that is not active: kept if the mount is
-    /// `Mounting` (review finding 5), dropped otherwise.
-    pub(crate) async fn queue_mount_delta(&self, lang_address: &str, delta: &MountDelta, seq: u64) {
+    /// Queue a pushed delta during mounting, or apply it if activation finished
+    /// while routing waited for the slot. Decide and write under the same lock.
+    pub(crate) async fn queue_or_apply_mount_delta(
+        &mut self,
+        lang_address: &str,
+        delta: &MountDelta,
+        seq: u64,
+    ) -> Result<MountSyncReport, AnyError> {
+        pause(lang_address, MountPoint::DeltaQueue).await;
         let mut slot = self.mount_lifecycles.lock(lang_address).await;
-        if slot.phase == MountPhase::Mounting {
-            slot.queue_delta(delta, seq);
+        match slot.phase {
+            MountPhase::Mounting => slot.queue_delta(delta, seq),
+            MountPhase::Active => {
+                return self
+                    .apply_delta_in(lang_address, &mut slot, delta, seq)
+                    .await;
+            }
+            MountPhase::Inactive => {}
         }
+        Ok(MountSyncReport::default())
     }
 
     /// [`Self::apply_mount_delta`]'s work, under the apply lock `slot`.

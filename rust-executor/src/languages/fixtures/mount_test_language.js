@@ -64,10 +64,16 @@ export function interactions(address) {
         calls.push({ address, name: "create", params: p });
         if (p.fail) throw new Error("create: " + p.fail);
         counter += 1;
-        const id = "t" + counter;
+        const id = typeof p.unsafeAddress === "string" ? p.unsafeAddress : "t" + counter;
         const record = { title: p.title ?? null, done: p.done ?? false, tags: p.tags ?? [] };
         if (p.children !== undefined) record.children = p.children;
         records.set(id, record);
+        if (p.waitForRelease) {
+          await new Promise(resolve => { globalThis.__mountCreateResume = resolve; });
+          delete globalThis.__mountCreateResume;
+        }
+        if (p.emptyAddress) return { address: "" };
+        if (p.failAfterWrite) throw new Error("create failed after writing");
         // A result that is not a MountDelta: its changed entry has no class.
         if (p.malformed) return { address: id, changed: [{ address: id, data: records.get(id) }] };
         return delta(id);
@@ -76,6 +82,14 @@ export function interactions(address) {
   }
   if (address === "project") {
     return [
+      { label: "Remove children", name: "removeChildren", parameters: [],
+        execute: async (params) => {
+          const p = plain(params);
+          calls.push({ address, name: "removeChildren", params: p });
+          const record = records.get(p.id);
+          record.children = (record.children ?? []).filter(child => !p.children.includes(child));
+          return delta(p.id);
+        } },
       { label: "Calls", name: "calls", parameters: [],
         execute: async () => calls.slice() },
       { label: "Agents", name: "agents", parameters: [],
@@ -225,4 +239,10 @@ export async function expressionGet(address) {
   if (!records.has(address) && !expressions.has(address)) return null;
   const data = expressions.has(address) ? expressions.get(address) : records.get(address);
   return { author: "did:key:mount-test", timestamp: new Date(0).toISOString(), data, proof: { signature: "", key: "" } };
+}
+
+// Observable custom value resolution for mutation admission tests.
+export async function expressionCreate(content) {
+  calls.push({ address: "resolver", name: "resolve", params: content });
+  return "resolved";
 }

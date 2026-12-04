@@ -2,14 +2,110 @@
 
 CI config (`config.yml`) and its scripts.
 
+`integration-tests-mcp` and `integration-tests-email-verification` run on dev
+pushes only (a branch filter in `build-and-test`), from `build`'s stash. To run
+one on a PR, run its script locally. `integration-tests-sfu-e2e` runs on every
+PR that passes `heavy_gate`, except one whose changed files are all on
+`.circleci/sfu-e2e-skip-paths` (the "Path gate" step,
+`.circleci/scripts/paths-changed.sh`; syntax in its header), and on every dev
+push. The `full-ci` label or `[full-ci]` makes `heavy_gate` answer `force:` and
+write `CI_FULL_CI` to `$BASH_ENV`, so the path gate runs the job too.
+
+These three jobs end with the `dev_red_report` command (parameter `workflow`).
+On dev, a red run opens the GitHub issue `dev red: <job>`, or comments on it when
+it is open, with the first-parent commits since the job's last green run (from
+CircleCI's v1.1 API, read without a token). A green run comments "Green again"
+and closes it, but only when its commit contains every commit the issue names as
+"Red at" (`git merge-base --is-ancestor`): dev pushes overlap, and an older green
+leaves a newer red open. Two red runs at the same moment can open two issues.
+Other branches report nothing (`.circleci/scripts/dev-red.sh`).
+The token is the project environment variable `DEV_RED_GITHUB_TOKEN` (Issues:
+read and write on coasys/ad4m), not a context: a job that names a context does
+not start on a fork PR. Without it the step prints the issue text and passes.
+The CI step "Test paths-changed.sh and dev-red.sh" runs both scripts' tests;
+the first also checks that every skip-list entry matches a tracked file and none
+matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
+
+## Runner hosts: disk and agent failures
+
+- Every job starts with `fix_workdir`, which first runs `free_disk` (before checkout: a
+  full disk makes checkout and the `.git` repair fail with `HEAD.lock` errors). It logs `df -h`
+  and fails at once with `free_disk: ERROR: only N GB free` when the workdir's or the home
+  disk is below `CI_MIN_FREE_GB` (15; `feed-scale` sets 40). Below the limit it first removes
+  only what this CI made: stale `~/.cache/ad4m-ci/*/artifacts`, `*/unpacked` and
+  `feed-scale/tmp` (not when a running executor names it or it changed in the last 60 min),
+  then this runner's own `target/`. `scripts/ci-free-disk.test.sh` tests it. The runner's
+  owner must still clear the rest of a full disk (other services' data, logs, other runners'
+  work folders) and should run a scheduled prune with a size limit per cache, and an alert.
+- `Checkout code` can fail with `circleci-agent: text file busy`: the runner agent updates
+  itself while another job on the host starts the binary. `checkout` is a CircleCI built-in
+  and cannot be retried in the config. Re-run the job from failed. The runner's owner fixes
+  it: one agent install directory per runner instance, or the agent version pinned and
+  updated while the runners are idle.
+- The PR pipeline has no serial groups, so two pipelines can run the same job on one host
+  at once (two PRs, or a PR and a dev push). Suites that bind fixed ports clash then; the
+  nightly jobs have serial groups for this reason.
+- `integration-tests-agent-harness` needs Docker. A resource class does not provide it:
+  every `coasys/marvin` host that can take the job must have Docker Engine, and each
+  runner user must reach the daemon without `sudo` (the `docker` group; restart the
+  runner service after the change, so the agent gets the group). The job's first step,
+  `Check Docker`, fails and names the host and user when this is not so.
+
+## PR pipeline (`build-and-test`)
+
+- "Build bootstrap languages" fails after 15 min without output. A normal run takes
+  about 2 min, and its WASM cargo builds can wait up to 10 min, silent, on the host's
+  shared `~/.cargo` package-cache lock.
+- `publish-executor` (light pool, after `build`) publishes the stashed executor at
+  `https://executor.ad4m.dev/<commit>/manifest.json`. No job requires it.
+- `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,
+  profile `ci`), one process per test. It leaves out the timing tests on
+  `.config/timing-tests.txt`, which run only in the nightly `rust-tests-timing`.
+  nextest runs no doc-tests; the crate's doc-tests are all `ignore`, so a runnable one
+  needs a CI step of its own.
+- The timed parts of tests run only in the nightly, with their production values. A
+  part is timed when it holds a fixed wall-clock period past a time bound, or
+  asserts on elapsed time, a ratio or a rate over a fixed window. A wait for a state
+  under a timeout is not. The functional checks of a timed test stay on PRs, in a
+  test of their own or in the same scenario without its holds. There is one list per
+  runner:
+  - Rust: `.config/timing-tests.txt`. `scripts/timing-tests.sh` turns it into
+    nextest's `-E` filter. `rust-tests` runs
+    `not (<filter>)` and the nightly `<filter>`, so every test runs in one of the two;
+    a stale name selects nothing, and a renamed test runs in `rust-tests`.
+  - sfu-e2e: two lists in `tests/js/helpers/sfu/e2e/sets.ts`, chosen with
+    `SFU_E2E_SET=pr|timing|all` (unset: `all`). `TIMED_SCENARIOS` are timed
+    throughout; `HOLD_SCENARIOS` are timed only in their holds (`call.holds`). The
+    `pr` set runs every scenario not in `TIMED_SCENARIOS`, and a hold there checks its
+    condition once and logs the skip; the `timing` set runs both lists in full.
+    `integration-tests-sfu-e2e` runs its `set` parameter (default `pr`). The suite
+    refuses an id that names no scenario or is in both lists, and fails a hold in the
+    `pr` set of a scenario on neither list.
+  - To move a test, add it to its list; to bring one back, remove it.
+
 ## Nightly (`nightly-llm-e2e` workflow)
 
 A pipeline with `run-nightly-llm: true` runs only this workflow, on `coasys/marvin`.
+The GitHub workflow `.github/workflows/nightly-trigger.yml` starts it every night at
+03:06 UTC (CircleCI's pipeline-run API, `dev`). It needs the secret `CIRCLECI_TOKEN` and the
+variable `CIRCLECI_NIGHTLY_DEFINITION_ID`; without one the run fails and names it. CircleCI's
+Project Triggers are not in the repository and not in the API: they stopped firing on
+29 Nov 2026 with no sign. A second trigger on a night is harmless (serial groups, and the
+skip-if-already-passed checks). Delete any trigger that sets `run-dev-2-hourly`: CircleCI
+refuses a pipeline with a parameter that no longer exists.
 Each job has its own serial group, except `llm-e2e` and `coasys-spaces`, which
 share `nightly-llm`. The jobs: `llm-e2e`,
 `integration-tests-sfu`, `integration-tests-sfu-browsers` (see below),
-`coasys-spaces`, `integration-tests-agent-harness`, `feed-scale` and `agent-scale`
-(see "Agent-scale wind tunnel" in `tests/js/AGENTS.md`).
+`integration-tests-sfu-capacity` (executor CPU for 3, 8 and 16 participants,
+recorded in the perf history),
+`coasys-spaces`, `integration-tests-agent-harness`, `feed-scale`, `agent-scale`
+(see "Agent-scale wind tunnel" in `tests/js/AGENTS.md`), `link-scale` (see "Link-scale
+wind tunnel" there; it builds its own binaries), and the two timing jobs
+(see "PR pipeline" above): `rust-tests-timing` and
+`integration-tests-sfu-e2e-timing` (`integration-tests-sfu-e2e` with `set: timing`).
+Both build their own binaries. A red run of either opens or comments the GitHub issue
+`dev red: <job>` (`dev_red_report` with `workflow: nightly-llm-e2e`, so "last green"
+is the job's last green nightly run).
 
 `llm-e2e` runs the ignored Rust interpretation suites and the JS suites gated
 by `LLM_E2E=1`. It does not start a model server. It prompts staging's
@@ -39,7 +135,7 @@ already that large is used as it is. The job also sets
 WE's real tier (we#468) registers them on the endpoint. The 900s limit
 includes time queued on the one slot. It uses this commit's executor and SDK:
 
-- The executor is the one the `build` job published for the commit
+- The executor is the one the `publish-executor` job published for the commit
   (`$EXECUTOR_PUBLISH_DIR/<sha>/manifest.json`, sha256 checked). If there is none,
   the job builds it.
 - `core` and `connect` are built and packed. WE's ad4m pin (root `pnpm.overrides`)
@@ -99,6 +195,9 @@ It needs no model and no GPU, and has its own serial group, `nightly-feed-scale`
 - The executor, SDK, WE and we-web steps are `coasys-spaces.sh`'s, run in
   `~/.cache/ad4m-ci/feed-scale`. The executor's data goes there too, not to /tmp
   (a shared tmpfs): a million messages take tens of GB.
+- The test step ends the suite after `FEED_SCALE_TEST_TIMEOUT` (60m) and exits 124; the
+  `perf`, `cleanup` and artifact steps then run. CircleCI has no maximum run time per
+  step, and `no_output_timeout` does not end a suite that is stuck but still printing.
 - It halts green when the same ad4m commit, WE commit and size were already measured
   (`~/.local/state/ad4m-ci/feed-scale/last-success`; `FEED_SCALE_FORCE=1` runs anyway).
   Results, logs and failure screenshots are under the job's artifacts, `feed-scale/`. The
@@ -119,7 +218,34 @@ curl -X POST https://circleci.com/api/v2/project/circleci/VRkXSnZDyBKHhkHKBHTmLj
        "parameters": {"run-nightly-llm": true, "we-ref": "<WE branch>"}}'
 ```
 
-This runs all seven nightly jobs.
+This runs all nine nightly jobs.
+
+### Nightly suites before a merge
+
+A PR that changes code in the left column runs the jobs on its row before the
+merge (rule in the root `AGENTS.md`). Run them locally, or run the whole
+workflow on the branch with the request above. `tests/js` commands run with
+`LOCAL_MODE=true` after the preparation the command names: `prepare-test`
+(Holochain) or `prepare-test-local` (local languages). Compare the perf numbers
+with the last lines of `nightly/<job>.jsonl` in the history repository
+(`scripts/perf/AGENTS.md`).
+
+| Code the PR changes | Nightly jobs | Local commands |
+|---|---|---|
+| The SFU and the call layer: `rust-executor/src/sfu/`, `rust-executor/src/api/sfu_ws.rs`, `Session`, `MeshManager` and `SfuManager` in `core/src/neighbourhood/`, `tests/js/helpers/sfu/` | `integration-tests-sfu`, `integration-tests-sfu-browsers`, `integration-tests-sfu-capacity`, `integration-tests-sfu-e2e-timing` | in `tests/js`: `pnpm run prepare-test`, then `pnpm run test-sfu` (T21 needs Holochain); `pnpm run prepare-test-local`, then `SFU_BROWSERS_REQUIRED=1 pnpm run test-sfu-browsers`, `SFU_BROWSERS_REQUIRED=1 pnpm run test-sfu-capacity` and `SFU_E2E_SET=timing pnpm run test-sfu-e2e` |
+| Agents, users, identity and link verdicts, perspective storage, executor start and stop: `rust-executor/src/{agent,identity,perspectives,db}`, `rust-executor/src/db.rs` | `agent-scale` | in `tests/js`: `pnpm run prepare-test-local`, then `pnpm run test:agent-scale` |
+| Link import and sync, model queries, the SDK's perspective and mirror code: `rust-executor/src/perspectives/`, `rust-executor/src/languages/`, `core/src/perspectives/`, `core/src/mirror/` | `feed-scale` | at the top level: `bash scripts/feed-scale.sh all` |
+| The server link language and the link server: `bootstrap-languages/server-link-language/`, `link-server/` | `link-scale` | in `link-server/`: `pnpm run bench`; then in `tests/js`: `pnpm run prepare-test-local`, `pnpm run test:link-scale` |
+| The AI service and prompts: `rust-executor/src/ai_service/` | `llm-e2e`, `coasys-spaces` | the `llm-e2e` job's commands; at the top level: `bash scripts/coasys-spaces.sh all` (both need a model server) |
+| MCP: `rust-executor/src/mcp/`, `tests/agent-harness/` | `integration-tests-agent-harness` | the job's commands (needs Docker) |
+| A test in `.config/timing-tests.txt` | `rust-tests-timing` | the job's `cargo nextest` filter |
+
+Two cases the table does not catch by path:
+
+- A PR that renames or removes an SDK or RPC method searches `tests/js`, `scripts/`
+  and the WE suites for its callers, nightly suites included, and runs the jobs that call it.
+- A PR that changes a hot path (executor start, the WebSocket RPC layer, the SDK
+  client) runs `agent-scale` too: its numbers move with them.
 
 
 ## K2 bootstrap server in CI (`install-hc-toolchain`)

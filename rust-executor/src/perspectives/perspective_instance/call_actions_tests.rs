@@ -4,8 +4,9 @@
 //! address records every call it served, which these tests read back.
 
 use super::*;
+use crate::languages::mount_tests::load_counting_resolve_language;
 use crate::languages::mount_tests::{interact, load_mount_test_language, mount_thing_shape};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 fn class(name: &str) -> SubjectClassOption {
     SubjectClassOption {
@@ -60,7 +61,7 @@ async fn calls(lang: &str) -> Vec<Value> {
 
 /// A MountThing with a `{"title": "a"}` record the language knows as `t1`.
 async fn created_thing(lang: &str, ctx: &AgentContext, p: &mut PerspectiveInstance) -> String {
-    p.create_subject(
+    p.create_subject_raw(
         class("MountThing"),
         "ignored".to_string(),
         Some(json!({"title": "a"})),
@@ -82,7 +83,7 @@ async fn create_through_a_call_returns_the_new_url() {
     let (mut p, ctx) = mounted("MountThing", thing_shape(&lang).await).await;
 
     let url = p
-        .create_subject(
+        .create_subject_raw(
             class("MountThing"),
             "ignored".to_string(),
             Some(json!({"title": "a"})),
@@ -121,7 +122,7 @@ async fn two_properties_make_one_update_call() {
     let (mut p, ctx) = mounted("MountThing", thing_shape(&lang).await).await;
     let base = created_thing(&lang, &ctx, &mut p).await;
 
-    p.update_subject(
+    p.update_subject_raw(
         class("MountThing"),
         base,
         json!({"title": "b", "done": true}),
@@ -148,7 +149,7 @@ async fn remove_calls_delete() {
     let (mut p, ctx) = mounted("MountThing", thing_shape(&lang).await).await;
     let base = created_thing(&lang, &ctx, &mut p).await;
 
-    p.remove_subject(class("MountThing"), base, None, &ctx)
+    p.remove_subject_raw(class("MountThing"), base, None, &ctx)
         .await
         .unwrap();
 
@@ -167,7 +168,7 @@ async fn a_throwing_call_fails_with_its_text_and_writes_nothing() {
     let before = link_count(&p).await;
 
     let err = p
-        .update_subject(
+        .update_subject_raw(
             class("MountThing"),
             base,
             json!({"fail": "boom"}),
@@ -188,7 +189,7 @@ async fn a_call_inside_a_caller_batch_is_refused() {
 
     let batch = p.create_batch().await;
     let err = p
-        .update_subject(
+        .update_subject_raw(
             class("MountThing"),
             base,
             json!({"done": true}),
@@ -221,7 +222,7 @@ async fn a_constructor_must_return_an_address() {
     let (mut p, ctx) = mounted("MountBad", shape.to_string()).await;
 
     let err = p
-        .create_subject(class("MountBad"), "ignored".to_string(), None, None, &ctx)
+        .create_subject_raw(class("MountBad"), "ignored".to_string(), None, None, &ctx)
         .await
         .unwrap_err();
     // An array is a malformed result: the call ran, so the error says so.
@@ -241,7 +242,7 @@ async fn a_malformed_create_result_keeps_its_address() {
     // `malformed` makes `create` answer a `changed` entry without a
     // `class`: not a `MountDelta`, but its `address` names the record.
     let url = p
-        .create_subject(
+        .create_subject_raw(
             class("MountThing"),
             "ignored".to_string(),
             Some(json!({"title": "a", "malformed": true})),
@@ -264,7 +265,7 @@ async fn a_managed_users_calls_run_as_that_user() {
 
     // The constructor, a setter and the destructor each run as Alice (#1775).
     let url = p
-        .create_subject(
+        .create_subject_raw(
             class("MountThing"),
             "ignored".to_string(),
             Some(json!({"title": "b"})),
@@ -274,7 +275,7 @@ async fn a_managed_users_calls_run_as_that_user() {
         .await
         .unwrap();
     assert_eq!(url, Some(format!("{lang}://t2")));
-    p.update_subject(
+    p.update_subject_raw(
         class("MountThing"),
         base.clone(),
         json!({"done": true}),
@@ -283,7 +284,7 @@ async fn a_managed_users_calls_run_as_that_user() {
     )
     .await
     .unwrap();
-    p.remove_subject(class("MountThing"), base, None, &alice)
+    p.remove_subject_raw(class("MountThing"), base, None, &alice)
         .await
         .unwrap();
 
@@ -329,7 +330,7 @@ async fn a_request_without_expression_update_may_not_make_a_call() {
 
     let err = with_interact_grant(
         false,
-        p.create_subject(
+        p.create_subject_raw(
             class("MountThing"),
             "ignored".to_string(),
             Some(json!({"title": "a"})),
@@ -344,7 +345,7 @@ async fn a_request_without_expression_update_may_not_make_a_call() {
 
     let url = with_interact_grant(
         true,
-        p.create_subject(
+        p.create_subject_raw(
             class("MountThing"),
             "ignored".to_string(),
             Some(json!({"title": "a"})),
@@ -407,7 +408,7 @@ async fn a_mixed_action_list_is_refused() {
     let base = created_thing(&lang, &ctx, &mut p).await;
 
     let err = p
-        .update_subject(class("MountThing"), base, json!({"title": "b"}), None, &ctx)
+        .update_subject_raw(class("MountThing"), base, json!({"title": "b"}), None, &ctx)
         .await
         .unwrap_err();
     assert!(
@@ -426,7 +427,7 @@ async fn a_call_target_is_not_parameter_substituted() {
     let (mut p, ctx) = mounted("MountThing", shape.to_string()).await;
     let base = created_thing(&lang, &ctx, &mut p).await;
 
-    p.update_subject(class("MountThing"), base, json!({"done": true}), None, &ctx)
+    p.update_subject_raw(class("MountThing"), base, json!({"done": true}), None, &ctx)
         .await
         .unwrap();
 
@@ -462,7 +463,7 @@ async fn grouped_calls_merge_defaults_before_caller_values() {
     // done < title: `done` merges first, and `title`'s default for `done`
     // would overwrite the caller's `true`. `title`'s `tags` default is not
     // caller-supplied, so it must survive.
-    p.update_subject(
+    p.update_subject_raw(
         class("MountThing"),
         base.clone(),
         json!({"done": true, "title": "x"}),
@@ -474,7 +475,7 @@ async fn grouped_calls_merge_defaults_before_caller_values() {
     // tags < title: `tags` merges first, and `title`'s default for `tags`
     // would overwrite the caller's `["g"]`. `title`'s `done` default is
     // not caller-supplied here, so it must survive.
-    p.update_subject(
+    p.update_subject_raw(
         class("MountThing"),
         base,
         json!({"tags": ["g"], "title": "y"}),
@@ -534,7 +535,7 @@ async fn an_abstract_collection_call_carries_every_member() {
     .unwrap();
 
     // Add two members through `Container.children`, then remove two.
-    p.update_subject(
+    p.update_subject_raw(
         class("ad4m://Container"),
         base.clone(),
         json!({"children": {"action": "adder", "value": [format!("{lang}://k1"), format!("{lang}://k2")]}}),
@@ -543,7 +544,7 @@ async fn an_abstract_collection_call_carries_every_member() {
     )
     .await
     .unwrap();
-    p.update_subject(
+    p.update_subject_raw(
         class("ad4m://Container"),
         base.clone(),
         json!({"children": {"action": "remover", "value": [format!("{lang}://k1"), format!("{lang}://k3")]}}),
@@ -553,7 +554,7 @@ async fn an_abstract_collection_call_carries_every_member() {
     .await
     .unwrap();
     // A single member is a one-element payload, not a scalar.
-    p.update_subject(
+    p.update_subject_raw(
         class("ad4m://Container"),
         base.clone(),
         json!({"children": {"action": "adder", "value": format!("{lang}://k4")}}),
@@ -585,7 +586,7 @@ async fn an_abstract_collection_call_carries_every_member() {
     // An empty member list calls nothing: there is nothing to add or
     // remove, as for link actions which write no commands for it.
     for action in ["adder", "remover"] {
-        p.update_subject(
+        p.update_subject_raw(
             class("ad4m://Container"),
             base.clone(),
             json!({"children": {"action": action, "value": []}}),
@@ -624,7 +625,7 @@ async fn abstract_update_groups_by_concrete_name() {
     .await
     .unwrap();
 
-    p.update_subject(
+    p.update_subject_raw(
         class("ad4m://TextContent"),
         base,
         json!({"text": "z"}),
@@ -638,24 +639,6 @@ async fn abstract_update_groups_by_concrete_name() {
     let updates: Vec<&Value> = calls.iter().filter(|c| c["name"] == "update").collect();
     assert_eq!(updates.len(), 1, "one grouped update: {calls:?}");
     assert_eq!(updates[0]["params"], json!({"title": "z"}));
-}
-
-/// A language whose `expressionCreate` counts its calls; `count` on its
-/// `project` address reads the count back.
-async fn load_counting_resolve_language() -> String {
-    let source = format!(
-        "export const name = \"counting-resolve\";\n\
-         let count = 0;\n\
-         export async function init() {{}}\n\
-         export function isPublic() {{ return false; }}\n\
-         export async function expressionCreate(content) {{ count++; return \"counted://\" + count; }}\n\
-         export function interactions(a) {{ return a === \"project\" ? [{{ name: \"count\", label: \"count\", parameters: [], execute: async () => count }}] : []; }}\n\
-         // instance {}\n",
-        uuid::Uuid::new_v4()
-    );
-    let controller = crate::languages::LanguageController::global_instance();
-    let (_, path) = controller.save_language_bundle(&source, None).unwrap();
-    controller.load_language(path, false).await.unwrap()
 }
 
 #[tokio::test]
@@ -693,7 +676,7 @@ async fn an_abstract_call_adder_never_runs_the_link_resolver() {
     // Denied: a request without expression:update may not make the call.
     let err = with_interact_grant(
         false,
-        p.update_subject(
+        p.update_subject_raw(
             class("ad4m://Container"),
             base.clone(),
             children.clone(),
@@ -709,7 +692,7 @@ async fn an_abstract_call_adder_never_runs_the_link_resolver() {
     // Batched: the call is refused inside a caller batch.
     let batch = p.create_batch().await;
     let err = p
-        .update_subject(
+        .update_subject_raw(
             class("ad4m://Container"),
             base.clone(),
             children.clone(),
@@ -730,10 +713,95 @@ async fn an_abstract_call_adder_never_runs_the_link_resolver() {
     );
 
     // Allowed: the call runs, and still nothing is resolved.
-    p.update_subject(class("ad4m://Container"), base, children, None, &ctx)
+    p.update_subject_raw(class("ad4m://Container"), base, children, None, &ctx)
         .await
         .unwrap();
     assert_eq!(resolved().await, json!(0), "a call adder ran the resolver");
+    let log = calls(&lang).await;
+    let updates: Vec<&Value> = log.iter().filter(|c| c["name"] == "update").collect();
+    assert_eq!(
+        updates.len(),
+        1,
+        "the allowed adder made one update: {log:?}"
+    );
+    assert_eq!(
+        updates[0]["params"]["children"],
+        json!([format!("{lang}://k1")]),
+        "the adder's children are the member urls: {log:?}"
+    );
+}
+
+/// A create whose collection adder calls a language is refused before the
+/// subject exists when the caller may not make that call.
+#[tokio::test]
+async fn a_refused_call_adder_on_create_leaves_no_subject() {
+    let lang = load_mount_test_language().await;
+    let mut shape: Value = serde_json::from_str(&thing_shape(&lang).await).unwrap();
+    shape["constructor_actions"] = json!([{
+        "action": "addLink",
+        "source": "this",
+        "predicate": "rdf://type",
+        "target": "mounttest://MountThing"
+    }]);
+    let update = shape["properties"][1]["setter"].clone();
+    shape["properties"][4]["adder"] = update;
+    let child_name = shape["properties"][4]["name"].as_str().unwrap().to_string();
+    let (mut p, ctx) = mounted("MountThing", shape.to_string()).await;
+    let before = link_count(&p).await;
+    let before_calls = calls(&lang).await.len();
+    let mut properties = Map::new();
+    properties.insert("title".to_string(), json!("a"));
+    properties.insert(child_name, json!([format!("{lang}://k1")]));
+    let err = with_interact_grant(
+        false,
+        crate::perspectives::instances::create(
+            &mut p,
+            &ctx,
+            crate::perspectives::instances::InstanceCreate {
+                class_name: "MountThing".into(),
+                properties: Some(properties),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap_err();
+    let text = format!("{err:?}");
+    assert!(
+        text.contains("expression:update"),
+        "the refusal is the call admission, not a later error: {text}"
+    );
+    assert_eq!(
+        link_count(&p).await,
+        before,
+        "the refused create minted a subject"
+    );
+    assert_eq!(
+        calls(&lang).await.len(),
+        before_calls,
+        "the refused create called the language"
+    );
+}
+
+/// A constructor address that is not a safe IRI is refused. The language
+/// may already hold the record, so the error says not to retry.
+#[tokio::test]
+async fn a_create_address_with_whitespace_is_refused() {
+    let lang = load_mount_test_language().await;
+    let (mut p, ctx) = mounted("MountThing", thing_shape(&lang).await).await;
+    let err = p
+        .create_subject_raw(
+            class("MountThing"),
+            "ignored".to_string(),
+            Some(json!({"title": "a", "unsafeAddress": "t 1"})),
+            None,
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+    let err = err.to_string();
+    assert!(err.contains("not a safe IRI"), "{err}");
+    assert!(err.contains("do not retry"), "{err}");
 }
 
 #[tokio::test]

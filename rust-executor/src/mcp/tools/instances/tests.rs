@@ -475,7 +475,7 @@ async fn validation_names_property_type_and_cardinality() {
     assert!(ok.scalars.contains_key("name"));
     assert!(ok.scalars.contains_key("isPinned"));
 
-    // Update: no required check, collections refused.
+    // Update: no required check, an array on a collection sets its members.
     let ok = validate_properties(
         &shape,
         &props(&[("description", json!("only this"))]),
@@ -483,18 +483,20 @@ async fn validation_names_property_type_and_cardinality() {
     )
     .expect("partial update");
     assert_eq!(ok.scalars.len(), 1);
-    let errs = validate_properties(
+    let set = validate_properties(
         &shape,
         &props(&[("messages", json!(["flux://m1"]))]),
         WriteMode::Update,
     )
-    .expect_err("collection on update must fail");
-    assert!(errs[0].problem.contains("instance_add_to_collection"));
+    .expect("a collection on update sets its members");
+    assert_eq!(set.collections.len(), 1);
+    let errs = validate_properties(&shape, &props(&[("nope", json!(5))]), WriteMode::Update)
+        .expect_err("an undeclared property is refused");
 
     // The error payload carries the summary in `error` too.
     let payload = parse(&validation_failure("Channel", &errs));
-    assert!(payload["error"].as_str().unwrap().contains("messages"));
-    assert_eq!(payload["validation_errors"][0]["property"], "messages");
+    assert!(payload["error"].as_str().unwrap().contains("nope"));
+    assert_eq!(payload["validation_errors"][0]["property"], "nope");
 }
 
 /// A relation may name a `target_class` the perspective never registered
@@ -1329,7 +1331,8 @@ async fn instance_tools_round_trip_typed_data() {
     assert_eq!(got["isPinned"], false);
     assert_eq!(got["rank"], 3, "untouched property must survive the update");
 
-    let bad_upd = parse(
+    // An array on a relation sets its members: the collection holds exactly those.
+    let set_members = parse(
         &handler
             .instance_update(Parameters(InstanceUpdateParams {
                 perspective_id: uuid.clone(),
@@ -1339,10 +1342,17 @@ async fn instance_tools_round_trip_typed_data() {
             }))
             .await,
     );
-    assert!(bad_upd["error"]
-        .as_str()
-        .unwrap()
-        .contains("instance_add_to_collection"));
+    assert_eq!(set_members["success"], true, "{set_members}");
+    let after_set = parse(
+        &handler
+            .instance_get(Parameters(InstanceGetParams {
+                perspective_id: uuid.clone(),
+                class_name: "Channel".into(),
+                base_uri: channel.clone(),
+            }))
+            .await,
+    );
+    assert_eq!(after_set["messages"], json!([msg1.clone()]), "{after_set}");
 
     // Remove: refuses when the class doesn't match, cascades when it does.
     let wrong = parse(
@@ -1737,6 +1747,157 @@ async fn instance_remove_from_collection_removes_only_the_membership_link() {
             .contains("No Channel instance"),
         "{missing}"
     );
+}
+
+/// A membership link that does not count must not pass the idempotency
+/// check: a forged, uncheckable or flagged member link would otherwise
+/// suppress every legitimate add of that item. The counting cut is the
+/// same one model reads apply — `proof.valid == Some(true)` — so Invalid,
+/// CantCheck and Flagged all fail it.
+#[tokio::test(flavor = "multi_thread")]
+async fn instance_add_to_collection_writes_when_the_only_membership_does_not_count() {
+    use crate::agent::signatures::{anchored_signing_bytes, TestSigner};
+    use crate::identity::cache::tests::TestLog;
+    use crate::identity::cache::{global_key_map, TrustedLog};
+    use crate::identity::verdict::LinkVerdict;
+    use crate::types::{ExpressionProof, Link as CoreLink, LinkExpression, LinkStatus};
+    use ad4m_identity_core::build::Signer;
+
+    let (handler, uuid, _guard) = setup(false).await;
+    let channel = parse(
+        &handler
+            .instance_create(Parameters(InstanceCreateParams {
+                perspective_id: uuid.clone(),
+                class_name: "Channel".into(),
+                properties: Some(props(&[("name", json!("room"))])),
+                base_uri: None,
+                parent: None,
+            }))
+            .await,
+    )["base_uri"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let perspective = crate::perspectives::get_perspective(&uuid).unwrap();
+    let data_for = |target: &str| {
+        CoreLink {
+            source: channel.clone(),
+            predicate: Some("ad4m://has_child".to_string()),
+            target: target.to_string(),
+        }
+        .normalize()
+    };
+    let store = |link: &LinkExpression| {
+        let mut link = link.clone();
+        link.status = Some(LinkStatus::Shared);
+        perspective.sparql_store.add_link(&link).unwrap();
+    };
+    let verdict_of = |target: &str| {
+        perspective
+            .sparql_store
+            .get_all_links(&crate::perspectives::sparql_store::EvalStop::none())
+            .unwrap()
+            .into_iter()
+            .find(|l| l.data.target == target)
+            .and_then(|l| l.verdict)
+    };
+
+    // Invalid: a real signature over the membership, then corrupted.
+    let invalid_item = "flux://item/invalid".to_string();
+    let mut forged: LinkExpression = TestSigner::generate().sign(data_for(&invalid_item)).into();
+    forged.proof.signature = "ab".repeat(64);
+    store(&forged);
+    assert!(
+        matches!(verdict_of(&invalid_item), Some(LinkVerdict::Invalid(_))),
+        "premise: the membership must be invalid, got {:?}",
+        verdict_of(&invalid_item)
+    );
+
+    // CantCheck: genuinely signed and anchored, by a key the key map has
+    // no answer for.
+    let cant_check_item = "flux://item/cantcheck".to_string();
+    let uncheckable: LinkExpression = TestSigner::generate()
+        .sign_anchored(data_for(&cant_check_item), 0)
+        .into();
+    store(&uncheckable);
+    assert_eq!(
+        verdict_of(&cant_check_item),
+        Some(LinkVerdict::CantCheck),
+        "premise: the membership must be uncheckable"
+    );
+
+    // Flagged: the signer's log revoked its key after the link's anchor,
+    // and no stored order says the link arrived first.
+    let mut log = TestLog::new(61);
+    log.revoke_d1();
+    let chain = log.chain();
+    let map = global_key_map();
+    map.publish(
+        &log.scid(),
+        TrustedLog {
+            state: chain.state().clone(),
+            trusted: chain.head().seq,
+        },
+    );
+    let flagged_item = "flux://item/flagged".to_string();
+    let data = data_for(&flagged_item);
+    let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let key = log.device.key();
+    let bytes = anchored_signing_bytes(&data, &timestamp, 0).unwrap();
+    store(&LinkExpression {
+        author: format!("did:key:{key}"),
+        timestamp,
+        data,
+        proof: ExpressionProof {
+            key: format!("did:key:{key}#{key}"),
+            signature: hex::encode(log.device.sign(&bytes)),
+            anchor: Some(0),
+        },
+        status: Some(LinkStatus::Shared),
+    });
+    assert_eq!(
+        verdict_of(&flagged_item),
+        Some(LinkVerdict::Flagged),
+        "premise: the membership must be flagged"
+    );
+
+    for item in [&invalid_item, &cant_check_item, &flagged_item] {
+        let add = parse(
+            &handler
+                .instance_add_to_collection(Parameters(InstanceAddToCollectionParams {
+                    perspective_id: uuid.clone(),
+                    class_name: "Channel".into(),
+                    base_uri: channel.clone(),
+                    collection: "messages".into(),
+                    item_uri: item.clone(),
+                }))
+                .await,
+        );
+        assert_eq!(add["success"], true, "{add}");
+        assert_eq!(
+            add["links_added"], 1,
+            "a membership that does not count must not suppress the add: {add}"
+        );
+    }
+
+    // Control: with a counting membership already stored, the add is the
+    // documented no-op.
+    let control_item = "flux://item/control".to_string();
+    for expected in [1, 0] {
+        let add = parse(
+            &handler
+                .instance_add_to_collection(Parameters(InstanceAddToCollectionParams {
+                    perspective_id: uuid.clone(),
+                    class_name: "Channel".into(),
+                    base_uri: channel.clone(),
+                    collection: "messages".into(),
+                    item_uri: control_item.clone(),
+                }))
+                .await,
+        );
+        assert_eq!(add["links_added"], expected, "{add}");
+    }
+    map.forget(&log.scid());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2178,7 +2339,7 @@ async fn instance_query_clamps_an_oversized_limit_without_hiding_the_total() {
     let batch_id = perspective.create_batch().await;
     for i in 0..total {
         perspective
-            .create_subject(
+            .create_subject_raw(
                 subject_class("Channel"),
                 format!("ad4m://obj/clamp-{i}"),
                 Some(json!({ "name": format!("channel-{i}") })),
@@ -3965,6 +4126,44 @@ async fn template_update_saves_the_schema_and_its_version_in_one_write() {
     );
 }
 
+/// `write_record` writes a property to clear (`null`) as well as the scalars: the values map
+/// `instance_update` builds, not the scalars alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn template_write_record_clears_a_property_the_record_sets_to_null() {
+    let sdna = literal_template_sdna();
+    let (handler, uuid, _guard, base_uri) =
+        template_setup(&sdna, json!(small_template().to_string())).await;
+    let mut properties = Map::new();
+    properties.insert("name".into(), Value::Null);
+    properties.insert("version".into(), json!(2));
+    handler
+        .write_record(&uuid, "Template", &base_uri, properties, Vec::new())
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "{}",
+                match e {
+                    super::template_tools::WriteError::Changed => "changed".to_string(),
+                    super::template_tools::WriteError::Refused(m) => m,
+                }
+            )
+        });
+    let after = parse(
+        &handler
+            .instance_get(Parameters(InstanceGetParams {
+                perspective_id: uuid.clone(),
+                class_name: "Template".into(),
+                base_uri: base_uri.clone(),
+            }))
+            .await,
+    );
+    assert_eq!(after["version"], 2, "{after}");
+    assert!(
+        after.get("name").map_or(true, |n| n.is_null() || n == ""),
+        "the name is cleared: {after}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn template_update_writes_nothing_the_class_schema_refuses() {
     // A literal schema property cannot take the file the tool writes: nothing is written, the
@@ -4670,6 +4869,407 @@ async fn a_property_stored_through_a_language_takes_the_value_the_language_does(
     assert_eq!(
         stored["file"], "data:application/json;base64,e30=",
         "{stored}"
+    );
+}
+
+/// A channel class for the verdict tests: constructor plus one `local: true`
+/// collection (`messages`), so a `sh://path` or an `ad4m://local` link exists
+/// to corrupt.
+const VERDICT_CHANNEL_SDNA: &str = r#"{
+  "target_class": "flux://VerdictedChannel",
+  "constructor_actions": [
+    {"action":"addLink","source":"this","predicate":"rdf://type","target":"flux://VerdictedChannel"}
+  ],
+  "properties": [
+    {"path":"flux://vc_name","name":"name","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
+     "setter":[{"action":"setSingleTarget","source":"this","predicate":"flux://vc_name","target":"value"}]},
+    {"path":"ad4m://has_child","name":"messages","collection":true,"writable":true,"local":true,
+     "adder":[{"action":"addLink","source":"this","predicate":"ad4m://has_child","target":"value"}],
+     "remover":[{"action":"removeLink","source":"this","predicate":"ad4m://has_child","target":"value"}]}
+  ]
+}"#;
+
+/// Write `class`'s SHACL into the perspective's store as a peer would send
+/// it: every link signed by a second signer so it counts, except the
+/// (source-suffix, predicate) pairs in `not_counting`, whose signatures are
+/// corrupted after signing — the store keeps them, judges them `invalid`,
+/// and no schema read may take them. Returns the links as written, so a
+/// test can re-judge one.
+fn store_shacl_links(
+    perspective: &crate::perspectives::perspective_instance::PerspectiveInstance,
+    class: &str,
+    sdna: &str,
+    not_counting: &[(&str, &str)],
+) -> Vec<crate::types::LinkExpression> {
+    use crate::agent::signatures::TestSigner;
+    use crate::types::{LinkExpression, LinkStatus};
+
+    let signer = TestSigner::generate();
+    let mut written = Vec::new();
+    for l in crate::perspectives::shacl_parser::parse_shacl_to_links(sdna, class).unwrap() {
+        let mut le = LinkExpression::from(signer.sign(l.normalize()));
+        if not_counting.iter().any(|(suffix, predicate)| {
+            le.data.source.ends_with(suffix) && le.data.predicate.as_deref() == Some(predicate)
+        }) {
+            le.proof.signature = "ab".repeat(64);
+        }
+        le.status = Some(LinkStatus::Shared);
+        perspective.sparql_store.add_link(&le).unwrap();
+        written.push(le);
+    }
+    written
+}
+
+/// A collection whose only `sh://path` does not count is no collection: the
+/// add resolves no predicate from it and writes nothing — a definition link
+/// a peer sent that does not count must not decide the predicate of an
+/// authorised write. The counting control keeps its collection.
+#[tokio::test(flavor = "multi_thread")]
+async fn instance_add_to_collection_does_not_use_a_path_that_does_not_count() {
+    let (handler, uuid, _guard) = setup(false).await;
+    let perspective = crate::perspectives::get_perspective(&uuid).unwrap();
+    store_shacl_links(
+        &perspective,
+        "VerdictedChannel",
+        VERDICT_CHANNEL_SDNA,
+        &[("VerdictedChannel.messages", "sh://path")],
+    );
+    store_shacl_links(
+        &perspective,
+        "CountedChannel",
+        &VERDICT_CHANNEL_SDNA.replace("VerdictedChannel", "CountedChannel"),
+        &[],
+    );
+
+    for (class_name, want_error) in [("VerdictedChannel", true), ("CountedChannel", false)] {
+        let channel = parse(
+            &handler
+                .instance_create(Parameters(InstanceCreateParams {
+                    perspective_id: uuid.clone(),
+                    class_name: class_name.into(),
+                    properties: Some(props(&[("name", json!("vc"))])),
+                    base_uri: None,
+                    parent: None,
+                }))
+                .await,
+        )["base_uri"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let add = parse(
+            &handler
+                .instance_add_to_collection(Parameters(InstanceAddToCollectionParams {
+                    perspective_id: uuid.clone(),
+                    class_name: class_name.into(),
+                    base_uri: channel.clone(),
+                    collection: "messages".into(),
+                    item_uri: "flux://item/1".into(),
+                }))
+                .await,
+        );
+        if want_error {
+            assert!(
+                add["error"]
+                    .as_str()
+                    .map(|e| e.contains("unknown collection"))
+                    .unwrap_or(false),
+                "{class_name}: a path that does not count must leave the write refused: {add}"
+            );
+        } else {
+            assert_eq!(add["links_added"], 1, "the counting control writes: {add}");
+        }
+    }
+}
+
+/// `ad4m://local` decides the `LinkStatus` of a write that bypasses the
+/// property's actions. A local declaration that does not count leaves the
+/// collection Shared — the safe direction is the one that withholds, never
+/// the one that gossips what a revoked definition asked for.
+#[tokio::test(flavor = "multi_thread")]
+async fn instance_create_writes_a_collection_shared_when_its_local_does_not_count() {
+    use crate::types::{LinkQuery, LinkStatus};
+
+    let (handler, uuid, _guard) = setup(false).await;
+    let perspective = crate::perspectives::get_perspective(&uuid).unwrap();
+    store_shacl_links(
+        &perspective,
+        "VerdictedChannel",
+        VERDICT_CHANNEL_SDNA,
+        &[("VerdictedChannel.messages", "ad4m://local")],
+    );
+
+    let created = parse(
+        &handler
+            .instance_create(Parameters(InstanceCreateParams {
+                perspective_id: uuid.clone(),
+                class_name: "VerdictedChannel".into(),
+                properties: Some(props(&[
+                    ("name", json!("vc")),
+                    ("messages", json!(["flux://item/1"])),
+                ])),
+                base_uri: None,
+                parent: None,
+            }))
+            .await,
+    );
+    assert_eq!(created["created"], true, "{created}");
+    let membership = perspective
+        .get_links(&LinkQuery {
+            predicate: Some("ad4m://has_child".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(membership.len(), 1, "{membership:?}");
+    assert_eq!(
+        membership[0].status,
+        Some(LinkStatus::Shared),
+        "an ad4m://local that does not count must not be read: {membership:?}"
+    );
+}
+
+/// `ad4m://local` declares per-replica storage, and locality fails toward
+/// Local: a `true` declaration whose judgement is still `cantCheck` keeps
+/// the collection local exactly as a verified `true` does — the verdict
+/// says only that this replica cannot confirm it yet, which is no license
+/// to gossip the property's links. Only an `invalid` declaration stays out.
+#[tokio::test(flavor = "multi_thread")]
+async fn instance_create_writes_a_collection_local_when_its_local_is_unresolved() {
+    use crate::identity::verdict::LinkVerdict;
+    use crate::types::{LinkQuery, LinkStatus};
+
+    let (handler, uuid, _guard) = setup(false).await;
+    let perspective = crate::perspectives::get_perspective(&uuid).unwrap();
+    let links = store_shacl_links(&perspective, "VerdictedChannel", VERDICT_CHANNEL_SDNA, &[]);
+
+    // Store the `ad4m://local` link with the verdict `cantCheck`, as it stands
+    // when it arrives while the signer's log is still pending. A write never
+    // turns a stored `valid` into `cantCheck`, so the link is removed and
+    // written again.
+    let local_decl = links
+        .iter()
+        .find(|l| {
+            l.data.predicate.as_deref() == Some("ad4m://local")
+                && l.data.source.ends_with("VerdictedChannel.messages")
+        })
+        .expect("the collection's ad4m://local link")
+        .clone();
+    let key = local_decl
+        .author
+        .strip_prefix("did:key:")
+        .unwrap()
+        .to_string();
+    let map = crate::identity::cache::global_key_map();
+    perspective.sparql_store.remove_link(&local_decl).unwrap();
+    map.note_pending(&key);
+    perspective.sparql_store.rejudge_link(&local_decl).unwrap();
+    map.note_no_log(&key);
+    let stored = perspective
+        .sparql_store
+        .get_link(
+            &crate::perspectives::sparql_store::EvalStop::none(),
+            &local_decl.data.source,
+            local_decl.data.predicate.as_deref(),
+            &local_decl.data.target,
+            &local_decl.author,
+            &local_decl.timestamp,
+        )
+        .unwrap()
+        .expect("the declaration is stored");
+    assert_eq!(
+        stored.verdict,
+        Some(LinkVerdict::CantCheck),
+        "the fixture's declaration is unresolved: {stored:?}"
+    );
+
+    // The shape read fails toward Local.
+    let shape = perspective.get_shape("VerdictedChannel").expect("shape");
+    let messages = shape
+        .properties
+        .iter()
+        .find(|p| p.name == "messages")
+        .expect("the collection property");
+    assert!(
+        messages.local,
+        "an unresolved ad4m://local true still declares the property local: {messages:?}"
+    );
+
+    // And so does a write through it: the membership link stays on this
+    // executor.
+    let created = parse(
+        &handler
+            .instance_create(Parameters(InstanceCreateParams {
+                perspective_id: uuid.clone(),
+                class_name: "VerdictedChannel".into(),
+                properties: Some(props(&[
+                    ("name", json!("vc")),
+                    ("messages", json!(["flux://item/1"])),
+                ])),
+                base_uri: None,
+                parent: None,
+            }))
+            .await,
+    );
+    assert_eq!(created["created"], true, "{created}");
+    let membership = perspective
+        .get_links(&LinkQuery {
+            predicate: Some("ad4m://has_child".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(membership.len(), 1, "{membership:?}");
+    assert_eq!(
+        membership[0].status,
+        Some(LinkStatus::Local),
+        "an unresolved ad4m://local true writes Local: {membership:?}"
+    );
+}
+
+/// Lal's P2 at 00fc3580d: a counting `ad4m://local false` beside the
+/// counting `true` must not make the property Shared, whichever was stored
+/// first: `load_shape` reads locality from every row, as `mcp/shacl.rs` does.
+///
+/// Red while `load_shape` reads `first["local"]`: in one of the two orders
+/// the `false` row comes first and the collection loads Shared.
+///
+/// (Test by Data, review 5834928639.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_counting_local_false_beside_true_keeps_the_property_local_in_both_orders() {
+    use crate::agent::signatures::TestSigner;
+    use crate::types::{Link, LinkExpression, LinkStatus};
+
+    let mut seen = Vec::new();
+    for false_first in [true, false] {
+        let (_handler, uuid, _guard) = setup(false).await;
+        let perspective = crate::perspectives::get_perspective(&uuid).unwrap();
+        let prop = crate::perspectives::shacl_parser::parse_shacl_to_links(
+            VERDICT_CHANNEL_SDNA,
+            "VerdictedChannel",
+        )
+        .unwrap()
+        .into_iter()
+        .find(|l| l.predicate.as_deref() == Some("ad4m://local") && l.source.ends_with(".messages"))
+        .expect("the collection's ad4m://local link")
+        .source;
+        let add_false = || {
+            let link = Link {
+                source: prop.clone(),
+                predicate: Some("ad4m://local".to_string()),
+                target: "literal:false".to_string(),
+            };
+            let mut le = LinkExpression::from(TestSigner::generate().sign(link.normalize()));
+            le.status = Some(LinkStatus::Shared);
+            perspective.sparql_store.add_link(&le).unwrap();
+        };
+        if false_first {
+            add_false();
+        }
+        let links = store_shacl_links(&perspective, "VerdictedChannel", VERDICT_CHANNEL_SDNA, &[]);
+        assert!(
+            links
+                .iter()
+                .any(|l| l.data.predicate.as_deref() == Some("ad4m://local")
+                    && l.data.source == prop
+                    && l.data.target == "literal:true"),
+            "the fixture's `true` sits on the property shape the `false` names"
+        );
+        if !false_first {
+            add_false();
+        }
+        let shape = crate::perspectives::model_query::shape::load_shape(
+            &perspective.sparql_store,
+            "VerdictedChannel",
+        )
+        .expect("shape");
+        let messages = shape
+            .properties
+            .iter()
+            .find(|p| p.name == "messages")
+            .expect("the collection property");
+        seen.push((false_first, messages.local));
+    }
+    assert!(
+        seen.iter().all(|(_, local)| *local),
+        "(false stored first, loaded local): {seen:?}"
+    );
+}
+
+/// The locality read itself failing is the same direction as a `cantCheck`
+/// declaration: `instance_create` writes the membership `Local`, never
+/// `Shared` on a guess.
+///
+/// Red while the `Err` arm of the `ad4m://local` `get_links` in
+/// `mcp/shacl.rs` answers `false`.
+#[tokio::test(flavor = "multi_thread")]
+async fn instance_create_writes_a_collection_local_when_the_locality_lookup_fails() {
+    use crate::types::{LinkQuery, LinkStatus};
+
+    let (handler, uuid, _guard) = setup(false).await;
+    let perspective = crate::perspectives::get_perspective(&uuid).unwrap();
+    store_shacl_links(&perspective, "VerdictedChannel", VERDICT_CHANNEL_SDNA, &[]);
+
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            *crate::mcp::shacl::LOCAL_LOOKUP_FAILS_FOR.lock().unwrap() = None;
+        }
+    }
+    let _reset = Reset;
+    *crate::mcp::shacl::LOCAL_LOOKUP_FAILS_FOR.lock().unwrap() =
+        Some("VerdictedChannel".to_string());
+
+    let created = parse(
+        &handler
+            .instance_create(Parameters(InstanceCreateParams {
+                perspective_id: uuid.clone(),
+                class_name: "VerdictedChannel".into(),
+                properties: Some(props(&[
+                    ("name", json!("vc")),
+                    ("messages", json!(["flux://item/1"])),
+                ])),
+                base_uri: None,
+                parent: None,
+            }))
+            .await,
+    );
+    assert_eq!(created["created"], true, "{created}");
+    let membership = perspective
+        .get_links(&LinkQuery {
+            predicate: Some("ad4m://has_child".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(membership.len(), 1, "{membership:?}");
+    assert_eq!(
+        membership[0].status,
+        Some(LinkStatus::Local),
+        "a failed ad4m://local lookup writes Local: {membership:?}"
+    );
+}
+
+/// The MCP loader's own reads get the same cut: with the class's only
+/// `ad4m://shacl_shape_uri` link not counting, the raw-link parser finds no
+/// shape — `resolve_property_predicate` refuses rather than guessing a
+/// predicate off a definition that does not count.
+#[tokio::test(flavor = "multi_thread")]
+async fn resolve_property_predicate_refuses_when_the_shape_pointer_does_not_count() {
+    let (_handler, uuid, _guard) = setup(false).await;
+    let perspective = crate::perspectives::get_perspective(&uuid).unwrap();
+    store_shacl_links(
+        &perspective,
+        "VerdictedChannel",
+        VERDICT_CHANNEL_SDNA,
+        &[("flux://VerdictedChannel", "ad4m://shape")],
+    );
+
+    let result =
+        crate::mcp::shacl::resolve_property_predicate(&perspective, "VerdictedChannel", "messages")
+            .await;
+    assert!(
+        matches!(&result, Err(e) if e.contains("No SHACL shape found")),
+        "the shape pointer is required reading and must count: {result:?}"
     );
 }
 

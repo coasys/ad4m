@@ -5,6 +5,7 @@
 //! driven directly with the writes each step reports.
 
 use super::*;
+use crate::agent::signatures::TestSigner;
 use crate::perspectives::interpretation_test_support::{setup_perspective_no_llm, TASK_SDNA};
 use crate::perspectives::model_query::QueryClasses;
 use crate::pubsub::get_global_pubsub;
@@ -118,7 +119,7 @@ async fn create(
     base: &str,
     props: Value,
 ) -> Result<(), AnyError> {
-    p.create_subject(class(name), base.into(), Some(props), None, ctx)
+    p.create_subject_raw(class(name), base.into(), Some(props), None, ctx)
         .await
         .map(|_| ())
 }
@@ -130,7 +131,7 @@ async fn update(
     base: &str,
     values: Value,
 ) -> Result<(), AnyError> {
-    p.update_subject(class(name), base.into(), values, None, ctx)
+    p.update_subject_raw(class(name), base.into(), values, None, ctx)
         .await
 }
 
@@ -218,7 +219,7 @@ async fn a_setter_two_classes_share_runs_once() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delete_through_an_abstract_class_runs_each_destructor() {
     let (mut p, ctx) = dispatch_setup().await;
-    p.remove_subject(class("TextContent"), "ad4m://m1".into(), None, &ctx)
+    p.remove_subject_raw(class("TextContent"), "ad4m://m1".into(), None, &ctx)
         .await
         .unwrap();
     let classes = p.subject_classes_of(&["ad4m://m1".to_string()]).unwrap();
@@ -242,7 +243,7 @@ async fn writes_through_an_abstract_class_that_cannot_dispatch_are_refused() {
     let text = json!({"text": "x"});
     let updated = update(&mut p, &ctx, "TextContent", "ad4m://t1", text).await;
     let deleted = p
-        .remove_subject(class("TextContent"), "ad4m://t1".into(), None, &ctx)
+        .remove_subject_raw(class("TextContent"), "ad4m://t1".into(), None, &ctx)
         .await;
     for err in [updated.unwrap_err(), deleted.unwrap_err()] {
         let err = err.to_string();
@@ -259,6 +260,70 @@ async fn writes_through_an_abstract_class_that_cannot_dispatch_are_refused() {
     let err = err.unwrap_err().to_string();
     assert!(err.contains("cannot be created"), "{err}");
     assert_eq!(links_on(&p, "ad4m://x", "ns://text"), 0);
+}
+
+/// A class a record reaches only through links that do not count is not one of
+/// its classes: an update through an abstract class does not run that class's
+/// setter, and a delete does not run its destructor. The forged links carry a
+/// real signature over a different claim, so their stored verdicts do not
+/// count — as a peer's unverifiable links arrive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_class_reached_only_through_links_that_do_not_count_is_not_a_write_target() {
+    let (mut p, ctx) = dispatch_setup().await;
+    // m2 is a Message. Forge it Poll's flag and question.
+    let forged = |source: &str, predicate: &str, target: &str| {
+        let mut le = LinkExpression::from(
+            TestSigner::generate().sign(link(source, predicate, target).normalize()),
+        );
+        le.status = Some(LinkStatus::Shared);
+        le.proof.signature = "ab".repeat(64);
+        p.sparql_store.add_link(&le).unwrap();
+    };
+    forged("ad4m://m2", "ns://poll", "ns://open");
+    forged("ad4m://m2", "ns://question", "literal://string:rigged");
+
+    // The flag that does not count makes m2 no Poll: it is still a Message only.
+    let classes = p.subject_classes_of(&["ad4m://m2".to_string()]).unwrap();
+    assert_eq!(
+        classes["ad4m://m2"],
+        vec!["Message".to_string()],
+        "{classes:?}"
+    );
+
+    let text = json!({"text": "new"});
+    update(&mut p, &ctx, "TextContent", "ad4m://m2", text.clone())
+        .await
+        .unwrap();
+    assert_eq!(read(&p, "Message", "ad4m://m2", "body").await, "new");
+    // Poll's setter would have replaced the forged `question`; it never ran.
+    assert_eq!(
+        targets_on(&p, "ad4m://m2", "ns://question"),
+        vec!["literal://string:rigged".to_string()]
+    );
+
+    // The control: m1 is a real Poll, so its setter ran.
+    update(&mut p, &ctx, "TextContent", "ad4m://m1", text)
+        .await
+        .unwrap();
+    assert_eq!(read(&p, "Poll", "ad4m://m1", "question").await, "new");
+
+    // The delete: Message's destructor runs (its flag goes), Poll's does not
+    // (the forged flag stays).
+    p.remove_subject_raw(class("TextContent"), "ad4m://m2".into(), None, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(links_on(&p, "ad4m://m2", "ns://entry_type"), 0);
+    assert_eq!(
+        links_on(&p, "ad4m://m2", "ns://poll"),
+        1,
+        "the forged flag stays: Poll's destructor never ran"
+    );
+    // And m1's real Poll is destructed alongside its Message.
+    p.remove_subject_raw(class("TextContent"), "ad4m://m1".into(), None, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(links_on(&p, "ad4m://m1", "ns://entry_type"), 0);
+    assert_eq!(links_on(&p, "ad4m://m1", "ns://poll"), 0);
 }
 
 /// Anything with `children`. Its adder and remover write `ns://children`,
@@ -351,42 +416,7 @@ async fn a_collection_setter_through_an_abstract_class_sets_the_members() {
     assert!(targets_on(&p, "ad4m://f1", "ns://children").is_empty());
 }
 
-/// `instanceUpdate` (the validated write behind the RPC and the
-/// MCP tool) through the abstract `Folderish`, whose `children` declares no
-/// setter of its own, still sets the members through the record's own
-/// class: Folder's `collectionSetter`. Whether a collection can be set is
-/// the record's classes' to say, not the abstract shape's.
-#[tokio::test(flavor = "multi_thread")]
-async fn instance_update_through_an_abstract_class_uses_the_concrete_collection_setter() {
-    use crate::perspectives::instances::{update as instance_update, InstanceUpdate};
-    let (mut p, ctx) = relation_setup().await;
-    let old = vec![link("ad4m://f1", "ns://folder_child", "ad4m://c0")];
-    p.add_links(old, LinkStatus::Shared, None, &ctx)
-        .await
-        .unwrap();
-    instance_update(
-        &mut p,
-        &ctx,
-        InstanceUpdate {
-            class_name: "Folderish".into(),
-            base_uri: "ad4m://f1".into(),
-            properties: serde_json::Map::from_iter([(
-                "children".to_string(),
-                json!(["ad4m://c1", "ad4m://c2"]),
-            )]),
-            batch_id: None,
-        },
-    )
-    .await
-    .expect("instanceUpdate through the abstract class");
-    assert_eq!(
-        targets_on(&p, "ad4m://f1", "ns://folder_child"),
-        ["ad4m://c1", "ad4m://c2"]
-    );
-    assert!(targets_on(&p, "ad4m://f1", "ns://children").is_empty());
-}
-
-/// The same on the concrete class, which `perspective.updateSubject`
+/// The same on the concrete class, which a `perspective.mutate` update op
 /// reaches: an update sets exactly the members given, and so does a create.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_collection_setter_on_a_concrete_class_sets_the_members() {
@@ -761,7 +791,7 @@ async fn the_builtin_text_content_is_read_by_its_uri() {
     // name the class aliases to `TextContent`; never to the built-in's
     // predicate.
     perspective
-        .update_subject(
+        .update_subject_raw(
             SubjectClassOption {
                 class_name: Some(TEXT_CONTENT_URI.into()),
                 query: None,
@@ -780,7 +810,7 @@ async fn the_builtin_text_content_is_read_by_its_uri() {
     assert_eq!(links_on(&perspective, "ad4m://message/b", "ad4m://text"), 0);
     // A delete through it runs the record's own destructor.
     perspective
-        .remove_subject(
+        .remove_subject_raw(
             SubjectClassOption {
                 class_name: Some(TEXT_CONTENT_URI.into()),
                 query: None,
@@ -910,7 +940,7 @@ async fn an_abstract_class_writes_two_classes_of_one_name_apart() {
             .unwrap();
         let added = json!({"children": {"action": "adder", "value": ["ad4m://c1"]}});
         update(&mut p, &ctx, "Note", base, added).await.unwrap();
-        p.add_to_container(base, "ad4m://c2", None, &ctx)
+        p.add_to_container(base, "ad4m://c2", &Staged::none(), None, &ctx)
             .await
             .unwrap();
 
@@ -1086,7 +1116,7 @@ async fn an_empty_value_clears_the_property_on_update_subject() {
 async fn an_empty_value_clears_a_value_staged_in_the_same_batch() {
     let (mut p, ctx) = dispatch_setup().await;
     let batch = p.create_batch().await;
-    p.update_subject(
+    p.update_subject_raw(
         class("Task"),
         "ad4m://t1".into(),
         json!({"owner": "staged"}),
@@ -1095,7 +1125,7 @@ async fn an_empty_value_clears_a_value_staged_in_the_same_batch() {
     )
     .await
     .unwrap();
-    p.update_subject(
+    p.update_subject_raw(
         class("Task"),
         "ad4m://t1".into(),
         json!({"owner": ""}),
@@ -1172,4 +1202,68 @@ async fn a_required_property_refuses_to_clear() {
             "nothing written"
         );
     }
+}
+
+/// `perspective.mutate` `add` / `remove` on an instance read through an abstract class write
+/// each of the record's classes that has the collection, at its own predicate: `fb` is a Folder
+/// and a Box, `f1` only a Folder. Nothing lands at the abstract predicate.
+#[tokio::test(flavor = "multi_thread")]
+async fn mutate_add_and_remove_through_an_abstract_class_reach_each_classs_collection() {
+    async fn mutate(
+        p: &mut PerspectiveInstance,
+        ctx: &AgentContext,
+        ops: Value,
+    ) -> Result<
+        Vec<crate::perspectives::instances::mutate::Mutated>,
+        crate::perspectives::instances::MutateError,
+    > {
+        crate::perspectives::instances::mutate(p, ctx, serde_json::from_value(ops).unwrap(), None)
+            .await
+    }
+
+    let (mut p, ctx) = relation_setup().await;
+    let children = |p: &PerspectiveInstance, id: &str| {
+        [
+            targets_on(p, id, "ns://folder_child"),
+            targets_on(p, id, "ns://box_child"),
+            targets_on(p, id, "ns://children"),
+        ]
+    };
+
+    mutate(&mut p, &ctx, json!([
+        {"op":"update","class":"Folderish","id":"ad4m://fb","add":{"children":["ad4m://c1","ad4m://c2"]}},
+        {"op":"update","class":"Folderish","id":"ad4m://f1","add":{"children":["ad4m://c1"]}}
+    ]))
+    .await
+    .unwrap_or_else(|e| panic!("add through the abstract class: {:?}", e.error));
+    assert_eq!(
+        children(&p, "ad4m://fb"),
+        [
+            vec!["ad4m://c1".to_string(), "ad4m://c2".to_string()],
+            vec!["ad4m://c1".to_string(), "ad4m://c2".to_string()],
+            vec![]
+        ]
+    );
+    assert_eq!(
+        children(&p, "ad4m://f1"),
+        [vec!["ad4m://c1".to_string()], vec![], vec![]]
+    );
+
+    mutate(
+        &mut p,
+        &ctx,
+        json!([
+            {"op":"update","class":"Folderish","id":"ad4m://fb","remove":{"children":["ad4m://c1"]}}
+        ]),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("remove through the abstract class: {:?}", e.error));
+    assert_eq!(
+        children(&p, "ad4m://fb"),
+        [
+            vec!["ad4m://c2".to_string()],
+            vec!["ad4m://c2".to_string()],
+            vec![]
+        ]
+    );
 }

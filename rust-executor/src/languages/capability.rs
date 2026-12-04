@@ -26,6 +26,7 @@ pub enum Capability {
     PerspectiveSync,
     PerspectiveRender,
     PerspectiveCurrentRevision,
+    PerspectiveMissing,
     PerspectiveQuery,
     PeersLocal,
     PeersRemote,
@@ -48,6 +49,15 @@ pub enum Capability {
     IdentityCancelOffer,
     IdentityClaimOffer,
     IdentityOfferState,
+    // The device inbox, the private record and the request box. Agent language only.
+    IdentityInboxPut,
+    IdentityInboxList,
+    IdentityInboxAck,
+    IdentityGetRecord,
+    IdentityPutRecord,
+    IdentityPostRequest,
+    IdentityListRequests,
+    IdentityDeleteRequest,
     // Token (interfaces only). Agent language only.
     TokenAssets,
     TokenBalance,
@@ -57,7 +67,7 @@ pub enum Capability {
 
 impl Capability {
     /// Every capability, in declaration order.
-    pub const ALL: [Capability; 33] = [
+    pub const ALL: [Capability; 42] = [
         Capability::ExpressionCreate,
         Capability::ExpressionGet,
         Capability::MountShapes,
@@ -66,6 +76,7 @@ impl Capability {
         Capability::PerspectiveSync,
         Capability::PerspectiveRender,
         Capability::PerspectiveCurrentRevision,
+        Capability::PerspectiveMissing,
         Capability::PerspectiveQuery,
         Capability::PeersLocal,
         Capability::PeersRemote,
@@ -87,6 +98,14 @@ impl Capability {
         Capability::IdentityCancelOffer,
         Capability::IdentityClaimOffer,
         Capability::IdentityOfferState,
+        Capability::IdentityInboxPut,
+        Capability::IdentityInboxList,
+        Capability::IdentityInboxAck,
+        Capability::IdentityGetRecord,
+        Capability::IdentityPutRecord,
+        Capability::IdentityPostRequest,
+        Capability::IdentityListRequests,
+        Capability::IdentityDeleteRequest,
         Capability::TokenAssets,
         Capability::TokenBalance,
         Capability::TokenSend,
@@ -104,6 +123,7 @@ impl Capability {
             Capability::PerspectiveSync => "perspective-sync",
             Capability::PerspectiveRender => "perspective-render",
             Capability::PerspectiveCurrentRevision => "perspective-current-revision",
+            Capability::PerspectiveMissing => "perspective-missing",
             Capability::PerspectiveQuery => "perspective-query",
             Capability::PeersLocal => "peers-local",
             Capability::PeersRemote => "peers-remote",
@@ -125,6 +145,14 @@ impl Capability {
             Capability::IdentityCancelOffer => "identity-cancel-offer",
             Capability::IdentityClaimOffer => "identity-claim-offer",
             Capability::IdentityOfferState => "identity-offer-state",
+            Capability::IdentityInboxPut => "identity-inbox-put",
+            Capability::IdentityInboxList => "identity-inbox-list",
+            Capability::IdentityInboxAck => "identity-inbox-ack",
+            Capability::IdentityGetRecord => "identity-get-record",
+            Capability::IdentityPutRecord => "identity-put-record",
+            Capability::IdentityPostRequest => "identity-post-request",
+            Capability::IdentityListRequests => "identity-list-requests",
+            Capability::IdentityDeleteRequest => "identity-delete-request",
             Capability::TokenAssets => "token-assets",
             Capability::TokenBalance => "token-balance",
             Capability::TokenSend => "token-send",
@@ -145,6 +173,7 @@ impl Capability {
             Capability::PerspectiveSync => "perspectiveSyncSync",
             Capability::PerspectiveRender => "perspectiveSyncRender",
             Capability::PerspectiveCurrentRevision => "perspectiveSyncCurrentRevision",
+            Capability::PerspectiveMissing => "perspectiveSyncMissing",
             Capability::PerspectiveQuery => "perspectiveQueryRun",
             Capability::PeersLocal => "peersSetLocal",
             Capability::PeersRemote => "peersRemote",
@@ -166,6 +195,14 @@ impl Capability {
             Capability::IdentityCancelOffer => "identityCancelOffer",
             Capability::IdentityClaimOffer => "identityClaimOffer",
             Capability::IdentityOfferState => "identityOfferState",
+            Capability::IdentityInboxPut => "identityInboxPut",
+            Capability::IdentityInboxList => "identityInboxList",
+            Capability::IdentityInboxAck => "identityInboxAck",
+            Capability::IdentityGetRecord => "identityGetRecord",
+            Capability::IdentityPutRecord => "identityPutRecord",
+            Capability::IdentityPostRequest => "identityPostRequest",
+            Capability::IdentityListRequests => "identityListRequests",
+            Capability::IdentityDeleteRequest => "identityDeleteRequest",
             Capability::TokenAssets => "tokenAssets",
             Capability::TokenBalance => "tokenBalance",
             Capability::TokenSend => "tokenSend",
@@ -191,6 +228,14 @@ impl Capability {
                 | Capability::IdentityCancelOffer
                 | Capability::IdentityClaimOffer
                 | Capability::IdentityOfferState
+                | Capability::IdentityInboxPut
+                | Capability::IdentityInboxList
+                | Capability::IdentityInboxAck
+                | Capability::IdentityGetRecord
+                | Capability::IdentityPutRecord
+                | Capability::IdentityPostRequest
+                | Capability::IdentityListRequests
+                | Capability::IdentityDeleteRequest
                 | Capability::TokenAssets
                 | Capability::TokenBalance
                 | Capability::TokenSend
@@ -209,6 +254,7 @@ impl Capability {
             "perspective-sync" => Some(Capability::PerspectiveSync),
             "perspective-render" => Some(Capability::PerspectiveRender),
             "perspective-current-revision" => Some(Capability::PerspectiveCurrentRevision),
+            "perspective-missing" => Some(Capability::PerspectiveMissing),
             "perspective-query" => Some(Capability::PerspectiveQuery),
             "peers-local" => Some(Capability::PeersLocal),
             "peers-remote" => Some(Capability::PeersRemote),
@@ -230,6 +276,14 @@ impl Capability {
             "identity-cancel-offer" => Some(Capability::IdentityCancelOffer),
             "identity-claim-offer" => Some(Capability::IdentityClaimOffer),
             "identity-offer-state" => Some(Capability::IdentityOfferState),
+            "identity-inbox-put" => Some(Capability::IdentityInboxPut),
+            "identity-inbox-list" => Some(Capability::IdentityInboxList),
+            "identity-inbox-ack" => Some(Capability::IdentityInboxAck),
+            "identity-get-record" => Some(Capability::IdentityGetRecord),
+            "identity-put-record" => Some(Capability::IdentityPutRecord),
+            "identity-post-request" => Some(Capability::IdentityPostRequest),
+            "identity-list-requests" => Some(Capability::IdentityListRequests),
+            "identity-delete-request" => Some(Capability::IdentityDeleteRequest),
             "token-assets" => Some(Capability::TokenAssets),
             "token-balance" => Some(Capability::TokenBalance),
             "token-send" => Some(Capability::TokenSend),
@@ -255,6 +309,16 @@ pub fn get_capabilities(address: &str) -> Arc<HashSet<Capability>> {
         Some(caps) => caps.clone(),
         None => Arc::new(HashSet::new()),
     }
+}
+
+/// Whether the capability set of the language at `address` is known (its `register_callbacks`
+/// ran): an empty [`get_capabilities`] then means the language serves none of them, not that
+/// it has not loaded yet.
+pub fn capabilities_registered(address: &str) -> bool {
+    LANGUAGE_CAPABILITIES
+        .read()
+        .map(|map| map.contains_key(address))
+        .unwrap_or(false)
 }
 
 pub fn remove_capabilities(address: &str) {
@@ -408,6 +472,46 @@ mod tests {
                 Capability::IdentityOfferState,
                 "identity-offer-state",
                 "identityOfferState",
+            ),
+            (
+                Capability::IdentityInboxPut,
+                "identity-inbox-put",
+                "identityInboxPut",
+            ),
+            (
+                Capability::IdentityInboxList,
+                "identity-inbox-list",
+                "identityInboxList",
+            ),
+            (
+                Capability::IdentityInboxAck,
+                "identity-inbox-ack",
+                "identityInboxAck",
+            ),
+            (
+                Capability::IdentityGetRecord,
+                "identity-get-record",
+                "identityGetRecord",
+            ),
+            (
+                Capability::IdentityPutRecord,
+                "identity-put-record",
+                "identityPutRecord",
+            ),
+            (
+                Capability::IdentityPostRequest,
+                "identity-post-request",
+                "identityPostRequest",
+            ),
+            (
+                Capability::IdentityListRequests,
+                "identity-list-requests",
+                "identityListRequests",
+            ),
+            (
+                Capability::IdentityDeleteRequest,
+                "identity-delete-request",
+                "identityDeleteRequest",
             ),
             (Capability::TokenAssets, "token-assets", "tokenAssets"),
             (Capability::TokenBalance, "token-balance", "tokenBalance"),

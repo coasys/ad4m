@@ -15,7 +15,7 @@ The executor answers four kinds of read over one perspective's Oxigraph store. *
 
 | RPC method | Engine | Code |
 |---|---|---|
-| `perspective.queryLinks` | link pattern on the store | `PerspectiveInstance::get_links` → `SparqlStore::query_links*` |
+| `perspective.queryLinks` | link pattern on the store | `PerspectiveInstance::get_links_shown` → `SparqlStore` |
 | `perspective.querySparql` | SPARQL (`engine: "sparql"`) | `sparql_query_cancellable` → `query_arbitrary` |
 | `perspective.modelQuery` | model query | `model_query` → `execute_model_query` |
 | `perspective.subjectClassesOf` | SPARQL conformance | `subject_classes_of` |
@@ -23,8 +23,8 @@ The executor answers four kinds of read over one perspective's Oxigraph store. *
 
 Every method checks the perspective query capability and owner access first (see [Capabilities](../../agents/access/capabilities.md) and [Access checks](../../agents/access/checks.md)).
 
-The reads are layered by signature verdict. A [model query](model-queries.md) reads signed links and marked [mirror](../mounts.md) records by default; `includeUnverified` admits other unsigned links. Flow evidence uses signed-only queries.
-`perspective.queryLinks` and SPARQL are the raw reads: they also return unverified links, and each link carries its verdict (`proof.valid`, or `ad4m://ontology/proofValid` in SPARQL).
+The reads are layered by [link verdict](../links/verdicts.md). A model query reads `valid` links and unsigned records marked by the [mount engine](../mounts.md) (`proof_valid_filter` in [sparql_builder.rs](../../../rust-executor/src/perspectives/model_query/sparql_builder.rs)), unless the query sets `includeUnverified`.
+`perspective.queryLinks` and `perspective.snapshot` leave out `invalid` links (`get_links_shown`); `queryLinks` returns them with `includeUnverified`. SPARQL is the raw read: it returns every link. Each link carries its verdict (`verdict`, or `ad4m://ontology/linkVerdict` in SPARQL).
 
 The executor contains a disabled Prolog engine; it is not supported. Queries use SPARQL and model queries.
 

@@ -145,7 +145,7 @@ describe("Mount integration", () => {
           {class: "MountThing", address: "private", data: {title: "owner-only record"}},
         ]});
         await perspective.mount(language);
-        expect(await perspective.get(new LinkQuery({source: `${language}://private`}))).not.to.be.empty;
+        expect(await perspective.get({source: `${language}://private`, includeUnverified: true})).not.to.be.empty;
         let error: unknown;
         try { await joiner.neighbourhood.joinFromUrl(url); } catch (e) { error = e; }
         expect(String(error)).to.contain("mount requires a single owner");
@@ -154,10 +154,10 @@ describe("Mount integration", () => {
         expect((await ad4m.neighbourhood.joinFromUrl(url)).uuid).to.equal(perspective.uuid);
         await perspective.unmount(language);
         expect(await perspective.mounts()).to.have.length(0);
-        expect(await perspective.get(new LinkQuery({source: `${language}://private`}))).to.have.length(0);
+        expect(await perspective.get({source: `${language}://private`, includeUnverified: true})).to.have.length(0);
         const joined = await joiner.neighbourhood.joinFromUrl(url);
         expect(joined.uuid).to.equal(perspective.uuid);
-        expect(await joiner.perspective.queryLinks(joined.uuid, new LinkQuery({source: `${language}://private`}))).to.have.length(0);
+        expect(await joiner.perspective.queryLinks(joined.uuid, {source: `${language}://private`, includeUnverified: true})).to.have.length(0);
       } finally {
         await ad4m.perspective.remove(perspective.uuid);
         joiner.close();
@@ -189,6 +189,29 @@ describe("Mount integration", () => {
         }
       } finally {
         await ad4m.perspective.remove(perspective.uuid);
+      }
+    });
+
+    it("requires the owner even when unmount only retries cleanup", async () => {
+      await ad4m.runtime.setMultiUserEnabled(true);
+      const email = "mount-cleanup-owner@example.com";
+      const created = await ad4m.agent.createUser(email, "mount-cleanup");
+      expect(created.success, created.error ?? "create owner").to.equal(true);
+      await ad4m.runtime.setUserFreeAccess(email, true);
+      const token = await ad4m.agent.loginUser(email, "mount-cleanup");
+      const owner = new Ad4mClient(baseUrl(ports[0]), token);
+      const perspective = await owner.perspective.add("cleanup owner");
+      try {
+        await perspective.mount(language);
+        await perspective.unmount(language);
+        let error: unknown;
+        try { await ad4m.perspective.unmount(perspective.uuid, language); } catch (e) { error = e; }
+        expect(String(error)).to.contain("only an owner");
+        expect(await perspective.unmount(language)).to.equal(true);
+        expect(await perspective.mounts()).to.have.length(0);
+      } finally {
+        await owner.perspective.remove(perspective.uuid);
+        owner.close();
       }
     });
 
@@ -231,7 +254,9 @@ describe("Mount integration", () => {
         const report = await perspective.syncMount(language);
         expect(report.added).to.equal(2);
         expect(report.removed).to.equal(2);
-        for (const link of await perspective.get(new LinkQuery({source: `${language}://evidence`}))) {
+        const links = await perspective.get({source: `${language}://evidence`, includeUnverified: true});
+        expect(links).to.have.length(2);
+        for (const link of links) {
           expect(link.author).to.equal(updatedAuthor);
           expect(link.timestamp).to.equal(updatedTime);
           expect(link.proof.valid).not.to.equal(true);
@@ -241,6 +266,93 @@ describe("Mount integration", () => {
       } finally {
         await ad4m.perspective.remove(perspective.uuid);
         await interact("setSnapshotFault", {});
+      }
+    });
+
+    it("keeps signed-only projection paging independent of mirrored edges", async () => {
+      const perspective = await ad4m.perspective.add("mount query plans");
+      const a = `${language}://signed-a`;
+      const b = `${language}://signed-b`;
+      try {
+        await interact("setSnapshotFault", {extra: [
+          {class: "MountThing", address: "signed-a", data: {title: "mirror", children: ["test://one", "test://two"]}, author, timestamp},
+        ]});
+        await perspective.mount(language);
+        for (const id of [a, b]) {
+          await perspective.add({source: id, predicate: "rdf://type", target: "mounttest://MountThing"});
+          await perspective.add({source: id, predicate: "mounttest://title", target: "literal:string:signed"});
+        }
+        await perspective.add({source: b, predicate: "mounttest://child", target: "test://one"});
+        const query = {
+          verificationPolicy: "signedOnly", includeUnverified: true,
+          order: {"$children": "DESC"}, limit: 1, count: true,
+          projections: {"$children": {from: "children", count: true}},
+        };
+        const result = await perspective.modelQuery(["mounttest://MountThing"], JSON.stringify(query));
+        expect(result.totalCount).to.equal(2);
+        expect(result.instances.map(row => row.id)).to.deep.equal([b]);
+        expect(result.instances[0].$children).to.equal(1);
+        expect(result.instances[0].title).to.equal("signed");
+      } finally {
+        await ad4m.perspective.remove(perspective.uuid);
+        await interact("setSnapshotFault", {});
+      }
+    });
+
+    it("creates and updates mounted records through mutate before reading them", async () => {
+      const perspective = await ad4m.perspective.add("mount mutate");
+      try {
+        await perspective.mount(language);
+        const created = await perspective.mutate([
+          {op: "create", class: "mounttest://MountThing", values: {title: "created"}},
+        ], {returns: {kind: "rows"}});
+        expect(created.ids[0]).to.match(new RegExp(`^${language}://`));
+        expect(created.rows![0]!.title).to.equal("created");
+        const updated = await perspective.mutate([
+          {op: "update", class: "ad4m://TextContent", id: created.ids[0], set: {text: "updated"}},
+        ], {returns: {kind: "rows"}});
+        expect(updated.ids).to.deep.equal(created.ids);
+        expect(updated.rows![0]!.text).to.equal("updated");
+        const result = await perspective.modelQuery("mounttest://MountThing", JSON.stringify({where: {id: created.ids[0]}}));
+        expect(result.instances[0].title).to.equal("updated");
+      } finally {
+        await ad4m.perspective.remove(perspective.uuid);
+      }
+    });
+
+    it("preflights required call collections using unsigned mounted members", async () => {
+      const perspective = await ad4m.perspective.add("mounted required collection");
+      const id = `${language}://required`;
+      try {
+        await interact("outsideChange", {address: "required", data: {title: "required", children: ["test://sole"]}});
+        await perspective.mount(language);
+        const [{shape}] = await perspective.shapes(["mounttest://MountThing"]);
+        const children = shape.properties.find(p => p.name === "children")!;
+        const setter = shape.properties.find(p => p.name === "title")!.setter;
+        children.minCount = 1;
+        children.adder = setter;
+        children.remover = setter;
+        await perspective.registerShapes([shape]);
+        const links = await perspective.get({source: id, predicate: "mounttest://child", includeUnverified: true});
+        expect(links).to.have.length(1);
+        expect(links[0].proof.valid).not.to.equal(true);
+        const before = JSON.parse((await interact("calls", {}))!);
+        let error: unknown;
+        try {
+          await perspective.mutate([{op: "update", class: "mounttest://MountThing", id, remove: {children: ["test://sole"]}}]);
+        } catch (e) { error = e; }
+        expect(String(error)).to.contain("missingRequired");
+        expect(JSON.parse((await interact("calls", {}))!)).to.deep.equal(before);
+        const result = await perspective.mutate([{
+          op: "update", class: "mounttest://MountThing", id,
+          remove: {children: ["test://sole"]}, add: {children: ["test://replacement"]},
+        }], {returns: {kind: "rows"}});
+        expect(result.rows![0]!.children).to.deep.equal(["test://replacement"]);
+        const signed = await perspective.modelQuery("mounttest://MountThing", JSON.stringify({where: {id}, verificationPolicy: "signedOnly", includeUnverified: true}));
+        expect(signed.instances).to.have.length(0);
+      } finally {
+        await ad4m.perspective.remove(perspective.uuid);
+        await interact("outsideRemove", {address: "required"});
       }
     });
 
@@ -261,7 +373,7 @@ describe("Mount integration", () => {
           const result = await perspective.modelQuery("MountThing", JSON.stringify({ includeUnverified: false }));
           expect(result.instances).to.have.length(1);
           expect(result.instances[0].title).to.equal("second");
-          const links = await perspective.get(new LinkQuery({ source: `${language}://t1` }));
+          const links = await perspective.get({ source: `${language}://t1`, includeUnverified: true });
           expect(links).to.have.length(2);
           const flag = links.find(link => link.data.predicate === "rdf://type")!;
           expect(flag.author).to.equal(author);

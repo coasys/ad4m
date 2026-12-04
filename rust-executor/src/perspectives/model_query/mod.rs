@@ -127,7 +127,7 @@ mod round_trip_tests;
 #[cfg(test)]
 mod selection_guard_tests;
 pub(crate) mod shape;
-mod sparql_builder;
+pub(crate) mod sparql_builder;
 #[cfg(test)]
 mod test_helpers;
 #[cfg(test)]
@@ -147,6 +147,7 @@ pub(crate) use links::{links_rows, links_trigger_predicates};
 pub use query::{execute_model_query, execute_model_query_stopped};
 pub use relations::resolve_reverse_relations;
 pub(crate) use shape::{load_shape_from_store, MissingShape};
+pub(crate) use sparql_builder::existence_predicates;
 pub use types::{
     constrain_ids, take_produced_by_flow, IncludeValue, ModelQueryInput, ModelQueryResult,
     ModelShape, OrderDirection, ProducedByFlowFilter, ProjectionInput, Scope, ShapeResolver,
@@ -160,3 +161,6 @@ pub use union::{execute_union_query, execute_union_query_with_views, QueryClasse
 /// storage on the same rule the SPARQL query builder uses.  See
 /// [`utils::is_safe_iri_target`] for the full contract.
 pub use utils::is_safe_iri_target;
+
+#[cfg(test)]
+mod mount_policy_tests;

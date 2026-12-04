@@ -10,6 +10,7 @@
 import type {
     Address,
     Expression,
+    LinkExpression,
     Perspective,
     PerspectiveDiff,
     QueryRequest,
@@ -31,6 +32,17 @@ import type {
     Claim,
     ClaimReceipt,
     OfferProgress,
+    InboxAddress,
+    InboxWrite,
+    InboxStored,
+    InboxMessage,
+    PreInboxAuth,
+    SealedRecord,
+    StoredRecord,
+    RecordStored,
+    PostedRequest,
+    RequestPosted,
+    DeviceRequest,
     Amount,
     TokenBalance,
     TokenTransfer,
@@ -58,6 +70,11 @@ export interface PerspectiveSyncCapability {
      *  (the executor's fallback sync then skips, rather than push what is missing). */
     render(): Promise<Perspective | { links: any[] } | null>;
     currentRevision(): Promise<string | null> | string | null;
+    /** Of `links`, the ones the remote lacks, compared by author, timestamp,
+     *  source, predicate ("" = none) and target; null when the language does
+     *  not know what the remote holds. Optional: when present, the executor's
+     *  fallback sync asks this in batches instead of calling `render()`. */
+    missing?(links: LinkExpression[]): Promise<LinkExpression[] | null>;
 }
 
 export interface PerspectiveQueryCapability {
@@ -320,6 +337,7 @@ export interface FlatLanguageExports {
     perspectiveSyncSync?(): Promise<PerspectiveDiff>;
     perspectiveSyncRender?(): Promise<Perspective | { links: any[] } | null>;
     perspectiveSyncCurrentRevision?(): Promise<string | null> | string | null;
+    perspectiveSyncMissing?(links: LinkExpression[]): Promise<LinkExpression[] | null>;
 
     // Perspective-query
     perspectiveQuerySupportedKinds?(): string[];
@@ -349,6 +367,14 @@ export interface FlatLanguageExports {
     identityCancelOffer?(did: string, offerId: string, req: SignedRequest): Promise<void>;
     identityClaimOffer?(did: string, offerId: string, claim: Claim): Promise<ClaimReceipt>;
     identityOfferState?(did: string, offerId: string, key: string, waitSec?: number): Promise<OfferProgress>;
+    identityInboxPut?(address: InboxAddress, write: InboxWrite, req: SignedRequest): Promise<InboxStored>;
+    identityInboxList?(address: InboxAddress, auth: SignedRequest | PreInboxAuth, waitSec?: number, after?: number): Promise<InboxMessage[]>;
+    identityInboxAck?(address: InboxAddress, id: string, auth: SignedRequest | PreInboxAuth): Promise<void>;
+    identityGetRecord?(did: string, req: SignedRequest): Promise<StoredRecord | null>;
+    identityPutRecord?(did: string, record: SealedRecord, req: SignedRequest): Promise<RecordStored>;
+    identityPostRequest?(did: string, post: PostedRequest, req: SignedRequest): Promise<RequestPosted>;
+    identityListRequests?(did: string, since: number, req: SignedRequest): Promise<DeviceRequest[]>;
+    identityDeleteRequest?(did: string, id: string, req: SignedRequest): Promise<void>;
 
     // Token (agent language only)
     tokenAssets?(): Promise<string[]>;
@@ -431,6 +457,9 @@ export function defineLanguage(spec: LanguageSpec): FlatLanguageExports {
         out.perspectiveSyncSync = s.sync.bind(s);
         out.perspectiveSyncRender = s.render.bind(s);
         out.perspectiveSyncCurrentRevision = s.currentRevision.bind(s) as any;
+        // Only when defined: the executor detects the capability by the
+        // export, and a default answering null would fail every fallback pass.
+        if (s.missing) out.perspectiveSyncMissing = s.missing.bind(s);
     }
 
     // Perspective-query
@@ -470,6 +499,14 @@ export function defineLanguage(spec: LanguageSpec): FlatLanguageExports {
         out.identityCancelOffer = i.cancelOffer.bind(i);
         out.identityClaimOffer = i.claimOffer.bind(i);
         out.identityOfferState = i.offerState.bind(i);
+        out.identityInboxPut = i.inboxPut.bind(i);
+        out.identityInboxList = i.inboxList.bind(i);
+        out.identityInboxAck = i.inboxAck.bind(i);
+        out.identityGetRecord = i.getRecord.bind(i);
+        out.identityPutRecord = i.putRecord.bind(i);
+        out.identityPostRequest = i.postRequest.bind(i);
+        out.identityListRequests = i.listRequests.bind(i);
+        out.identityDeleteRequest = i.deleteRequest.bind(i);
     }
 
     // Token

@@ -8,12 +8,13 @@
 
 use super::mount_gates::gates;
 use super::mount_gates::MountPoint;
-use super::mounts_tests::{class, create, lang_links, mounted, mounted_and_registered, things};
+use super::mounts_tests::{create, lang_links, mounted, mounted_and_registered, things};
 use super::*;
 use crate::languages::mount_tests::{interact, load_mount_test_language};
 use crate::languages::mount_types::MountState;
 use crate::languages::mount_types::{MountDelta, MountEntry};
 use crate::perspectives::handle_mount_delta_from_language_impl;
+use crate::perspectives::instances::mutate::mutate;
 use serde_json::{json, Value};
 
 /// A one-record delta setting `address`'s data to `data`.
@@ -126,9 +127,16 @@ async fn a_call_result_after_an_unmount_brings_nothing_back() {
     let mut writer = p.clone();
     let url = format!("{lang}://t1");
     let update = tokio::spawn(async move {
-        writer
-            .update_subject(class("MountThing"), url, json!({"title": "b"}), None, &ctx)
-            .await
+        mutate(
+            &mut writer,
+            &ctx,
+            vec![serde_json::from_value(json!({
+                "op": "update", "class": "mounttest://MountThing", "id": url, "set": {"title": "b"}
+            }))
+            .unwrap()],
+            None,
+        )
+        .await
     });
     gate.arrived().await;
     p.unmount(&lang).await.unwrap();

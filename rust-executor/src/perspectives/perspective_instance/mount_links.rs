@@ -115,7 +115,7 @@ impl PerspectiveInstance {
                 .map(|l| DecoratedLinkExpression::from((l, LinkStatus::Local)))
                 .collect(),
         );
-        self.spawn_prolog_facts_update(decorated.clone(), None);
+        self.record_write(decorated.clone(), None);
         self.pubsub_publish_diff(&decorated).await;
         Ok(expressions)
     }

@@ -11,13 +11,14 @@ import { NeighbourhoodProxy } from "../neighbourhood/NeighbourhoodProxy";
 import { LinkQuery } from "./LinkQuery";
 import { Perspective } from "./Perspective";
 import { PerspectiveHandle } from "./PerspectiveHandle";
+import { forgetPerspective, heldPerspective, keepPerspective, keepUpdatedPerspective, perspectiveList, PerspectiveProxies } from "./perspectiveList";
+import type { Live } from "../mirror/Mirror";
 import { LinkStatus, PerspectiveProxy } from './PerspectiveProxy';
 import { AIClient } from "../ai/AIClient";
-import type { QueryLagged, QueryUpdate, Subscribed } from "./LiveQuery";
+import { LiveSubscription, type LiveOptions, type LiveQuery, type QueryLagged, type QueryUpdate, type Subscribed } from "./LiveQuery";
 import type { TranscriptTurn } from "../generated/api";
 import type { AgentMessage } from "../generated/api/AgentMessage";
 import type { AgentReply } from "../generated/api/AgentReply";
-import type { PerspectiveCreateSubjectResult } from "../generated/api/PerspectiveCreateSubjectResult";
 import type { PerspectiveQueryLinksParams } from "../generated/api/PerspectiveQueryLinksParams";
 import type { MountSyncReport } from "../generated/api/MountSyncReport";
 import type { MountInfo } from "../generated/api/MountInfo";
@@ -25,9 +26,7 @@ import type { MountTemplate } from "../generated/api/MountTemplate";
 import type { JsonValue } from "../generated/api/serde_json/JsonValue";
 import type { FlowFiredEntry } from "../generated/api/FlowFiredEntry";
 import type {
-    CollectionItemAdded, CollectionItemRemoved, InstanceAddToCollection, InstanceCreate,
-    InstanceCreated, InstanceRemove, InstanceRemoveFromCollection, InstanceRemoved,
-    InstanceUpdate, InstanceUpdated, RegisterResult, ShapeJson, ShapeSummary,
+    MutateOp, PerspectiveMutateResult, RegisterResult, Returns, ShapeJson, ShapeSummary,
 } from "../generated/api";
 import type { AddAutoProcessorConfig, InterpretationOverlayInfo, RawScope, RunInterpretationObserveOptions } from "./AutoProcessor";
 // FlowInstance.ts owns the flow-proposal result types so they sit next to the
@@ -45,6 +44,15 @@ function classParams(className: string | string[]): { class_name: string } | { c
     return Array.isArray(className) ? { class_names: className } : { class_name: className }
 }
 
+type LiveQueryText = { sparql: string } | { className: string | string[], queryJson: string }
+
+/** What a live query sends to open, besides the perspective and the subscription id: its key's params. */
+function subscribeWire(query: LiveQueryText) {
+    return 'sparql' in query
+        ? { sparql: query.sparql }
+        : { model: { ...(Array.isArray(query.className) ? { classNames: query.className } : { className: query.className }), queryJson: query.queryJson } }
+}
+
 /** A new live query's id (a UUID v4). The client mints it, so it can end the
  *  subscription without the subscribe call's reply. `getRandomValues`, not
  *  `randomUUID`: a page served over plain HTTP has only the former. */
@@ -60,10 +68,11 @@ export class PerspectiveClient {
     #apiClient: ApiClient
     #expressionClient?: ExpressionClient
     #neighbourhoodClient?: NeighbourhoodClient
+    #neighbourhoodProxies = new Map<string, NeighbourhoodProxy>()
+    /** A perspective removed by any client of this executor takes its neighbourhood proxy with it. */
+    #dropProxy = ({ perspectiveUuid }: { perspectiveUuid: string }) => { this.#neighbourhoodProxies.delete(perspectiveUuid) }
     #aiClient?: AIClient
-    #sparqlInFlight = new Map<string, Promise<string>>()
-    /** Per perspective, how many writes through this client have settled; part of the in-flight key. */
-    #writeGeneration = new Map<string, number>()
+    #all?: PerspectiveProxies<PerspectiveProxy>
 
     constructor(baseUrl: string, token?: string, sharedApiClient?: ApiClient) {
         this.#apiClient = sharedApiClient || new ApiClient(baseUrl, token)
@@ -85,16 +94,34 @@ export class PerspectiveClient {
         return this.#aiClient!
     }
 
-    async all(): Promise<PerspectiveProxy[]> {
-        const perspectives = await this.#apiClient.call('perspective.all', {})
-        return perspectives.map(handle => new PerspectiveProxy(PerspectiveHandle.fromWire(handle), this))
+    /**
+     * Every perspective of the agent. One list is kept per client and followed: the
+     * executor's `perspective-added`, `-updated` and `-removed` events and the handles that
+     * {@link add}, {@link update}, {@link remove} and `neighbourhood.joinFromUrl` return
+     * change it, so a read of a fresh list is local. The client keeps one proxy per
+     * perspective, which {@link byUUID}, {@link add} and {@link update} give too, and updates it
+     * in place: its `dispose()` releases the `on()` handlers of every holder, so a holder that is
+     * done calls the release `on()` returned. The array is shared: do not change it.
+     */
+    all(): Live<PerspectiveProxy[]> {
+        return this.#proxies()
+    }
+
+    /** The client's proxies, made on first use: making them registers the list's events. */
+    #proxies(): PerspectiveProxies<PerspectiveProxy> {
+        return this.#all ??= new PerspectiveProxies(perspectiveList(this.#apiClient), (handle) => new PerspectiveProxy(handle, this))
+    }
+
+    /** The proxy for the handle a call returned. While the list is fresh and holds the perspective, the list's handle is the newer one. */
+    #proxy(handle: PerspectiveHandle): PerspectiveProxy {
+        return this.#proxies().proxy(heldPerspective(this.#apiClient, handle.uuid) ?? handle)
     }
 
     async byUUID(uuid: string): Promise<PerspectiveProxy|null> {
         try {
             const perspective = await this.#apiClient.call('perspective.get', { uuid })
             if(!perspective) return null
-            return new PerspectiveProxy(PerspectiveHandle.fromWire(perspective), this)
+            return this.#proxy(PerspectiveHandle.fromWire(perspective))
         } catch(e) {
             if (e instanceof RpcError && e.status === 404) return null
             throw e
@@ -106,10 +133,6 @@ export class PerspectiveClient {
         return snapshot ? new Perspective(snapshot.links.map(LinkExpression.fromWire)) : null
     }
 
-    async publishSnapshotByUUID(uuid: string): Promise<string|null> {
-        return this.#apiClient.call('perspective.publishSnapshot', { uuid })
-    }
-
     async queryLinks(uuid: string, query: LinkQuery, options?: CallOptions): Promise<LinkExpression[]> {
         const params: PerspectiveQueryLinksParams = { uuid }
         if (query.source) params.source = query.source
@@ -118,46 +141,77 @@ export class PerspectiveClient {
         if (query.fromDate) params.fromDate = query.fromDate instanceof Date ? query.fromDate.toISOString() : String(query.fromDate)
         if (query.untilDate) params.untilDate = query.untilDate instanceof Date ? query.untilDate.toISOString() : String(query.untilDate)
         if (query.limit !== undefined) params.limit = query.limit
+        if (query.includeUnverified) params.includeUnverified = true
         const links = await this.#apiClient.call('perspective.queryLinks', params, options)
         return links.map(LinkExpression.fromWire)
     }
 
-    async queryProlog(uuid: string, query: string, options?: CallOptions): Promise<unknown> {
-        const result = await this.#apiClient.call('perspective.queryProlog', { uuid, query }, options)
-        return JSON.parse(result)
-    }
-
     /**
      * Concurrent identical calls (same perspective and query, no `options`)
-     * share one RPC. Each caller parses its own copy of the reply, and a call
-     * made after the shared one settled makes a new RPC. So does a call made
-     * after a write through this client settled: the shared RPC may have been
-     * answered before the write (see `#wrote`).
+     * share one RPC, through the mirror's one-shot layer (`Mirror.oneShot`). Each caller
+     * parses its own copy of the reply, and a call made after the shared one settled makes
+     * a new RPC. So does a call made after a write through this client settled: the shared
+     * RPC may have been answered before the write (see `#wrote`).
      */
     async querySparql<T = any>(uuid: string, query: string, options?: CallOptions): Promise<T> {
-        if (options) return JSON.parse(await this.#apiClient.call('perspective.querySparql', { uuid, engine: 'sparql', query }, options)) as T
-        const key = `${uuid}\n${this.#writeGeneration.get(uuid) ?? 0}\n${query}`
-        let reply = this.#sparqlInFlight.get(key)
-        if (!reply) {
-            reply = this.#apiClient.call('perspective.querySparql', { uuid, engine: 'sparql', query })
-                .finally(() => this.#sparqlInFlight.delete(key))
-            this.#sparqlInFlight.set(key, reply)
-        }
-        return JSON.parse(await reply) as T
+        const live = options?.signal?.aborted ? undefined : this.#liveAnswer(uuid, { sparql: query })
+        if (live) return live.result as T
+        const params = { uuid, engine: 'sparql' as const, query }
+        if (options) return JSON.parse(await this.#apiClient.call('perspective.querySparql', params, options)) as T
+        return JSON.parse(await this.#apiClient.mirror.oneShot({
+            perspective: uuid,
+            method: 'perspective.querySparql',
+            params,
+            request: () => this.#apiClient.call('perspective.querySparql', params),
+        })) as T
     }
 
     /**
-     * Await a write to `uuid`, then start a new write generation for it
-     * (also when the write failed: it may still have changed the perspective).
-     * Calls of {@link querySparql} already waiting keep sharing their RPC; an
-     * identical call started from now on makes its own.
+     * Await a write to `uuid`, then tell the mirror (`Mirror.wrote`) a write settled, also
+     * when it failed: it may still have changed the perspective. One-shot calls already
+     * waiting keep sharing their RPC; an identical call started from now on makes its own,
+     * and the live queries of the perspective answer no one-shot until an update arrives.
      */
     async #wrote<T>(uuid: string, write: Promise<T>): Promise<T> {
         try {
             return await write
         } finally {
-            this.#writeGeneration.set(uuid, (this.#writeGeneration.get(uuid) ?? 0) + 1)
+            this.#apiClient.mirror.wrote(uuid)
         }
+    }
+
+    /**
+     * A live query handle on the client's mirror. Handles with one perspective, query and
+     * parameters share one executor subscription (see {@link LiveQuery}); `open` runs only
+     * for the first, and keeps the raw result. Each handle builds its data from that result
+     * with its own `project` (see `LiveView`); a `project` that throws fails the handle's
+     * `first` before it had data, and keeps the handle's old data after.
+     */
+    liveQuery<T>(uuid: string, query: LiveQueryText, project: (raw: any) => T, options: LiveOptions = {}): LiveQuery<T> {
+        return this.#apiClient.mirror.live<T>({
+            perspective: uuid,
+            method: 'perspective.subscribe',
+            params: subscribeWire(query),
+            keepAliveMs: options.keepAliveMs,
+            open: () => new LiveSubscription(
+                this, uuid,
+                signal => this.subscribe(uuid, query, { signal, timeoutMs: options.timeoutMs }),
+            ),
+            project,
+        })
+    }
+
+    /**
+     * The result of an open live query with this text, while it is ready and live: what a
+     * one-shot read of the same question answers, so it needs no request (a call whose signal
+     * is already aborted takes no answer: it goes to the RPC, which rejects it). The one-shot's
+     * params are the live query's: a one-shot with a cursor (`after`) differs in its
+     * `queryJson`, so it is no match.
+     */
+    #liveAnswer(uuid: string, query: LiveQueryText): { result: any } | undefined {
+        return this.#apiClient.mirror.liveResult({
+            perspective: uuid, method: 'perspective.subscribe', params: subscribeWire(query),
+        })
     }
 
     /** Open a live query: a SPARQL query, or a model query over one class or
@@ -165,13 +219,11 @@ export class PerspectiveClient {
      *  `options.signal` cancels the call, and the executor stops computing the first result. */
     async subscribe(
         uuid: string,
-        query: { sparql: string } | { className: string | string[], queryJson: string },
+        query: LiveQueryText,
         options?: CallOptions,
     ): Promise<Subscribed> {
         const subscriptionId = mintSubscriptionId()
-        const wire = 'sparql' in query
-            ? { sparql: query.sparql }
-            : { model: { ...(Array.isArray(query.className) ? { classNames: query.className } : { className: query.className }), queryJson: query.queryJson } }
+        const wire = subscribeWire(query)
         return this.#released(uuid, subscriptionId, this.#apiClient.call(
             'perspective.subscribe', { uuid, subscriptionId, ...wire }, options,
         ))
@@ -213,10 +265,16 @@ export class PerspectiveClient {
 
     /** `className` may name several classes: one query over their union (#1238). */
     async modelQuery(uuid: string, className: string | string[], queryJson: string, options?: CallOptions): Promise<any> {
-        const resultJson = await this.#apiClient.call(
-            'perspective.modelQuery', { uuid, ...classParams(className), query_json: queryJson }, options
-        )
-        return JSON.parse(resultJson)
+        const live = options?.signal?.aborted ? undefined : this.#liveAnswer(uuid, { className, queryJson })
+        if (live) return live.result
+        const params = { uuid, ...classParams(className), query_json: queryJson }
+        if (options) return JSON.parse(await this.#apiClient.call('perspective.modelQuery', params, options))
+        return JSON.parse(await this.#apiClient.mirror.oneShot({
+            perspective: uuid,
+            method: 'perspective.modelQuery',
+            params,
+            request: () => this.#apiClient.call('perspective.modelQuery', params),
+        }))
     }
 
     async subjectClassesOf(uuid: string, uris: string[]): Promise<Record<string, string[]>> {
@@ -279,17 +337,22 @@ export class PerspectiveClient {
     }
 
     async add(name: string): Promise<PerspectiveProxy> {
-        const handle = await this.#apiClient.call('perspective.create', { name })
-        return new PerspectiveProxy(PerspectiveHandle.fromWire(handle), this)
+        const handle = PerspectiveHandle.fromWire(await this.#apiClient.call('perspective.create', { name }))
+        keepPerspective(this.#apiClient, handle)
+        return this.#proxy(handle)
     }
 
     async update(uuid: string, name: string): Promise<PerspectiveProxy> {
-        const handle = await this.#apiClient.call('perspective.update', { uuid, name })
-        return new PerspectiveProxy(PerspectiveHandle.fromWire(handle), this)
+        const was = heldPerspective(this.#apiClient, uuid)
+        const handle = PerspectiveHandle.fromWire(await this.#apiClient.call('perspective.update', { uuid, name }))
+        keepUpdatedPerspective(this.#apiClient, handle, was)
+        return this.#proxy(handle)
     }
 
     async remove(uuid: string): Promise<{perspectiveRemove: boolean}> {
         const result = await this.#apiClient.call('perspective.remove', { uuid })
+        if (result) forgetPerspective(this.#apiClient, uuid)
+        this.#neighbourhoodProxies.delete(uuid)
         return { perspectiveRemove: result }
     }
 
@@ -331,11 +394,12 @@ export class PerspectiveClient {
      * retries on parse failure), so it can legitimately take minutes on slower
      * or CPU-only models, so it defaults to {@link LONG_TIMEOUT_MS}.
      *
-     * `existingScope` and `mintScope` match the AutoProcessor semantics:
+     * `existingScope` and `mintScopes` match the AutoProcessor semantics:
      * `existingScope` constrains the dedup lookup to instances under a
-     * subtree; `mintScope` links every FRESHLY-created base as a child of
-     * `mintScope.id` via its predicate (upserts of pre-existing instances
-     * are NOT re-parented — same rule as the watcher).
+     * subtree; `mintScopes` links every FRESHLY-created base from each
+     * scope's `id` via its predicate, in the same commit as the record
+     * (upserts of pre-existing instances are NOT re-parented — same rule
+     * as the watcher).
      */
     async runInterpretation(
         uuid: string,
@@ -343,14 +407,14 @@ export class PerspectiveClient {
         basePrefix: string,
         classes?: string[],
         existingScope?: RawScope,
-        mintScope?: RawScope,
+        mintScopes?: RawScope[],
         observe?: RunInterpretationObserveOptions,
         options?: CallOptions,
     ): Promise<string[]> {
         return this.#wrote(uuid, this.#apiClient.call(
             'perspective.runInterpretation',
             {
-                uuid, transcript, basePrefix, classes, existingScope, mintScope,
+                uuid, transcript, basePrefix, classes, existingScope, mintScopes,
                 observationId: observe?.observationId,
                 emitDebugEvents: observe?.emitDebugEvents,
             },
@@ -457,10 +521,12 @@ export class PerspectiveClient {
         ))
     }
 
-    /** Pending interpretation overlays (LLM suggestions awaiting human accept/reject). */
-    async interpretationOverlays(uuid: string): Promise<InterpretationOverlayInfo[]> {
+    /** Pending interpretation overlays (LLM suggestions awaiting human accept/reject).
+     *  With a `scope`, only the overlays on the records the links `<scope.id> <scope.predicate> ?`
+     *  point to; the executor filters, so the other overlays are never sent. */
+    async interpretationOverlays(uuid: string, scope?: RawScope): Promise<InterpretationOverlayInfo[]> {
         const overlays = await this.#apiClient.call(
-            'perspective.interpretationOverlays', { uuid },
+            'perspective.interpretationOverlays', { uuid, scope },
         )
         return overlays.map(({ base, kind, run, inferred }) => ({
             base, run, inferred, kind: kind === 'create' ? 'create' : 'update',
@@ -596,71 +662,25 @@ export class PerspectiveClient {
         return this.#apiClient.call('perspective.shapes', { uuid, names })
     }
 
-    async executeCommands(uuid: string, commands: string, expression: string, parameters: string, batchId?: string): Promise<boolean> {
-        return this.#wrote(uuid, this.#apiClient.call(
-            'perspective.executeCommands', { uuid, commands, expression, parameters, batchId }
-        ))
-    }
-
-    /** The URL a `call` constructor minted (string), or `true` for a link constructor. */
-    async createSubject(uuid: string, subjectClass: string, expressionAddress: string, initialValues?: string, batchId?: string): Promise<PerspectiveCreateSubjectResult> {
-        return this.#wrote(uuid, this.#apiClient.call(
-            'perspective.createSubject', { uuid, subjectClass, expressionAddress, initialValues, batchId }
-        ))
-    }
-
-    /** Through an abstract class (#1435), the executor writes to the record's own classes. */
-    async updateSubject(uuid: string, subjectClass: string, expressionAddress: string, values: string, batchId?: string): Promise<boolean> {
-        return this.#wrote(uuid, this.#apiClient.call(
-            'perspective.updateSubject', { uuid, subjectClass, expressionAddress, values, batchId }
-        ))
-    }
-
-    async removeSubject(uuid: string, subjectClass: string, expressionAddress: string, batchId?: string): Promise<boolean> {
-        return this.#wrote(uuid, this.#apiClient.call(
-            'perspective.removeSubject', { uuid, subjectClass, expressionAddress, batchId }
-        ))
-    }
-
     /**
-     * Validated writes (`perspective.instance*`): the executor checks each against the class's
-     * SHACL shape — each property's type, which are required, which take a single value, `sh:in`
-     * — before writing anything. A refused write rejects with an `RpcError` whose `data` is an
-     * `InstanceError` and stages nothing for that call; a shape violation is status 422 with
-     * `data.kind === 'validation'` and `data.errors` naming each property.
+     * Validated writes (`perspective.mutate`): an ordered list of create, update and delete
+     * ops. The executor checks each against the class's SHACL shape (each property's type,
+     * which are required, which take a single value, `sh:in`) and applies all graph writes or
+     * none. A later op sees what an earlier op of the same call wrote. A refused call rejects
+     * with an `RpcError` whose `data` is an `InstanceError` plus the `opIndex` of the failing
+     * op, and stages nothing; a shape violation is status 422 with `data.kind === 'validation'`.
      *
-     * With `batchId` the write is staged into that open batch and lands on its commit; the
-     * link reads a write does (collection membership, the remove cascade) see the batch's own
-     * staged work, but an instance created in the same batch is not found — instance existence
-     * reads committed state only, so a create followed by an update, remove or
-     * `instanceAddToCollection` of the new instance in one batch fails `notFound`; put a new
-     * instance's initial collection items on the create itself. A failure that is not a
-     * refusal — a store error mid-write, `failed` / `partiallyRemoved` — can leave part of the
-     * write staged in the batch: discard it ({@link discardBatch}) instead of committing
-     * it to keep the calls that succeeded.
+     * With `batch` the ops are staged into that open batch and land on its commit; a refused
+     * call leaves the batch as it was.
+     * Call actions run as the writer and also require `expression:update`. Their language
+     * effects are immediate and cannot be rolled back; a caller-owned batch refuses them.
      */
-    async instanceCreate(uuid: string, body: InstanceCreate): Promise<InstanceCreated> {
-        return this.#wrote(uuid, this.#apiClient.call('perspective.instanceCreate', { uuid, ...body }))
-    }
-
-    /** Sets the given single-valued properties; the others stay. See {@link instanceCreate}. */
-    async instanceUpdate(uuid: string, body: InstanceUpdate): Promise<InstanceUpdated> {
-        return this.#wrote(uuid, this.#apiClient.call('perspective.instanceUpdate', { uuid, ...body }))
-    }
-
-    /** Removes the instance and every link to and from it. See {@link instanceCreate}. */
-    async instanceRemove(uuid: string, body: InstanceRemove): Promise<InstanceRemoved> {
-        return this.#wrote(uuid, this.#apiClient.call('perspective.instanceRemove', { uuid, ...body }))
-    }
-
-    /** Adds an item to a collection (a no-op when it is a member). See {@link instanceCreate}. */
-    async instanceAddToCollection(uuid: string, body: InstanceAddToCollection): Promise<CollectionItemAdded> {
-        return this.#wrote(uuid, this.#apiClient.call('perspective.instanceAddToCollection', { uuid, ...body }))
-    }
-
-    /** Removes an item's membership link from a collection. See {@link instanceCreate}. */
-    async instanceRemoveFromCollection(uuid: string, body: InstanceRemoveFromCollection): Promise<CollectionItemRemoved> {
-        return this.#wrote(uuid, this.#apiClient.call('perspective.instanceRemoveFromCollection', { uuid, ...body }))
+    async mutate(
+        uuid: string,
+        ops: MutateOp[],
+        options: { batch?: string, returns?: Returns } = {},
+    ): Promise<PerspectiveMutateResult> {
+        return this.#wrote(uuid, this.#apiClient.call('perspective.mutate', { uuid, ops, ...options }))
     }
 
     async getSubjectData(uuid: string, subjectClass: string, expressionAddress: string): Promise<string> {
@@ -683,8 +703,18 @@ export class PerspectiveClient {
         return this.#apiClient.on(type, handler, filter)
     }
 
+    /** The perspective's neighbourhood proxy: one per uuid, so its sessions and handlers are shared. */
     getNeighbourhoodProxy(uuid: string): NeighbourhoodProxy {
-        return new NeighbourhoodProxy(this.#neighbourhoodClient!, uuid)
+        // With the first proxy, not in the constructor, so a client opens no socket for it.
+        // `on` keeps one registration per handler. `remove()` still drops its own proxy at once,
+        // before the event arrives.
+        this.#apiClient.on('perspective-removed', this.#dropProxy)
+        let proxy = this.#neighbourhoodProxies.get(uuid)
+        if (!proxy) {
+            proxy = new NeighbourhoodProxy(this.#neighbourhoodClient!, uuid, this.#apiClient)
+            this.#neighbourhoodProxies.set(uuid, proxy)
+        }
+        return proxy
     }
 
     async createBatch(uuid: string): Promise<string> {

@@ -3,7 +3,7 @@ use super::existing_budget::{existing_for_prompt, Compact};
 use super::{
     apply_with_overlay, build_interpretation_input_showing, build_speaker_name_map, class_label,
     ensure_interpretation_task_for_model, existing_instance_context, existing_relation_links,
-    identity_property, normalize_identity, parse_interpretation_output,
+    identity_property, mint_scope_parents, normalize_identity, parse_interpretation_output,
     plan_interpretation_ops_resolved, resolve_already_present_with_strategy, DedupStrategy,
     ExistingInstances, ExistingLinks, InterpretationOp, InterpretationOutput,
     InterpretationRunCursor, TranscriptTurn,
@@ -417,7 +417,7 @@ pub async fn apply_interpretation_ops(
                 class,
                 values,
             } => perspective
-                .create_subject(
+                .create_subject_raw(
                     SubjectClassOption {
                         class_name: Some(class.clone()),
                         query: None,
@@ -439,7 +439,7 @@ pub async fn apply_interpretation_ops(
                 class,
                 values,
             } => perspective
-                .update_subject(
+                .update_subject_raw(
                     SubjectClassOption {
                         class_name: Some(class.clone()),
                         query: None,
@@ -573,6 +573,10 @@ pub async fn run_interpretation(
 /// It stayed silent — so a caller blocked on `runInterpretation` observed no
 /// progress at all, while the same work under a standing watch produced a full
 /// step stream.
+///
+/// `mint_scopes` are written in the commit that writes each created base; see
+/// [`run_interpretation_with_strategy_and_model_linked`].
+#[allow(clippy::too_many_arguments)]
 pub async fn run_interpretation_observed(
     perspective: &mut PerspectiveInstance,
     shapes: &[ModelShape],
@@ -581,32 +585,7 @@ pub async fn run_interpretation_observed(
     context: &AgentContext,
     scope: Option<&Scope>,
     emit_ctx: Option<&crate::perspectives::auto_processor::events::InterpretationEmitContext>,
-) -> anyhow::Result<Vec<String>> {
-    run_interpretation_observed_linked(
-        perspective,
-        shapes,
-        transcript,
-        base_prefix,
-        context,
-        scope,
-        emit_ctx,
-        None,
-    )
-    .await
-}
-
-/// [`run_interpretation_observed`] that links each committed slice under
-/// `slice_link` before the next slice reads existing records.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_interpretation_observed_linked(
-    perspective: &mut PerspectiveInstance,
-    shapes: &[ModelShape],
-    transcript: &[TranscriptTurn],
-    base_prefix: &str,
-    context: &AgentContext,
-    scope: Option<&Scope>,
-    emit_ctx: Option<&crate::perspectives::auto_processor::events::InterpretationEmitContext>,
-    slice_link: Option<&super::SliceScopeLink<'_>>,
+    mint_scopes: &[Scope],
 ) -> anyhow::Result<Vec<String>> {
     run_interpretation_with_strategy_and_model_linked(
         perspective,
@@ -621,7 +600,7 @@ pub(crate) async fn run_interpretation_observed_linked(
         false,
         emit_ctx,
         None,
-        slice_link,
+        mint_scopes,
     )
     .await
     .map(|out| out.bases)
@@ -727,16 +706,16 @@ pub async fn run_interpretation_with_strategy_and_model(
         emit_debug_events,
         emit_ctx,
         flow_filter,
-        None,
+        &[],
     )
     .await
 }
 
-/// [`run_interpretation_with_strategy_and_model`] that links each committed
-/// slice before the next slice loads existing records. The link type stays
-/// crate-private, so this entry point does too.
+/// [`run_interpretation_with_strategy_and_model`] that also writes each
+/// created base's mint-scope links in the commit that writes the base. Every
+/// entry of `mint_scopes` must be [`Scope::Raw`].
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_interpretation_with_strategy_and_model_linked(
+pub async fn run_interpretation_with_strategy_and_model_linked(
     perspective: &mut PerspectiveInstance,
     shapes: &[ModelShape],
     transcript: &[TranscriptTurn],
@@ -749,7 +728,7 @@ pub(crate) async fn run_interpretation_with_strategy_and_model_linked(
     emit_debug_events: bool,
     emit_ctx: Option<&crate::perspectives::auto_processor::events::InterpretationEmitContext>,
     flow_filter: Option<&[String]>,
-    slice_link: Option<&super::SliceScopeLink<'_>>,
+    mint_scopes: &[Scope],
 ) -> anyhow::Result<InterpretationOutcome> {
     super::overflow::split_overflowing_batch(
         perspective,
@@ -764,7 +743,7 @@ pub(crate) async fn run_interpretation_with_strategy_and_model_linked(
         emit_debug_events,
         emit_ctx,
         flow_filter,
-        slice_link,
+        mint_scopes,
     )
     .await
 }
@@ -783,7 +762,10 @@ pub(super) async fn run_interpretation_once(
     emit_debug_events: bool,
     emit_ctx: Option<&crate::perspectives::auto_processor::events::InterpretationEmitContext>,
     flow_filter: Option<&[String]>,
+    mint_scopes: &[Scope],
 ) -> anyhow::Result<InterpretationOutcome> {
+    // Refuse a scope that cannot be linked before the model call, not after it.
+    mint_scope_parents(mint_scopes)?;
     // The task row `prompt` reads (see `ensure_interpretation_task_for_model`).
     let task = ensure_interpretation_task_for_model(model_override)?;
     let interpretation_started = std::time::Instant::now();
@@ -1055,6 +1037,7 @@ pub(super) async fn run_interpretation_once(
             &llm_proposals,
             &flow_subjects,
             flow_filter,
+            mint_scopes,
         )
         .await?;
 
@@ -1159,6 +1142,7 @@ pub(crate) async fn apply_ops_and_run_flow_passes(
     llm_proposals: &[crate::perspectives::interpretation::LlmFlowProposal],
     flow_subjects: &[String],
     flow_filter: Option<&[String]>,
+    mint_scopes: &[Scope],
 ) -> anyhow::Result<(Vec<String>, Vec<String>)> {
     // Captured before `ops` moves into the apply: the spawn pass below is
     // scoped to *created* instances (design §10 v1), and the returned
@@ -1174,6 +1158,7 @@ pub(crate) async fn apply_ops_and_run_flow_passes(
         context,
         cursor,
         debug,
+        mint_scopes,
     )
     .await?;
 
@@ -1326,7 +1311,10 @@ pub async fn run_interpretation_with_harness_and_model(
     dedup_on_drain: bool,
     credit_gate: Option<Arc<dyn crate::ai_service::harness::CreditGate>>,
     flow_filter: Option<&[String]>,
+    mint_scopes: &[Scope],
 ) -> anyhow::Result<InterpretationOutcome> {
+    // Refuse a scope that cannot be linked before the tool loop, not after it.
+    mint_scope_parents(mint_scopes)?;
     // Same task-row selection as the single-shot path so the model + system
     // prompt + few-shots + billing meta come from the same row the operator
     // configured — the harness pass is just a different loop, not a
@@ -1553,6 +1541,7 @@ pub async fn run_interpretation_with_harness_and_model(
         &flow_buffer.drain(),
         &flow_subjects,
         flow_filter,
+        mint_scopes,
     )
     .await?;
 
@@ -2714,6 +2703,7 @@ mod tests {
             &[],
             &[],
             flow_filter,
+            &[],
         )
         .await
         .expect("apply_ops_and_run_flow_passes failed")

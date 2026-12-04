@@ -592,6 +592,7 @@ async fn mount_batch_store_read_matches_get_links_metadata_and_visibility() {
                         target: target.to_string(),
                     },
                     proof: ExpressionProof {
+                        anchor: None,
                         key: "key".to_string(),
                         signature: "00".to_string(),
                     },

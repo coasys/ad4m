@@ -1,6 +1,7 @@
 //! `fold_stored`, the replay of a host's own stored, already-verified log: the same chain as
-//! `fold` for every log `fold` accepts, and the only checks it leaves out are the proofs'
-//! signatures and the duplicate-key scan (rule K8).
+//! `fold` for every log `fold` accepts. The checks it leaves out are the proofs' signatures,
+//! the duplicate signing-key scan (rule K8), and the duplicate and small-order `enc` checks
+//! (rule K9).
 #![cfg(all(feature = "build", feature = "stored-fold"))]
 
 mod common;

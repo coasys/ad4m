@@ -44,6 +44,9 @@ pub(super) enum Caller {
     /// The admin credential on a listener that the network reaches: the operator, but not on
     /// this machine, so every `.local_only()` method refuses it.
     OperatorOnNetwork,
+    /// The operator from a key login (a grant with the operator role, `OperatorSource::Key`),
+    /// on a loopback listener: the operator for every method but the `.local_only()` ones.
+    OperatorFromKeyLogin,
     /// An app token on the main agent without the guard's capability.
     AppWithout,
     /// An app token on the main agent with the guard's capability.
@@ -172,6 +175,18 @@ pub(super) fn resource_rows(guard: &Guard) -> Vec<(Caller, Expect)> {
         // The capability, then the operator or a session on a managed agent: the main agent's
         // apps never, whatever they hold.
         Guard::UserOrOperator(_) => vec![
+            (Operator, Granted),
+            (AppWithout, Forbidden),
+            (AppWith, Forbidden),
+            (User, Granted),
+            (OtherUser, Granted),
+            (UserAppWithout, Forbidden),
+            (Anonymous, Forbidden),
+        ],
+        // The same rows: the callers here that act on a managed agent hold a login grant
+        // (`Session::for_test`), and an approved app that holds the capability is refused in
+        // `guards.rs`.
+        Guard::UserLoginOrOperator(_) => vec![
             (Operator, Granted),
             (AppWithout, Forbidden),
             (AppWith, Forbidden),
@@ -343,7 +358,6 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ("ai.removeTask", || json!({ "id": TARGET })),
     ("ai.prompt", || json!({ "taskId": TARGET, "prompt": "p" })),
     // The AI sessions: `id` on the session methods, `sessionId` on the turn calls.
-    ("ai.session", || json!({ "id": TARGET })),
     ("ai.sessionUpdate", || json!({ "id": TARGET })),
     ("ai.sessionDelete", || json!({ "id": TARGET })),
     (
@@ -572,40 +586,8 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ),
     ("perspective.registerShapes", || json!({ "shapes": [] })),
     (
-        "perspective.executeCommands",
-        || json!({ "commands": "[]", "expression": "e" }),
-    ),
-    (
-        "perspective.createSubject",
-        || json!({ "subjectClass": "C", "expressionAddress": "e" }),
-    ),
-    (
-        "perspective.updateSubject",
-        || json!({ "subjectClass": "C", "expressionAddress": "e", "values": "{}" }),
-    ),
-    (
-        "perspective.removeSubject",
-        || json!({ "subjectClass": "C", "expressionAddress": "e" }),
-    ),
-    (
-        "perspective.instanceCreate",
-        || json!({ "className": "C", "properties": {} }),
-    ),
-    (
-        "perspective.instanceUpdate",
-        || json!({ "className": "C", "baseUri": "ad4m://e", "properties": { "p": 1 } }),
-    ),
-    (
-        "perspective.instanceRemove",
-        || json!({ "className": "C", "baseUri": "ad4m://e" }),
-    ),
-    (
-        "perspective.instanceAddToCollection",
-        || json!({ "className": "C", "baseUri": "ad4m://e", "collection": "c", "itemUri": "ad4m://i" }),
-    ),
-    (
-        "perspective.instanceRemoveFromCollection",
-        || json!({ "className": "C", "baseUri": "ad4m://e", "collection": "c", "itemUri": "ad4m://i" }),
+        "perspective.mutate",
+        || json!({ "ops": [{ "op": "delete", "class": "C", "id": "ad4m://e" }] }),
     ),
     ("perspective.commitBatch", || json!({ "batchId": "b" })),
     ("perspective.discardBatch", || json!({ "batchId": "b" })),
@@ -728,6 +710,7 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ),
     ("identity.cosignIncept", || json!({ "event": {} })),
     ("identity.publish", || json!({ "events": [] })),
+    ("identity.unlinkSelf", || json!({})),
     (
         "identity.openOffer",
         || json!({ "signedOffer": signed_offer() }),
@@ -738,7 +721,50 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         || json!({ "offer": "coasys:offer:1:x" }),
     ),
     ("identity.joinStatus", || json!({ "offerId": "o" })),
+    ("identity.acceptJoin", || json!({ "offerId": "o" })),
+    ("identity.cancelJoin", || json!({ "offerId": "o" })),
+    ("identity.endPrepared", || json!({ "device": "d" })),
+    ("identity.inboxAck", || json!({ "id": "m" })),
+    (
+        "identity.inboxPut",
+        || json!({ "address": { "pre": "a" }, "sealed": "s", "request": signed_request() }),
+    ),
+    (
+        "identity.recordPut",
+        || json!({ "record": { "version": 1, "wrapped": {}, "keyHash": "h", "nonce": "n", "ciphertext": "c", "signer": "d1", "sig": "z" } }),
+    ),
+    (
+        "identity.postRequest",
+        || json!({ "body": { "kind": "send-master" } }),
+    ),
+    ("identity.deleteRequest", || json!({ "id": "r" })),
+    // Key sessions.
+    (
+        "user.loginWithKey",
+        || json!({ "proof": signed_key_statement("login"), "app": { "appName": "a", "appDesc": "", "appDomain": "" } }),
+    ),
+    (
+        "user.renewSession",
+        || json!({ "proof": signed_key_statement("renew") }),
+    ),
+    ("user.endAllSessions", || json!({ "keepCurrent": true })),
+    (
+        "agent.signSessionStatement",
+        || json!({ "statement": { "v": 1, "purpose": "login", "executor": "did:key:z6Mk", "audience": "http://127.0.0.1:12000", "challenge": "c", "client": { "kind": "native" }, "issuedAt": 1 } }),
+    ),
 ];
+
+fn signed_key_statement(purpose: &str) -> Value {
+    json!({
+        "statement": {
+            "v": 1, "purpose": purpose, "scid": "did:scid:coasys:1:Qm", "key": "z6Mk",
+            "executor": "did:key:z6Mk", "audience": "http://127.0.0.1:12000", "challenge": "c",
+            "client": { "kind": "native" },
+            "issuedAt": 1,
+        },
+        "sig": "z",
+    })
+}
 
 fn signed_offer() -> Value {
     json!({
@@ -842,6 +868,10 @@ fn context(caller: Caller, capability: Option<Capability>) -> RequestContext {
         Caller::OperatorOnNetwork => RequestContext::for_session(
             crate::agent::session::Session::for_test(crate::agent::session::Principal::Operator)
                 .on_network(),
+        ),
+        Caller::OperatorFromKeyLogin => RequestContext::for_session(
+            crate::agent::session::Session::for_test(crate::agent::session::Principal::Operator)
+                .from_key_login(),
         ),
         Caller::AppWithout => RequestContext::app_for_test(vec![]),
         Caller::AppWith => RequestContext::app_for_test(caps()),
@@ -1020,7 +1050,7 @@ fn outcome(result: Result<(), WsRpcError>) -> Result<(), u16> {
 /// Every row of every method in `map` whose answer differs from the row's (and every method
 /// without a guard), and the number of rows checked. A `.local_only()` method admits only the
 /// operator on this machine: every row its guard grants to another caller is a 403, and the
-/// operator on the network gets a 403 too.
+/// operator on the network and the operator from a key login get a 403 too.
 async fn walk(map: &HandlerMap, world: &World) -> (Vec<String>, usize) {
     let mut failures = Vec::new();
     let mut checked = 0;
@@ -1046,13 +1076,15 @@ async fn walk(map: &HandlerMap, world: &World) -> (Vec<String>, usize) {
                 }),
             );
         } else {
-            // Every guard but `Owns` admits the operator, wherever it calls from.
+            // Every guard but `Owns` admits the operator, wherever it calls from and however
+            // it proved it is the operator.
             let expect = if is_local {
                 Expect::Forbidden
             } else {
                 Expect::Granted
             };
             cases.push((Caller::OperatorOnNetwork, None, expect));
+            cases.push((Caller::OperatorFromKeyLogin, None, expect));
         }
         for (caller, target, expect) in cases {
             let expect = match (is_local, caller, expect) {
@@ -1136,6 +1168,8 @@ fn register_test_methods(map: &mut HandlerMap, calls: &Arc<AtomicUsize>) {
         .guard(Guard::Operator);
     map.method::<NoParams, bool>("test.user_or_operator", handler())
         .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    map.method::<NoParams, bool>("test.user_login_or_operator", handler())
+        .guard(Guard::UserLoginOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
     map.method::<NoParams, bool>("test.executor.local_only", handler())
         .local_only()
         .guard(Guard::Executor(AGENT_UPDATE_CAPABILITY.clone()));
@@ -1167,21 +1201,150 @@ async fn a_local_only_method_admits_only_the_operator_on_this_machine() {
     assert_eq!(map.local_only_methods(), vec![method]);
 }
 
-/// The calls that stay on this machine: opening and replacing the executor's own key, the
-/// custody channel and stopping or restarting its process. (`agent.generate`, `agent.import`, `agent.lock`,
-/// `runtime.exportData` and `runtime.importData` join them with key login.)
+/// No `.local_only()` method admits an operator from a key login, though it arrives on a
+/// loopback listener: a forwarded port makes a remote device key look local.
+#[tokio::test]
+async fn no_local_only_method_admits_an_operator_from_a_key_login() {
+    let map = build_handler_map();
+    let key = RequestContext::for_session(
+        crate::agent::session::Session::for_test(crate::agent::session::Principal::Operator)
+            .from_key_login(),
+    );
+    let local_only = map.local_only_methods();
+    assert!(!local_only.is_empty());
+    for method in local_only {
+        let refused = map
+            .admit(method, &params(method, None, false), &key)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (refused.code, refused.message.as_str()),
+            (403, crate::api::guards::LOCAL_ONLY),
+            "{method}"
+        );
+    }
+}
+
+/// The calls that stay on this machine: opening and replacing the executor's own key, signing
+/// as this device, the custody channel and stopping or restarting its process.
+/// [`OPERATOR_ANYWHERE`] are not among them.
 #[test]
 fn the_local_only_methods_are_the_ones_that_stay_on_this_machine() {
     assert_eq!(
         build_handler_map().local_only_methods(),
         vec![
+            "agent.signSessionStatement",
             "agent.unlock",
+            "identity.acceptJoin",
+            "identity.cancelJoin",
             "identity.custodyStatus",
+            "identity.endPrepared",
+            "identity.inbox",
+            "identity.inboxAck",
+            "identity.inboxSealed",
+            "identity.prepareDevice",
             "identity.rekey",
             "runtime.quit",
             "runtime.restart",
         ]
     );
+}
+
+/// The calls that create, import or lock the executor's agent and move its data folder: not
+/// local only, so the operator calls them from anywhere, an operator from a key login included
+/// (a remote operator may move the whole data folder).
+const OPERATOR_ANYWHERE: [&str; 5] = [
+    "agent.generate",
+    "agent.import",
+    "agent.lock",
+    "runtime.exportData",
+    "runtime.importData",
+];
+
+/// An operator from a key login calls each of [`OPERATOR_ANYWHERE`], on a loopback listener and
+/// on a network listener, and still gets 403 `local-only` from a local-only method.
+#[tokio::test]
+async fn an_operator_from_a_key_login_moves_the_data_folder_but_stays_off_this_machine() {
+    let map = build_handler_map();
+    let key_login = |on_network: bool| {
+        let session =
+            crate::agent::session::Session::for_test(crate::agent::session::Principal::Operator)
+                .from_key_login();
+        RequestContext::for_session(if on_network {
+            session.on_network()
+        } else {
+            session
+        })
+    };
+    let local_only = map.local_only_methods();
+    for on_network in [false, true] {
+        let key = key_login(on_network);
+        assert_eq!(
+            key.session.operator_source(),
+            Some(crate::agent::session::OperatorSource::Key)
+        );
+        for method in OPERATOR_ANYWHERE {
+            assert!(!local_only.contains(&method), "{method}");
+            let admitted = map.admit(method, &params(method, None, false), &key).await;
+            assert!(
+                admitted.is_ok(),
+                "{method} (network {on_network}): {admitted:?}"
+            );
+        }
+        let refused = map
+            .admit(
+                "identity.rekey",
+                &params("identity.rekey", None, false),
+                &key,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (refused.code, refused.message.as_str()),
+            (403, crate::api::guards::LOCAL_ONLY),
+            "identity.rekey (network {on_network})"
+        );
+    }
+}
+
+/// The operator role of a key login is not an app's: an app grant on the main agent without
+/// the methods' capabilities, or a user's session, calls none of [`OPERATOR_ANYWHERE`] but
+/// `agent.import` (a `Cap` guard), and no app imports a data folder, whatever it holds.
+#[tokio::test]
+async fn an_app_grant_does_not_call_the_operators_data_folder_methods() {
+    let map = build_handler_map();
+    let app = context(Caller::AppWithout, None);
+    for method in OPERATOR_ANYWHERE {
+        let refused = map
+            .admit(method, &params(method, None, false), &app)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, 403, "{method}");
+    }
+    let every =
+        RequestContext::app_for_test(vec![crate::agent::capabilities::ALL_CAPABILITY.clone()]);
+    let user = RequestContext::user_for_test(
+        USER_DID,
+        vec![crate::agent::capabilities::ALL_CAPABILITY.clone()],
+    );
+    for (who, ctx) in [("app with every capability", &every), ("user", &user)] {
+        let refused = map
+            .admit(
+                "runtime.importData",
+                &params("runtime.importData", None, false),
+                ctx,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, 403, "{who}");
+    }
+    for method in ["agent.generate", "agent.lock", "runtime.exportData"] {
+        let refused = map
+            .admit(method, &params(method, None, false), &user)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, 403, "user: {method}");
+    }
 }
 
 /// With no supervisor, a restart is a stop: the operator on a network listener cannot.
@@ -1212,9 +1375,9 @@ async fn every_method_admits_exactly_the_callers_its_guard_names() {
     world.remove().await;
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     // The test methods alone: Open, Operator and Executor × 6 rows, 2 Cap guards and the
-    // UserOrOperator guard × 7 rows, 2 perspective guards and 1 task guard: the walk reached
-    // them all.
-    let least = 3 * 6 + 3 * 7 + 2 * perspective_rows().len() + agent_resource_rows().len();
+    // two user-or-operator guards × 7 rows, 2 perspective guards and 1 task guard: the walk
+    // reached them all.
+    let least = 3 * 6 + 4 * 7 + 2 * perspective_rows().len() + agent_resource_rows().len();
     assert!(checked >= least, "only {checked} rows checked");
 }
 
@@ -1237,9 +1400,9 @@ async fn a_users_app_without_agent_update_cannot_revoke_the_users_sessions() {
 }
 
 /// An app token on the main agent holds `agent:SIGN` and `agent:UPDATE` (the default set every
-/// app gets) and still may not co-sign an incept or publish for the main agent: that binds the
-/// main agent to an identity for good, so only the admin credential does. A user co-signs and
-/// publishes for their own agent.
+/// app gets) and still may not co-sign an incept, publish or unlink its key for the main
+/// agent: that binds the main agent to an identity for good or ends its key, so only the admin
+/// credential does. A user does each for their own agent (a login, for `identity.unlinkSelf`).
 #[tokio::test]
 async fn only_the_operator_binds_the_main_agent_to_an_identity() {
     let map = build_handler_map();
@@ -1257,7 +1420,11 @@ async fn only_the_operator_binds_the_main_agent_to_an_identity() {
         ],
     );
     let operator = RequestContext::operator_for_test();
-    for method in ["identity.cosignIncept", "identity.publish"] {
+    for method in [
+        "identity.cosignIncept",
+        "identity.publish",
+        "identity.unlinkSelf",
+    ] {
         let params = params(method, None, false);
         for app in [&app, &all] {
             let refused = map.admit(method, &params, app).await.unwrap_err();
@@ -1291,7 +1458,8 @@ async fn only_the_operator_binds_the_main_agent_to_an_identity() {
 
 /// `Guard::Cap` checks the capability alone, so a caller without a token reaches exactly the
 /// methods whose capability is in the anonymous set (and the `Open` ones): asking for a
-/// capability, redeeming it, signing up, logging in, verifying an email.
+/// capability, redeeming it, signing up, logging in (by password or by a device key), verifying
+/// an email.
 #[test]
 fn anonymous_callers_reach_only_the_anonymous_capabilitys_methods() {
     let map = build_handler_map();
@@ -1310,6 +1478,7 @@ fn anonymous_callers_reach_only_the_anonymous_capabilitys_methods() {
             "agent.requestCapability",
             "user.create",
             "user.login",
+            "user.loginWithKey",
             "user.multiUserEnabled",
             "user.requestVerification",
             "user.verifyEmail",
@@ -1330,12 +1499,20 @@ async fn operator_methods_answer_everyone_else_admin_credential_required() {
     assert_eq!(
         operator_methods,
         vec![
+            "agent.signSessionStatement",
             "ai.localInstall",
             "ai.localRemove",
             "ai.localStart",
             "ai.localStop",
+            "identity.acceptJoin",
+            "identity.cancelJoin",
             "identity.claimOffer",
             "identity.custodyStatus",
+            "identity.endPrepared",
+            "identity.inbox",
+            "identity.inboxAck",
+            "identity.inboxSealed",
+            "identity.prepareDevice",
             "identity.rekey",
             "identity.resetLog",
             "runtime.config",
@@ -1683,10 +1860,11 @@ fn every_registered_method_has_a_guard() {
     assert_eq!(unguarded, Vec::<&str>::new());
 }
 
-/// The methods that check no capability: any caller, anonymous included, reaches the
-/// handler.
+/// The methods whose REGISTERED GUARD checks no capability (`Guard::Open`): any caller,
+/// anonymous included, reaches the handler — which may still refuse. `user.sessionChallenge`
+/// is one: its handler asks AGENT_AUTH of a caller with no key-bound grant.
 #[test]
-fn only_methods_that_check_no_capability_are_open() {
+fn only_methods_whose_guard_checks_no_capability_are_open() {
     let map = build_handler_map();
     let open: Vec<&str> = map
         .guards()
@@ -1700,7 +1878,11 @@ fn only_methods_that_check_no_capability_are_open() {
             "runtime.freeHostingEnabled",
             "runtime.info",
             "runtime.tlsDomain",
+            "user.currentSession",
+            "user.endAllSessions",
             "user.logout",
+            "user.renewSession",
+            "user.sessionChallenge",
         ]
     );
 }

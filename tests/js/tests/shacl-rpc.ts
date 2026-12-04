@@ -1,6 +1,8 @@
+import { fileURLToPath } from "url";
 import { expect } from "chai";
 import {
     SHACLShape,
+    LanguageMetaInput,
     SHACLFlow,
     LinkQuery,
     Link,
@@ -13,7 +15,7 @@ import {
     Property,
     PerspectiveProxy,
 } from "@coasys/ad4m";
-import { TestContext } from './integration.test'
+import type { TestContext } from './test-context'
 
 // Class registration over the executor: perspective.registerShapes and
 // perspective.shapes. Runs inside the shared "Integration tests" executor via
@@ -75,6 +77,215 @@ export default function shaclRpcTests(testContext: TestContext) {
                     await testContext.ad4mClient.perspective.remove(p.uuid);
                 }
             }
+
+            it("call actions through mutate return minted ids and write through the language", async () => {
+                const client = testContext.ad4mClient;
+                const bundle = fileURLToPath(new URL("../../../rust-executor/src/languages/fixtures/mount_test_language.js", import.meta.url));
+                const published = await client.languages.publish(bundle, new LanguageMetaInput("mount-test", "Call action integration fixture"));
+                await client.languages.byAddress(published.address);
+                const lang = published.address;
+                const interact = async (address: string, name: string, params = {}) =>
+                    JSON.parse((await client.expression.interact(`${lang}://${address}`, { name, parametersStringified: JSON.stringify(params) }))!);
+                await interact("project", "reset");
+                await withPerspective("call-actions", async p => {
+                    const call = (source: string, predicate: string) => [{ action: "call", source, predicate, target: "{}" }];
+                    await p.registerShapes([SHACLShape.fromJSON({
+                        target_class: "mounttest://MountThing",
+                        constructor_actions: call(`${lang}://class/MountThing`, "create"),
+                        destructor_actions: call("this", "delete"),
+                        properties: [
+                            { path: "rdf://type", name: "type", has_value: "mounttest://MountThing", min_count: 1, max_count: 1 },
+                            { path: "mounttest://title", name: "title", writable: true, max_count: 1, setter: call("this", "update") },
+                            { path: "mounttest://tag", name: "tags", datatype: "xsd:string", collection: true, writable: true,
+                                setter: call("this", "update"), adder: call("this", "update"), remover: call("this", "update") },
+                        ],
+                    } as any)]);
+                    const { ids } = await p.mutate([{ op: "create", class: "mounttest://MountThing", id: "ignored://id", values: { title: "a" } }]);
+                    expect(ids).to.deep.equal([`${lang}://t1`]);
+                    // Call delta application belongs to mounting; seed its mirror's flag here.
+                    await p.add({ source: ids[0], predicate: "rdf://type", target: "mounttest://MountThing" });
+                    await p.mutate([{ op: "update", class: "mounttest://MountThing", id: ids[0], set: { title: "b" } }]);
+                    await p.mutate([{ op: "delete", class: "mounttest://MountThing", id: ids[0] }]);
+                    const calls = await interact("project", "calls");
+                    expect(calls.map(c => c.name)).to.deep.equal(["create", "update", "delete"]);
+                    expect(calls[1]).to.deep.equal({ address: "t1", name: "update", params: { title: "b" } });
+                    const aliased = await p.mutate([
+                        { op: "create", class: "MountThing", id: "test://temporary", values: { title: "c" } },
+                        { op: "update", class: "MountThing", id: "test://temporary", set: { title: "d" } },
+                        { op: "delete", class: "MountThing", id: "test://temporary" },
+                    ]);
+                    expect(aliased.ids).to.deep.equal(Array(3).fill(`${lang}://t2`));
+                    const afterAlias = await interact("project", "calls");
+                    expect(afterAlias.slice(3).map(c => [c.address, c.name])).to.deep.equal([
+                        ["class/MountThing", "create"], ["t2", "update"], ["t2", "delete"],
+                    ]);
+                    await p.mutate([{ op: "create", class: "MountThing", values: { title: "e" } }]);
+                    await p.add({ source: `${lang}://t3`, predicate: "rdf://type", target: "mounttest://MountThing" });
+                    let invalid: Error | undefined;
+                    try {
+                        await p.mutate([{ op: "update", class: "MountThing", id: `${lang}://t3`, set: { title: "invalid" }, add: { unknown: ["test://kid"] } }]);
+                    } catch (e) { invalid = e as Error; }
+                    expect(invalid?.message).to.contain("unknownCollection");
+                    expect((await interact("project", "calls")).length).to.equal(7);
+                    let partial: Error | undefined;
+                    try {
+                        await p.mutate([
+                            { op: "create", class: "MountThing", values: { title: "f" } },
+                            { op: "update", class: "MountThing", id: "test://missing", set: { title: "g" } },
+                        ]);
+                    } catch (e) { partial = e as Error; }
+                    expect(partial?.message).to.contain("not safe to repeat");
+                    expect(partial?.message).to.contain(`${lang}://t4`);
+
+                    const beforeTags = (await interact("project", "calls")).length;
+                    await p.mutate([
+                        { op: "create", class: "MountThing", id: "test://tag-alias", values: { title: "tags" } },
+                        { op: "update", class: "MountThing", id: "test://tag-alias", set: { tags: ["test://tag-alias"] } },
+                        { op: "update", class: "MountThing", id: "test://tag-alias", add: { tags: ["test://tag-alias"] } },
+                        { op: "update", class: "MountThing", id: "test://tag-alias", remove: { tags: ["test://tag-alias"] } },
+                    ]);
+                    const tagWrites = (await interact("project", "calls")).slice(beforeTags + 1);
+                    expect(tagWrites).to.have.length(3);
+                    for (const write of tagWrites) expect(write.params.tags).to.deep.equal(["test://tag-alias"]);
+
+                    await p.registerShapes([SHACLShape.fromJSON({
+                        target_class: "mounttest://MountThing",
+                        constructor_actions: call(`${lang}://class/MountThing`, "create"),
+                        properties: [
+                            { path: "rdf://type", name: "type", has_value: "mounttest://MountThing", min_count: 1, max_count: 1 },
+                            { path: "mounttest://child", name: "children", collection: true, node_kind: "IRI", relation_kind: "hasMany", min_count: 1,
+                                remover: [{ action: "call", source: `${lang}://project`, predicate: "removeChildren", target: JSON.stringify({ id: "t5" }) }] },
+                        ],
+                    } as any)]);
+                    await interact("project", "outsideChange", { address: "t5", data: { children: ["test://A", "test://B"] } });
+                    await p.add({ source: `${lang}://t5`, predicate: "rdf://type", target: "mounttest://MountThing" });
+                    for (const target of ["test://A", "test://B"]) await p.add({ source: `${lang}://t5`, predicate: "mounttest://child", target });
+                    const beforeRemovals = (await interact("project", "calls")).length;
+                    let stale: Error | undefined;
+                    try {
+                        await p.mutate([
+                            { op: "update", class: "MountThing", id: `${lang}://t5`, remove: { children: ["test://A"] } },
+                            { op: "update", class: "MountThing", id: `${lang}://t5`, remove: { children: ["test://B"] } },
+                        ]);
+                    } catch (e) { stale = e as Error; }
+                    expect(stale?.message).to.contain("authoritative membership");
+                    expect(stale?.message).to.contain("not safe to repeat");
+                    expect((await interact("project", "calls")).length).to.equal(beforeRemovals + 1);
+
+                });
+                await withPerspective("review-call-actions", async p => {
+                    const action = (predicate: string, params = {}) => ({ action: "call", source: "this", predicate, target: JSON.stringify(params) });
+                    const shape: any = {
+                        target_class: "mounttest://MountThing",
+                        constructor_actions: [{ ...action("create"), source: `${lang}://class/MountThing` }],
+                        destructor_actions: [action("update", { component: "a" }), action("update", { component: "b" }), action("update", { component: "a" })],
+                        properties: [
+                            { path: "rdf://type", name: "type", has_value: "mounttest://MountThing", min_count: 1, max_count: 1 },
+                            { path: "mounttest://title", name: "title", writable: true, max_count: 1, alias: { TextContent: "text" }, setter: [action("update")] },
+                            { path: "test://resolved", name: "resolved", writable: true, max_count: 1, resolve_language: lang,
+                                setter: [{ action: "setSingleTarget", source: "this", predicate: "test://resolved", target: "value" }] },
+                        ],
+                    };
+                    await p.registerShapes([SHACLShape.fromJSON(shape)]);
+                    const result = await p.mutate([{ op: "create", class: "MountThing", values: { title: "review" } }]);
+                    await p.add({ source: result.ids[0], predicate: "rdf://type", target: "mounttest://MountThing" });
+                    const before = (await interact("project", "calls")).length;
+                    await p.mutate([{ op: "delete", class: "MountThing", id: result.ids[0] }]);
+                    expect((await interact("project", "calls")).slice(before).map(c => c.params)).to.deep.equal([{ component: "a" }, { component: "b" }]);
+
+                    shape.constructor_actions[0].target = JSON.stringify({ emptyAddress: true });
+                    await p.registerShapes([SHACLShape.fromJSON(shape)]);
+                    let empty: Error | undefined;
+                    try { await p.mutate([{ op: "create", class: "MountThing", values: { title: "empty" } }]); }
+                    catch (e) { empty = e as Error; }
+                    expect(empty?.message).to.contain("empty address");
+                    expect(empty?.message).to.contain("not safe to repeat");
+
+                    shape.constructor_actions = [{ action: "addLink", source: "this", predicate: "rdf://type", target: "mounttest://MountThing" }];
+                    await p.registerShapes([SHACLShape.fromJSON(shape)]);
+                    const batch = await p.createBatch();
+                    const beforeAdmission = (await interact("project", "calls")).length;
+                    let denied: Error | undefined;
+                    try { await p.mutate([{ op: "create", class: "MountThing", id: "test://denied", values: { title: "denied", resolved: "value" } }], { batch }); }
+                    catch (e) { denied = e as Error; }
+                    expect(denied?.message).to.contain("cannot run inside a batch");
+                    expect((await interact("project", "calls")).length).to.equal(beforeAdmission);
+                    await p.discardBatch(batch);
+
+                    // The same abstract property reaches a call setter and a custom link resolver.
+                    const other = JSON.parse(JSON.stringify(shape));
+                    other.target_class = "test://Other";
+                    other.properties[0].has_value = "test://Other";
+                    other.properties[1].setter = other.properties[2].setter;
+                    other.properties[1].resolve_language = lang;
+                    await p.registerShapes([SHACLShape.fromJSON(other)]);
+                    for (const target of ["mounttest://MountThing", "test://Other"]) await p.add({ source: result.ids[0], predicate: "rdf://type", target });
+                    const abstractBatch = await p.createBatch();
+                    let abstractDenied: Error | undefined;
+                    try { await p.mutate([{ op: "update", class: "ad4m://TextContent", id: result.ids[0], set: { text: "denied" } }], { batch: abstractBatch }); }
+                    catch (e) { abstractDenied = e as Error; }
+                    expect(abstractDenied?.message).to.contain("cannot run inside a batch");
+                    expect((await interact("project", "calls")).length).to.equal(beforeAdmission);
+                    await p.discardBatch(abstractBatch);
+                });
+                await withPerspective("m1e-call-review", async p => {
+                    const shape: any = {
+                        target_class: "test://Card",
+                        constructor_actions: [{ action: "addLink", source: "this", predicate: "rdf://type", target: "test://Card" }],
+                        properties: [
+                            { path: "rdf://type", name: "type", has_value: "test://Card", min_count: 1, max_count: 1 },
+                            { path: "test://featured", name: "featured", node_kind: "IRI", relation_kind: "hasOne", max_count: 1, writable: true,
+                                setter: [{ action: "setSingleTarget", source: "this", predicate: "test://featured", target: "value" }] },
+                        ],
+                    };
+                    await p.registerShapes([SHACLShape.fromJSON(shape)]);
+                    await p.mutate([{ op: "create", class: "Card", id: "test://parent", values: { featured: "test://old" } }]);
+                    await p.mutate([
+                        { op: "create", class: "Card", id: "" },
+                        { op: "update", class: "Card", id: "test://parent", set: { featured: "" } },
+                    ]);
+                    expect(await p.get(new LinkQuery({ source: "test://parent", predicate: "test://featured" }))).to.have.length(0);
+                    const child = await p.mutate([{ op: "create", class: "card", id: "test://child", parent: { id: "test://parent", predicate: "test://child" } }]);
+                    expect(child.ids).to.deep.equal(["test://child"]);
+                    expect((await p.get(new LinkQuery({ source: "test://parent", predicate: "test://child" }))).map(l => l.data.target)).to.deep.equal(["test://child"]);
+
+                    const action = { action: "call", source: `${lang}://class/MountThing`, predicate: "create", target: "{}" };
+                    shape.constructor_actions = [action, action];
+                    await p.registerShapes([SHACLShape.fromJSON(shape)]);
+                    const before = (await interact("project", "calls")).length;
+                    let multiple: Error | undefined;
+                    try { await p.mutate([{ op: "create", class: "Card" }]); }
+                    catch (e) { multiple = e as Error; }
+                    expect(multiple?.message).to.contain("exactly one");
+                    expect((await interact("project", "calls")).length).to.equal(before);
+
+                    shape.constructor_actions = [action];
+                    shape.properties.push({ path: "test://children", name: "children", collection: true, node_kind: "IRI", relation_kind: "hasMany", min_count: 1,
+                        setter: [{ action: "call", source: "this", predicate: "update", target: "{}" }] });
+                    await p.registerShapes([SHACLShape.fromJSON(shape)]);
+                    const created = await p.mutate([{ op: "create", class: "Card", values: { children: ["test://A"] } }]);
+                    await p.add({ source: created.ids[0], predicate: "rdf://type", target: "test://Card" });
+                    await p.add({ source: created.ids[0], predicate: "test://children", target: "test://A" });
+                    await p.mutate([{ op: "update", class: "Card", id: created.ids[0], set: { children: ["test://B"] }, remove: { children: ["test://A"] } }]);
+                    const writes = await interact("project", "calls");
+                    expect(writes[writes.length - 1].params.children).to.deep.equal(["test://B"]);
+                });
+                await withPerspective("lazy-flow-registration", async p => {
+                    await p.registerShapes([SHACLShape.fromJSON({
+                        target_class: "test://Ordinary",
+                        constructor_actions: [{ action: "addLink", source: "this", predicate: "rdf://type", target: "test://Ordinary" }],
+                        properties: [{ path: "rdf://type", name: "type", has_value: "test://Ordinary", min_count: 1, max_count: 1 }],
+                    } as any)]);
+                    expect((await p.shapes()).some(shape => shape.shape.targetClass === "ad4m://FlowInstance")).to.equal(false);
+                    const result = await p.mutate([
+                        { op: "create", class: "test://Ordinary", id: "test://ordinary" },
+                        { op: "create", class: "ad4m://FlowInstance", id: "test://flow", values: { flowUri: "test://definition", subject: "test://ordinary" } },
+                    ]);
+                    expect(result.ids).to.deep.equal(["test://ordinary", "test://flow"]);
+                    const subject = await p.get(new LinkQuery({ source: "test://flow", predicate: "ad4m://flow/base" }));
+                    expect(subject.map(link => link.data.target)).to.deep.equal(["test://ordinary"]);
+                });
+            });
 
             describe("before any class is registered", () => {
                 it("shapes() returns []", async () => {
@@ -208,7 +419,7 @@ export default function shaclRpcTests(testContext: TestContext) {
                     expect(await p.get(new LinkQuery({ source: "old://MemoShape" }))).to.deep.equal([]);
 
                     // An all-optional class can be instantiated.
-                    await p.createSubject("Memo", "memo://1", { body: "hi" });
+                    await p.mutate([{ op: "create", class: "Memo", id: "memo://1", values: { body: "hi" } }]);
                     expect(await p.get(new LinkQuery({ source: "memo://1", predicate: "memo://body" }))).to.have.length(1);
                 });
             });
@@ -233,8 +444,10 @@ export default function shaclRpcTests(testContext: TestContext) {
                     expect(b.shape.properties.map((prop) => prop.path)).to.deep.equal(["b://body"]);
 
                     // Each IRI writes its own class.
-                    await p.createSubject("a://Note", "note://a1", { text: "A" });
-                    await p.createSubject("b://Note", "note://b1", { body: "B" });
+                    await p.mutate([
+                        { op: "create", class: "a://Note", id: "note://a1", values: { text: "A" } },
+                        { op: "create", class: "b://Note", id: "note://b1", values: { body: "B" } },
+                    ]);
                     expect(await p.get(new LinkQuery({ source: "note://a1", predicate: "a://text" }))).to.have.length(1);
                     expect(await p.get(new LinkQuery({ source: "note://b1", predicate: "b://body" }))).to.have.length(1);
                     expect(await p.get(new LinkQuery({ source: "note://b1", predicate: "a://text" }))).to.deep.equal([]);

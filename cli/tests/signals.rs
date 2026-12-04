@@ -7,12 +7,13 @@
 //! without any signal.
 #![cfg(unix)]
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -93,12 +94,23 @@ fn run_args(data_path: &Path) -> Vec<String> {
     args
 }
 
+/// The API line of the log, and the last lines of the log for a failed wait.
+struct Ready {
+    ready: mpsc::Receiver<()>,
+    tail: Arc<Mutex<VecDeque<String>>>,
+}
+
+/// How many of the last log lines a failed start prints.
+const LOG_TAIL: usize = 60;
+
 /// Drains the log (stderr) on a thread, noting the shutdown's last line, and waits for the API
 /// line. Returns that note and the thread, which ends once the process exited and its log is read.
-fn read_log(stderr: ChildStderr) -> (mpsc::Receiver<()>, Arc<AtomicBool>, JoinHandle<()>) {
+fn read_log(stderr: ChildStderr) -> (Ready, Arc<AtomicBool>, JoinHandle<()>) {
     let (ready_tx, ready_rx) = mpsc::channel();
+    let tail = Arc::new(Mutex::new(VecDeque::new()));
     let shut_down = Arc::new(AtomicBool::new(false));
     let seen = shut_down.clone();
+    let kept = tail.clone();
     let reader = std::thread::spawn(move || {
         let mut ready_tx = Some(ready_tx);
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
@@ -110,15 +122,38 @@ fn read_log(stderr: ChildStderr) -> (mpsc::Receiver<()>, Arc<AtomicBool>, JoinHa
             if line.contains(SHUT_DOWN) {
                 seen.store(true, Ordering::SeqCst);
             }
+            let mut kept = kept.lock().unwrap();
+            if kept.len() == LOG_TAIL {
+                kept.pop_front();
+            }
+            kept.push_back(line);
         }
     });
-    (ready_rx, shut_down, reader)
+    (
+        Ready {
+            ready: ready_rx,
+            tail,
+        },
+        shut_down,
+        reader,
+    )
 }
 
-fn wait_until_ready(ready: &mpsc::Receiver<()>) {
-    ready
-        .recv_timeout(STARTUP)
-        .expect("the executor's API listens");
+/// Waits until the log shows the API line. When the log ends first (the process stopped during
+/// its start) or the wait times out, fails with the last lines of the log and the exit status.
+fn wait_until_ready(ready: &Ready, child: &mut Child) {
+    let Err(error) = ready.ready.recv_timeout(STARTUP) else {
+        return;
+    };
+    // The log ended with the process: its status is there, or about to be.
+    let status = exit_within(child, Duration::from_secs(5));
+    let tail = ready.tail.lock().unwrap();
+    panic!(
+        "the executor's API does not listen: {error:?}; exit status {status:?}; \
+         the last {} log lines:\n{}",
+        tail.len(),
+        tail.iter().cloned().collect::<Vec<_>>().join("\n")
+    );
 }
 
 /// Starts an executor, waits until its API listens, then closes the read end of its stdout, as a
@@ -156,7 +191,7 @@ fn start(name: &str, sighup_ignored: bool) -> Executor {
         shut_down,
         reader: Some(reader),
     };
-    wait_until_ready(&ready);
+    wait_until_ready(&ready, &mut executor.child);
     drop(executor.child.stdout.take());
     executor
 }
@@ -290,7 +325,7 @@ fn start_under_sh(name: &str, exit_with_parent: bool) -> (Child, Orphan, BufRead
         data_path,
     };
     let (ready, _, _) = read_log(launcher.stderr.take().unwrap());
-    wait_until_ready(&ready);
+    wait_until_ready(&ready, &mut launcher);
     (launcher, executor, stdout)
 }
 

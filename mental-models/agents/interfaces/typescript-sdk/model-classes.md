@@ -11,13 +11,13 @@ A **model class** is a TypeScript class that extends `Ad4mModel` and carries dec
 | App call | SDK path | Executor RPC |
 |---|---|---|
 | `Message.register(perspective)`, `Ad4mModel.registerAll(perspective, [..])` | `generateSHACL()` from the decorators → `PerspectiveProxy.registerShapes`, one call for all classes | `perspective.registerShapes` (`RegisterResult`: `unchanged`, `written`, `generation`) |
-| `new Message(perspective); m.save()` (new) | open a batch, `createSubject` with the initial values, relations, `commitBatch` | `perspective.createSubject`, `executeCommands`, `commitBatch` |
-| `m.save()` (fetched), `Message.update(..)` | only the changed fields, through each property's setter or adder actions; a value of `null` or `''` sends `removeLink` with target `*` (a required property refuses) | `perspective.executeCommands` (`updateSubject` for an abstract class) |
-| `m.delete()` | destructor actions, or for a class without a destructor the links of its own predicates; then every incoming link | `perspective.removeSubject` or `perspective.removeLinks` |
+| `new Message(perspective); m.save()` (new), `Message.create(..)` | one `create` op with the initial values and relations (and `parent` when given); adopts the returned id, including a call constructor's minted URL | `perspective.mutate` |
+| `m.save()` (fetched), `Message.update(..)` | one `update` op with only the fields changed since the snapshot; a value of `null` or `''` clears the property (the executor refuses it on a required one) | `perspective.mutate` |
+| `m.delete()`, `Message.delete(..)` | one `delete` op: the executor runs the destructor, or for a class without one removes the links of its own predicates, then every incoming link | `perspective.mutate` |
 | `Message.findAll(perspective, query)`, `findOne`, `count`, `paginate`, `page` | `prepareModelQueryParams` → class name + query JSON; `page` sends `after`, a keyset cursor on the timestamp order | `perspective.modelQuery` |
 | `Ad4mModel.findAllOf(perspective, [A, B], query)` | one query over several classes (a union) | `perspective.modelQuery` |
 | `Message.query(perspective, query).subscribe(cb)`, `Ad4mModel.queryOf(perspective, [A, B], query)`, `useLiveQuery` | a `LiveQuery` (`first` for the first page; applies deltas, resyncs on a gap or a lag, subscribes again after a reconnect) | `perspective.subscribe` (with `model`), `resyncSubscription` ([Live queries](../../../perspectives/querying/live-queries.md)) |
-| `Ad4mModel.transaction(perspective, fn)` | one batch for every call that passes `tx.batchId` | `createBatch` / `commitBatch` ([Link write path](../../../perspectives/links/write-path.md)) |
+| `Ad4mModel.transaction(perspective, fn)` | one batch for every call that passes `tx.batchId`; the model writes queue and go out as one `perspective.mutate` call at the end, so a refused op fails them all | `createBatch`, `perspective.mutate` with `batch`, `commitBatch` ([Link write path](../../../perspectives/links/write-path.md)) |
 
 1. `@Model({ name })` names the class. `@Property`, `@Optional`, `@ReadOnly` and `@Flag` declare properties (predicate, resolve language, `local`). `@HasMany`, `@HasOne`, `@BelongsToOne` and `@BelongsToMany` declare relations.
 2. `shacl-gen.ts` writes one `sh:PropertyShape` per property, and the setter, adder and remover actions as AD4M action literals.
@@ -31,8 +31,8 @@ A **model class** is a TypeScript class that extends `Ad4mModel` and carries dec
 - [core/src/model/Ad4mModel.ts](../../../../core/src/model/Ad4mModel.ts): `Ad4mModel` (`register`, `registerAll`, `save`, `delete`, `findAll`, `findOne`, `count`, `paginate`, `query`, `transaction`, `fromJSONSchema`, `fromSHACL`).
 - [core/src/model/decorators.ts](../../../../core/src/model/decorators.ts): the decorators and their metadata registries.
 - [core/src/model/shacl-gen.ts](../../../../core/src/model/shacl-gen.ts): decorators to `SHACLShape`.
-- [core/src/model/query-sparql.ts](../../../../core/src/model/query-sparql.ts): the SDK's own SPARQL builder, used by `Ad4mModel.queryToSPARQL`; model queries in the executor use the executor's builder (`proof_valid_filter` in [model_query/sparql_builder.rs](../../../../rust-executor/src/perspectives/model_query/sparql_builder.rs)).
-- [core/src/perspectives/PerspectiveProxy.ts](../../../../core/src/perspectives/PerspectiveProxy.ts): `registerShapes`, `shapes`, `modelQuery`, `liveSparql`, `createSubject`, `updateSubject`, `removeSubject`, `executeAction`.
+- Model queries are compiled to SPARQL in the executor only ([model_query/sparql_builder.rs](../../../../rust-executor/src/perspectives/model_query/sparql_builder.rs), `proof_valid_filter`); the SDK sends the query JSON.
+- [core/src/perspectives/PerspectiveProxy.ts](../../../../core/src/perspectives/PerspectiveProxy.ts): `registerShapes`, `shapes`, `modelQuery`, `liveSparql`, `mutate`.
 - [core/src/perspectives/PerspectiveClient.ts](../../../../core/src/perspectives/PerspectiveClient.ts): `subscribe` opens a live query.
 - [core/src/perspectives/LiveQuery.ts](../../../../core/src/perspectives/LiveQuery.ts): one live query on the client.
 - [ad4m-hooks/react/src/useLiveQuery.ts](../../../../ad4m-hooks/react/src/useLiveQuery.ts), [ad4m-hooks/vue/src/useLiveQuery.ts](../../../../ad4m-hooks/vue/src/useLiveQuery.ts): the hooks.

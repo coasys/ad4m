@@ -23,7 +23,7 @@
 //! rejection names the property, the expected type and the cardinality —
 //! the agent gets less schema up front than with per-property tool
 //! parameters, so the error has to carry it instead. Accepted writes go
-//! through the same `create_subject` / `update_subject` / link paths the
+//! through the same instance writers (`perspectives/instances/`) the
 //! per-class tools use. The dynamic generators themselves are untouched and
 //! keep feeding the in-process interpretation harness.
 //!
@@ -49,7 +49,7 @@
 //! The writes themselves (`instance_create` / `_update` / `_remove` /
 //! `_add_to_collection` / `_remove_from_collection`) are
 //! [`crate::perspectives::instances`], the same functions the
-//! `perspective.instance*` RPC methods call; the tools here format their
+//! `perspective.mutate` RPC method runs; the tools here format their
 //! results and errors as they always have.
 
 pub mod children;
@@ -242,13 +242,18 @@ pub(super) fn common_error(error: &InstanceError) -> Option<String> {
         InstanceError::BatchNotFound { batch_id } => {
             error_json(format!("No open batch '{batch_id}' — nothing was written."))
         }
-        InstanceError::CallsInBatch {
-            class_name,
-            batch_id,
-        } => error_json(format!(
-            "Writing a {class_name} instance calls into its language, which batch \
-             '{batch_id}' cannot roll back — nothing was written. Write it without batch_id."
+        InstanceError::BatchConflict { batch_id } => error_json(format!(
+            "Batch '{batch_id}' was written to meanwhile — nothing was written; try again."
         )),
+        InstanceError::PartialEffects { minted_ids, cause } => error_json(format!(
+            "Language effects happened or may have happened; this call is not safe to repeat. No staged graph writes were published. Minted ids: {}. Failure: {}",
+            minted_ids.join(", "), serde_json::to_string(cause).unwrap_or_default()
+        )),
+        InstanceError::ConcurrentWrite => error_json(
+            "Another write changed the links this call replaced meanwhile — nothing was \
+             written; try again."
+                .to_string(),
+        ),
         _ => return None,
     })
 }

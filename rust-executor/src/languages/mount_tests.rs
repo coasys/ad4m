@@ -269,3 +269,71 @@ async fn a_language_without_mount_exports_cannot_mirror_records() {
         "{error}"
     );
 }
+
+/// The mount exports are not a `Capability` (those are agent-language only), so
+/// the same break test as
+/// `capability::tests::the_bootstrap_copies_every_capability_export_onto_the_instance`
+/// gets its own copy here: an export missing from `flatExportNames` never
+/// reaches the `language` object the mount calls evaluate.
+#[test]
+fn the_bootstrap_copies_the_mount_exports() {
+    let bootstrap = include_str!("../js_core/language_bootstrap.js");
+    let start = bootstrap
+        .find("const flatExportNames = [")
+        .expect("language_bootstrap.js lists its flat exports");
+    let list = &bootstrap[start..start + bootstrap[start..].find("];").unwrap()];
+    for name in ["mountShapes", "mountSnapshot"] {
+        assert!(
+            list.contains(&format!("\"{name}\"")),
+            "language_bootstrap.js does not copy {name} onto the language instance"
+        );
+    }
+}
+
+/// A language whose `expressionCreate` counts its calls; `count` on its
+/// `project` address reads the count back.
+pub(crate) async fn load_counting_resolve_language() -> String {
+    let source = format!(
+        "export const name = \"counting-resolve\";\n\
+         let count = 0;\n\
+         export async function init() {{}}\n\
+         export function isPublic() {{ return false; }}\n\
+         export async function expressionCreate(content) {{ count++; return \"counted://\" + count; }}\n\
+         export function interactions(a) {{ return a === \"project\" ? [{{ name: \"count\", label: \"count\", parameters: [], execute: async () => count }}] : []; }}\n\
+         // instance {}\n",
+        uuid::Uuid::new_v4()
+    );
+    let controller = crate::languages::LanguageController::global_instance();
+    let (_, path) = controller.save_language_bundle(&source, None).unwrap();
+    controller.load_language(path, false).await.unwrap()
+}
+
+#[tokio::test]
+async fn m1e_fixture_removes_children_from_missing_and_populated_collections() {
+    let lang = load_mount_test_language().await;
+    for (values, removed, expected) in [
+        (
+            json!({"title":"empty"}),
+            json!(["test://absent"]),
+            json!([]),
+        ),
+        (
+            json!({"children":["test://a","test://b"]}),
+            json!(["test://a"]),
+            json!(["test://b"]),
+        ),
+    ] {
+        let created = interact(&format!("{lang}://class/MountThing"), "create", values)
+            .await
+            .unwrap();
+        let delta = interact(
+            &format!("{lang}://project"),
+            "removeChildren",
+            json!({"id":created["address"],"children":removed}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(delta["changed"][0]["data"]["children"], expected);
+        assert_eq!(delta["address"], created["address"]);
+    }
+}

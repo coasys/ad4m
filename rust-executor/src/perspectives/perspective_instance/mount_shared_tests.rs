@@ -1086,3 +1086,95 @@ async fn a_template_that_gives_another_address_is_refused() {
             .is_none());
     }
 }
+
+#[tokio::test]
+async fn m2d_mount_activation_between_delta_routing_and_queue_keeps_the_delta() {
+    use super::mount_gates::{gates, MountPoint};
+    use crate::languages::mount_types::{MountDelta, MountEntry};
+    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "before"})).await;
+    let (p, _, _) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    crate::perspectives::register_perspective(p.uuid.clone(), p.clone());
+    let snapshot = gates::arm(&lang, MountPoint::InitialSnapshotFetched);
+    let mut mounting = p.clone();
+    let l = lang.clone();
+    let mount = tokio::spawn(async move { mounting.mount(&l).await });
+    snapshot.arrived().await;
+    let queue = gates::arm(&lang, MountPoint::DeltaQueue);
+    let l = lang.clone();
+    let push = tokio::spawn(async move {
+        crate::perspectives::handle_mount_delta_from_language_impl(
+            MountDelta {
+                changed: vec![MountEntry {
+                    r#class: "MountThing".into(),
+                    address: "t1".into(),
+                    data: json!({"title":"after"}),
+                    author: None,
+                    timestamp: None,
+                }],
+                ..Default::default()
+            },
+            l,
+            AgentContext::main_agent(),
+        )
+        .await;
+    });
+    queue.arrived().await;
+    snapshot.release();
+    mount.await.unwrap().unwrap();
+    queue.release();
+    push.await.unwrap();
+    let rows = things(&p).await;
+    crate::perspectives::remove_perspective(&p.uuid).await;
+    assert_eq!(
+        rows[0]["title"], "after",
+        "activation dropped the queued delta"
+    );
+}
+
+#[tokio::test]
+async fn m2d_cancelled_mount_sync_keeps_its_read_in_flight() {
+    use super::mount_gates::{gates, MountPoint};
+    use crate::languages::mount_init::MountError;
+    let lang = load_mount_test_language().await;
+    let (mut p, _) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    let read = gates::arm(&lang, MountPoint::SnapshotReading);
+    let mut syncing = p.clone();
+    let l = lang.clone();
+    let first = tokio::spawn(async move { syncing.sync_mount(&l).await });
+    read.arrived().await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    let second = p.sync_mount(&lang).await;
+    read.release();
+    assert!(
+        matches!(
+            second
+                .as_ref()
+                .err()
+                .and_then(|e| e.downcast_ref::<MountError>()),
+            Some(MountError::ReadStillRunning { .. })
+        ),
+        "a cancelled waiter released admission: {second:?}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match p.sync_mount(&lang).await {
+                Ok(_) => break,
+                Err(e)
+                    if matches!(
+                        e.downcast_ref::<MountError>(),
+                        Some(MountError::ReadStillRunning { .. })
+                    ) =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+    })
+    .await
+    .expect("settled read must release admission");
+}
