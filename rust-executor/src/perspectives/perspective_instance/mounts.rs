@@ -25,7 +25,7 @@
 //! anyone else's link there, and a peer cannot write into the mirror
 //! (remote diffs never touch `Local` links).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -596,7 +596,7 @@ impl PerspectiveInstance {
     fn stage_records(
         &self,
         lang_address: &str,
-        own: &HashSet<String>,
+        own: &HashMap<String, String>,
         entries: &[MountEntry],
     ) -> (Vec<StagedRecord>, Vec<SkippedRecord>) {
         let mut staged = Vec::with_capacity(entries.len());
@@ -607,15 +607,15 @@ impl PerspectiveInstance {
                 class: entry.r#class.clone(),
                 reason,
             };
-            if !own.contains(&entry.r#class) {
+            let Some(class_iri) = own.get(&entry.r#class) else {
                 skipped.push(skip(format!(
                     "class {} is not a class {lang_address} installed",
                     entry.r#class
                 )));
                 continue;
-            }
+            };
             let source = format!("{lang_address}://{}", entry.address);
-            match self.expand_entry(entry, &source) {
+            match self.expand_entry(class_iri, entry, &source) {
                 Ok(links) => staged.push(StagedRecord {
                     address: entry.address.clone(),
                     source,
@@ -1415,8 +1415,15 @@ impl PerspectiveInstance {
     /// null writes nothing, an array writes one link per element, a string
     /// that is an absolute IRI writes that IRI, anything else lands at its
     /// deterministic `literal:` IRI.
-    fn expand_entry(&self, entry: &MountEntry, source: &str) -> Result<Vec<Link>, AnyError> {
-        let shape = self.get_shape(&entry.r#class)?;
+    /// `class_iri` is the IRI of the class the purpose claims; a bare
+    /// name could match another app's class (final review P2-2).
+    fn expand_entry(
+        &self,
+        class_iri: &str,
+        entry: &MountEntry,
+        source: &str,
+    ) -> Result<Vec<Link>, AnyError> {
+        let shape = self.get_shape(class_iri)?;
         let mut links = Vec::new();
         let mut resolve_logged = false;
         for prop in &shape.properties {

@@ -352,6 +352,41 @@ async fn a_class_of_the_same_name_and_another_iri_does_not_block_a_mount() {
     assert!(p.get_shape("mounttest://MountThing").is_ok());
 }
 
+/// Final review P2-2: the language names a record's class by its bare
+/// name. With another app's class of that name whose IRI sorts first
+/// (`a://MountThing`), the record is still expanded with the shape of the
+/// class its purpose claims.
+#[tokio::test]
+async fn a_mirrored_record_uses_the_claimed_class_not_another_of_its_name() {
+    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "a"})).await;
+    let (mut p, _shapes, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    p.register_shape_json(
+        &json!({
+            "target_class": "a://MountThing",
+            "properties": [{"path": "a://title", "name": "title", "max_count": 1}]
+        })
+        .to_string(),
+        &ctx,
+    )
+    .await
+    .unwrap();
+
+    p.mount(&lang).await.unwrap();
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    let links = lang_links(&p, &lang).await;
+    assert!(!links.is_empty(), "the record was not mirrored");
+    let predicates: Vec<String> = links
+        .iter()
+        .filter_map(|l| l.data.predicate.clone())
+        .collect();
+    assert!(
+        !predicates.iter().any(|pr| pr.starts_with("a://")),
+        "the record was expanded with a://MountThing: {predicates:?}"
+    );
+}
+
 #[tokio::test]
 async fn another_mount_of_a_held_class_iri_is_refused() {
     let lang = load_mount_test_language().await;
