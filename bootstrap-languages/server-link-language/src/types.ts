@@ -7,9 +7,8 @@
  *     language. Kept local so pure/core modules can be imported and
  *     tested without pulling in the ad4m:host runtime.
  *   - Server-facing "wire" types describe the JSON shapes exchanged
- *     with link-server over HTTP and WebSocket. When a room has
- *     E2E encryption enabled, encrypted rooms carry an `EncryptedLinkData`
- *     shape (`{ciphertext, nonce}`) in the `data` field — see src/encryption.ts.
+ *     with link-server over HTTP and WebSocket. Every commit is one
+ *     encrypted batch (`BatchCommit`) — see src/encryption.ts.
  */
 
 // ---------------------------------------------------------------------------
@@ -37,23 +36,6 @@ export interface Link {
     source: string;
     target: string;
     predicate?: string;
-}
-
-/** Encrypted link payload — matches link-server's EncryptedLinkData shape. */
-export interface EncryptedLinkData {
-    ciphertext: string;
-    nonce: string;
-}
-
-export function isEncryptedLinkData(
-    data: Link | EncryptedLinkData | null | undefined
-): data is EncryptedLinkData {
-    return (
-        !!data &&
-        typeof data === "object" &&
-        typeof (data as EncryptedLinkData).ciphertext === "string" &&
-        typeof (data as EncryptedLinkData).nonce === "string"
-    );
 }
 
 export interface LinkExpression extends Expression<Link> {
@@ -96,28 +78,26 @@ export interface OnlineAgent {
 // ---------------------------------------------------------------------------
 
 /**
- * A LinkExpression as it travels over the wire. Every room is end-to-end
- * encrypted: `data` carries an `EncryptedLinkData` shape (`{ciphertext,
- * nonce}`) and author, timestamp and proof are inside the ciphertext. A
- * plaintext `Link` in `data` is what only a server could add; the language
- * skips it. See src/encryption.ts encryptLinkForWire / decryptLinkFromWire.
+ * A commit's diff on the wire: the JSON of `{additions, removals}`,
+ * brotli-compressed, then AES-256-GCM under room key `key_version`; both
+ * fields base64. See src/encryption.ts sealBatch / openBatch.
  */
-export interface WireLinkExpression {
-    author?: DID;
-    timestamp?: string;
-    proof?: ExpressionProof;
-    status?: string;
-    data?: Link | EncryptedLinkData;
-    /** Client-computed SHA-256 of the canonical plaintext, for OR-Set
-     * dedup/removal when author/timestamp are encrypted away. */
-    link_hash?: string;
-    /** Key version used to encrypt this link (absent → version 1). */
-    key_version?: number;
+export interface EncryptedBatch {
+    ciphertext: string;
+    nonce: string;
+    key_version: number;
 }
 
-export interface WirePerspectiveDiff {
-    additions: WireLinkExpression[];
-    removals: WireLinkExpression[];
+/**
+ * A commit as the server stores and relays it: the batch, and in the clear
+ * the hashes (`wireLinkHash`) of the links it adds and removes. On the way
+ * back the server lists only the hashes that changed its state, so a
+ * receiver applies only the batch's links these lists name.
+ */
+export interface BatchCommit {
+    batch: EncryptedBatch;
+    added: string[];
+    removed: string[];
 }
 
 export interface AuthChallengeResponse {
@@ -133,10 +113,8 @@ export interface CommitResponse {
     sequence?: number;
 }
 
-/** One entry in the `/sync` page's `diffs[]`: a diff and its sequence in the room's log. */
-export interface SyncDiffEntry {
-    additions: WireLinkExpression[];
-    removals: WireLinkExpression[];
+/** One entry in the `/sync` page's `diffs[]`: a commit and its sequence in the room's log. */
+export interface SyncDiffEntry extends BatchCommit {
     sequence: number;
 }
 
@@ -148,8 +126,15 @@ export interface SyncResponse {
     next: number | null;
 }
 
+/** A batch on a `/render` page, with the hashes of its links the room still holds. */
+export interface RenderBatch {
+    sequence: number;
+    batch: EncryptedBatch;
+    hashes: string[];
+}
+
 export interface RenderResponse {
-    links: WireLinkExpression[];
+    batches: RenderBatch[];
     revision: string;
     sequence: number;
     /** The sequence the snapshot is pinned at: tail `/sync` from here. */
@@ -196,7 +181,7 @@ export interface MissingKeysResponse {
 // ---------------------------------------------------------------------------
 
 export type ServerWsMessage =
-    | { type: "diff"; payload: WirePerspectiveDiff; revision: string; sequence: number }
+    | { type: "diff"; payload: BatchCommit; revision: string; sequence: number }
     | { type: "telepresence-signal"; fromDid: DID; payload: unknown }
     | { type: "telepresence-broadcast"; fromDid: DID; payload: unknown }
     | { type: "online-agents"; agents: OnlineAgent[] }
@@ -204,6 +189,7 @@ export type ServerWsMessage =
     | { type: "peer-left"; did: DID }
     | { type: "status-changed"; did: DID; status: unknown }
     | { type: "keys-granted"; versions: number[] }
+    | { type: "key-needed"; did: DID }
     | { type: "auth-error"; error: string };
 
 export type ClientWsMessage =

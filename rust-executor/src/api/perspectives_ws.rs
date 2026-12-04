@@ -8,14 +8,18 @@ use ts_rs::TS;
 
 use crate::agent::capabilities::*;
 use crate::helpers::can_access_perspective_with_did;
+use crate::perspectives::flow_instance::refusal::FlowError;
 use crate::perspectives::model_query::QueryClasses;
 use crate::perspectives::perspective_instance::{
-    is_sparql_query, result_json, SubscriptionIdTaken, PROLOG_LIVE_QUERY_UNSUPPORTED,
+    is_sparql_query, model_query_sends_cursor, result_json, SubscriptionIdTaken,
+    MODEL_SUBSCRIPTION_CURSOR_UNSUPPORTED, PROLOG_LIVE_QUERY_UNSUPPORTED,
 };
 use crate::perspectives::{
     add_perspective, get_perspective,
-    perspective_instance::{PerspectiveInstance, SdnaType},
-    remove_perspective, update_perspective_with,
+    perspective_instance::{PerspectiveInstance, RegisterResult, ShapeSummary},
+    remove_perspective,
+    shacl_parser::SHACLShape,
+    update_perspective_with,
     utils::prolog_resolution_to_string,
 };
 use crate::pubsub::mark_credits_dirty;
@@ -119,7 +123,7 @@ pub(crate) async fn get_perspective_with_access(
     let perspective = get_perspective_or_404(uuid).await?;
 
     if !ctx.is_operator() {
-        let handle = perspective.persisted.lock().await.clone();
+        let handle = perspective.persisted.snapshot();
         if !ctx.session.is_authenticated()
             || !can_access_perspective_with_did(ctx.user_did(), &handle)
         {
@@ -159,7 +163,7 @@ pub(super) fn check_credits(agent_did: Option<&str>) -> Result<(), WsRpcError> {
     Ok(())
 }
 
-fn reserve_credits(agent_did: Option<&str>, amount: f64) -> Result<(), WsRpcError> {
+pub(super) fn reserve_credits(agent_did: Option<&str>, amount: f64) -> Result<(), WsRpcError> {
     if agent_did.is_none() {
         return Ok(());
     }
@@ -183,7 +187,7 @@ fn reserve_credits(agent_did: Option<&str>, amount: f64) -> Result<(), WsRpcErro
     Ok(())
 }
 
-const DEFAULT_LINK_WRITE: f64 = 0.25;
+pub(super) const DEFAULT_LINK_WRITE: f64 = 0.25;
 
 /// Adapter that implements the harness's `CreditGate` trait against the
 /// per-user credit ledger. Each `check()` (a) refuses if the ledger says
@@ -271,7 +275,7 @@ async fn list_perspectives(_params: Value, ctx: Arc<RequestContext>) -> Result<V
     if ctx.is_operator() {
         let mut handles: Vec<PerspectiveHandle> = Vec::new();
         for p in all {
-            handles.push(p.persisted.lock().await.clone());
+            handles.push(p.persisted.snapshot());
         }
         return Ok(serde_json::to_value(handles)?);
     }
@@ -282,7 +286,7 @@ async fn list_perspectives(_params: Value, ctx: Arc<RequestContext>) -> Result<V
     let readable = pointers_covered(&ctx.session.capabilities(), PERSPECTIVE, READ);
     let mut filtered: Vec<PerspectiveHandle> = Vec::new();
     for p in all {
-        let handle = p.persisted.lock().await.clone();
+        let handle = p.persisted.snapshot();
         if can_access_perspective_with_did(ctx.user_did(), &handle)
             && readable
                 .as_ref()
@@ -308,15 +312,15 @@ async fn get_perspective_handler(
     _ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
     let perspective = guarded_perspective(&params).await?;
-    let handle = perspective.persisted.lock().await.clone();
+    let handle = perspective.persisted.snapshot();
     Ok(serde_json::to_value(handle)?)
 }
 
 async fn get_snapshot(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let perspective = guarded_perspective(&params).await?;
-    let gate = crate::perspectives::sparql_store::query_gate(&ctx).await;
+    let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
     let links = perspective
-        .get_links_stopped(
+        .get_links_shown_stopped(
             &gate.stop(),
             &LinkQuery {
                 source: None,
@@ -325,6 +329,7 @@ async fn get_snapshot(params: Value, ctx: Arc<RequestContext>) -> Result<Value, 
                 from_date: None,
                 until_date: None,
                 limit: None,
+                include_unverified: None,
             },
         )
         .await
@@ -357,11 +362,12 @@ async fn query_links(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
             .get("limit")
             .and_then(|v| v.as_i64())
             .map(|v| v as i32),
+        include_unverified: params.get("includeUnverified").and_then(|v| v.as_bool()),
     };
 
-    let gate = crate::perspectives::sparql_store::query_gate(&ctx).await;
+    let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
     let links = perspective
-        .get_links_stopped(&gate.stop(), &query)
+        .get_links_shown_stopped(&gate.stop(), &query)
         .await
         .map_err(query_eval_error_ws)?;
     Ok(serde_json::to_value(links)?)
@@ -664,7 +670,7 @@ async fn query_sparql(params: Value, ctx: Arc<RequestContext>) -> Result<Value, 
             // the connection's running-query slots, and a stop the eval
             // itself watches. Dropping the gate stops the eval too, so a
             // call given up on does not keep its evaluation running.
-            let gate = crate::perspectives::sparql_store::query_gate(&ctx).await;
+            let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
             match perspective
                 .sparql_query_cancellable(gate.stop(), query)
                 .await
@@ -680,90 +686,25 @@ async fn query_sparql(params: Value, ctx: Arc<RequestContext>) -> Result<Value, 
     }
 }
 
-async fn add_sdna(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+async fn register_shapes(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let body: PerspectiveRegisterShapesParams = serde_json::from_value(params.clone())
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
     let mut perspective = guarded_perspective(&params).await?;
-    let agent_context = ctx.acts_as();
-
-    // Batch mode: entries array present
-    if let Some(entries_val) = params.get("entries") {
-        let entries: Vec<AddSdnaRequest> = serde_json::from_value(entries_val.clone())
-            .map_err(|e| WsRpcError::bad_request(format!("Invalid entries: {}", e)))?;
-
-        let batch: Vec<(String, String, SdnaType, Option<String>)> = entries
-            .into_iter()
-            .map(|entry| {
-                let sdna_type = SdnaType::from_string(&entry.sdna_type)
-                    .map_err(|e| WsRpcError::bad_request(format!("Invalid SDNA type: {}", e)))?;
-                Ok((
-                    entry.name,
-                    entry.sdna_code.unwrap_or_default(),
-                    sdna_type,
-                    entry.shacl_json,
-                ))
-            })
-            .collect::<Result<Vec<_>, WsRpcError>>()?;
-
-        let results = perspective
-            .add_sdna_batch(batch, &agent_context)
-            .await
-            .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-        Ok(serde_json::to_value(results)?)
-    } else {
-        // Single-entry mode (backward compatible)
-        let body: AddSdnaRequest = serde_json::from_value(params.clone())
-            .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-
-        let sdna_type = SdnaType::from_string(&body.sdna_type)
-            .map_err(|e| WsRpcError::bad_request(format!("Invalid SDNA type: {}", e)))?;
-
-        let result = perspective
-            .add_sdna(
-                body.name,
-                body.sdna_code.unwrap_or_default(),
-                sdna_type,
-                body.shacl_json,
-                &agent_context,
-            )
-            .await
-            .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-        Ok(Value::Bool(result))
-    }
+    let result = perspective
+        .register_shapes(body.shapes, &ctx.acts_as())
+        .await
+        .map_err(|e| WsRpcError::bad_request(format!("{e:#}")))?;
+    Ok(serde_json::to_value(result)?)
 }
 
-async fn execute_commands(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let body: ExecuteCommandsRequest = serde_json::from_value(params.clone())
+async fn shapes(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let body: PerspectiveShapesParams = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-
-    let mut perspective = guarded_perspective(&params).await?;
-    let agent_context = ctx.acts_as();
-
-    let commands: Vec<crate::perspectives::perspective_instance::Command> =
-        serde_json::from_str(&body.commands)
-            .map_err(|e| WsRpcError::bad_request(format!("Invalid commands JSON: {}", e)))?;
-    let parameters: Vec<crate::perspectives::perspective_instance::Parameter> = body
-        .parameters
-        .as_ref()
-        .map(|json| {
-            serde_json::from_str(json)
-                .map_err(|e| WsRpcError::bad_request(format!("Invalid parameters JSON: {}", e)))
-        })
-        .transpose()?
-        .unwrap_or_default();
-
-    let result = perspective
-        .execute_commands(
-            commands,
-            body.expression.clone(),
-            parameters,
-            body.batch_id.clone(),
-            &agent_context,
-        )
-        .await
+    let perspective = guarded_perspective(&params).await?;
+    let shapes = perspective
+        .shapes(body.names)
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    Ok(serde_json::to_value(result)?)
+    Ok(serde_json::to_value(shapes)?)
 }
 
 async fn create_batch(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
@@ -802,28 +743,59 @@ async fn discard_batch(params: Value, _ctx: Arc<RequestContext>) -> Result<Value
     Ok(Value::Bool(perspective.discard_batch(&body.batch_id).await))
 }
 
-async fn subscribe_query(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let body: SubscribeQueryRequest = serde_json::from_value(params.clone())
+/// `perspective.subscribe { uuid, subscriptionId, model | sparql }`: opens a live query,
+/// a model query or a SPARQL query, and replies with its first result.
+async fn subscribe(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let body: PerspectiveSubscribeParams = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-    // Live queries are SPARQL; Prolog live queries were removed.
-    if !is_sparql_query(&body.query) {
-        return Err(WsRpcError::bad_request(PROLOG_LIVE_QUERY_UNSUPPORTED));
-    }
+    let subscription_id = client_subscription_id(body.subscription_id)?;
     let connection_id = connection_id(&ctx)?;
-
-    let perspective = guarded_perspective(&params).await?;
-
-    let gate = crate::perspectives::sparql_store::query_gate(&ctx).await;
-    let opened = perspective
-        .subscribe_and_query(
-            &gate.stop(),
-            body.query,
-            client_subscription_id(body.subscription_id)?,
-            connection_id.clone(),
-            subscriber(&ctx),
-        )
-        .await;
-    subscribed(&perspective, &ctx, &connection_id, opened).await
+    match (body.model, body.sparql) {
+        (Some(model), None) => {
+            let classes = classes_of(model.class_name, model.class_names)?;
+            crate::call_diag::model::query(&body.uuid, classes.names(), &model.query_json);
+            // A subscription re-runs one query; cursor paging is `modelQuery`'s.
+            if model_query_sends_cursor(&model.query_json) {
+                return Err(WsRpcError::bad_request(
+                    MODEL_SUBSCRIPTION_CURSOR_UNSUPPORTED,
+                ));
+            }
+            let perspective = guarded_perspective(&params).await?;
+            let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
+            let opened = perspective
+                .model_subscribe_and_query(
+                    &gate.stop(),
+                    classes,
+                    model.query_json,
+                    subscription_id,
+                    connection_id.clone(),
+                    subscriber(&ctx),
+                )
+                .await;
+            subscribed(&perspective, &ctx, &connection_id, opened).await
+        }
+        (None, Some(sparql)) => {
+            // Live queries are SPARQL; Prolog live queries were removed.
+            if !is_sparql_query(&sparql) {
+                return Err(WsRpcError::bad_request(PROLOG_LIVE_QUERY_UNSUPPORTED));
+            }
+            let perspective = guarded_perspective(&params).await?;
+            let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
+            let opened = perspective
+                .subscribe_and_query(
+                    &gate.stop(),
+                    sparql,
+                    subscription_id,
+                    connection_id.clone(),
+                    subscriber(&ctx),
+                )
+                .await;
+            subscribed(&perspective, &ctx, &connection_id, opened).await
+        }
+        _ => Err(WsRpcError::bad_request(
+            "Pass exactly one of 'model' and 'sparql'",
+        )),
+    }
 }
 
 /// The RPC connection a subscription belongs to; a call without one (REST)
@@ -885,6 +857,7 @@ async fn subscribed(
             message: "Request cancelled by client".to_string(),
         });
     }
+    crate::call_diag::model::results(&result);
     Ok(serde_json::to_value(PerspectiveSubscribed {
         subscription_id,
         result: result_json(&result),
@@ -919,15 +892,6 @@ async fn resync_subscription(params: Value, ctx: Arc<RequestContext>) -> Result<
     }
 }
 
-async fn subscribe_sparql_query(
-    _params: Value,
-    _ctx: Arc<RequestContext>,
-) -> Result<Value, WsRpcError> {
-    Err(WsRpcError::not_implemented(
-        "subscribe_sparql_query not yet implemented",
-    ))
-}
-
 async fn dispose_query(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let body: DisposeQueryRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
@@ -939,90 +903,6 @@ async fn dispose_query(params: Value, ctx: Arc<RequestContext>) -> Result<Value,
             .dispose_query_subscription(&body.subscription_id, &connection_id)
             .await,
     ))
-}
-
-async fn create_subject(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let body: CreateSubjectRequest = serde_json::from_value(params.clone())
-        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-
-    let mut perspective = guarded_perspective(&params).await?;
-    let agent_context = ctx.acts_as();
-
-    let (resolved_class_name, parsed_initial_values) =
-        match serde_json::from_str::<serde_json::Value>(&body.subject_class) {
-            Ok(obj) if obj.is_object() && obj.get("className").is_some() => {
-                let cn = obj["className"]
-                    .as_str()
-                    .unwrap_or(&body.subject_class)
-                    .to_string();
-                let iv = obj.get("initialValues").cloned();
-                (cn, iv)
-            }
-            _ => (body.subject_class.clone(), None),
-        };
-
-    let subject_class = crate::perspectives::perspective_instance::SubjectClassOption {
-        class_name: Some(resolved_class_name),
-        query: None,
-    };
-    let initial_values: Option<serde_json::Value> = body
-        .initial_values
-        .as_ref()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .or(parsed_initial_values);
-    perspective
-        .create_subject(
-            subject_class,
-            body.expression_address.clone(),
-            initial_values,
-            body.batch_id.clone(),
-            &agent_context,
-        )
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    Ok(Value::Bool(true))
-}
-
-async fn update_subject(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let body: UpdateSubjectRequest = serde_json::from_value(params.clone())
-        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-    let values: Value = serde_json::from_str(&body.values)
-        .map_err(|e| WsRpcError::bad_request(format!("values: {}", e)))?;
-    let mut perspective = guarded_perspective(&params).await?;
-    perspective
-        .update_subject(
-            crate::perspectives::perspective_instance::SubjectClassOption {
-                class_name: Some(body.subject_class),
-                query: None,
-            },
-            body.expression_address,
-            values,
-            body.batch_id,
-            &ctx.acts_as(),
-        )
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-    Ok(Value::Bool(true))
-}
-
-async fn remove_subject(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let body: RemoveSubjectRequest = serde_json::from_value(params.clone())
-        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-    let mut perspective = guarded_perspective(&params).await?;
-    perspective
-        .remove_subject(
-            crate::perspectives::perspective_instance::SubjectClassOption {
-                class_name: Some(body.subject_class),
-                query: None,
-            },
-            body.expression_address,
-            body.batch_id,
-            &ctx.acts_as(),
-        )
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-    Ok(Value::Bool(true))
 }
 
 async fn get_subject_data(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
@@ -1075,7 +955,7 @@ async fn subject_classes_of_handler(
     // synchronous SPARQL plus in-memory containment over every class × every
     // URI, so it runs on a blocking thread under a clone of the gate's stop —
     // a timeout here now ends the evaluation, not just the wait for it.
-    let gate = crate::perspectives::sparql_store::query_gate(&ctx).await;
+    let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
     let stop = gate.stop();
     let result =
         crate::rt::spawn_blocking(move || perspective.subject_classes_of_stopped(&stop, &uris))
@@ -1091,17 +971,25 @@ async fn subject_classes_of_handler(
 async fn model_query_handler(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let classes = query_classes(&params)?;
     let query_json = params.require_str("query_json")?;
+    crate::call_diag::model::query(
+        &crate::api::guards::UUID_PARAM.require(&params)?,
+        classes.names(),
+        &query_json,
+    );
 
     let perspective = guarded_perspective(&params).await?;
 
     // The same gate every query call gets: deadline, cancel, connection
     // close, one of the connection's running-query slots.
-    let gate = crate::perspectives::sparql_store::query_gate(&ctx).await;
+    let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
     match perspective
         .model_query_classes_stopped(&gate.stop(), &classes, &query_json)
         .await
     {
-        Ok(json) => Ok(Value::String(json)),
+        Ok(json) => {
+            crate::call_diag::model::results(&json);
+            Ok(Value::String(json))
+        }
         Err(e) => Err(query_eval_error_ws(e)),
     }
 }
@@ -1138,7 +1026,7 @@ async fn evaluate_getters_handler(
     // The same gate every query call gets. The eval runs on a blocking
     // thread under a clone of its stop, which the gate still owns: a
     // cancel, the deadline, or this call's future dropped ends the eval.
-    let gate = crate::perspectives::sparql_store::query_gate(&ctx).await;
+    let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
     let stop = gate.stop();
     let result = crate::rt::spawn_blocking(move || {
         perspective.evaluate_getters_stopped(
@@ -1157,31 +1045,6 @@ async fn evaluate_getters_handler(
     }
 }
 
-async fn model_subscribe_handler(
-    params: Value,
-    ctx: Arc<RequestContext>,
-) -> Result<Value, WsRpcError> {
-    let classes = query_classes(&params)?;
-    let query_json = params.require_str("query_json")?;
-    let subscription_id = client_subscription_id(params.require_str("subscriptionId")?)?;
-
-    let connection_id = connection_id(&ctx)?;
-    let perspective = guarded_perspective(&params).await?;
-
-    let gate = crate::perspectives::sparql_store::query_gate(&ctx).await;
-    let opened = perspective
-        .model_subscribe_and_query(
-            &gate.stop(),
-            classes,
-            query_json,
-            subscription_id,
-            connection_id.clone(),
-            subscriber(&ctx),
-        )
-        .await;
-    subscribed(&perspective, &ctx, &connection_id, opened).await
-}
-
 async fn run_interpretation_handler(
     params: Value,
     ctx: Arc<RequestContext>,
@@ -1194,7 +1057,7 @@ async fn run_interpretation_handler(
 
     let mut perspective = guarded_perspective(&params).await?;
     let agent_context = ctx.acts_as();
-    // Interpretation writes via `create_subject`, so link status derives from each
+    // Interpretation writes through the instance writers, so link status derives from each
     // class's SDNA `local` flags (same rule as app code) — there is no caller-facing
     // link-status knob on this path.
 
@@ -1204,8 +1067,7 @@ async fn run_interpretation_handler(
     let class_names = match &body.classes {
         Some(sel) if !sel.is_empty() => sel.clone(),
         _ => perspective
-            .get_subject_classes_from_shacl()
-            .await
+            .class_names()
             .map_err(|e| WsRpcError::internal(e.to_string()))?,
     };
     let mut shapes = Vec::with_capacity(class_names.len());
@@ -1249,25 +1111,9 @@ async fn run_interpretation_handler(
         })
         .collect();
 
-    // Pre-pass snapshot of every instance URI the target classes already
-    // know about — used below to filter mint-scope linking to freshly
-    // created bases only. Skipped entirely when mint_scope is absent so
-    // one-shot callers not using mint-scope pay nothing. Matches the
-    // watcher's approach (`auto_processor::watcher::pass::run_pass`).
-    let pre_existing_uris: std::collections::HashSet<String> = if body.mint_scope.is_some() {
-        crate::perspectives::interpretation::existing_instance_context(
-            &mut perspective,
-            &shapes,
-            None,
-        )
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?
-        .into_values()
-        .flat_map(|instances| instances.into_iter().map(|i| i.id))
-        .collect()
-    } else {
-        std::collections::HashSet::new()
-    };
+    // Refuse a scope that is not `Raw` before the model runs, not after.
+    crate::perspectives::interpretation::mint_scope_parents(&body.mint_scopes)
+        .map_err(|e| WsRpcError::bad_request(format!("runInterpretation: {e:#}")))?;
 
     /*
        Live observability for a one-shot pass (#903 follow-up).
@@ -1328,19 +1174,9 @@ async fn run_interpretation_handler(
     // `model_query_handler` / `evaluate_getters_handler`, but with a longer
     // budget appropriate for the interpretation pass (see
     // `RUN_INTERPRETATION_TIMEOUT_SECS`).
-    // Same per-slice link as the watcher. A later half that fails has
-    // already committed earlier halves, and this handler only links after
-    // `Ok`. The trailing link below stays, and skips an edge already written.
-    let slice_link = body.mint_scope.as_ref().map(|mint_scope| {
-        crate::perspectives::interpretation::SliceScopeLink {
-            mint_scope,
-            pre_existing: &pre_existing_uris,
-            processor_id: "runInterpretation",
-        }
-    });
     let bases = match crate::rt::time::timeout(
         Duration::from_secs(RUN_INTERPRETATION_TIMEOUT_SECS),
-        crate::perspectives::interpretation::run_interpretation_observed_linked(
+        crate::perspectives::interpretation::run_interpretation_observed(
             &mut perspective,
             &shapes,
             &transcript,
@@ -1353,7 +1189,8 @@ async fn run_interpretation_handler(
             // pre-scope default that #883 originally added the plumbing for.
             body.existing_scope.as_ref(),
             emit_ctx.as_ref(),
-            slice_link.as_ref(),
+            // Written in the commit of the records they point at.
+            &body.mint_scopes,
         ),
     )
     .await
@@ -1394,29 +1231,6 @@ async fn run_interpretation_handler(
         }
     };
 
-    // Mint-scope child links: same rule as AutoProcessor — only freshly
-    // created bases get an extra `mintScope.id --predicate--> new_base` edge
-    // so upserts of pre-existing instances don't get re-parented into the
-    // caller's scope. Written after the slice commits (the watcher takes
-    // the same approach). A failed link write leaves that base unlinked:
-    // the source is consumed and the next pass's snapshot treats the base
-    // as pre-existing, so nothing retries the link.
-    if let Some(mint_scope) = body.mint_scope.as_ref() {
-        let created = crate::perspectives::auto_processor::watcher::partition_created(
-            &bases,
-            &pre_existing_uris,
-        );
-        crate::perspectives::auto_processor::watcher::write_mint_scope_links(
-            &mut perspective,
-            mint_scope,
-            &created,
-            &agent_context,
-            "runInterpretation",
-        )
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-    }
-
     if !bases.is_empty() {
         if let Err(e) = reserve_credits(ctx.user_did(), bases.len() as f64 * DEFAULT_LINK_WRITE) {
             log::warn!(
@@ -1426,9 +1240,7 @@ async fn run_interpretation_handler(
         }
     }
 
-    // Emitted after the mint-scope links are written, not before: `Processed` carries the bases,
-    // and a consumer that reads it as "these records exist and are attached" would be reading it
-    // half a write early if it fired the moment interpretation returned.
+    // `Processed` carries the bases; the mint-scope links are in the commit that wrote them.
     if let Some((id, did)) = observe {
         emit_one_shot_bases(&uuid, id, did, &bases).await;
         emit_one_shot_phase(
@@ -1482,8 +1294,7 @@ async fn run_interpretation_with_harness_handler(
     let class_names = match &body.classes {
         Some(sel) if !sel.is_empty() => sel.clone(),
         _ => perspective
-            .get_subject_classes_from_shacl()
-            .await
+            .class_names()
             .map_err(|e| WsRpcError::internal(e.to_string()))?,
     };
     let mut shapes = Vec::with_capacity(class_names.len());
@@ -1592,6 +1403,8 @@ async fn run_interpretation_with_harness_handler(
             // `flows` request field can narrow this later (per-run flow
             // targeting, Nico 2026-09-04 — processor configs already have it).
             None,
+            // The harness request carries no mint scopes.
+            &[],
         ),
     )
     .await
@@ -1772,6 +1585,9 @@ async fn add_auto_processor_handler(
     if body.max_wait_ms.is_some_and(|w| w < 0) {
         return Err(WsRpcError::bad_request("`maxWaitMs` must be >= 0 when set"));
     }
+    // A scope that is not `Raw` would fail the pass every time it runs: refuse it before the write.
+    crate::perspectives::interpretation::mint_scope_parents(&body.mint_scopes)
+        .map_err(|e| WsRpcError::bad_request(format!("addAutoProcessor: {e:#}")))?;
 
     let mut perspective = guarded_perspective(&params).await?;
     let agent_context = ctx.acts_as();
@@ -1791,7 +1607,7 @@ async fn add_auto_processor_handler(
         dedup_strategy_json: body.dedup_strategy_json,
         source_window_ms: body.source_window_ms,
         existing_scope: body.existing_scope,
-        mint_scope: body.mint_scope,
+        mint_scopes: body.mint_scopes,
         max_tool_calls: body.max_tool_calls,
         emit_debug_events: emit_debug_events_write.unwrap_or(false),
     };
@@ -1887,21 +1703,56 @@ async fn reject_interpretation_handler(
 }
 
 /// `perspective.interpretationOverlays` — pending overlay suggestions in the
-/// perspective (read-only), for a UI to surface human accept/reject.
+/// perspective (read-only), for a UI to surface human accept/reject. With a
+/// `scope` (`{ id, predicate }`), only the overlays on the records the links
+/// `<id> <predicate> ?` point to; without, every overlay. A scope of another
+/// shape, or with a predicate that is not an IRI, is a 400.
 async fn interpretation_overlays_handler(
     params: Value,
     _ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
     use crate::perspectives::interpretation::overlay::list_overlays;
+    use crate::perspectives::model_query::types::Scope;
 
+    let body: InterpretationOverlaysParams = serde_json::from_value(params.clone())
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    match &body.scope {
+        None => {}
+        Some(Scope::Raw { predicate, .. })
+            if crate::perspectives::model_query::utils::emittable_iri(predicate) => {}
+        Some(Scope::Raw { predicate, .. }) => {
+            return Err(WsRpcError::bad_request(format!(
+                "Invalid scope: predicate `{predicate}` is not a valid IRI"
+            )))
+        }
+        Some(_) => {
+            return Err(WsRpcError::bad_request(
+                "Invalid scope: interpretationOverlays takes a raw scope { id, predicate }",
+            ))
+        }
+    }
     let perspective = guarded_perspective(&params).await?;
-    let overlays = list_overlays(&perspective)
+    let overlays = list_overlays(&perspective, body.scope.as_ref())
         .await
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
     Ok(serde_json::to_value(overlays)?)
 }
 
 // ── Flow consensus accept / reject ──
+
+/// The RPC error of a flow call. A refusal is 409 with the
+/// [`FlowRefusal`](crate::perspectives::flow_instance::refusal::FlowRefusal) as `data`,
+/// like the 422 of `instance_error`. A failure is 500.
+fn flow_error(error: FlowError) -> WsRpcError {
+    match error {
+        FlowError::Refused(refusal) => WsRpcError {
+            code: 409,
+            message: refusal.to_string(),
+            data: Some(serde_json::to_value(&refusal).unwrap_or(Value::Null)),
+        },
+        FlowError::Failed(error) => WsRpcError::internal(error.to_string()),
+    }
+}
 
 async fn accept_flow_proposal_handler(
     params: Value,
@@ -1916,7 +1767,7 @@ async fn accept_flow_proposal_handler(
         &agent_context,
     )
     .await
-    .map_err(|e| WsRpcError::internal(e.to_string()))?;
+    .map_err(flow_error)?;
     Ok(serde_json::to_value(fired)?)
 }
 
@@ -1933,7 +1784,7 @@ async fn reject_flow_proposal_handler(
         &agent_context,
     )
     .await
-    .map_err(|e| WsRpcError::internal(e.to_string()))?;
+    .map_err(flow_error)?;
     // How many of OUR links went, not a bare `true`: withdrawing one vote and
     // retracting a proposal we opened are different events on the same call.
     Ok(serde_json::to_value(PerspectiveRejectFlowProposalResult {
@@ -1979,7 +1830,7 @@ async fn propose_flow_transition_handler(
         &agent_context,
     )
     .await
-    .map_err(|e| WsRpcError::internal(e.to_string()))?;
+    .map_err(flow_error)?;
     Ok(serde_json::to_value(outcome)?)
 }
 
@@ -2112,340 +1963,6 @@ async fn mint_flow_receipt_handler(
     }))
 }
 
-// ── SHACL resolution endpoints ──
-//
-// These handlers move SHACL shape resolution from the TypeScript SDK (which paid
-// N×M queryLinks round trips per shape) into the executor, where link reads hit
-// the local SQLite store directly.  A perspective with 26 shapes that previously
-// generated ~261 WS-RPC round trips now resolves in a single call to
-// `perspective.getAllShacl`.
-
-/// Hard cap on the number of shapes `perspective.getAllShacl` will serialise
-/// in a single response. The endpoint returns the entire shape corpus in one
-/// WS message with no pagination — fine for the 26-shape WE dataset that
-/// motivates this PR, but a perspective with a few hundred shapes at ~10
-/// properties each is a multi-MB response inside one WS frame that either
-/// fails at the transport limit or (worse) silently truncates on some
-/// clients. Fail loudly at this ceiling until a paginated variant lands.
-/// See PR #935 review comment r3897752009.
-pub(crate) const MAX_SHACL_SHAPES_PER_RESPONSE: usize = 500;
-
-/// Helper: build a LinkQuery with only `source` and optionally `predicate` set.
-pub(crate) fn shacl_link_query(source: &str, predicate: Option<&str>) -> LinkQuery {
-    LinkQuery {
-        source: Some(source.to_string()),
-        predicate: predicate.map(|p| p.to_string()),
-        ..Default::default()
-    }
-}
-
-/// Simplified link triple returned by SHACL resolution endpoints.
-/// Matches the `{source, predicate, target}` shape that
-/// `SHACLShape.fromLinks()` in the TypeScript SDK expects.
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, TS)]
-#[ts(export)]
-pub struct ShaclLinkTriple {
-    pub source: String,
-    pub predicate: String,
-    pub target: String,
-}
-
-/// Extract a SHACL shape name from a `has_shacl` link target.
-///
-/// The `has_shacl` target is a `literal:string:` URL. The TypeScript SDK
-/// writes it as `literal:string:shacl://<Name>` verbatim (via
-/// `Literal.fromUrl(...).toUrl()`), but the SPARQL store canonicalises
-/// every `literal:string:` target through the typed-literal round-trip
-/// — the payload lands as a URL-decoded `xsd:string` and is re-encoded
-/// on read (`storage_term_to_target_string`). That flips the wire form
-/// to `literal:string:shacl%3A%2F%2F<Name>`, so a plain
-/// `strip_prefix("literal:string:shacl://")` misses every entry.
-///
-/// Accept both shapes so this helper survives store canonicalisation and
-/// any future SDK write path that uses the un-encoded form directly.
-pub(crate) fn shape_name_from_has_shacl_target(target: &str) -> Option<String> {
-    let body = target.strip_prefix("literal:string:")?;
-    // Fast path: raw form, no encoding.
-    if let Some(name) = body.strip_prefix("shacl://") {
-        return Some(name.to_string());
-    }
-    // Canonicalised form: percent-decode then re-check the scheme prefix.
-    let decoded = percent_encoding::percent_decode_str(body)
-        .decode_utf8()
-        .ok()?;
-    decoded
-        .strip_prefix("shacl://")
-        .map(|name| name.to_string())
-}
-
-/// Enumerate every SHACL shape name registered on `ad4m://self` via
-/// `ad4m://has_shacl` links. Extracted so both the WS handler and the
-/// in-crate integration tests exercise the exact same walk.
-pub(crate) async fn resolve_shacl_names(
-    perspective: &PerspectiveInstance,
-) -> Result<Vec<String>, WsRpcError> {
-    let query = shacl_link_query("ad4m://self", Some("ad4m://has_shacl"));
-    let links = perspective
-        .get_links(&query)
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    let mut seen = std::collections::HashSet::new();
-    let names: Vec<String> = links
-        .iter()
-        .filter_map(|link| shape_name_from_has_shacl_target(&link.data.target))
-        .filter(|name| seen.insert(name.clone()))
-        .collect();
-    Ok(names)
-}
-
-/// Resolve a shape name to its `sh://targetClass` URI (or `None` when the
-/// name is unknown, or the shape has no target class). Returned as
-/// `Option` so callers can pin the wire representation (JSON `null` vs
-/// absent) at their own boundary.
-pub(crate) async fn resolve_shacl_target_class(
-    perspective: &PerspectiveInstance,
-    name: &str,
-) -> Result<Option<String>, WsRpcError> {
-    let literal_url = format!("literal:string:shacl://{}", name);
-    let uri_links = perspective
-        .get_links(&shacl_link_query(
-            &literal_url,
-            Some("ad4m://shacl_shape_uri"),
-        ))
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    let shape_uri = match uri_links.first() {
-        Some(link) => link.data.target.clone(),
-        None => return Ok(None),
-    };
-
-    let shape_links = perspective
-        .get_links(&shacl_link_query(&shape_uri, None))
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    let target_class = shape_links
-        .iter()
-        .find(|l| l.data.predicate.as_deref() == Some("sh://targetClass"))
-        .map(|l| l.data.target.clone());
-
-    Ok(target_class)
-}
-
-/// List the names of every SHACL shape stored in a perspective.
-/// Equivalent to the SDK's `PerspectiveProxy.getShaclNames()` but resolved
-/// in-process — one handler call replaces one `queryLinks` round trip, plus
-/// deduplication happens server-side.
-async fn get_shacl_names(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let perspective = guarded_perspective(&params).await?;
-    let names = resolve_shacl_names(&perspective).await?;
-    Ok(serde_json::to_value(names)?)
-}
-
-/// Resolve a shape's `sh:targetClass` by name without fetching its properties.
-/// Equivalent to the SDK's `PerspectiveProxy.getShaclTargetClass(name)` — two
-/// in-process link reads instead of two WS-RPC round trips.
-async fn get_shacl_target_class(
-    params: Value,
-    _ctx: Arc<RequestContext>,
-) -> Result<Value, WsRpcError> {
-    let name = params.require_str("name")?;
-    let perspective = guarded_perspective(&params).await?;
-    let target_class = resolve_shacl_target_class(&perspective, &name).await?;
-    // `null` when the shape (or its `sh://targetClass`) is absent — pins
-    // the wire contract the TS client already relies on
-    // (`PerspectiveProxy.getShaclTargetClass` maps this null to
-    // `undefined` at the proxy boundary).
-    Ok(serde_json::to_value(target_class)?)
-}
-
-/// Collect all link triples that define a shape and its property sub-shapes.
-/// Used by both `get_shacl` and `get_all_shacl` to avoid duplicating the
-/// multi-step resolution logic.
-pub(crate) async fn resolve_shacl_links(
-    perspective: &PerspectiveInstance,
-    name: &str,
-) -> Result<Option<(String, Vec<ShaclLinkTriple>)>, WsRpcError> {
-    // Step 1: name → shapeUri
-    let literal_url = format!("literal:string:shacl://{}", name);
-    let uri_links = perspective
-        .get_links(&shacl_link_query(
-            &literal_url,
-            Some("ad4m://shacl_shape_uri"),
-        ))
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    let shape_uri = match uri_links.first() {
-        Some(link) => link.data.target.clone(),
-        None => {
-            // Diagnostic for the race Nico flagged in review r3897752007:
-            // the caller enumerated this name from `has_shacl` but the
-            // `shacl_shape_uri` edge is gone by the time we resolve it
-            // (concurrent unlink between the two reads). Debug-level:
-            // expected-in-race behaviour, not a bug — the caller's
-            // returned list simply omits the vanished shape.
-            log::debug!(
-                "🔎 🔗 shacl: name={name} resolved to no shape uri, skipping (concurrent unlink?)"
-            );
-            return Ok(None);
-        }
-    };
-
-    // Step 2: get all links from the shape node (targetClass, properties, etc.)
-    let shape_links = perspective
-        .get_links(&shacl_link_query(&shape_uri, None))
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    // Step 3: find property shape URIs
-    let prop_uris: Vec<String> = shape_links
-        .iter()
-        .filter(|l| l.data.predicate.as_deref() == Some("sh://property"))
-        .map(|l| l.data.target.clone())
-        .collect();
-
-    // Step 4: fetch links from each property sub-shape. These reads are
-    // independent, so we drive them concurrently with `try_join_all` (the
-    // old TypeScript client used `Promise.all` for the same reason; the
-    // first cut of this handler regressed to sequential `.await`s and
-    // paid one round trip per property in serial). See PR #935 review
-    // (r3897752002).
-    //
-    // The queries are materialised into an owned Vec first so each future
-    // borrows a value that outlives the join; borrowing a temporary
-    // built inside `.map(|_| ...)` would fail E0515.
-    let prop_queries: Vec<LinkQuery> = prop_uris
-        .iter()
-        .map(|prop_uri| shacl_link_query(prop_uri, None))
-        .collect();
-    let all_prop_links: Vec<DecoratedLinkExpression> =
-        futures::future::try_join_all(prop_queries.iter().map(|q| perspective.get_links(q)))
-            .await
-            .map_err(|e| WsRpcError::internal(e.to_string()))?
-            .into_iter()
-            .flatten()
-            .collect();
-
-    // Step 5: merge shape links + property links, deduplicate
-    let mut seen = std::collections::HashSet::new();
-    let mut triples = Vec::new();
-    for link in shape_links.iter().chain(all_prop_links.iter()) {
-        let source = link.data.source.clone();
-        let predicate = link.data.predicate.clone().unwrap_or_default();
-        let target = link.data.target.clone();
-        let key = format!("{} {} {}", source, predicate, target);
-        if seen.insert(key) {
-            triples.push(ShaclLinkTriple {
-                source,
-                predicate,
-                target,
-            });
-        }
-    }
-
-    Ok(Some((shape_uri, triples)))
-}
-
-/// Retrieve a single SHACL shape by name.  Returns the shape URI and all link
-/// triples needed to reconstruct the shape via `SHACLShape.fromLinks()`.
-/// Equivalent to the SDK's `PerspectiveProxy.getShacl(name)` — one handler
-/// call replaces 3+N `queryLinks` round trips.
-async fn get_shacl(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let name = params.require_str("name")?;
-    let perspective = guarded_perspective(&params).await?;
-
-    match resolve_shacl_links(&perspective, &name).await? {
-        Some((shape_uri, links)) => {
-            Ok(serde_json::to_value(PerspectiveShacl { shape_uri, links })?)
-        }
-        None => Ok(Value::Null),
-    }
-}
-
-/// Retrieve all SHACL shapes in one call.  Returns an array of
-/// `{name, shapeUri, links}` objects — the client reconstructs each shape
-/// with `SHACLShape.fromLinks(entry.links, entry.shapeUri)`.  Equivalent to
-/// the SDK's `PerspectiveProxy.getAllShacl()` — one handler call replaces
-/// 1 + N×(3+M) `queryLinks` round trips (N shapes, M properties each).
-///
-/// Optional `names: string[]` restricts the reply to those shapes, in the
-/// perspective's order; unknown names are left out.
-async fn get_all_shacl(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let wanted = params.opt_str_set("names")?;
-
-    let perspective = guarded_perspective(&params).await?;
-
-    // Step 1: get all shape names
-    let query = shacl_link_query("ad4m://self", Some("ad4m://has_shacl"));
-    let name_links = perspective
-        .get_links(&query)
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    let mut seen_names = std::collections::HashSet::new();
-    let names: Vec<String> = name_links
-        .iter()
-        .filter_map(|link| shape_name_from_has_shacl_target(&link.data.target))
-        .filter(|name| seen_names.insert(name.clone()))
-        .filter(|name| wanted.as_ref().is_none_or(|w| w.contains(name)))
-        .collect();
-
-    // Step 2: resolve each shape's full link set. Concurrent per-shape
-    // walk — each `resolve_shacl_links` call is independent, so we let
-    // them race and preserve original name order after joining. Recovers
-    // the concurrency the old TS client had via `Promise.all` (review
-    // r3897752002).
-    // Cheap fail-loud gate before the fan-out: if the name enumeration
-    // already exceeds the response cap there's no point resolving every
-    // shape only to reject the serialisation. Post-walk check below
-    // catches the race where extra names arrive between enumeration and
-    // response (e.g. via subscription).
-    if names.len() > MAX_SHACL_SHAPES_PER_RESPONSE {
-        return Err(WsRpcError::bad_request(format!(
-            "getAllShacl exceeds MAX_SHACL_SHAPES_PER_RESPONSE ({} > {}), use paginated variant (TODO: not yet implemented)",
-            names.len(),
-            MAX_SHACL_SHAPES_PER_RESPONSE,
-        )));
-    }
-
-    let resolved = futures::future::try_join_all(
-        names
-            .iter()
-            .map(|name| resolve_shacl_links(&perspective, name)),
-    )
-    .await?;
-
-    let mut results: Vec<PerspectiveNamedShacl> = Vec::with_capacity(names.len());
-    for (name, maybe) in names.iter().zip(resolved.into_iter()) {
-        match maybe {
-            Some((shape_uri, links)) => results.push(PerspectiveNamedShacl {
-                name: name.clone(),
-                shape_uri,
-                links,
-            }),
-            None => {
-                // `resolve_shacl_links` already logged the specific
-                // per-name drop at debug level; nothing to add here —
-                // this arm is just the filter that keeps the bulk
-                // response array clean.
-            }
-        }
-    }
-
-    if results.len() > MAX_SHACL_SHAPES_PER_RESPONSE {
-        return Err(WsRpcError::bad_request(format!(
-            "getAllShacl exceeds MAX_SHACL_SHAPES_PER_RESPONSE ({} > {}), use paginated variant (TODO: not yet implemented)",
-            results.len(),
-            MAX_SHACL_SHAPES_PER_RESPONSE,
-        )));
-    }
-
-    Ok(serde_json::to_value(results)?)
-}
-
 // ── Registration ──
 
 pub fn register_ws_handlers(map: &mut HandlerMap) {
@@ -2540,22 +2057,14 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<PerspectiveSparqlParams, String>("perspective.querySparql", query_sparql)
         .read()
         .guard(query());
-    map.method::<PerspectiveAddSdnaParams, PerspectiveAddSdnaResult>(
-        "perspective.addSdna",
-        add_sdna,
+    map.method::<PerspectiveRegisterShapesParams, RegisterResult>(
+        "perspective.registerShapes",
+        register_shapes,
     )
     .guard(update());
-    map.method::<PerspectiveExecuteCommandsParams, ()>(
-        "perspective.executeCommands",
-        execute_commands,
-    )
-    .guard(update());
-    map.method::<PerspectiveCreateSubjectParams, bool>("perspective.createSubject", create_subject)
-        .guard(update());
-    map.method::<PerspectiveUpdateSubjectParams, bool>("perspective.updateSubject", update_subject)
-        .guard(update());
-    map.method::<PerspectiveRemoveSubjectParams, bool>("perspective.removeSubject", remove_subject)
-        .guard(update());
+    map.method::<PerspectiveShapesParams, Vec<ShapeSummary>>("perspective.shapes", shapes)
+        .read()
+        .guard(query());
     map.method::<PerspectiveGetSubjectDataParams, String>(
         "perspective.getSubjectData",
         get_subject_data,
@@ -2571,9 +2080,9 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     .guard(update());
     map.method::<PerspectiveDiscardBatchParams, bool>("perspective.discardBatch", discard_batch)
         .guard(update());
-    map.method::<PerspectiveSubscribeQueryParams, PerspectiveSubscribed>(
-        "perspective.subscribeQuery",
-        subscribe_query,
+    map.method::<PerspectiveSubscribeParams, PerspectiveSubscribed>(
+        "perspective.subscribe",
+        subscribe,
     )
     .opens()
     .guard(query());
@@ -2583,14 +2092,6 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     )
     .guard(query());
     map.method::<PerspectiveSubscriptionParams, bool>("perspective.disposeQuery", dispose_query)
-        .guard(query());
-    // Always answers 501; the result type mirrors `perspective.subscribeQuery`.
-    map.method::<PerspectiveQueryParams, PerspectiveSubscribed>(
-        "perspective.subscribeSparql",
-        subscribe_sparql_query,
-    )
-    .guard(query());
-    map.method::<PerspectiveSubscriptionParams, bool>("perspective.disposeSparql", dispose_query)
         .guard(query());
     map.method::<PerspectiveModelQueryParams, String>(
         "perspective.modelQuery",
@@ -2603,12 +2104,6 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         subject_classes_of_handler,
     )
     .read()
-    .guard(query());
-    map.method::<PerspectiveModelSubscribeParams, PerspectiveSubscribed>(
-        "perspective.modelSubscribe",
-        model_subscribe_handler,
-    )
-    .opens()
     .guard(query());
     map.method::<PerspectiveEvaluateGettersParams, String>(
         "perspective.evaluateGetters",
@@ -2648,7 +2143,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         reject_interpretation_handler,
     )
     .guard(update());
-    map.method::<PerspectiveUuidParams, Vec<OverlayView>>(
+    map.method::<InterpretationOverlaysParams, Vec<OverlayView>>(
         "perspective.interpretationOverlays",
         interpretation_overlays_handler,
     )
@@ -2698,27 +2193,6 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     )
     .read()
     .guard(query());
-    map.method::<PerspectiveUuidParams, Vec<String>>("perspective.getShaclNames", get_shacl_names)
-        .read()
-        .guard(query());
-    map.method::<PerspectiveShaclNameParams, Option<String>>(
-        "perspective.getShaclTargetClass",
-        get_shacl_target_class,
-    )
-    .read()
-    .guard(query());
-    map.method::<PerspectiveShaclNameParams, Option<PerspectiveShacl>>(
-        "perspective.getShacl",
-        get_shacl,
-    )
-    .read()
-    .guard(query());
-    map.method::<PerspectiveGetAllShaclParams, Vec<PerspectiveNamedShacl>>(
-        "perspective.getAllShacl",
-        get_all_shacl,
-    )
-    .read()
-    .guard(query());
 }
 
 // ── Contracts ──
@@ -2756,6 +2230,10 @@ pub struct PerspectiveQueryLinksParams {
     pub until_date: Option<String>,
     #[ts(optional, type = "number")]
     pub limit: Option<i64>,
+    /// The read leaves out links whose verdict is `invalid`; `true` returns them too,
+    /// each with its verdict.
+    #[ts(optional)]
+    pub include_unverified: Option<bool>,
 }
 
 #[derive(Deserialize, TS)]
@@ -2830,15 +2308,32 @@ pub struct PerspectiveQueryParams {
     pub query: String,
 }
 
-/// `perspective.subscribeQuery`: the subscription id is the client's, so it can end the
-/// subscription without the reply (after a timeout or an abort).
+/// `perspective.subscribe`: a live query on a perspective, a model query or a SPARQL query
+/// (exactly one of `model` and `sparql`). The subscription id is the client's, so it can end
+/// the subscription without the reply (after a timeout or an abort).
 #[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
-pub struct PerspectiveSubscribeQueryParams {
+pub struct PerspectiveSubscribeParams {
     pub uuid: String,
-    pub query: String,
-    #[serde(rename = "subscriptionId")]
     pub subscription_id: String,
+    #[ts(optional)]
+    pub model: Option<ModelLiveParams>,
+    #[ts(optional)]
+    pub sparql: Option<String>,
+}
+
+/// The model query of a `perspective.subscribe`: [`PerspectiveModelQueryParams`] without the
+/// perspective. Exactly one of `className` and `classNames`.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ModelLiveParams {
+    #[ts(optional)]
+    pub class_name: Option<String>,
+    #[ts(optional)]
+    pub class_names: Option<Vec<String>>,
+    pub query_json: String,
 }
 
 #[derive(Deserialize, TS)]
@@ -2851,61 +2346,12 @@ pub struct PerspectiveSparqlParams {
     pub engine: Option<String>,
 }
 
-/// One SDNA entry (`entries` absent) or a batch of them.
-#[derive(Deserialize, TS)]
-#[serde(untagged)]
-#[ts(export)]
-pub enum PerspectiveAddSdnaParams {
-    Batch {
-        uuid: String,
-        entries: Vec<AddSdnaRequest>,
-    },
-    Single {
-        uuid: String,
-        #[serde(flatten)]
-        entry: AddSdnaRequest,
-    },
-}
-
-/// One flag per entry for a batch; one flag for a single entry.
-#[derive(Deserialize, TS)]
-#[serde(untagged)]
-#[ts(export)]
-pub enum PerspectiveAddSdnaResult {
-    Batch(Vec<bool>),
-    Single(bool),
-}
-
+/// The shapes to register, each as the class of its target class.
 #[derive(Deserialize, TS)]
 #[ts(export)]
-pub struct PerspectiveExecuteCommandsParams {
+pub struct PerspectiveRegisterShapesParams {
     pub uuid: String,
-    #[serde(flatten)]
-    pub body: ExecuteCommandsRequest,
-}
-
-#[derive(Deserialize, TS)]
-#[ts(export)]
-pub struct PerspectiveCreateSubjectParams {
-    pub uuid: String,
-    #[serde(flatten)]
-    pub body: CreateSubjectRequest,
-}
-
-#[derive(Deserialize, TS)]
-#[ts(export)]
-pub struct PerspectiveUpdateSubjectParams {
-    pub uuid: String,
-    #[serde(flatten)]
-    pub body: UpdateSubjectRequest,
-}
-
-#[derive(Deserialize, TS)]
-#[ts(export)]
-pub struct PerspectiveRemoveSubjectParams {
-    pub uuid: String,
-    #[serde(flatten)]
-    pub body: RemoveSubjectRequest,
+    pub shapes: Vec<SHACLShape>,
 }
 
 #[derive(Deserialize, TS)]
@@ -2932,17 +2378,19 @@ pub struct PerspectiveDiscardBatchParams {
     pub body: DiscardBatchRequest,
 }
 
-/// `names` restricts the reply to those shapes; unknown names are left out.
+/// `names` restricts the reply to those classes, each named by its name
+/// (every class of that name) or its target class IRI; unknown ones are left
+/// out.
 #[derive(Deserialize, TS)]
 #[ts(export)]
-pub struct PerspectiveGetAllShaclParams {
+pub struct PerspectiveShapesParams {
     pub uuid: String,
     #[serde(default)]
     #[ts(optional)]
     pub names: Option<Vec<String>>,
 }
 
-/// Reply to `perspective.subscribeQuery` / `perspective.modelSubscribe`:
+/// Reply to `perspective.subscribe`:
 /// the first result, as JSON, at its revision (0 unless a change was
 /// published while it was computed).
 #[derive(Serialize, Deserialize, TS)]
@@ -2992,22 +2440,7 @@ pub struct PerspectiveModelQueryParams {
     pub query_json: String,
 }
 
-/// `perspective.modelSubscribe`: [`PerspectiveModelQueryParams`] and the client's
-/// subscription id (see [`PerspectiveSubscribeQueryParams`]).
-#[derive(Deserialize, TS)]
-#[ts(export)]
-pub struct PerspectiveModelSubscribeParams {
-    pub uuid: String,
-    #[ts(optional)]
-    pub class_name: Option<String>,
-    #[ts(optional)]
-    pub class_names: Option<Vec<String>>,
-    pub query_json: String,
-    #[serde(rename = "subscriptionId")]
-    pub subscription_id: String,
-}
-
-/// The classes a `modelQuery` / `modelSubscribe` call names: `class_name` or
+/// The classes a `modelQuery` call names: `class_name` or
 /// `class_names`, never both and never neither.
 fn query_classes(params: &Value) -> Result<QueryClasses, WsRpcError> {
     let one = params.opt_str("class_name");
@@ -3019,6 +2452,11 @@ fn query_classes(params: &Value) -> Result<QueryClasses, WsRpcError> {
             ))
         })?),
     };
+    classes_of(one, many)
+}
+
+/// `class_name` or `class_names`, never both and never neither.
+fn classes_of(one: Option<String>, many: Option<Vec<String>>) -> Result<QueryClasses, WsRpcError> {
     match (one, many) {
         (Some(name), None) => Ok(QueryClasses::One(name)),
         (None, Some(names)) if !names.is_empty() => Ok(QueryClasses::union(names)),
@@ -3092,8 +2530,8 @@ pub struct PerspectiveAddAutoProcessorParams {
     #[ts(optional, type = "any")]
     pub existing_scope: Option<crate::perspectives::model_query::types::Scope>,
     #[serde(default)]
-    #[ts(optional, type = "any")]
-    pub mint_scope: Option<crate::perspectives::model_query::types::Scope>,
+    #[ts(optional, type = "any[]")]
+    pub mint_scopes: Vec<crate::perspectives::model_query::types::Scope>,
     #[serde(default)]
     #[ts(optional)]
     pub max_tool_calls: Option<u32>,
@@ -3108,6 +2546,18 @@ pub struct PerspectiveAddAutoProcessorParams {
 pub struct PerspectiveRemoveAutoProcessorParams {
     pub uuid: String,
     pub processor_id: String,
+}
+
+/// `scope` limits the list to the overlays on the targets of `<scope.id>
+/// <scope.predicate> ?`; omit it for every overlay of the perspective. Only the
+/// raw `{ id, predicate }` form is accepted.
+#[derive(Deserialize, TS)]
+#[ts(export)]
+pub struct InterpretationOverlaysParams {
+    pub uuid: String,
+    #[serde(default)]
+    #[ts(optional, type = "{ id: string; predicate: string }")]
+    pub scope: Option<crate::perspectives::model_query::types::Scope>,
 }
 
 /// `property` scopes the resolution to one predicate; omit it for the whole base.
@@ -3228,30 +2678,6 @@ pub struct PerspectiveMintFlowReceiptResult {
     /// The serialized `FlowReceipt`. The receipt tree carries no TS types,
     /// so the wire keeps it opaque; pass it back to `verifyFlowReceipt`.
     pub receipt: Value,
-}
-
-#[derive(Deserialize, TS)]
-#[ts(export)]
-pub struct PerspectiveShaclNameParams {
-    pub uuid: String,
-    pub name: String,
-}
-
-#[derive(Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct PerspectiveShacl {
-    pub shape_uri: String,
-    pub links: Vec<ShaclLinkTriple>,
-}
-
-#[derive(Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct PerspectiveNamedShacl {
-    pub name: String,
-    pub shape_uri: String,
-    pub links: Vec<ShaclLinkTriple>,
 }
 
 #[cfg(test)]

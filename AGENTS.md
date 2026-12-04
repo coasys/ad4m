@@ -1,475 +1,148 @@
 # AD4M monorepo — agent guide
 
-Canonical instructions for this directory. `CLAUDE.md` next to this file is a
-Claude Code entrypoint that contains only `@AGENTS.md` so Claude inlines this
-file. Edit this file; do not put unique rules in `CLAUDE.md`.
+Canonical instructions for this directory. Claude Code (v2.1.281 or later),
+Codex, Devin and Cursor read `AGENTS.md` files directly.
+
+Area detail lives in the `AGENTS.md` of the folder it describes. Read that file
+before you work there.
 
 ## Package map
 
-| Path | What | Language |
-|---|---|---|
-| `rust-executor/` | The AD4M runtime: WS RPC server, perspectives/graph store, languages runtime (Deno), Holochain conductor, AI service, MCP server. **Start at `rust-executor/AGENTS.md`.** | Rust |
-| `cli/` | `ad4m` CLI binary; wraps `rust-executor` (`ad4m-executor` subcommand) and `rust-client` | Rust |
-| `rust-client/` | Rust client for the executor's WS RPC | Rust |
-| `ad4m-literal/` | `Literal`: the `literal:` URL codec (string, number, JSON). Pure Rust, builds for wasm32. The executor imports it directly; `ad4m-client` re-exports it as `ad4m_client::literal` | Rust |
-| `web-executor/` | The web executor: `ad4m-executor` for wasm32 behind `boot`, `dispatch`, `on_event` (wasm-bindgen). Build `scripts/web-executor/build.sh`, smoke `node tests/web-executor/smoke.mjs`. Empty on native | Rust |
-| `web-executor-link-test/` | A cdylib that proves the web executor (the executor for wasm32) links; `scripts/web-executor/check.sh` builds it. Empty on native | Rust |
-| `ad4m-hash-chain/` | Generic linear hash chain of signed JSON entries (entry hash, `eddsa-jcs-2022` proofs, fold/import, fork detection, `ChainStore` with memory/SQLite adapters; native + WASM). Under the key log. See `ad4m-hash-chain/AGENTS.md` | Rust |
-| `ad4m-identity-core/` | The `did:scid:coasys:1` identity core: the key log as a chain type on `ad4m-hash-chain` (`Event`, `KelPolicy`, `fold`, `KeyState`), the DID document (`did_document`), signing domains, proof of work, event builders (`build`), the 12 words (`words`), WASM exports (`wasm`). Spec `docs-src/identity/did-scid-coasys-1.md`. See `ad4m-identity-core/AGENTS.md` | Rust |
-| `ad4m-identity-client/` | The master-key side of `did:scid:coasys:1` for apps: `Vault` (`MemoryVault` behind `test-vault`), `MasterSigner`, `ViaExecutor` (the executor's `identity.*` calls over any `ExecutorRpc`; feature `ws` for `ad4m-client`), flows `create`, `link`, `revoke`. Builds for wasm32. See `ad4m-identity-client/AGENTS.md` | Rust |
-| `identity-store/` | The shared store of key logs: `identity-store` binary (axum, SQLite on `ad4m-hash-chain`'s `SqliteChainStore`), signed heads, the key index, signed requests, agent records, offers and claims (an `add` spends a claim: the claim check). Its log and head reads are the public did:scid host profile (any origin, cached). Reached by executors only through the agent language. See `identity-store/AGENTS.md` | Rust |
-| `core/` | TypeScript SDK (`@coasys/ad4m`): `Ad4mClient`, types, model/SHACL decorators, generated RPC contracts (`src/generated/api/RpcMethods.ts`) | TS |
-| `connect/` | Browser/Node connection helper (`@coasys/ad4m-connect`) | TS |
-| `bootstrap-languages/` | The system Languages (agent, perspective-diff-sync, etc.) bundled into the executor | TS/Rust |
-| `ad4m-ldk/` | ALDK = AD4M Language Development Kit (Rust + JS crates for writing Languages) | Rust/TS |
-| `ad4m-hooks/`, `hooks/` | React/Vue hooks for the SDK | TS |
-| `ui/` | Launcher UI (Tauri) | TS/Rust |
-| `dapp/` | Web dapp bundled into the executor (`dapp_server.rs`). Builds against the **published** `@coasys/ad4m` from npm, not `core/`: SDK changes reach it only after a release | TS |
-| `tests/js/` | Integration test suites run against a built `ad4m-executor` binary | TS |
-| `test-runner/` | Language test harness | TS |
-| `docs-src/` | Docs site sources + language interface specs (`language-interface-spec.md`, `host-contract.md`) | MD |
-| `planning/` | Dated design + refactoring specs. Current: `rust-executor-refactoring-spec-2026-09-04.md` | MD |
+| Path | Start at |
+|---|---|
+| `rust-executor/` | `rust-executor/AGENTS.md` (the runtime; the biggest package) |
+| `cli/`, `rust-client/` | `ad4m` CLI binary; Rust client for the executor's WS RPC |
+| `ad4m-literal/` | `Literal`, the `literal:` URL codec; pure Rust, builds for wasm32; `ad4m-client` re-exports it |
+| `web-executor-link-test/` | a cdylib that proves the web executor links; `scripts/web-executor/check.sh` builds it. Empty on native |
+| `web-executor/` | the web executor: `ad4m-executor` for wasm32 behind `boot`, `dispatch`, `on_event`; build `scripts/web-executor/build.sh`, smoke `node tests/web-executor/smoke.mjs`. Empty on native |
+| `ad4m-hash-chain/`, `ad4m-identity-core/`, `ad4m-identity-client/` | their own `AGENTS.md` (`did:scid:coasys:1`: chain, key log, master-key side) |
+| `identity-store/` | `identity-store/AGENTS.md` (shared store of key logs) |
+| `core/` | TS SDK `@coasys/ad4m` (`Ad4mClient`, generated RPC contracts); its client data mirror: `core/src/mirror/AGENTS.md` |
+| `connect/` | `@coasys/ad4m-connect`, browser/Node connection helper |
+| `bootstrap-languages/` | `bootstrap-languages/AGENTS.md` (system Languages) |
+| `link-server/` | `link-server/AGENTS.md` (self-hosted link server) |
+| `ad4m-ldk/` | Language Development Kit (Rust + JS crates) |
+| `ad4m-hooks/`, `hooks/` | React/Vue hooks for the SDK |
+| `ui/` | Launcher UI (Tauri) |
+| `dapp/` | Web dapp bundled into the executor; builds against the **published** `@coasys/ad4m`, so SDK changes reach it only after a release |
+| `tests/js/` | `tests/js/AGENTS.md` (integration suites) |
+| `test-runner/` | Language test harness |
+| `docs-src/` | Docs site and language interface specs (`language-interface-spec.md`, `host-contract.md`) |
+| `mental-models/` | `mental-models/README.md` (the mental models of this code base: a tree of short pages, one concept each, from ADAM down to links into the code) |
+| `planning/` | Dated design specs |
 
-There is no `executor/` package any more: the JS executor was folded into
-`rust-executor/src/js_core` and then mostly rewritten in Rust. Ignore references to
-it in older docs.
+There is no `executor/` package any more: ignore references to it in older docs.
 
 ## Repo-wide rules
 
-- Package manager is `pnpm`, never `npm`. Test commands: `pnpm run test-main`
+- Package manager is `pnpm`, never `npm`. Tests: `pnpm run test-main`
   (integration), `cd rust-executor && pnpm test` (crate unit tests, serial).
 - JS/TS files embedded into the Deno snapshot (`rust-executor/src/js_core/*.js`
   and extension `.js` files) must be pure ASCII: non-ASCII fails const-eval in
   `ascii_str_include!`.
 - Commit messages: Conventional Commits (`feat:`, `fix:`, `refactor:`, `docs:`, `test:`).
-- **Do not edit `CHANGELOG` in a PR.** The changelog is written once, at release
-  time, from the merged PRs. Every PR that edits it conflicts with the next one
-  that does. Resolving that conflict is a push, and a push dismisses the PR's
-  approvals, so it costs a full CI run and a new review for a one-line text clash.
-  Put the release note in the PR description instead, under a `### Changelog`
-  heading: what changes for users, apps or operators, and **Breaking:** first
-  when it is. Internal-only PRs (tests, CI, refactors with no visible change)
-  write "none". If a branch already carries a `CHANGELOG` entry, leave it; do not
-  push only to remove it.
-- Design docs go to `planning/<topic>-<yyyy-mm-dd>.md`; delete stale ones rather
-  than leaving them beside current ones.
-- Per-directory agent docs: canonical file is `AGENTS.md`. Sibling `CLAUDE.md`
-  contains only `@AGENTS.md`.
+- **Do not edit `CHANGELOG` in a PR.** It is written at release time. Every
+  edit conflicts with the next PR's, and resolving it is a push that dismisses
+  approvals. Put the release note in the PR description under a `### Changelog` heading (what
+  changes for users, apps or operators; **Breaking:** first when it is; "none"
+  for internal-only PRs). If a branch already carries an entry, leave it.
+- Design docs go to `planning/<topic>-<yyyy-mm-dd>.md`; delete stale ones.
+- Per-directory agent docs live in `AGENTS.md` only. Do not add a `CLAUDE.md`:
+  Claude Code reads `AGENTS.md` only when no `CLAUDE.md`, `.claude/CLAUDE.md` or
+  `CLAUDE.local.md` sits in the working folder or above it, so one such file
+  stops every `AGENTS.md` below it from loading. To keep a personal
+  `CLAUDE.local.md`, set Claude Code's Project instructions to
+  `claude-md-and-agents-md` (`/config`).
+- **Keep `mental-models/` true in the same PR.** A change to how the system works
+  (a component, a flow, who decides what, where a rule lives, what a term means)
+  updates the page that owns that concept in the same PR. A change that only
+  touches internals no page describes updates nothing. Follow
+  `mental-models/CONVENTIONS.md`, and keep the update small:
+  - Change only the sentences the code makes untrue, with the fewest words, at
+    the level the change lives. A parent page changes only when its own model
+    changes; detail goes into the leaf page and its diagram.
+  - A new concept gets its own page under the right parent, plus one line in the
+    parent's Parts list. A removed concept loses its page and that line.
+  - State the code as it is after the PR: no plans, open questions, defects,
+    PR numbers or history. Relative links to code, no line numbers.
+  - Use the terms in `mental-models/GLOSSARY.md`; add a term there when a page
+    needs a new ADAM term (general technical terms get no entry).
+  - Before pushing, check that every relative link in the changed pages resolves.
 - **RPC contracts are generated.** Every executor method registers
-  `map.method::<Params, Result>(name, handler)` (`.read()` for idempotent reads,
-  `.long()` for calls that run for minutes); dispatch rejects params outside the
-  contract. `core`'s `ApiClient.call` takes its types from
-  `core/src/generated/api/RpcMethods.ts`. After changing a method or a type it
-  reaches, regenerate: `cd core && pnpm run generate:api-types`. A unit test fails
-  when the committed files are stale.
+  `map.method::<Params, Result>(name, handler)` (`.read()`, `.long()`). After
+  changing a method or a type it reaches, run `cd core && pnpm run generate:api-types`;
+  a unit test fails when the committed files are stale. Never hand-merge
+  `core/src/generated/api/*` or the guard table in `rust-executor/src/api/AGENTS.md`
+  (in a conflict too): rerun the generator.
 - **Events are typed and opt-in.** Every pushed event has a name in
   `events_ws::events` and a payload type in `event_specs()` (generates
-  `Events.ts`); SDK code listens with `ApiClient.on(name, handler)`. A socket
-  gets no event until it sends `events.watch` naming it, so a raw-WebSocket test
-  client must send the watch and wait for its reply before it triggers the
-  event (see `tests/js/helpers/sfu/events.ts`).
-- `connect/` tests (vitest + happy-dom) fail under Node 26 (`localStorage.clear`
-  undefined); run them under Node 24.
+  `Events.ts`). A socket gets no event until it sends `events.watch` naming it,
+  so a raw-WebSocket test client must send the watch and wait for its reply
+  before it triggers the event (see `tests/js/helpers/sfu/events.ts`).
+- **Tests wait for a signal, never for time.** No fixed sleep before an
+  assertion or before the action a test triggers. Wait for an event, a callback
+  or the reply of the call that set the state up (a subscribe reply works: the
+  executor registers the subscription before it computes the first result);
+  else poll at 100 ms or less. To prove something did not happen, cause a
+  sentinel event on the same channel, wait for it, then check; this holds only
+  where the channel keeps event order. For code that waits on time, use a test
+  override, `#[tokio::test(start_paused = true)]` or fake timers. Do not pause
+  the tokio clock in a test that talks to a real language runtime thread: that
+  thread has its own clock.
+- **A change ships the test that proves it.** A PR that adds or changes behaviour
+  adds a test that fails without the change, and the test asserts the result,
+  not only that the code ran. Reviewers ask for this more than for any other rule.
+- **A test fails when it cannot run.** A missing precondition (a fixture, a
+  built binary, a service the test needs) is a failure, not a skip. The only
+  skips are machine capabilities that CI provides by setting a flag, as
+  `SFU_BROWSERS_REQUIRED=1` does; with the flag set, the test fails instead.
+- **Reuse before you write.** Use the existing type, helper or function for the
+  same job; do not add a second one beside it. When the existing one does not
+  fit, change it.
+- **New code goes in the module that owns the concept.** Do not add a helper in
+  the caller's file when a module for that concept exists.
+- **Remove what the change leaves behind.** Delete the dead branch, the
+  unused helper and the duplicate path in the same PR.
+- **Docs move with the code.** A PR that changes behaviour, a name or a path
+  updates every doc and code comment that states it, in the same PR.
+- **Code comments do not cite PRs or issues.** A comment says why the code is
+  the way it is; the PR number lives in the commit and in `git blame`. A
+  workaround is the exception: it names the issue that will remove it.
+- **Split a file past about 1,000 lines** into parts along the concepts it
+  holds, in a PR of its own when the split is large.
+- **Commit only the change.** No review-reply notes, scratch files, logs or
+  local planning files. Design docs go to `planning/` (rule above).
+- `connect/` tests (vitest + happy-dom) fail under Node 26; use Node 24.
+- Run `cargo fmt --all` (and push) from the worktree's own top level. In the
+  main checkout it exits 0 and changes nothing in a linked worktree, so CI
+  fails `fmt --check`.
 
-## Holochain DHT and GetStrategy
+## PR rules
 
-**Important**: Holochain currently only implements **full-arc (full-sync) DHT mode** where every node gossips and stores all data. This means:
+- A change the TS client can see needs integration tests under `tests/js` and
+  docs, not only Rust tests.
+- Zero unresolved CodeRabbit threads before the PR goes to a human reviewer.
+- **Run the nightly suites of the area you change before the merge.** The PR
+  pipeline does not run the nightly jobs, so a regression in them shows only
+  the night after the merge. A PR that changes code a nightly job covers runs
+  that job's suite on its head, updates the suite when the change alters what
+  it measures, and puts the result in the PR's test plan: pass or fail, and
+  the job's perf numbers next to the last nightly values. The map from code
+  to job and the commands are in `.circleci/AGENTS.md` ("Nightly suites
+  before a merge").
+- Bot commits and PRs carry no `Co-Authored-By: Claude` trailer and no
+  "Generated with" line.
 
-- `GetStrategy::Local` is the correct choice for DHT lookups because all nodes will eventually have all data once gossip completes
-- `GetStrategy::Network` is NOT needed until Holochain implements actual sharding/partial-arc storage
-- Flaky tests related to cross-agent data visibility are **gossip timing issues**, not strategy issues
-- The fix for such flaky tests is to add retry logic with appropriate timeouts, not to change from Local to Network strategy
+## Where the detail lives
 
-When debugging cross-agent communication issues:
-1. First check if it's a gossip timing issue (data not yet propagated)
-2. Add retry logic in tests rather than changing GetStrategy
-3. Ensure agent info exchange is working (K2 spaces must exist before adding agent infos)
-
-## Holochain K2 Spaces (Kitsune2)
-
-After the Holochain 0.7.0 update with PR #5550:
-- K2 spaces are only created by the `join` function
-- `add_agent_infos` will NOT create spaces - they must exist first
-- If trying to add agent info for a space that doesn't exist, you'll get `K2SpaceNotFound`
-- Retry logic should handle this by waiting for spaces to be created, then skipping if they truly don't exist (agent not in that DNA)
-
-## Running Integration Tests
-
-The integration tests are in `tests/js`. Four suites, one CI job each:
-
-| Script (in `tests/js`) | CI job | Executors |
-|---|---|---|
-| `pnpm run test-main` (= `test-main-local`) | `integration-tests-js` (required check) | single-executor suites + Alice/Bob on `bootstrap-languages/local/*`, `--run-holochain false` |
-| `pnpm run test-model`, then `pnpm run test-flow` | `integration-tests-model` | the `Ad4mModel` and flow suites. Not part of `test-main`, so a CI run does not run them twice. |
-| `pnpm run test-main-server-link` | `integration-tests-multi-node-server-link` | Alice + Bob on local languages, links over the server-link-language and a link-server the suite starts (`tests/js/tests/integration-server-link.test.ts`) |
-| `pnpm run test-main-multi-node-holochain` | `integration-tests-multi-node-holochain` | Alice + Bob with Holochain: agent language + p-diff-sync (`tests/js/tests/integration.test.ts`) |
-
-Where a two-executor test belongs: if it only needs one executor to see
-languages, neighbourhoods or agent profiles the other published, the local
-suite — `startExecutor` points the local language-language, neighbourhood store
-and agent-language of every executor at shared directories under
-`tests/js/tst-tmp` (`tests/js/utils/sharedStores.ts`). If it needs links to sync
-between executors, the server-link suite (and, for p-diff-sync itself, the
-Holochain suite); such suites take a `LinkLangConfig` (`utils/linkLangConfig.ts`)
-so the same file runs on both link languages.
-
-### Nightly (`nightly-llm-e2e` workflow)
-
-A pipeline with `run-nightly-llm: true` runs only this workflow, on `coasys/marvin`.
-Each job has its own serial group. The jobs: `llm-e2e`,
-`integration-tests-sfu`, `integration-tests-sfu-browsers` (see below) and
-`coasys-spaces`.
-
-`llm-e2e` runs the ignored Rust interpretation suites and the JS suites gated
-by `LLM_E2E=1`. It does not start a model server. It prompts staging's
-llama-server at `http://127.0.0.1:12460/v1` (alias `qwen3.8-27b-ud-q4_k_m`,
-kind `LLAMA_SERVER`, context budget 57344 under the server's 65536-token
-slot) and embeds with Ollama's `nomic-embed-text` on `:11434`. A preflight
-checks `/health` and that `/v1/models` lists the alias, and fails the job
-when the unit is down. Requests share that one slot with staging's own AI
-processing.
-
-`coasys-spaces` runs WE's product suite (`pnpm --filter @we/app-web test:spaces`,
-WE `apps/we-web/tests/live/coasys-spaces/`): a Coasys space, a call, its
-transcript (executor Whisper), extraction on staging's llama-server
-(`http://127.0.0.1:12460/v1`, model `qwen3.8-27b-ud-q4_k_m`), and flows.
-That server is already running (`llama-qwen27b.service`, one 98304-token slot)
-and already holds the GPU. The job does not start it and does not load a model.
-`COASYS_SPACES_LLM_NUM_CTX` is empty, so `llm-check` does not make a context
-variant. `/api/create` runs only when the server is Ollama (`/api/version`
-returns a version) and `COASYS_SPACES_LLM_NUM_CTX` is set: a hand run against
-Ollama can still make a variant such as `coasys-spaces-gemma3-12b:ctx16384`
-when the model's own `num_ctx` is smaller. A model whose own `num_ctx` is
-already that large is used as it is. The job also sets
-`COASYS_SPACES_LLM_ENDPOINT_KIND=LLAMA_SERVER`,
-`COASYS_SPACES_LLM_NATIVE_TOOLS=true`,
-`COASYS_SPACES_LLM_REQUEST_TIMEOUT_SECS=900` and
-`COASYS_SPACES_LLM_MAX_NUM_CTX=90112`. The script passes those through;
-WE's real tier (we#468) registers them on the endpoint. The 900s limit
-includes time queued on the one slot. It uses this commit's executor and SDK:
-
-- The executor is the one the `build` job published for the commit
-  (`$EXECUTOR_PUBLISH_DIR/<sha>/manifest.json`, sha256 checked). If there is none,
-  the job builds it.
-- `core` and `connect` are built and packed. WE's ad4m pin (root `pnpm.overrides`)
-  points at the two tarballs.
-- WE comes from the pipeline parameter `we-ref` (branch, tag or full commit;
-  default `dev`). WE installs with its own pnpm (10).
-
-The job halts green when the same ad4m commit, WE commit, tier and model already
-passed on the host (`~/.local/state/ad4m-ci/coasys-spaces/last-success`). Set
-`COASYS_SPACES_FORCE=1` to run anyway. A checkout with changes (a run by hand
-with local edits) runs, but neither skips nor records a pass. It shares the serial group
-`nightly-llm` with `llm-e2e`, so the two do not run at once: both prompt
-staging's llama-server on :12460, and `llm-e2e`'s embeddings stay on Ollama.
-A completion in this job may wait a few minutes on llama-server's one
-slot, behind staging. Screenshots, traces and logs are under the
-job's artifacts, `coasys-spaces/`.
-
-Each step is a subcommand of `scripts/coasys-spaces.sh`. `bash
-scripts/coasys-spaces.sh all` runs the whole job. The real tier needs the model
-server named by `COASYS_SPACES_LLM_*` (the nightly job uses staging's
-llama-server). `COASYS_SPACES_TIER=stub` needs no model. `bash
-scripts/coasys-spaces.test.sh` tests the script.
-
-To run the workflow by hand on a branch, with another WE ref (the definition id
-is in Project Settings → Pipelines):
-
-```bash
-curl -X POST https://circleci.com/api/v2/project/circleci/VRkXSnZDyBKHhkHKBHTmLj/W84Q4MGGTeZwizersNwxB4/pipeline/run \
-  -H "Circle-Token: $CIRCLECI_TOKEN" -H 'content-type: application/json' \
-  -d '{"definition_id": "<definition id>",
-       "config": {"branch": "<branch>"}, "checkout": {"branch": "<branch>"},
-       "parameters": {"run-nightly-llm": true, "we-ref": "<WE branch>"}}'
-```
-
-This runs all four nightly jobs.
-
-### SFU wind tunnel
-
-| Suite | Languages | CI |
-|---|---|---|
-| `test-sfu-e2e`: single executor, end to end (about 4 min) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-e2e` does both) | every push, `integration-tests-sfu-e2e` |
-| `test-sfu-browsers`: SFU and mesh calls in real Chromium, Firefox and WebKit, mixed (about 1 min past the world's start) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-browsers` does both) | nightly, `integration-tests-sfu-browsers` |
-| `test-sfu`: `sfu-cascade`, `sfu-session` (T20, T21), `sfu-mesh` (network baselines) | Holochain: `pnpm run prepare-test` | nightly, `integration-tests-sfu` |
-
-- **Browser suite (`tests/js/tests/sfu-browsers.test.ts`, helpers in
-  `tests/js/helpers/sfu/browser/`).** Each user calls from its own
-  Playwright browser context, loading `core/lib/index.js` from a loopback
-  page server, and joins through `createSession` as an app does. Per
-  topology: Chromium with each browser, a Chromium + Firefox + WebKit call,
-  and a Firefox tab lost mid-call that rejoins. Asserts come from getStats
-  (packets and decoded frames growing), a Web Audio analyser (audible) and a
-  canvas (not black; headless WebKit never plays a `<video>`, so not there).
-  On the SFU, Chromium + Firefox also asserts the payload types differ per
-  leg and each receiver gets its own numbers (#1684).
-- The page keeps one muted `<video>` per session (`participantId`), as an
-  app keeps one tile per participant, and removes it when the session
-  leaves the list. Never one per agent DID: an agent listed twice (two
-  devices, or a lost tab beside its successor) then swaps two streams on
-  one element at every render, and headless WebKit's tab hangs or crashes
-  (`Target crashed`). A tab that crashes or does not report within 30 s
-  fails with its user, browser and last console errors.
-- On a host with no audio server (CI's runner: no PulseAudio or PipeWire),
-  Firefox keeps every `AudioContext` `suspended` (`currentTime` 0) and its
-  analyser reads silence, though the audio arrives and decodes. No Firefox
-  pref fixes it (`media.cubeb.force_null_context` makes any host silent;
-  `media.cubeb.backend` does not help). So where the page's context does not
-  run, `audioPeak` is the receiver's `inbound-rtp` `audioLevel` instead
-  (`audioMeter: "rtp-stats"`, shown in the failure). To reproduce on a
-  desktop, run the suite with `XDG_RUNTIME_DIR` set to an empty directory
-  and `PULSE_SERVER=unix:/nonexistent PIPEWIRE_REMOTE=/nonexistent`.
-- The suite binds the SFU to the host's outbound IPv4
-  (`AD4M_SFU_BIND_ADDR`), not loopback: Firefox gathers no loopback
-  candidate and never pairs its LAN candidates with an SFU on 127.0.0.1
-  (ICE stays `checking`, the SFU's DTLS times out), while Chromium and
-  WebKit connect. `SFU_BROWSERS_SFU_ADDR=127.0.0.1` shows that case.
-- Install the browsers with `pnpm exec playwright-core install --with-deps
-  chromium firefox webkit` in `tests/js`. On an Ubuntu release Playwright has
-  no builds for (CI's runner is 25.04), it falls back to the 24.04 builds,
-  whose WebKit needs ICU 74: set `PLAYWRIGHT_HOST_PLATFORM_OVERRIDE` to the
-  build with the host's library versions (`debian13-x64` on 25.04), with its
-  own `PLAYWRIGHT_BROWSERS_PATH`. A browser that cannot start makes
-  its tests pending with the reason; `SFU_BROWSERS_REQUIRED=1` (CI) fails
-  instead. Without root for WebKit's system libraries, extract the missing
-  packages (`apt-get download`, `dpkg -x`) and list the `.so` files,
-  dependencies first, in `WEBKIT_LD_PRELOAD`. `SFU_BROWSERS_DEBUG=1` dumps
-  every tab's SDPs when a wait times out.
-- Each test hangs up (`session.leave()`) before closing its tabs: a tab
-  closed mid-call keeps its SFU slot until the server drops it, and a DID
-  is in at most 4 calls per node.
-
-- **E2E worlds use one executor without Holochain.** Users of one executor
-  share a neighbourhood's perspective as its owners, so links, the call
-  policy, presence and signals stay on the executor; the local link language
-  (a fresh `uid` per neighbourhood) only gives each neighbourhood its own
-  address. The world refuses to start on Holochain-prepared languages.
-- **E2E scenarios (`tests/js/helpers/sfu/e2e/`) call only through the SDK.**
-  Each participant is a managed user in its own Node process
-  (`participant-child.ts`) running `createSession` on `@roamhq/wrtc`, as WE's
-  adapter does. Test code must not use raw call RPCs, `ensureMembership` or
-  `WebRtcPeer`; the first test in `sfu-e2e.test.ts` fails if it does (E11's
-  outsider is the one exemption). The admin client only builds the world.
-  One exception: a `WorldSpec` user with `main: true` is the executor's main
-  agent, called with the operator credential, still only through the SDK.
-  E23 uses it, since only the main agent's own devices show how the executor
-  routes the main agent's broadcasts.
-- Each user sends its own tone (`toneFor(i)`) and a video of known size, so
-  receivers check *who* they hear and at which simulcast layer.
-- E6 shapes the loopback with `tc netem`, only for its world's ports
-  (`setNetemOnPorts`: executor API and SFU UDP), and skips without
-  passwordless `sudo -n tc`. Never impair the whole of `lo` in a PR job:
-  machine runners on one host share it, and every other job's localhost
-  RPC times out (seen as `executeCommands`/`otherAgents` 30 s timeouts).
-- E14 runs the SFU behind a simulated NAT: the executor binds 127.0.0.1 on a
-  fixed port and advertises 127.0.0.2 (`executorEnv` in the world spec);
-  `reachOnlyThrough` DNATs 127.0.0.2:P to 127.0.0.1:P and drops direct UDP
-  to 127.0.0.1:P, for that port only. It asserts each caller's selected
-  candidate pair (`Snapshot.selectedRemotes`, from WebRTC stats) is the
-  advertised address. Skips without passwordless `sudo -n iptables -t nat`.
-- E17 switches one participant's network: `socketPorts(pid)` reads the
-  participant process's TCP and UDP sockets from `/proc`, and the lease
-  drops all their traffic (netem 100 % loss, matched by protocol and port)
-  while sockets opened later work. Skips without passwordless `sudo -n tc`.
-  E18 makes the same cut, then fires `online` in the participant process
-  (`Participant.networkChanged`). Both assert the call came back in place:
-  u2 saw no departures, so no rebuild.
-- `@roamhq/wrtc` fires `iceconnectionstatechange` when libwebrtc's legacy
-  ICE state changes, but `iceConnectionState` returns the standardized
-  state, which libwebrtc changes just after. On a loaded host a listener
-  reads the old state, and no event comes for the new one: E17's cut read
-  "completed", the SDK did not restart ICE, and the call stayed silent.
-  `specPeerConnection` (`e2e/webrtc.ts`) looks at the state again 10 ms,
-  100 ms and 1 s after each event and fires one more event when it changed.
-  A browser fires the event for the state it reports. Do not take this out,
-  and do not read a state change from the binding's event alone.
-- A participant process killed by a signal nobody sent (the libwebrtc binding
-  crashes rarely while closing) reruns the scenario once; an assertion failure
-  never does.
-- Set `E2E_DEBUG=1` to trace each description (connection, SDP version,
-  DTLS role, refusals), tracks, sent simulcast layers, peer states and
-  recoveries per participant, and world phase timings. `E2E_DEBUG=stack`
-  adds the caller of each local description.
-
-SFU behaviour the scenarios pin: one session per device. `sfu.callJoin`
-names a `deviceId`; a join from the same DID and device (another tab)
-replaces the earlier session, which gets `sfu-session-replaced` and stops
-without rejoining, even mid-reconnect (E20); another device joins beside it as a participant of
-its own (E22; at most `MAX_DEVICES_PER_DID` = 4 per room). Every call about
-a session (`callLeave`, `callAnswerServerOffer`, `addIceCandidate`,
-`callSetQualityPreference`, `callRestartIce`, `sendData`) names the `participantId` its join
-returned, and acts only on that session of the caller's DID; the SDK sends
-none of them without one, so a tab that never joined cannot end another
-tab's call (E19, E21). The executor publishes `sfu-room-roster` (to the
-listed DIDs, plus the departed session's DID on departure) after every join
-and departure, listing sessions (`participantId` + `agentDid`), and the SDK
-keys participants by participant id from it; when the roster stops listing
-this session (its `participantId`) for 3 s, the SDK rebuilds the call, but a
-replaced session never does; tracks are attributed only by the `trackMapping`
-mids (which name
-the participant id); a session never receives its own media or its own
-`sfu-data` (`senderParticipantId`), but does receive its agent's other
-device; room capacity comes from the
-space's policy (`maxMeshParticipants × 4`, 128 without one), and cascade
-per-node capacity only drives redirects; the server drops a peer after
-10 s of ICE `Disconnected`, or, once the client asked for an ICE restart
-(`sfu.callRestartIce`), 15 s after the request. The restart's answer ends
-that grace and the 10 s disconnect clock starts again. The deadline sweep
-also drops a peer when a server offer stays unanswered after both resends
-(resend at 10 s and at 30 s, drop at 70 s), even when ICE stays connected;
-on ICE `disconnected` or a network change the SDK restarts ICE in place (the
-SFU stays the only offerer: the restart comes as a server renegotiation
-offer), and rebuilds the call if that has not reconnected within 15 s; a
-failed connection is rebuilt at once, and a rebuild retries the join for
-120 s. The restart names the session's `participantId` (only that session
-restarts, never another device of the agent), and a manager with no session
-(join not back, left, replaced) sends none. A room roster that leaves this
-session out for 3 s also rebuilds the call (the executor sends the departure
-roster to the departed DID too); a roster that lists it, as during a restart
-in place, changes nothing.
-`ApiClient` drops an executor socket whose ping stays unanswered for a ping
-interval (10 s, `PING_INTERVAL_MS`; longer while a large write it sent may
-still be crossing a 16 kB/s link) and dials a new one, so a
-socket a network switch left OPEN is noticed in 10 to 20 s. `online` redials
-at once; `change` on `navigator.connection` and ICE `disconnected` run
-`checkConnection`, which drops a socket silent for 2 s after its ping.
-
-SFU behind NAT (`rust-executor/src/sfu/{server,reachability}.rs`): the SFU
-binds `sfu_bind_addr` on `sfu_udp_port` (0/unset: ephemeral; a fixed port
-that is taken stops startup), runs the STUN probe on that same socket before
-the event loop owns it, and `assess` decides the advertised address
-(`sfu_public_addr`, else the probe's reflexive IP on the fixed port) and the
-reachability (`public` once STUN sees the advertised IP). Answers carry the
-host candidate and, when advertised, a srflx candidate on the same socket;
-str0m matches inbound STUN to the host candidate by destination, so the
-event loop's `destination: local_addr` stays right. Cascade pipes offer the
-host candidate only. The public address is read at startup: an IP change
-needs a restart. The four `sfu_*` keys live in the config file too; a build
-without them refuses them as unknown keys.
-
-Mesh signalling rules the scenarios pin (`core/src/neighbourhood/MeshManager.ts`):
-offers are numbered per connection and answers name theirs, so a late answer
-or an overtaken offer is dropped; `onnegotiationneeded` only ever offers and
-the answering path only ever answers (an implicit description picked from the
-state swaps them during a rollback); the answerer holds its own first offer
-until the pair connects; `join` waits for the channel to listen before the
-session announces presence; the buffer for not-yet-listed peers never drops a
-description.
-
-Mesh presence (`core/src/neighbourhood/Session.ts`): each device in a mesh
-call puts two links into its agent's one online status, once, at join: a
-presence link (source `did#device`, `ad4m://session/in-call`, target the
-room) and a marker (same source, `ad4m://session/in-call-beat`, target the
-room) that says the device beats. The beat itself is never persisted: every
-20 s, and at once on join, the device sends a `beat` message on the call's
-telepresence channel (`{v, call, to: "*", kind: "beat"}` through
-`MeshManager.beat`, so it is counted like any send), on its own timer, so a
-roster poll that hangs cannot stop it. Never write liveness into the online
-status: p-diff-sync keeps every `set_online_status` as a permanent chain
-entry and `get_online_status` scans them all. A receiver ties a beat to the
-link author the executor verified plus the device in the payload, so an
-agent can vouch only for its own devices, and a beat never makes a device: a
-device is in the call only through its own agent's presence link. A reader
-records, on its own clock, when it last heard each device with the marker
-(or first saw it, if it never heard it) and leaves it out after 90 s with no
-beat; a new beat brings it back at the next poll (3 s). A poll that finds
-the reader's pair with the device connected counts as hearing it, so a call
-whose signals fail while media flows keeps its peers. The executor routes a
-broadcast to every agent it hosts in the neighbourhood, the sender's agent
-too (main or managed), so two devices of one agent on one executor hear each
-other; each device drops its own messages. So a device that
-died without leaving (a crash, a closed browser, a lost network) leaves every
-roster within about 90 s + a poll, even while another device of its agent
-keeps the status alive, a live device survives three lost beats in a row,
-and a reader that joins late keeps a device it has never heard for up to
-90 s. A device with no marker (an older SDK, which drops the unknown `beat`
-kind without a word) never goes stale. Status writes are join, leave, and
-one repair when a poll finds a stale device of this agent (its links go) or
-this device's presence link or marker missing (a sibling took them out while it missed
-beats; they go back), at most once per 90 s; nothing is written over a
-status that reads as none. The beat stops on leave, destroy and `replaced`.
-A tab reopened in the same browser profile keeps its device id
-(`localStorage`) and simply takes its links over. `sfu-browsers.test.ts` pins
-both: the same-profile rejoin lists the user once, and a dead second device
-leaves everyone's list within `GHOST_GONE_MS`.
-
-### AI wind tunnel
-
-`pnpm run ai-wind-tunnel` (in `tests/js`) runs every cell of providers (Ollama,
-llama-server, vLLM, whisper-server, speaches) × services (llm, completion,
-embeddings, stt, tts) for real through a fresh executor, verifies each answer,
-measures it and writes `ai-wind-tunnel/evidence/<class>/<date>-<id>.json`;
-`pnpm run ai-wind-tunnel-recommend` derives `ai-wind-tunnel/recommendations.json`
-from all evidence. Not in any CI job (it needs real models); the unit tests
-(`pnpm run test-ai-wind-tunnel-unit`) are cheap. See `ai-wind-tunnel/README.md`.
-
-- Every measured call goes through the executor as an app's would: endpoints
-  and models registered with `ai.addEndpoint`/`ai.addModel` (Ollama models
-  pulled with `ai.pullModel`), requests over the SDK and `/v1`. Direct calls
-  to the provider only give the executor's overhead.
-- A cell is `pass`, `fail` (with the failed check), `unsupported` (the provider
-  cannot serve it: `ai-wind-tunnel/matrix.json`) or `skipped` (not available on
-  this machine). Never record timing without the checks.
-- Shared data the executor will read: the runtime/model manifest at
-  `rust-executor/src/ai_service/local/manifest.json`, the hardware-class rules
-  `ai-wind-tunnel/hardware-classes.json` with their fixtures
-  (`hardware-class-fixtures.json`, which a Rust classifier must pass too), and
-  `recommendations.json` (schema v1). Change their meaning only with a schema
-  version bump.
-- Recommendations cite evidence; a class without evidence has none. Never edit
-  `recommendations.json` by hand: add evidence and regenerate (a unit test
-  fails when it is stale).
-- The run binds free ports on 127.0.0.1 only, never the `AI_WT_RESERVED_PORTS`,
-  stops only processes it started and removes only `ai-wt-<run id>-*`
-  containers. ts-mocha needs Node 24 (it fails to load under Node 26).
-
-### Port Conflicts
-
-Sometimes an old `ad4m-executor` binary is still running from a previous test run, causing port conflicts. Before running tests, kill any lingering processes:
-
-```bash
-pkill -9 ad4m-executor
-```
-
-### Rebuild Requirements
-
-The integration tests use the `ad4m-executor` CLI binary. Depending on what code was changed, different rebuilds are required:
-
-| What Changed | Required Rebuild |
-|--------------|------------------|
-| Rust code in `cli/` | `cargo build --release` in `cli/` |
-| Rust code in `rust-executor/` | `cargo build --release` in `cli/` |
-| Deno JS (`js_core/*.js`, `*_extension.js`) | `pnpm build` in `rust-executor/` (rebuilds the Deno snapshot) |
-
-**Deno Snapshot**: Anything that changes the content of the Deno JS engine at startup (language bootstrap, `ad4m:host`, or `#[op2]` extension `.js` files) requires rebuilding the snapshot. `pnpm build` in `rust-executor/` does that; `cargo build --release` in `cli/` does not.
-
-## bootstrap-languages/*/esbuild.ts: the `@coasys/ad4m-ldk` relative path
-
-Every `bootstrap-languages/*/esbuild.ts` resolves `@coasys/ad4m-ldk` via a
-hardcoded relative path from the language's own directory. Inside this monorepo
-that path must be `../../ad4m-ldk/js/lib/index.js` (two levels up:
-`bootstrap-languages/<lang>/` → `bootstrap-languages/` → repo root →
-`ad4m-ldk/js/lib/index.js`) — this convention applies to all bootstrap-languages.
-Verify with:
-
-```bash
-grep -n "ad4m-ldk/js/lib" bootstrap-languages/*/esbuild.ts
-```
-
-If you copy/scaffold a language from a **standalone repo** (one developed as
-a sibling checkout next to `ad4m/`, e.g. via `ad4m-link-language-template`),
-its `esbuild.ts` and `tsconfig.json` `paths` will default to a sibling-repo
-path like `../ad4m/ad4m-ldk/js/lib/index.js` instead — that resolves to a
-nonexistent location once the language lives inside the monorepo and must be
-repointed to the `../../ad4m-ldk/...` form in both files before `build`/
-`typecheck` will work. (`bootstrap-languages/server-link-language` needed
-this fix when imported from its standalone repo.)
-
-## link-server and server-link-language
-
-`link-server/` (self-hosted Fastify/SQLite link-persistence server) and
-`bootstrap-languages/server-link-language/` (the AD4M link language that
-syncs through it) were imported from standalone repos as an alternative to
-the default Holochain-based `p-diff-sync` link language — see the README's
-"Link languages: Holochain or self-hosted" section. Each has its own
-AGENTS.md with build/test commands and architecture notes.
+- Integration suites, test lanes, port conflicts, rebuild requirements, AI, agent-scale and link-scale wind tunnels: `tests/js/AGENTS.md`
+- SFU wind tunnel (e2e, browsers, cascade), and the mesh signalling and presence
+  rules of `core/src/neighbourhood/` it pins: `tests/js/helpers/sfu/AGENTS.md`
+- CI, nightly `nightly-llm-e2e`, runner failures, K2 bootstrap-srv install: `.circleci/AGENTS.md`
+- Nightly performance history: `scripts/perf/AGENTS.md`
+- The SDK's client data mirror (entries, keyed caches, live queries, reconnect rules): `core/src/mirror/AGENTS.md`
+- Lib-test prerequisites, `CARGO_TARGET_DIR`: `rust-executor/AGENTS.md`
+- Runner disk check, the nightly trigger, `text file busy`: `.circleci/AGENTS.md`
+- Holochain DHT, `GetStrategy`, K2 spaces: `rust-executor/src/holochain_service/AGENTS.md`
+- `@coasys/ad4m-ldk` path in `esbuild.ts`: `bootstrap-languages/AGENTS.md`
+- Link languages (`link-server/`, `bootstrap-languages/server-link-language/`): their own `AGENTS.md`

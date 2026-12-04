@@ -54,7 +54,6 @@ pub mod perspective_instance;
 mod read_back_round_trip_tests;
 pub mod sdna;
 pub mod shacl_parser;
-pub mod shacl_to_prolog;
 pub mod sparql_store;
 pub mod subject_classes_of;
 pub mod utils;
@@ -67,6 +66,7 @@ use lazy_static::lazy_static;
 use perspective_instance::PerspectiveInstance;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::RwLock;
 
 use crate::events::{Audience, Event, Topic};
@@ -224,6 +224,13 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
                 }
             }
 
+            // Links stored before verdicts keep their validity as a verdict (idempotent).
+            match p.sparql_store.migrate_link_verdicts() {
+                Ok(0) => {}
+                Ok(n) => log::info!("Gave {n} stored links of {} a verdict", handle_clone.uuid),
+                Err(e) => log::warn!("Verdict migration for {}: {}", handle_clone.uuid, e),
+            }
+
             // No named-graph → reifier migration. The named-graph storage model
             // never shipped: `git tag --contains` on the commit that replaced it
             // (`7aeeb8982`) is empty, and the last release tag carrying
@@ -348,7 +355,7 @@ pub async fn add_perspective(
         perspectives.insert(handle.uuid.clone(), RwLock::new(p));
     }
 
-    publish_to_owners(
+    publish_list_event(
         Topic::PerspectiveAdded,
         event_recipients(&handle),
         PerspectiveEvent {
@@ -378,6 +385,18 @@ pub(crate) fn publish_to_owners(topic: Topic, owners: Vec<String>, payload: impl
     get_global_pubsub_sync().publish_event(Event::new(topic, Audience::Dids(owners), payload));
 }
 
+/// Publishes a perspective list event (`perspective-added`, `-updated`, `-removed`) to the
+/// owners and to the operator: `perspective.all` lists every perspective to the operator, so
+/// the operator must hear every change to that list. Link and state events use
+/// [`publish_to_owners`].
+fn publish_list_event(topic: Topic, owners: Vec<String>, payload: impl Serialize) {
+    get_global_pubsub_sync().publish_event(Event::new(
+        topic,
+        Audience::DidsAndOperator(owners),
+        payload,
+    ));
+}
+
 /// End every live query the RPC connection `connection_id` opened.
 pub async fn dispose_connection_subscriptions(connection_id: &str) {
     for perspective in all_perspectives() {
@@ -385,6 +404,41 @@ pub async fn dispose_connection_subscriptions(connection_id: &str) {
             .dispose_connection_subscriptions(connection_id)
             .await;
     }
+}
+
+/// Which stored links a re-check judges again.
+#[derive(Clone, Debug)]
+pub enum Recheck {
+    /// The links these `did:key` DIDs signed (their key's verdict changed).
+    Signers(std::collections::BTreeSet<String>),
+    /// The links stored as `cantCheck`.
+    CantCheck,
+    /// The links stored with a person: every link whose verdict came from its signer's key log,
+    /// whether or not the key map holds that log now. After the re-check's receiver lagged,
+    /// since a lost change may belong to a log the map's bound dropped.
+    Logged,
+}
+
+/// Judges the links of `scope` again in every perspective, from the key map, and rewrites
+/// those whose verdict or person changed. `false` when a perspective's re-check failed (a
+/// store error): the caller runs the scope again later, since nothing else revisits a valid
+/// link whose signer's verdict changed.
+pub async fn recheck_links(scope: &Recheck) -> bool {
+    let mut all = true;
+    for perspective in all_perspectives() {
+        match perspective.recheck_links(scope).await {
+            Ok(0) => {}
+            Ok(changed) => log::info!(
+                "identity: {changed} links of perspective {} have a new verdict",
+                perspective.persisted.load().uuid
+            ),
+            Err(e) => {
+                all = false;
+                log::warn!("identity: re-check of links failed: {e}")
+            }
+        }
+    }
+    all
 }
 
 pub fn all_perspectives() -> Vec<PerspectiveInstance> {
@@ -438,32 +492,42 @@ pub async fn update_perspective_with(
 ) -> Result<PerspectiveHandle, String> {
     let instance =
         get_perspective(uuid).ok_or_else(|| format!("Perspective with uuid {} not found", uuid))?;
-    let handle = {
-        let mut persisted = instance.persisted.lock().await;
-        let link_language = |h: &PerspectiveHandle| {
-            h.neighbourhood
-                .as_ref()
-                .map(|nh| nh.data.link_language.clone())
-        };
-        let before = link_language(&persisted);
-        change(&mut persisted);
-        // A publish sets the link language: wake the loop that attaches it.
-        if link_language(&persisted) != before {
-            instance.link_language_changed();
-        }
-        crate::db_backend::db_backend()
-            .update_perspective(&persisted)
-            .map_err(|e| e.to_string())?;
-        // Signals reach owners through this cached copy, so it must not lag the handle
-        // (users joining later got no broadcasts). Written under the lock, so a
-        // concurrent change cannot register an older copy after a newer one.
-        if let Some(nh) = &persisted.neighbourhood {
-            register_link_language_perspective(nh.data.link_language.clone(), persisted.clone());
-        }
-        persisted.clone()
-    };
+    let mut language_changed = false;
+    let result = instance
+        .persisted
+        .update(|persisted| {
+            let link_language = |h: &PerspectiveHandle| {
+                h.neighbourhood
+                    .as_ref()
+                    .map(|nh| nh.data.link_language.clone())
+            };
+            let before = link_language(persisted);
+            change(persisted);
+            language_changed = link_language(persisted) != before;
+            crate::db_backend::db_backend()
+                .update_perspective(persisted)
+                .map_err(|e| e.to_string())?;
+            // Keep the DB and routing cache writes serialized with handle writes.
+            // A removed perspective's change must not put its entry back after
+            // `remove_perspective` cleared it.
+            let torn_down = instance.is_teardown.load(Ordering::Acquire);
+            if let (Some(nh), false) = (&persisted.neighbourhood, torn_down) {
+                register_link_language_perspective(
+                    nh.data.link_language.clone(),
+                    persisted.clone(),
+                );
+            }
+            Ok::<_, String>(persisted.clone())
+        })
+        .await;
+    // Wake only after the new snapshot is visible, including on a DB error:
+    // historically the in-memory change survives a failed DB write.
+    if language_changed {
+        instance.link_language_changed();
+    }
+    let handle = result?;
 
-    publish_to_owners(
+    publish_list_event(
         Topic::PerspectiveUpdated,
         event_recipients(&handle),
         PerspectiveEvent {
@@ -505,13 +569,17 @@ pub async fn remove_perspective(uuid: &str) -> Option<PerspectiveInstance> {
         // cached handle DIRECTLY without verifying get_perspective
         // still returns Some, so signals would keep flowing for a
         // removed perspective until the cache entry was overwritten.
-        {
-            let handle_snapshot = instance.persisted.lock().await.clone();
-            if let Some(nh) = &handle_snapshot.neighbourhood {
-                let mut cache = LINK_LANG_TO_PERSPECTIVE_HANDLE.write().unwrap();
-                cache.remove(&nh.data.link_language);
-            }
-        }
+        // Taken as a handle write, so a change already writing finishes (and
+        // registers its entry) first; later ones see the teardown flag.
+        instance
+            .persisted
+            .update(|handle| {
+                if let Some(nh) = &handle.neighbourhood {
+                    let mut cache = LINK_LANG_TO_PERSPECTIVE_HANDLE.write().unwrap();
+                    cache.remove(&nh.data.link_language);
+                }
+            })
+            .await;
 
         // Clean up the per-perspective SPARQL (Oxigraph/RocksDB) directory
         if let Some(data_path) = get_app_data_path() {
@@ -531,8 +599,8 @@ pub async fn remove_perspective(uuid: &str) -> Option<PerspectiveInstance> {
             }
         }
 
-        let recipients = event_recipients(&*instance.persisted.lock().await);
-        publish_to_owners(
+        let recipients = event_recipients(&instance.persisted.snapshot());
+        publish_list_event(
             Topic::PerspectiveRemoved,
             recipients,
             PerspectiveRemovedEvent {
@@ -589,14 +657,27 @@ async fn perspective_by_link_language(language_address: String) -> Option<Perspe
         .map(|lock| lock.read().unwrap().clone())
         .collect::<Vec<_>>();
     for perspective in perspectives.into_iter() {
-        let handle = perspective.persisted.lock().await;
-        if let Some(nh) = &handle.neighbourhood {
-            if nh.data.link_language == language_address {
-                // Populate the cache for future lookups, under the lock like every cache write.
-                register_link_language_perspective(language_address, handle.clone());
-                drop(handle);
-                return Some(perspective);
-            }
+        let matches = perspective
+            .persisted
+            .update(|handle| {
+                if perspective.is_teardown.load(Ordering::Acquire) {
+                    return false;
+                }
+                if let Some(nh) = &handle.neighbourhood {
+                    if nh.data.link_language == language_address {
+                        // Serialize cache fills with handle updates, so an old copy cannot win.
+                        register_link_language_perspective(
+                            language_address.clone(),
+                            handle.clone(),
+                        );
+                        return true;
+                    }
+                }
+                false
+            })
+            .await;
+        if matches {
+            return Some(perspective);
         }
     }
     None
@@ -693,6 +774,13 @@ pub(crate) fn publish_telepresence_signal(
     signal: PerspectiveExpression,
     recipient_did: Option<String>,
 ) {
+    // A signal from a member this executor does not host ends an "every
+    // member local" verdict, so the next broadcast reaches that member.
+    // Only a verified author counts: the language names the author, and a
+    // sighting holds the policy at mesh until the executor restarts.
+    if let (Some(url), Some(true)) = (&handle.shared_url, signal.proof.valid) {
+        crate::sfu::config_store::saw_member(url, &signal.author);
+    }
     let audience = event_recipients(&handle);
     let recipients = match recipient_did {
         Some(recipient) if audience.contains(&recipient) => vec![recipient],
@@ -727,7 +815,7 @@ pub async fn handle_telepresence_signal_from_link_language_impl(
 pub async fn export_perspective(uuid: &str) -> Result<SerializedPerspective, String> {
     let perspective =
         get_perspective(uuid).ok_or_else(|| format!("Perspective not found: {}", uuid))?;
-    let handle = perspective.persisted.lock().await.clone();
+    let handle = perspective.persisted.snapshot();
 
     let decorated_links = perspective
         .get_links(&LinkQuery::default())
@@ -772,11 +860,16 @@ pub async fn import_perspective(
         })
         .collect();
 
+    // The proofs arrive with the file: the links are judged as a peer's are,
+    // not as this executor's own write.
     perspective
-        .persist_link_diff(&crate::types::PerspectiveDiff {
-            additions,
-            removals: vec![],
-        })
+        .persist_link_diff(
+            &crate::types::PerspectiveDiff {
+                additions,
+                removals: vec![],
+            },
+            false,
+        )
         .await
         .map_err(|e| format!("Failed to persist link diff to SPARQL store: {}", e))?;
 
@@ -840,7 +933,7 @@ mod tests {
             .await
             .expect("Failed to find perspective by uuid");
         assert_eq!(
-            p1.persisted.lock().await.name,
+            p1.persisted.load().name,
             Some("Test Perspective 1".to_string())
         );
 
@@ -852,7 +945,7 @@ mod tests {
 
         let p1_updated = get_perspective(&handle1.uuid).unwrap();
         assert_eq!(
-            p1_updated.persisted.lock().await.name,
+            p1_updated.persisted.load().name,
             Some("Test Perspective 1 Updated".to_string())
         );
 
@@ -862,7 +955,7 @@ mod tests {
             .await
             .expect("Failed to find perspective by uuid");
         assert_eq!(
-            p1_updated_from_all.persisted.lock().await.name,
+            p1_updated_from_all.persisted.load().name,
             Some("Test Perspective 1 Updated".to_string())
         );
 
@@ -898,6 +991,7 @@ mod tests {
             proof: ExpressionProof {
                 key: "test-key".to_string(),
                 signature: "test-signature".to_string(),
+                anchor: None,
             },
             status: Some(LinkStatus::Local),
         };
@@ -1092,7 +1186,7 @@ mod tests {
         });
         let instance = instance.clone();
         let hook: RoutingCacheWriteHook = Arc::new(move || {
-            let lock_released = instance.persisted.try_lock().is_ok();
+            let lock_released = instance.persisted.try_hold_writer().is_some();
             start_b.notify_one();
             if lock_released {
                 let b_done = b_done.clone();
@@ -1166,6 +1260,54 @@ mod tests {
         assert!(
             owners.contains(&"did:test:b".to_string()),
             "the routing cache lost B: {owners:?}"
+        );
+    }
+
+    /// A change still writing when the perspective is removed must not leave
+    /// the removed handle in the routing cache: the signal fast path uses the
+    /// cached handle without checking the perspective still exists.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn removing_a_perspective_during_a_change_leaves_no_routing_cache_entry() {
+        setup();
+        let link_language = "routing-cache-remove-during-change";
+        let instance = neighbourhood_perspective(link_language, None);
+        let uuid = instance.uuid.clone();
+
+        let writer = instance.persisted.hold_writer().await;
+        let change = tokio::spawn({
+            let uuid = uuid.clone();
+            async move { update_perspective_with(&uuid, |h| h.add_owner("did:test:b")).await }
+        });
+        // The change has found the instance and waits for the handle's writer lock.
+        let queued = |n| {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                instance.persisted.writers_queued(n),
+            )
+        };
+        queued(1)
+            .await
+            .expect("the change never queued for the writer lock");
+        let removal = tokio::spawn({
+            let uuid = uuid.clone();
+            async move { remove_perspective(&uuid).await }
+        });
+        // The removal's cache cleanup waits behind it, so the two overlap.
+        queued(2)
+            .await
+            .expect("the removal never queued for the writer lock");
+        drop(writer);
+        change.await.unwrap().unwrap();
+        assert!(removal.await.unwrap().is_some());
+
+        let cached = cached_perspective_handle(link_language);
+        LINK_LANG_TO_PERSPECTIVE_HANDLE
+            .write()
+            .unwrap()
+            .remove(link_language);
+        assert!(
+            cached.is_none(),
+            "the routing cache kept the removed perspective"
         );
     }
 
