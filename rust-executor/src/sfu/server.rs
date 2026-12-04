@@ -24,11 +24,12 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
 use super::hosts::{socket_for, MediaSockets};
+use super::ice_servers::IceServerSetting;
 use super::reachability::{assess, stun_reflexive, Advertised, SfuReachability};
 use super::relay::MediaRelay;
 use super::room::{random_upper_half_u64, ParticipantId, RoomId};
 use super::simulcast::{is_keyframe, LayerSelector};
-use super::types::{IceServer, SfuAnswerRefusal, SfuAnswerResult, SfuCallRenegotiationOffer};
+use super::types::{SfuAnswerRefusal, SfuAnswerResult, SfuCallRenegotiationOffer};
 use str0m::bwe::{Bitrate, BweKind};
 
 /// The call session whose media a track carries, by the id the clients of
@@ -1140,8 +1141,8 @@ pub struct SfuServerConfig {
     pub preferred_node: Option<String>,
     /// DIDs of the configured cascade peers, as `sfu.getConfig` reports them.
     pub cascade_peer_dids: Vec<String>,
-    /// The executor's `sfu_ice_servers`, as `sfu.getConfig` reports them.
-    pub ice_servers: Vec<IceServer>,
+    /// The executor's `sfu_ice_servers`; `sfu.getConfig` reports them per member.
+    pub ice_servers: Vec<IceServerSetting>,
 }
 
 impl Default for SfuServerConfig {
