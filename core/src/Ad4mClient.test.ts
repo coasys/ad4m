@@ -91,6 +91,18 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'perspective.snapshot': {
         links: [{ author: 'did:test:123', timestamp: '2024-01-01', data: { source: 's', predicate: 'p', target: 't' }, proof: { valid: true } }],
     },
+    'perspective.status': (p: Record<string, unknown>) => ({
+        uuid: p.uuid, state: 'Synced', sync: { lastAt: 1 },
+        outbound: { queuedDiffs: 2, queuedBytes: 40, parkedDiffs: 0 },
+        inbound: { linksAdded: 3, linksRemoved: 0 }, store: { links: 3, sharedLinks: 3 },
+        language: { address: 'lang', loaded: true, storageBytes: 0, calls: 1, errors: 0, inFlight: 0, meanCallMs: 1, report: { cursor: 7 } },
+        sharedWith: 2, lastActivityAt: 5,
+    }),
+    'perspective.languageLog': (p: Record<string, unknown>) => ({
+        lines: [{ seq: Number(p.after ?? 0) + 1, at: 1, level: 'warn', text: 'slow' }],
+        next: Number(p.after ?? 0) + 1,
+        dropped: false,
+    }),
     'perspective.queryLinks': [
         { author: 'did:test:123', timestamp: '2024-01-01', data: { source: 's', predicate: 'p', target: 't' }, proof: { valid: true } },
     ],
@@ -626,6 +638,25 @@ describe('PerspectiveClient', () => {
         const snapshot = await ad4m.perspective.snapshotByUUID('uuid-1');
         expect(snapshot).not.toBeNull();
         expect(snapshot!.links).toHaveLength(1);
+    });
+
+    test('status() sends the uuid and returns the status', async () => {
+        const status = await ad4m.perspective.status('uuid-1');
+        expect(lastRpcCall!.type).toBe('perspective.status');
+        expect(lastRpcCall!.params).toEqual({ uuid: 'uuid-1' });
+        expect(status.uuid).toBe('uuid-1');
+        expect(status.sharedWith).toBe(2);
+        expect(status.language!.report).toEqual({ cursor: 7 });
+    });
+
+    test('languageLog() sends after and minLevel and returns the page', async () => {
+        const log = await ad4m.perspective.languageLog('uuid-1', { after: 4, minLevel: 'warn' });
+        expect(lastRpcCall!.type).toBe('perspective.languageLog');
+        expect(lastRpcCall!.params).toEqual({ uuid: 'uuid-1', after: 4, minLevel: 'warn' });
+        expect(log.lines.map(l => l.seq)).toEqual([5]);
+        expect(log.next).toBe(5);
+        await ad4m.perspective.languageLog('uuid-1');
+        expect(lastRpcCall!.params).toEqual({ uuid: 'uuid-1' });
     });
 
     test('add() creates a new perspective', async () => {

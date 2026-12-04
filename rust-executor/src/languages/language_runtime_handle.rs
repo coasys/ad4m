@@ -14,6 +14,7 @@ use tokio::time::Instant;
 
 use crate::agent::AgentContext;
 use crate::languages::capability::{parse_capability_list, Capability};
+use crate::languages::language_log::{push_on_thread, set_thread_ring, LanguageLogRing};
 use crate::languages::LanguageContext;
 
 use super::language_runtime::{
@@ -86,6 +87,9 @@ pub struct LanguageRuntimeHandle {
     wasm: Arc<AtomicBool>,
     /// The script calls into this language (`GET /metrics`), shared by every clone.
     pub(crate) call_stats: Arc<crate::metrics::LanguageCallStats>,
+    /// The runtime's newest log lines (`language_log`), shared by every clone and the
+    /// runtime's thread.
+    pub(crate) log: LanguageLogRing,
 }
 
 impl LanguageRuntimeHandle {
@@ -109,10 +113,15 @@ impl LanguageRuntimeHandle {
         let runtime_running = running.clone();
         let queued = QueuedRequests::default();
         let runtime_queued = queued.clone();
+        let log = LanguageLogRing::default();
+        let thread_log = log.clone();
 
         std::thread::Builder::new()
             .name(format!("lang-{}", &addr[..prefix_len]))
             .spawn(move || {
+                // Before the runtime exists: every console line of this thread is the
+                // language's.
+                set_thread_ring(thread_log);
                 let rt = Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -125,6 +134,7 @@ impl LanguageRuntimeHandle {
                     // Execute bootstrap module to make Deno ops available
                     if let Err(e) = runtime.init().await {
                         error!("[lang:{}] Bootstrap failed: {}", addr, e);
+                        push_on_thread(log::Level::Error, &format!("Bootstrap failed: {e}"));
                         return;
                     }
 
@@ -145,6 +155,7 @@ impl LanguageRuntimeHandle {
             running,
             queued,
             wasm: Default::default(),
+            log,
         })
     }
 
@@ -164,6 +175,7 @@ impl LanguageRuntimeHandle {
             running: RunningRequest::default(),
             queued: QueuedRequests::default(),
             wasm: Default::default(),
+            log: LanguageLogRing::default(),
         }
     }
 
@@ -265,6 +277,7 @@ impl LanguageRuntimeHandle {
                     // either has started this call (and the check above broke out) or will
                     // skip it.
                     drop(response_rx);
+                    self.log.push(log::Level::Error, &error);
                     return Ok(Err(error));
                 }
                 limit
@@ -312,7 +325,9 @@ impl LanguageRuntimeHandle {
             // would pile up in the channel. A concurrent call does not wait for that call.
             if let Some((_, since)) = self.running.lock().unwrap().ordered {
                 if since.elapsed() >= self.call_deadline {
-                    return Err(self.busy_error(since));
+                    let error = self.busy_error(since);
+                    self.log.push(log::Level::Error, &error);
+                    return Err(error);
                 }
             }
         }
@@ -339,7 +354,11 @@ impl LanguageRuntimeHandle {
                     id,
                     started: started.clone(),
                 })
-                .map_err(|e| format!("Language runtime channel closed: {}", e))?;
+                .map_err(|e| {
+                    let error = format!("Language runtime channel closed: {}", e);
+                    self.log.push(log::Level::Error, &error);
+                    error
+                })?;
         }
 
         let response = if let Some(kind) = kind {
@@ -428,6 +447,13 @@ impl LanguageRuntimeHandle {
 
     pub async fn teardown(&self) -> Result<(), String> {
         self.send(LanguageOperation::Teardown).await.map(|_| ())
+    }
+
+    /// The isolate's heap. The runtime answers as the request arrives, beside its calls; a
+    /// thread held by a JS loop answers when the loop yields, so callers bound the wait.
+    pub async fn heap(&self) -> Result<super::language_runtime::LanguageHeap, String> {
+        let answer = self.send(LanguageOperation::HeapStats).await?;
+        serde_json::from_str(&answer).map_err(|e| e.to_string())
     }
 
     /// Query the language name from the JS runtime after initLanguage has run.

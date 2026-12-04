@@ -90,6 +90,7 @@ import type { KeySessionResult } from "./KeySessionResult";
 import type { LanguageAddressParams } from "./LanguageAddressParams";
 import type { LanguageHandle } from "./LanguageHandle";
 import type { LanguageListParams } from "./LanguageListParams";
+import type { LanguageLog } from "./LanguageLog";
 import type { LanguageMeta } from "./LanguageMeta";
 import type { LanguageRef } from "./LanguageRef";
 import type { LanguageWriteSettingsParams } from "./LanguageWriteSettingsParams";
@@ -136,6 +137,7 @@ import type { PerspectiveFlowStatesParams } from "./PerspectiveFlowStatesParams"
 import type { PerspectiveFlowValidOutputsParams } from "./PerspectiveFlowValidOutputsParams";
 import type { PerspectiveGetSubjectDataParams } from "./PerspectiveGetSubjectDataParams";
 import type { PerspectiveHandle } from "./PerspectiveHandle";
+import type { PerspectiveLanguageLogParams } from "./PerspectiveLanguageLogParams";
 import type { PerspectiveLinkDiff } from "./PerspectiveLinkDiff";
 import type { PerspectiveLinkMutationsParams } from "./PerspectiveLinkMutationsParams";
 import type { PerspectiveMintFlowReceiptParams } from "./PerspectiveMintFlowReceiptParams";
@@ -155,6 +157,7 @@ import type { PerspectiveResolveInterpretationParams } from "./PerspectiveResolv
 import type { PerspectiveResynced } from "./PerspectiveResynced";
 import type { PerspectiveShapesParams } from "./PerspectiveShapesParams";
 import type { PerspectiveSparqlParams } from "./PerspectiveSparqlParams";
+import type { PerspectiveStatus } from "./PerspectiveStatus";
 import type { PerspectiveSubjectClassesOfParams } from "./PerspectiveSubjectClassesOfParams";
 import type { PerspectiveSubscribeParams } from "./PerspectiveSubscribeParams";
 import type { PerspectiveSubscribed } from "./PerspectiveSubscribed";
@@ -373,6 +376,7 @@ export interface RpcMethods {
   "perspective.get": { params: PerspectiveUuidParams; result: PerspectiveHandle | null };
   "perspective.getSubjectData": { params: PerspectiveGetSubjectDataParams; result: string };
   "perspective.interpretationOverlays": { params: InterpretationOverlaysParams; result: Array<OverlayView> };
+  "perspective.languageLog": { params: PerspectiveLanguageLogParams; result: LanguageLog };
   "perspective.linkMutations": { params: PerspectiveLinkMutationsParams; result: PerspectiveLinkDiff };
   "perspective.mintFlowReceipt": { params: PerspectiveMintFlowReceiptParams; result: PerspectiveMintFlowReceiptResult };
   "perspective.modelQuery": { params: PerspectiveModelQueryParams; result: string };
@@ -395,6 +399,7 @@ export interface RpcMethods {
   "perspective.runInterpretationWithHarness": { params: RunInterpretationWithHarnessRequest; result: Array<string> };
   "perspective.shapes": { params: PerspectiveShapesParams; result: Array<ShapeSummary> };
   "perspective.snapshot": { params: PerspectiveUuidParams; result: DecoratedPerspective | null };
+  "perspective.status": { params: PerspectiveUuidParams; result: PerspectiveStatus };
   "perspective.subjectClassesOf": { params: PerspectiveSubjectClassesOfParams; result: { [key in string]: Array<string> } };
   "perspective.subscribe": { params: PerspectiveSubscribeParams; result: PerspectiveSubscribed };
   "perspective.update": { params: PerspectiveUpdateParams; result: PerspectiveHandle };
@@ -541,12 +546,14 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "perspective.get",
   "perspective.getSubjectData",
   "perspective.interpretationOverlays",
+  "perspective.languageLog",
   "perspective.modelQuery",
   "perspective.queryLinks",
   "perspective.queryProlog",
   "perspective.querySparql",
   "perspective.shapes",
   "perspective.snapshot",
+  "perspective.status",
   "perspective.subjectClassesOf",
   "perspective.verifyFlowReceipt",
   "runtime.computeLog",

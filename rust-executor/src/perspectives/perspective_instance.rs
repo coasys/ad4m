@@ -104,6 +104,9 @@ mod import;
 mod language_broadcasts;
 // Committing one queued pending-diff row, a batch at a time.
 mod commit_pending_row;
+// `perspective.status`: the records the loops keep, and the status read.
+mod status;
+pub use status::PerspectiveStatus;
 
 #[cfg(test)]
 #[path = "perspective_instance_subscription_tests.rs"]
@@ -760,6 +763,9 @@ pub struct PerspectiveInstance {
     /// Resource counters of this perspective (`GET /metrics`). They go with the instance:
     /// a removed perspective leaves the output.
     pub metrics: Arc<crate::metrics::PerspectiveCounters>,
+    /// The last sync, commit and inbound diff (`perspective.status`). A std mutex: held
+    /// for a field write, never across an await.
+    status_records: Arc<std::sync::Mutex<status::StatusRecords>>,
     /// Test-only fault injection for [`Self::add_link_expression`] (#981).
     /// Compiled out entirely in non-test builds — see [`Self::fail_next_add_link`].
     /// `0` means the *next* call returns an error instead of writing, then
@@ -917,6 +923,7 @@ impl PerspectiveInstance {
             flow_pass_queue: Arc::new(std::sync::Mutex::new(Default::default())),
             flow_pass_lock: Arc::new(Mutex::new(())),
             metrics: Arc::new(Default::default()),
+            status_records: Arc::new(Default::default()),
             #[cfg(test)]
             fail_add_link_after: Arc::new(AtomicI64::new(-1)),
             #[cfg(test)]
@@ -1435,25 +1442,22 @@ impl PerspectiveInstance {
                         .await;
                     return;
                 }
-                match link_language.sync().await {
-                    Ok(_) => {
-                        current_interval = BASE_INTERVAL;
-                        // Transition to Synced state on successful sync
-                        let _ = self
-                            .update_perspective_state(PerspectiveState::Synced)
-                            .await;
-                    }
+                let result = link_language.sync().await;
+                current_interval = match &result {
+                    Ok(()) => BASE_INTERVAL,
+                    Err(_) => std::cmp::min(current_interval.saturating_mul(2), MAX_INTERVAL),
+                };
+                // Recorded before the state changes, so a reader woken by the state
+                // event finds the record.
+                self.record_sync(&result, current_interval);
+                let state = match &result {
+                    Ok(()) => PerspectiveState::Synced,
                     Err(e) => {
                         log::error!("Error calling sync on link language: {:?}", e);
-                        current_interval =
-                            std::cmp::min(current_interval.saturating_mul(2), MAX_INTERVAL);
-                        let _ = self
-                            .update_perspective_state(
-                                PerspectiveState::LinkLanguageInstalledButNotSynced,
-                            )
-                            .await;
+                        PerspectiveState::LinkLanguageInstalledButNotSynced
                     }
-                }
+                };
+                let _ = self.update_perspective_state(state).await;
             }
             // The first sync follows the link language attaching, not the
             // interval; teardown wakes this too.
@@ -1567,26 +1571,27 @@ impl PerspectiveInstance {
                 // after it; if it takes neither, it is down. A failed database write
                 // is not a refusal: it returns.
                 if let [id] = pending_ids[..] {
-                    match Self::send_pending_row(&mut link_language, id, &pending_diffs).await {
+                    match self
+                        .send_pending_row(&mut link_language, id, &pending_diffs)
+                        .await
+                    {
                         Ok(rest) => Self::checkpoint_pending_row(&uuid, id, rest)?,
                         Err(failure) => {
                             let ids = crate::db_backend::db_backend().pending_diff_ids(&uuid, 2)?;
                             let Some(&next) = ids.iter().find(|&&other| other != id) else {
                                 return Err(failure);
                             };
-                            match Self::send_pending_row(&mut link_language, id, &pending_diffs)
+                            match self
+                                .send_pending_row(&mut link_language, id, &pending_diffs)
                                 .await
                             {
                                 Ok(rest) => Self::checkpoint_pending_row(&uuid, id, rest)?,
                                 Err(refusal) => {
                                     let next_diff = crate::db_backend::db_backend()
                                         .get_pending_diffs_among(&uuid, &[next])?;
-                                    let Ok(next_rest) = Self::send_pending_row(
-                                        &mut link_language,
-                                        next,
-                                        &next_diff,
-                                    )
-                                    .await
+                                    let Ok(next_rest) = self
+                                        .send_pending_row(&mut link_language, next, &next_diff)
+                                        .await
                                     else {
                                         return Err(refusal);
                                     };
@@ -1607,7 +1612,10 @@ impl PerspectiveInstance {
                     return Ok(());
                 }
                 log::debug!("💾 committing {} pending diffs...", pending_ids.len());
-                let committed_ids = match link_language.commit(pending_diffs.clone()).await {
+                let committed_ids = match self
+                    .commit_to_language(&mut link_language, pending_diffs.clone())
+                    .await
+                {
                     // Spec §5.2 splits perspective-commit (write) from
                     // perspective-sync (revision read), so a spec-compliant
                     // flat language that implements only perspective-commit
@@ -1630,7 +1638,10 @@ impl PerspectiveInstance {
                     Err(e) => {
                         let (oldest, oldest_ids) =
                             crate::db_backend::db_backend().get_pending_diffs(&uuid, Some(1))?;
-                        match link_language.commit(oldest.clone()).await {
+                        match self
+                            .commit_to_language(&mut link_language, oldest.clone())
+                            .await
+                        {
                             Ok(_) => oldest_ids,
                             Err(refusal) => {
                                 // The batch's other rows, merged on their own: the
@@ -1643,7 +1654,11 @@ impl PerspectiveInstance {
                                     .collect();
                                 let rest = crate::db_backend::db_backend()
                                     .get_pending_diffs_among(&uuid, &rest_ids)?;
-                                if link_language.commit(rest).await.is_err() {
+                                if self
+                                    .commit_to_language(&mut link_language, rest)
+                                    .await
+                                    .is_err()
+                                {
                                     return Err(e.context(format!(
                                         "a batch of {} diffs",
                                         pending_ids.len()
@@ -1824,7 +1839,8 @@ impl PerspectiveInstance {
                     }
                 };
                 if immediate {
-                    link_language.commit(diff.clone()).await
+                    self.commit_to_language(&mut link_language, diff.clone())
+                        .await
                 } else {
                     queue_reason = Some("a commit burst is debounced");
                     Ok(None)
@@ -1959,6 +1975,7 @@ impl PerspectiveInstance {
         // Write to SPARQL store (primary storage for links). Only what was
         // applied is decorated and published, with what the diff's
         // tombstones did folded in.
+        self.record_inbound_diff();
         let (applied, effects) = self.persist_remote_diff(store_diff)?;
         drop(signers);
         // Synced links count like a local write, for no caller: the

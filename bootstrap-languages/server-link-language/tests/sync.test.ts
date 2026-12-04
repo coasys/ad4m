@@ -976,3 +976,46 @@ describe("sync: what the room holds", () => {
         assert.deepEqual(await syncModule.missing([link]), [link]);
     });
 });
+
+describe("sync: syncStatus (perspectiveSyncStatus)", () => {
+    it("before any pull it names the cursor 0 and no held entry, and leaves out the head and the pull time", () => {
+        setup();
+        assert.deepEqual(syncModule.syncStatus(), { cursor: 0, heldEntries: 0 });
+    });
+
+    it("after a pull it names the cursor, the room's head and when the pull ended", async () => {
+        const { server } = setup();
+        for (const link of manyLinks(3)) await server.commit({ additions: [link] }, TEST_KEY);
+        const before = Date.now();
+
+        await syncModule.catchUp();
+
+        const status = syncModule.syncStatus();
+        assert.equal(status.cursor, 3);
+        assert.equal(status.roomHead, 3);
+        assert.equal(status.heldEntries, 0);
+        assert.ok(status.lastPullAt >= before && status.lastPullAt <= Date.now(), `${status.lastPullAt}`);
+    });
+
+    it("a push moves the head, and an entry no key opens counts as held", async () => {
+        const { server } = setup();
+        keyRing = null;
+        cursorAt(server, 0);
+        await syncModule.receivePush(await server.commit({ additions: [makeLink()] }, TEST_KEY));
+
+        assert.deepEqual(syncModule.syncStatus(), { cursor: 1, roomHead: 1, heldEntries: 1 });
+    });
+
+    it("a failed pull leaves the last good pull's time", async () => {
+        const { server, transport } = setup();
+        await syncModule.catchUp();
+        const good = syncModule.syncStatus().lastPullAt;
+        assert.equal(typeof good, "number");
+        await server.commit({ additions: [makeLink()] }, TEST_KEY);
+        transport.route((url) => new URL(url).pathname.endsWith("/sync"), () => jsonResponse({ error: "down" }, 500));
+
+        await assert.rejects(() => syncModule.catchUp());
+
+        assert.equal(syncModule.syncStatus().lastPullAt, good);
+    });
+});

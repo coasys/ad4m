@@ -47,6 +47,9 @@ pub struct Language {
     /// Test-only: answers [`Self::missing`] in place of the language runtime.
     #[cfg(test)]
     test_missing: Option<TestMissing>,
+    /// Test-only: answers [`Self::sync`] in place of the language runtime.
+    #[cfg(test)]
+    test_sync: Option<TestSync>,
 }
 
 #[cfg(test)]
@@ -59,6 +62,21 @@ pub(crate) type TestRender = Arc<dyn Fn() -> Result<Option<Perspective>, AnyErro
 #[cfg(test)]
 pub(crate) type TestMissing =
     Arc<dyn Fn(&[LinkExpression]) -> Result<Option<Vec<LinkExpression>>, AnyError> + Send + Sync>;
+
+#[cfg(test)]
+pub(crate) type TestSync = Arc<dyn Fn() -> Result<(), AnyError> + Send + Sync>;
+
+/// A language's report on its sync: named strings, numbers and booleans.
+pub type SyncReport = std::collections::BTreeMap<String, SyncReportValue>;
+
+/// One value of a [`SyncReport`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum SyncReportValue {
+    Bool(bool),
+    Number(f64),
+    Text(String),
+}
 
 fn parse_revision(js_result: String) -> Result<Option<String>, AnyError> {
     if let Ok(maybe_revision) = serde_json::from_str::<Option<ByteArray>>(&js_result) {
@@ -86,6 +104,8 @@ impl Language {
             test_render: None,
             #[cfg(test)]
             test_missing: None,
+            #[cfg(test)]
+            test_sync: None,
         }
     }
 
@@ -116,6 +136,19 @@ impl Language {
         Self {
             capabilities: Arc::new(capabilities),
             test_missing: Some(missing),
+            ..self
+        }
+    }
+
+    /// Test seam: `sync` answers with `sync`, and the language has
+    /// `Capability::PerspectiveSync`.
+    #[cfg(test)]
+    pub(crate) fn with_test_sync(self, sync: TestSync) -> Self {
+        let mut capabilities = (*self.capabilities).clone();
+        capabilities.insert(Capability::PerspectiveSync);
+        Self {
+            capabilities: Arc::new(capabilities),
+            test_sync: Some(sync),
             ..self
         }
     }
@@ -175,6 +208,10 @@ impl Language {
 // ---------------------------------------------------------------------------
 impl Language {
     pub async fn sync(&mut self) -> Result<(), AnyError> {
+        #[cfg(test)]
+        if let Some(sync) = &self.test_sync {
+            return sync();
+        }
         if !self.has(Capability::PerspectiveSync) {
             return Ok(());
         }
@@ -265,6 +302,29 @@ impl Language {
                 &script,
                 AgentContext::main_agent(),
                 CallKind::Ordered,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        Ok(serde_json::from_str(&result)?)
+    }
+
+    /// The language's own report on its sync (`perspectiveSyncStatus`): named values read
+    /// from its local state. `None` when the language lacks `Capability::PerspectiveStatus`
+    /// or reports nothing. The caller bounds the wait: a language busy in a long call
+    /// answers late.
+    pub async fn sync_status(&self) -> Result<Option<SyncReport>, AnyError> {
+        if !self.has(Capability::PerspectiveStatus) {
+            return Ok(None);
+        }
+        let controller = LanguageController::global_instance();
+        let script = r#"JSON.stringify((await language.perspectiveSyncStatus()) ?? null)"#;
+        // Concurrent: it reads local state, and must not wait behind a commit.
+        let result = controller
+            .call_language(
+                &self.address,
+                script,
+                AgentContext::main_agent(),
+                CallKind::Concurrent,
             )
             .await
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;

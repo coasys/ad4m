@@ -19,6 +19,7 @@ The **server link language** (`@coasys/server-link-language`) syncs a neighbourh
 8. `render()` returns null and `currentRevision()` the revision at the cursor. `perspective-sync.missing` asks `/missing` and answers only when no entry is held and the reply's sequence is the cursor.
 9. Telepresence: online roster, signals and broadcasts over the WebSocket.
 10. Sync status (`emitSyncStateChange`): `Synced` after a commit, a pull and a WebSocket open; `LinkLanguageInstalledButNotSynced` when the pull fails during `perspectiveSyncSync` and on a WebSocket close. `perspectiveSyncSync` (`performSync`) never throws, and runs the key grants (`performKeyGrants`) whether its pull succeeded or not.
+11. Its report for [Neighbourhood status](../../perspectives/neighbourhoods/status.md) (`perspectiveSyncStatus`, `syncStatus` in `src/sync.ts`): `cursor`, `heldEntries`, `roomHead` (the highest sequence a render, a `/sync` page or a push named), `lastPullAt` (the last pull without an error) and `socketConnected`. All are read from memory and the store, without the network.
 
 Every commit on the wire is one sealed batch, with ciphertext and nonce in base64; an inbound entry that is not a batch is skipped.
 
@@ -28,7 +29,7 @@ Every commit on the wire is one sealed batch, with ciphertext and nonce in base6
 
 - [bootstrap-languages/server-link-language/AGENTS.md](../../../bootstrap-languages/server-link-language/AGENTS.md), [README.md](../../../bootstrap-languages/server-link-language/README.md): design notes.
 - [bootstrap-languages/server-link-language/index.ts](../../../bootstrap-languages/server-link-language/index.ts): `defineLanguage`, template variables, module state, `setupKeyRing`.
-- [src/sync.ts](../../../bootstrap-languages/server-link-language/src/sync.ts): `commit`, `receive`, `receivePush`, `catchUp`, `renderRoom`, `tail`, `performSync`, `retryHeld`, `missing`.
+- [src/sync.ts](../../../bootstrap-languages/server-link-language/src/sync.ts): `commit`, `receive`, `receivePush`, `catchUp`, `renderRoom`, `tail`, `performSync`, `retryHeld`, `missing`, `syncStatus`.
 - [src/encryption.ts](../../../bootstrap-languages/server-link-language/src/encryption.ts): `sealToDid`, `buildKeyRing`, `sealBatch`, `openBatch`.
 - [src/room-keys.ts](../../../bootstrap-languages/server-link-language/src/room-keys.ts): `adminRotates`, `adminRotationStep`, `afterFailedKeyRead`, rotation and grants.
 - [src/store.ts](../../../bootstrap-languages/server-link-language/src/store.ts): the cursor and the held entries (`held/<sequence>`).

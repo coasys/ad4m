@@ -170,6 +170,11 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   not the cursor (an entry not applied yet may remove a link). A link with
   an empty predicate is missing only when both its wire forms (predicate
   absent and `""`) are.
+- **`status()` reads no network.** `sync.status` (export
+  `perspectiveSyncStatus`) returns `syncStatus()` from `src/sync.ts`
+  (`cursor`, `heldEntries`, and once known `roomHead` and `lastPullAt`) plus
+  `socketConnected`. The executor waits 1 s for it in `perspective.status`,
+  so it reads only module state and the store.
 - **A commit is one sealed batch.** `sealBatch` brotli-compresses the JSON
   `{additions, removals}` (the `CompressionStream` the runtime provides:
   Deno's runs at quality 6, Node's in the tests at 11, which is slower),

@@ -267,6 +267,7 @@ export async function receivePush(entry: unknown): Promise<void> {
         console.error("[server-link-language] ignoring a pushed diff without a sequence and a revision");
         return;
     }
+    _roomHead = Math.max(_roomHead ?? 0, entry.sequence);
     await receive(entry, false);
     if (entry.sequence > store.cursorSequence()) {
         void catchUp().catch((err) => console.error("[server-link-language] pull after a gap in the pushes failed:", err));
@@ -456,6 +457,7 @@ async function renderRoom(): Promise<void> {
         const page: RenderResponse = await withToken((token) => api.fetchRender(config, token, from, pinned));
         pages++;
         upto = page.upto;
+        _roomHead = page.upto;
         for (const entry of page.entries) await receive(entry, true);
         if (page.next === null) {
             const end = { sequence: page.upto, revision: page.revision };
@@ -482,6 +484,7 @@ async function tail(): Promise<boolean> {
     for (;;) {
         const from = since;
         const res = await withToken((token) => api.fetchSync(config, token, from));
+        _roomHead = res.sequence;
         if (res.sequence < from) return false;
         console.debug(
             `[server-link-language] pull: since=${from}, ${res.entries.length} entr(ies), head=${res.sequence}` +
@@ -522,7 +525,28 @@ async function pull(): Promise<void> {
         }
     }
     await retryHeld();
+    _lastPullAt = Date.now();
     emitSyncStateSafe("Synced");
+}
+
+/** The room's head as the server last named it (a `/sync` or `/render` answer, or a push); null before the first. */
+let _roomHead: number | null = null;
+/** When the last pull ended without an error, Unix ms; null before the first. */
+let _lastPullAt: number | null = null;
+
+/**
+ * The figures of `perspectiveSyncStatus()` this module knows, from memory and the
+ * language's storage: the cursor, the room's head, the held entries and the last pull.
+ * A value it does not know yet is left out.
+ */
+export function syncStatus(): Record<string, number> {
+    const status: Record<string, number> = {
+        cursor: store.cursorSequence(),
+        heldEntries: store.heldEntries().length,
+    };
+    if (_roomHead !== null) status.roomHead = _roomHead;
+    if (_lastPullAt !== null) status.lastPullAt = _lastPullAt;
+    return status;
 }
 
 const _pull = new Rerun(pull);
@@ -568,6 +592,8 @@ export async function performSync(): Promise<PerspectiveDiff> {
 export function _resetSyncStateForTests(): void {
     _inbound = Promise.resolve();
     _pull.reset();
+    _roomHead = null;
+    _lastPullAt = null;
 }
 
 // ---------------------------------------------------------------------------

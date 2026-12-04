@@ -22,6 +22,9 @@ import type { AgentReply } from "../generated/api/AgentReply";
 import type { PerspectiveQueryLinksParams } from "../generated/api/PerspectiveQueryLinksParams";
 import type { JsonValue } from "../generated/api/serde_json/JsonValue";
 import type { FlowFiredEntry } from "../generated/api/FlowFiredEntry";
+import type { PerspectiveStatus } from "../generated/api/PerspectiveStatus";
+import type { LanguageLog } from "../generated/api/LanguageLog";
+import type { LanguageLogLevel } from "../generated/api/LanguageLogLevel";
 import type {
     MutateOp, PerspectiveMutateResult, RegisterResult, Returns, ShapeJson, ShapeSummary,
 } from "../generated/api";
@@ -128,6 +131,25 @@ export class PerspectiveClient {
     async snapshotByUUID(uuid: string): Promise<Perspective|null> {
         const snapshot = await this.#apiClient.call('perspective.snapshot', { uuid })
         return snapshot ? new Perspective(snapshot.links.map(LinkExpression.fromWire)) : null
+    }
+
+    /**
+     * The state of the perspective and what its neighbourhood costs: sync, outbound queue,
+     * inbound diffs, store, link language. For the perspective's owners and the operator;
+     * another agent gets a 404. Reads what the executor holds: no network wait.
+     */
+    async status(uuid: string): Promise<PerspectiveStatus> {
+        return this.#apiClient.call('perspective.status', { uuid })
+    }
+
+    /**
+     * The newest log lines of the perspective's link language, oldest first. `after` is the
+     * last `seq` the caller has (pass the previous result's `next` to follow); `minLevel`
+     * keeps that level and the more severe ones. `dropped` is true when lines after `after`
+     * left the ring (at most 2,000 lines or 512 KB). Same access as `status`.
+     */
+    async languageLog(uuid: string, options: { after?: number, minLevel?: LanguageLogLevel } = {}): Promise<LanguageLog> {
+        return this.#apiClient.call('perspective.languageLog', { uuid, ...options })
     }
 
     async queryLinks(uuid: string, query: LinkQuery, options?: CallOptions): Promise<LinkExpression[]> {

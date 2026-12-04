@@ -34,7 +34,7 @@ use tokio::sync::OnceCell;
 use crate::ai_sessions::types::{AiSession, AiSessionMessage, AiSessionUpdate};
 use crate::db::{
     Ad4mDb, Ad4mDbResult, ComputeLogEntry, FlowReplicaStateRow, GrantRow, JoinRow,
-    OperatorRecordRow, PaymentRequest,
+    OperatorRecordRow, PaymentRequest, PendingDiffCounts,
 };
 use crate::secret::Secret;
 use crate::types::{
@@ -395,6 +395,7 @@ macro_rules! ad4m_db_methods {
             fn clear_pending_diffs(&self, perspective_uuid: &str, ids: Vec<u64>) -> Ad4mDbResult<()>;
             fn replace_pending_diff(&self, perspective_uuid: &str, id: u64, diff: &PerspectiveDiff) -> Ad4mDbResult<()>;
             fn park_pending_diffs(&self, perspective_uuid: &str, ids: Vec<u64>) -> Ad4mDbResult<()>;
+            fn pending_diff_counts(&self, perspective_uuid: &str) -> Ad4mDbResult<PendingDiffCounts>;
             fn get_unsent_additions(&self, perspective_uuid: &str) -> Ad4mDbResult<Vec<LinkExpression>>;
 
             // Identity: the operator record, the identity each local agent speaks for, the

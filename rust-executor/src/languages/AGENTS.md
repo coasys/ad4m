@@ -10,8 +10,10 @@ Language in its own Deno isolate on its own OS thread. Split plan: spec item 9.
 |---|---|
 | `mod.rs` (2.9k, no tests) | `LanguageController` global (`LanguageController::global_instance()`; lazily self-initialises). Load/unload runtimes, `call_language` (the one script-call entry, `execute_on_language[_with_context]` for the ordered default), install from address / bundle, system languages, settings, `language_by_ref` (306 lines), expression get/create/interact, **and** neighbourhood create/get + Holochain DNA templating (both moving out) |
 | `language_runtime.rs` | One runtime = thread + `JsCore::new_for_language` + request channel; the request loop (ordered calls and reads, all on one task); each call's `AgentContext` registered for its script's agent token |
-| `language_runtime_handle.rs` | Cloneable handle: send JS source string, await result |
+| `language_runtime_handle.rs` | Cloneable handle: send JS source string, await result; `heap()`; `log`, the runtime's log ring |
+| `language_log.rs` | `LanguageLogRing`: one per runtime, at most 2,000 lines or 512 KB, in memory only. Fed by the script's `console.*` (`push_on_thread`, through the thread-local `set_thread_ring` sets at thread start) and by the runtime's own lines about the language (failed operation, long queue wait, deadline, busy or closed channel). Read by `perspective.languageLog` |
 | `call_deadline_tests.rs` | Calls into one runtime through a real handle: the call deadline, send order, the agent a call signs as; `#[ignore]` benchmarks |
+| `runtime_status_tests.rs` | A live runtime's heap figures, and console lines of two runtimes each in their own ring |
 | `language.rs` | `Language` struct: executor-side view (name, address, adapters present) |
 | `conductor_languages.rs` | `load_link_and_installed_languages`: the system-language steps whose constructors wait for the Holochain conductor (known link languages, installed languages). Run in the background after generate/unlock by `agent::conductor_startup` |
 | `language_context.rs`, `capability.rs`, `literal.rs`, `byte_array.rs`, `error.rs`, `wasm_delegate.rs` | context passed at load, per-language capability grants, `Literal` codec, `LanguageError` |

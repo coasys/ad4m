@@ -1,0 +1,340 @@
+//! `perspective.status`: the state of one perspective and what its neighbourhood costs, read
+//! from what the executor holds. The sync loop, the commit path and the inbound path record
+//! their last outcome here, in memory: the records start empty at every executor start.
+
+use super::PerspectiveInstance;
+use crate::languages::language::{Language, SyncReport};
+use crate::languages::language_log::{LanguageLog, LanguageLogLevel};
+use crate::languages::language_runtime::LanguageHeap;
+use crate::languages::LanguageController;
+use crate::metrics::now_unix_ms;
+use crate::types::{PerspectiveDiff, PerspectiveState};
+use deno_core::error::AnyError;
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use ts_rs::TS;
+
+/// How long the status waits for the language's heap figures and for its report. A
+/// language busy in a long call answers late, and the status leaves those fields out.
+pub(crate) const LANGUAGE_ANSWER_DEADLINE: Duration = Duration::from_secs(1);
+
+/// The state of one perspective. Times are Unix milliseconds; counters run from the
+/// executor's start.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PerspectiveStatus {
+    pub uuid: String,
+    pub state: PerspectiveState,
+    pub sync: SyncStatus,
+    pub outbound: OutboundStatus,
+    pub inbound: InboundStatus,
+    pub store: StoreStatus,
+    /// The link language; absent for a private perspective. Its figures are the
+    /// neighbourhood's, shared by every local agent in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub language: Option<LanguageStatus>,
+    /// The local agents that own this perspective.
+    #[ts(type = "number")]
+    pub shared_with: u64,
+    /// The last client query on it, local link write, or inbound diff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub last_activity_at: Option<u64>,
+}
+
+/// The link language's `sync()`, as the sync loop last ran it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SyncStatus {
+    /// The last sync that succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub last_at: Option<u64>,
+    /// The last sync that failed, and its error. Later than `lastAt` while sync fails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub last_error_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_error: Option<String>,
+    /// When the loop syncs next, at the latest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub next_at: Option<u64>,
+}
+
+/// Local writes on their way to the link language.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OutboundStatus {
+    /// Diffs waiting in the queue, and their stored bytes.
+    #[ts(type = "number")]
+    pub queued_diffs: u64,
+    #[ts(type = "number")]
+    pub queued_bytes: u64,
+    /// Diffs taken out of the queue after the language refused them: never sent again.
+    #[ts(type = "number")]
+    pub parked_diffs: u64,
+    /// The last commit the language accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub last_commit_at: Option<u64>,
+    /// The error of the last commit the language failed, until one is accepted again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_commit_error: Option<String>,
+}
+
+/// What the link language delivered.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct InboundStatus {
+    /// The last diff the language delivered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub last_diff_at: Option<u64>,
+    /// Links written to and removed from the store, from local writes and inbound diffs.
+    #[ts(type = "number")]
+    pub links_added: u64,
+    #[ts(type = "number")]
+    pub links_removed: u64,
+}
+
+/// The links the store holds.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct StoreStatus {
+    #[ts(type = "number")]
+    pub links: u64,
+    /// Of `links`, the ones shared with the neighbourhood.
+    #[ts(type = "number")]
+    pub shared_links: u64,
+}
+
+/// The neighbourhood's link language and what it costs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct LanguageStatus {
+    pub address: String,
+    /// Whether the language's runtime is in memory now. When it is not, `heap` and
+    /// `report` are absent and the call counters are 0.
+    pub loaded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub heap: Option<LanguageHeap>,
+    /// The size of the language's storage directory on disk.
+    #[ts(type = "number")]
+    pub storage_bytes: u64,
+    /// Calls into the language since its runtime started.
+    #[ts(type = "number")]
+    pub calls: u64,
+    #[ts(type = "number")]
+    pub errors: u64,
+    #[ts(type = "number")]
+    pub in_flight: i64,
+    pub mean_call_ms: f64,
+    /// The language's own report (`perspectiveSyncStatus`), when it exports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "Record<string, string | number | boolean>")]
+    pub report: Option<SyncReport>,
+}
+
+/// The last outcomes the loops recorded (`PerspectiveInstance::status_records`).
+#[derive(Debug, Default)]
+pub(crate) struct StatusRecords {
+    sync: SyncStatus,
+    last_commit_at: Option<u64>,
+    last_commit_error: Option<String>,
+    last_diff_at: Option<u64>,
+}
+
+impl PerspectiveInstance {
+    fn records(&self) -> std::sync::MutexGuard<'_, StatusRecords> {
+        self.status_records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Records a `sync()` of the sync loop and when the loop syncs next.
+    pub(super) fn record_sync(&self, result: &Result<(), AnyError>, next_in: Duration) {
+        let now = now_unix_ms();
+        let mut records = self.records();
+        match result {
+            Ok(()) => records.sync.last_at = Some(now),
+            Err(e) => {
+                records.sync.last_error_at = Some(now);
+                records.sync.last_error = Some(format!("{e:#}"));
+            }
+        }
+        records.sync.next_at = Some(now.saturating_add(next_in.as_millis() as u64));
+    }
+
+    /// Records a diff the link language delivered.
+    pub(super) fn record_inbound_diff(&self) {
+        self.records().last_diff_at = Some(now_unix_ms());
+    }
+
+    /// `link_language.commit(diff)`, with its outcome recorded: every commit to the link
+    /// language goes through here.
+    pub(crate) async fn commit_to_language(
+        &self,
+        link_language: &mut Language,
+        diff: PerspectiveDiff,
+    ) -> Result<Option<String>, AnyError> {
+        let result = link_language.commit(diff).await;
+        let mut records = self.records();
+        match &result {
+            Ok(_) => {
+                records.last_commit_at = Some(now_unix_ms());
+                records.last_commit_error = None;
+            }
+            Err(e) => records.last_commit_error = Some(format!("{e:#}")),
+        }
+        result
+    }
+
+    /// The status of this perspective. Reads memory, the pending-diff table and the store;
+    /// asks the language only for its heap and report, each bounded by
+    /// [`LANGUAGE_ANSWER_DEADLINE`]. Never waits for the network.
+    pub async fn status(&self) -> Result<PerspectiveStatus, AnyError> {
+        let handle = self.persisted.snapshot();
+        let queue = crate::db_backend::db_backend().pending_diff_counts(&self.uuid)?;
+        let store = self.sparql_store.clone();
+        let (links, shared_links) =
+            tokio::task::spawn_blocking(move || store.link_counts()).await??;
+        let (sync, last_commit_at, last_commit_error, last_diff_at) = {
+            let records = self.records();
+            (
+                records.sync.clone(),
+                records.last_commit_at,
+                records.last_commit_error.clone(),
+                records.last_diff_at,
+            )
+        };
+        let language = match &handle.neighbourhood {
+            Some(neighbourhood) => Some(
+                self.language_status(&neighbourhood.data.link_language)
+                    .await,
+            ),
+            None => None,
+        };
+        let last_activity_at = self.metrics.last_activity_at().max(last_diff_at);
+        Ok(PerspectiveStatus {
+            uuid: handle.uuid,
+            state: handle.state,
+            sync,
+            outbound: OutboundStatus {
+                queued_diffs: queue.queued,
+                queued_bytes: queue.queued_bytes,
+                parked_diffs: queue.parked,
+                last_commit_at,
+                last_commit_error,
+            },
+            inbound: InboundStatus {
+                last_diff_at,
+                links_added: self.metrics.links_added.load(Ordering::Relaxed),
+                links_removed: self.metrics.links_removed.load(Ordering::Relaxed),
+            },
+            store: StoreStatus {
+                links,
+                shared_links,
+            },
+            language,
+            shared_with: handle
+                .owners
+                .as_ref()
+                .map(|owners| owners.len() as u64)
+                .filter(|&n| n > 0)
+                // A perspective without owners belongs to the main agent.
+                .unwrap_or(1),
+            last_activity_at,
+        })
+    }
+
+    /// The link language at `address`: its runtime figures when it is loaded, and the size
+    /// of its storage directory.
+    async fn language_status(&self, address: &str) -> LanguageStatus {
+        let dir = crate::utils::language_storage_directory(address);
+        let storage_bytes = tokio::task::spawn_blocking(move || crate::metrics::dir_bytes(&dir))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        let runtime = LanguageController::global_instance()
+            .loaded_runtime(address)
+            .await;
+        let Some(runtime) = runtime else {
+            return LanguageStatus {
+                address: address.to_string(),
+                loaded: false,
+                heap: None,
+                storage_bytes,
+                calls: 0,
+                errors: 0,
+                in_flight: 0,
+                mean_call_ms: 0.0,
+                report: None,
+            };
+        };
+        let attached = self.link_language.read().await.clone();
+        let heap = tokio::time::timeout(LANGUAGE_ANSWER_DEADLINE, runtime.heap());
+        let report = async {
+            let language = attached?;
+            tokio::time::timeout(LANGUAGE_ANSWER_DEADLINE, language.sync_status())
+                .await
+                .ok()?
+                .ok()?
+        };
+        let (heap, report) = tokio::join!(heap, report);
+        let row = crate::metrics::LanguageRow::of(address, None, &runtime.call_stats);
+        LanguageStatus {
+            address: address.to_string(),
+            loaded: true,
+            heap: heap.ok().and_then(Result::ok),
+            storage_bytes,
+            calls: row.calls,
+            errors: row.errors,
+            in_flight: row.in_flight,
+            mean_call_ms: if row.calls == 0 {
+                0.0
+            } else {
+                row.call_micros as f64 / row.calls as f64 / 1000.0
+            },
+            report,
+        }
+    }
+
+    /// The log lines of this perspective's link language after `after`, at `min_level` or
+    /// more severe; `None` for a perspective with no neighbourhood. A language that is not
+    /// loaded has no lines.
+    pub async fn language_log(
+        &self,
+        after: Option<u64>,
+        min_level: Option<LanguageLogLevel>,
+    ) -> Option<LanguageLog> {
+        let address = self.persisted.snapshot().neighbourhood?.data.link_language;
+        let log = match LanguageController::global_instance()
+            .loaded_runtime(&address)
+            .await
+        {
+            Some(runtime) => runtime.log.read(after, min_level),
+            None => LanguageLog {
+                next: after.unwrap_or(0),
+                ..Default::default()
+            },
+        };
+        Some(log)
+    }
+}
+
+#[cfg(test)]
+#[path = "status_tests.rs"]
+mod tests;

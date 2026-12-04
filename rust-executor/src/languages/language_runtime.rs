@@ -2,6 +2,7 @@ use crate::agent::AgentContext;
 use crate::js_core::agent_extension::{forget_call_agent, register_call_agent};
 use crate::js_core::JsCore;
 use crate::languages::capability::{detection_script, parse_capability_list, Capability};
+use crate::languages::language_log::push_on_thread;
 use crate::languages::LanguageContext;
 use futures::future::LocalBoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -97,6 +98,37 @@ pub(crate) enum LanguageOperation {
     LoadLanguage(JsonValue),
     RegisterCallbacks,
     Teardown,
+    /// The isolate's heap (`LanguageHeap` as JSON). Runs no JS: the loop answers it as it
+    /// arrives, beside every call, so a language busy with a call still answers.
+    HeapStats,
+}
+
+/// A language isolate's V8 heap, in bytes (`v8::HeapStatistics`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct LanguageHeap {
+    #[ts(type = "number")]
+    pub used_bytes: u64,
+    #[ts(type = "number")]
+    pub total_bytes: u64,
+    /// The heap size V8 stops at (out of memory).
+    #[ts(type = "number")]
+    pub limit_bytes: u64,
+}
+
+impl LanguageHeap {
+    fn of(js_core: &JsCore) -> Result<String, String> {
+        let stats = js_core
+            .heap_statistics()
+            .ok_or_else(|| "the isolate is in use".to_string())?;
+        serde_json::to_string(&LanguageHeap {
+            used_bytes: stats.used_heap_size() as u64,
+            total_bytes: stats.total_heap_size() as u64,
+            limit_bytes: stats.heap_size_limit() as u64,
+        })
+        .map_err(|e| e.to_string())
+    }
 }
 
 impl LanguageOperation {
@@ -108,6 +140,7 @@ impl LanguageOperation {
             LanguageOperation::LoadLanguage(..) => "LoadLanguage",
             LanguageOperation::RegisterCallbacks => "RegisterCallbacks",
             LanguageOperation::Teardown => "Teardown",
+            LanguageOperation::HeapStats => "HeapStats",
         }
     }
 
@@ -117,7 +150,13 @@ impl LanguageOperation {
 
     /// Loading, callback registration and teardown: they run with no call beside them.
     pub fn is_lifecycle(&self) -> bool {
-        !matches!(self, LanguageOperation::Execute(..))
+        matches!(
+            self,
+            LanguageOperation::LoadModule(..)
+                | LanguageOperation::LoadLanguage(..)
+                | LanguageOperation::RegisterCallbacks
+                | LanguageOperation::Teardown
+        )
     }
 }
 
@@ -476,6 +515,14 @@ impl LanguageRuntime {
                     operation.name(),
                     waited.as_millis()
                 );
+                push_on_thread(
+                    log::Level::Warn,
+                    &format!(
+                        "{} waited {} ms in queue",
+                        operation.name(),
+                        waited.as_millis()
+                    ),
+                );
             } else {
                 debug!(
                     "📚 [lang:{}] {} waited {} ms in queue",
@@ -532,6 +579,7 @@ impl LanguageRuntime {
                 })
             }
             LanguageOperation::Teardown => self.teardown(id).await.map(|_| String::new()),
+            LanguageOperation::HeapStats => LanguageHeap::of(&self.js_core),
         }
     }
 
@@ -558,7 +606,10 @@ impl LanguageRuntime {
         let addr = &self.language_address;
         match &done.result {
             Err(e) if done.skipped => debug!("[lang:{}] {}", addr, e),
-            Err(e) => error!("[lang:{}] Operation failed: {}", addr, e),
+            Err(e) => {
+                error!("[lang:{}] Operation failed: {}", addr, e);
+                push_on_thread(log::Level::Error, &format!("Operation failed: {e}"));
+            }
             Ok(_) => debug!("[lang:{}] Operation completed successfully", addr),
         }
         {
@@ -668,6 +719,12 @@ impl LanguageRuntime {
                                 // Queued: the next pass of the loop starts it — or
                                 // not — by the same rule as the requests already
                                 // waiting.
+                                // A heap read runs no JS: answered now, beside
+                                // whatever runs or waits.
+                                Some(request) if matches!(request.operation, LanguageOperation::HeapStats) => {
+                                    queued.lock().unwrap().remove(&request.id);
+                                    let _ = request.response_tx.send(LanguageHeap::of(&js_core));
+                                }
                                 Some(request) => queue.push_back(request),
                                 None => closed = true,
                             }
@@ -693,6 +750,10 @@ impl LanguageRuntime {
                         event_loop_result = js_core.event_loop() => {
                             if let Err(err) = event_loop_result {
                                 warn!("[lang:{}] Event loop error: {}", addr, err);
+                                push_on_thread(
+                                    log::Level::Warn,
+                                    &format!("Event loop error: {err}"),
+                                );
                             }
                         }
                     }

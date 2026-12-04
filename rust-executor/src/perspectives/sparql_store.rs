@@ -3351,6 +3351,43 @@ impl SparqlStore {
         ))?)
     }
 
+    /// `(links, shared)`: how many links the store holds, and how many of them are Shared.
+    /// A link stated both Local and Shared counts as Shared, as a read takes it. Index scans
+    /// over the status annotations, without a query.
+    pub(crate) fn link_counts(&self) -> Result<(u64, u64), Error> {
+        let status = NamedNodeRef::new_unchecked(ONT_STATUS);
+        let shared_status = literal(status_str(&LinkStatus::Shared));
+        let local_status = literal(status_str(&LinkStatus::Local));
+        let mut shared = 0;
+        for quad in self.store.quads_for_pattern(
+            None,
+            Some(status),
+            Some(shared_status.as_ref().into()),
+            Some(GraphNameRef::DefaultGraph),
+        ) {
+            quad?;
+            shared += 1;
+        }
+        let mut local_only = 0;
+        for quad in self.store.quads_for_pattern(
+            None,
+            Some(status),
+            Some(local_status.as_ref().into()),
+            Some(GraphNameRef::DefaultGraph),
+        ) {
+            let quad = quad?;
+            if !self.store.contains(QuadRef::new(
+                quad.subject.as_ref(),
+                status,
+                shared_status.as_ref(),
+                GraphNameRef::DefaultGraph,
+            ))? {
+                local_only += 1;
+            }
+        }
+        Ok((shared + local_only, shared))
+    }
+
     /// `(predicate, other end)` of every link triple with `node` at either
     /// end, and with `predicate` when one is given, other ends in wire
     /// spelling. `None` when there are more than `limit`: the caller asked to
@@ -8407,6 +8444,26 @@ mod tests {
         assert!(store.holds_shared(&read_back).unwrap());
         assert!(!store.holds_shared(&local).unwrap());
         assert!(!store.holds_shared(&removed).unwrap());
+    }
+
+    /// `link_counts` counts each held link once, Shared ones apart, and not a removed one.
+    #[test]
+    fn link_counts_count_held_links_and_the_shared_ones() {
+        let signer = TestSigner::generate();
+        let store = new_service();
+        assert_eq!(store.link_counts().unwrap(), (0, 0));
+        let shared = make_link(&signer, "ad4m://s", "test://pred", "test://shared");
+        let local = LinkExpression {
+            status: Some(LinkStatus::Local),
+            ..make_link(&signer, "ad4m://s", "test://pred", "test://local")
+        };
+        let removed = make_link(&signer, "ad4m://s", "test://pred", "test://removed");
+        for link in [&shared, &local, &removed] {
+            store.add_link(link).unwrap();
+        }
+        assert_eq!(store.link_counts().unwrap(), (3, 2));
+        store.remove_link(&removed).unwrap();
+        assert_eq!(store.link_counts().unwrap(), (2, 1));
     }
 
     #[tokio::test]

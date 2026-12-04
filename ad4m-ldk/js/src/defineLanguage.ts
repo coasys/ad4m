@@ -64,6 +64,10 @@ export interface PerspectiveSyncCapability {
      *  not know what the remote holds. Optional: when present, the executor's
      *  fallback sync asks this in batches instead of calling `render()`. */
     missing?(links: LinkExpression[]): Promise<LinkExpression[] | null>;
+    /** The language's own sync figures for `perspective.status` (`language.report`): flat
+     *  values only. It must answer from memory and local storage, without the network:
+     *  the executor waits 1 s for it. Optional. */
+    status?(): Promise<Record<string, string | number | boolean>> | Record<string, string | number | boolean>;
 }
 
 export interface PerspectiveQueryCapability {
@@ -327,6 +331,7 @@ export interface FlatLanguageExports {
     perspectiveSyncRender?(): Promise<Perspective | { links: any[] } | null>;
     perspectiveSyncCurrentRevision?(): Promise<string | null> | string | null;
     perspectiveSyncMissing?(links: LinkExpression[]): Promise<LinkExpression[] | null>;
+    perspectiveSyncStatus?(): Promise<Record<string, string | number | boolean>> | Record<string, string | number | boolean>;
 
     // Perspective-query
     perspectiveQuerySupportedKinds?(): string[];
@@ -441,6 +446,7 @@ export function defineLanguage(spec: LanguageSpec): FlatLanguageExports {
         // Only when defined: the executor detects the capability by the
         // export, and a default answering null would fail every fallback pass.
         if (s.missing) out.perspectiveSyncMissing = s.missing.bind(s);
+        if (s.status) out.perspectiveSyncStatus = s.status.bind(s);
     }
 
     // Perspective-query
