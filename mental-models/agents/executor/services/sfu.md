@@ -1,6 +1,6 @@
 # SFU
 
-The **SFU** (selective forwarding unit) is a WebRTC media server inside the executor, built on `str0m`. It holds **SFU rooms**, keyed by neighbourhood URL and room name. Each participant sends its media once, and the SFU forwards it to the others. A neighbourhood's **call policy** decides whether its calls use the SFU. The SFUs of several executors can form a **cascade** and pipe media between them.
+The **SFU** (selective forwarding unit) is a WebRTC media server inside the executor, built on `str0m`. It holds **SFU rooms**, keyed by neighbourhood URL and room name. Each participant sends its media once, and the SFU forwards it to the others. It does not transcode, so every participant's connection negotiates only codecs that every browser decodes: Opus, VP8 and VP9. A neighbourhood's **call policy** decides whether its calls use the SFU. The SFUs of several executors can form a **cascade** and pipe media between them.
 
 **Why:** In a **mesh** call every participant uploads its stream to every other participant, which fails beyond a few people. An SFU on an always-on executor needs one upload per participant. Media needs native UDP sockets and real-time code, so the SFU is in the executor, not in a language. How an app opens a call is on [Neighbourhood calls](../../../perspectives/neighbourhoods/calls.md).
 
