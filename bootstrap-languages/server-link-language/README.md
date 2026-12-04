@@ -3,9 +3,10 @@
 An [AD4M](https://ad4m.dev) link language that syncs a perspective through a
 self-hosted [**link-server**](../../link-server/README.md)
 instance — HTTP for auth, commit, and catch-up sync; a native WebSocket for
-real-time diff push, presence, and telepresence. Every AD4M link-language capability is implemented:
-`perspective-commit`, `perspective-sync`, `perspective-query`, `peers`, and
-`telepresence`. Every room's links are end-to-end encrypted from creation:
+real-time diff push, presence, and telepresence. It implements
+`perspective-commit`, `perspective-sync`, `peers` and `telepresence`. It holds
+no link: the executor keeps the perspective, and the language keeps only its
+place in the room's log (so it has no `perspective-query`). Every room's links are end-to-end encrypted from creation:
 they leave the agent only as ciphertext, and there is no plaintext mode.
 Presence and telepresence signals are not encrypted (`src/telepresence.ts`):
 the link server relays them as sent.
@@ -97,7 +98,7 @@ Everything else happens automatically:
 
 - The language code downloads (with the server URL and room ID already filled in)
 - Your agent authenticates with the server using your DID
-- All existing links pull down to your local store
+- All existing links pull down to your perspective
 - A live connection opens for real-time updates
 
 No server address to type, no account to create, no configuration needed. The neighbourhood URL contains everything.
@@ -114,9 +115,10 @@ self-hosted HTTP+WebSocket server. One "room" = one AD4M neighbourhood.
 | Method & path | Purpose |
 |---|---|
 | `POST /rooms/:roomId/auth` | DID challenge-response. Step 1: `{did}` → `{challenge}`. Step 2: `{did, challenge, signature}` → `{token}`; the call that creates the room makes the caller its admin |
-| `POST /rooms/:roomId/commit` | Push one sealed batch `{batch: {ciphertext, nonce, key_version}, added, removed}`, the link hashes in the clear → `{sequence, revision}`, or `{revision}` alone when the commit changed nothing |
-| `GET /rooms/:roomId/sync?since=<sequence>` | One page (about 1 MB) of the diffs newer than `sequence` → `{diffs[] (each with its sequence), revision, sequence, next}` |
-| `GET /rooms/:roomId/render[?next=<cursor>]` | One page (about 1 MB) of the snapshot pinned at `upto` → `{links[], batches[] ({sequence, batch, hashes}), revision, sequence, upto, next}` |
+| `POST /rooms/:roomId/commit` | Push one sealed batch `{batch: {ciphertext, nonce, key_version}, added, removed}`, the link hashes in the clear → `{sequence, revision}`, or `{}` when the commit changed nothing |
+| `GET /rooms/:roomId/sync?since=<sequence>` | One page of the log entries after `sequence`: about 1 MB and at most 5000 link hashes (`added` plus `removed`), except that an entry larger than either limit goes alone on its page → `{entries[] ({sequence, batch, added, removed, revision}), sequence (the head), next}` |
+| `GET /rooms/:roomId/render?after=<sequence>[&upto=<sequence>]` | One page (the same limits as `/sync`) of the room's live links at the time of the request, from the entries in `(after, upto]` (`upto` is the head when absent): the entries that still add a live link, each with only those hashes in `added` and `removed: []` → `{entries[], upto, revision (at upto), next}` |
+| `POST /rooms/:roomId/missing` | `{hashes}` (at most 10000) → `{missing (the hashes the room does not hold), sequence (the head)}` |
 | `GET /rooms/:roomId/peers` | Connected agent DIDs → `{peers: string[]}` |
 | `GET /rooms/:roomId/revision` | `{revision, sequence}` |
 | `GET /rooms/:roomId/acl` | `{admin, members: [{did}]}` |
@@ -158,11 +160,11 @@ executor's language sandbox runs a full `deno_runtime` worker (not a bare
 
 | Module | Responsibility |
 |---|---|
-| `src/store.ts` | Local link store (indexed by source/target/predicate) + sync cursor (revision, sequence) + held links (inbound, waiting for a key) |
+| `src/store.ts` | The cursor (the last log entry applied and the room's revision after it) + the entries held for a key; no link |
 | `src/api.ts` | Typed HTTP client for every server endpoint |
 | `src/auth.ts` | DID challenge-response flow + token expiry tracking/refresh |
 | `src/ws-client.ts` | WebSocket lifecycle: connect, typed message dispatch, send queue, exponential-backoff reconnect |
-| `src/sync.ts` | Commit (stored locally once the server accepted it, not echoed back) / catch-up sync / cold-start bootstrap; the single inbound path |
+| `src/sync.ts` | Commit (not emitted back: the pull reads it from the log like any entry) / the pull (a fresh member's render, then the log from the cursor) / `missing`; the single inbound path |
 | `src/telepresence.ts` | Online-agent roster + outbound signal/broadcast/status |
 | `src/encryption.ts` | Room keys sealed to DIDs (through the executor), key ring, commit batches (brotli, then AES-256-GCM) |
 | `src/room-keys.ts` | Room admin's rotation and any member's grants of the versions it holds |
@@ -172,67 +174,82 @@ executor's language sandbox runs a full `deno_runtime` worker (not a bare
 
 The AD4M executor **discards the return value of `perspectiveSyncSync()`**.
 The only way an inbound link becomes queryable is calling
-`emitPerspectiveDiff(diff)`. Every inbound link in this language — HTTP
-catch-up entries, WebSocket `"diff"` pushes and the startup `/render`
-snapshot alike — goes through one path in `src/sync.ts`: `openedOrHeld`, then
-`applyAndEmit`, the only place that calls it. It runs one item at a time in
-arrival order, since opening a batch is async. `applyAndEmit` emits what
-changed in the language's store (additions it did not hold, removals of
-links it held), so each link reaches the executor once, however many paths
-deliver it. See the module doc comment there before adding a second
-inbound-diff path.
+`emitPerspectiveDiff(diff)`. Every inbound entry in this language (HTTP
+`/sync` entries, WebSocket `"diff"` pushes and `/render` snapshot entries
+alike) goes through one function in `src/sync.ts`, `receive`, and `emit` is
+the only place that calls it. `receive` runs one entry at a time in arrival
+order, since opening a batch is async. It applies an entry once: a `/sync`
+or pushed entry when its sequence is the cursor + 1, a `/render` entry when
+it is past the cursor. While a render runs, a pushed entry applies nothing:
+the render or the `/sync` tail after it brings that entry. In one step it moves the cursor to the entry and
+emits the entry's links as the batch has them, removals included. The
+executor's store is idempotent, so a link delivered twice changes nothing.
+A push further ahead than cursor + 1 starts a pull, which brings the
+entries in between. See the module doc comment there before adding a
+second inbound path.
 
 ### Links that arrive before their key
 
-A member can receive links encrypted with a room key version it does not
-hold yet: it joined before a member holding the key granted it. Such a link
-is **held** in the store (`held/<link_hash>`, its batch under
-`held-batch/<sequence>`), never dropped, so the sequence cursor moves on
-safely. `retryHeld` opens every held batch the key ring opens,
-and runs whenever the key ring loads (init, a `keys-granted` push, a commit)
-and at the end of every catch-up; while links are held, each catch-up
-re-reads `/keys` first. A later operation on the same link replaces its held
-one (this agent's own accepted commit too), so a link added and then removed before the key arrived is never
-emitted. A batch the key it names does not open (malformed ciphertext or
-payload) is logged and skipped, inbound or held: no key ever opens it, and it
-costs that one batch, not the rest of its catch-up page or the other held links.
+A member can receive entries encrypted with a room key version it does not
+hold yet: it joined before a member holding the key granted it. Such an
+entry is **held** (`held/<sequence>` → its key version), never dropped, and
+the cursor moves past it. `retryHeld` runs at the end of every pull (init
+and a `keys-granted` push start one after loading the key ring); while
+entries are held, each pull re-reads `/keys` first. It reads the held
+entries the ring now opens again from the log, from the lowest held
+sequence, and emits only what each still decides: an addition the room
+still holds and a removal the room still lacks (`POST /missing`). The later
+entries were applied meanwhile, so a link added and then removed before the
+key arrived is never emitted. When an answer's sequence is below the cursor
+(an entry past it was applied while `/missing` answered), the held entries
+wait for the next retry. One pull runs at a time, and a data reset is a step
+of the pull, so nothing else releases or replaces a held entry while the
+retry reads it. A batch the key it names does not open
+(malformed ciphertext or payload) is logged and skipped, inbound or held: no
+key ever opens it, and it costs that one entry only.
 
 ### Sync strategy
 
-- `init()` runs `bootstrap()`. A member with a cursor above 0 catches up:
-  it tails `/sync` from its cursor, which brings every change since (the
-  link server keeps the whole diff log). A fresh member (cursor 0) loads the
-  room's current state as a paged `/render` snapshot pinned at `upto`, then
-  tails `/sync?since=upto` (link-server README, "Paged snapshot, then
-  tail"), far cheaper than replaying the room's entire diff history. Each
-  page (about 1 MB, sized by the server) is applied and emitted as its own diff and the cursor is
-  stored after it (`render/progress`), so a restart resumes at the next
-  page. Nothing is removed after the last page: a fresh store held nothing
-  the server does not have. Once per start, a store at the room's head that
-  does not hash to the room's revision (the XOR of the links' `link_hash`)
-  loads the same paged render again; until then `render()` and
-  `missing(links)` answer null.
-- The stored `render/progress` is what says a fresh member's render is
-  still needed. `init()` stores it before authenticating, so a render that timed out, or
-  never ran because authentication failed first, is resumed by catch-up (the
-  WebSocket's `onOpen`, the runtime's `sync()`), the way catch-up re-reads
-  `/keys` while links are held. A render that never ran starts at the next
-  catch-up. After a failed page the next attempt waits 10 s, each further
-  failure doubles the wait up to 5 min, and the last page ends the retries
-  and resets the wait. Catch-up does not wait for the render, and while one is pending
-  it does not tail either: its cursor is 0, so reading the log from it is
-  the full replay the render replaces. WebSocket pushes are left to the
-  render meanwhile. The render's last page is followed by the tail from
-  `upto`.
+- `init()` runs the pull (`catchUp`). A member without a cursor first loads
+  the room's current state as paged `/render` answers (link-server README,
+  "Paged snapshot, then tail"), far cheaper than replaying the whole log.
+  The first page pins `upto`, a sequence bound, not a fixed snapshot: each
+  page reads the links live at the time of its request, from the entries
+  at or below `upto`. A link that an entry after `upto` removes can be
+  missing from a later page; the `/sync` tail from `upto` applies every
+  change after `upto`. Each entry moves the cursor, and after the last
+  page the cursor is `upto`. A member with a cursor tails
+  `/sync?since=<cursor>` a page at a time, which brings every change since
+  (the server keeps the whole log). A render cut off part way is resumed by
+  the next pull from `/sync`, like any member with a cursor: nothing else
+  is stored for it. A room whose head is below the `since` of a `/sync`
+  (the server lost its data) gets the cursor dropped and one render again.
+  That render does not remove from the executor the links the server lost,
+  and the executor's fallback sync sends them back to the room. The key
+  ring stays as it is: when the server lost its room keys, the entries of
+  the rebuilt room do not open. Such a room needs a new start: publish the
+  neighbourhood again.
+- `commit()` posts the batch and leaves the cursor: the room's log is the
+  order, so the pull or a push applies our own entry after the entries the
+  server put before it, like any other. The executor already holds our
+  links, so reading them back changes nothing.
+- The language's storage is the cursor (about 100 bytes, whatever the
+  room's size) and one small record per held entry: a member that waits
+  for a key holds one record for each entry it cannot open yet.
+- `render()` returns null (unknown) and `currentRevision()` the revision at
+  the cursor. The executor's fallback sync asks `missing(links)`, which asks
+  the server (`POST /missing`) and returns null unless the answer is of the
+  state the executor holds: a cursor, nothing held, and the server's head at
+  the cursor.
 - The WebSocket pushes live diffs. On every (re)connect, `ws-client.ts`'s
   `onOpen` handler also triggers an HTTP catch-up (`GET /sync?since=<cursor>`,
   about 1 MB a page)
   as a belt-and-braces gap-fill for whatever happened while offline.
 - `sync.sync()` (called by the runtime on its own timer) always performs the
-  same HTTP catch-up. This is deliberately unconditional rather than
-  branching on "is the WebSocket connected": because `since` only advances
-  after a diff is applied (or its links held), a WebSocket that already delivered
-  everything live simply gets back an empty `diffs[]` — there's no separate
+  same pull. This is deliberately unconditional rather than
+  branching on "is the WebSocket connected": because the cursor only advances
+  when an entry is applied (or held), a WebSocket that already delivered
+  everything live simply gets back an empty `entries[]` — there's no separate
   "skip" branch to get wrong.
 
 ### End-to-end encryption
@@ -264,14 +281,17 @@ summary:
   fields, for OR-Set matching. The server's request limit (10 MiB by
   default) counts this whole body, base64 ciphertext and hash lists included.
   This language reads only batches, so it
-  serves rooms made with it. **The
-  local store always holds decrypted links; only the wire representation is
-  ciphertext.**
+  serves rooms made with it. The language stores no link, encrypted or not.
 - **No plaintext mode.** A link leaves only encrypted: without a room key it
   can open (none granted yet, a network error, a corrupt envelope) the agent
   is `pending` or `error` and `commit()` throws, so the executor keeps the
   diff and retries; `commit` throws without a key ring. Inbound, an entry
   that is not a sealed batch is skipped with a log line.
+- **Rate limit.** A commit the server rate-limits (429) with a
+  `retryAfterSec` in the body (a number, 0 or more) waits that time (at
+  most 30 s, under the host's 60 s call deadline) and is sent once more. A
+  429 without a usable `retryAfterSec` (absent, not a number, or negative),
+  or a second failure, throws.
 
 The `encryptedKey` wire framing (JSON `SealedBox`) is the executor's sealed
 box; `link-server` only checks its shape.
@@ -302,7 +322,7 @@ before its first commit; the commit path rotates too, if `init()` could not,
 and reads the ACL again first only if the read at `init()` failed. Members receive keys from any member
 holding them (grants run on `peer-joined` and `key-needed`, at init and after every sync); a
 member without a key commits nothing until it has one, re-checks `/keys` on
-every commit and on every sync while it holds links it cannot open, and a
+every commit and on every sync while it holds entries it cannot open, and a
 `keys-granted` push re-checks at once. There is no plaintext mode.
 
 ## Publishing
