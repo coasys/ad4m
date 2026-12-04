@@ -176,7 +176,7 @@ pub enum ClientError {
     #[error("the record lists no device {0}, so its master key cannot be marked")]
     NotListed(ad4m_identity_core::KeyId),
     /// Not written: the record already lists device `key_id`, and the write was to insert its
-    /// entry only while it was missing (a retry whose device got its entry in between).
+    /// entry only while it was missing (before a master-key push to a device that has one).
     #[error("the record already lists device {0}")]
     Listed(ad4m_identity_core::KeyId),
     /// Not published: since this flow read the log, another flow of this vault signed an event

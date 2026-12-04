@@ -20,7 +20,7 @@
 //! {"cmd":"recordDevice","did":"…","keyId":"d1","name":"Home","kind":"desktop-app"} -> {"record"}
 //! {"cmd":"postRequest","body":{"kind":"send-master"}}           -> {"id"}
 //! {"cmd":"requests"}                                            -> [DeviceRequest]
-//! {"cmd":"answer","did":"did:scid:…","id":"…"}                   -> {"answered","record"}
+//! {"cmd":"answer","did":"did:scid:…","id":"…"}                   -> {"answered","record","deleted"}
 //! {"cmd":"rotate","did":"did:scid:…","keyIds":[]}   -> {"index","seq","tries","unlinked","pushes","record","kept"}
 //! {"cmd":"refreshMaster","did":"did:scid:…"}         -> {"refreshed","index"?,"id"?,"record"?}
 //! {"cmd":"removeMaster","did":"did:scid:…"}          -> {"record"}
@@ -39,7 +39,7 @@
 //! identity another holder made), so a test can compare what the device takes. Every `record`
 //! field answers a record write's version, or `{"error"}`; the `record` command's `record`
 //! is the opened record itself. `answer` of a `confirm-revoke` answers the `revoke`'s `seq`
-//! in place of `id`.
+//! in place of `id`. `deleted` answers `true`, or `{"error"}` when the request is still in the box.
 //!
 //! With `"custody": true` the holder is the device's custody service: it makes an enc key of its
 //! own (answered as `enc`) and reaches the executor through `WithEncKey`, which lists that key
@@ -598,15 +598,17 @@ async fn main() {
                         .await
                         .map_err(|e| e.to_string())?
                     {
-                        Answered::MasterSent(sent) => Ok(json!({
+                        Answered::MasterSent { sent, deleted } => Ok(json!({
                             "answered": "send-master",
                             "id": sent.message_id,
                             "record": written(&sent.record),
+                            "deleted": done(&deleted),
                         })),
-                        Answered::Revoked(revoked) => Ok(json!({
+                        Answered::Revoked { revoked, deleted } => Ok(json!({
                             "answered": "confirm-revoke",
                             "seq": revoked.head.seq,
                             "record": written(&revoked.record),
+                            "deleted": done(&deleted),
                         })),
                         Answered::Rotated { rotated, deleted } => Ok(json!({
                             "answered": "confirm-revoke",

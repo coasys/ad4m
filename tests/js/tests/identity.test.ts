@@ -87,7 +87,15 @@ function rawCall(
         }, timeoutMs);
         ws.on("open", () => ws.send(JSON.stringify({ id: "raw", type, params })));
         ws.on("message", (data) => {
-            const reply = JSON.parse(String(data));
+            let reply: any;
+            try {
+                reply = JSON.parse(String(data));
+            } catch (e) {
+                clearTimeout(timer);
+                ws.terminate();
+                reject(new Error(`${type}: unreadable reply: ${e}`));
+                return;
+            }
             if (reply.id === "raw") {
                 replied = true;
                 clearTimeout(timer);
@@ -1126,6 +1134,7 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
 
         const answered = await holder.send({ cmd: "answer", did, id: posted.id });
         expect(answered.answered).to.equal("send-master");
+        expect(answered.deleted).to.equal(true);
         expect(await holder.send({ cmd: "requests" })).to.deep.equal([]);
         // The desktop holds the master key already: an "offered" never replaces `true`, so
         // the record is not written and still says it holds the key.

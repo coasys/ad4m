@@ -362,6 +362,13 @@ pub(crate) async fn master_log_for<R: ExecutorRpc>(
     }
     let marked = vault.mark_head_used(chain.id(), &chain.head());
     let noted = marked.is_ok();
+    // Another flow marked another head at this seq since the check above. That is the vault's
+    // answer, not its failure, so it stops a `revoke` or `unlink` too.
+    if matches!(marked, Ok(false)) {
+        return Err(ClientError::ForkedLog {
+            seq: chain.head().seq,
+        });
+    }
     unless_narrowing(marked, narrows)?;
     // A kept event is forgotten only once the log passed the check and the mark holds its head:
     // until then it is all that refuses an older log.
@@ -431,11 +438,11 @@ pub(crate) async fn publish_by_master<R: ExecutorRpc>(
 }
 
 /// `event`, which a master key signed, is in the log: the head mark takes it over from the kept
-/// event. Best effort, since the event is public: a vault that fails here keeps the event, which
-/// holds the mark as well.
+/// event. Best effort, since the event is public: a vault that fails here, or whose mark holds
+/// another head at this seq, keeps the event, which holds the mark as well.
 pub(crate) fn mark_published(vault: &dyn Vault, event: &Event) {
     if let Ok(place) = place_of(event) {
-        if vault.mark_head_used(&event.scid, &place).is_ok() {
+        if matches!(vault.mark_head_used(&event.scid, &place), Ok(true)) {
             // Names this event: another flow may have kept a newer one while the answer was
             // out.
             let _ = vault.publish_done(&event.scid, &place);

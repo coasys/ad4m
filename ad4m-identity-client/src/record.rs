@@ -17,16 +17,20 @@
 //! says the master key was used at or signed is refused before anything is sealed
 //! ([`ClientError::ServedLog`], [`ClientError::ForkedLog`]; `request::check_used`).
 //!
+//! **No record to build on.** Before the first write, and over a distrusted writer's version
+//! (below), [`write`] starts from an empty record that lists this device, with a generic entry
+//! ([`generic_entry`]), and then applies its changes. A master-signed write does the same. A device
+//! key that has no id in the log gets no entry.
+//!
 //! **A distrusted writer.** The newest version no longer opens when a revoke of its writer
 //! names a `since` at or before the store's receipt time (K17,
 //! [`RecordError::Distrusted`]; any other refusal stays an error). [`read`] refuses it. [`write`]
 //! still writes over it, or no later write would pass: the store keeps only the newest version
-//! and this client keeps no content, so the next version is built on an empty record that lists
-//! this device alone, with a generic entry ([`generic_entry`]) and the recovery key that counts.
-//! Nothing of the refused version is used. A restore's and a rotation's writes do the same. When
-//! the refused version's recovery pair is also stale after a rotation, its key is not attested
-//! either: only a master-signed write that brings the words' recovery key passes, and every other
-//! one is refused [`ClientError::RecoveryNeedsReattest`].
+//! and this client keeps no content, so the next version starts as the first one does, with the
+//! recovery key that counts. Nothing of the refused version is used. A restore's and a
+//! rotation's writes do the same. When the refused version's recovery pair is also stale after a
+//! rotation, its key is not attested either: only a master-signed write that brings the words'
+//! recovery key passes, and every other one is refused [`ClientError::RecoveryNeedsReattest`].
 //!
 //! A read checks the store's receipt before it trusts any field ([`decrypt_record`]): the
 //! store key the client trusts for signed heads signed over this identity, version and
@@ -657,8 +661,9 @@ pub async fn write_as<R: ExecutorRpc>(
     .await
 }
 
-/// A condition a write holds to: it sees the version the write builds on (`None` before the
-/// first write) and the log at the head, and refuses with the error the write answers.
+/// A condition a write holds to: it sees the record the write builds on (`None` before the
+/// first write, and over a distrusted writer's version) and the log at the head, and refuses
+/// with the error the write answers.
 pub type Precondition<'a> =
     &'a dyn Fn(Option<&PrivateRecord>, &KelChain) -> Result<(), ClientError>;
 
@@ -702,7 +707,6 @@ async fn write_checked<R: ExecutorRpc>(
 ) -> Result<u64, ClientError> {
     for _ in 0..MAX_WRITES {
         let mut chain = write_log(executor, vault, did, reader).await?;
-        // The record the next version builds on (`None` before the first write).
         let found = newest(executor, vault, did, &mut chain, reader, random).await?;
         let (version, base, carried, stored_key) = match found {
             Newest::Opened(opened) => (
@@ -711,6 +715,7 @@ async fn write_checked<R: ExecutorRpc>(
                 opened.recovery,
                 opened.recovery_key,
             ),
+            // Nothing of a refused version is used: no record to build on.
             Newest::Distrusted {
                 version,
                 recovery,
@@ -722,17 +727,24 @@ async fn write_checked<R: ExecutorRpc>(
                 if stale && (matches!(reader, Reader::Executor) || recovery_key.is_none()) {
                     return Err(ClientError::RecoveryNeedsReattest);
                 }
-                let mut own = PrivateRecord::default();
-                // A restore may write before its device is in the log: it has no entry yet.
-                if let Some(key_id) = executor.status().await?.key_id {
-                    own.devices.insert(key_id.clone(), generic_entry(&key_id));
-                }
-                (version + 1, Some(own), recovery, None)
+                (version + 1, None, recovery, None)
             }
             Newest::Missing => (1, None, None, None),
         };
         check(base.as_ref(), &chain)?;
-        let mut record = base.unwrap_or_default();
+        // With no record to build on, the next one starts with this device.
+        let mut record = match base {
+            Some(record) => record,
+            None => {
+                let mut own = PrivateRecord::default();
+                // A device key with no id in the log gets no entry: the record lists only
+                // device keys the log names.
+                if let Some(key_id) = executor.status().await?.key_id {
+                    own.devices.insert(key_id.clone(), generic_entry(&key_id));
+                }
+                own
+            }
+        };
         merge(&mut record, &chain, changes);
         sign_facts(executor, vault, &chain, &mut record, changes).await?;
         // A `holdsMaster` (or a master held or offered) for a device the record does not list

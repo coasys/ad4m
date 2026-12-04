@@ -88,7 +88,8 @@ pub struct Rotated {
     /// Rotations built: more than 1 when another event landed first.
     pub tries: usize,
     /// Master *n*+1 put into each kept holder's inbox, by device key id: the message id, or why
-    /// the push failed (a failure that may pass later stays on the vault's retry list).
+    /// the push failed (one that failed before the put, or that may pass later, stays on the
+    /// vault's retry list).
     pub pushes: Vec<(KeyId, Result<String, ClientError>)>,
     /// The record write: the one before the pushes (none go when it fails), or the marking
     /// write after them when a push went out. The rotation stands either way.
@@ -526,10 +527,11 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
         .await;
         // Offered, unless the device took it and wrote so before the marking write lands:
         // that write builds on the newest version, and `Change::Offered` keeps a take of
-        // `index` (or a later master) as it is. A push the store refused for good: not held.
+        // `index` (or a later master) as it is. Any other failure: not held.
         marks.push(match &sent {
-            // On the retry list when unanswered: it goes when the store takes it. A vault
-            // error may have kept it off the list, so it is not marked.
+            // An unanswered push is on the retry list and may already be in the inbox. Of the
+            // others, one that failed before the put stays on the list too (unless the vault
+            // could not keep it): `retry_pushes` marks it offered once the store takes it.
             Ok(_) => Change::Offered {
                 key_id: key_id.clone(),
                 index,
