@@ -1943,9 +1943,17 @@ impl PerspectiveInstance {
 
         // Write to SPARQL store (primary storage for links). Only what was
         // applied is decorated and published, with what the diff's
-        // tombstones did folded in.
-        let (applied, effects) = self.persist_remote_diff(store_diff)?;
-        drop(signers);
+        // tombstones did folded in. The write is synchronous (SQLite and the
+        // SPARQL store, under `persist_lock`): on the blocking pool, so many
+        // neighbourhoods catching up at once hold no runtime worker. The
+        // signer hold goes with it and ends when the store has judged the links.
+        let this = self.clone();
+        let (applied, effects) = tokio::task::spawn_blocking(move || {
+            let persisted = this.persist_remote_diff(store_diff);
+            drop(signers);
+            persisted
+        })
+        .await??;
         // Synced links count like a local write, for no caller: the
         // perspective's added/removed counters, no user's
         // (`metrics::record_link_writes`).
