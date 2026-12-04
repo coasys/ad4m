@@ -19,13 +19,11 @@
 use crate::agent::{did_for_context, AgentContext};
 use crate::perspectives::interpretation::{
     run_interpretation_with_harness_and_model, run_interpretation_with_strategy_and_model_linked,
-    DedupStrategy, InterpretationRunCursor, SliceScopeLink, TranscriptTurn,
+    DedupStrategy, InterpretationRunCursor, TranscriptTurn,
 };
 use crate::perspectives::model_query::load_shape_from_store;
-use crate::perspectives::model_query::types::Scope;
 use crate::perspectives::perspective_instance::PerspectiveInstance;
 use crate::presence::is_online;
-use crate::types::{Link, LinkQuery, LinkStatus};
 
 use super::claim::{batch_key, confirm_claim, renew_claim, settle_claim, try_claim, ClaimOutcome};
 use super::config::AutoProcessorConfig;
@@ -1422,31 +1420,6 @@ pub async fn run_one_pass(
         .clone()
         .unwrap_or_else(|| format!("ad4m://autoprocessor/{}/instance/", cfg.processor_id));
 
-    // Pre-pass snapshot of every instance URI the interpretation classes
-    // already know about — the whole perspective, NOT filtered by
-    // `existing_scope`, because we need to know whether a returned base
-    // pre-existed anywhere (not just within our dedup scope). Used below to
-    // distinguish freshly-created bases from upserts of already-existing
-    // instances for mint-scope linking (CodeRabbit #902 review): linking an
-    // upserted pre-existing instance would multi-parent unrelated graph state
-    // into our scope. Skipped entirely when mint_scope is absent — nothing
-    // consumes the snapshot in that path.
-    let pre_existing_uris: HashSet<String> = if cfg.mint_scope.is_some() {
-        abandon_on_err!(
-            crate::perspectives::interpretation::existing_instance_context(
-                perspective,
-                &shapes,
-                None,
-            )
-            .await
-        )
-        .into_values()
-        .flat_map(|instances| instances.into_iter().map(|i| i.id))
-        .collect()
-    } else {
-        HashSet::new()
-    };
-
     let cursor = InterpretationRunCursor {
         processor: super::config::processor_node(&cfg.processor_id),
         sources: item_ids.clone(),
@@ -1466,15 +1439,6 @@ pub async fn run_one_pass(
             item_ids: item_ids.clone(),
             batch_key: batch_key_hex.clone(),
         });
-    // Link each committed slice before the next slice loads existing
-    // records. The snapshot stays the one taken above, so a slice's new
-    // bases are still absent from it and still receive the parent edge.
-    let slice_link = cfg.mint_scope.as_ref().map(|mint_scope| SliceScopeLink {
-        mint_scope,
-        pre_existing: &pre_existing_uris,
-        processor_id: &cfg.processor_id,
-    });
-
     // Fork: harness-dispatched pass when the operator opted in via
     // `AutoProcessorConfig.max_tool_calls > 0`; otherwise the classic
     // single-shot LLM+parse+plan pipeline. The two paths converge on the
@@ -1493,6 +1457,7 @@ pub async fn run_one_pass(
             &base_prefix,
             &cursor,
             &cfg.processor_id,
+            &cfg.mint_scopes,
             context
         )
         .await
@@ -1535,6 +1500,8 @@ pub async fn run_one_pass(
                     // only on the flows this processor selected. An empty
                     // selection = flow-blind pass.
                     Some(&cfg.flows),
+                    // The links go into the commit that writes the bases.
+                    &cfg.mint_scopes,
                 )
                 .await
             );
@@ -1561,7 +1528,7 @@ pub async fn run_one_pass(
                     emit_ctx.as_ref(),
                     // Same flow targeting as the harness branch above.
                     Some(&cfg.flows),
-                    slice_link.as_ref(),
+                    &cfg.mint_scopes,
                 )
                 .await
             );
@@ -1577,8 +1544,8 @@ pub async fn run_one_pass(
     // KNOWN GAP, stated rather than papered over: by the time control reaches
     // here the interpretation has already written its bases — that write
     // happens inside `run_interpretation_*`, not out here. So this cannot
-    // prevent the duplicate, only refuse to compound it (no mint-scope
-    // re-parenting, no `Processed` event asserting a clean pass) and leave a
+    // prevent the duplicate, only refuse to compound it (no
+    // `Processed` event asserting a clean pass) and leave a
     // findable line in the log. Refusing the write itself needs a cancellation
     // check threaded into the interpretation engine; that is a larger change,
     // tracked on #1009 rather than bolted on here.
@@ -1593,18 +1560,6 @@ pub async fn run_one_pass(
             uuid
         );
         let holder = String::from("(claim lost during interpretation)");
-        // The interpretation already wrote its bases and the cursor. Link the
-        // fresh ones before leaving, or they stay outside mint_scope and the
-        // cursor keeps the turns from being repaired.
-        link_fresh_bases(
-            perspective,
-            cfg.mint_scope.as_ref(),
-            &bases,
-            &pre_existing_uris,
-            context,
-            &cfg.processor_id,
-        )
-        .await?;
         signal!(AutoProcessorStep::BackedOff, detail = holder.clone());
         emit_neighbourhood_state(AutoProcessorNeighbourhoodState::new(
             &uuid,
@@ -1616,32 +1571,8 @@ pub async fn run_one_pass(
         .await;
         return Ok(PassOutcome::BackedOff { holder });
     }
-    // Mint-scope child links: if the processor declares a `mint_scope`, wire
-    // every **freshly created** base as a child under the target node via the
-    // configured predicate — turning the SoA-tree "children live under this
-    // node" from a URI-prefix convention into an actual graph edge. We filter
-    // to freshly-created bases (not present in `pre_existing_uris`) so that
-    // upserts of pre-existing instances don't get re-parented into our scope
-    // (CodeRabbit #902 review). Written outside the interpretation batch. A
-    // failed link write after the slice commits leaves that base unlinked:
-    // the source is already consumed, and the next pass's snapshot treats
-    // the base as pre-existing, so nothing retries the link. The `Processed`
-    // signal fires only after the mint-scope write succeeds, so observers
-    // never see a false "done" state.
-    //
-    // The bases and the cursor are already committed, so the links are
-    // written before the claim re-read below, which can fail or back off.
-    abandon_on_err!(
-        link_fresh_bases(
-            perspective,
-            cfg.mint_scope.as_ref(),
-            &bases,
-            &pre_existing_uris,
-            context,
-            &cfg.processor_id,
-        )
-        .await
-    );
+    // The mint-scope links (`cfg.mint_scopes`) were written in the commit
+    // that wrote the bases, so every exit from here on leaves them in place.
 
     // A peer claim that synced during the pass. Refuse `Processed` so the
     // other executor's retirement is not counted twice.
@@ -1715,144 +1646,16 @@ pub async fn run_one_pass(
     Ok(PassOutcome::Won { bases })
 }
 
-/// Link freshly created bases under `mint_scope` before any exit that can
-/// follow the interpretation.
-/// The interpretation has already committed them and the processed-turn
-/// cursor. Leaving without these links keeps them out of the subtree, and
-/// the cursor then suppresses the turns, so a later pass does not repair it.
-///
-/// The overflow split calls this after each committed slice, with the same
-/// pre-pass snapshot, before the next slice reads existing records.
-pub(crate) async fn link_fresh_bases(
-    perspective: &mut PerspectiveInstance,
-    mint_scope: Option<&crate::perspectives::model_query::types::Scope>,
-    bases: &[String],
-    pre_existing: &HashSet<String>,
-    context: &AgentContext,
-    processor_id: &str,
-) -> anyhow::Result<()> {
-    let Some(mint_scope) = mint_scope else {
-        return Ok(());
-    };
-    let created = partition_created(bases, pre_existing);
-    write_mint_scope_links(perspective, mint_scope, &created, context, processor_id).await
-}
-
-/// Add a `mint_scope.id --predicate--> new_base_uri` link for every URI in
-/// `bases`. Only [`Scope::Raw`] carries an explicit predicate, so
-/// [`Scope::Model`] is treated as configuration error rather than a silent
-/// no-op — the caller should have constructed a `Raw` variant when it needs
-/// mint-time child linking.
-///
-/// Return every URI in `bases` that is NOT in `pre_existing`, preserving
-/// original order. Used by mint-scope linking (CodeRabbit #902 review) to
-/// exclude upserts of pre-existing instances — writing a mint-scope link
-/// for those would multi-parent unrelated graph state into our scope.
-pub(crate) fn partition_created<'a>(
-    bases: &'a [String],
-    pre_existing: &HashSet<String>,
-) -> Vec<String> {
-    bases
-        .iter()
-        .filter(|b| !pre_existing.contains(*b))
-        .cloned()
-        .collect()
-}
-
-pub(crate) async fn write_mint_scope_links(
-    perspective: &mut PerspectiveInstance,
-    mint_scope: &Scope,
-    bases: &[String],
-    context: &AgentContext,
-    processor_id: &str,
-) -> anyhow::Result<()> {
-    let (parent_id, predicate) = match mint_scope {
-        Scope::Raw { id, predicate } => (id.clone(), predicate.clone()),
-        Scope::Model { .. } => {
-            anyhow::bail!(
-                "auto_processor `{processor_id}`: mint_scope must be a `Raw` scope \
-                 (id + predicate); `Model` scopes carry no linking predicate"
-            );
-        }
-        Scope::Traverse { .. } => {
-            // A traversal describes how to *read* outward from anchors. Minting
-            // against it would have to pick one of them to hang the new link
-            // under, and nothing in the scope says which.
-            anyhow::bail!(
-                "auto_processor `{processor_id}`: mint_scope must be a `Raw` scope \
-                 (id + predicate); `Traverse` scopes describe a read and name no single parent"
-            );
-        }
-        Scope::Contained(_) => {
-            anyhow::bail!(
-                "auto_processor `{processor_id}`: mint_scope must be a `Raw` scope \
-                 (id + predicate); a containment scope `{{ id }}` names no predicate to write"
-            );
-        }
-    };
-    // add_link stamps a new timestamp, so a second call is a second link.
-    // A split writes this edge after each committed slice, and the pass
-    // writes it again when interpretation returns. Count only a matching
-    // edge that is Shared and whose stored verdict is `Some(true)`.
-    // `get_links` also returns Local edges and edges whose verdict is not
-    // true; those are not the scope edge. A verified Shared edge signed
-    // by another agent still counts. LinkGuard builds the scoped-read
-    // SPARQL and does not filter this `Vec`, so the check is on the
-    // decorated link itself.
-    for base in bases {
-        let already = perspective
-            .get_links(&LinkQuery {
-                source: Some(parent_id.clone()),
-                predicate: Some(predicate.clone()),
-                target: Some(base.clone()),
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "auto_processor `{processor_id}`: mint_scope lookup({parent_id} -> {base}) \
-                     failed: {e:#}"
-                )
-            })?;
-        if already
-            .iter()
-            .any(|link| link.status == Some(LinkStatus::Shared) && link.proof.valid == Some(true))
-        {
-            continue;
-        }
-        perspective
-            .add_link(
-                Link {
-                    source: parent_id.clone(),
-                    predicate: Some(predicate.clone()),
-                    target: base.clone(),
-                },
-                LinkStatus::Shared,
-                None,
-                context,
-            )
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "auto_processor `{processor_id}`: mint_scope add_link({parent_id} -> {base}) \
-                     failed: {e:#}"
-                )
-            })?;
-    }
-    Ok(())
-}
-
 /// Stand-ins for what a unit test cannot run inside [`run_one_pass`]: the LLM,
 /// and a failing claim re-read after the interpretation.
 #[cfg(test)]
 pub(crate) mod test_hooks {
     use super::*;
     use crate::perspectives::interpretation::{
-        apply_interpretation_ops, ensure_interpretation_overlay_classes, existing_instance_context,
-        mint_interpretation_run, plan_interpretation_ops_with_context, InterpretationOp,
-        InterpretationRunMeta, ProposedInstance,
+        apply_with_overlay, existing_instance_context, plan_interpretation_ops_with_context,
+        InterpretationOp, ProposedInstance,
     };
-    use crate::perspectives::model_query::types::ModelShape;
+    use crate::perspectives::model_query::types::{ModelShape, Scope};
 
     #[derive(Clone, Default)]
     pub(crate) struct PassHooks {
@@ -1885,14 +1688,16 @@ pub(crate) mod test_hooks {
         HOOKS.try_with(|h| h.clone()).unwrap_or_default()
     }
 
-    /// Plan and write the canned proposals, then mint the run with `cursor`,
-    /// as the interpretation engine does. `None` when no stand-in is set.
+    /// Plan the canned proposals and write them through `apply_with_overlay`,
+    /// as the interpretation engine does: the bases, the `mint_scopes` links
+    /// and the run with `cursor`. `None` when no stand-in is set.
     pub(super) async fn interpret(
         perspective: &mut PerspectiveInstance,
         shapes: &[ModelShape],
         base_prefix: &str,
         cursor: &InterpretationRunCursor,
         processor_id: &str,
+        mint_scopes: &[Scope],
         context: &AgentContext,
     ) -> anyhow::Result<Option<Vec<String>>> {
         let hooks = hooks();
@@ -1901,17 +1706,25 @@ pub(crate) mod test_hooks {
         };
         let existing = existing_instance_context(perspective, shapes, None).await?;
         let ops = plan_interpretation_ops_with_context(shapes, &proposals, base_prefix, &existing);
-        apply_interpretation_ops(perspective, &ops, context).await?;
-        ensure_interpretation_overlay_classes(perspective, context).await?;
-        let meta = InterpretationRunMeta {
-            run_id: uuid::Uuid::new_v4().to_string(),
-            model: "stub".into(),
-            prompt_version: "stub".into(),
-            ran_at: chrono::Utc::now().timestamp_millis().to_string(),
-            debug_prompt: None,
-            debug_response: None,
+        let task = crate::types::AITask {
+            model_id: "stub".to_string(),
+            system_prompt: "stub".to_string(),
+            prompt_examples: Vec::new(),
+            ..Default::default()
         };
-        mint_interpretation_run(perspective, &meta, Some(cursor), None, context).await?;
+        apply_with_overlay(
+            perspective,
+            shapes,
+            ops.clone(),
+            &task,
+            uuid::Uuid::new_v4().to_string(),
+            chrono::Utc::now().timestamp_millis().to_string(),
+            context,
+            Some(cursor),
+            None,
+            mint_scopes,
+        )
+        .await?;
         if hooks.lose_lease_in_interpretation {
             hooks.lease_lost.store(true, Ordering::Relaxed);
         }
@@ -1972,7 +1785,9 @@ mod tests {
     use super::*;
     use crate::perspectives::auto_processor::claim::{batch_key, write_claim};
     use crate::perspectives::interpretation_test_support::setup_perspective_no_llm;
+    use crate::perspectives::model_query::types::Scope;
     use crate::presence::MANAGED_USER_ONLINE_WINDOW_S;
+    use crate::types::LinkStatus;
 
     fn cfg(id: &str, debounce_ms: i64, batch_max: usize) -> AutoProcessorConfig {
         AutoProcessorConfig {
@@ -2572,21 +2387,27 @@ mod tests {
         }
     }
 
-    /// The claim re-read after the interpretation fails. The bases and the
-    /// cursor are already committed, so the fresh bases must still be linked
-    /// under mint_scope, and the pass must not report `Processed`.
+    /// The claim re-read after the interpretation fails. The bases, the
+    /// scope links and the cursor were written in one commit, so both scope
+    /// links must still be there, and the pass must not report `Processed`.
     #[tokio::test]
-    async fn run_one_pass_links_fresh_bases_when_the_claim_reread_fails() {
+    async fn run_one_pass_keeps_both_scope_links_when_the_claim_reread_fails() {
         use crate::perspectives::auto_processor::cursor::load_processed_source_ids;
         use crate::perspectives::interpretation_test_support::{proposal, TASK_SDNA};
 
         let (mut p, shapes, ctx) = setup_perspective_no_llm(&[("Task", TASK_SDNA)]).await;
         let mut cfg = cfg("proc", 100, 32);
         cfg.interpretation_classes = vec![shapes[0].target_class.clone()];
-        cfg.mint_scope = Some(Scope::Raw {
-            id: "soa://project/42".into(),
-            predicate: "soa://contains".into(),
-        });
+        cfg.mint_scopes = vec![
+            Scope::Raw {
+                id: "soa://project/42".into(),
+                predicate: "soa://contains".into(),
+            },
+            Scope::Raw {
+                id: "soa://inbox".into(),
+                predicate: "soa://holds".into(),
+            },
+        ];
         let items = vec![pt("i1"), pt("i2")];
         let hooks = test_hooks::PassHooks {
             interpret: Some(vec![proposal(
@@ -2632,13 +2453,27 @@ mod tests {
         assert_eq!(
             links.len(),
             1,
-            "the fresh base must be linked under mint_scope: {links:?}"
+            "the fresh base must be linked under the first scope: {links:?}"
         );
         assert!(
             links[0].data.target.starts_with(base_prefix),
             "linked target is the minted base: {}",
             links[0].data.target
         );
+        let second = p
+            .get_links(&crate::types::LinkQuery {
+                source: Some("soa://inbox".into()),
+                predicate: Some("soa://holds".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("get_links");
+        assert_eq!(
+            second.len(),
+            1,
+            "the fresh base must be linked under the second scope: {second:?}"
+        );
+        assert_eq!(second[0].data.target, links[0].data.target);
 
         // The pass has ended, so every event it emitted is already queued.
         let processed = super::super::events::next_event_matching(
@@ -2667,10 +2502,10 @@ mod tests {
         let (mut p, shapes, ctx) = setup_perspective_no_llm(&[("Task", TASK_SDNA)]).await;
         let mut cfg = cfg("proc", 100, 32);
         cfg.interpretation_classes = vec![shapes[0].target_class.clone()];
-        cfg.mint_scope = Some(Scope::Raw {
+        cfg.mint_scopes = vec![Scope::Raw {
             id: "soa://project/42".into(),
             predicate: "soa://contains".into(),
-        });
+        }];
         let items = vec![pt("i1"), pt("i2")];
         let key = batch_key(&ids(&items));
         let hooks = test_hooks::PassHooks {
@@ -2749,10 +2584,10 @@ mod tests {
         let (mut p, shapes, ctx) = setup_perspective_no_llm(&[("Task", TASK_SDNA)]).await;
         let mut cfg = cfg("proc", 100, 32);
         cfg.interpretation_classes = vec![shapes[0].target_class.clone()];
-        cfg.mint_scope = Some(Scope::Raw {
+        cfg.mint_scopes = vec![Scope::Raw {
             id: "soa://project/42".into(),
             predicate: "soa://contains".into(),
-        });
+        }];
         let items = vec![pt("i1"), pt("i2")];
         let key = batch_key(&ids(&items));
         let hooks = test_hooks::PassHooks {
@@ -2931,256 +2766,211 @@ mod tests {
         }
     }
 
-    // ---- write_mint_scope_links -------------------------------------------
+    // ---- mint scopes --------------------------------------------------------
 
-    /// `Raw` mint_scope + N minted bases → N shared `parent --predicate--> base`
-    /// links land on the perspective. Verifies the SoA-tree child-link write is
-    /// atomic in intent (one call, N links) and uses the configured predicate.
-    #[tokio::test]
-    async fn write_mint_scope_links_writes_one_shared_link_per_base() {
-        let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
-        let scope = Scope::Raw {
-            id: "soa://project/42".into(),
-            predicate: "soa://contains".into(),
-        };
-        let bases = vec![
-            "soa://project/42/task/a".to_string(),
-            "soa://project/42/task/b".to_string(),
-        ];
-        write_mint_scope_links(&mut p, &scope, &bases, &ctx, "test-proc")
-            .await
-            .expect("write_mint_scope_links");
+    /// The targets of `source --predicate--> *`, with each link's status.
+    async fn scope_targets(
+        p: &PerspectiveInstance,
+        source: &str,
+        predicate: &str,
+    ) -> std::collections::BTreeSet<String> {
         let links = p
             .get_links(&crate::types::LinkQuery {
-                source: Some("soa://project/42".into()),
-                predicate: Some("soa://contains".into()),
+                source: Some(source.into()),
+                predicate: Some(predicate.into()),
                 ..Default::default()
             })
             .await
             .expect("get_links");
-        let targets: std::collections::BTreeSet<String> =
-            links.iter().map(|l| l.data.target.clone()).collect();
-        assert_eq!(
-            targets,
-            bases
-                .iter()
-                .cloned()
-                .collect::<std::collections::BTreeSet<_>>(),
-            "every minted base linked as child under the mint_scope parent"
-        );
         for l in &links {
-            assert_eq!(l.status, Some(LinkStatus::Shared), "child link must sync");
+            assert_eq!(l.status, Some(LinkStatus::Shared), "a scope link must sync");
         }
+        links.iter().map(|l| l.data.target.clone()).collect()
     }
 
-    /// A Local parent→base edge is not what a peer or a scoped read sees.
-    /// The same triple still needs a Shared link.
-    #[tokio::test]
-    async fn scope_edge_local_match_still_writes_shared() {
-        let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
-        let parent = "soa://project/42";
-        let predicate = "soa://contains";
-        let base = "soa://project/42/task/local-only";
-        p.add_link(
-            Link {
-                source: parent.into(),
-                predicate: Some(predicate.into()),
-                target: base.into(),
+    fn two_raw_scopes() -> Vec<Scope> {
+        vec![
+            Scope::Raw {
+                id: "soa://project/42".into(),
+                predicate: "soa://contains".into(),
             },
-            LinkStatus::Local,
-            None,
-            &ctx,
-        )
-        .await
-        .expect("seed local edge");
-        let scope = Scope::Raw {
-            id: parent.into(),
-            predicate: predicate.into(),
-        };
-        write_mint_scope_links(&mut p, &scope, &[base.into()], &ctx, "test-proc")
-            .await
-            .expect("write_mint_scope_links");
-        let links = p
-            .get_links(&crate::types::LinkQuery {
-                source: Some(parent.into()),
-                predicate: Some(predicate.into()),
-                target: Some(base.into()),
-                ..Default::default()
-            })
-            .await
-            .expect("get_links");
-        let shared = links
-            .iter()
-            .filter(|link| {
-                link.status == Some(LinkStatus::Shared) && link.proof.valid == Some(true)
-            })
-            .count();
-        assert_eq!(
-            shared, 1,
-            "a Local edge must not suppress the Shared scope edge: {links:?}"
-        );
-    }
-
-    /// A valid Shared edge is already the scope edge. Calling again must
-    /// not write a second link.
-    #[tokio::test]
-    async fn scope_edge_valid_shared_is_not_duplicated() {
-        let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
-        let parent = "soa://project/42";
-        let predicate = "soa://contains";
-        let base = "soa://project/42/task/shared";
-        p.add_link(
-            Link {
-                source: parent.into(),
-                predicate: Some(predicate.into()),
-                target: base.into(),
+            Scope::Raw {
+                id: "soa://inbox".into(),
+                predicate: "soa://holds".into(),
             },
-            LinkStatus::Shared,
-            None,
-            &ctx,
-        )
-        .await
-        .expect("seed shared edge");
-        let seeded = p
-            .get_links(&crate::types::LinkQuery {
-                source: Some(parent.into()),
-                predicate: Some(predicate.into()),
-                target: Some(base.into()),
-                ..Default::default()
-            })
-            .await
-            .expect("seeded links");
-        assert_eq!(seeded.len(), 1, "the seed is one edge: {seeded:?}");
-        assert_eq!(seeded[0].status, Some(LinkStatus::Shared));
-        assert_eq!(
-            seeded[0].proof.valid,
-            Some(true),
-            "the seed must be a verified Shared edge: {seeded:?}"
-        );
-        let scope = Scope::Raw {
-            id: parent.into(),
-            predicate: predicate.into(),
-        };
-        write_mint_scope_links(&mut p, &scope, &[base.into()], &ctx, "test-proc")
-            .await
-            .expect("write_mint_scope_links");
-        let links = p
-            .get_links(&crate::types::LinkQuery {
-                source: Some(parent.into()),
-                predicate: Some(predicate.into()),
-                target: Some(base.into()),
-                ..Default::default()
-            })
-            .await
-            .expect("get_links");
-        assert_eq!(
-            links.len(),
-            1,
-            "a valid Shared edge means no second link: {links:?}"
-        );
+        ]
     }
 
-    /// A late back-off still links the bases the interpretation already
-    /// committed. Skipping that leaves them outside mint_scope, and the
-    /// cursor then keeps a later pass from repairing them.
+    /// A pass with two `Raw` scopes links every fresh base under both.
     #[tokio::test]
-    async fn late_backoff_still_links_fresh_bases() {
-        let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
-        let scope = Scope::Raw {
-            id: "soa://project/42".into(),
-            predicate: "soa://contains".into(),
+    async fn a_pass_links_every_fresh_base_under_every_scope() {
+        use crate::perspectives::interpretation_test_support::{proposal, TASK_SDNA};
+
+        let (mut p, shapes, ctx) = setup_perspective_no_llm(&[("Task", TASK_SDNA)]).await;
+        let mut cfg = cfg("proc", 100, 32);
+        cfg.interpretation_classes = vec![shapes[0].target_class.clone()];
+        cfg.mint_scopes = two_raw_scopes();
+        let items = vec![pt("i1"), pt("i2")];
+        let hooks = test_hooks::PassHooks {
+            interpret: Some(vec![
+                proposal(
+                    "Task",
+                    None,
+                    &[("title", serde_json::json!("Ship the parser"))],
+                ),
+                proposal(
+                    "Task",
+                    None,
+                    &[("title", serde_json::json!("Write the docs"))],
+                ),
+            ]),
+            ..Default::default()
         };
-        let bases = vec!["ad4m://base/a".into(), "ad4m://base/b".into()];
-        link_fresh_bases(
-            &mut p,
-            Some(&scope),
-            &bases,
-            &std::collections::HashSet::new(),
-            &ctx,
-            "test-proc",
-        )
-        .await
-        .expect("link_fresh_bases");
-        let links = p
-            .get_links(&crate::types::LinkQuery {
-                source: Some("soa://project/42".into()),
-                predicate: Some("soa://contains".into()),
-                ..Default::default()
-            })
+        let now = chrono::Utc::now().timestamp_millis();
+
+        let outcome = test_hooks::HOOKS
+            .scope(
+                hooks,
+                run_one_pass(&mut p, &cfg, &items, now, &ctx, false, 0),
+            )
             .await
-            .expect("get_links");
+            .expect("run_one_pass");
+        let PassOutcome::Won { bases } = outcome else {
+            panic!("expected Won, got {outcome:?}");
+        };
+        assert_eq!(bases.len(), 2, "two fresh bases: {bases:?}");
+        let expected: std::collections::BTreeSet<String> = bases.into_iter().collect();
         assert_eq!(
-            links.len(),
-            2,
-            "both fresh bases must be reachable from mint_scope"
+            scope_targets(&p, "soa://project/42", "soa://contains").await,
+            expected,
+            "every fresh base is under the first scope"
+        );
+        assert_eq!(
+            scope_targets(&p, "soa://inbox", "soa://holds").await,
+            expected,
+            "every fresh base is under the second scope"
         );
     }
 
-    /// Empty base list → no writes; a no-op is still success.
+    /// A pass that updates a base that already exists writes no scope link
+    /// for it: the plan's `Create` ops are the fresh bases.
     #[tokio::test]
-    async fn write_mint_scope_links_handles_empty_bases() {
-        let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
-        let scope = Scope::Raw {
-            id: "soa://p".into(),
-            predicate: "soa://c".into(),
+    async fn an_upsert_of_a_pre_existing_base_gets_no_scope_link() {
+        use crate::perspectives::interpretation_test_support::{proposal, TASK_SDNA};
+
+        let (mut p, shapes, ctx) = setup_perspective_no_llm(&[("Task", TASK_SDNA)]).await;
+        let mut unscoped = cfg("proc", 100, 32);
+        unscoped.interpretation_classes = vec![shapes[0].target_class.clone()];
+        let now = chrono::Utc::now().timestamp_millis();
+        let first = test_hooks::PassHooks {
+            interpret: Some(vec![proposal(
+                "Task",
+                None,
+                &[("title", serde_json::json!("Ship the parser"))],
+            )]),
+            ..Default::default()
         };
-        write_mint_scope_links(&mut p, &scope, &[], &ctx, "empty")
+        let outcome = test_hooks::HOOKS
+            .scope(
+                first,
+                run_one_pass(&mut p, &unscoped, &[pt("i1")], now, &ctx, false, 0),
+            )
             .await
-            .expect("write_mint_scope_links");
-        let links = p
-            .get_links(&crate::types::LinkQuery {
-                source: Some("soa://p".into()),
-                ..Default::default()
-            })
+            .expect("first pass");
+        let PassOutcome::Won { bases } = outcome else {
+            panic!("expected Won, got {outcome:?}");
+        };
+        assert_eq!(bases.len(), 1, "the first pass created the base: {bases:?}");
+
+        let mut scoped = unscoped.clone();
+        scoped.mint_scopes = two_raw_scopes();
+        let second = test_hooks::PassHooks {
+            interpret: Some(vec![proposal(
+                "Task",
+                Some(&bases[0]),
+                &[("title", serde_json::json!("Ship the parser, rewritten"))],
+            )]),
+            ..Default::default()
+        };
+        let outcome = test_hooks::HOOKS
+            .scope(
+                second,
+                run_one_pass(&mut p, &scoped, &[pt("i2")], now, &ctx, false, 0),
+            )
             .await
-            .expect("get_links");
-        assert!(links.is_empty(), "no bases → no links");
-    }
-
-    // ---- partition_created (CodeRabbit #902 fix) ---------------------------
-
-    /// Every base that was NOT in the pre-pass snapshot is created; every base
-    /// that WAS in the snapshot is an upsert and must not be linked into the
-    /// mint scope (would multi-parent unrelated graph state).
-    #[test]
-    fn partition_created_filters_upserts_out() {
-        let bases = vec![
-            "soa://new/task-a".to_string(),
-            "soa://existing/task-b".to_string(),
-            "soa://new/task-c".to_string(),
-        ];
-        let mut pre: HashSet<String> = HashSet::new();
-        pre.insert("soa://existing/task-b".into());
-        pre.insert("soa://existing/task-z-untouched".into()); // extra pre-existing not in bases
-        let created = partition_created(&bases, &pre);
-        assert_eq!(
-            created,
-            vec!["soa://new/task-a", "soa://new/task-c"],
-            "pre-existing bases are excluded, order preserved for the rest"
-        );
-    }
-
-    /// Empty pre-existing set → every returned base is "created."
-    #[test]
-    fn partition_created_all_new_when_snapshot_empty() {
-        let bases = vec!["a".to_string(), "b".to_string()];
-        let created = partition_created(&bases, &HashSet::new());
-        assert_eq!(created, bases);
-    }
-
-    /// Every base pre-existed → the created set is empty (no mint-scope
-    /// linking should happen this pass).
-    #[test]
-    fn partition_created_all_upserts_returns_empty() {
-        let bases = vec!["a".to_string(), "b".to_string()];
-        let mut pre: HashSet<String> = HashSet::new();
-        pre.insert("a".into());
-        pre.insert("b".into());
-        let created = partition_created(&bases, &pre);
+            .expect("second pass");
+        let PassOutcome::Won { bases: touched } = outcome else {
+            panic!("expected Won, got {outcome:?}");
+        };
+        assert!(touched.is_empty(), "an update creates no base: {touched:?}");
         assert!(
-            created.is_empty(),
-            "when every base pre-existed, no new links are written"
+            scope_targets(&p, "soa://project/42", "soa://contains")
+                .await
+                .is_empty(),
+            "the pre-existing base is not linked under the first scope"
         );
+        assert!(
+            scope_targets(&p, "soa://inbox", "soa://holds")
+                .await
+                .is_empty(),
+            "the pre-existing base is not linked under the second scope"
+        );
+    }
+
+    /// A scope that is not `Raw` is refused with its index, and the pass
+    /// writes nothing: no base, no link of the `Raw` scope before it, no
+    /// cursor.
+    #[tokio::test]
+    async fn a_non_raw_scope_is_refused_and_nothing_is_written() {
+        use crate::perspectives::auto_processor::cursor::load_processed_source_ids;
+        use crate::perspectives::interpretation_test_support::{proposal, TASK_SDNA};
+
+        let (mut p, shapes, ctx) = setup_perspective_no_llm(&[("Task", TASK_SDNA)]).await;
+        let mut cfg = cfg("proc", 100, 32);
+        cfg.interpretation_classes = vec![shapes[0].target_class.clone()];
+        cfg.mint_scopes = vec![
+            Scope::Raw {
+                id: "soa://project/42".into(),
+                predicate: "soa://contains".into(),
+            },
+            Scope::Model {
+                model: "Project".into(),
+                id: "soa://project/43".into(),
+                field: None,
+            },
+        ];
+        let hooks = test_hooks::PassHooks {
+            interpret: Some(vec![proposal(
+                "Task",
+                None,
+                &[("title", serde_json::json!("Ship the parser"))],
+            )]),
+            ..Default::default()
+        };
+        let now = chrono::Utc::now().timestamp_millis();
+
+        let err = test_hooks::HOOKS
+            .scope(
+                hooks,
+                run_one_pass(&mut p, &cfg, &[pt("i1")], now, &ctx, false, 0),
+            )
+            .await
+            .expect_err("a Model scope must fail the pass");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("mintScopes[1] must be a `Raw` scope"),
+            "the error names the index and the shape: {msg}"
+        );
+        assert!(
+            scope_targets(&p, "soa://project/42", "soa://contains")
+                .await
+                .is_empty(),
+            "no link is written when a scope is refused"
+        );
+        let processed = load_processed_source_ids(&p, "proc", now, None)
+            .await
+            .expect("load cursor");
+        assert!(processed.is_empty(), "no cursor: {processed:?}");
     }
 
     // ---- liveness-touch: idle reap is preserved, active pass is kept --------
@@ -3207,27 +2997,6 @@ mod tests {
             online,
             vec!["active@x"],
             "idle user must be reaped; active must remain"
-        );
-    }
-
-    /// `Model` scope has no predicate, so mint-time child linking is a config
-    /// error rather than a silent no-op: the config declared a mint target,
-    /// dropping it would create unlinked bases under a UI expecting children.
-    #[tokio::test]
-    async fn write_mint_scope_links_errors_on_model_scope() {
-        let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
-        let scope = Scope::Model {
-            model: "Project".into(),
-            id: "soa://project/42".into(),
-            field: None,
-        };
-        let err = write_mint_scope_links(&mut p, &scope, &["x".into()], &ctx, "modelled")
-            .await
-            .expect_err("model scope must fail");
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("must be a `Raw` scope"),
-            "error mentions the shape mismatch: {msg}"
         );
     }
 

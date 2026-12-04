@@ -28,7 +28,7 @@ ad4m-executor run ──┐                    ┌── launcher (ui/src-tauri)
 
 | Executor | Main agent | Managed agents | Operator |
 |---|---|---|---|
-| one process | one, created by `agent.generate` | zero or more, one per `users` row | whoever holds the admin credential ([Operator and main agent](../access/operator-and-main-agent.md)) |
+| one process | one, created by `agent.generate` | zero or more, one per `users` row | whoever holds the admin credential, or logs in with a key of the operator record's identity ([Operator and main agent](../access/operator-and-main-agent.md)) |
 
 `AgentService` holds the main agent. Managed agents are rows of the `users` table, reached through static functions in `agent/mod.rs` ([Identity](../identity/README.md)).
 

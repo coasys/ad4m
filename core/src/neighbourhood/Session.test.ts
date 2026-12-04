@@ -65,6 +65,7 @@ function fakeMediaStream(): MediaStream {
 
 function fakeApi() {
     return {
+        sfuGetConfig: jest.fn(),
         sfuCallJoin: jest.fn(),
         sfuCallLeave: jest.fn(),
         sfuCallSetQualityPreference: jest.fn(),
@@ -265,6 +266,19 @@ describe("mesh path", () => {
             selfId: "did:me#this-device",
             onNetworkChange: expect.any(Function),
         })
+    })
+
+    // The mode only picks the topology: the executor's list serves the mesh too, however it was picked.
+    it.each(["mesh", "auto"] as const)("hands MeshManager the executor's ICE servers (topology %s)", async (topology) => {
+        const iceServers = [{ urls: ["turn:relay.example.com:3478"], username: "user", credential: "pass" }]
+        const session = createSession(baseConfig({
+            topology,
+            channel: fakeChannel(),
+            sfuConfig: { mode: "mesh", fallback: "mesh", maxMeshParticipants: 6, sfuPeers: [], iceServers },
+        }))
+        await session.join(fakeMediaStream())
+
+        expect(MeshManager).toHaveBeenCalledWith(expect.objectContaining({ iceServers }))
     })
 
     it("calls mesh.join with the local stream", async () => {
@@ -716,7 +730,6 @@ describe("SFU path", () => {
             "sfu-room",
             "did:sfu-test",
             "neighbourhood://sfu",
-            undefined, // iceConfig
             undefined, // sfuConfig
             "this-device", // deviceId: the SDK's default
         )
@@ -725,7 +738,7 @@ describe("SFU path", () => {
     it("passes the app's device id to the SFU manager", async () => {
         const session = createSession(baseConfig({ topology: "sfu", deviceId: "electron-main" }))
         await session.join(fakeMediaStream())
-        expect((SfuManager as unknown as jest.Mock).mock.calls[0][6]).toBe("electron-main")
+        expect((SfuManager as unknown as jest.Mock).mock.calls[0][5]).toBe("electron-main")
     })
 
     it("lists each session of an agent as its own participant", async () => {
@@ -932,31 +945,18 @@ describe("SFU path", () => {
         expect(mockSfuManagerInstance.sendData).toHaveBeenCalledWith("chat", "hello", true)
     })
 
-    it("hands each ICE server to the SFU path as given", async () => {
-        // A provider's entry lists STUN and TURN URLs under one credential;
-        // splitting it left TURN URLs without one, which WebRTC refuses.
-        const session = createSession(baseConfig({
-            topology: "sfu",
-            iceServers: [
-                { urls: ["stun:stun.example.com:3478"] },
-                {
-                    urls: ["stun:relay.example.com:3478", "turn:relay.example.com:3478", "turns:relay.example.com:5349"],
-                    username: "user",
-                    credential: "pass",
-                },
-            ],
-        }))
+    it("hands the SFU manager the config that carries the executor's ICE servers", async () => {
+        const sfuConfig = {
+            mode: "designated" as const,
+            fallback: "mesh" as const,
+            maxMeshParticipants: 6,
+            sfuPeers: [],
+            iceServers: [{ urls: ["turn:relay.example.com:3478"], username: "user", credential: "pass" }],
+        }
+        const session = createSession(baseConfig({ topology: "sfu", sfuConfig }))
         await session.join(fakeMediaStream())
 
-        const iceConfig = (SfuManager as unknown as jest.Mock).mock.calls[0][4]
-        expect(iceConfig.servers).toEqual([
-            { urls: ["stun:stun.example.com:3478"] },
-            {
-                urls: ["stun:relay.example.com:3478", "turn:relay.example.com:3478", "turns:relay.example.com:5349"],
-                username: "user",
-                credential: "pass",
-            },
-        ])
+        expect((SfuManager as unknown as jest.Mock).mock.calls[0][4]).toEqual(sfuConfig)
     })
 })
 

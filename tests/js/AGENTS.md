@@ -107,3 +107,38 @@ executor's `/metrics`.
   left out, not recorded as 0.
 - The restart waits for each user's perspective: `agent.unlock` answers before the
   executor has loaded every perspective, so a query at once finds none.
+
+## Link-scale wind tunnel
+
+How the server link language and the link server hold up as a room grows.
+`tests/js/tests/link-scale.test.ts` starts one link server and, per network profile and room
+size, two fresh executors (multi-user, no Holochain): Alice publishes a room of N links (time
+until the link server's database holds them all), Bob joins (time to the room key, to his first
+query, to all N links, and the end-to-end latency of a small language call made again and again
+during the render), 20 small commits in turn, then Bob stops while Alice commits N/4 links and
+the test times his catch-up after the restart. A last case per profile ramps diffs added in one
+call (`LINK_SCALE_RAMP`, default 2000,5000,10000,15000 links, a room each that Bob joined) for
+the largest Bob holds whole within the deadline (`max_received_diff_links`). With
+`LINK_SCALE_LARGE` set (the nightly job sets 100000), a large room over loopback with a third
+executor: Bob and Carol join together, Bob restarts and catches up an N/10 diff, and each
+member's peak memory (VmHWM) and language directory size are recorded. The case fails when an
+executor exits or a language directory reaches 1 MB: the language keeps a cursor, not links.
+
+- The ramp expects the executor to commit a large diff in batches (coasys/ad4m#2043). Without
+  that, a diff past the server's 10 MiB body limit can fail the job.
+- Profiles: `loopback` (direct) or a profile of `tests/js/helpers/throttle-proxy.ts`, a TCP
+  proxy that shapes each connection (`wan`: 285 ms RTT, 0.32 MB/s up, 0.64 MB/s down;
+  `mobile`: 150 ms, 64 KiB/s). Its timing test (`throttle-proxy.timing.test.ts`) runs first.
+- Run it: `pnpm run prepare-test-local` once, then `pnpm run test:link-scale` in `tests/js`.
+  `LINK_SCALE_COUNTS` (default 1000,5000,20000), `LINK_SCALE_PROFILES` (loopback,wan),
+  `LINK_SCALE_RAMP`, `LINK_SCALE_LARGE` (unset: no large room); `PERF_RESULTS_DIR` writes
+  `link-scale.json`. It needs
+  `link-server/dist` and its native modules (`pnpm --filter @coasys/link-server install`).
+- The test fails only on a functional error: a room key that never comes, a link that never
+  arrives, a count off after the catch-up, a ramp step Bob does not hold in time (only a clean
+  refusal ends the ramp: a 4xx, no 5xx, at most 3 attempts, none left unanswered). A slow number is
+  judged by `scripts/perf/check` (rules `link-scale` in `thresholds.json`).
+- Commits are read from the link server's request log (`POST /rooms/<id>/commit` and its
+  status), so retries and duplicates show as `server.commit_attempts`. The room key is the
+  language's `E2E key ring acquired` log line, which the executors print at
+  `rust_executor::js_core::utils_extension=debug`.

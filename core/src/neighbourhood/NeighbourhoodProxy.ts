@@ -134,7 +134,6 @@ export class NeighbourhoodProxy {
             neighbourhoodUrl: options?.neighbourhoodUrl ?? "",
             topology: options?.topology ?? "auto",
             sfuConfig: options?.sfuConfig,
-            iceServers: options?.iceServers,
             deviceId,
             localSfuStatus: sfuStatus,
             sfuServesAllMembers: () => proxy.#client.sfuServesAllMembers(proxy.#pID),

@@ -238,9 +238,9 @@ The server cannot see inside a box, so a member could grant a key that opens but
 - **Rooms** are independent link-sync spaces, identified by an opaque `roomId` the client chooses. The first agent to authenticate against a room becomes its admin.
 - **Auth** is DID challenge-response: an agent proves control of its `did:key` ed25519 key by signing a server-issued nonce, and receives a JWT scoped to `(did, roomId)`.
 - **ACL** gates every room endpoint. Only the admin can add/remove DIDs.
-- **Links** are stored as an append-only diff log (`PerspectiveDiff` = additions/removals of signed `LinkExpression`s) plus a derived active-set table. The diff log is never pruned: it is what `/sync?since=N` answers from, and a member whose cursor is N gets every diff after N. Rooms on a server that ran an earlier version may already have lost early diffs to its pruning; their active set is complete, so `/render` still gives a member behind that gap the room's whole state. Compacting the log would need an answer that tells a client its cursor is too old, so that client re-renders; the server has none. Each commit adds one row, so a deployment's disk grows with its rooms' history: size the volume for it, since a write fails once SQLite cannot grow its file. The **revision** is a content hash of the active set's link hashes — order-independent, so two servers with the same active links converge to the same revision regardless of how they got there.
+- **Links** are stored as an append-only log of sealed batch commits plus a table of the live link hashes (an OR-Set), each with the sequence of the commit that added it. The server holds no link in the clear and no link apart from its commit's batch. The log is never pruned: it is what `/sync?since=N` answers from, and a member whose cursor is N gets every entry after N. Compacting the log would need an answer that tells a client its cursor is too old, so that client renders again; the server has none. Each commit adds one row, so a deployment's disk grows with its rooms' history: size the volume for it, since a write fails once SQLite cannot grow its file. The **revision** is the XOR of the live link hashes, stored with each log entry: order-independent, so two servers with the same live links converge to the same revision regardless of how they got there.
 - **WebSocket** push delivers committed diffs and telepresence events in real time.
-- **E2E encryption** is on from creation in every room: the entire `LinkExpression` (author, timestamp, proof, and data) becomes an opaque ciphertext blob. The server sees only `{ciphertext, nonce}` (base64) plus a client-computed `link_hash` for OR-Set dedup, stores and sends them as the client wrote them, and rejects plaintext commits.
+- **E2E encryption** is on from creation in every room: a commit's whole `LinkExpression`s (author, timestamp, proof, and data) become one opaque ciphertext blob. The server sees only `{ciphertext, nonce, key_version}` (base64) plus the client-computed link hashes it adds and removes, for the OR-Set, stores and sends them as the client wrote them, and refuses any other commit.
 
 See [`AGENTS.md`](./AGENTS.md) for architecture, file layout, and implementation decisions made where the spec was ambiguous.
 
@@ -251,10 +251,14 @@ All endpoints except `/rooms/:roomId/auth` require `Authorization: Bearer <jwt>`
 ```text
 POST /rooms/:roomId/auth      { did } -> { challenge }
                                { did, challenge, signature } -> { token, expiresAt }
-POST /rooms/:roomId/commit    { additions: LinkExpression[], removals: LinkExpression[] } -> { sequence, revision }
-                               (400 unless every link has data exactly { ciphertext, nonce } (strings; base64 by client convention, not checked) and a link_hash, and key_version, when sent, is a positive integer)
-GET  /rooms/:roomId/sync      ?since=<sequence>[&limit=<n>] -> { diffs: (PerspectiveDiff & {sequence})[], revision, sequence, next }
-GET  /rooms/:roomId/render    ?[limit=<n>][&next=<cursor>] -> { links: LinkExpression[], revision, sequence, upto, next }
+POST /rooms/:roomId/commit    { batch: { ciphertext, nonce, key_version }, added: string[], removed: string[] } -> { sequence, revision }
+                               (added and removed are link hashes, 64 lowercase hex; 400 for any other shape)
+                               (-> {} when the commit changes nothing)
+GET  /rooms/:roomId/sync      ?since=<sequence> -> { entries: Entry[], sequence (the head), next }
+GET  /rooms/:roomId/render    ?after=<sequence>[&upto=<sequence>] -> { entries: Entry[], upto, revision (at upto), next }
+POST /rooms/:roomId/missing   { hashes: string[] (at most 10000) } -> { missing: string[], sequence (the head) }
+                               (Entry = { sequence, batch, added, removed, revision }: a commit as logged, with the
+                                room's revision just after it)
 GET  /rooms/:roomId/revision  -> { revision, sequence }
 GET  /rooms/:roomId/peers     -> { peers: string[] }               (currently online agents)
 POST /rooms/:roomId/acl       { action: "add"|"remove", did } (admin only)
@@ -285,35 +289,44 @@ GET  /api/logs                  -> text/event-stream; the last 1000 lines, then 
                                      (404 when logging is off, 429 past 8 open streams)
 ```
 
-JSON answers over 1 kB are compressed (br or gzip) when the request sends `Accept-Encoding`, and sent plain when it does not. `/render` and `/sync` always answer one page: `limit` is 1 to 5000 (anything else is a 400), and a request without it gets a page of 500. See the next section.
+JSON answers over 1 kB are compressed (br or gzip) when the request sends `Accept-Encoding`, and sent plain when it does not. `/render` and `/sync` always answer one page of about 1 MB of entries and at most 5000 link hashes (`added` plus `removed`); the server sizes pages. An entry larger than either limit is sent alone in its own page and never split. See the next section.
+
+### Commits are sealed batches
+
+One commit is one sealed blob, `batch` = AES-256-GCM over the compressed JSON `{additions, removals}`, plus the link hashes it adds (`added`) and removes (`removed`) in the clear. The server stores the blob once, in the log at the commit's sequence, and a live-set row per added hash with no data.
+
+A commit that changes nothing (every added hash already live or removed by the same commit, every removed hash absent) is not logged and not broadcast; its reply is `{}`. A partly new commit logs and broadcasts only what changes: the batch with only its new hashes. The WebSocket push is `{type: "diff", entry}`, the same entry `/sync` returns.
+
+An agent that signs in while it lacks a version of the room's key is announced to the room's online members as `key-needed {did}`, so a member holding the key grants it even when the joiner never opens a WebSocket. `key-needed` is not presence: only a WebSocket connection sends `peer-joined`.
 
 ### Paged snapshot, then tail
 
 A large room's full link set does not fit one request: 30 000 encrypted links are 28 MB of JSON, more than a client's 10 s fetch deadline receives on a slow link, and the server serialises it on its one event loop while every other member waits. So a client loads a room in two bounded phases. This is the pattern for any HTTP link language that syncs through this server:
 
-1. **Snapshot, pinned at a sequence.** `GET /render?limit=N` returns the first page and `upto`, the room's latest sequence at that moment. Each later `GET /render?limit=N&next=<cursor>` returns the next page of the same snapshot: links added at or before `upto`, ordered by `(sequence, link_hash)`, after the cursor. `next` is `null` on the last page. The cursor is opaque and carries `upto`, so a client stores it and resumes after a restart at the page it reached.
-2. **Tail the log from `upto`.** `GET /sync?since=<upto>&limit=M` returns at most `M` diffs after `since`, each with its `sequence`; `next` is the `since` of the following page, `null` on the last. The revision of the last page belongs to the room's latest sequence.
+1. **Snapshot, pinned at a sequence.** `GET /render?after=0` returns the first page and `upto`, the room's latest sequence at that moment. Each later `GET /render?after=<next>&upto=<upto>` returns the next page under the same `upto`. `upto` is a sequence bound, not a fixed snapshot: each page reads the links live at the time of its request. The pages are the log entries up to `upto` that still add a live link, in sequence order, each naming in `added` only its hashes still live and nothing in `removed`; an entry whose links were all removed is left out. `next` is the last sequence of the page, `null` on the last page. `revision` is the room's revision at `upto`.
+2. **Tail the log from `upto`.** `GET /sync?since=<upto>` returns the entries after `since` that fit a page; `next` is the `since` of the following page, `null` on the last. `sequence` is the room's head.
 
-The snapshot is for a client's first load only. A client that has applied anything holds a cursor, and on every later start it tails `/sync` from that cursor instead: the diff log after it carries every add and remove. That relies on the server keeping the whole diff log.
+The snapshot is for a client's first load only. A client that has applied anything holds a cursor (a sequence), and on every later start it tails `/sync` from that cursor instead: the log after it carries every add and remove. That relies on the server keeping the whole log.
 
-Why this is correct under concurrent writes: a link added after `upto` gets a later sequence, so it never appears in a snapshot page; a link removed while the pages are read drops out of the pages not yet read. Every add and remove after `upto` is in the diff log, so the tail brings each change the pages missed, and applying a removal of a link the client never got is a no-op.
+Why this is correct under concurrent writes: a link added after `upto` gets a later sequence, so it never appears in a snapshot page; a link removed while the pages are read drops out of the pages not yet read. Every add and remove after `upto` is in the log, so the tail brings each change the pages missed, and applying a removal of a link the client never got is a no-op.
 
 What a client does:
 
-- On its first load (an empty store, cursor 0), apply and emit each page as its own diff as it arrives; store the render cursor after each.
-- Leave WebSocket pushes that arrive before the last page to the render: one before the first page is inside the snapshot, one after it is in the tail.
-- Then tail `/sync?since=upto` page by page, moving its cursor to each entry's `sequence` as it applies it. Nothing needs removing: the store held nothing before the snapshot but the client's own commits, which are in the snapshot or the tail.
+- On its first load (no cursor), apply and emit each entry of each page as it arrives, and move its cursor to the entry's sequence. Apply no WebSocket push while the pages are read: the pages or the tail bring that entry, and a push applied before the cursor moves to `upto` can add a link whose removal at or below `upto` the client then skips. A load cut off part way resumes from `/sync?since=<cursor>`: every entry after the cursor is in the log.
+- After the last page, set its cursor to `upto`.
+- Then tail `/sync?since=<cursor>` page by page, applying an entry only when its sequence is the cursor + 1 and moving the cursor to it. A WebSocket push further ahead means pushes were missed: pull `/sync` first.
+- To tell which of its links the room no longer holds, ask `POST /missing` with their hashes. The answer's `sequence` says which state it is of: it matches the client's state only when it equals the client's cursor.
 
-`npm run bench` measures a 30 000-link room (`LINKS=` to change it): bytes and time for every page of `/render` and `/sync`, and for the largest and slowest one, with and without compression.
+`pnpm run bench` measures a 30 000-link room (`LINKS=` to change it): bytes and time for every page of `/render` and `/sync`, and for the largest and slowest one, with and without compression, and the bytes the database stores per link at one link per commit (`BATCH=` to change it) and at 1000. With `PERF_RESULTS_DIR` set it writes the totals and the largest and slowest page as `link-server-bench.json`, which the nightly `link-scale` job records.
 
 ### WebSocket messages
 
-Server -> client: `diff`, `telepresence-signal`, `telepresence-broadcast`, `online-agents`, `peer-joined`, `peer-left`, `status-changed`, `keys-granted {versions}` (to the grantee's sockets after a stored grant), `auth-error`.
+Server -> client: `diff`, `telepresence-signal`, `telepresence-broadcast`, `online-agents`, `peer-joined`, `peer-left`, `status-changed`, `key-needed {did}` (a member signed in without every room key version), `keys-granted {versions}` (to the grantee's sockets after a stored grant), `auth-error`.
 Client -> server: `auth { token }` (first message only), `telepresence-signal { toDid, payload }`, `telepresence-broadcast { payload }`, `set-online-status { status }`.
 
 ### Rate limits
 
-100 req/min per IP on `/auth`, 300 req/min per JWT on room endpoints, 60 req/min per JWT on `/commit` specifically (stacked on top of the general room limit). Sliding window, in-memory. `429` responses carry `Retry-After` in seconds.
+100 req/min per IP on `/auth`, 300 req/min per JWT on room endpoints (`/commit` included), 2000 req/min per JWT on `/missing`, and 32 MiB of request bodies per minute per JWT on `/commit`. The commit budget counts the body bytes the server receives, with or without `Content-Length`, not commits: a publish of 100 000 links sends about 19 MB of commit bodies and does not wait, while one member cannot write more than 32 MiB a minute into a room. A single commit up to the 10 MiB body limit always fits an empty window. After a refused commit, the JWT's later commits are refused too until the refused one fits, so a smaller commit never passes ahead of a larger one. Sliding window, in-memory. `429` responses carry `Retry-After` in seconds and `retryAfterSec` in the body.
 
 ## Development
 

@@ -1685,6 +1685,8 @@ jobs:
   # them in a thin executor image. Sovereign needs a privately built image and
   # skips here; every OpenClaw and Hermes route is required, so a failure or a
   # skip (e.g. an image that cannot be pulled) fails the job.
+  # It needs Docker on the runner host; no resource class provides that by
+  # itself (.circleci/AGENTS.md), so the first check fails before the build.
   integration-tests-agent-harness:
     machine: true
     resource_class: coasys/marvin
@@ -1695,11 +1697,22 @@ jobs:
       - run:
           name: Clear results and artifacts from earlier runs on this host
           command: rm -rf /tmp/agent-harness-results /tmp/agent-harness-artifacts
-      - setup_integration_test_environment:
-          build_binaries: true
       - run:
           name: Check Docker
-          command: docker info --format 'Docker {{.ServerVersion}}, {{.NCPU}} CPUs'
+          command: |
+            if ! command -v docker >/dev/null 2>&1; then
+              problem="no docker command on PATH"
+            elif ! server="$(docker info --format 'Docker {{.ServerVersion}}, {{.NCPU}} CPUs')"; then
+              problem="docker is installed, but this user cannot use the Docker daemon"
+            else
+              echo "$server"
+              exit 0
+            fi
+            echo "ERROR: $problem. Runner host $(hostname), user $(id -un), resource class coasys/marvin." >&2
+            echo "The runner owner must give this user a working Docker Engine (.circleci/AGENTS.md, Runner hosts)." >&2
+            exit 1
+      - setup_integration_test_environment:
+          build_binaries: true
       - run:
           name: Build the executor image from this commit's binaries
           command: bash tests/agent-harness/interop/executor/build-image.sh
@@ -1962,6 +1975,57 @@ jobs:
           path: test-artifacts
           destination: agent-scale-logs
 
+  # How the server link language and the link server hold up as a room grows
+  # (tests/js/tests/link-scale.test.ts): two executors in multi-user mode, no Holochain, one
+  # link server, over loopback and over the throttling proxy's `wan` profile. Per profile and
+  # room size (1000, 5000, 20000 links): publish, join (key, first query, all links, a small
+  # call's latency), small commits, an offline catch-up; then a ramp of diffs for the largest
+  # the other executor holds in time (`max_received_diff_links`; expects coasys/ad4m#2043's
+  # batched commits); then a large room (LINK_SCALE_LARGE, 100000 links, loopback, three
+  # executors: join, restart, catch-up, peak memory, language directory size). First the link
+  # server's large-room bench. Metrics carry `params: {links, profile}` (the large room adds
+  # `member`); scripts/perf/check judges them by the
+  # `link-scale` rules in scripts/perf/thresholds.json. The test fails only on a functional
+  # error (a link that never arrives, no key, a commit retried without end, a ramp step that
+  # hangs, an executor that exits, a language directory of 1 MB or more). Nightly only, in
+  # `nightly-llm-e2e`, in a serial group of its own; it builds its own binaries.
+  link-scale:
+    machine: true
+    resource_class: coasys/marvin
+    steps:
+      - setup_integration_test_environment:
+          local: true
+          build_binaries: true
+      - run:
+          # link-server/dist comes from build_adam (build-libs builds it); this installs the
+          # native better-sqlite3 module its runtime needs.
+          name: Install link-server dependencies
+          command: pnpm --filter @coasys/link-server install
+      - run:
+          name: Prepare the local test languages
+          command: cd ./tests/js && pnpm run prepare-test-local
+      - perf_setup
+      - run:
+          # Writes $PERF_RESULTS_DIR/link-server-bench.json.
+          name: Run the link server's large-room bench
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            set -o pipefail
+            cd ./link-server && pnpm run bench 2>&1 | tee "$TEST_ARTIFACTS/link-server-bench.log"
+      - run:
+          # The proxy's timing test, then the wind tunnel; it writes $PERF_RESULTS_DIR/link-scale.json.
+          name: Run the link-scale wind tunnel
+          command: |
+            set -o pipefail
+            cd ./tests/js && LINK_SCALE_LARGE=100000 pnpm run test:link-scale 2>&1 | tee "$TEST_ARTIFACTS/link-scale.log"
+          no_output_timeout: 60m
+      - perf_finish:
+          job: link-scale
+      - store_artifacts:
+          when: always
+          path: test-artifacts
+          destination: link-scale-logs
+
   integration-tests-cli:
     machine: true
     resource_class: coasys/marvin-light
@@ -2120,9 +2184,9 @@ workflows:
   # Same resource class (Marvin). llm-e2e and coasys-spaces both prompt
   # staging's llama-server, which already holds the GPU, and neither loads
   # a model. llm-e2e's embeddings stay on Ollama (:11434). The agent harness
-  # uses its own mock LLM. feed-scale, agent-scale and the timing tests need no model.
+  # uses its own mock LLM. feed-scale, agent-scale, link-scale and the timing tests need no model.
   # llm-e2e, the SFU wind tunnel, the SFU browsers, coasys-spaces, the agent harness,
-  # feed-scale, agent-scale and the two timing jobs start together and do not build on
+  # feed-scale, agent-scale, link-scale and the two timing jobs start together and do not build on
   # each other's result: one failing must not skip the others. More than one trigger may fire
   # this pipeline on a night (nightly-trigger.yml, a CircleCI trigger, a manual run) on one host.
   # Each job has its own serial group, so a second trigger waits instead of
@@ -2150,6 +2214,8 @@ workflows:
           serial-group: << pipeline.project.slug >>/nightly-feed-scale
       - agent-scale:
           serial-group: << pipeline.project.slug >>/nightly-agent-scale
+      - link-scale:
+          serial-group: << pipeline.project.slug >>/nightly-link-scale
       # The timed parts the PR jobs rust-tests and integration-tests-sfu-e2e leave out.
       # A red run opens or comments the GitHub issue "dev red: <job>" (dev_red_report).
       - rust-tests-timing:
