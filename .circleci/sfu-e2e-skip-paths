@@ -59,6 +59,7 @@ tests/transcription_test.wav
 # The nightly's scripts.
 scripts/coasys-spaces.sh
 scripts/coasys-spaces.test.sh
+scripts/coasys-spaces-llm/
 scripts/run-llm-e2e.sh
 scripts/we-agent-tools-cache.test.sh
 scripts/ci-fix-workdir.test.sh
