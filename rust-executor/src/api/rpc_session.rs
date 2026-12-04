@@ -50,8 +50,9 @@ pub(crate) struct ConnStats {
     bytes_sent: std::sync::atomic::AtomicU64,
     frames_sent: std::sync::atomic::AtomicU64,
     /// Arrival time of each ping whose pong is still queued, and the bytes written by then.
-    /// Pongs leave in the order their pings came: the queue is one FIFO.
-    pings: std::sync::Mutex<std::collections::VecDeque<(Instant, u64)>>,
+    /// Pongs leave in the order their pings came: the queue is one FIFO. The timer clock, so a
+    /// test that pauses tokio's clock moves it.
+    pings: std::sync::Mutex<std::collections::VecDeque<(crate::rt::time::TimerInstant, u64)>>,
 }
 
 /// The reply to an app-level ping, as the reader queues it.
@@ -78,7 +79,7 @@ impl ConnStats {
         self.frames_sent.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub(crate) fn ping_arrived(&self, at: Instant) {
+    pub(crate) fn ping_arrived(&self, at: crate::rt::time::TimerInstant) {
         let bytes = self.bytes_sent();
         self.pings
             .lock()
@@ -125,7 +126,7 @@ pub(crate) type EventStream = std::pin::Pin<Box<dyn futures::Stream<Item = Strin
 /// Per-connection state: what the reader needs to answer a message.
 pub(crate) struct Connection {
     /// Bounded Origin header: evidence, never authentication.
-    origin: String,
+    pub(crate) origin: String,
     handler_map: Arc<HandlerMap>,
     /// Carries the session that every request checks again.
     ctx: Arc<RequestContext>,
@@ -223,7 +224,7 @@ impl Connection {
 
         // Handle ping/pong keepalive
         if parsed.get("type").and_then(|v| v.as_str()) == Some("ping") {
-            self.stats.ping_arrived(received);
+            self.stats.ping_arrived(crate::rt::time::TimerInstant::now());
             let _ = tx.send(PONG.to_string());
             return;
         }
@@ -500,7 +501,7 @@ mod size_trigger_tests {
 /// Milliseconds queued before the handler, inside the handler, and in total, all measured
 /// at one completion instant `done`. `started` is `None` when the call was cancelled before
 /// dispatch: the handler time is then zero and the whole wait is queued.
-fn rpc_timing(received: Instant, started: Option<Instant>, done: Instant) -> (u128, u128, u128) {
+pub(crate) fn rpc_timing(received: Instant, started: Option<Instant>, done: Instant) -> (u128, u128, u128) {
     let total = done.saturating_duration_since(received);
     let handler = started.map_or(Duration::ZERO, |at| done.saturating_duration_since(at));
     let queued = started.map_or(total, |at| at.saturating_duration_since(received));

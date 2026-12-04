@@ -1696,9 +1696,9 @@ mod client_ip_tests {
 
 #[cfg(test)]
 mod rpc_timing_tests {
-    use super::rpc_timing;
+    use crate::api::rpc_session::rpc_timing;
+    use crate::rt::time::Instant;
     use std::time::Duration;
-    use tokio::time::Instant;
 
     #[test]
     fn both_durations_come_from_one_completion_instant() {
