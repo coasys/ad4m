@@ -12,9 +12,13 @@
 //! over `true`: a device that took the key before that write landed stays `true`.
 //!
 //! **The retry list.** Each push is kept on the vault's retry list before the put and forgotten
-//! once the store takes it, or when the store refuses it for good. The caller calls
-//! [`retry_pushes`] at each start and unlock (nothing in this crate does), which pushes what is
-//! left again until the store takes it or the key is no longer a device of the log.
+//! once the store takes it, or when the store refuses it for good; a failure before the put
+//! forgets nothing. The caller calls [`retry_pushes`] at each start and unlock (nothing in this
+//! crate does), which pushes what is left again until the store takes it or the key is no longer
+//! a device of the log.
+//!
+//! A key goes only to a device the record lists when it is sent: a device that took the key
+//! could not mark an entry that is not there, and would hold it with no record of it.
 //!
 //! The device's side ([`take_master`]): its custody service opens the key with its own enc key
 //! (`identity.takeMaster`, answered by [`crate::WithEncKey`] from the sealed inbox; the executor
@@ -28,7 +32,7 @@ use ad4m_identity_core::record::{HoldsMaster, PrivateRecord, RecordError};
 use ad4m_identity_core::{Event, KelChain, KeyId};
 use ad4m_ldk::identity::InboxWrite;
 
-use crate::executor::{ExecutorRpc, RpcError, ViaExecutor};
+use crate::executor::{ExecutorRpc, ViaExecutor};
 use crate::record::{self, Change};
 use crate::request::{
     body_bytes, chain_of, check_used, master_at_head, master_log_of, master_request, scid_of,
@@ -68,17 +72,6 @@ pub struct Taken {
     pub record: Result<u64, ClientError>,
 }
 
-/// A refusal that a later try may pass: the store or the executor unreachable or busy, a
-/// served log without what the master key was used at or signed (`request::check_used`), or a
-/// vault that could not answer or whose unlock expired.
-fn transient(e: &ClientError) -> bool {
-    matches!(e, ClientError::Rpc(RpcError { code, .. }) if *code >= 500 || *code == 429)
-        || matches!(
-            e,
-            ClientError::ServedLog { .. } | ClientError::ForkedLog { .. } | ClientError::Vault(_)
-        )
-}
-
 /// The device key `key_id` of `chain` that may be sent the master key: valid at the head,
 /// without the bot mark, with an `enc` key, and let keep it by the log `events` (`chain`'s
 /// events, [`may_keep_master`]). Answers its signing key and `enc` key.
@@ -99,9 +92,10 @@ fn keeper<'c>(
 
 /// Puts the master key of `unlocked` (the current one at `chain`'s head) into the joined inbox of
 /// device `key_id` of `did`, sealed to its `enc` key in the log; refused unless the log
-/// `events` lets the device keep it ([`keeper`]). The push is on the vault's
-/// retry list from the start, and stays there when it fails in a way a later try may pass (the
-/// executor or the store unreachable or busy). Answers the inbox message's id.
+/// `events` lets the device keep it ([`keeper`]). The push is on the vault's retry list from
+/// the start and leaves it only when the store takes it or refuses it for good: it stays when
+/// the push fails before the put (the log or the vault does not serve this flow yet), or the
+/// executor or the store is unreachable or busy. Answers the inbox message's id.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn push<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
@@ -121,7 +115,7 @@ pub(crate) async fn push<R: ExecutorRpc>(
         key_id: key_id.to_string(),
     };
     vault.keep_push(&pending)?;
-    let put = async {
+    let prepared = async {
         let store = store_of(executor, did).await?;
         // Another flow may have used the master key at a later head since `chain` was read.
         check_used(vault, &scid, chain, None)?;
@@ -146,20 +140,23 @@ pub(crate) async fn push<R: ExecutorRpc>(
         let path = format!("/v1/inbox/{scid}/{key_id}");
         let body = body_bytes(&write)?;
         let request = master_request(&at, signer, "PUT", &path, &body, random, clock.now())?;
-        let stored = executor.inbox_put(&address, &write, &request).await?;
-        Ok::<_, ClientError>(stored.id)
+        Ok::<_, ClientError>((address, write, request))
     };
-    let sent = put.await;
-    if !matches!(&sent, Err(e) if transient(e)) {
+    // A failure before the put (a log or a vault that does not serve this flow yet) settles
+    // nothing: only the store's own answer does.
+    let (address, write, request) = prepared.await?;
+    let stored = executor.inbox_put(&address, &write, &request).await;
+    if !matches!(&stored, Err(e) if e.code >= 500 || e.code == 429) {
         vault.push_done(&pending)?;
     }
-    sent
+    Ok(stored?.id)
 }
 
 /// Sends the current master key of `did` to its device `key_id` (the person chose it: "Keep my
 /// master key on this device too", or "send it again"), with one unlock, and marks the device
 /// `holdsMaster: "offered"` in the record. Refused before the unlock unless [`check_keeper`]
-/// passes.
+/// passes. A record that does not list the device lists it before the key goes; when that
+/// write fails, nothing is sent.
 pub async fn send_master<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -189,6 +186,42 @@ pub(crate) fn check_keeper(
     keeper(events, chain, key_id).map(|_| ())
 }
 
+/// Writes the entry of device `key_id`, `holdsMaster: false`, while the record lacks one,
+/// checked on every attempt of the write: a device whose entry is there (holding the key, say)
+/// keeps it, and nothing is written. Called right before a push, which does not go when this
+/// fails.
+async fn ensure_listed<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    did: &str,
+    key_id: &str,
+    random: &dyn Random,
+) -> Result<(), ClientError> {
+    let absent = |record: Option<&PrivateRecord>, _: &KelChain| match record
+        .and_then(|r| r.devices.get(key_id))
+    {
+        Some(_) => Err(ClientError::Listed(key_id.to_string())),
+        None => Ok(()),
+    };
+    let entry = record::write_if(
+        executor,
+        vault,
+        did,
+        &[Change::Device {
+            key_id: key_id.to_string(),
+            // No name or kind to give: no flow wrote this device's entry.
+            entry: record::generic_entry(key_id),
+        }],
+        &absent,
+        random,
+    )
+    .await;
+    match entry {
+        Ok(_) | Err(ClientError::Listed(_)) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// [`send_master`] under an unlock the caller holds, after [`check_keeper`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_with<R: ExecutorRpc>(
@@ -202,6 +235,7 @@ pub(crate) async fn send_with<R: ExecutorRpc>(
     clock: &dyn Clock,
     random: &dyn Random,
 ) -> Result<Sent, ClientError> {
+    ensure_listed(executor, vault, did, key_id, random).await?;
     let message_id = push(
         executor, vault, events, chain, did, unlocked, key_id, clock, random,
     )
@@ -262,11 +296,10 @@ pub(crate) async fn mark_offered<R: ExecutorRpc>(
 /// Pushes again what the retry list keeps for `did`, the executor's identity, with one unlock
 /// when anything is left: a push whose device key is no longer a device of the log is
 /// forgotten; each push that passes marks its device `holdsMaster: "offered"` in one record
-/// write. A key goes only to a device the record lists when it is sent: right before each push,
-/// a device the record does not list (its entry write and its fallback both failed when it
-/// first ran, or a later version left it out) gets its entry written, `holdsMaster: false`: a
-/// device that took the key could not mark an entry that is not there, and would hold it with
-/// no record of it. When that entry write fails the push is skipped and stays on the retry list.
+/// write. Right before each push, a device the record does not list (its entry write and its
+/// fallback both failed when it first ran, or a later version left it out) gets its entry
+/// written ([`ensure_listed`]). When that write fails the push is skipped and stays on the
+/// retry list.
 /// A record that cannot be read stops the retry before the unlock; a distrusted writer's does
 /// not, as the entry write replaces it (`crate::record`).
 pub async fn retry_pushes<R: ExecutorRpc>(
@@ -310,34 +343,9 @@ pub async fn retry_pushes<R: ExecutorRpc>(
     let unlocked = vault.unlock(&scid, MasterUse::SendMaster, clock.now())?;
     let mut offered: Vec<KeyId> = Vec::new();
     for key_id in live {
-        // Insert the entry only while the record lacks it, checked on every attempt of the
-        // write: a device whose entry is there (holding the key, say) keeps it, and nothing is
-        // written.
-        let absent = |record: Option<&PrivateRecord>, _: &KelChain| match record
-            .and_then(|r| r.devices.get(key_id.as_str()))
-        {
-            Some(_) => Err(ClientError::Listed(key_id.clone())),
-            None => Ok(()),
-        };
-        let entry = record::write_if(
-            executor,
-            vault,
-            did,
-            &[Change::Device {
-                key_id: key_id.clone(),
-                // The confirm's name and kind were lost with its failed write.
-                entry: record::generic_entry(&key_id),
-            }],
-            &absent,
-            random,
-        )
-        .await;
-        match entry {
-            Ok(_) | Err(ClientError::Listed(_)) => {}
-            Err(e) => {
-                retried.pushes.push((key_id, Err(e)));
-                continue;
-            }
+        if let Err(e) = ensure_listed(executor, vault, did, &key_id, random).await {
+            retried.pushes.push((key_id, Err(e)));
+            continue;
         }
         let sent = push(
             executor, vault, &events, &chain, did, &unlocked, &key_id, clock, random,

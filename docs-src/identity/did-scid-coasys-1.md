@@ -1018,6 +1018,9 @@ ends the read. A claim held for accept (below) does not end it.
   at its seq: an answer that is lost does not lower the mark. The keep is a compare-and-set:
   when another flow of the app already kept or marked another event at that seq or past it (the
   kept event chosen for replacement excepted), the keep is refused and nothing is published.
+  Raising the mark is a compare-and-set too: when the mark already holds another hash at that
+  seq, it does not change, and the app does not use the key (this stops a `revoke` or `unlink`
+  as well).
   Apps or devices with separate stores are not covered: there the store takes one event per
   seq. A served log that ends under the
   kept event's seq gets it published again first, unless a publish of it was answered with a
@@ -1067,15 +1070,17 @@ ends the read. A claim held for accept (below) does not end it.
   the `add`, the master key seals itself into a `master` body, signed by itself, to the `enc` key the log
   lists for the device key, and writes it to the device's joined inbox. Before the write the
   app keeps the push on a retry list of its own; it forgets it once the host takes it, or when
-  the host refuses it for good, or when the device key has left the log. A failure of the app's
-  own store or an expired unlock keeps it on the list. The app retries what is left at each start
-  and unlock, and before each retried push it makes sure the record lists the device. The holder marks the device `holdsMaster: "offered"`; the
+  the host refuses it for good, or when the device key has left the log. Every failure before
+  the write (the log, the app's own store, a master key that is not the log's current one, an
+  expired unlock) keeps it on the list. The app retries what is left at each start and unlock.
+  A key goes only to a device the record lists: before each send the app makes sure of that,
+  and sends nothing when it cannot. The holder marks the device `holdsMaster: "offered"`; the
   device marks itself `true` once its vault keeps the key. An `"offered"` never replaces
   `true`: the holder writes it only on a version where the device's entry is not `true`, and
   checks again on every newer version it reads after a stale one, so a device that took the
   key before the holder's write landed stays `true`. At a first link the device's entry
   (`false`) is written before the push, so a device that takes the key at once finds its
-  entry to mark.
+  entry to mark; that write too never replaces an entry that says `true`.
 - *Delivers at least once.* A push whose answer was lost stays on the retry list and is put
   again, so a device may find the same master key in two messages; a request answered whose
   delete failed stays in the box and may be answered again. Both sides act idempotently: a
@@ -1093,5 +1098,6 @@ ends the read. A claim held for accept (below) does not end it.
   holds, covers `JCS({body, expires})`) and that it still holds (not past `expires`; a
   `confirm-revoke` names keys valid at the head): `send-master` as above, `confirm-revoke` with a
   `revoke` signed by the master key (one with `rotate` needs the 12 words). It then deletes the
-  request with a store request the master key signs; if the unlock expired by then, the request
+  request with a store request the master key signs. A deletion that fails (an unlock that
+  expired by then signs none) does not undo the answer: the app reports both, and the request
   stays in the box.

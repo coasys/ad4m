@@ -14,10 +14,10 @@
 //!    (with a scanned device string, its `r` too).
 //! 4. [`LinkFlow::confirm`] after the person sees the same code: the `add` that spends the
 //!    claim, signed by the current master key (`identity.publish`); then the device's entry in
-//!    the private record (`holdsMaster: false`); then, when the person ticked "Keep my master
-//!    key on this device too" and the entry is in, the master key into the device's inbox
-//!    ([`super::master`]), marked `"offered"` in the entry. A failed entry write leaves the
-//!    send on the retry list.
+//!    the private record (`holdsMaster: false`, never over one that says `true`); then, when the
+//!    person ticked "Keep my master key on this device too" and the entry is in, the master key
+//!    into the device's inbox ([`super::master`]), marked `"offered"` in the entry. A failed
+//!    entry write leaves the send on the retry list.
 
 use std::cell::Cell;
 
@@ -73,8 +73,8 @@ pub struct Linked {
     /// or why the push failed (a push that may pass later stays on the vault's retry list).
     pub master: Option<Result<String, ClientError>>,
     /// The record: the version that lists the device, and once the master key went, marks it
-    /// `holdsMaster: "offered"`; [`ClientError::HoldsMaster`] when the device took the key
-    /// first and its entry already says `true`. The `add` stands either way.
+    /// `holdsMaster: "offered"`; [`ClientError::HoldsMaster`] when its entry already says
+    /// `true` (the device took the key first), and that entry stays. The `add` stands either way.
     pub record: Result<u64, ClientError>,
 }
 
@@ -387,7 +387,8 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
     }
 
     /// The person confirmed the same match code: appends the `add` that spends `claimed`;
-    /// then writes `device` (its name, kind, …) into the record with `holdsMaster: false`;
+    /// then writes `device` (its name, kind, …) into the record with `holdsMaster: false`, never
+    /// over an entry that says `true`;
     /// then, with `keep_master` (only where [`LinkFlow::may_keep`]), puts the master key into
     /// the device's inbox and marks the device `holdsMaster: "offered"`
     /// ([`super::master::mark_offered`]: never over `true`). The entry goes in before the key,
@@ -462,27 +463,42 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
                 "another confirm of this offer is running the steps after the add",
             ));
         }
+        // The whole entry, never over one that says `true`: a confirm that finishes late finds
+        // the device may have taken the key since, and another writer may have said so.
+        let not_held = |record: Option<&PrivateRecord>, _: &KelChain| match record
+            .and_then(|r| r.devices.get(&key_id))
+        {
+            Some(entry) if entry.holds_master == HoldsMaster::Yes => {
+                Err(ClientError::HoldsMaster(key_id.clone()))
+            }
+            _ => Ok(()),
+        };
+        let entry = [Change::Device {
+            key_id: key_id.clone(),
+            entry: DeviceEntry {
+                holds_master: HoldsMaster::No,
+                ..device
+            },
+        }];
+        let write_entry = || {
+            record::write_if(
+                self.executor,
+                self.vault,
+                &self.did,
+                &entry,
+                &not_held,
+                self.random,
+            )
+        };
         // The entry goes in before the master key goes: a device that takes the key at once
         // finds its entry to mark `holdsMaster: true`.
-        let listed = record::write(
-            self.executor,
-            self.vault,
-            &self.did,
-            &[Change::Device {
-                key_id: key_id.clone(),
-                entry: DeviceEntry {
-                    holds_master: HoldsMaster::No,
-                    ..device.clone()
-                },
-            }],
-            self.random,
-        )
-        .await;
+        let listed = write_entry().await;
+        let entry_in = matches!(listed, Ok(_) | Err(ClientError::HoldsMaster(_)));
         // The key goes only once the entry is in: a device that takes it at once marks an entry
         // that exists. A failed entry write leaves the push on the retry list (`retry_pushes`)
         // instead of sending a key no record lists.
-        let master = match (&listed, keep_master) {
-            (Ok(_), true) => Some(
+        let master = match (entry_in, keep_master) {
+            (true, true) => Some(
                 super::master::push(
                     self.executor,
                     self.vault,
@@ -496,7 +512,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
                 )
                 .await,
             ),
-            (Err(_), true) => {
+            (false, true) => {
                 // The `add` stands: a vault that cannot keep the push is the push's answer, and
                 // the entry write below still runs.
                 let kept = self.vault.keep_push(&crate::vault::PendingPush {
@@ -522,34 +538,9 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
                 )
                 .await
             }
-            Ok(version) => Ok(version),
-            // The entry is not in yet, so no key went: it goes in now, whole, never over an
-            // entry that says `true` (another writer's, or an earlier take).
-            Err(_) => {
-                let not_held = |record: Option<&PrivateRecord>, _: &KelChain| match record
-                    .and_then(|r| r.devices.get(&key_id))
-                {
-                    Some(entry) if entry.holds_master == HoldsMaster::Yes => {
-                        Err(ClientError::HoldsMaster(key_id.clone()))
-                    }
-                    _ => Ok(()),
-                };
-                record::write_if(
-                    self.executor,
-                    self.vault,
-                    &self.did,
-                    &[Change::Device {
-                        key_id: key_id.clone(),
-                        entry: DeviceEntry {
-                            holds_master: HoldsMaster::No,
-                            ..device
-                        },
-                    }],
-                    &not_held,
-                    self.random,
-                )
-                .await
-            }
+            // The entry is not in yet, so no key went: one more try.
+            _ if !entry_in => write_entry().await,
+            listed => listed,
         };
         Ok(Linked {
             head,
