@@ -932,7 +932,7 @@ mod tests {
         let call = |ctx: RequestContext| {
             map.dispatch(
                 "identity.signHolderFact",
-                serde_json::json!({ "masterIndex": 0, "n": 1 }),
+                serde_json::json!({ "masterIndex": 0, "vault": "1111111111111111", "n": 1 }),
                 Arc::new(ctx),
             )
         };

@@ -116,7 +116,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Holder** (`ad4m-identity-client`): An app that keeps the master key of a person identity and signs with it. Example: "The holder compares the match code and adds the device key." [Person identity](agents/identity/person-identity/README.md)
 
-**Holder fact** (`HolderFact`, `identity.signHolderFact`): A device's own signed word, in its entry of the private record, on whether it keeps the master key of the person identity, with a counter that rises with each new one. Example: "The rotation sends the new key only where the holder fact says the device kept one." [Private record](agents/identity/person-identity/store-data/private-record.md)
+**Holder fact** (`HolderFact`, `identity.signHolderFact`): A device's own signed word, in its entry of the private record, on whether it keeps the master key of the person identity, and in which vault, with a counter that rises with each new one. Example: "The rotation sends the new key only where the holder fact says the device kept one." [Private record](agents/identity/person-identity/store-data/private-record.md)
 
 **Holder mark** (`hold_mark`): The write of a device's `holdsMaster` in the private record from what its vault and custody note say. Example: "The holder mark names the vault id of the copy." [Copies](agents/identity/person-identity/master-key/copies.md)
 

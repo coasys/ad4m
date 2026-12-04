@@ -119,6 +119,10 @@ pub enum Change {
     /// signs its holder fact, so the older entry's stays when the new one brings none, or one
     /// with a lower `n`.
     Device { key_id: KeyId, entry: DeviceEntry },
+    /// A device listed with no word on its holding: a listed entry takes the new name, kind and
+    /// other descriptive fields and keeps its `holdsMaster`, `masterIndex`, `vault` and holder
+    /// fact; one not listed yet starts `holdsMaster: false`.
+    Describe { key_id: KeyId, entry: DeviceEntry },
     /// A new name for a listed device.
     Rename { key_id: KeyId, name: String },
     /// Whether a listed device holds the master key. Clears the entry's `masterIndex` and
@@ -240,6 +244,17 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
                 }
                 record.devices.insert(key_id.clone(), entry);
             }
+            Change::Describe { key_id, entry } => {
+                let older = record.devices.get(key_id);
+                let entry = DeviceEntry {
+                    holds_master: older.map_or(HoldsMaster::No, |older| older.holds_master),
+                    master_index: older.and_then(|older| older.master_index),
+                    vault: older.and_then(|older| older.vault),
+                    holder_fact: older.and_then(|older| older.holder_fact.clone()),
+                    ..entry.clone()
+                };
+                record.devices.insert(key_id.clone(), entry);
+            }
             Change::Rename { key_id, name } => {
                 if let Some(entry) = record.devices.get_mut(key_id) {
                     entry.name = name.clone();
@@ -351,7 +366,12 @@ async fn sign_facts<R: ExecutorRpc>(
         let seen = vault.record_seen(chain.id())?;
         let highest = in_record.max(seen.holder_facts.get(&key_id).copied().unwrap_or(0));
         let n = next_fact_n(&key_id, highest)?;
-        if let Some(fact) = executor.sign_holder_fact(*kept, n).await? {
+        // The device signs about the vault it uses itself, never one the record names.
+        let kept = match kept {
+            Some(index) => Some((*index, vault.vault_id(chain.id())?)),
+            None => None,
+        };
+        if let Some(fact) = executor.sign_holder_fact(kept, n).await? {
             entry.holder_fact = Some(fact);
         }
     }
@@ -694,7 +714,7 @@ pub async fn write_as<R: ExecutorRpc>(
     recovery_key: Option<&Multikey>,
     random: &dyn Random,
 ) -> Result<u64, ClientError> {
-    write_checked(
+    write_as_if(
         executor,
         vault,
         did,
@@ -727,7 +747,7 @@ pub async fn write_if<R: ExecutorRpc>(
     check: Precondition<'_>,
     random: &dyn Random,
 ) -> Result<u64, ClientError> {
-    write_checked(
+    write_as_if(
         executor,
         vault,
         did,
@@ -748,30 +768,6 @@ pub async fn write_if<R: ExecutorRpc>(
 /// seen, and one made after it can only be followed by a newer version.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_as_if<R: ExecutorRpc>(
-    executor: &ViaExecutor<R>,
-    vault: &dyn Vault,
-    did: &str,
-    reader: &Reader<'_>,
-    changes: &[Change],
-    recovery_key: Option<&Multikey>,
-    check: Precondition<'_>,
-    random: &dyn Random,
-) -> Result<u64, ClientError> {
-    write_checked(
-        executor,
-        vault,
-        did,
-        reader,
-        changes,
-        recovery_key,
-        check,
-        random,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn write_checked<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
     did: &str,

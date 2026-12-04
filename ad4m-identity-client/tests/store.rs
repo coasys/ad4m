@@ -18,8 +18,8 @@ use ad4m_identity_client::store::{
     MemoryCheckpoints, StoreEndpoint, ViaStore,
 };
 use ad4m_identity_client::{
-    ClientError, Clock, EncKey, EncOpenError, ExecutorRpc, MemoryVault, OsRandom, Random, Secret,
-    SoftEncKey, SystemClock, Vault, ViaExecutor,
+    ClientError, Clock, EncKey, EncOpenError, ExecutorRpc, MemoryVault, OsRandom, Random, RpcError,
+    Secret, SoftEncKey, SystemClock, Vault, ViaExecutor,
 };
 use ad4m_identity_core::inbox::{
     pre_address, seal, InboxAddress, InboxError, InboxPayload, MASTER_TTL_S,
@@ -1402,8 +1402,8 @@ async fn a_phone_posts_send_master_and_the_holder_answers() {
 }
 
 // The phone's device reads and writes the private record with its own device key: the
-// write's receipt is the version stored; a version that moved under it merges and writes
-// again, and the read shows both names.
+// write's receipt is the version stored; a write after the holder's builds on the holder's
+// version, and the read shows both names.
 #[tokio::test]
 async fn a_device_reads_writes_and_merges_the_record() {
     let (router, _dir) = store();
@@ -1448,7 +1448,7 @@ async fn a_device_reads_writes_and_merges_the_record() {
     .await
     .unwrap();
 
-    // The holder writes meanwhile; the phone's next write merges onto the newer version.
+    // The holder writes; the phone's next write merges onto that newer version.
     let holder_version = record::write(
         &holder,
         &holder_vault,
@@ -2742,4 +2742,360 @@ async fn a_checkpoint_port_that_fails_closes_the_read() {
         .call("identity.log", json!({ "did": did, "from": 0 }))
         .await
         .is_ok());
+}
+
+/// What a [`FaultHttp`] does to the traffic.
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    None,
+    /// No request reaches the store.
+    Offline,
+    /// A claim does not reach the store.
+    ClaimDropped,
+    /// The store takes an append, then refuses every log read after it.
+    NoLogAfterAppend,
+    /// A joined inbox page holds one message.
+    OneMessagePages,
+    /// As `OneMessagePages`, and the first page's message does not open.
+    FirstPageDoesNotOpen,
+    /// Every event of a log page claims the last seq a number holds.
+    LastSeq,
+}
+
+/// The router behind a [`GateHttp`], with the fault the test sets.
+struct FaultHttp {
+    inner: GateHttp,
+    fault: Rc<Cell<Fault>>,
+    appended: Cell<bool>,
+}
+
+#[async_trait(?Send)]
+impl HttpClient for FaultHttp {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let fault = self.fault.get();
+        let lost = || HttpError("the connection dropped".to_string());
+        let url = request.url.clone();
+        let get = request.method == "GET";
+        let append = request.method == "POST" && url.ends_with("/events");
+        let claim = request.method == "POST" && url.ends_with("/claim");
+        let logs = get && url.contains("/v1/logs/");
+        let joined = get && url.contains("/v1/inbox/") && !url.contains("/v1/inbox/pre/");
+        if fault == Fault::Offline || (fault == Fault::ClaimDropped && claim) {
+            return Err(lost());
+        }
+        if fault == Fault::NoLogAfterAppend && logs && self.appended.get() {
+            return Ok(HttpResponse {
+                status: 400,
+                headers: Vec::new(),
+                body: br#"{"error":"too-large"}"#.to_vec(),
+            });
+        }
+        let mut response = self.inner.send(request).await?;
+        if append {
+            self.appended.set(true);
+        }
+        match fault {
+            Fault::OneMessagePages | Fault::FirstPageDoesNotOpen if joined => {
+                let mut listed: Vec<Value> = serde_json::from_slice(&response.body).unwrap();
+                listed.truncate(1);
+                let first = !url.contains("after=") || url.ends_with("after=0");
+                if fault == Fault::FirstPageDoesNotOpen && first {
+                    for message in &mut listed {
+                        message["sealed"] = json!("no sealed message");
+                    }
+                }
+                response.body = serde_json::to_vec(&listed).unwrap();
+            }
+            Fault::LastSeq if logs => {
+                let mut page: Value = serde_json::from_slice(&response.body).unwrap();
+                for event in page["events"].as_array_mut().unwrap() {
+                    event["seq"] = json!(u64::MAX);
+                }
+                response.body = serde_json::to_vec(&page).unwrap();
+            }
+            _ => {}
+        }
+        Ok(response)
+    }
+}
+
+/// A phone whose traffic the test faults and holds.
+fn faulty_phone(router: &Router, seed: u8) -> (ViaExecutor<ViaStore>, Rc<Cell<Fault>>, Rc<Gate>) {
+    let fault = Rc::new(Cell::new(Fault::None));
+    let gate = Rc::new(Gate::default());
+    let http = FaultHttp {
+        inner: GateHttp {
+            inner: RouterHttp {
+                router: router.clone(),
+            },
+            gate: gate.clone(),
+        },
+        fault: fault.clone(),
+        appended: Cell::new(false),
+    };
+    (phone_with(http, seed, None), fault, gate)
+}
+
+/// `identity.publish` of `events`.
+async fn publish(e: &ViaExecutor<ViaStore>, events: &Value) -> Result<Value, RpcError> {
+    e.rpc()
+        .call("identity.publish", json!({ "events": events }))
+        .await
+}
+
+// The store took the append; what the log read after it answers says nothing about that, so
+// the publish is not refused (a flow would discard what it staged for it).
+#[tokio::test]
+async fn a_publish_whose_confirmation_cannot_be_read_is_no_refusal() {
+    let (elsewhere, _dir_elsewhere) = store();
+    let author = phone(&elsewhere, 1, None);
+    let did = create(&author, &MemoryVault::new(), 70).await;
+    let events = serde_json::to_value(author.events(&did).await.unwrap()).unwrap();
+
+    let (router, _dir) = store();
+    let (phone_rpc, fault, _gate) = faulty_phone(&router, 1);
+    fault.set(Fault::NoLogAfterAppend);
+    // A fresh append, then the same events again (the `409` path).
+    for attempt in ["appended", "held already"] {
+        let refused = publish(&phone_rpc, &events).await.unwrap_err();
+        assert!(refused.code >= 500, "{attempt}: {refused}");
+    }
+    fault.set(Fault::None);
+    publish(&phone_rpc, &events).await.unwrap();
+}
+
+// A claim that has bound nothing is cancelled even while the store cannot be reached, and a
+// confirm that lands after it binds nothing.
+#[tokio::test]
+async fn a_claim_is_cancelled_while_the_store_is_unreachable() {
+    let (router, _dir) = store();
+    let holder = phone(&router, 1, None);
+    let holder_vault = MemoryVault::new();
+    let did = create(&holder, &holder_vault, 71).await;
+    let flow = open_offer(&holder, &holder_vault, &did, &OsRandom).await;
+    let (phone_rpc, fault, _gate) = faulty_phone(&router, 2);
+    let claimed = claim(&phone_rpc, &flow.offer_string(), None).await;
+    accept(&phone_rpc, &claimed["offerId"]).await;
+
+    fault.set(Fault::Offline);
+    cancel(&phone_rpc, &claimed["offerId"]).await;
+    fault.set(Fault::None);
+
+    confirm(&flow).await;
+    assert_no_claim(&phone_rpc, &claimed["offerId"]).await;
+    assert_unbound(&phone_rpc).await;
+}
+
+// A claim cancelled while `joinStatus` reads the log of a spent offer is not answered.
+#[tokio::test]
+async fn a_claim_cancelled_during_the_spent_log_read_is_not_answered() {
+    let (router, _dir) = store();
+    let holder = phone(&router, 1, None);
+    let holder_vault = MemoryVault::new();
+    let did = create(&holder, &holder_vault, 72).await;
+    let flow = open_offer(&holder, &holder_vault, &did, &OsRandom).await;
+    let (phone_rpc, fault, gate) = faulty_phone(&router, 2);
+    let claimed = claim(&phone_rpc, &flow.offer_string(), None).await;
+    accept(&phone_rpc, &claimed["offerId"]).await;
+    confirm(&flow).await;
+
+    let (reached, release) = gate.hold("/v1/logs/");
+    let (answer, ()) = tokio::join!(
+        phone_rpc.rpc().call(
+            "identity.joinStatus",
+            json!({ "offerId": claimed["offerId"] })
+        ),
+        async {
+            reached.await.unwrap();
+            fault.set(Fault::Offline);
+            cancel(&phone_rpc, &claimed["offerId"]).await;
+            fault.set(Fault::None);
+            release.send(()).unwrap();
+        }
+    );
+
+    let refused = answer.unwrap_err();
+    assert_eq!(refused.code, 404, "{refused}");
+    assert_eq!(phone_rpc.rpc().identity(), None);
+}
+
+// The joined inbox is read over its pages: a message on a later page is listed, and a master
+// key there is taken.
+#[tokio::test]
+async fn a_master_key_on_a_later_inbox_page_is_listed_and_taken() {
+    let (router, _dir) = store();
+    let holder = phone(&router, 1, None);
+    let holder_vault = MemoryVault::new();
+    let did = create(&holder, &holder_vault, 73).await;
+    let flow = open_offer(&holder, &holder_vault, &did, &OsRandom).await;
+    let (phone_rpc, fault, _gate) = faulty_phone(&router, 2);
+    let claimed = claim(&phone_rpc, &flow.offer_string(), None).await;
+    accept(&phone_rpc, &claimed["offerId"]).await;
+    confirm(&flow).await;
+    join_status(&phone_rpc, &claimed["offerId"]).await;
+
+    // Two asks, each answered: two master messages wait.
+    for _ in 0..2 {
+        let id = ask_for_master(&phone_rpc, None).await.unwrap();
+        let listed = holder.requests(0).await.unwrap();
+        let request = listed.iter().find(|r| r.id == id).unwrap();
+        answer(
+            &holder,
+            &holder_vault,
+            &did,
+            request,
+            &SystemClock,
+            &OsRandom,
+        )
+        .await
+        .unwrap();
+    }
+
+    fault.set(Fault::OneMessagePages);
+    assert_eq!(inbox(&phone_rpc).await.len(), 2);
+    fault.set(Fault::FirstPageDoesNotOpen);
+    let taken = take_master(&phone_rpc, &MemoryVault::new(), &OsRandom)
+        .await
+        .unwrap()
+        .expect("the key on the second page");
+    assert_eq!(taken.index, 0);
+}
+
+// A ticket whose claim got no answer from the store stays for the next read.
+#[tokio::test]
+async fn a_ticket_whose_claim_does_not_arrive_is_claimed_by_the_next_read() {
+    let (router, _dir) = store();
+    let holder = phone(&router, 1, None);
+    let holder_vault = MemoryVault::new();
+    let did = create(&holder, &holder_vault, 74).await;
+    let (phone_rpc, fault, _gate) = faulty_phone(&router, 3);
+    let prepared = phone_rpc
+        .rpc()
+        .call("identity.prepareDevice", json!({}))
+        .await
+        .unwrap();
+    let device = DeviceString::parse(prepared["device"].as_str().unwrap()).unwrap();
+    let _flow = LinkFlow::scan(
+        &holder,
+        &holder_vault,
+        &did,
+        OfferKind::Device,
+        &device,
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+
+    fault.set(Fault::ClaimDropped);
+    assert_eq!(inbox(&phone_rpc).await, Vec::<Value>::new());
+    fault.set(Fault::None);
+    let entries = inbox(&phone_rpc).await;
+    assert_eq!(entries.len(), 1, "the ticket waited");
+    assert_eq!(entries[0]["did"].as_str().unwrap(), did);
+}
+
+// A ticket signed past the head of the log the phone reads is not judged: it stays until the
+// log catches up.
+#[tokio::test]
+async fn a_ticket_signed_past_the_log_read_waits_for_a_newer_log() {
+    let (router, _dir) = store();
+    let holder = phone(&router, 1, None);
+    let holder_vault = MemoryVault::new();
+    let did = create(&holder, &holder_vault, 75).await;
+    let old_page = log_page(&router, scid(&did)).await;
+    // The log moves to seq 1.
+    let other = phone(&router, 8, None);
+    let flow = open_offer(&holder, &holder_vault, &did, &OsRandom).await;
+    claim(&other, &flow.offer_string(), None).await;
+    confirm(&flow).await;
+
+    let replay = Rc::new(RefCell::new(Some(old_page)));
+    let lying = LyingHttp {
+        inner: RouterHttp {
+            router: router.clone(),
+        },
+        scid: Rc::new(RefCell::new(scid(&did).to_string())),
+        foreign_head: Rc::new(RefCell::new(None)),
+        replay: replay.clone(),
+    };
+    let phone_rpc = phone_over(lying, 3, None);
+    let prepared = phone_rpc
+        .rpc()
+        .call("identity.prepareDevice", json!({}))
+        .await
+        .unwrap();
+    let device = DeviceString::parse(prepared["device"].as_str().unwrap()).unwrap();
+    let _scanned = LinkFlow::scan(
+        &holder,
+        &holder_vault,
+        &did,
+        OfferKind::Device,
+        &device,
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(inbox(&phone_rpc).await, Vec::<Value>::new());
+    *replay.borrow_mut() = None;
+    assert_eq!(inbox(&phone_rpc).await.len(), 1, "the ticket waited");
+}
+
+// A seq no log reaches is refused, not counted past.
+#[tokio::test]
+async fn a_log_page_with_the_last_seq_is_refused() {
+    let (router, _dir) = store();
+    let (phone_rpc, fault, _gate) = faulty_phone(&router, 1);
+    let did = create(&phone_rpc, &MemoryVault::new(), 76).await;
+    fault.set(Fault::LastSeq);
+    let refused = phone_rpc
+        .rpc()
+        .call("identity.log", json!({ "did": did }))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, 502, "{refused}");
+}
+
+// With no store key the phone signs nothing and writes nothing, a caller's signed request
+// included.
+#[tokio::test]
+async fn a_phone_with_no_store_key_signs_and_commits_nothing() {
+    let (router, _dir) = store();
+    let key = SigningKey::from_bytes(&[1; 32]);
+    let enc = SoftEncKey::from_ed25519(&key);
+    let untrusting = ViaStore::new(
+        Box::new(RouterHttp { router }),
+        Box::new(key),
+        Box::new(enc),
+        Box::new(SystemClock),
+        Box::new(OsRandom),
+        StoreEndpoint {
+            url: STORE_URL.to_string(),
+            keys: Vec::new(),
+        },
+        None,
+    );
+    for method in [
+        "identity.cosignIncept",
+        "identity.publish",
+        "identity.openOffer",
+        "identity.claimOffer",
+        "identity.prepareDevice",
+        "identity.inboxAck",
+        "identity.inboxPut",
+        "identity.recordPut",
+        "identity.signHolderFact",
+        "identity.postRequest",
+        "identity.deleteRequest",
+    ] {
+        let refused = untrusting.call(method, json!({})).await.unwrap_err();
+        assert!(
+            refused.message.starts_with("no-store-keys"),
+            "{method}: {refused}"
+        );
+    }
 }

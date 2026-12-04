@@ -7,7 +7,9 @@
 //! `ad4m-client`'s WebSocket client serves it natively (feature `ws`).
 
 use ad4m_identity_core::inbox::InboxAddress;
-use ad4m_identity_core::record::{HolderFact, RecordReceipt, SealedRecord, RECORD_KEY_LEN};
+use ad4m_identity_core::record::{
+    HolderFact, RecordReceipt, SealedRecord, VaultId, RECORD_KEY_LEN,
+};
 use ad4m_identity_core::Event;
 use ad4m_ldk::identity::{
     DeviceRequest, DeviceRequestBody, InboxStored, InboxWrite, OfferListing, OfferOpened,
@@ -435,19 +437,24 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
     }
 
     /// The executor's device key signs its own holder fact for its record entry: it keeps
-    /// master `kept`, or none, as its fact number `n`. The executor takes the identity and the key id from the device,
+    /// the master of index `kept.0` in the vault `kept.1`, or none, as its fact number `n`.
+    /// The executor takes the identity and the key id from the device,
     /// and signs for the custody service only: `None` when it answers 403 (this caller is not
     /// custody), so the entry carries no fact, which gets the device no master key and counts
     /// as no copy.
     pub async fn sign_holder_fact(
         &self,
-        kept: Option<u32>,
+        kept: Option<(u32, VaultId)>,
         n: u64,
     ) -> Result<Option<HolderFact>, RpcError> {
         match self
             .call(
                 "identity.signHolderFact",
-                json!({ "masterIndex": kept, "n": n }),
+                json!({
+                    "masterIndex": kept.map(|(index, _)| index),
+                    "vault": kept.map(|(_, vault)| vault),
+                    "n": n,
+                }),
             )
             .await
         {

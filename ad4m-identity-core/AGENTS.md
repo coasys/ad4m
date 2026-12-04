@@ -100,10 +100,11 @@ request box), is informative.
   lets only a master-signed write change the recovery key. So after a rotation the master's
   holder attests the recovery key with the new master and rewrites the record promptly.
 - **A device's custody is its own word** (`record::HolderFact` in `DeviceEntry::holder_fact`,
-  `coasys:holder-fact` over `{scid, keyId, holdsMaster, masterIndex, n}`). Any writer can rewrite
+  `coasys:holder-fact` over `{scid, keyId, holdsMaster, masterIndex, vault, n}`). Any writer can rewrite
   every entry, so `holdsMaster` alone proves nothing: `own_fact` answers only a fact the entry's
   own device key signed, naming this identity and key id, that key valid at the head and without
-  the bot mark, and `held_master` the index such a fact says the device keeps. `n` orders one
+  the bot mark, and `held_master` the index such a fact says the device keeps; the fact's `vault`
+  says where, so a writer cannot move a device's copy to another vault. `n` orders one
   device's facts: the signer takes it above the entry's fact and the writer's mark, and a reader
   that saw it refuses a lower one (`Seen`, above). `next_fact_n` is the one rule for the next
   `n`: past `MAX_SAFE_INTEGER` it is `HolderFactExhausted`, and a fact with such an `n` has no

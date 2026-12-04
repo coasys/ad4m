@@ -439,18 +439,20 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
         if let Some(key_id) = &listed {
             settle(self.vault, &scid, key_id, &owed, acquired)?;
         }
-        // An earlier enrolment of this flow installed the key before its link failed: that
-        // install is this device's acquisition, while the vault still keeps its index.
+        // An earlier enrolment of this flow installed the key before its link failed (or the
+        // link landed and its answer was lost): that install is this device's acquisition,
+        // while the vault still keeps its index.
         let owed = match self.installed.borrow().clone() {
-            Some(earlier) if !acquired && listed.is_none() && kept == index => earlier,
+            Some(earlier) if !acquired && kept == index => earlier,
             _ => owed,
         };
-        let acquired = acquired || self.installed.borrow().as_ref() == Some(&owed);
         if acquired && listed.is_none() {
             self.installed.replace(Some(owed.clone()));
         }
         let key_id = self.link_this(&this_device).await?;
-        if acquired && listed.as_ref() != Some(&key_id) {
+        // An install whose receipt is still to be written, now that this device has a key id.
+        let pending = self.installed.borrow().as_ref() == Some(&owed);
+        if pending {
             commit_own(self.vault, &scid, &key_id, &owed)?;
             self.installed.replace(None);
         }

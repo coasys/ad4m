@@ -50,6 +50,8 @@
 //!    drops every message master *n* wrote when the rotation lands, so no device takes the
 //!    replaced key after it. Each device sent the key is marked `holdsMaster: "offered"`.
 
+use std::cell::Cell;
+
 use ad4m_identity_core::build::{rotate as rotate_event, Signer};
 use ad4m_identity_core::link::may_keep_master;
 use ad4m_identity_core::record::{
@@ -435,6 +437,9 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
     };
     let own = this.as_ref().map(|t| t.key_id.clone());
     let index = signer.index();
+    // The mark landed but its note could not be cleared: the pushes go on, and the answer
+    // names the failure.
+    let mut uncleared = None;
     // The master-signed write comes before the pushes: it re-attests the recovery key with
     // the new master — while the stored pair is stale, a device that took the key could not
     // write the record at all — and it lists `this` device.
@@ -464,11 +469,13 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
             {
                 // Met when written under the caller's own intent; a note written since is
                 // its writer's.
-                Ok(marked) => match &owed {
-                    Some(owed) => master::clear_own(vault, &scid, &key_id, owed.token(), &marked)
-                        .map(|()| marked.version),
-                    None => Ok(marked.version),
-                },
+                Ok(marked) => {
+                    if let Some(owed) = &owed {
+                        uncleared =
+                            master::clear_own(vault, &scid, &key_id, owed.token(), &marked).err();
+                    }
+                    Ok(marked.version)
+                }
                 Err(e) => Err(e),
             }
         }
@@ -500,25 +507,56 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
             )
             .await
         }
+        // This rotation acquired nothing, but another app sharing the vault may have since:
+        // the device is marked `false` only while the vault keeps no master `index`, checked
+        // on the version the write builds on. Else the record is re-attested and the holding
+        // left to that app's mark.
         Some(ThisDevice {
             key_id,
             entry: None,
             kept: None,
         }) => {
-            let change = Change::HoldsMaster {
-                key_id,
-                holds: HoldsMaster::No,
+            let changes = [
+                Change::HoldsMaster {
+                    key_id,
+                    holds: HoldsMaster::No,
+                },
+                Change::HolderFact { kept: None },
+            ];
+            let may_keep = Cell::new(false);
+            let lacks = |_: Option<&PrivateRecord>, _: &KelChain| match vault.master_index(&scid) {
+                Ok(kept) if kept.is_none_or(|kept| kept < index) => Ok(()),
+                _ => {
+                    may_keep.set(true);
+                    Err(ClientError::CustodyNoteMoved)
+                }
             };
-            record::write_as(
+            let written = record::write_as_if(
                 executor,
                 vault,
                 did,
                 reader,
-                &[change, Change::HolderFact { kept: None }],
+                &changes,
                 Some(recovery_key),
+                &lacks,
                 random,
             )
-            .await
+            .await;
+            match written {
+                Err(ClientError::CustodyNoteMoved) if may_keep.get() => {
+                    record::write_as(
+                        executor,
+                        vault,
+                        did,
+                        reader,
+                        &[],
+                        Some(recovery_key),
+                        random,
+                    )
+                    .await
+                }
+                written => written,
+            }
         }
         None => {
             record::write_as(
@@ -597,7 +635,7 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
         )
         .await
     };
-    (pushes, record)
+    (pushes, uncleared.map_or(record, Err))
 }
 
 /// The vault keeps master `index` of `seed` for `scid` after the rotation to it landed:

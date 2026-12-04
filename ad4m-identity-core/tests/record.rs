@@ -1451,7 +1451,7 @@ fn a_holder_fact_counts_only_signed_by_the_device_it_is_about() {
     // A device's own fact put into another device's entry.
     assert_eq!(held(&log, "d2", own.clone()), None);
     // Signed by d1 about another identity.
-    let mut elsewhere = HolderFact::unsigned("another-scid", "d1", Some(0), 1);
+    let mut elsewhere = HolderFact::unsigned("another-scid", "d1", Some((0, VAULT)), 1);
     elsewhere.sig = ad4m_hash_chain::encode_proof_value(&ad4m_identity_core::build::Signer::sign(
         &dev(1),
         &elsewhere.signing_bytes().unwrap(),
@@ -1479,6 +1479,10 @@ fn a_holder_fact_counts_only_signed_by_the_device_it_is_about() {
     let mut changed = holder_fact(&log, 1, Some(0), 1, &dev(1));
     changed.master_index = Some(1);
     assert_eq!(held(&log, "d1", changed), None);
+    // The vault is signed too: a writer cannot make one vault look like two.
+    let mut moved = holder_fact(&log, 1, Some(0), 1, &dev(1));
+    moved.vault = Some(VaultId([8; 16]));
+    assert_eq!(held(&log, "d1", moved), None);
     // The counter is signed too: a writer cannot make an old fact look newer.
     let mut raised = holder_fact(&log, 1, Some(0), 1, &dev(1));
     raised.n = 2;
@@ -1559,9 +1563,9 @@ fn a_holder_fact_above_the_highest_safe_integer_does_not_count() {
     // The signed text written out by hand: canonical JSON refuses to make it above `max`.
     let signed = |n: u64| {
         let text = format!(
-            r#"{{"domain":"coasys:holder-fact","holdsMaster":true,"keyId":"d1","masterIndex":0,"n":{n},"scid":"{scid}"}}"#
+            r#"{{"domain":"coasys:holder-fact","holdsMaster":true,"keyId":"d1","masterIndex":0,"n":{n},"scid":"{scid}","vault":"{VAULT}"}}"#
         );
-        let mut fact = HolderFact::unsigned(&scid, "d1", Some(0), n);
+        let mut fact = HolderFact::unsigned(&scid, "d1", Some((0, VAULT)), n);
         fact.sig = ad4m_hash_chain::encode_proof_value(&ad4m_identity_core::build::Signer::sign(
             &dev(1),
             text.as_bytes(),

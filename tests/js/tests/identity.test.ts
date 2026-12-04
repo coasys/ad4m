@@ -1111,20 +1111,23 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
         const scid = did.split(":").pop();
         // Neither the admin credential (an app's window may hold it) nor a caller without a
         // credential speaks for whether this device holds the master key.
-        expect(await refused(desk.client.identity.signHolderFact(1, 0))).to.contain("no-custody-channel");
+        // A vault id is base58btc of 16 bytes; these are zeros.
+        const vault = "1111111111111111";
+        expect(await refused(desk.client.identity.signHolderFact(1, 0, vault))).to.contain("no-custody-channel");
         const stranger = new Ad4mClient(baseUrl(desk.ports[0]));
-        expect(await refused(stranger.identity.signHolderFact(1, 0))).to.match(/Admin credential required|403/);
+        expect(await refused(stranger.identity.signHolderFact(1, 0, vault))).to.match(/Admin credential required|403/);
         // The plain holder is not the custody service, so d1's entry carries no fact.
         expect((await holder.send({ cmd: "record", did })).record.devices.d1).to.not.have.property("holderFact");
 
         const service = new Ad4mClient(baseUrl(desk.ports[0]), CUSTODY);
         // The caller picks the counter `n`; it is part of what the device signs.
-        const kept = await service.identity.signHolderFact(1, 0);
-        expect(kept).to.include({ scid, keyId: "d2", holdsMaster: true, masterIndex: 0, n: 1 });
+        const kept = await service.identity.signHolderFact(1, 0, vault);
+        expect(kept).to.include({ scid, keyId: "d2", holdsMaster: true, masterIndex: 0, vault, n: 1 });
         expect(kept.sig).to.match(/^z/);
         const none = await service.identity.signHolderFact(2);
         expect(none).to.include({ scid, keyId: "d2", holdsMaster: false, n: 2 });
         expect(none).to.not.have.property("masterIndex");
+        expect(none).to.not.have.property("vault");
         expect(none.sig).to.not.equal(kept.sig);
     });
 

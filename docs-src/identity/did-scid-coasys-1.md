@@ -952,9 +952,10 @@ writes it.
 
 Every writer of the record can rewrite every entry, so these members are what writers say,
 not proof. A device's own word is its entry's `holderFact`: `{scid, keyId, holdsMaster,
-masterIndex, n, sig}`, where `sig` (base58btc multibase) is device key `keyId` over
-`signing_bytes("coasys:holder-fact", {scid, keyId, holdsMaster, masterIndex, n})`, and
-`holdsMaster` is a boolean with `masterIndex` left out when it is `false`. A fact counts for the
+masterIndex, vault, n, sig}`, where `sig` (base58btc multibase) is device key `keyId` over
+`signing_bytes("coasys:holder-fact", {scid, keyId, holdsMaster, masterIndex, vault, n})`, and
+`holdsMaster` is a boolean with `masterIndex` and `vault` (the vault id of the copy) left out when
+it is `false`. A fact counts for the
 entry of `keyId` only when `scid` is this identity, the signature verifies against that device
 key, the key is valid at the head and has no bot mark, `holdsMaster` is `true`, and
 `masterIndex` names a master the log lists. A device signs it when it marks what it keeps: at
@@ -969,7 +970,8 @@ and goes on with its flow, so the device is sent no master key and counts as no 
 has no executor: it signs its own fact with its device key.
 
 `n` orders the facts of one device, so that a writer cannot put an older one back unseen. The
-caller names it in `identity.signHolderFact`: one above the higher of the `n` of the verified fact
+caller of `identity.signHolderFact` names it, with `masterIndex` and `vault` when the device
+keeps the key (both or neither, else 400): one above the higher of the `n` of the verified fact
 in the device's entry of the record version the write builds on and the writer's own mark for that
 device. The executor signs it in. A reader that saw a fact refuses a record with an older one of
 the same device. A reader with no mark for a device has only the fact it reads. Two facts with the
@@ -1213,7 +1215,8 @@ current master key:
 - *Removes the master key from a device* only while another copy of the current master key
   remains in another vault: another device valid at the head that the log lets keep it, listed
   `holdsMaster: true` with `masterIndex` equal to the index of the log's current master and a
-  `vault` that is not this device's vault, and its own `holderFact` saying the same. An entry
+  `vault` that is not this device's vault, and its own `holderFact` saying the same, that `vault`
+  included. An entry
   offered, without an index, with a replaced index, without a vault id or without such a fact,
   an entry of another device key on this vault, and the 12 words, are no copy. The app checks
   this on the record version its write (this device `holdsMaster: false`, with its

@@ -168,7 +168,7 @@ use ad4m_identity_core::link::may_keep_master;
 use std::cell::{Cell, RefCell};
 
 use ad4m_identity_core::record::{
-    held_master, DeviceEntry, HoldsMaster, PrivateRecord, RecordError, VaultId,
+    held_master, own_fact, DeviceEntry, HoldsMaster, PrivateRecord, RecordError, VaultId,
 };
 use ad4m_identity_core::{Event, KelChain, KeyId, Multikey};
 use ad4m_ldk::identity::InboxWrite;
@@ -651,8 +651,9 @@ pub async fn take_master<R: ExecutorRpc>(
             // The mark landed under this take's own note: the obligation is met. A mark
             // decided under another note (a release since) leaves this note to whoever wrote
             // the one in place.
-            clear_own(vault, &scid, &key_id, owed.token(), &marked)?;
-            Ok(marked.version)
+            // A vault that fails here leaves the note to the next refresh; the key is kept
+            // and the message acknowledged, so the take stands.
+            clear_own(vault, &scid, &key_id, owed.token(), &marked).map(|()| marked.version)
         }
         Err(e) => Err(e),
     };
@@ -1028,10 +1029,11 @@ async fn hold_mark_gated<R: ExecutorRpc>(
         }
         .map(|receipt| receipt.token());
         let mut changes = match entry {
-            // Listed anew: the whole entry, holding exactly what this device is known to keep.
-            Some(entry) => {
-                let held = held.flatten();
-                vec![Change::Device {
+            // Listed anew: the whole entry. With a decided holding, holding exactly what this
+            // device is known to keep; else as the record already says (`false` for a device
+            // it does not list yet).
+            Some(entry) => match held {
+                Some(held) => vec![Change::Device {
                     key_id: key_id.clone(),
                     entry: DeviceEntry {
                         holds_master: if held.is_some() {
@@ -1043,8 +1045,12 @@ async fn hold_mark_gated<R: ExecutorRpc>(
                         vault: held.map(|_| here),
                         ..entry.clone()
                     },
-                }]
-            }
+                }],
+                None => vec![Change::Describe {
+                    key_id: key_id.clone(),
+                    entry: entry.clone(),
+                }],
+            },
             None => match held {
                 Some(held) => {
                     let mut changes = vec![Change::HoldsMaster {
@@ -1067,8 +1073,7 @@ async fn hold_mark_gated<R: ExecutorRpc>(
         };
         // The device's own signed word, the one another device acts on: for the holding this
         // write decides. A write that leaves the holding as the record says leaves it too.
-        // A device listed anew with an undecided holding is listed `false`, and says so.
-        if let Some(kept) = held.or(entry.map(|_| None)) {
+        if let Some(kept) = held {
             changes.push(Change::HolderFact { kept });
         }
         // Checked on the version the write builds on, after it was read. The epoch too: while it
@@ -1428,8 +1433,9 @@ async fn own_key_id<R: ExecutorRpc>(executor: &ViaExecutor<R>) -> Result<KeyId, 
 /// so the message is consumed and the mark made in one go ([`Refreshed::Taken`]). `None` when
 /// none waits, or the take fails in a way a retry would not pass (a key that does not check):
 /// [`repair_mark`] then marks from a landed note or clears a stale one. A take that fails in a
-/// way a later try may pass, while the note's acquisition has not landed, leaves the note for
-/// the next refresh ([`Refreshed::Repaired`] with the error).
+/// way a later try may pass ([`unanswered`], or a vault that could not be used this time),
+/// while the note's acquisition has not landed, leaves the note for the next refresh
+/// ([`Refreshed::Repaired`] with the error).
 async fn retake_owed<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -1454,7 +1460,19 @@ async fn retake_owed<R: ExecutorRpc>(
             Some(Refreshed::Taken(taken))
         }
         Ok(_) => None,
-        Err(e) if unanswered(&e) && !note.landed(vault, scid).unwrap_or(false) => {
+        Err(e)
+            if (unanswered(&e)
+                || matches!(
+                    e,
+                    ClientError::Vault(
+                        VaultError::Unavailable(_)
+                            | VaultError::Cancelled
+                            | VaultError::NoScreenLock
+                            | VaultError::Expired
+                    )
+                ))
+                && !note.landed(vault, scid).unwrap_or(false) =>
+        {
             Some(Refreshed::Repaired {
                 index: current,
                 record: Err(e),
@@ -1661,7 +1679,9 @@ async fn mark_gated<R: ExecutorRpc>(
 /// the vault and the note in place ([`hold_mark`]), and the other entries on this vault that
 /// the write marked `false` are marked again from the vault ([`mark_cleared_again`]). The
 /// vault's release is taken out right after the forget, and before this device's release on
-/// every failure. When the removal finished with its release
+/// every failure. A forget that fails released nothing either: this device's release is
+/// removed too, the error is the answer, and the entries the write marked `false` are marked
+/// from the vault again ([`mark_kept_again`]). When the removal finished with its release
 /// in place, it retires the releases below that release ([`retire_below`]), so a repeat removal
 /// (a retry after an uncertain answer, on a vault that is empty already) keeps one release in
 /// the note, not one per removal. Answers the record version written.
@@ -1701,6 +1721,8 @@ pub async fn remove_master<R: ExecutorRpc>(
     // The other entries on this vault that the write marks `false`, read on the version it
     // builds on: a forget that keeps a key installed since marks them again.
     let cleared: RefCell<Vec<KeyId>> = RefCell::new(Vec::new());
+    // Whether that version listed this device as a holder: a forget that fails marks it again.
+    let held_own = Cell::new(false);
     let removed = async {
         let (events, log_chain) = log_of(executor, did).await?;
         // Set when a store on this vault came after the release: the forget will keep that
@@ -1722,6 +1744,11 @@ pub async fn remove_master<R: ExecutorRpc>(
                 moved.set(true);
                 return Err(ClientError::CustodyNoteMoved);
             }
+            held_own.set(record.is_some_and(|r| {
+                r.devices
+                    .get(&own)
+                    .is_some_and(|entry| entry.holds_master == HoldsMaster::Yes)
+            }));
             *cleared.borrow_mut() = match record {
                 Some(r) if !moved.get() => r
                     .devices
@@ -1783,7 +1810,28 @@ pub async fn remove_master<R: ExecutorRpc>(
     // The forget is done (or failed, or there was none): the vault keeps no key at the epoch
     // the release read any more, or keeps it on purpose. The vault's release goes.
     pop_own(vault, &scid, VAULT_NOTE, token)?;
-    if let Some(forgot) = forgot? {
+    let forgot = match forgot {
+        Ok(forgot) => forgot,
+        Err(e) => {
+            // Nothing was forgotten: this removal released nothing. The forget's error is
+            // the answer, whatever the marking below meets.
+            pop_own(vault, &scid, &own, token)?;
+            let _ = mark_kept_again(
+                executor,
+                vault,
+                did,
+                &scid,
+                &own,
+                held_own.get(),
+                here,
+                &cleared.take(),
+                random,
+            )
+            .await;
+            return Err(e.into());
+        }
+    };
+    if let Some(forgot) = forgot {
         match forgot {
             Forgot::Forgot => {
                 // A holder mark that read the custody before this forget (between the write
@@ -1853,6 +1901,37 @@ pub async fn remove_master<R: ExecutorRpc>(
     Ok(version)
 }
 
+/// After a removal's forget failed: the vault still keeps its key, so the entries the removal's
+/// write marked `false` are marked from it again. This device's own (when it was listed holding,
+/// `held_own`) as an owed mark with its receipt, so a refresh makes the mark when this write
+/// fails; the others (`cleared`) by [`mark_cleared_again`].
+#[allow(clippy::too_many_arguments)]
+async fn mark_kept_again<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    did: &str,
+    scid: &str,
+    own: &KeyId,
+    held_own: bool,
+    here: VaultId,
+    cleared: &[KeyId],
+    random: &dyn Random,
+) -> Result<(), ClientError> {
+    let Some(kept) = vault.master_index(scid)? else {
+        return Ok(());
+    };
+    if held_own {
+        let owed = CustodyNote::owed(kept, vault.custody_epoch(scid)?, random);
+        note_owed(vault, scid, own, &owed)?;
+        commit_own(vault, scid, own, &owed)?;
+        let marked =
+            hold_mark_as(executor, vault, did, scid, own, &Reader::Executor, random).await?;
+        clear_own(vault, scid, own, owed.token(), &marked)?;
+    }
+    mark_cleared_again(executor, vault, did, scid, here, cleared, random).await?;
+    Ok(())
+}
+
 /// After a removal forgot the key of vault `here`: marks `false` every entry that still names
 /// `here` ([`Change::VaultEmptied`]), while the vault keeps no key of `scid`. Checked on the
 /// version the write builds on: a key stored since is followed by its own mark, which this
@@ -1899,10 +1978,13 @@ fn release(
         // Its own token: only this removal's layer is ever taken out.
         let released = CustodyNote::released(epoch, random);
         push_note(vault, scid, key_id, &released)?;
-        if vault.custody_epoch(scid)? == epoch {
+        let now = vault.custody_epoch(scid);
+        if matches!(now, Ok(now) if now == epoch) {
             return Ok((epoch, released));
         }
+        // Moved, or not read: the release is taken out either way.
         pop_own(vault, scid, key_id, released.token())?;
+        now?;
     }
     Err(note_busy())
 }
@@ -2015,6 +2097,8 @@ async fn mark_cleared_again<R: ExecutorRpc>(
             if vault.custody_epoch(scid)? != fenced || vault_emptying(vault, scid, fenced)? {
                 return Err(ClientError::CustodyNoteMoved);
             }
+            // Every entry not to write goes in one pass: each retry is one of the few.
+            let mut settled = false;
             for (key_id, note) in &planned {
                 if vault.custody_note(scid, key_id)? != *note {
                     return Err(ClientError::CustodyNoteMoved);
@@ -2022,10 +2106,13 @@ async fn mark_cleared_again<R: ExecutorRpc>(
                 let listed = record.and_then(|r| r.devices.get(key_id));
                 if listed.is_none_or(|entry| entry.holds_master == HoldsMaster::Yes) {
                     skipped.borrow_mut().push(key_id.clone());
-                    return Err(ClientError::CustodyNoteMoved);
+                    settled = true;
                 }
             }
-            Ok(())
+            match settled {
+                true => Err(ClientError::CustodyNoteMoved),
+                false => Ok(()),
+            }
         };
         match record::write_if(executor, vault, did, &changes, &still, random).await {
             // A note, the vault's note or an entry changed: decide again.
@@ -2045,7 +2132,8 @@ async fn mark_cleared_again<R: ExecutorRpc>(
 /// master (an entry without an index, or with an older one, proves no current copy), the same
 /// said by the device's own holder fact ([`held_master`], which also needs its key valid at
 /// the head), with a
-/// vault id that is not `own_vault` (an entry without one proves no copy), and let keep it by
+/// vault id that the fact names too and that is not `own_vault` (an entry without one proves no
+/// copy; any record writer can change the entry's field alone), and let keep it by
 /// the log `events` ([`may_keep_master`]). Copies are vaults, not entries: two entries on one
 /// vault are one copy, and an entry on `own_vault` is the copy the caller would forget.
 pub(crate) fn another_copy(
@@ -2063,10 +2151,13 @@ pub(crate) fn another_copy(
         return false;
     };
     record.devices.iter().any(|(id, entry)| {
+        // The entry's vault counts only where the device itself signed the same id.
+        let signed = own_fact(chain, id, entry).and_then(|fact| fact.vault);
         id != own
             && entry.holds_master == HoldsMaster::Yes
             && entry.master_index == Some(current)
-            && entry.vault.is_some_and(|vault| vault != *own_vault)
+            && entry.vault == signed
+            && signed.is_some_and(|vault| vault != *own_vault)
             && held_master(chain, id, entry) == Some(current)
             && may_keep_master(events, id)
     })

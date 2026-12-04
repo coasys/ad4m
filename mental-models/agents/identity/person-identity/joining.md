@@ -1,6 +1,6 @@
 # Joining an identity
 
-**Joining** makes the main agent's key a device key of a person's identity, after a holder of that identity confirms the executor's claim of its offer. The offer arrives as an offer link, or as a ticket in the pre-join inbox of the executor's **device string**.
+**Joining** makes a device's key a device key of a person's identity, after a holder of that identity confirms the device's claim of its offer. The device is the main agent of an executor, or an app without one, such as a phone. The offer arrives as an offer link, or as a ticket in the pre-join inbox of the device's **device string**.
 
 **Why:** On an executor with an operator record, the operator names the identity before the first link. A desktop executor can lack that record at its first link, and a phone has none, so the person accepts the claim before the device binds.
 
@@ -9,7 +9,7 @@
 <details><summary>How it works</summary>
 
 ```
- holder's device            identity store                 executor
+ holder's device            identity store                 joining device (executor, or ViaStore)
  open offer ─────────────►  offer ◄──── claim ───────────  identity.claimOffer (offer link)
  scan device string, send ► ticket in pre-join inbox ───►  identity.prepareDevice: open, check, claim
  add the key (log) ───────► log, offer spent ◄──── read ── identity.joinStatus: bind

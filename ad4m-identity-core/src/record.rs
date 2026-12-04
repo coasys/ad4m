@@ -55,7 +55,8 @@
 //! Any device without the bot mark can write the whole record, so an entry's fields are what the
 //! last writer said. Whether a device keeps the master key is also that device's own word, signed
 //! with its device key ([`HolderFact`], domain `coasys:holder-fact`): [`held_master`] reads it,
-//! so another writer cannot make a device look like a holder. Each fact of a device takes a
+//! so another writer cannot make a device look like a holder. The fact names the vault of the
+//! copy, so another writer cannot move it to another vault either. Each fact of a device takes a
 //! higher `n`, so a reader that saw a newer one refuses a writer that puts an older one back.
 //!
 //! Pure functions: no I/O, no clock, and the caller's RNG for the record key and the nonce.
@@ -380,8 +381,10 @@ pub struct DeviceEntry {
     /// With `holdsMaster: true`: the id of the physical vault that keeps the copy
     /// ([`VaultId`]), written by the device together with `masterIndex`. Several device keys
     /// can use one vault (two apps on one computer), so two entries can name one copy. The
-    /// only-copy check counts distinct vault ids, never entries. A `true` without a vault id
-    /// proves no copy, as a `true` without `masterIndex`. Absent with `false` and `"offered"`.
+    /// only-copy check counts distinct vault ids, never entries. Any record writer can write this
+    /// field, so the check believes it only where the device's own fact names the same id
+    /// ([`HolderFact::vault`]). A `true` without a vault id proves no copy, as a `true` without
+    /// `masterIndex`. Absent with `false` and `"offered"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<VaultId>,
     /// For an executor: who operates it, as a bare did:scid, when known. A record with anything
@@ -395,7 +398,8 @@ pub struct DeviceEntry {
 }
 
 /// A device's own word on whether it keeps the master key of identity `scid`: `sig` is device
-/// `keyId` over `signing_bytes("coasys:holder-fact", {scid, keyId, holdsMaster, masterIndex, n})`.
+/// `keyId` over `signing_bytes("coasys:holder-fact", {scid, keyId, holdsMaster, masterIndex, vault,
+/// n})`.
 /// The device writes it into its entry when what it keeps changes; other writers copy it. Each
 /// new fact of a device takes a higher `n`, and a reader refuses one lower than it has seen
 /// ([`Seen::check_facts`]).
@@ -408,6 +412,10 @@ pub struct HolderFact {
     /// With `holdsMaster: true`: the index *n* of the master key the device keeps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub master_index: Option<u32>,
+    /// With `holdsMaster: true`: the id of the vault that keeps the copy, so that no other
+    /// writer can make one vault count as two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<VaultId>,
     /// The counter of this device's facts: each new one takes a higher `n`.
     pub n: u64,
     /// base58btc (`z…`).
@@ -415,22 +423,24 @@ pub struct HolderFact {
 }
 
 impl HolderFact {
-    /// The fact number `n` of device `key_id` of identity `scid`: it keeps master `kept`
-    /// (`None`: keeps none). Not yet signed: `sig` is empty. The device key signs
-    /// [`HolderFact::signing_bytes`].
-    pub fn unsigned(scid: &str, key_id: &str, kept: Option<u32>, n: u64) -> Self {
+    /// The fact number `n` of device `key_id` of identity `scid`: it keeps the master of index
+    /// `kept.0` in the vault `kept.1` (`None`: keeps none). Not yet signed: `sig` is empty. The
+    /// device key signs [`HolderFact::signing_bytes`].
+    pub fn unsigned(scid: &str, key_id: &str, kept: Option<(u32, VaultId)>, n: u64) -> Self {
         HolderFact {
             scid: scid.to_string(),
             key_id: key_id.to_string(),
             holds_master: kept.is_some(),
-            master_index: kept,
+            master_index: kept.map(|(index, _)| index),
+            vault: kept.map(|(_, vault)| vault),
             n,
             sig: String::new(),
         }
     }
 
     /// The bytes the device key signs: `signing_bytes("coasys:holder-fact", {scid, keyId,
-    /// holdsMaster, masterIndex, n})`, `masterIndex` left out when the device keeps none.
+    /// holdsMaster, masterIndex, vault, n})`, `masterIndex` and `vault` left out when the device
+    /// keeps none.
     pub fn signing_bytes(&self) -> Result<Vec<u8>, RecordError> {
         signing_bytes(HOLDER_FACT_DOMAIN, &self.statement()).map_err(|e| malformed(e.to_string()))
     }
@@ -444,6 +454,9 @@ impl HolderFact {
         });
         if let Some(index) = self.master_index {
             statement["masterIndex"] = json!(index);
+        }
+        if let Some(vault) = self.vault {
+            statement["vault"] = json!(vault);
         }
         statement
     }
