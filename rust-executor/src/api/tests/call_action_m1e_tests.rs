@@ -98,7 +98,7 @@ async fn m1e_required_collection_accepts_call_set_with_link_remove() {
         {"op":"update","class":"MountThing","id":id,"set":{"children":["test://replacement"]},"remove":{"children":["test://sole"]}}
     ]})).await.unwrap();
     let snapshot = crate::languages::LanguageController::global_instance()
-        .mount_snapshot(&lang)
+        .mount_snapshot(&lang, &crate::agent::AgentContext::main_agent())
         .await
         .unwrap();
     assert_eq!(
@@ -135,7 +135,7 @@ async fn m1e_changed_collection_action_cannot_silently_drop_members() {
     );
     assert_eq!(call_count(&lang).await, 1);
     let snapshot = crate::languages::LanguageController::global_instance()
-        .mount_snapshot(&lang)
+        .mount_snapshot(&lang, &crate::agent::AgentContext::main_agent())
         .await
         .unwrap();
     assert_eq!(snapshot.entries[0].data["children"], json!(["test://sole"]));
@@ -158,7 +158,7 @@ async fn m1e_multiple_constructor_calls_are_refused_before_minting() {
     );
     assert_eq!(call_count(&lang).await, 0);
     assert!(crate::languages::LanguageController::global_instance()
-        .mount_snapshot(&lang)
+        .mount_snapshot(&lang, &crate::agent::AgentContext::main_agent())
         .await
         .unwrap()
         .entries

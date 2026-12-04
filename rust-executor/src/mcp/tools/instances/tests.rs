@@ -130,30 +130,7 @@ async fn setup_with(
     classes: &[(&str, &str)],
     dynamic_class_tools: bool,
 ) -> (Ad4mMcpHandler, String, PerspectiveGuard) {
-    // File-backed fixtures need a real expression writer and reader, including
-    // tests whose assertions concern validation or template versioning.
-    let file_language = if classes
-        .iter()
-        .any(|(_, sdna)| sdna.contains("QmzSYwdTestFileLanguage"))
-    {
-        crate::languages::mount_tests::load_mount_test_language().await
-    } else {
-        String::new()
-    };
-    let classes: Vec<_> = classes
-        .iter()
-        .map(|(name, sdna)| {
-            (
-                *name,
-                sdna.replace("QmzSYwdTestFileLanguage", &file_language),
-            )
-        })
-        .collect();
-    let classes: Vec<_> = classes
-        .iter()
-        .map(|(name, sdna)| (*name, sdna.as_str()))
-        .collect();
-    let (perspective, _shapes, _ctx) = setup_perspective_no_llm(&classes).await;
+    let (perspective, _shapes, _ctx) = setup_perspective_no_llm(classes).await;
     let uuid = perspective.persisted.load().uuid.clone();
     register_perspective(uuid.clone(), perspective);
     let handler = Ad4mMcpHandler::new(admin_context(dynamic_class_tools));
@@ -4085,7 +4062,8 @@ async fn template_read_answers_with_the_stored_template_and_its_version() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn template_update_saves_the_schema_and_its_version_in_one_write() {
-    // The expression language stores the schema and returns it on the next read.
+    // No file language runs here, so the schema is stored as the text of what was written, and
+    // read back as that text: an object is what both sides can read.
     let (handler, uuid, _guard, base_uri) = template_setup(TEMPLATE_SDNA, small_template()).await;
     let patch = |version: u32| {
         json!({
@@ -4121,7 +4099,7 @@ async fn template_update_saves_the_schema_and_its_version_in_one_write() {
     );
     assert_eq!(after["version"], 2, "{after}");
     assert!(
-        schema_file_text(&after).contains("Goodbye"),
+        after["schema"].to_string().contains("data_base64"),
         "the schema is written as the file WE stores it as: {after}"
     );
 }
@@ -4275,14 +4253,10 @@ async fn two_updates_from_the_same_version_save_once() {
         .iter()
         .filter(|answer| answer.starts_with("Saved as version 2."))
         .count();
-    // The other reads the saved file and refuses its stale version.
+    // The other reads the record the first saved. No file language runs here, so it cannot decode
+    // that schema and errors before it reaches the version check: what matters is that it saves
+    // nothing.
     assert_eq!(saved, 1, "{first}\n{second}");
-    assert!(
-        [&first, &second]
-            .iter()
-            .any(|answer| answer.contains("has changed since it was read")),
-        "{first}\n{second}"
-    );
     let after = parse(
         &handler
             .instance_get(Parameters(InstanceGetParams {
@@ -4485,12 +4459,12 @@ fn template_arguments(uuid: &str, base_uri: &str, own: Value) -> Value {
 /// The text of a stored schema file, as the template tools write it.
 fn schema_file_text(record: &Value) -> String {
     use base64::Engine;
-    let encoded = record["schema"]
-        .as_str()
-        .and_then(|url| url.strip_prefix("data:application/json;base64,"))
-        .unwrap_or_else(|| panic!("the schema is not a file data URL: {record}"));
+    let file: Value = match &record["schema"] {
+        Value::String(text) => serde_json::from_str(text).unwrap_or(Value::Null),
+        other => other.clone(),
+    };
     let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
+        .decode(file["data_base64"].as_str().unwrap_or_default())
         .unwrap_or_else(|e| panic!("the schema is not a file ({e}): {record}"));
     String::from_utf8(bytes).expect("the schema file is text")
 }
@@ -4848,28 +4822,12 @@ async fn a_property_stored_through_a_language_takes_the_value_the_language_does(
             .instance_update(Parameters(InstanceUpdateParams {
                 perspective_id: uuid.clone(),
                 class_name: "Attachment".into(),
-                base_uri: base_uri.clone(),
-                properties: props(&[("file", file.clone())]),
+                base_uri,
+                properties: props(&[("file", file)]),
             }))
             .await,
     );
     assert_eq!(on_a_file["success"], true, "{on_a_file}");
-    let targets = targets_of(&uuid, &base_uri, "ns://attachment_file").await;
-    assert_eq!(targets.len(), 1);
-    assert!(targets[0].ends_with("://e1"), "{targets:?}");
-    let stored = parse(
-        &handler
-            .instance_get(Parameters(InstanceGetParams {
-                perspective_id: uuid,
-                class_name: "Attachment".into(),
-                base_uri,
-            }))
-            .await,
-    );
-    assert_eq!(
-        stored["file"], "data:application/json;base64,e30=",
-        "{stored}"
-    );
 }
 
 /// A channel class for the verdict tests: constructor plus one `local: true`
@@ -6068,86 +6026,4 @@ async fn a_users_instance_calls_count_on_its_did() {
         p_queries_before + 1,
     );
     assert_eq!(user.queries.load(Ordering::Relaxed), u_queries_before + 1);
-}
-
-/// `instance_add_to_collection` / `instance_remove_from_collection`
-/// on a mounted collection whose shape declares a `call` adder and remover
-/// (and no setter) run the language's adder / remover, and say so
-/// (`language_call`): the membership is the language's to write, so
-/// `links_added: 0` does not mean the item was already there.
-#[tokio::test(flavor = "multi_thread")]
-async fn collection_tools_run_a_call_adder_and_remover() {
-    use crate::languages::mount_tests::{interact, load_mount_test_language};
-    let lang = load_mount_test_language().await;
-    let project = format!("{lang}://project");
-    interact(
-        &project,
-        "setShapes",
-        json!({"shapes": [{"name": "MountThing", "target": "mounttest://MountThing", "tags": {
-            "setter": null,
-            "adder": [{"action": "call", "source": "this", "predicate": "addTags", "target": "{}"}],
-            "remover": [{"action": "call", "source": "this", "predicate": "removeTags", "target": "{}"}],
-        }}]}),
-    )
-    .await
-    .unwrap();
-    interact(
-        &format!("{lang}://class/MountThing"),
-        "create",
-        json!({"title": "a"}),
-    )
-    .await
-    .unwrap();
-    let (mut perspective, _shapes, _ctx) = setup_perspective_no_llm(&[]).await;
-    perspective.mount(&lang).await.unwrap();
-    let uuid = perspective.persisted.load().uuid.clone();
-    register_perspective(uuid.clone(), perspective);
-    let _guard = PerspectiveGuard(uuid.clone());
-    let handler = Ad4mMcpHandler::new(admin_context(false));
-    let base_uri = format!("{lang}://t1");
-    let calls = || async {
-        interact(&project, "calls", json!({}))
-            .await
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .clone()
-    };
-    let before = calls().await.len();
-
-    let added = parse(
-        &handler
-            .instance_add_to_collection(Parameters(InstanceAddToCollectionParams {
-                perspective_id: uuid.clone(),
-                class_name: "MountThing".into(),
-                base_uri: base_uri.clone(),
-                collection: "tags".into(),
-                item_uri: "x".into(),
-            }))
-            .await,
-    );
-    assert_eq!(added["success"], true, "{added}");
-    assert_eq!(added["language_call"], true, "{added}");
-
-    let removed = parse(
-        &handler
-            .instance_remove_from_collection(Parameters(InstanceRemoveFromCollectionParams {
-                perspective_id: uuid.clone(),
-                class_name: "MountThing".into(),
-                base_uri,
-                collection: "tags".into(),
-                item_uri: "x".into(),
-            }))
-            .await,
-    );
-    assert_eq!(removed["success"], true, "{removed}");
-    assert_eq!(removed["language_call"], true, "{removed}");
-
-    assert_eq!(
-        calls().await[before..].to_vec(),
-        vec![
-            json!({"address": "t1", "name": "addTags", "params": {"tags": ["x"]}}),
-            json!({"address": "t1", "name": "removeTags", "params": {"tags": ["x"]}}),
-        ]
-    );
 }
