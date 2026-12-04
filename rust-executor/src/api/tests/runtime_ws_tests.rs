@@ -215,7 +215,10 @@ async fn unyt_funds_and_wallet_cell_calls_need_the_admin_credential_on_this_mach
             ("runtime.unytReinstallDna", json!({})),
             ("runtime.unytJoin", json!({ "provision": {} })),
             // A second install path: same guard as the join (review P2-5).
-            ("runtime.setUnytMembraneProof", json!({ "proof": "cHJvb2Y=" })),
+            (
+                "runtime.setUnytMembraneProof",
+                json!({ "proof": "cHJvb2Y=" }),
+            ),
         ] {
             let err = map
                 .dispatch(
