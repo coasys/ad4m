@@ -1039,7 +1039,7 @@ fn resolve_relay_url(local_config: &LocalConductorConfig) -> String {
         "http://bootstrap.ad4m.dev:4433/relay".to_string()
     };
     let url = normalize_relay_scheme(&url);
-    ensure_relay_path(&url)
+    relay_base_url(&url)
 }
 
 /// Ensure the resolved relay URL carries the `/relay` path suffix that
@@ -1048,7 +1048,7 @@ fn resolve_relay_url(local_config: &LocalConductorConfig) -> String {
 /// the port root); the new kitsune2 relay lives at `/relay` on the
 /// same port as the bootstrap endpoints. Trailing slashes on the base
 /// are tolerated.
-fn ensure_relay_path(url: &str) -> String {
+fn relay_base_url(url: &str) -> String {
     let trimmed = url.trim_end_matches('/');
     if trimmed.ends_with("/relay") {
         trimmed.to_string()
@@ -1081,6 +1081,46 @@ fn normalize_relay_scheme(url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// iroh >= 1.5 joins `relay` (dial) and `ping` (net_report probe) onto
+    /// the relay URL as relative paths, so the URL must be the server's base
+    /// with a trailing slash. A `/relay` suffix makes the probe hit
+    /// `/relay/ping` (404 on kitsune2-bootstrap-srv), iroh gets no home relay,
+    /// kitsune2 never publishes agent infos, and nodes never meet.
+    #[test]
+    fn test_relay_base_url_strips_relay_suffix() {
+        for (input, want) in [
+            ("http://bootstrap.ad4m.dev:4433/relay", "http://bootstrap.ad4m.dev:4433/"),
+            ("http://127.0.0.1:39549/relay/", "http://127.0.0.1:39549/"),
+            ("http://127.0.0.1:39549", "http://127.0.0.1:39549/"),
+            ("http://127.0.0.1:39549/", "http://127.0.0.1:39549/"),
+            ("https://relay.example/sub", "https://relay.example/sub/"),
+            (
+                "https://use1-1.relay.n0.iroh-canary.iroh.link./",
+                "https://use1-1.relay.n0.iroh-canary.iroh.link./",
+            ),
+        ] {
+            assert_eq!(super::relay_base_url(input), want, "input {input}");
+        }
+    }
+
+    /// The URLs iroh 1.5 derives from the base must hit the routes
+    /// kitsune2-bootstrap-srv serves: `/relay` and `/ping` at the root.
+    /// iroh's `RelayUrl` adds a trailing slash to the path before it joins
+    /// (the executor log shows `relay_url=http://127.0.0.1:39549/relay/`), so
+    /// model that step too.
+    #[test]
+    fn test_relay_base_url_joins_to_server_routes() {
+        for input in ["http://127.0.0.1:39549/relay", "http://127.0.0.1:39549"] {
+            let mut base = url::Url::parse(&super::relay_base_url(input)).unwrap();
+            if !base.path().ends_with('/') {
+                let path = format!("{}/", base.path());
+                base.set_path(&path);
+            }
+            assert_eq!(base.join("relay").unwrap().path(), "/relay", "input {input}");
+            assert_eq!(base.join("ping").unwrap().path(), "/ping", "input {input}");
+        }
+    }
+
     #[test]
     fn test_normalize_relay_scheme() {
         // Legacy websocket schemes from pre-0.7 proxy_url configs map to
