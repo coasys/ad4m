@@ -768,7 +768,7 @@ pub async fn get_or_create_auth_material() -> Result<String, AnyError> {
         return Ok(existing);
     }
 
-    let auth_material = create_auth_material().await?;
+    let auth_material = create_auth_material(&joining_config().auth_server_url).await?;
 
     crate::db_backend::db_backend().set_setting("unyt_auth_material", &auth_material)?;
     info!("Stored unyt bootstrap auth material");
@@ -778,7 +778,7 @@ pub async fn get_or_create_auth_material() -> Result<String, AnyError> {
 
 /// Create fresh auth material by calling the hc-auth `/now` endpoint, signing
 /// the challenge, and packing everything into base64-encoded JSON.
-async fn create_auth_material() -> Result<String, AnyError> {
+async fn create_auth_material(auth_server_url: &str) -> Result<String, AnyError> {
     use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 
     let agent_key_str = get_or_create_agent_key().await?;
@@ -795,10 +795,7 @@ async fn create_auth_material() -> Result<String, AnyError> {
     let raw_pubkey: Vec<u8> = raw_39[3..35].to_vec();
 
     // GET /now — returns base64url-encoded 32-byte challenge
-    let now_url = format!(
-        "{}/now",
-        joining_config().auth_server_url.trim_end_matches('/')
-    );
+    let now_url = format!("{}/now", auth_server_url.trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
@@ -851,6 +848,65 @@ async fn create_auth_material() -> Result<String, AnyError> {
     Ok(auth_material)
 }
 
+const AUTH_BINDING_KEY: &str = "unyt_auth_material_for";
+
+/// Auth material stored for the space of `dna_hash`.
+pub fn bound_auth_material(_dna_hash: &str) -> Option<String> {
+    crate::db_backend::db_backend()
+        .get_setting("unyt_auth_material")
+        .unwrap_or(None)
+}
+
+fn forget_bootstrap_auth() {}
+
+/// What [`setup_bootstrap_auth_with`] needs from the outside world. Lets a test run the
+/// decision logic without an auth server or a conductor.
+#[async_trait::async_trait]
+trait BootstrapAuthEffects: Send + Sync {
+    /// Fresh auth material from the hc-auth server at `auth_server_url`.
+    async fn create_auth_material(&self, auth_server_url: &str) -> Result<String, AnyError>;
+    /// Reads the installed alliance cell's DNA hash and stores it as `unyt_dna_hash`.
+    async fn capture_dna_hash(&self);
+    /// Restarts the conductor so the space override is (re)applied.
+    async fn restart_conductor(&self);
+    /// Pause between auth attempts.
+    async fn retry_pause(&self);
+}
+
+struct LiveBootstrapAuth;
+
+#[async_trait::async_trait]
+impl BootstrapAuthEffects for LiveBootstrapAuth {
+    async fn create_auth_material(&self, auth_server_url: &str) -> Result<String, AnyError> {
+        create_auth_material(auth_server_url).await
+    }
+    async fn capture_dna_hash(&self) {
+        capture_dna_hash().await
+    }
+    async fn restart_conductor(&self) {
+        info!("Restarting Holochain conductor to apply unyt space override...");
+        match crate::holochain_service::HolochainService::restart_service().await {
+            Ok(()) => {
+                info!("Holochain conductor restarted with unyt space override");
+                let mut waited = 0;
+                while maybe_get_holochain_service().await.is_none() {
+                    tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+                    waited += 2;
+                    if waited > 60 {
+                        error!("Holochain service did not come back up within 60s after restart");
+                        return;
+                    }
+                }
+                info!("Holochain service is back up after restart");
+            }
+            Err(e) => error!("Failed to restart conductor after auth setup: {}", e),
+        }
+    }
+    async fn retry_pause(&self) {
+        tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
+    }
+}
+
 /// Obtain hc-auth bootstrap credentials and restart the conductor so the
 /// unyt DNA space has its own bootstrap/signal with auth material.
 ///
@@ -858,15 +914,14 @@ async fn create_auth_material() -> Result<String, AnyError> {
 /// installed and will simply not have network access until the next restart
 /// (at which point the auth material will be retried).
 async fn setup_bootstrap_auth() {
+    setup_bootstrap_auth_with(&LiveBootstrapAuth).await
+}
+
+async fn setup_bootstrap_auth_with(effects: &dyn BootstrapAuthEffects) {
+    let db = crate::db_backend::db_backend();
     // Skip if auth material is already stored (previous run already set it up)
-    let has_auth = crate::db_backend::db_backend()
-        .get_setting("unyt_auth_material")
-        .unwrap_or(None)
-        .is_some();
-    let has_dna_hash = crate::db_backend::db_backend()
-        .get_setting("unyt_dna_hash")
-        .unwrap_or(None)
-        .is_some();
+    let has_auth = db.get_setting("unyt_auth_material").unwrap_or(None).is_some();
+    let has_dna_hash = db.get_setting("unyt_dna_hash").unwrap_or(None).is_some();
 
     if has_auth && has_dna_hash {
         info!("Bootstrap auth material and DNA hash already exist, skipping setup");
@@ -874,16 +929,14 @@ async fn setup_bootstrap_auth() {
     }
 
     info!("Setting up hc-auth bootstrap credentials for unyt DNA...");
+    let auth_server_url = joining_config().auth_server_url;
 
     if !has_auth {
-        // Retry auth material creation up to 3 times (hc-auth server may be briefly unavailable)
         let mut auth_ok = false;
         for attempt in 1..=3 {
-            match create_auth_material().await {
+            match effects.create_auth_material(&auth_server_url).await {
                 Ok(auth_material) => {
-                    if let Err(e) = crate::db_backend::db_backend()
-                        .set_setting("unyt_auth_material", &auth_material)
-                    {
+                    if let Err(e) = db.set_setting("unyt_auth_material", &auth_material) {
                         error!("Failed to store auth material: {}", e);
                         return;
                     }
@@ -892,12 +945,9 @@ async fn setup_bootstrap_auth() {
                     break;
                 }
                 Err(e) => {
-                    warn!(
-                        "Failed to create hc-auth material (attempt {}/3): {}",
-                        attempt, e
-                    );
+                    warn!("Failed to create hc-auth material (attempt {}/3): {}", attempt, e);
                     if attempt < 3 {
-                        tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
+                        effects.retry_pause().await;
                     }
                 }
             }
@@ -909,38 +959,14 @@ async fn setup_bootstrap_auth() {
     }
 
     if !has_dna_hash {
-        // Capture the DNA hash now (it should be available since we just installed)
-        capture_dna_hash().await;
-        // Verify it was stored
-        if crate::db_backend::db_backend()
-            .get_setting("unyt_dna_hash")
-            .unwrap_or(None)
-            .is_none()
-        {
+        effects.capture_dna_hash().await;
+        if db.get_setting("unyt_dna_hash").unwrap_or(None).is_none() {
             error!("Failed to capture DNA hash after install — cannot set up space override");
             return;
         }
     }
 
-    // Restart the conductor so the space override takes effect
-    info!("Restarting Holochain conductor to apply unyt space override...");
-    match crate::holochain_service::HolochainService::restart_service().await {
-        Ok(()) => {
-            info!("Holochain conductor restarted with unyt space override");
-            // Wait for holochain service to come back up
-            let mut waited = 0;
-            while maybe_get_holochain_service().await.is_none() {
-                tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-                waited += 2;
-                if waited > 60 {
-                    error!("Holochain service did not come back up within 60s after restart");
-                    return;
-                }
-            }
-            info!("Holochain service is back up after restart");
-        }
-        Err(e) => error!("Failed to restart conductor after auth setup: {}", e),
-    }
+    effects.restart_conductor().await;
 }
 
 /// Get the base64-encoded DNA hash string for the installed alliance cell.
@@ -2009,6 +2035,114 @@ mod tests {
     use std::sync::Mutex as StdMutex;
     use std::time::Duration;
     use tokio::sync::{mpsc, Mutex};
+
+    /// Records what setup_bootstrap_auth asked of the outside world.
+    #[derive(Default)]
+    struct FakeAuth {
+        created_for: StdMutex<Vec<String>>,
+        restarts: StdMutex<u32>,
+        captured_hash: Option<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl BootstrapAuthEffects for FakeAuth {
+        async fn create_auth_material(&self, url: &str) -> Result<String, AnyError> {
+            self.created_for.lock().unwrap().push(url.to_string());
+            Ok(format!("material-from-{url}"))
+        }
+        async fn capture_dna_hash(&self) {
+            if let Some(h) = &self.captured_hash {
+                crate::db_backend::db_backend()
+                    .set_setting("unyt_dna_hash", h)
+                    .unwrap();
+            }
+        }
+        async fn restart_conductor(&self) {
+            *self.restarts.lock().unwrap() += 1;
+        }
+        async fn retry_pause(&self) {}
+    }
+
+    /// The bootstrap-auth tests share the global settings table: run them one at a time.
+    static AUTH_TEST_LOCK: Mutex<()> = Mutex::const_new(());
+
+    /// A node that ran the old test-net DNA has auth material and a DNA hash stored.
+    /// After a replace-join installs the MainNet cell (do_install overwrites
+    /// `unyt_dna_hash`), setup must request new material from the current auth server
+    /// and restart the conductor. Review P1-1 on #2075.
+    #[tokio::test]
+    async fn replace_join_on_old_node_renews_auth_and_restarts() {
+        let _guard = AUTH_TEST_LOCK.lock().await;
+        if Ad4mDb::global_instance().lock().unwrap().is_none() {
+            Ad4mDb::init_global_instance(":memory:").unwrap();
+        }
+        let db = crate::db_backend::db_backend();
+        // Old node: material from the old test-net auth server, old DNA hash.
+        db.set_setting("unyt_auth_material", "old-testnet-material").unwrap();
+        db.set_setting("unyt_dna_hash", "uhC0kOLDTESTNET").unwrap();
+        // The replace-join path, as reinstall() runs it.
+        forget_bootstrap_auth();
+        db.set_setting("unyt_dna_hash", "uhC0kMAINNET").unwrap();
+
+        let fake = FakeAuth::default();
+        setup_bootstrap_auth_with(&fake).await;
+
+        let url = joining_config().auth_server_url;
+        assert_eq!(*fake.created_for.lock().unwrap(), vec![url.clone()]);
+        assert_eq!(*fake.restarts.lock().unwrap(), 1, "conductor must restart");
+        assert_eq!(
+            bound_auth_material("uhC0kMAINNET").as_deref(),
+            Some(format!("material-from-{url}").as_str())
+        );
+        assert_eq!(bound_auth_material("uhC0kOLDTESTNET"), None);
+    }
+
+    /// Material stored without a binding (before this fix), or bound to another DNA
+    /// hash, does not count: an upgraded node renews it even without reinstall().
+    #[tokio::test]
+    async fn unbound_or_foreign_auth_material_is_renewed() {
+        let _guard = AUTH_TEST_LOCK.lock().await;
+        if Ad4mDb::global_instance().lock().unwrap().is_none() {
+            Ad4mDb::init_global_instance(":memory:").unwrap();
+        }
+        let db = crate::db_backend::db_backend();
+        db.set_setting("unyt_auth_material", "old-testnet-material").unwrap();
+        db.set_setting(AUTH_BINDING_KEY, "").unwrap();
+        db.set_setting("unyt_dna_hash", "uhC0kMAINNET").unwrap();
+        assert_eq!(bound_auth_material("uhC0kMAINNET"), None);
+
+        let fake = FakeAuth::default();
+        setup_bootstrap_auth_with(&fake).await;
+        assert_eq!(fake.created_for.lock().unwrap().len(), 1);
+        assert_eq!(*fake.restarts.lock().unwrap(), 1);
+
+        // A second start with material bound to this hash and server: nothing to do.
+        let again = FakeAuth::default();
+        setup_bootstrap_auth_with(&again).await;
+        assert!(again.created_for.lock().unwrap().is_empty());
+        assert_eq!(*again.restarts.lock().unwrap(), 0);
+    }
+
+    /// A fresh node (nothing stored) captures the hash, creates material, restarts.
+    #[tokio::test]
+    async fn fresh_node_creates_auth_and_restarts() {
+        let _guard = AUTH_TEST_LOCK.lock().await;
+        if Ad4mDb::global_instance().lock().unwrap().is_none() {
+            Ad4mDb::init_global_instance(":memory:").unwrap();
+        }
+        forget_bootstrap_auth();
+        crate::db_backend::db_backend()
+            .set_setting("unyt_dna_hash", "")
+            .unwrap();
+        let fake = FakeAuth {
+            captured_hash: Some("uhC0kFRESH".into()),
+            ..Default::default()
+        };
+        setup_bootstrap_auth_with(&fake).await;
+        assert_eq!(fake.created_for.lock().unwrap().len(), 1);
+        assert_eq!(*fake.restarts.lock().unwrap(), 1);
+        assert!(bound_auth_material("uhC0kFRESH").is_some());
+    }
 
     /// A wallet read must answer at once when the Holochain conductor does not run
     /// (Holochain disabled, agent still locked, conductor down), even with a membrane
