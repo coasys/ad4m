@@ -2907,7 +2907,8 @@ fn pinned_sdna(class: &str, adder: &str, remover: &str) -> String {
     )
 }
 
-const LINK_PIN: &str = r#"[{"action":"addLink","source":"this","predicate":"ns://pinned","target":"value"}]"#;
+const LINK_PIN: &str =
+    r#"[{"action":"addLink","source":"this","predicate":"ns://pinned","target":"value"}]"#;
 const CALL_PIN: &str = r#"[{"action":"call","source":"this","predicate":"pin","target":"{}"}]"#;
 const CALL_UNPIN: &str = r#"[{"action":"call","source":"this","predicate":"unpin","target":"{}"}]"#;
 
@@ -2979,6 +2980,9 @@ async fn a_scalar_with_a_call_adder_or_remover_is_not_written_as_links() {
             })
             .await
             .unwrap();
-        assert!(pinned.is_empty(), "{class}: a raw pin link was written: {pinned:?}");
+        assert!(
+            pinned.is_empty(),
+            "{class}: a raw pin link was written: {pinned:?}"
+        );
     }
 }

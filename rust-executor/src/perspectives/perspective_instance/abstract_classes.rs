@@ -591,11 +591,7 @@ impl PerspectiveInstance {
         let remover = self
             .get_property_actions_from_shacl(class, own, "ad4m://remover")
             .await?;
-        if remover
-            .iter()
-            .flatten()
-            .any(|c| c.action == Action::Call)
-        {
+        if remover.iter().flatten().any(|c| c.action == Action::Call) {
             return Ok(None);
         }
         let adder = self
