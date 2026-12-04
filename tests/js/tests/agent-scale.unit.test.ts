@@ -115,9 +115,10 @@ describe("agent-scale helpers", () => {
   });
 
   it("reads /proc status and stat", () => {
-    const status = "Name:\tad4m-executor\nVmRSS:\t  2048000 kB\nThreads:\t   57\n";
-    expect(parseStatus(status)).to.deep.equal({ rssMib: 2000, threads: 57 });
+    const status = "Name:\tad4m-executor\nVmHWM:\t  3072000 kB\nVmRSS:\t  2048000 kB\nThreads:\t   57\n";
+    expect(parseStatus(status)).to.deep.equal({ rssMib: 2000, peakRssMib: 3000, threads: 57 });
     expect(() => parseStatus("Name:\tx\n")).to.throw(/no VmRSS/);
+    expect(() => parseStatus("Name:\tx\nVmRSS:\t 1 kB\nThreads:\t 1\n")).to.throw(/no VmHWM/);
     // The command holds a space and a parenthesis; utime 700, stime 300 (fields 14 and 15).
     const stat = "123 (ad4m (exec) 1) S 1 123 123 0 -1 4194560 100 0 0 0 700 300 0 0 20 0 57 0 1000 1 2 3";
     expect(parseCpuTicks(stat)).to.equal(1000);

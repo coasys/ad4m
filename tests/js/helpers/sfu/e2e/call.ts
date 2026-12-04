@@ -58,14 +58,19 @@ export class Call {
 
   /**
    * Bring `names` into the call: each starts a process and joins. Concurrently unless `oneByOne`.
-   * `device` is the device they call from (unset: each process its own); `failOffer` makes the join fail.
+   * `device` is the device they call from (unset: each process its own); `failOffer` makes the join fail;
+   * `relayOnly` lets their media take only the relay of the call's ICE servers.
    */
-  async join(names: string[], { oneByOne = false, device, failOffer }: { oneByOne?: boolean; device?: string; failOffer?: boolean } = {}): Promise<void> {
+  async join(names: string[], { oneByOne = false, device, failOffer, relayOnly }: { oneByOne?: boolean; device?: string; failOffer?: boolean; relayOnly?: boolean } = {}): Promise<void> {
     const joinOne = async (name: string) => {
       // A participant whose process ended (killed, or crashed) comes back as a new process.
       const existing = this.who(name, false);
       const participant = existing && !existing.exit ? existing : await this.start(name);
-      await participant.join({ ...this.options(participant, device), ...(failOffer ? { failOffer } : {}) });
+      await participant.join({
+        ...this.options(participant, device),
+        ...(failOffer ? { failOffer } : {}),
+        ...(relayOnly ? { relayOnly } : {}),
+      });
       this.present.add(name);
     };
     if (oneByOne) for (const name of names) await joinOne(name);

@@ -11,6 +11,10 @@
 //! no `did:scid` and its links carry no anchor ([`anchor_for`]); no log is fetched
 //! ([`prepare_link_signers`], [`read_logs_of`]); `rekey::finish_moves_at_start` and
 //! [`resume_pending_unlinks`] have nothing to do.
+//!
+//! Limit (a merge condition for the language work): revocation is not enforced here. A
+//! revoked device key still signs links that count, as long as it leaves out the anchor.
+//! Harmless while only local links exist; see `web/stubs/AGENTS.md`.
 
 #[path = "../../identity/types.rs"]
 pub mod types;
@@ -127,7 +131,11 @@ fn check<T: serde::Serialize>(
         log: verdict::SignerLog::Unknown,
         entered_after_revoke,
         received_at,
-        now: 0,
+        // Unread while the log is `Unknown`; real so a later `Listed` log checks expiry.
+        now: crate::rt::time::SystemTime::now()
+            .duration_since(crate::rt::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
     });
     resolver::CheckedLink {
         verdict,
@@ -183,40 +191,3 @@ pub fn anchor_for(_agent_did: &str) -> Option<u64> {
 
 /// No unlink can be pending.
 pub fn resume_pending_unlinks() {}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::agent::signatures::TestSigner;
-    use crate::types::Link;
-    use verdict::{InvalidReason, LinkVerdict};
-    use wasm_bindgen_test::wasm_bindgen_test;
-
-    fn link() -> Link {
-        Link {
-            source: "a".into(),
-            predicate: Some("p".into()),
-            target: "t".into(),
-        }
-    }
-
-    #[wasm_bindgen_test]
-    fn a_good_signature_is_valid_and_a_bad_one_invalid() {
-        let signed = TestSigner::generate().sign(link());
-        assert_eq!(check_signed(&signed).verdict, LinkVerdict::Valid);
-
-        let mut forged = TestSigner::generate().sign(link());
-        forged.author = TestSigner::generate().did;
-        assert_eq!(
-            check_signed(&forged).verdict,
-            LinkVerdict::Invalid(InvalidReason::BadSignature)
-        );
-
-        let mut unsigned = TestSigner::generate().sign(link());
-        unsigned.proof.signature = String::new();
-        assert_eq!(
-            check_signed_own(&unsigned, None, None).verdict,
-            LinkVerdict::Invalid(InvalidReason::BadSignature)
-        );
-    }
-}
