@@ -78,10 +78,9 @@ pub async fn neighbourhood_publish_from_perspective_with_context(
     .map_err(|e| anyhow!(e))?;
     drop(updating);
 
-    // Ensure any existing shared links are committed to the link language
-    // This is critical for early links created before neighbourhood sharing
-    // We need to do this after the neighbourhood is created but before other agents join
-    perspective.share_links_after_publish().await;
+    // The shared links made before the neighbourhood existed go out once the
+    // perspective's own task attaches the link language, woken by this state
+    // update: `attach_link_language` queues them for the pending-diffs loop.
     Ok(neighbourhood_url)
 }
 

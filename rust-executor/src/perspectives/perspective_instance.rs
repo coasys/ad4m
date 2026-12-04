@@ -1379,8 +1379,9 @@ impl PerspectiveInstance {
         }
     }
 
-    /// Make `language` this perspective's link language, then let the sync
-    /// loop run its first sync at once.
+    /// Make `language` this perspective's link language, queue the shared
+    /// links after a publish, then let the sync loop run its first sync at
+    /// once.
     async fn attach_link_language(
         &self,
         nh: &crate::types::DecoratedNeighbourhoodExpression,
@@ -1404,8 +1405,11 @@ impl PerspectiveInstance {
                 );
             })
             .await;
+        // After a publish: the links made before the neighbourhood existed
+        // were never sent. The pending-diffs loop polls the queue every tick,
+        // so it needs no wake.
         if self.persisted.load().state == PerspectiveState::NeighbourhoodCreationInitiated {
-            self.share_links_after_publish().await;
+            self.queue_unsent_shared_links().await;
         }
         self.update_perspective_state_log_error(
             PerspectiveState::LinkLanguageInstalledButNotSynced,
