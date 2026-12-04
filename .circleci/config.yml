@@ -1018,7 +1018,11 @@ jobs:
           # rust-executor/src/lib.rs only include!s these two roots, and rustfmt
           # does not follow include!, so cargo fmt skips every executor module.
           name: rustfmt --check the executor's crate roots
-          command: rustfmt --edition 2021 --check rust-executor/src/lib_native.rs rust-executor/src/lib_wasm.rs
+          command: |
+            rustfmt --edition 2021 --check rust-executor/src/lib_native.rs rust-executor/src/lib_wasm.rs || {
+              echo "Formatting differs. Run scripts/fmt.sh from the repo root and commit the result."
+              exit 1
+            }
 
   # rust-executor's tests under cargo-nextest: one process per test, in parallel
   # (.config/nextest.toml, profile `ci`). nextest runs no doc-tests; the crate's are all
