@@ -546,7 +546,13 @@ impl PerspectiveInstance {
             return Ok(Vec::new());
         }
         let mut answers = Vec::with_capacity(calls.len());
-        for run in calls {
+        for (i, run) in calls.iter().enumerate() {
+            // A purpose can be unmounted while an earlier call runs: check
+            // again before each later call goes out (Lal, #1914 12-04).
+            if i > 0 {
+                self.authorise_call_sources(std::slice::from_ref(run))
+                    .await?;
+            }
             let (lang, _) = LanguageController::parse_expr_url(&run.source)
                 .map_err(|e| anyhow!("call action source {:?}: {e}", run.source))?;
             // The mount the call's delta may land in: the one active
@@ -586,7 +592,7 @@ impl PerspectiveInstance {
     /// also write a mount entry for the language, and activating an
     /// installed language needs no prompt. Full closure needs governance
     /// to check DNA links (mount entries and shapes) before they count.
-    async fn authorise_call_sources(&self, calls: &[CallRun]) -> Result<(), AnyError> {
+    pub(super) async fn authorise_call_sources(&self, calls: &[CallRun]) -> Result<(), AnyError> {
         if calls.is_empty() {
             return Ok(());
         }
@@ -594,26 +600,34 @@ impl PerspectiveInstance {
         for run in calls {
             let (lang, _) = LanguageController::parse_expr_url(&run.source)
                 .map_err(|e| anyhow!("call action source {:?}: {e}", run.source))?;
-            let classes = run.classes.join(", ");
-            let purpose = purposes
+            // One language may be held by more than one purpose (the
+            // mirror combines them): any purpose that holds it and claims
+            // the class allows the call.
+            let holders: Vec<_> = purposes
                 .values()
-                .find(|p| p.language() == Some(lang.as_str()))
-                .ok_or_else(|| {
-                    anyhow!(
-                        "call action of {classes} refused: language {lang} is held by no purpose \
-                         in force in this perspective (no purpose in force holds it)"
-                    )
-                })?;
+                .filter(|p| p.language() == Some(lang.as_str()))
+                .collect();
+            if holders.is_empty() {
+                return Err(anyhow!(
+                    "call action of {} refused: language {lang} is held by no purpose \
+                     in force in this perspective (no purpose in force holds it)",
+                    run.classes.join(", ")
+                ));
+            }
             for class in &run.classes {
                 let iri = self
                     .get_shape(class)
                     .map(|shape| shape.target_class.clone())
                     .unwrap_or_else(|_| class.clone());
-                if !purpose.classes().iter().any(|claimed| *claimed == iri) {
+                if !holders
+                    .iter()
+                    .any(|p| p.classes().iter().any(|claimed| *claimed == iri))
+                {
+                    let names: Vec<&str> = holders.iter().map(|p| p.purpose.as_str()).collect();
                     return Err(anyhow!(
                         "call action of {iri} refused: purpose {} holds language {lang} but \
                          does not claim class {iri}",
-                        purpose.purpose
+                        names.join(", ")
                     ));
                 }
             }
