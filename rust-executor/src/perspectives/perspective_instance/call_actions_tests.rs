@@ -855,3 +855,32 @@ async fn execute_commands_refuses_a_call_before_writing_anything() {
     assert_eq!(link_count(&p).await, before, "the batch staged the addLink");
     assert!(calls(&lang).await.is_empty(), "the call ran");
 }
+
+/// Final review P1-1: a call knows the classes it writes for, so the
+/// mount engine can check that the call's language is held by a purpose
+/// that claims each of them.
+#[test]
+fn a_call_run_names_the_classes_it_writes_for() {
+    let command: Command = serde_json::from_value(json!({
+        "action": "call",
+        "source": "lang://project",
+        "predicate": "update",
+        "target": "{}",
+    }))
+    .unwrap();
+    let run = PerspectiveInstance::call_run(&command, None, Map::new(), "Task.title").unwrap();
+    assert_eq!(run.classes, vec!["Task".to_string()]);
+
+    let mut groups = BTreeMap::new();
+    PerspectiveInstance::group_call(&mut groups, &command, None, Map::new(), "Task.title").unwrap();
+    PerspectiveInstance::group_call(&mut groups, &command, None, Map::new(), "Note.body").unwrap();
+    let runs: Vec<call_actions::CallRun> = groups
+        .into_values()
+        .map(call_actions::CallGroup::into_run)
+        .collect();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        runs[0].classes,
+        vec!["Note".to_string(), "Task".to_string()]
+    );
+}

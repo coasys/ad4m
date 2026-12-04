@@ -171,6 +171,25 @@ pub(super) struct CallRun {
     pub(super) source: String,
     pub(super) name: String,
     pub(super) params: Map<String, Value>,
+    /// The classes whose actions contributed this call, sorted, each
+    /// once: the class part of each `where_` ("{class}.{member}").
+    pub(super) classes: Vec<String>,
+}
+
+/// The class a `where_` label ("{class}.{member}") names.
+fn class_of_where(where_: &str) -> String {
+    where_
+        .rsplit_once('.')
+        .map(|(class, _)| class)
+        .unwrap_or(where_)
+        .to_string()
+}
+
+/// Add `class` to the sorted, deduplicated `classes`.
+fn add_class(classes: &mut Vec<String>, class: String) {
+    if let Err(at) = classes.binary_search(&class) {
+        classes.insert(at, class);
+    }
 }
 
 /// A `(source, interaction)` call group under accumulation: every
@@ -183,6 +202,7 @@ pub(super) struct CallGroup {
     name: String,
     defaults: Map<String, Value>,
     values: Map<String, Value>,
+    classes: Vec<String>,
 }
 
 impl CallGroup {
@@ -196,6 +216,7 @@ impl CallGroup {
             source: self.source,
             name: self.name,
             params,
+            classes: self.classes,
         }
     }
 }
@@ -429,6 +450,7 @@ impl PerspectiveInstance {
             source,
             name,
             params,
+            classes: vec![class_of_where(where_)],
         })
     }
 
@@ -454,12 +476,14 @@ impl PerspectiveInstance {
             .and_modify(|g| {
                 g.defaults.extend(defaults.clone());
                 g.values.extend(values.clone());
+                add_class(&mut g.classes, class_of_where(where_));
             })
             .or_insert(CallGroup {
                 source,
                 name,
                 defaults,
                 values,
+                classes: vec![class_of_where(where_)],
             });
         Ok(())
     }
@@ -495,6 +519,7 @@ impl PerspectiveInstance {
             return Ok(Vec::new());
         }
         Self::check_call_admission(batch_id, context)?;
+        self.authorise_call_sources(calls).await?;
         if calls.iter().all(|run| !run.constructor)
             && DEFERRED_CALLS
                 .try_with(|pending| pending.borrow_mut().extend_from_slice(calls))
@@ -519,6 +544,23 @@ impl PerspectiveInstance {
             answers.push(answer);
         }
         Ok(answers)
+    }
+
+    /// Refuse, before the first call, a call whose language this
+    /// perspective has not given to the class it writes for.
+    ///
+    /// A shape is a shared link any member may write, so a member can
+    /// give a class a setter that calls any interaction on any installed
+    /// language; another member's ordinary write then makes that call
+    /// under their own identity (final review P1-1). The mount engine
+    /// (#1914) narrows this: the call's language must be held by a
+    /// purpose in force, and that purpose must claim the class. Without
+    /// the mount engine there are no purposes, so this build does not
+    /// check. Even with the check the hole is only narrowed, not closed:
+    /// a member who can write a shape can also write a mount entry for
+    /// the language. Closing it needs governance to check DNA links.
+    async fn authorise_call_sources(&self, _calls: &[CallRun]) -> Result<(), AnyError> {
+        Ok(())
     }
 
     /// One call: `run.name` on `run.source` with `run.params` as the
