@@ -46,8 +46,9 @@ maxParticipantsPerNode?: number,
 preferredSfuDid?: string, 
 /**
  * ICE servers (STUN + TURN) for calls, mesh and SFU: the executor's
- * `sfu_ice_servers`, as `sfu.getConfig` reports them. Empty: the SDK
- * uses public STUN. Never stored in the neighbourhood, where every
- * member would sync every credential: `sfu.setConfig` refuses it.
+ * `sfu_ice_servers`, as `sfu.getConfig` reports them to the caller.
+ * Empty: the SDK uses public STUN. Never stored in the neighbourhood,
+ * where every member would sync every credential: `sfu.setConfig`
+ * refuses it.
  */
 iceServers?: Array<IceServer>, };
