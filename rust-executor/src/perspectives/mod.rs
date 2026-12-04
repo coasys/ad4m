@@ -691,6 +691,34 @@ pub async fn handle_perspective_diff_from_link_language_impl(
     }
 }
 
+/// Stores a diff from a link language and reports whether it was stored. The
+/// language waits for this before it moves its revision past the diff
+/// (p-diff-sync `confirm_revision`), so a diff that fails here is pulled again.
+pub async fn apply_perspective_diff_from_link_language(
+    diff: PerspectiveDiff,
+    language_address: String,
+) -> Result<(), deno_core::error::AnyError> {
+    let perspective = perspective_by_link_language(language_address.clone())
+        .await
+        .ok_or_else(|| {
+            // Logged here as well: a language that ignores the promise
+            // (the no-op `catch` in `language_runtime.rs`) would drop it.
+            log::warn!("No perspective found for link language {language_address}");
+            anyhow::anyhow!("No perspective found for link language {language_address}")
+        })?;
+    perspective
+        .diff_from_link_language(diff)
+        .await
+        .map_err(|e| {
+            log::error!(
+                "Failed to persist diff from link language ({}): {:?}",
+                language_address,
+                e
+            );
+            e
+        })
+}
+
 pub fn handle_sync_state_changed_from_link_language(
     state: PerspectiveState,
     language_address: String,

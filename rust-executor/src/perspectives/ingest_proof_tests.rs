@@ -472,3 +472,29 @@ async fn ingest_remove_then_replay_in_one_diff_keeps_the_stored_key() {
     ingest(&p, vec![replay], vec![genuine.clone()]).await;
     assert_row_is(&only_link(links_from(&p, "ingest://rr")), &genuine);
 }
+
+/// A remote diff the store fails to write is an error, not an empty success:
+/// `perspectiveDiffApplied` rejects, p-diff-sync does not confirm the revision,
+/// and the next pull delivers the same diff again, which then stores it.
+#[tokio::test]
+async fn ingest_reports_a_store_failure_and_stores_the_diff_when_delivered_again() {
+    use crate::perspectives::ingest::FAIL_REMOTE_WRITES;
+    let p = perspective().await;
+    let alice = TestSigner::generate();
+    let link = signed(&alice, "ingest://store-failure", "ingest://t");
+
+    FAIL_REMOTE_WRITES.lock().unwrap().push(p.uuid.clone());
+    let failed = p
+        .diff_from_link_language(PerspectiveDiff::from_additions(vec![link.clone()]))
+        .await;
+    FAIL_REMOTE_WRITES.lock().unwrap().retain(|u| u != &p.uuid);
+    assert!(
+        failed.is_err(),
+        "a failed store write was reported as applied"
+    );
+    assert_eq!(links_from(&p, "ingest://store-failure"), vec![]);
+
+    // Re-delivered (the revision was not confirmed): now it is stored.
+    ingest(&p, vec![link.clone()], vec![]).await;
+    assert_row_is(&only_link(links_from(&p, "ingest://store-failure")), &link);
+}

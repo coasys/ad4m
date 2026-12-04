@@ -19,12 +19,28 @@
 
 use super::monotonic::RetractionEffects;
 use super::perspective_instance::{touches_shape, PerspectiveInstance};
+use super::sparql_store::is_link_metadata;
 #[cfg(doc)]
 use super::sparql_store::SparqlStore;
 use crate::identity::verdict::LinkVerdict;
 use crate::types::{LinkExpression, PerspectiveDiff};
 use deno_core::error::AnyError;
 use std::sync::PoisonError;
+
+/// Test-only: perspectives (by uuid) whose next remote-diff writes fail as a
+/// store transaction that cannot start or commit would, so a test can see that
+/// the failure reaches the link language instead of being logged away.
+#[cfg(test)]
+pub(crate) static FAIL_REMOTE_WRITES: std::sync::Mutex<Vec<String>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn induced_store_failure(uuid: &str) -> Result<(), AnyError> {
+    if FAIL_REMOTE_WRITES.lock().unwrap().iter().any(|u| u == uuid) {
+        return Err(deno_core::anyhow::anyhow!("induced store failure"));
+    }
+    Ok(())
+}
 
 /// Drop from a remote diff every addition whose verdict is `invalid`: its
 /// proof does not verify against its own `author`, or the signer's key log
@@ -56,9 +72,9 @@ impl PerspectiveInstance {
     /// skipping every link this store holds as `Local` (#1146). Returns what
     /// was applied, and what the diff's `ad4m://retracted` tombstones did
     /// (`monotonic::RetractionEffects`): the links they end are removed, and
-    /// additions they cover are not written. A link whose write fails, or
-    /// whose stored status cannot be read, is dropped rather than applied
-    /// blind.
+    /// additions they cover are not written. A write that fails, or a stored
+    /// status that cannot be read, fails the whole diff (an `Err`): the link
+    /// language then does not confirm it and delivers it again.
     pub(super) fn persist_remote_diff(
         &self,
         diff: PerspectiveDiff,
@@ -68,38 +84,51 @@ impl PerspectiveInstance {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let effects = self.retraction_effects(&diff.additions)?;
-        let applied = |kind: &str, link: &LinkExpression, result: Result<bool, AnyError>| {
-            result.unwrap_or_else(|e| {
+        // A link in the store's own metadata vocabulary is never stored
+        // (`refuse_link_metadata`): skipped here as policy, like a `Local`
+        // link (`Ok(false)`) or one a tombstone covers. Anything else that
+        // fails is the store failing, and goes back to the link language,
+        // so it does not move its revision past a diff that was not stored
+        // (p-diff-sync `confirm_revision`) and the diff comes again. A
+        // replay is idempotent: reifier ids are deterministic.
+        let storable = |kind: &str, link: &LinkExpression| {
+            let refused = is_link_metadata(link.data.predicate.as_deref().unwrap_or(""));
+            if refused {
                 log::warn!(
-                    "Dropping remote {kind} of {} -[{}]-> {}: {e:?}",
+                    "Dropping remote {kind} in the store's metadata vocabulary: {} -[{}]-> {}",
                     link.data.source,
                     link.data.predicate.as_deref().unwrap_or(""),
                     link.data.target
                 );
-                false
-            })
+            }
+            !refused
         };
         // A tombstone ends only a Shared link (`monotonic::ends`), so its
         // removals need no Local check; `fold_into` publishes them.
         for retracted in &effects.retracted {
-            if let Err(e) = self
-                .sparql_store
-                .remove_link(&LinkExpression::from(retracted.clone()))
+            self.remote_write(|| {
+                self.sparql_store
+                    .remove_link(&LinkExpression::from(retracted.clone()))
+                    .map(|_| true)
+            })?;
+        }
+        let mut removals = Vec::new();
+        for link in diff.removals {
+            if storable("removal", &link)
+                && self.remote_write(|| self.sparql_store.remove_remote_link(&link))?
             {
-                log::warn!("Failed to remove retracted link from SPARQL store: {:?}", e);
+                removals.push(link);
             }
         }
-        let removals = diff
-            .removals
-            .into_iter()
-            .filter(|l| applied("removal", l, self.sparql_store.remove_remote_link(l)))
-            .collect();
-        let additions = diff
-            .additions
-            .into_iter()
-            .filter(|l| !effects.covers(l))
-            .filter(|l| applied("addition", l, self.sparql_store.add_remote_link(l)))
-            .collect();
+        let mut additions = Vec::new();
+        for link in diff.additions {
+            if !effects.covers(&link)
+                && storable("addition", &link)
+                && self.remote_write(|| self.sparql_store.add_remote_link(&link))?
+            {
+                additions.push(link);
+            }
+        }
         let applied = PerspectiveDiff {
             additions,
             removals,
@@ -119,6 +148,15 @@ impl PerspectiveInstance {
             self.clear_shape_cache();
         }
         Ok((applied, effects))
+    }
+
+    fn remote_write(
+        &self,
+        write: impl FnOnce() -> Result<bool, AnyError>,
+    ) -> Result<bool, AnyError> {
+        #[cfg(test)]
+        induced_store_failure(&self.uuid)?;
+        write()
     }
 }
 
