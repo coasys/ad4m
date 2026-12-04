@@ -295,8 +295,8 @@ impl HolochainService {
         // HC 0.7.0: SpaceNetworkOverride no longer carries signal_url — the
         // signal-server responsibility moved to the iroh relay. We drop that
         // field and keep bootstrap_url + relay_url + base64_auth_material.
-        // UNYT_SIGNAL_URL is intentionally ignored (legacy WS signaller,
-        // not part of the 0.7 topology).
+        // The URLs come from the Unyt joining config (MainNet until a joining
+        // response is stored).
         let dna_hash_opt = crate::db_backend::db_backend()
             .get_setting("unyt_dna_hash")
             .ok()
@@ -322,12 +322,13 @@ impl HolochainService {
                     dna_hash
                 );
             }
+            let joining = crate::unyt_service::joining_config();
             config.network.space_overrides.insert(
                 dna_hash,
                 SpaceNetworkOverride {
-                    bootstrap_url: Some(Url2::parse(crate::unyt_service::UNYT_BOOTSTRAP_URL)),
+                    bootstrap_url: Some(Url2::parse(&joining.bootstrap_url)),
                     base64_auth_material: auth_material,
-                    relay_url: Some(Url2::parse(crate::unyt_service::UNYT_RELAY_URL)),
+                    relay_url: Some(Url2::parse(&joining.relay_url)),
                 },
             );
         }
