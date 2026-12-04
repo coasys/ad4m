@@ -169,7 +169,8 @@ tests/*.test.ts                    — node:test + tsx, one file per pure module
   `retryAfterSec` waits that time (at most 30 s, under the host's 60 s call
   deadline) and is sent once more: a rejection would make the executor's
   pending-diffs queue send the next diff and park this one as refused. A
-  429 without `retryAfterSec`, or a second 429, rejects. With the server's
+  429 without a usable `retryAfterSec` (absent, not a number, or negative;
+  `retryAfterOf` in api.ts), or a second 429, rejects. With the server's
   60 s windows the executor's next call for the same diff starts at least
   30 s after the first 429, so its one wait reaches the time the server
   named.

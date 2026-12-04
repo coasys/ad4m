@@ -288,9 +288,10 @@ summary:
   diff and retries; `commit` throws without a key ring. Inbound, an entry
   that is not a sealed batch is skipped with a log line.
 - **Rate limit.** A commit the server rate-limits (429) with a
-  `retryAfterSec` in the body waits that time (at most 30 s, under the
-  host's 60 s call deadline) and is sent once more. A 429 without
-  `retryAfterSec`, or a second failure, throws.
+  `retryAfterSec` in the body (a number, 0 or more) waits that time (at
+  most 30 s, under the host's 60 s call deadline) and is sent once more. A
+  429 without a usable `retryAfterSec` (absent, not a number, or negative),
+  or a second failure, throws.
 
 The `encryptedKey` wire framing (JSON `SealedBox`) is the executor's sealed
 box; `link-server` only checks its shape.
