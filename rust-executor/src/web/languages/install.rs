@@ -414,7 +414,19 @@ async fn run_pipeline(address: &str, pipeline: Pipeline) -> Result<Option<Langua
 /// hash to the address it was fetched under; nothing else is checked.
 async fn run_hash_only(address: &str, language_language: &str) -> Result<(), String> {
     let source = fetch_source(language_language, address).await?;
-    let hash = language_hash(&source);
+    require_requested_hash(address, &source)?;
+    load_bundle(address, &source).await
+}
+
+/// The check every fetched bundle passes right before `load_bundle`
+/// registers it under `address`: the exact bytes the loader runs hash to
+/// the requested content address, as `fetch_language`'s `verify` checks
+/// them on native. Without it a store can answer a request for one address
+/// with a valid signed meta and bundle of another — every earlier check is
+/// about the meta — and that bundle registers under an address that does
+/// not name it.
+fn require_requested_hash(address: &str, source: &str) -> Result<(), String> {
+    let hash = language_hash(source);
     if hash != address {
         return Err(format!(
             "install_language: hash mismatch for {address} (computed {hash}). \
@@ -422,7 +434,7 @@ async fn run_hash_only(address: &str, language_language: &str) -> Result<(), Str
              the requested content address; refusing to install."
         ));
     }
-    load_bundle(address, &source).await
+    Ok(())
 }
 
 /// `language_by_ref` (languages/mod.rs): proof, then author (or a trusted
@@ -447,18 +459,26 @@ async fn run_trusted(
     let trusted = trusted_agents(seed);
 
     if trusted.contains(&expression.author) {
-        // Trusted author: the source must hash to the address inside the
-        // meta's data, then the bundle loads under the requested address.
-        let source = fetch_source(language_language, address).await?;
+        // Trusted author: the meta must name the requested address — a meta
+        // signed for another language does not install here — and the
+        // fetched source must hash to that same address, the one the bundle
+        // registers under. Native gets the second half from
+        // `install_language` re-checking the source against the requested
+        // address inside `fetch_language`; here it is `require_requested_hash`.
         let meta_address = data.get("address").and_then(|a| a.as_str()).unwrap_or("");
         if meta_address.is_empty() {
             return Err(format!(
                 "Could not find 'address' value inside languageMetaData: {data}"
             ));
         }
-        if language_hash(&source) != meta_address {
-            return Err("Calculated language hash did not match address in meta".to_string());
+        if meta_address != address {
+            return Err(format!(
+                "Language meta for {address} carries address {meta_address}: \
+                 a meta that names another language does not install"
+            ));
         }
+        let source = fetch_source(language_language, address).await?;
+        require_requested_hash(address, &source)?;
         load_bundle(address, &source).await?;
         if !meta.name.is_empty() {
             set_language_name(address, &meta.name);
@@ -507,6 +527,7 @@ async fn run_trusted(
             templated.meta.address
         ));
     }
+    require_requested_hash(address, &source)?;
     load_bundle(address, &source).await?;
     if !meta.name.is_empty() {
         set_language_name(address, &meta.name);

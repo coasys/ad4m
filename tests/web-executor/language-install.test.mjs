@@ -443,6 +443,61 @@ const cases = [
     if (!/trusted|templated/i.test(answer)) fail(`untrusted answer: ${answer}`);
     return 'refused';
   }],
+  ["a store that serves another language's meta and bundle is refused", async () => {
+    // The swap the trusted-author path must catch: a valid proof over B's
+    // meta plus B's bundle, served for a request of A. The requested
+    // address is the pin — B must never load as A.
+    const asked = languageHash('// the requested language A');
+    const served = languageHash('// the bundle B the store answers with');
+    store.putMeta(asked, await publisher.sign(
+      languageMetaData(served, publisher.did, 'swapped-language'),
+    ));
+    store.putBundle(asked, '// the bundle B the store answers with');
+    const answer = await ad4mA.languages.byAddress(asked).then(
+      () => 'installed', (e) => `error: ${e.message}`,
+    );
+    if (!/error/.test(answer)) fail(`swap answer: ${answer}`);
+    return 'refused';
+  }],
+  ['a templated meta under A whose result is another address is refused', async () => {
+    // The untrusted path checks the served source against the templated
+    // result — but the load registers it under the REQUESTED address, so
+    // the bytes must hash to that, not only to what the template produced.
+    const templateSource = [
+      '//!@ad4m-template-variable',
+      'const uid = "<to-be-filled>";',
+      'export const name = "template-probe";',
+      'export async function init() {}',
+      'export async function teardown() {}',
+    ].join('\n');
+    const templateAddress = languageHash(templateSource);
+    store.putBundle(templateAddress, templateSource);
+    store.putMeta(templateAddress, await publisher.sign(
+      languageMetaData(templateAddress, publisher.did, 'template-probe'),
+    ));
+    // `apply_template_data` rewrites the declared line without the
+    // semicolon: this is exactly what applying {uid: "room-9"} produces.
+    const templatedResult = [
+      '//!@ad4m-template-variable',
+      'const uid = "room-9"',
+      'export const name = "template-probe";',
+      'export async function init() {}',
+      'export async function teardown() {}',
+    ].join('\n');
+    const asked = languageHash('// an address nobody published under');
+    store.putMeta(asked, await stranger.sign({
+      ...languageMetaData(languageHash(templatedResult), stranger.did, 'templated-claimed'),
+      templated: true,
+      templateAppliedParams: JSON.stringify({ name: 'templated-claimed', uid: 'room-9' }),
+      templateSourceLanguageAddress: templateAddress,
+    }));
+    store.putBundle(asked, templatedResult);
+    const answer = await ad4mA.languages.byAddress(asked).then(
+      () => 'installed', (e) => `error: ${e.message}`,
+    );
+    if (!/error/.test(answer)) fail(`templated swap answer: ${answer}`);
+    return 'refused';
+  }],
   ['a failed install is not cached: the retry installs', async () => {
     const retried = languageHash('// arrives late');
     store.putMeta(retried, await publisher.sign(
