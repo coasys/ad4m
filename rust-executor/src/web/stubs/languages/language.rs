@@ -4,7 +4,9 @@
 //! no peers, no telepresence). A perspective with a link language then works as a private one.
 
 use super::capability::Capability;
-use crate::types::{LinkExpression, OnlineAgent, Perspective, PerspectiveDiff, PerspectiveExpression};
+use crate::types::{
+    LinkExpression, OnlineAgent, Perspective, PerspectiveDiff, PerspectiveExpression,
+};
 use anyhow::Error as AnyError;
 
 #[derive(Clone)]
