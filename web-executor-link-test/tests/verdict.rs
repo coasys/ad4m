@@ -68,6 +68,22 @@ async fn links_get_the_verdict_their_signature_earns() {
     swapped["author"] = json!("did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK");
     assert_eq!(add_expression(&uuid, swapped).await, bad);
 
+    // A good unanchored link handed in already signed is checked as a peer's, whoever signed
+    // it: no log is known, so whether a log revokes its key cannot be checked. Only the write
+    // that signs a link (`addLink` above) counts it without a log.
+    let link = Link {
+        source: "s".into(),
+        predicate: Some("p".into()),
+        target: "t-handed-in".into(),
+    };
+    let handed_in = create_signed_expression_anchored(link, &AgentContext::main_agent(), None)
+        .expect("sign without an anchor");
+    let handed_in = serde_json::to_value(handed_in).expect("serialize");
+    assert_eq!(
+        add_expression(&uuid, handed_in).await,
+        json!({ "kind": "cantCheck" })
+    );
+
     // A good signature over an anchor: no log is known, so it cannot be checked.
     let link = Link {
         source: "s".into(),
