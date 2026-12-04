@@ -41,9 +41,11 @@
 //!   NACK in that interval may predate the shortfall;
 //! - upgrades wait for one hold per receiver, one step per hold. It starts when
 //!   an estimate covers [`UPGRADE_HEADROOM`] times the traffic with the cheapest
-//!   step up (fixed traffic included), only once an estimate arrived that can
-//!   probe, and lasts [`UPGRADE_HOLD`]. A dip does not end it: a loaded host's
-//!   estimate is a sawtooth that clears the line for under a second at a time.
+//!   step up (fixed traffic included; the target layer at the higher of its
+//!   rate over [`RATE_WINDOW`] and over [`STEP_UP_WINDOW`]), only once an
+//!   estimate arrived that can probe, and lasts [`UPGRADE_HOLD`]. A dip does not
+//!   end it: a loaded host's estimate is a sawtooth that clears the line for
+//!   under a second at a time.
 //!   At its end only the cheapest step is granted, and only if the latest
 //!   estimate covers the traffic with it, without headroom; str0m reports an
 //!   estimate only when it changes, so the latest report is the current one.
@@ -103,6 +105,14 @@ const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(500);
 /// 1 s 1.73 at p99 but 2.75 at most (2.60 at the p99 of the worst stream, 1.7
 /// times); over 3 s 1.65 at p99 and 1.73 at most.
 const RATE_WINDOW: Duration = Duration::from_secs(2);
+/// A step up costs its target layer at the higher of its rate over
+/// [`RATE_WINDOW`] and over this long (or since the layer started, if less).
+/// An encoder undershoots for a few seconds, and a step costed from such a
+/// moment can look to fit a link that cannot carry it. The e2e senders' medium
+/// layer (30 streams) read, over 2 s, 0.75 of its median at p10 and 0.47 at
+/// least (medians over the streams); over 8 s 0.91 and 0.83. A step down
+/// measures the traffic over [`RATE_WINDOW`] alone.
+const STEP_UP_WINDOW: Duration = Duration::from_secs(8);
 /// Bytes the wire adds to each RTP packet (header and extensions, SRTP tag),
 /// counted into a layer's cost once per packet.
 const PACKET_OVERHEAD_BYTES: u64 = 32;
@@ -145,9 +155,11 @@ const STEP_DOWN_IMMEDIATE: f64 = 0.50;
 const STEP_DOWN_CONFIRM: Duration = Duration::from_secs(4);
 /// How long after an estimate first covers an upgrade it is decided.
 ///
-/// Long enough for a probe that read more than the link carries to be taken
-/// back: overuse lowers the estimate within a second or two, and the hold's
-/// end checks the latest estimate against the traffic with the step. It is one
+/// Time for a probe that read more than the link carries to be taken back:
+/// the hold's end checks the latest estimate against the traffic with the
+/// step. Not every such reading is: a receiver that sends under its link's
+/// rate causes no overuse, so one can last the whole hold, and then only the
+/// shortfall after the step takes the layer back. The hold is one
 /// [`RATE_WINDOW`], and under [`STEP_DOWN_CONFIRM`], so a hold cannot span a
 /// shortfall that stepped down.
 const UPGRADE_HOLD: Duration = Duration::from_secs(2);
@@ -191,7 +203,7 @@ struct Meter {
     /// The first packet of this stretch of the layer.
     first: Instant,
     last: Instant,
-    /// (arrival, bytes on the wire) of the packets within [`RATE_WINDOW`].
+    /// (arrival, bytes on the wire) of the packets within [`STEP_UP_WINDOW`].
     window: VecDeque<(Instant, u64)>,
 }
 
@@ -216,7 +228,7 @@ impl Meter {
         while self
             .window
             .front()
-            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= RATE_WINDOW)
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= STEP_UP_WINDOW)
         {
             self.window.pop_front();
         }
@@ -233,13 +245,28 @@ impl Meter {
         if !self.flows(now) || now.saturating_duration_since(self.first) < RATE_WINDOW {
             return None;
         }
+        Some(self.rate_over(now, RATE_WINDOW))
+    }
+
+    /// What a step up onto the layer is costed at: [`Self::rate`], or the rate
+    /// over [`STEP_UP_WINDOW`] when that is higher.
+    fn step_up_rate(&self, now: Instant) -> Option<u64> {
+        let rate = self.rate(now)?;
+        let span = now
+            .saturating_duration_since(self.first)
+            .min(STEP_UP_WINDOW);
+        Some(rate.max(self.rate_over(now, span)))
+    }
+
+    /// Bits per second of the packets of the last `span`.
+    fn rate_over(&self, now: Instant, span: Duration) -> u64 {
         let bytes: u64 = self
             .window
             .iter()
-            .filter(|(at, _)| now.saturating_duration_since(*at) < RATE_WINDOW)
+            .filter(|(at, _)| now.saturating_duration_since(*at) < span)
             .map(|(_, bytes)| bytes)
             .sum();
-        Some(bytes * 8 * 1000 / RATE_WINDOW.as_millis() as u64)
+        (u128::from(bytes) * 8 * 1000 / span.as_millis()) as u64
     }
 }
 
@@ -652,7 +679,7 @@ impl LayerSelector {
             .map(|v| {
                 let top = pick(&v.flowing, state.ceiling).unwrap_or(v.current);
                 (0..=top)
-                    .filter_map(|rank| cost_of(v.flowing[rank]))
+                    .filter_map(|rank| v.flowing[rank]?.step_up_rate(now))
                     .max()
                     .unwrap_or(0)
             })
@@ -769,7 +796,7 @@ impl LayerSelector {
                 let higher = (v.current + 1..=state.ceiling.min(HIGHEST))
                     .find(|&r| v.flowing[r].is_some())?;
                 let meter = v.flowing[higher]?;
-                let cost = meter.rate(now)?;
+                let cost = meter.step_up_rate(now)?;
                 Some((cost.saturating_sub(v.cost), v, higher))
             })
             .min_by_key(|(delta, _, _)| *delta);
@@ -1823,6 +1850,60 @@ mod tests {
         // Still short at the end: nothing granted, the hold is over.
         assert_eq!(sim.caps(), [0, 0, 0]);
         assert!(sim.s.receivers[&RECEIVER].hold_since.is_none());
+    }
+
+    /// A sender's medium layer, 510 kbit/s on average, reads 300 over the two
+    /// seconds around a hold: an encoder that undershoots for a moment. Costed
+    /// from those two seconds the step looked to fit a capped link.
+    #[test]
+    fn a_momentary_low_rate_does_not_make_a_step_up_look_cheap() {
+        let steady = [120_000, 510_000, 1_500_000];
+        let mut sim = Sim::new(&[steady, steady]);
+        for id in [30, 31] {
+            let audio = (ParticipantId(id), Mid::from("2"));
+            sim.audio.push(audio.clone());
+            sim.advance(10);
+            sim.s.route(sim.now, &RECEIVER, &audio, None, None);
+        }
+        sim.advance(8_000);
+        for (_, rates) in &mut sim.tracks {
+            rates[1] = 300_000;
+        }
+        sim.advance(RATE_WINDOW.as_millis() as u64);
+        // Audio 211 and the two low layers 240: with the momentary step of 180
+        // the line is 1.25 * 631 = 789. With the layer's 8 s average of 457
+        // it is 1.25 * 789 = 986.
+        sim.estimate(800_000, true);
+        sim.advance(UPGRADE_HOLD.as_millis() as u64);
+        sim.s.run_due(sim.now);
+        assert_eq!(sim.caps(), [0, 0]);
+        // A link with room for the layer's average still climbs after one hold.
+        sim.estimate(2_000_000, true);
+        sim.advance(UPGRADE_HOLD.as_millis() as u64);
+        sim.s.run_due(sim.now);
+        assert_eq!(sim.caps(), [1, 0]);
+    }
+
+    /// The probing demand is the estimate that lets the last upgrade start, so a
+    /// momentary low rate of the top layer does not lower it either.
+    #[test]
+    fn a_momentary_low_rate_does_not_lower_the_probing_demand() {
+        let mut sim = Sim::new(&[RATES]);
+        sim.advance(8_000);
+        sim.estimate(100_000, true);
+        let steady = sim.s.take_demands()[&RECEIVER];
+        assert_eq!(steady, (UPGRADE_HEADROOM * RATES[2] as f64) as u64);
+        sim.tracks[0].1[2] = 700_000;
+        sim.advance(RATE_WINDOW.as_millis() as u64);
+        sim.estimate(100_000, true);
+        let dipped = sim
+            .s
+            .take_demands()
+            .get(&RECEIVER)
+            .copied()
+            .unwrap_or(steady);
+        // The average over 8 s with 2 s at 700: 1.3 Mbit/s.
+        assert_eq!(dipped, (UPGRADE_HEADROOM * 1_300_000.0) as u64);
     }
 
     #[test]

@@ -298,6 +298,11 @@ it, F its fixed traffic. Constants (measured with the e2e source below):
   is known once the layer has flowed a whole window; until then it costs 0,
   so a resumed high stream can stay high through an estimate drop for up to
   2 s. 1 s read the high layer up to 1.7 times nominal at p99.
+- `STEP_UP_WINDOW` 8 s: the target layer of a step up costs the higher of its
+  rate over `RATE_WINDOW` and over this window (since the layer started, if
+  less), so an encoder's momentary undershoot does not make a step look to fit
+  a capped link. The medium layer read, over 2 s, 0.75 of its median at p10;
+  over 8 s 0.91. C, and so every step down, is over `RATE_WINDOW` alone.
 - `LAYER_TIMEOUT` 2 s: a layer silent this long is gone, noticed on the
   track's next frame. Senders pause up to 1.6 s when an encoder starts.
 - `KEYFRAME_REQUEST_INTERVAL` 500 ms: at most one request per (track, layer),
@@ -350,14 +355,17 @@ the moment a live layer's rate is first measured) lowers the loop's timeout.
   the timers and never steps.
 - Upgrades: the receiver has one hold (`hold_since`), and one hold grants one
   step. It starts when the estimate fits the cheapest step,
-  E >= H * (C + F + step), and lasts `UPGRADE_HOLD`. A dip does not end it,
+  E >= H * (C + F + step), and lasts `UPGRADE_HOLD`. The step is the target
+  layer's `STEP_UP_WINDOW` cost less the current layer's. A dip does not end it,
   because a loaded host's estimate is a sawtooth: a probe reads far above the
   line and overuse drops it within a second or two. At its end only the
   cheapest step is granted, and only if the latest estimate covers
   E >= C + F + step (no headroom); str0m reports only changes, so the latest
   report is the current one. This check is for a capped link, whose estimate
   sits over the traffic and under the traffic with a step: one probe spike
-  must not buy that layer. Else nothing is granted, and a later estimate that
+  must not buy that layer. An overshoot that lasts the whole hold (a receiver
+  sending under its link's rate causes no overuse) still does, until the
+  step-down takes it back. Else nothing is granted, and a later estimate that
   fits starts a new hold. A further step needs a new hold. A collapse
   (`STEP_DOWN_IMMEDIATE`), a ceiling change, a track-set change, a completed
   switch, or no step left to take ends the hold. So does anything that blocks
@@ -380,8 +388,8 @@ the moment a live layer's rate is first measured) lowers the loop's timeout.
 - The receiver's probing target (`bwe().set_desired_bitrate`) is the estimate
   that satisfies the upgrade condition at the permitted maximum layers:
   `H * (highest + fixed)`, rounded up (fixed: audio and non-simulcast
-  video; highest: per track the most a layer up to its permitted top costs,
-  as a middle layer can measure above the top one).
+  video; highest: per track the most a layer up to its permitted top costs as
+  a step-up target, as a middle layer can measure above the top one).
 - A cap change is logged at `debug` (`rust_executor::sfu::simulcast`:
   receiver, track, old and new layer, estimate, fixed, spent, layer rates).
 
