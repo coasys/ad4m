@@ -333,7 +333,10 @@ impl HolochainService {
             );
         }
 
-        info!("Starting holochain conductor with config: {:#?}", config);
+        info!(
+            "Starting holochain conductor with config: {}",
+            redacted_config_for_log(&config)
+        );
         let passphrase_locked_array =
             sodoken::LockedArray::from(local_config.passphrase.as_bytes().to_vec());
         let passphrase = Arc::new(std::sync::Mutex::new(passphrase_locked_array));
@@ -1080,8 +1083,45 @@ fn normalize_relay_scheme(url: &str) -> String {
     }
 }
 
+/// The conductor config as logged: every space override's auth material (the signed hc-auth
+/// credential of the wallet agent) is replaced by `<set>`; the rest is shown as is.
+fn redacted_config_for_log(config: &ConductorConfig) -> String {
+    let mut shown = config.clone();
+    for o in shown.network.space_overrides.values_mut() {
+        if o.base64_auth_material.is_some() {
+            o.base64_auth_material = Some("<set>".to_string());
+        }
+    }
+    format!("{shown:#?}")
+}
+
 #[cfg(test)]
 mod tests {
+    /// A3: the hc-auth credential in a space override never reaches the log line.
+    #[test]
+    fn the_logged_conductor_config_has_no_auth_material() {
+        use holochain::conductor::config::{ConductorConfig, SpaceNetworkOverride};
+        let sentinel = "SENTINEL-AUTH-MATERIAL-a1b2c3";
+        let mut config = ConductorConfig::default();
+        config.network.space_overrides.insert(
+            "uhC0kSpace".to_string(),
+            SpaceNetworkOverride {
+                bootstrap_url: None,
+                base64_auth_material: Some(sentinel.to_string()),
+                relay_url: None,
+            },
+        );
+        let logged = super::redacted_config_for_log(&config);
+        assert!(!logged.contains(sentinel), "{logged}");
+        // The config used to start the conductor is unchanged.
+        assert_eq!(
+            config.network.space_overrides["uhC0kSpace"]
+                .base64_auth_material
+                .as_deref(),
+            Some(sentinel)
+        );
+    }
+
     #[test]
     fn test_normalize_relay_scheme() {
         // Legacy websocket schemes from pre-0.7 proxy_url configs map to

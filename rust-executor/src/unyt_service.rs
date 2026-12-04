@@ -1263,11 +1263,33 @@ pub async fn get_actionable_transactions(links: JsonValue) -> Result<JsonValue, 
 /// Send mHOT to an external address (host withdrawal).
 /// Creates a proposal with negative amount (offer to send) to the recipient.
 /// The recipient's AD4M will auto-commit, then we auto-accept.
+/// A positive plain decimal: digits, optionally one `.` and more digits, not zero. No sign,
+/// exponent, spaces or separators. At most 40 characters.
+pub fn is_positive_decimal_amount(amount: &str) -> bool {
+    if amount.is_empty() || amount.len() > 40 {
+        return false;
+    }
+    let (int, frac) = match amount.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (amount, None),
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(int) || frac.is_some_and(|f| !digits(f)) {
+        return false;
+    }
+    amount.bytes().any(|b| (b'1'..=b'9').contains(&b))
+}
+
 pub async fn send_hot(
     recipient_agent_key: &str,
     amount_hot: &str,
     note: Option<&str>,
 ) -> Result<String, AnyError> {
+    if !is_positive_decimal_amount(amount_hot) {
+        return Err(deno_core::anyhow::anyhow!(
+            "amount must be a positive decimal number"
+        ));
+    }
     // Negate the amount: negative = "I send to counterparty"
     let neg_amount = format!("-{}", amount_hot.trim_start_matches('-'));
     let proposal_hash = create_proposal(&neg_amount, recipient_agent_key, note).await?;

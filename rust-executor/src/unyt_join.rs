@@ -283,9 +283,95 @@ pub struct UnytJoinResult {
     pub reinstalling: bool,
 }
 
-/// Authenticates and stores a provision, then installs (or re-installs) the alliance DNA with
-/// it in the background. `runtime.unytStatus` reports the outcome.
-pub async fn join(response: &JsonValue) -> Result<UnytJoinResult, AnyError> {
+/// What a join does with the alliance cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallPlan {
+    /// No cell is installed: install one.
+    Install,
+    /// The installed cell has the provision's DNA hash: keep it (and its source chain).
+    Keep,
+    /// The caller asked to remove the installed cell and install the new DNA.
+    Replace,
+}
+
+/// A join that would remove the installed wallet cell, without `replace`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplaceNeeded {
+    pub installed: Option<String>,
+    pub new: String,
+}
+
+impl std::fmt::Display for ReplaceNeeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "an alliance cell for DNA {} is installed and this provision is for {}: joining \
+             removes it and its local source chain. Pass replace: true to do that",
+            self.installed.as_deref().unwrap_or("<unknown>"),
+            self.new
+        )
+    }
+}
+
+impl std::error::Error for ReplaceNeeded {}
+
+/// Decides what a join does. An installed cell whose hash is unknown counts as another DNA:
+/// it is never removed without `replace`.
+pub fn plan_install(
+    app_present: bool,
+    installed_hash: Option<&str>,
+    new_hash: &str,
+    replace: bool,
+) -> Result<InstallPlan, ReplaceNeeded> {
+    if !app_present {
+        return Ok(InstallPlan::Install);
+    }
+    if installed_hash == Some(new_hash) {
+        return Ok(InstallPlan::Keep);
+    }
+    if replace {
+        return Ok(InstallPlan::Replace);
+    }
+    Err(ReplaceNeeded {
+        installed: installed_hash.map(str::to_string),
+        new: new_hash.to_string(),
+    })
+}
+
+/// Runs `install`; when it fails, `restore` gets the provision that was stored before the
+/// join (`None`: there was none), so a failed join leaves the old wallet config in force.
+pub async fn install_or_roll_back<P, F, R>(
+    previous: Option<P>,
+    install: F,
+    restore: R,
+) -> Result<(), AnyError>
+where
+    F: std::future::Future<Output = Result<(), AnyError>>,
+    R: FnOnce(Option<P>) -> Result<(), AnyError>,
+{
+    match install.await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if let Err(r) = restore(previous) {
+                log::error!("Unyt join: could not restore the previous provision: {r}");
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Puts back the provision a join replaced; with none, clears the setting.
+fn restore_provision(previous: Option<String>) -> Result<(), AnyError> {
+    crate::db_backend::db_backend()
+        .set_setting(PROVISION_SETTING, previous.as_deref().unwrap_or(""))?;
+    Ok(())
+}
+
+/// Authenticates a provision and decides what to do with the installed cell
+/// ([`plan_install`]: a cell for another or an unknown DNA is only removed with `replace`).
+/// Then it stores the provision and installs in the background; if the install fails, the
+/// previous provision is put back. `runtime.unytStatus` reports the outcome.
+pub async fn join(response: &JsonValue, replace: bool) -> Result<UnytJoinResult, AnyError> {
     // Shape first: a malformed provision is refused before the conductor is needed.
     JoiningConfig::from_response(response)?;
     if response
@@ -306,34 +392,52 @@ pub async fn join(response: &JsonValue) -> Result<UnytJoinResult, AnyError> {
         |c| async move { crate::unyt_service::alliance_dna_hash(&c).await },
     )
     .await?;
+
+    // The installed hash from the conductor, not from the setting (that one is best-effort).
+    let app_present = crate::unyt_service::app_installed().await;
+    let installed_hash = if app_present {
+        crate::unyt_service::get_alliance_dna_hash_b64().await
+    } else {
+        None
+    };
+    let plan = plan_install(
+        app_present,
+        installed_hash.as_deref(),
+        &provision.dna_hash,
+        replace,
+    )?;
+
+    // The install reads the stored provision, so it is stored first and rolled back on failure.
+    let previous = crate::db_backend::db_backend()
+        .get_setting(PROVISION_SETTING)
+        .ok()
+        .flatten()
+        .filter(|p| !p.is_empty());
     store_provision(&provision)?;
     crate::unyt_service::clear_install_error();
 
-    let installed_hash = crate::db_backend::db_backend()
-        .get_setting("unyt_dna_hash")
-        .ok()
-        .flatten();
-    let app_present = crate::unyt_service::app_installed().await;
-    let reinstalling = app_present && installed_hash.as_deref() != Some(&provision.dna_hash);
-    tokio::spawn(async move {
-        let result = if reinstalling {
-            crate::unyt_service::reinstall().await
-        } else {
-            crate::unyt_service::ensure_installed().await
-        };
-        match result {
-            Ok(()) => log::info!("Unyt alliance DNA installed after join"),
-            Err(e) => {
-                log::error!("Unyt install after join failed: {e}");
-                crate::unyt_service::record_install_error(e.to_string());
+    if plan != InstallPlan::Keep {
+        tokio::spawn(async move {
+            let install = async {
+                match plan {
+                    InstallPlan::Replace => crate::unyt_service::reinstall().await,
+                    _ => crate::unyt_service::ensure_installed().await,
+                }
+            };
+            match install_or_roll_back(previous, install, restore_provision).await {
+                Ok(()) => log::info!("Unyt alliance DNA installed after join"),
+                Err(e) => {
+                    log::error!("Unyt install after join failed: {e}");
+                    crate::unyt_service::record_install_error(e.to_string());
+                }
             }
-        }
-    });
+        });
+    }
     Ok(UnytJoinResult {
         agent_key,
         network_seed: provision.config.network_seed,
         dna_hash: provision.dna_hash,
-        reinstalling,
+        reinstalling: plan == InstallPlan::Replace,
     })
 }
 
@@ -597,5 +701,56 @@ mod tests {
             hash,
             "uhC0kOBWuVS8XSQI7R2XR8ejKufABXyMGyTETbfEzrC6GPd_2hlSf"
         );
+    }
+
+    /// A2: an installed wallet cell is never removed without an explicit replace, and an
+    /// unknown installed hash counts as "different".
+    #[test]
+    fn the_install_plan_keeps_an_installed_cell_unless_told_to_replace_it() {
+        let a = "uhC0kA";
+        let b = "uhC0kB";
+        assert_eq!(
+            plan_install(false, None, a, false),
+            Ok(InstallPlan::Install)
+        );
+        assert_eq!(plan_install(true, Some(a), a, false), Ok(InstallPlan::Keep));
+        assert_eq!(plan_install(true, Some(a), a, true), Ok(InstallPlan::Keep));
+        assert!(plan_install(true, Some(b), a, false).is_err());
+        assert!(plan_install(true, None, a, false).is_err());
+        assert_eq!(
+            plan_install(true, Some(b), a, true),
+            Ok(InstallPlan::Replace)
+        );
+        assert_eq!(plan_install(true, None, a, true), Ok(InstallPlan::Replace));
+        let err = plan_install(true, Some(b), a, false).unwrap_err();
+        assert!(err.to_string().contains("replace"), "{err}");
+    }
+
+    /// A2: a failed install puts the previous provision back; a good one keeps the new one.
+    #[tokio::test]
+    async fn a_failed_install_restores_the_previous_provision() {
+        use std::sync::Mutex;
+        let restored: Mutex<Vec<Option<String>>> = Mutex::new(vec![]);
+        let previous = Some("old".to_string());
+        let r = install_or_roll_back(
+            previous.clone(),
+            async { Err(anyhow!("genesis failed")) },
+            |p| {
+                restored.lock().unwrap().push(p);
+                Ok(())
+            },
+        )
+        .await;
+        assert!(r.is_err());
+        assert_eq!(*restored.lock().unwrap(), vec![Some("old".to_string())]);
+
+        restored.lock().unwrap().clear();
+        let r = install_or_roll_back(previous, async { Ok(()) }, |p| {
+            restored.lock().unwrap().push(p);
+            Ok(())
+        })
+        .await;
+        assert!(r.is_ok());
+        assert!(restored.lock().unwrap().is_empty());
     }
 }

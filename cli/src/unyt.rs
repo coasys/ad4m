@@ -53,6 +53,10 @@ pub enum UnytFunctions {
     Join {
         #[arg(long)]
         provision_file: Option<PathBuf>,
+        /// Remove an installed wallet cell for another (or an unknown) DNA and install the
+        /// new one. Its local source chain is lost. Without this the executor refuses (409).
+        #[arg(long)]
+        replace: bool,
     },
     /// Network seed, DNA hash, peers and own ledger; and the host account.
     Status,
@@ -222,10 +226,11 @@ impl IndexClient {
         })
     }
 
-    pub async fn verify_email(&self, code: &str) -> Result<()> {
+    pub async fn verify_email(&self, s: &HostSession, code: &str) -> Result<()> {
         let res = self
             .http
             .post(self.url("/hosts/verify-email"))
+            .bearer_auth(&s.auth_token)
             .json(&json!({ "token": code.trim() }))
             .send()
             .await?;
@@ -377,7 +382,7 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
                 index.resend_verification(&s).await?;
                 println!("A new code was sent to {}.", s.email);
             } else if let Some(code) = code {
-                index.verify_email(&code).await?;
+                index.verify_email(&s, &code).await?;
                 println!("Email verified.");
             }
         }
@@ -407,12 +412,18 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             }
             println!("{text}");
         }
-        UnytFunctions::Join { provision_file } => {
+        UnytFunctions::Join {
+            provision_file,
+            replace,
+        } => {
             let c = need_client()?;
             let result = if let Some(file) = provision_file {
                 let provision: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
                 c.ws()
-                    .call_value("runtime.unytJoin", json!({ "provision": provision }))
+                    .call_value(
+                        "runtime.unytJoin",
+                        json!({ "provision": provision, "replace": replace }),
+                    )
                     .await?
             } else {
                 let s = load_session(&path)?;
@@ -426,7 +437,10 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
                     },
                     |provision| async move {
                         c.ws()
-                            .call_value("runtime.unytJoin", json!({ "provision": provision }))
+                            .call_value(
+                                "runtime.unytJoin",
+                                json!({ "provision": provision, "replace": replace }),
+                            )
                             .await
                     },
                 )
@@ -532,16 +546,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verify_email_posts_the_code_as_token() {
+    async fn verify_email_posts_the_code_as_token_with_the_bearer_token() {
         let mut server = mockito::Server::new_async().await;
+        let s = session(&server);
         let m = server
             .mock("POST", "/hosts/verify-email")
+            .match_header("authorization", format!("Bearer {}", s.auth_token).as_str())
             .match_body(mockito::Matcher::Json(json!({ "token": "123456" })))
             .with_body(r#"{"message":"Email verified successfully"}"#)
             .create_async()
             .await;
         IndexClient::new(&server.url())
-            .verify_email(" 123456\n")
+            .verify_email(&s, " 123456\n")
             .await
             .unwrap();
         m.assert_async().await;

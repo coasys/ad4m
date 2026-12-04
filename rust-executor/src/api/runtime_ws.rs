@@ -797,17 +797,24 @@ async fn unyt_agent_key(_params: Value, _ctx: Arc<RequestContext>) -> Result<Val
 
 /// Takes the hosting index's provision (`request-membrane-proof` answer), authenticates it,
 /// stores config and proof as one value, and installs or re-installs the alliance DNA with it.
-async fn unyt_join(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+async fn unyt_join(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    require_admin_credential(&ctx)?;
     let body: UnytJoinParams = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-    let result = crate::unyt_join::join(&body.provision).await.map_err(|e| {
-        let msg = e.to_string();
-        if msg.contains("Holochain") {
-            WsRpcError::conflict(msg)
-        } else {
-            WsRpcError::bad_request(format!("provision refused: {msg}"))
-        }
-    })?;
+    let result = crate::unyt_join::join(&body.provision, body.replace.unwrap_or(false))
+        .await
+        .map_err(|e| {
+            let msg = e.to_string();
+            if e.downcast_ref::<crate::unyt_join::ReplaceNeeded>()
+                .is_some()
+            {
+                WsRpcError::conflict(msg)
+            } else if msg.contains("Holochain") {
+                WsRpcError::conflict(msg)
+            } else {
+                WsRpcError::bad_request(format!("provision refused: {msg}"))
+            }
+        })?;
     Ok(serde_json::to_value(result)?)
 }
 
@@ -899,12 +906,30 @@ async fn unyt_hot_agent_pubkey(
     Ok(Value::String(key))
 }
 
-async fn unyt_send_hot(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+/// The funds-moving and wallet-removing calls (A1): registered `.local_only()`, and here the
+/// tokenless loopback operator (an executor without an admin credential, where any local
+/// process or web page is the operator) is refused too. Only the admin credential may.
+fn require_admin_credential(ctx: &RequestContext) -> Result<(), WsRpcError> {
+    match ctx.session.operator_source() {
+        Some(crate::agent::session::OperatorSource::Credential) => Ok(()),
+        _ => Err(WsRpcError::forbidden(
+            "this call moves funds or replaces the wallet: it needs the admin credential",
+        )),
+    }
+}
+
+async fn unyt_send_hot(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    require_admin_credential(&ctx)?;
     let body: RuntimeUnytSendHotParams = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
     if body.recipient.is_empty() || body.amount.is_empty() {
         return Err(WsRpcError::bad_request(
             "'recipient' and 'amount' must not be empty",
+        ));
+    }
+    if !crate::unyt_service::is_positive_decimal_amount(&body.amount) {
+        return Err(WsRpcError::bad_request(
+            "'amount' must be a positive decimal number, like 12 or 0.5",
         ));
     }
     if holochain::prelude::AgentPubKey::try_from(body.recipient.as_str()).is_err() {
@@ -918,10 +943,8 @@ async fn unyt_send_hot(params: Value, _ctx: Arc<RequestContext>) -> Result<Value
     Ok(Value::String(hash))
 }
 
-async fn unyt_reinstall_dna(
-    _params: Value,
-    _ctx: Arc<RequestContext>,
-) -> Result<Value, WsRpcError> {
+async fn unyt_reinstall_dna(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    require_admin_credential(&ctx)?;
     crate::unyt_service::reinstall().await.map_err(unyt_err)?;
     Ok(Value::Bool(true))
 }
@@ -1101,8 +1124,11 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .guard(Guard::Cap(RUNTIME_HOSTING_READ_CAPABILITY.clone()));
     map.method::<NoParams, String>("runtime.unytAgentKey", unyt_agent_key)
         .guard(Guard::Operator);
+    // A1: moving funds and removing the wallet cell stay on this machine, and need the admin
+    // credential (the handlers refuse the tokenless operator).
     map.method::<UnytJoinParams, crate::unyt_join::UnytJoinResult>("runtime.unytJoin", unyt_join)
         .long()
+        .local_only()
         .guard(Guard::Operator);
     map.method::<NoParams, UnytStatus>("runtime.unytStatus", unyt_status)
         .read()
@@ -1110,6 +1136,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .guard(Guard::Operator);
     map.method::<RuntimeUnytSendHotParams, String>("runtime.unytSendHot", unyt_send_hot)
         .long()
+        .local_only()
         .guard(Guard::Operator);
     map.method::<NoParams, Value>("runtime.unytWalletBalance", unyt_wallet_balance)
         .read()
@@ -1128,6 +1155,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .guard(Guard::Operator);
     map.method::<NoParams, bool>("runtime.unytReinstallDna", unyt_reinstall_dna)
         .long()
+        .local_only()
         .guard(Guard::Operator);
 }
 
@@ -1139,6 +1167,11 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
 pub struct UnytJoinParams {
     #[ts(type = "Record<string, unknown>")]
     pub provision: Value,
+    /// Remove an installed alliance cell for another or an unknown DNA (its local source chain
+    /// is lost) and install the new one. Without it such a join is refused with 409.
+    #[serde(default)]
+    #[ts(optional)]
+    pub replace: Option<bool>,
 }
 
 /// `runtime.unytStatus` result.

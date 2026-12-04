@@ -179,6 +179,75 @@ async fn unyt_send_hot_refuses_a_bad_recipient() {
     );
 }
 
+// A1: the calls that move funds or remove the wallet cell are for the operator on this machine,
+// and only with the admin credential. A tokenless loopback operator (an executor started without
+// an admin credential: any local process or web page), the admin credential on a network
+// listener, and an operator from a key login all get 403 before the handler runs.
+#[tokio::test]
+async fn unyt_funds_and_wallet_cell_calls_need_the_admin_credential_on_this_machine() {
+    use crate::agent::capabilities::ListenerReach;
+    use crate::agent::session::{Principal, Session};
+    let mut map = HandlerMap::new();
+    register_ws_handlers(&mut map);
+    let recipient = holochain::prelude::AgentPubKey::from_raw_32(vec![7u8; 32]).to_string();
+    let tokenless = Session::open("", &None, ListenerReach::Loopback).unwrap();
+    assert!(
+        tokenless.is_operator(),
+        "the tokenless loopback caller is the operator"
+    );
+    let callers = [
+        ("tokenless loopback", tokenless),
+        (
+            "credential on network",
+            Session::for_test(Principal::Operator).on_network(),
+        ),
+        (
+            "key login",
+            Session::for_test(Principal::Operator).from_key_login(),
+        ),
+    ];
+    for (who, session) in callers {
+        for (method, params) in [
+            (
+                "runtime.unytSendHot",
+                json!({ "recipient": recipient, "amount": "1" }),
+            ),
+            ("runtime.unytReinstallDna", json!({})),
+            ("runtime.unytJoin", json!({ "provision": {} })),
+        ] {
+            let err = map
+                .dispatch(
+                    method,
+                    params,
+                    Arc::new(RequestContext::for_session(session.clone())),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, 403, "{who}: {method}: {}", err.message);
+        }
+    }
+}
+
+// A1: an amount that is not a positive decimal is refused before any zome call.
+#[tokio::test]
+async fn unyt_send_hot_refuses_an_amount_that_is_not_a_positive_decimal() {
+    let recipient = holochain::prelude::AgentPubKey::from_raw_32(vec![7u8; 32]).to_string();
+    for amount in [
+        "0", "0.000", "-1", "--5", "abc", "1e400", "1.", ".5", " 1", "1,5", "NaN", "",
+    ] {
+        assert_eq!(
+            error_code(
+                "runtime.unytSendHot",
+                json!({ "recipient": recipient, "amount": amount }),
+                true
+            )
+            .await,
+            400,
+            "amount {amount:?}"
+        );
+    }
+}
+
 // Free hosting is a billing decision for the whole executor: an app approved for "quit" may not
 // switch it (#1328). The refusal comes before the handler, so the shared DB stays untouched.
 #[tokio::test]

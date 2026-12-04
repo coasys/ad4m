@@ -3,4 +3,9 @@
 /**
  * `runtime.unytJoin` params: the hosting index's `request-membrane-proof` answer as it came.
  */
-export type UnytJoinParams = { provision: Record<string, unknown>, };
+export type UnytJoinParams = { provision: Record<string, unknown>, 
+/**
+ * Remove an installed alliance cell for another or an unknown DNA (its local source chain
+ * is lost) and install the new one. Without it such a join is refused with 409.
+ */
+replace?: boolean, };
