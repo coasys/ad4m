@@ -389,7 +389,9 @@ from a STUN server at startup.
    (it replaces their public STUN; the build's `run --help` must list
    `--sfu-ice-servers`). The relay's own setup is under `sfu_ice_servers` in
    `docs-src/pages/developer-guides/executor-config.mdx`. Staging configures
-   none today.
+   none today. Each credential's username holds the member's DID, so the
+   relay's operator sees which members use it: use a third-party TURN service
+   only if that is acceptable.
 
    Check the file:
 
