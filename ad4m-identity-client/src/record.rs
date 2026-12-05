@@ -54,7 +54,9 @@
 //! [`RecordError::StaleAttestation`] or [`RecordError::StaleHolderFact`] record is
 //! [`ClientError::Record`], like any record that does not hold, and a [`write`] does not go over
 //! it, also when its writer is distrusted (a distrusted writer's facts are not read, so only the
-//! envelope's marks count there). The marks rise to a record's version, receipt seq,
+//! envelope's marks count there). A write also refuses to seal a merged record that carries a
+//! holder fact older than the mark ([`Seen::check_facts`]), so a stored record that omitted
+//! the fact cannot put it back. The marks rise to a record's version, receipt seq,
 //! attestation `n` ([`Seen::of`]) and holder facts ([`Seen::of_facts`]) when it opens, and to a
 //! write's once its answer proves it.
 //!
@@ -133,6 +135,10 @@ pub enum Change {
     /// by the device when it took it), which stands. So a hand-over's write, built on whatever
     /// version is newest, never puts `"offered"` over a take that landed first.
     Offered { key_id: KeyId, index: u32 },
+    /// A hand-over's push of master `index` failed. `holdsMaster: false`, unless the entry
+    /// already says the device holds `index` or a later master, which stands. A removal's
+    /// [`Change::HoldsMaster`] of `false` is unconditional and is not this.
+    NotDelivered { key_id: KeyId, index: u32 },
     /// The executor's device says, about its own listed entry, that its vault keeps master
     /// `kept` (`None`: none). Its device key signs the fact in the write, on the version the
     /// write builds on ([`crate::ViaExecutor::sign_holder_fact`]), with an `n` above the entry's
@@ -248,6 +254,16 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
                         && entry.master_index.is_some_and(|held| held >= *index);
                     if !took_it {
                         entry.holds_master = HoldsMaster::Offered;
+                        entry.master_index = None;
+                    }
+                }
+            }
+            Change::NotDelivered { key_id, index } => {
+                if let Some(entry) = record.devices.get_mut(key_id) {
+                    let took_it = entry.holds_master == HoldsMaster::Yes
+                        && entry.master_index.is_some_and(|held| held >= *index);
+                    if !took_it {
+                        entry.holds_master = HoldsMaster::No;
                         entry.master_index = None;
                     }
                 }
@@ -747,12 +763,19 @@ async fn write_checked<R: ExecutorRpc>(
         };
         merge(&mut record, &chain, changes);
         sign_facts(executor, vault, &chain, &mut record, changes).await?;
+        // A fact this write signs sits above the mark. One the merged record still carries,
+        // including a fact the stored record omitted, is refused before the seal.
+        vault
+            .record_seen(chain.id())?
+            .check_facts(&record, &chain)
+            .map_err(refused)?;
         // A `holdsMaster` (or a master held or offered) for a device the record does not list
         // would be a silent no-op that its caller reports as done: refuse it instead.
         if let Some(missing) = changes.iter().find_map(|change| match change {
             Change::HoldsMaster { key_id, .. }
             | Change::Holds { key_id, .. }
             | Change::Offered { key_id, .. }
+            | Change::NotDelivered { key_id, .. }
                 if !record.devices.contains_key(key_id) =>
             {
                 Some(key_id.clone())

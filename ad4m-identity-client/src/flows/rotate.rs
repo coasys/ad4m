@@ -528,7 +528,8 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
         .await;
         // Offered, unless the device took it and wrote so before the marking write lands:
         // that write builds on the newest version, and `Change::Offered` keeps a take of
-        // `index` (or a later master) as it is. Any other failure: not held.
+        // `index` (or a later master) as it is. Any other failure: not held, unless that
+        // take is already recorded (`Change::NotDelivered`).
         marks.push(match &sent {
             // An unanswered push is on the retry list and may already be in the inbox. Of the
             // others, one that failed before the put stays on the list too (unless the vault
@@ -541,9 +542,9 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
                 key_id: key_id.clone(),
                 index,
             },
-            Err(_) => Change::HoldsMaster {
+            Err(_) => Change::NotDelivered {
                 key_id: key_id.clone(),
-                holds: HoldsMaster::No,
+                index,
             },
         });
         pushes.push((key_id, sent));
@@ -658,32 +659,37 @@ pub(crate) async fn rotate_excluding<R: ExecutorRpc>(
     let kept = keep(vault, &scid, &seed, index);
     // The record's rewrite is the new master's: it re-attests the recovery key, which a
     // device-signed write cannot install. The mark this write makes is fenced by the
-    // custody epoch the promote or store just produced.
-    let fence_epoch = vault.custody_epoch(&scid)?;
-    let secret = words::recovery_secret(&seed);
-    let reader = Reader::Recovery {
-        secret: &secret,
-        master: &published.signer,
-        clock,
+    // custody epoch the promote or store just produced. A failed epoch read is that
+    // record's outcome: the caller still gets the committed rotation, and no push.
+    let (pushes, record) = match vault.custody_epoch(&scid) {
+        Err(e) => (Vec::new(), Err(e.into())),
+        Ok(fence_epoch) => {
+            let secret = words::recovery_secret(&seed);
+            let reader = Reader::Recovery {
+                secret: &secret,
+                master: &published.signer,
+                clock,
+            };
+            hand_over(
+                executor,
+                vault,
+                did,
+                &published.signer,
+                &reader,
+                Some(ThisDevice {
+                    key_id: own,
+                    entry: None,
+                    kept: kept.as_ref().ok().copied(),
+                }),
+                Some(fence_epoch),
+                &recovery_key_of(&seed),
+                exclude,
+                clock,
+                random,
+            )
+            .await
+        }
     };
-    let (pushes, record) = hand_over(
-        executor,
-        vault,
-        did,
-        &published.signer,
-        &reader,
-        Some(ThisDevice {
-            key_id: own,
-            entry: None,
-            kept: kept.as_ref().ok().copied(),
-        }),
-        Some(fence_epoch),
-        &recovery_key_of(&seed),
-        exclude,
-        clock,
-        random,
-    )
-    .await;
     Ok(Rotated {
         head: published.head,
         index,

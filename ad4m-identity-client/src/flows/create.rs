@@ -178,11 +178,19 @@ pub async fn create_from_seed<R: ExecutorRpc>(
     random: &dyn Random,
 ) -> Result<Created, ClientError> {
     let mut created = publish_from_seed(seed, executor, vault).await?;
+    // The incept is public from here. A later failure is the record's outcome, not the
+    // creation's: `resume` has nothing left to publish.
     // The first version installs the recovery key: a master-signed write (only the master
     // attests a recovery key), which master #0 signs. Its `holdsMaster: true` mark is
     // fenced by the custody epoch the store produced: moved under the write — a removal
     // won — the entry is set to what the vault keeps now.
-    let epoch = vault.custody_epoch(&created.scid)?;
+    let epoch = match vault.custody_epoch(&created.scid) {
+        Ok(epoch) => epoch,
+        Err(e) => {
+            created.record = Some(Err(e.into()));
+            return Ok(created);
+        }
+    };
     let master = master_of(seed, 0)?;
     let secret = words::recovery_secret(seed);
     let reader = Reader::Recovery {
@@ -209,17 +217,23 @@ pub async fn create_from_seed<R: ExecutorRpc>(
         random,
     )
     .await;
-    if written.is_ok() && vault.custody_epoch(&created.scid)? != epoch {
-        written = crate::flows::master::hold_mark_as(
-            executor,
-            vault,
-            &created.did,
-            &created.scid,
-            &created.device_key_id,
-            &reader,
-            random,
-        )
-        .await;
+    if written.is_ok() {
+        match vault.custody_epoch(&created.scid) {
+            Ok(now) if now != epoch => {
+                written = crate::flows::master::hold_mark_as(
+                    executor,
+                    vault,
+                    &created.did,
+                    &created.scid,
+                    &created.device_key_id,
+                    &reader,
+                    random,
+                )
+                .await;
+            }
+            Ok(_) => {}
+            Err(e) => written = Err(e.into()),
+        }
     }
     created.record = Some(written);
     Ok(created)
