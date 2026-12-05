@@ -1,0 +1,13 @@
+{
+  "name": "@coasys/ad4m-executor",
+  "version": "0.13.1-staging.25",
+  "description": "The files Connect's \"Run ADAM in this browser\" fetches at runtime: the web executor Wasm, its Worker, the host shim and the mainnet seed. Serve dist/ at webExecutor.assetBaseUrl.",
+  "license": "CAL-1.0",
+  "repository": "https://github.com/coasys/ad4m",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "bash build.sh"
+  }
+}
