@@ -1,6 +1,9 @@
 //! The agent language the executor publishes profiles through is the seed's
 //! `agentLanguage` pin, `LanguageError::NotFound` before a seed boots, as
-//! `system_addresses.agent_language` answers on native.
+//! `system_addresses.agent_language` answers on native. Its settings carry
+//! the seed's `identityStore` as `storeUrl`/`storeKeys` — what
+//! `write_agent_language_settings` writes into `settings.json` on every
+//! native start — merged over whatever `languageSettings` names.
 #![cfg(target_arch = "wasm32")]
 
 use rust_executor::languages::error::LanguageError;
@@ -25,7 +28,20 @@ async fn the_agent_language_is_the_seed_pin() {
     );
 
     boot::boot(
-        &json!({ "seed": { "agentLanguage": AGENT_LANGUAGE } }).to_string(),
+        &json!({
+            "seed": {
+                "agentLanguage": AGENT_LANGUAGE,
+                "identityStore": {
+                    "url": "https://store.test",
+                    "keys": ["z6MkTestStoreKey"]
+                },
+                "languageSettings": {
+                    AGENT_LANGUAGE: { "storeUrl": "https://stale.test", "other": 1 },
+                    "QmOtherLanguage": { "x": 2 }
+                }
+            }
+        })
+        .to_string(),
     )
     .expect("boot");
 
@@ -34,4 +50,21 @@ async fn the_agent_language_is_the_seed_pin() {
         .await
         .expect("a seeded executor answers its agent language");
     assert_eq!(language.address(), AGENT_LANGUAGE);
+
+    // The seed's `identityStore` wins over `languageSettings[address]`, as
+    // `write_agent_language_settings` wins on native; other fields stay.
+    let settings = controller.get_settings_public(AGENT_LANGUAGE).await;
+    assert_eq!(settings["storeUrl"], "https://store.test");
+    assert_eq!(settings["storeKeys"], json!(["z6MkTestStoreKey"]));
+    assert_eq!(settings["other"], 1);
+
+    // An address that is not the agent language keeps its own settings.
+    assert_eq!(
+        controller.get_settings_public("QmOtherLanguage").await,
+        json!({ "x": 2 })
+    );
+    assert_eq!(
+        controller.get_settings_public("QmNoSettings").await,
+        serde_json::Value::Null
+    );
 }
