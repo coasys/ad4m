@@ -23,9 +23,9 @@ pub(crate) const MAX_LINES: usize = 2_000;
 /// The most text bytes a ring holds.
 pub(crate) const MAX_BYTES: usize = 512 * 1024;
 
-/// The last `seq` given to a line of any ring of this process. Every ring numbers its lines
-/// from it, so a restarted runtime's lines come after every line of the runtime before it,
-/// and a reader's `after` from that runtime shows as lines the new ring does not hold.
+/// The last `seq` given to a line or a ring of this process. A new ring takes one as its
+/// base and numbers its lines after it, so a restarted runtime's lines come after every line
+/// of the runtime before it, and a reader's `after` from that runtime is below the new base.
 static LAST_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The level of a line. Ordered from the most to the least severe.
@@ -83,7 +83,7 @@ pub struct LanguageLog {
 struct Ring {
     lines: VecDeque<LanguageLogLine>,
     bytes: usize,
-    /// The last `seq` given before this ring started: its lines come after it.
+    /// The `seq` this ring took when it started, given to no line: its lines come after it.
     base: u64,
     /// The `seq` of the newest line pushed; `base` before the first.
     newest: u64,
@@ -105,7 +105,9 @@ impl Default for LanguageLogRing {
 
 impl LanguageLogRing {
     pub(crate) fn with_limits(max_lines: usize, max_bytes: usize) -> Self {
-        let base = LAST_SEQ.load(Ordering::Relaxed);
+        // A `seq` of its own, given to no line: every `after` read from an earlier ring is
+        // below it, so that reader is told it may have missed lines.
+        let base = LAST_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
         Self(Arc::new(Mutex::new(Ring {
             lines: VecDeque::new(),
             bytes: 0,
@@ -295,7 +297,7 @@ mod tests {
 
     /// A restarted runtime's ring numbers its lines after the runtime before it: a reader
     /// whose `after` came from the earlier ring reads every line of the new one, and is told
-    /// it may have missed lines.
+    /// it may have missed lines, even when it had read every line of the earlier ring.
     #[test]
     fn an_after_from_an_earlier_runtime_reads_the_new_ring_whole() {
         let earlier = LanguageLogRing::default();
@@ -303,7 +305,6 @@ mod tests {
             earlier.push(Level::Info, &format!("earlier {i}"));
         }
         let after = earlier.read(None, None).next;
-        earlier.push(Level::Info, "earlier, unread");
 
         let restarted = LanguageLogRing::default();
         for i in 0..10 {

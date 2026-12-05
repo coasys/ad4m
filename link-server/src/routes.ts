@@ -1,4 +1,5 @@
-import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest, RequestPayload } from "fastify";
+import { Transform } from "node:stream";
 import { didToPublicKey, hashMessageForVerify, verifyHex, type AuthManager, type ChallengeStore } from "./auth.js";
 import type { LinkServerDB } from "./db.js";
 import type { SealedBox } from "./encryption.js";
@@ -17,7 +18,8 @@ export interface RouteContext {
   rateLimits: {
     authIp: SlidingWindowLimiter;
     roomJwt: SlidingWindowLimiter;
-    commitJwt: SlidingWindowLimiter;
+    /** Commit body bytes per JWT and window. */
+    commitBytes: SlidingWindowLimiter;
     missingJwt: SlidingWindowLimiter;
   };
 }
@@ -93,9 +95,13 @@ export function removeMember(ctx: Pick<RouteContext, "db" | "auth" | "ws">, room
   return removed;
 }
 
-function rateLimitHook(limiter: SlidingWindowLimiter, keyOf: (request: FastifyRequest) => string) {
+function rateLimitHook(
+  limiter: SlidingWindowLimiter,
+  keyOf: (request: FastifyRequest) => string,
+  costOf: (request: FastifyRequest) => number = () => 1
+) {
   return async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
-    const check = limiter.check(keyOf(request));
+    const check = limiter.check(keyOf(request), costOf(request));
     if (!check.allowed) {
       reply
         .header("Retry-After", String(check.retryAfterSec))
@@ -109,8 +115,29 @@ function ipRateLimit(limiter: SlidingWindowLimiter) {
   return rateLimitHook(limiter, (request) => request.ip);
 }
 
-function jwtRateLimit(limiter: SlidingWindowLimiter) {
-  return rateLimitHook(limiter, (request) => request.authClaims?.token ?? request.ip);
+function jwtRateLimit(limiter: SlidingWindowLimiter, costOf?: (request: FastifyRequest) => number) {
+  return rateLimitHook(limiter, (request) => request.authClaims?.token ?? request.ip, costOf);
+}
+
+/**
+ * Counts the bytes of a request's body as they arrive (`receivedBytes`), so
+ * a body is charged its size on the wire, with or without Content-Length.
+ */
+async function countBody(request: FastifyRequest, _reply: FastifyReply, payload: RequestPayload): Promise<RequestPayload> {
+  request.receivedBytes = 0;
+  const counted = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      request.receivedBytes! += chunk.length;
+      callback(null, chunk);
+    },
+  });
+  payload.on("error", (err) => counted.destroy(err));
+  return payload.pipe(counted);
+}
+
+/** The bytes of a request's body, as `countBody` counted them. */
+function bodyBytes(request: FastifyRequest): number {
+  return request.receivedBytes ?? 0;
 }
 
 /**
@@ -278,10 +305,11 @@ export function registerRoutes(app: FastifyInstance, ctx: RouteContext): void {
   app.post(
     "/rooms/:roomId/commit",
     {
+      preParsing: countBody,
       preHandler: [
         requireAuth(ctx),
         jwtRateLimit(ctx.rateLimits.roomJwt),
-        jwtRateLimit(ctx.rateLimits.commitJwt),
+        jwtRateLimit(ctx.rateLimits.commitBytes, bodyBytes),
       ],
     },
     async (request, reply) => {

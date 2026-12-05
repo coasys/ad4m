@@ -207,9 +207,11 @@ fn params(method: &str, fx: &Fixture) -> Value {
         | "perspective.get"
         | "perspective.shapes"
         | "perspective.interpretationOverlays"
+        | "perspective.languageLog"
         | "perspective.queryLinks"
         | "perspective.snapshot"
         | "perspective.flowStates"
+        | "perspective.status"
         | "perspective.subjectClassesOf" => json!({ "uuid": uuid }),
         "perspective.flowFired" => json!({ "uuid": uuid, "instances": ["test://leak"] }),
         "perspective.getSubjectData" => {
@@ -238,7 +240,6 @@ fn params(method: &str, fx: &Fixture) -> Value {
         "identity.resolve" => {
             json!({ "didUrl": "did:scid:coasys:1:QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG" })
         }
-        "identity.joinStatus" => json!({ "offerId": "leak-offer" }),
         "identity.offers" => json!({ "request": {
             "req": {
                 "did": "did:scid:coasys:1:QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG",

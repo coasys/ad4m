@@ -15,7 +15,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 /// `StopInfo::kind`: how the evaluation carrying the stop ended, for the error
 /// it reports. `0` while it may still run; written once, first writer wins.
@@ -355,8 +356,7 @@ pub(crate) fn one_line(text: &str) -> String {
 /// not: `RUST_LOG=query_timing=debug`, or `log_config: {"query_timing": "debug"}`. The text is
 /// formatted only when the log is on. Every SPARQL evaluation of the store goes through it.
 fn timed<T>(text: &str, run: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
-    let started =
-        log::log_enabled!(target: "query_timing", log::Level::Debug).then(std::time::Instant::now);
+    let started = log::log_enabled!(target: "query_timing", log::Level::Debug).then(Instant::now);
     let result = run();
     if let Some(started) = started {
         crate::call_diag::emit(
@@ -1019,16 +1019,7 @@ fn added_delta(tx: &Transaction<'_>, links: &[LinkExpression]) -> Result<WriteDe
     let mut reifiers = std::collections::HashSet::new();
     for link in links {
         let reifier = make_reifier_iri(link);
-        let stored = tx
-            .quads_for_pattern(
-                Some(reifier.as_ref().into()),
-                None,
-                None,
-                Some(GraphNameRef::DefaultGraph),
-            )
-            .next()
-            .is_some();
-        if stored || !reifiers.insert(reifier.clone()) {
+        if holds_reifier(tx, &reifier) || !reifiers.insert(reifier.clone()) {
             return Ok(WriteDelta::Other);
         }
         let (source, predicate, target) = make_direct_triple(link);
@@ -1040,6 +1031,18 @@ fn added_delta(tx: &Transaction<'_>, links: &[LinkExpression]) -> Result<WriteDe
         });
     }
     Ok(WriteDelta::Added(added))
+}
+
+/// Whether `tx` holds a link with `reifier`, its own writes included.
+fn holds_reifier(tx: &Transaction<'_>, reifier: &NamedNode) -> bool {
+    tx.quads_for_pattern(
+        Some(reifier.as_ref().into()),
+        None,
+        None,
+        Some(GraphNameRef::DefaultGraph),
+    )
+    .next()
+    .is_some()
 }
 
 /// Which proof annotations an insert may write on `reifier` (#1146), as `tx`
@@ -1588,6 +1591,10 @@ pub const SPARQL_STORE_MAX_OPEN_FILES: u32 = 266;
 /// (#1462) raises it.
 pub const SPARQL_STORE_FD_BUDGET: usize = 274;
 
+/// The write generation a [`SparqlStore::link_counts`] result was counted at, and the result
+/// `(held, shared)`.
+type CountedLinks = (u64, (u64, u64));
+
 /// Oxigraph-backed SPARQL store for AD4M link data.
 /// Uses RDF 1.2 reifiers: direct triples in default graph with metadata
 /// attached via `rdf:reifies` triple terms.
@@ -1626,7 +1633,7 @@ pub struct SparqlStore {
     write_log: Arc<Mutex<WriteLog>>,
     /// The last [`Self::link_counts`] and the write generation it was counted at. Its lock
     /// lets one count run at a time; the callers that wait for it take its result.
-    link_counts: Arc<tokio::sync::Mutex<Option<(u64, (u64, u64))>>>,
+    link_counts: Arc<tokio::sync::Mutex<Option<CountedLinks>>>,
     /// Test-only: every read query's text, in order, shared across clones, so a test can
     /// assert which store queries a pipeline ran (see [`SparqlStore::queries_run`]).
     #[cfg(test)]
@@ -2701,12 +2708,14 @@ impl SparqlStore {
     /// vocabulary fails the whole diff, as `add_link` and `remove_link` refuse it.
     /// `own`: as [`write_link_quads`] takes it — true only for proofs this executor
     /// created during the call that writes the diff (`add_link` vs `add_link_supplied`).
+    /// Returns the links it changed, `(added, removed)`: a removal the store held, an
+    /// addition it did not hold.
     pub fn apply_diff(
         &self,
         removals: &[LinkExpression],
         additions: &[LinkExpression],
         own: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<(usize, usize), Error> {
         for link in removals.iter().chain(additions) {
             refuse_link_metadata(link)?;
         }
@@ -2725,9 +2734,11 @@ impl SparqlStore {
         } else {
             WriteDelta::Other
         };
+        let mut removed = 0;
         for link in removals {
-            remove_link_quads(&mut tx, link)?;
+            removed += usize::from(remove_link_quads(&mut tx, link)?);
         }
+        let mut added = 0;
         for link in additions {
             let Some(status) = link.status.as_ref() else {
                 log::warn!(
@@ -2738,11 +2749,12 @@ impl SparqlStore {
                 );
                 continue;
             };
+            added += usize::from(!holds_reifier(&tx, &make_reifier_iri(link)));
             write_link_quads(&mut tx, link, status, own)?;
         }
         tx.commit()?;
         self.note_write(delta);
-        Ok(())
+        Ok((added, removed))
     }
 
     /// Return all links in the store using a SPARQL 1.2 reifier query.
@@ -3760,7 +3772,7 @@ impl SparqlStore {
         let query = query_string.to_string();
         // The phase is recorded here, on the awaiting side: the blocking pool's thread is not
         // in the call's task, so `call_diag::phase` would find no call there.
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let result = tokio::task::spawn_blocking(move || store.query(&stop, &query))
             .await
             .map_err(|e| anyhow!("spawn_blocking join error: {}", e))?;
@@ -4336,12 +4348,29 @@ mod tests {
         );
         let mut no_status = make_link(&signer, "ad4m://n", "ad4m://other", "ad4m://x");
         no_status.status = None;
-        svc.apply_diff(
-            &[kept.clone(), old],
-            &[kept_again, new, kept.clone(), no_status],
-            false,
-        )
-        .unwrap();
+        let (added, removed) = svc
+            .apply_diff(
+                &[kept.clone(), old],
+                &[
+                    kept_again,
+                    new.clone(),
+                    kept.clone(),
+                    no_status,
+                    new.clone(),
+                ],
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            (added, removed),
+            (3, 2),
+            "the second `new` and the status-less link change nothing"
+        );
+        assert_eq!(
+            svc.apply_diff(&[], &[new], false).unwrap(),
+            (0, 0),
+            "a link held already"
+        );
 
         let mut targets: Vec<(String, String)> = svc
             .get_links_by_source(&EvalStop::none(), "ad4m://n")

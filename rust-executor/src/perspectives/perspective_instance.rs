@@ -144,10 +144,17 @@ mod import_tests;
 mod telepresence_tests;
 
 /// The most one commit from the pending-diff queue, or of the shared links sent after a
-/// publish or by the fallback sync, carries, serialized: about 3 s of upload at 0.36 MB/s,
-/// so a failed commit loses little and the language's queue frees soon. A single link above
-/// it goes alone. An immediate commit (empty queue) is not split.
-pub(crate) static MAX_COMMIT_BYTES: usize = 1_000_000;
+/// publish or by the fallback sync, carries, serialized. A single link above it goes alone.
+/// `commit` sends a larger diff to the queue, which splits it.
+///
+/// The limit is the Holochain entry: p-diff-sync stores a diff of up to 500 links as one
+/// entry, and an entry holds at most 4,000,000 bytes. Its msgpack is 0.93 to 1.0 times this
+/// JSON, so 3 MB keeps a margin of 25%. The other limits are far: the server link language
+/// refuses more than 10 MiB of JSON; a 3 MB commit seals (brotli, AES-GCM) in about 0.25 s
+/// against the 60 s call deadline, takes about 27 MiB of isolate heap, and posts about 0.8 MB.
+/// A larger cap does not make a publish faster: 100k links over loopback took as long at 4
+/// and 8 MB as at 1 and 3 MB.
+pub(crate) static MAX_COMMIT_BYTES: usize = 3_000_000;
 static MAX_PENDING_DIFFS_COUNT: usize = 150;
 static MAX_PENDING_SECONDS: u64 = 3;
 static IMMEDIATE_COMMITS_COUNT: usize = 20;
@@ -1978,10 +1985,19 @@ impl PerspectiveInstance {
 
         // Write to SPARQL store (primary storage for links). Only what was
         // applied is decorated and published, with what the diff's
-        // tombstones did folded in.
+        // tombstones did folded in. The write is synchronous (SQLite and the
+        // SPARQL store, under `persist_lock`): on the blocking pool, so many
+        // neighbourhoods catching up at once hold no runtime worker. The
+        // signer hold goes with it and ends when the store has judged the links.
+        // `persist_remote_diff` counts the links the write changed.
         self.record_inbound_diff();
-        let (applied, effects) = self.persist_remote_diff(store_diff)?;
-        drop(signers);
+        let this = self.clone();
+        let (applied, effects) = tokio::task::spawn_blocking(move || {
+            let persisted = this.persist_remote_diff(store_diff);
+            drop(signers);
+            persisted
+        })
+        .await??;
         let mut decorated_diff = DecoratedPerspectiveDiff {
             additions: applied
                 .additions
@@ -4347,12 +4363,14 @@ impl PerspectiveInstance {
                 .chain(additions.iter())
                 .map(|link| &link.data),
         );
+        // Only the links the write changed count: a link added again, or removed when the
+        // store did not hold it, does not.
         match self.sparql_store.apply_diff(&removals, &additions, own) {
-            Ok(()) => {
+            Ok((added, removed)) => {
                 if touches {
                     self.clear_shape_cache();
                 }
-                crate::metrics::record_link_writes(&self.metrics, additions.len(), removals.len());
+                crate::metrics::record_link_writes(&self.metrics, added, removed);
                 return Ok(effects);
             }
             Err(e) => log::warn!(
@@ -4366,20 +4384,18 @@ impl PerspectiveInstance {
         let mut removed = 0;
         for removal in &removals {
             match self.sparql_store.remove_link(removal) {
-                Ok(_) => removed += 1,
+                Ok(held) => removed += usize::from(held),
                 Err(e) => log::warn!("Failed to remove link from SPARQL store: {:?}", e),
             }
         }
         // Additions after
         let mut added = 0;
         for addition in &additions {
-            let write = if own {
-                self.sparql_store.add_link(addition)
-            } else {
-                self.sparql_store.add_link_supplied(addition)
-            };
-            match write {
-                Ok(_) => added += 1,
+            match self
+                .sparql_store
+                .apply_diff(&[], std::slice::from_ref(addition), own)
+            {
+                Ok((new, _)) => added += new,
                 Err(e) => log::warn!("Failed to add link to SPARQL store: {:?}", e),
             }
         }
@@ -10179,7 +10195,7 @@ mod tests {
         let device = DeviceKey {
             id: chain.state().next_device_id(),
             sign: bot.key(),
-            enc: ad4m_identity_core::encode_x25519_multikey(&[seed + 1; 32]),
+            enc: crate::identity::device::enc_key_of(&bot.key()).unwrap(),
             life: KeyLife::Bot(BotScope {
                 can: vec!["read".into()],
                 expires: start + 2,

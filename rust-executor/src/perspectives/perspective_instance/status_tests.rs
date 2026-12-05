@@ -106,13 +106,47 @@ async fn the_storage_size_is_reused_for_its_max_age() {
     let (perspective, _, _) = setup_perspective_no_llm(&[]).await;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a"), b"1234").unwrap();
+    let stop = EvalStop::none();
     let size = |address: &'static str| {
-        perspective.language_storage_bytes(address, dir.path().to_path_buf())
+        perspective.language_storage_bytes(&stop, address, dir.path().to_path_buf())
     };
-    assert_eq!(size("language").await, 4);
+    assert_eq!(size("language").await, Some(4));
     std::fs::write(dir.path().join("b"), b"56").unwrap();
-    assert_eq!(size("language").await, 4, "measured once per max age");
-    assert_eq!(size("another language").await, 6);
+    assert_eq!(size("language").await, Some(4), "measured once per max age");
+    assert_eq!(size("another language").await, Some(6));
+}
+
+/// A read whose stop fires while another walk holds the size stops waiting and has no size;
+/// the next read measures once the walk is done.
+#[tokio::test]
+async fn a_stopped_read_does_not_wait_for_the_storage_walk() {
+    let (perspective, _, _) = setup_perspective_no_llm(&[]).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a"), b"1234").unwrap();
+    let walking = perspective.language_storage.clone().lock_owned().await;
+
+    let stop = EvalStop::none();
+    let reading = perspective.clone();
+    let (read_stop, path) = (stop.clone(), dir.path().to_path_buf());
+    let read = tokio::spawn(async move {
+        reading
+            .language_storage_bytes(&read_stop, "language", path)
+            .await
+    });
+    stop.cancel();
+    let size = tokio::time::timeout(Duration::from_secs(10), read)
+        .await
+        .expect("the stopped read waited for the walk")
+        .unwrap();
+    assert_eq!(size, None);
+
+    drop(walking);
+    assert_eq!(
+        perspective
+            .language_storage_bytes(&EvalStop::none(), "language", dir.path().to_path_buf())
+            .await,
+        Some(4)
+    );
 }
 
 /// An inbound diff sets the inbound record, the counters, the store counts and the activity
@@ -216,5 +250,48 @@ async fn a_local_write_counts_in_the_store_not_in_inbound() {
         serde_json::to_value(&after).unwrap()["inbound"],
         serde_json::json!({}),
         "no inbound diff: nothing in inbound"
+    );
+}
+
+/// A local write counts only the links it changed: the same signed link added twice counts
+/// once, and a removal of a link the store does not hold counts nothing.
+#[tokio::test]
+async fn a_local_write_counts_only_the_links_it_changed() {
+    let (perspective, _, _) = setup_perspective_no_llm(&[]).await;
+    let before = perspective.status(&EvalStop::none()).await.unwrap().store;
+    let link = LinkExpression::from(
+        TestSigner::generate().sign(
+            Link {
+                source: "ad4m://self".to_string(),
+                predicate: Some("test://likes".to_string()),
+                target: "test://twice".to_string(),
+            }
+            .normalize(),
+        ),
+    );
+    for _ in 0..2 {
+        perspective
+            .clone()
+            .add_link_expression(link.clone(), LinkStatus::Local, None)
+            .await
+            .unwrap();
+    }
+    let added = perspective.status(&EvalStop::none()).await.unwrap().store;
+    assert_eq!(added.links_added, before.links_added + 1, "added once");
+
+    let mut held = link;
+    held.status = Some(LinkStatus::Local);
+    let removal = PerspectiveDiff::from_removals(vec![held]);
+    for _ in 0..2 {
+        perspective
+            .persist_link_diff(&removal, false)
+            .await
+            .unwrap();
+    }
+    let removed = perspective.status(&EvalStop::none()).await.unwrap().store;
+    assert_eq!(
+        (removed.links_added, removed.links_removed),
+        (added.links_added, added.links_removed + 1),
+        "removed once"
     );
 }

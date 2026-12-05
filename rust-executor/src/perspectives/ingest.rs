@@ -139,3 +139,61 @@ impl PerspectiveInstance {
         Ok((applied, effects))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::agent::signatures::TestSigner;
+    use crate::perspectives::interpretation_test_support::setup_perspective_no_llm;
+    use crate::types::{Link, LinkExpression, PerspectiveDiff};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// The store write of a synced diff (`persist_remote_diff`) runs on the blocking pool, not
+    /// on a runtime worker: while it waits for `persist_lock`, the runtime's one worker still
+    /// runs another task. A write on the worker would hold it, and the probe would never run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn the_store_write_of_a_synced_diff_holds_no_runtime_worker() {
+        let (perspective, _, _) = setup_perspective_no_llm(&[]).await;
+        let link: LinkExpression = TestSigner::generate()
+            .sign(Link {
+                source: "worker://s".into(),
+                predicate: Some("worker://p".into()),
+                target: "worker://t".into(),
+            })
+            .into();
+        let (at_write, write_is_next) = mpsc::channel();
+        *perspective.ingest_gap_hook.lock().unwrap() = Some(Box::new(move || {
+            let _ = at_write.send(());
+        }));
+
+        let persisting = perspective.persist_lock.lock().unwrap();
+        let ingest = tokio::spawn({
+            let perspective = perspective.clone();
+            async move {
+                perspective
+                    .diff_from_link_language(PerspectiveDiff::from_additions(vec![link]))
+                    .await
+            }
+        });
+        write_is_next
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the ingest reaches its store write");
+        let (ran, probe_ran) = mpsc::channel();
+        tokio::spawn(async move {
+            let _ = ran.send(());
+        });
+        let probe = probe_ran.recv_timeout(Duration::from_secs(10));
+        drop(persisting);
+        probe.expect("a task runs while the store write waits for its lock");
+        ingest.await.unwrap().unwrap();
+        assert_eq!(
+            perspective
+                .sparql_store
+                .get_all_links(&crate::perspectives::sparql_store::EvalStop::none())
+                .unwrap()
+                .len(),
+            1,
+            "the write applies once the lock is free"
+        );
+    }
+}

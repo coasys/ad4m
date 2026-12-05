@@ -11,7 +11,7 @@ import { NeighbourhoodProxy } from "../neighbourhood/NeighbourhoodProxy";
 import { LinkQuery } from "./LinkQuery";
 import { Perspective } from "./Perspective";
 import { PerspectiveHandle } from "./PerspectiveHandle";
-import { forgetPerspective, heldPerspective, keepPerspective, keepUpdatedPerspective, perspectiveList, PerspectiveProxies } from "./perspectiveList";
+import { forgetPerspective, heldPerspective, keepNewPerspective, keepUpdatedPerspective, perspectiveList, PerspectiveProxies } from "./perspectiveList";
 import type { Live } from "../mirror/Mirror";
 import { LinkStatus, PerspectiveProxy } from './PerspectiveProxy';
 import { AIClient } from "../ai/AIClient";
@@ -147,7 +147,8 @@ export class PerspectiveClient {
      * The newest log lines of the perspective's link language, oldest first. `after` is the
      * last `seq` the caller has (pass the previous result's `next` to follow); `minLevel`
      * keeps that level and the more severe ones. `dropped` is true when lines after `after`
-     * left the ring (at most 2,000 lines or 512 KB). Same access as `status`.
+     * left the ring (at most 2,000 lines or 512 KB) or the runtime restarted. Same access as
+     * `status`.
      */
     async languageLog(uuid: string, options: { after?: number, minLevel?: LanguageLogLevel } = {}): Promise<LanguageLog> {
         return this.#apiClient.call('perspective.languageLog', { uuid, ...options })
@@ -322,7 +323,7 @@ export class PerspectiveClient {
 
     async add(name: string): Promise<PerspectiveProxy> {
         const handle = PerspectiveHandle.fromWire(await this.#apiClient.call('perspective.create', { name }))
-        keepPerspective(this.#apiClient, handle)
+        keepNewPerspective(this.#apiClient, handle)
         return this.#proxy(handle)
     }
 

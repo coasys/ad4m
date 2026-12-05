@@ -78,8 +78,25 @@ if (typeof globalThis.LANGUAGE_CONTROLLER === "object" && globalThis.LANGUAGE_CO
     globalThis.LANGUAGE_CONTROLLER.readStorageFile = function(path) {
         return Deno.readTextFileSync(path);
     };
+    // A temporary file beside the target, then a rename: a reader, or the
+    // file after a crash, has the old content or the new, never a part. The
+    // temporary name is new for every write, so executors that share a
+    // directory never write into each other's temporary file. It is short
+    // and does not contain the target's name, so a target name near the
+    // file system's limit (255 bytes on ext4) still gets a temporary file;
+    // it is in the target's directory, so the rename stays on one file system.
+    // Only Windows separates directories with `\`; elsewhere it is a filename character.
+    var windows = Deno.build.os === "windows";
     globalThis.LANGUAGE_CONTROLLER.writeStorageFile = function(path, content) {
-        Deno.writeTextFileSync(path, content);
+        var dirEnd = Math.max(path.lastIndexOf("/"), windows ? path.lastIndexOf("\\") : -1) + 1;
+        var temp = path.slice(0, dirEnd) + ".tmp-" + crypto.randomUUID();
+        try {
+            Deno.writeTextFileSync(temp, content);
+            Deno.renameSync(temp, path);
+        } catch (e) {
+            try { Deno.removeSync(temp); } catch (_) { /* never written */ }
+            throw e;
+        }
     };
 }
 
@@ -449,6 +466,9 @@ async function initLanguage(contextJson) {
         "identityPowParams", "identityAttachNote", "identityPutAgent",
         "identityOpenOffer", "identityListOffers", "identityCancelOffer",
         "identityClaimOffer", "identityOfferState",
+        "identityInboxPut", "identityInboxList", "identityInboxAck",
+        "identityGetRecord", "identityPutRecord",
+        "identityPostRequest", "identityListRequests", "identityDeleteRequest",
         "tokenAssets", "tokenBalance", "tokenSend", "tokenReceived",
     ];
     for (const key of flatExportNames) {

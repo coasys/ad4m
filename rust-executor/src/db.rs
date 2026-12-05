@@ -34,10 +34,10 @@ mod tasks;
 pub use commit_batches::{commit_batches, split_off_commit_batch};
 pub use endpoints::InvalidEndpoint;
 pub use grants::{GrantKeyRow, GrantRow};
-#[cfg(test)]
-pub(crate) use identity::operator_record_in;
 pub(crate) use identity::set_operator_record_if_empty_in;
-pub use identity::{JoinRow, OperatorRecordRow, OperatorSetBy};
+#[cfg(test)]
+pub(crate) use identity::{operator_record_in, FAIL_NEXT_JOIN_CANCEL};
+pub use identity::{JoinAccept, JoinAdded, JoinCancel, JoinRow, OperatorRecordRow, OperatorSetBy};
 
 #[derive(Serialize, Deserialize)]
 struct LinkSchema {

@@ -11,9 +11,10 @@ export type LanguageStatus = { address: string,
  */
 loaded: boolean, heap?: LanguageHeap, 
 /**
- * The size of the language's storage directory on disk.
+ * The size of the language's storage directory on disk. Absent when the read stopped
+ * before the size was measured.
  */
-storageBytes: number, 
+storageBytes?: number, 
 /**
  * Calls into the language since its runtime started. The status's own read of the
  * language (`report`) is not one of them.

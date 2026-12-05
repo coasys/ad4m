@@ -139,9 +139,11 @@ pub struct LanguageStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub heap: Option<LanguageHeap>,
-    /// The size of the language's storage directory on disk.
-    #[ts(type = "number")]
-    pub storage_bytes: u64,
+    /// The size of the language's storage directory on disk. Absent when the read stopped
+    /// before the size was measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub storage_bytes: Option<u64>,
     /// Calls into the language since its runtime started. The status's own read of the
     /// language (`report`) is not one of them.
     #[ts(type = "number")]
@@ -237,7 +239,7 @@ impl PerspectiveInstance {
         };
         let language = match &handle.neighbourhood {
             Some(neighbourhood) => Some(
-                self.language_status(&neighbourhood.data.link_language)
+                self.language_status(stop, &neighbourhood.data.link_language)
                     .await,
             ),
             None => None,
@@ -274,10 +276,14 @@ impl PerspectiveInstance {
     }
 
     /// The link language at `address`: its runtime figures when it is loaded, and the size
-    /// of its storage directory.
-    async fn language_status(&self, address: &str) -> LanguageStatus {
+    /// of its storage directory, unless `stop` fires first.
+    async fn language_status(&self, stop: &EvalStop, address: &str) -> LanguageStatus {
         let storage_bytes = self
-            .language_storage_bytes(address, crate::utils::language_storage_directory(address))
+            .language_storage_bytes(
+                stop,
+                address,
+                crate::utils::language_storage_directory(address),
+            )
             .await;
         let runtime = LanguageController::global_instance()
             .loaded_runtime(address)
@@ -319,25 +325,35 @@ impl PerspectiveInstance {
 
     /// The size of `dir`, the storage directory of the language at `address`: measured at
     /// most once per [`STORAGE_SIZE_MAX_AGE`], one walk at a time; 0 when the walk fails.
-    pub(super) async fn language_storage_bytes(&self, address: &str, dir: PathBuf) -> u64 {
-        let mut last = self.language_storage.clone().lock_owned().await;
-        if let Some(size) = last.as_ref().filter(|size| {
-            size.address == address && size.measured.elapsed() < STORAGE_SIZE_MAX_AGE
-        }) {
-            return size.bytes;
-        }
-        let address = address.to_string();
-        tokio::task::spawn_blocking(move || {
-            let bytes = crate::metrics::dir_bytes(&dir).unwrap_or(0);
-            *last = Some(StorageSize {
-                address,
-                measured: std::time::Instant::now(),
-                bytes,
-            });
-            bytes
-        })
-        .await
-        .unwrap_or(0)
+    /// `None` when `stop` fires first: a walk already started finishes and keeps its size
+    /// for the next read.
+    pub(super) async fn language_storage_bytes(
+        &self,
+        stop: &EvalStop,
+        address: &str,
+        dir: PathBuf,
+    ) -> Option<u64> {
+        let measure = async {
+            let mut last = self.language_storage.clone().lock_owned().await;
+            if let Some(size) = last.as_ref().filter(|size| {
+                size.address == address && size.measured.elapsed() < STORAGE_SIZE_MAX_AGE
+            }) {
+                return size.bytes;
+            }
+            let address = address.to_string();
+            tokio::task::spawn_blocking(move || {
+                let bytes = crate::metrics::dir_bytes(&dir).unwrap_or(0);
+                *last = Some(StorageSize {
+                    address,
+                    measured: std::time::Instant::now(),
+                    bytes,
+                });
+                bytes
+            })
+            .await
+            .unwrap_or(0)
+        };
+        stop.race("storage size", measure).await.ok()
     }
 
     /// The log lines of this perspective's link language after `after`, at `min_level` or

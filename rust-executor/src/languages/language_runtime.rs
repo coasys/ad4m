@@ -60,6 +60,11 @@ pub(crate) struct Running {
 
 pub(crate) type RunningRequest = Arc<Mutex<Running>>;
 
+/// Why the runtime stopped for good (its isolate reached the heap limit). The runtime sets it
+/// before it drops the isolate; the handle reads it without a lock and fails every call sent
+/// later with it.
+pub(crate) type StopReason = Arc<std::sync::OnceLock<String>>;
+
 /// How many concurrent calls one language runs beside its ordered stream. Beyond it a
 /// concurrent call waits (in send order behind lifecycle requests, first-come behind
 /// other concurrent calls) without holding up ordered calls, and its caller's start
@@ -595,15 +600,22 @@ impl LanguageRuntime {
     /// Clears `done` from `running` and answers its caller — under the one lock, so a
     /// caller whose wait passes its deadline just then finds the result already sent
     /// rather than a stale "not started". Returns whether it was the teardown.
-    fn finish(&self, done: Finished, running: &RunningRequest) -> bool {
+    ///
+    /// A call the heap limit stopped gets the out-of-memory error, not V8's "execution
+    /// terminated".
+    fn finish(&self, mut done: Finished, running: &RunningRequest, stopped: &StopReason) -> bool {
         let addr = &self.language_address;
-        match &done.result {
-            Err(e) if done.skipped => debug!("[lang:{}] {}", addr, e),
-            Err(e) => {
-                error!("[lang:{}] Operation failed: {}", addr, e);
-                push_on_thread(log::Level::Error, &format!("Operation failed: {e}"));
+        if self.js_core.is_out_of_memory() {
+            done.result = Err(self.stop_out_of_memory(stopped));
+        } else {
+            match &done.result {
+                Err(e) if done.skipped => debug!("[lang:{}] {}", addr, e),
+                Err(e) => {
+                    error!("[lang:{}] Operation failed: {}", addr, e);
+                    push_on_thread(log::Level::Error, &format!("Operation failed: {e}"));
+                }
+                Ok(_) => debug!("[lang:{}] Operation completed successfully", addr),
             }
-            Ok(_) => debug!("[lang:{}] Operation completed successfully", addr),
         }
         {
             let mut running = running.lock().unwrap();
@@ -615,6 +627,23 @@ impl LanguageRuntime {
             let _ = done.response_tx.send(done.result);
         }
         done.is_teardown
+    }
+
+    /// Marks the runtime stopped because its isolate reached the heap limit, and returns the
+    /// error every call gets from now on. Logs it the first time only.
+    fn stop_out_of_memory(&self, stopped: &StopReason) -> String {
+        stopped
+            .get_or_init(|| {
+                let reason = format!(
+                    "Language {} stopped: its isolate reached the heap limit of {} MiB",
+                    self.language_address,
+                    crate::js_core::LANGUAGE_HEAP_LIMIT / (1024 * 1024)
+                );
+                error!("[lang:{}] {}", self.language_address, reason);
+                push_on_thread(log::Level::Error, &reason);
+                reason
+            })
+            .clone()
     }
 
     /// Main event loop: process requests from the channel until Teardown, or
@@ -636,6 +665,7 @@ impl LanguageRuntime {
         mut rx: UnboundedReceiver<LanguageRuntimeRequest>,
         running: RunningRequest,
         queued: QueuedRequests,
+        stopped: StopReason,
     ) {
         let local_set = tokio::task::LocalSet::new();
         let js_core = self.js_core.clone();
@@ -707,6 +737,24 @@ impl LanguageRuntime {
                     tokio::select! {
                         biased;
 
+                        // The isolate reached its heap limit and stopped the script that
+                        // ran. It runs no script again, so the language fails: no call
+                        // starts on it, and returning drops the isolate and frees its heap.
+                        // Calls queued get the error here; calls in flight are dropped
+                        // with the isolate, and their callers get it from the handle
+                        // (`StopReason`), as does every later call.
+                        _ = js_core.out_of_memory() => {
+                            let reason = this.stop_out_of_memory(&stopped);
+                            rx.close();
+                            while let Ok(request) = rx.try_recv() {
+                                queue.push_back(request);
+                            }
+                            for request in queue.drain(..) {
+                                let _ = request.response_tx.send(Err(reason.clone()));
+                            }
+                            return;
+                        }
+
                         maybe_request = rx.recv(), if !closed => {
                             match maybe_request {
                                 // A heap read runs no JS: answered now, beside
@@ -726,14 +774,14 @@ impl LanguageRuntime {
                         done = async { ordered.as_mut().unwrap().await }, if ordered.is_some() => {
                             ordered = None;
                             ordered_is_lifecycle = false;
-                            if this.finish(done, &running) {
+                            if this.finish(done, &running, &stopped) {
                                 debug!("Teardown complete for language: {}", addr);
                                 return;
                             }
                         }
 
                         Some(done) = concurrent.next(), if !concurrent.is_empty() => {
-                            this.finish(done, &running);
+                            this.finish(done, &running, &stopped);
                         }
 
                         // Continuously poll V8 event loop for pending JS tasks/ops.
