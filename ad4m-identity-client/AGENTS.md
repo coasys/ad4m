@@ -214,8 +214,8 @@ master key for the person.
 - **The record before the acknowledgement** (`take_master`). The store deletes an acknowledged
   message, and a take of it is what writes `holdsMaster: true` for a received key. So the take
   writes it first and acknowledges only a record that says so: after a failed write the next
-  take writes it, and after a failed acknowledgement or a crash the next take only
-  acknowledges. While the recovery key waits for a new attestation the write is refused
+  take writes it, and after a failed acknowledgement or a crash the next take stores
+  the same key again, skips the record write and acknowledges. While the recovery key waits for a new attestation the write is refused
   (`record_pending`): the message stays until `complete_pending_mark` has marked the key, and
   `refresh_master` does both.
 - The match code (30 bits) is for the person to compare two screens, not an authentication:

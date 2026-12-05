@@ -114,11 +114,11 @@ pub struct Taken {
     /// a take that answers so, re-attests and lands the mark. There is no persistent repair
     /// queue: a caller must act on a pending take — a later refresh answers
     /// [`Refreshed::Current`] without repairing it, and the next [`take_master`] after the
-    /// repair only acknowledges the message.
+    /// repair stores the same key again, skips the record write and acknowledges the message.
     pub record_pending: bool,
     /// The acknowledgement of the message, sent only once the record says `true`: `None` when
     /// `record` is an error. On an error here the message may stay, and the next
-    /// [`take_master`] only acknowledges it.
+    /// [`take_master`] stores the same key again, skips the record write and acknowledges it.
     pub ack: Option<Result<(), ClientError>>,
     /// The inbox message the key came in.
     message_id: String,
@@ -500,7 +500,7 @@ pub async fn retry_pushes<R: ExecutorRpc>(
 /// for the next try; a write refused [`ClientError::RecoveryNeedsReattest`] — the record's
 /// recovery pair waiting on the new master — is also answered owed ([`Taken::record_pending`]),
 /// and [`complete_pending_mark`] completes it. A repeat of a take whose record write landed
-/// writes nothing and only acknowledges.
+/// stores the checked key again (the same key), skips the record write and acknowledges.
 pub async fn take_master<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
