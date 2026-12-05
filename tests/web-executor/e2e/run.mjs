@@ -27,6 +27,11 @@
 //      Connect hands out. Needs connect/'s deps (`pnpm install` at the root); else SKIP.
 //      E2E_SCREENSHOTS=<dir> saves screenshots of the option, the create and unlock views and
 //      the settings view there.
+//   6. Connect's default source: the executor package tarball (routed in place of the npm
+//      registry), digest-checked against the digests baked into this Connect build, the Worker
+//      and its Wasm from blob: URLs: it boots and creates an agent.
+//   7. a cross-origin assetBaseUrl (a second server, CORS): the same, from that origin.
+//   8. a cross-origin worker.js that does not match the baked digest: refused, no Worker.
 
 import { createRequire } from 'node:module';
 import { createServer } from 'node:http';
@@ -34,6 +39,8 @@ import { copyFile, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promis
 import { existsSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -99,6 +106,32 @@ async function build() {
         },
       }],
     });
+    // Connect as the publish job builds it: the executor files' digests baked in
+    // (AD4M_EXECUTOR_DIGESTS), and the package tarball those files make.
+    const digests = {};
+    for (const name of EXECUTOR_FILES) {
+      digests[name] = `sha512-${createHash('sha512').update(await readFile(path.join(out, name))).digest('base64')}`;
+    }
+    await esbuild.build({
+      ...common,
+      entryPoints: [path.join(here, 'connect-page.ts')],
+      outfile: path.join(out, 'connect-pinned.js'),
+      tsconfig: path.join(root, 'connect/tsconfig.json'),
+      define: { AD4M_EXECUTOR_DIGESTS: JSON.stringify(digests) },
+      plugins: [{
+        name: 'ad4m-executor-browser',
+        setup(b) {
+          b.onResolve({ filter: /^@coasys\/ad4m-executor\/browser$/ }, () => ({ path: path.join(root, 'web-executor/js/browser.ts') }));
+        },
+      }],
+    });
+    const pkg = path.join(out, 'pkg');
+    await mkdir(path.join(pkg, 'package/dist'), { recursive: true });
+    await writeFile(path.join(pkg, 'package/package.json'), '{"name": "@coasys/ad4m-executor"}\n');
+    for (const name of EXECUTOR_FILES) await copyFile(path.join(out, name), path.join(pkg, 'package/dist', name));
+    execFileSync('tar', ['--format=pax', '-czf', path.join(out, 'executor.tgz'), '-C', pkg, 'package']);
+    await writeFile(path.join(out, 'connect-pinned.html'),
+      '<!doctype html><meta charset="utf-8"><title>loading</title><body style="background:#0b0d24;min-height:100vh"><script type="module" src="./connect-pinned.js"></script></body>\n');
     await writeFile(path.join(out, 'connect.html'),
       '<!doctype html><meta charset="utf-8"><title>loading</title><body style="background:#0b0d24;min-height:100vh"><script type="module" src="./connect.js"></script></body>\n');
   }
@@ -106,15 +139,17 @@ async function build() {
     '<!doctype html><meta charset="utf-8"><title>loading</title><script type="module" src="./page.js"></script>\n');
 }
 
+const EXECUTOR_FILES = ['worker.js', 'web_executor_bg.wasm', 'brotli_wasm_bg.wasm', 'ad4m-host-shim.mjs', 'mainnet_seed.json'];
+
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.wasm': 'application/wasm' };
-function serve() {
+function serve(headers = {}) {
   const server = createServer(async (req, res) => {
     const file = path.join(out, path.normalize(decodeURIComponent(new URL(req.url, 'http://x').pathname)));
     if (!file.startsWith(out)) { res.writeHead(403).end(); return; }
     try {
       const target = (await stat(file)).isDirectory() ? path.join(file, 'index.html') : file;
       const body = await readFile(target);
-      res.writeHead(200, { 'content-type': TYPES[path.extname(target)] ?? 'application/octet-stream', 'cache-control': 'no-store' });
+      res.writeHead(200, { ...headers, 'content-type': TYPES[path.extname(target)] ?? 'application/octet-stream', 'cache-control': 'no-store' });
       res.end(body);
     } catch {
       res.writeHead(404).end();
@@ -125,7 +160,7 @@ function serve() {
 
 // --- browser helpers ----------------------------------------------------------------------
 
-let browser, server, origin;
+let browser, server, origin, crossServer, crossOrigin;
 const userDirs = [];
 const launchOptions = () => ({ executablePath: chromiumPath(), headless: process.env.E2E_HEADED !== '1' });
 
@@ -439,7 +474,74 @@ const cases = [
       await context.close();
     }
   }],
+  ['connect: the package source boots from digest-checked blob: URLs', () => connectBoot('package', async (page) => {
+    const tgz = await readFile(path.join(out, 'executor.tgz'));
+    await page.route(/^https:\/\/(registry\.npmjs\.org|pkg\.pr\.new)\//, (route) => {
+      route.fulfill({ status: 200, contentType: 'application/octet-stream', headers: { 'access-control-allow-origin': '*' }, body: tgz });
+    });
+  })],
+
+  ['connect: a cross-origin assetBaseUrl boots from digest-checked blob: URLs', () => connectBoot('cross')],
+
+  ['connect: a cross-origin worker.js that does not match the digest is refused', async () => {
+    if (!existsSync(path.join(out, 'connect-pinned.js'))) throw new Skip("connect/ deps missing: Connect's page was not built");
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      const errors = [];
+      page.on('console', (msg) => { if (msg.type() === 'error') errors.push(msg.text()); });
+      await page.route(`${crossOrigin}/worker.js`, async (route) => {
+        const real = await route.fetch();
+        route.fulfill({ response: real, body: `${await real.text()}\n// tampered\n` });
+      });
+      await page.goto(`${origin}/connect-pinned.html?source=cross&assets=${encodeURIComponent(`${crossOrigin}/`)}`);
+      await page.waitForFunction(() => document.title.endsWith('ready'));
+      await page.locator('[data-testid=run-in-browser]').click({ timeout: 20000 });
+      await waitFor('the refusal', () => errors.some((e) => /worker\.js.*digest/.test(e)), 30000);
+      if (page.workers().length !== 0) fail('a Worker started from a tampered worker.js');
+      return 'refused before any Worker started';
+    } finally {
+      await context.close();
+    }
+  }],
 ];
+
+/**
+ * Connect's "Run ADAM in this browser" with the files from `source` (`package` or `cross`),
+ * through the Connect build with baked digests: create an agent; the DID proves the Worker
+ * booted its Wasm from a blob: URL. Reports how many languages the Worker loaded through the
+ * per-language host shim.
+ */
+async function connectBoot(source, setup = async () => {}) {
+  if (!existsSync(path.join(out, 'connect-pinned.js'))) throw new Skip("connect/ deps missing: Connect's page was not built");
+  const context = await browser.newContext();
+  try {
+    const page = await context.newPage();
+    page.on('pageerror', (err) => logs.push(`[connect-${source}] pageerror ${err.message}`));
+    page.on('console', (msg) => { if (msg.type() === 'error') logs.push(`[connect-${source}] ${msg.text()}`); });
+    await setup(page);
+    const assets = source === 'cross' ? `&assets=${encodeURIComponent(`${crossOrigin}/`)}` : '';
+    await page.goto(`${origin}/connect-pinned.html?source=${source}${assets}&log=${process.env.E2E_CORE_LOG ?? 'error'}`);
+    await page.waitForFunction(() => document.title.endsWith('ready'));
+    const c = (fn) => page.evaluate(fn);
+    await page.locator('[data-testid=run-in-browser]').click({ timeout: 20000 });
+    await page.locator('browser-agent input[name=repeat]').waitFor({ timeout: 60000 });
+    await page.locator('browser-agent input[name=passphrase]').fill(PASS);
+    await page.locator('browser-agent input[name=repeat]').fill(PASS);
+    await page.locator('browser-agent button[type=submit]').click();
+    await waitFor('authenticated after create', () => c(() => globalThis.connectE2E.authState() === 'authenticated'), 60000);
+    await waitFor('client promise', () => c(() => globalThis.connectE2E.ready()));
+    const did = await c(() => globalThis.connectE2E.did());
+    if (!did?.startsWith('did:')) fail(`no DID after create: ${did}`);
+    const [worker] = page.workers();
+    if (!worker) fail('no Worker');
+    if (!worker.url().startsWith('blob:')) fail(`the Worker runs from ${worker.url()}, not a blob:`);
+    const hosts = await worker.evaluate(() => globalThis.__ad4mHosts?.size ?? 0);
+    return `did ${did.slice(0, 22)}… from a blob: Worker, ${hosts} language host(s) loaded`;
+  } finally {
+    await context.close();
+  }
+}
 
 // --- run ----------------------------------------------------------------------------------
 
@@ -448,6 +550,9 @@ try {
   await build();
   server = await serve();
   origin = `http://127.0.0.1:${server.address().port}`;
+  // Another origin serving the same files, with CORS for the page (cases 7 and 8).
+  crossServer = await serve({ 'access-control-allow-origin': '*' });
+  crossOrigin = `http://127.0.0.1:${crossServer.address().port}`;
   browser = await chromium.launch(launchOptions());
   console.log(`chromium ${browser.version()}, serving ${out} at ${origin}`);
   const only = process.env.E2E_ONLY;
@@ -473,6 +578,7 @@ try {
 } finally {
   await browser?.close();
   server?.close();
+  crossServer?.close();
   for (const dir of [...userDirs, out]) await rm(dir, { recursive: true, force: true });
 }
 console.log(`${passed} passed, ${failed} failed, ${skipped} skipped`);
