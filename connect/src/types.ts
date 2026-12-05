@@ -41,10 +41,17 @@ export type WebExecutorOptions = {
    * Must be on the page's origin: the Worker is a module Worker, which is always same-origin.
    */
   assetBaseUrl?: string | URL;
-  /** Web Lock / BroadcastChannel name: one executor per name and origin (default `ad4m-web-executor`). */
+  /**
+   * One name identifies the executor on this origin and derives all four resources:
+   * the Web Lock, the BroadcastChannel, the IndexedDB file store and the OPFS database
+   * (default `ad4m-web`). Every tab of an app must pass the same name.
+   */
   name?: string;
-  /** IndexedDB database of the core's files (default `ad4m-web`). */
-  files?: string;
+  /**
+   * Back-compat alias for `name`. A string value must equal `name`; pass only `name` in new
+   * code. `null` selects memory-only mode (no OPFS, no IndexedDB).
+   */
+  files?: string | null;
   /** The core's log level in the Worker. */
   logLevel?: string;
   /** Executor config passed to the core at boot. */
