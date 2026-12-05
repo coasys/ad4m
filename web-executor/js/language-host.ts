@@ -33,6 +33,7 @@ export const EXPORTS = [
   'telepresenceGetOnlineAgents',
   'telepresenceSendSignal',
   'telepresenceSendBroadcast',
+  'handleHolochainSignal',
 ] as const
 
 type ExportName = (typeof EXPORTS)[number]
