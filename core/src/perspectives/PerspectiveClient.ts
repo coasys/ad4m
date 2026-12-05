@@ -11,7 +11,7 @@ import { NeighbourhoodProxy } from "../neighbourhood/NeighbourhoodProxy";
 import { LinkQuery } from "./LinkQuery";
 import { Perspective } from "./Perspective";
 import { PerspectiveHandle } from "./PerspectiveHandle";
-import { forgetPerspective, heldPerspective, keepPerspective, keepUpdatedPerspective, perspectiveList, PerspectiveProxies } from "./perspectiveList";
+import { forgetPerspective, heldPerspective, keepNewPerspective, keepUpdatedPerspective, perspectiveList, PerspectiveProxies } from "./perspectiveList";
 import type { Live } from "../mirror/Mirror";
 import { LinkStatus, PerspectiveProxy } from './PerspectiveProxy';
 import { AIClient } from "../ai/AIClient";
@@ -308,7 +308,7 @@ export class PerspectiveClient {
 
     async add(name: string): Promise<PerspectiveProxy> {
         const handle = PerspectiveHandle.fromWire(await this.#apiClient.call('perspective.create', { name }))
-        keepPerspective(this.#apiClient, handle)
+        keepNewPerspective(this.#apiClient, handle)
         return this.#proxy(handle)
     }
 
