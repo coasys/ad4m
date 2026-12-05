@@ -25,6 +25,11 @@ path = "src/lib.rs"
 [[bin]]
 name = "generate_snapshot"
 path = "src/bin/generate_snapshot.rs"
+# Imports deno_runtime, which the wasm32 table does not have. Cargo checks bins
+# on `cargo check` unless a required feature is off, so a wasm32 check without
+# `--lib` would fail to resolve that import. scripts/build-deno-snapshot.sh
+# already passes this feature.
+required-features = ["generate_snapshot"]
 
 [features]
 default = []
@@ -315,8 +320,11 @@ mockito = "1"
 tokio-tungstenite = "0.29"
 
 # The web executor's tests run under Node with wasm-bindgen-test (src/web/AGENTS.md).
+# `tokio-test-util` is wasmtimer's paused clock. The tests in src/web/time.rs
+# advance it. Cargo turns the feature on for those tests only.
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"
+wasmtimer = { version = "0.4", features = ["tokio-test-util"] }
 
 [build-dependencies]
 fs_extra = "1.3.0"
