@@ -135,15 +135,33 @@ tarball of its version:
 | `ad4m-host-shim.mjs` | what local language bundles import as `ad4m:host` |
 | `mainnet_seed.json` | the bootstrap seed Connect reads into `config.seed` |
 
+**Integrity.** This code runs as the agent's operator: it reads the stored keystore, receives
+the unlock passphrase and signs as the agent, and the seed is the bootstrap trust root. So
+Connect does not run fetched bytes unchecked. The build that publishes Connect builds the
+executor package first and bakes the sha512 of each of the five files into Connect
+(`AD4M_EXECUTOR_DIGESTS`). Connect checks every file against those digests before it makes any
+`blob:` URL or parses the seed, and refuses to start on a mismatch. A Connect built without the
+digests (a local dev build) refuses the package source; use a same-origin `assetBaseUrl` there.
+
 A Worker script cannot come from another origin, so the fetched files run from `blob:` URLs;
-nothing is served from the app's origin. Content-Security-Policy: the page needs
-`script-src 'self' blob: 'wasm-unsafe-eval'` and `worker-src 'self' blob:`, and `connect-src`
-reaching the package host (pkg.pr.new or registry.npmjs.org).
+nothing is served from the app's origin.
+
+**Content-Security-Policy.** The package source (and a cross-origin `assetBaseUrl`) needs
+`script-src 'self' blob: 'wasm-unsafe-eval'`, `worker-src 'self' blob:`, and `connect-src`
+reaching the package host (pkg.pr.new or registry.npmjs.org) or the asset origin. Know what
+that grants: `blob:` in `script-src` allows blob scripts in the *whole document*, not only in
+Connect's Worker, and the package host becomes a party that delivers code with agent authority
+(bounded by the digest check above, so it can withhold the files but not change them). The
+narrower option is to serve the files yourself from the page's origin (`assetBaseUrl` on the
+same origin, below): then `script-src 'self' 'wasm-unsafe-eval'` and `worker-src 'self'` are
+enough, no `blob:` is needed, and your own deploy decides what runs.
 
 `webExecutor.assetBaseUrl` overrides the source with a directory of the same files, for an app
-that serves them itself or wants a CDN. On the page's origin the files are served straight;
-cross-origin works the same blob way, and the Wasm is fetched from that origin, which must
-then send `Access-Control-Allow-Origin` for the page. The files come from the ad4m repo:
+that serves them itself or wants a CDN. On the page's origin the files are served straight and
+not digest-checked (they are your deploy). Cross-origin, the page fetches every file (the
+origin must send `Access-Control-Allow-Origin` for the page), checks it against
+`webExecutor.integrity` (the `digests.json` written beside the files) or else the baked
+digests, and runs it from a `blob:` URL. The files come from the ad4m repo:
 
 ```bash
 bash scripts/web-executor/build.sh web     # web-executor/pkg/web
@@ -156,7 +174,8 @@ cp -r dist/ad4m-web-executor <app>/public/
 getAd4mConnect({
   ...,
   webExecutor: {
-    assetBaseUrl: "/static/adam/", // optional; where the four files are
+    assetBaseUrl: "/static/adam/", // optional; where the files are
+    // integrity: { ...digests.json },  // for a cross-origin assetBaseUrl
     name: "my-app",   // Web Lock + BroadcastChannel name (default ad4m-web-executor)
     files: "ad4m-web", // IndexedDB name of the agent's files
   },
