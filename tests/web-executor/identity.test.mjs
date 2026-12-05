@@ -32,7 +32,13 @@ const cases = [
   ['the default name names everything', () => {
     const d = executorNames();
     if (d.name !== DEFAULT_EXECUTOR_NAME || d.files !== DEFAULT_EXECUTOR_NAME) fail(JSON.stringify(d));
-    if (!d.database.endsWith(DEFAULT_EXECUTOR_NAME)) fail(d.database);
+    // The default executor keeps the original OPFS directory so existing users do not lose data.
+    if (d.database !== 'ad4m-executor-db') fail(`default database should be ad4m-executor-db, got ${d.database}`);
+    return d.database;
+  }],
+  ['a custom name derives its own OPFS directory', () => {
+    const d = executorNames('my-app');
+    if (d.database !== 'ad4m-executor-db-my-app') fail(d.database);
     return d.database;
   }],
   ['files is the older spelling of name; null is memory', () => {
