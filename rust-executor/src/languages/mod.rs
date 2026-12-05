@@ -6,6 +6,8 @@ mod conductor_languages;
 pub mod error;
 #[cfg(test)]
 mod install_tests;
+#[cfg(test)]
+mod seed_language_language_tests;
 /// How long one request to the language language may take before an install
 /// gives up on it. Its store is consistent, so this bounds a request that
 /// hangs, not a wait for a value to appear.
