@@ -8,7 +8,8 @@
 //! capability set: `has()` for what the language advertised, the native absent
 //! answer for the rest). Install-by-address and the system-language load live
 //! in `crate::language_host::install` — `language_by_ref`, `install_language`
-//! and `load_core_system_languages` delegate to it. Still absent: the icon
+//! and `load_core_system_languages` delegate to it, and `get_agent_language`
+//! answers the seed's `agentLanguage` pin. Still absent: the icon
 //! eval (`get_language_icons` answers `None`s) and the settings writes.
 
 #[path = "../../../languages/byte_array.rs"]
@@ -180,8 +181,19 @@ impl LanguageController {
         }
     }
 
+    /// `system_addresses.agent_language` on native: the seed's agent
+    /// language pin, once the boot stored the seed. The publish
+    /// (`expression_create` on its address) then goes through the host
+    /// channel, as any registered language's does; a language whose
+    /// install is still pending answers `unavailable` there, as native's
+    /// no-runtime answer does.
     pub async fn get_agent_language(&self) -> Result<Language, LanguageError> {
-        Err(unavailable("agent language"))
+        crate::web::boot::seed()
+            .and_then(|seed| seed.agent_language)
+            .map(Language::new)
+            .ok_or_else(|| LanguageError::NotFound {
+                address: "agent_language".to_string(),
+            })
     }
 
     /// `expressionGet` on a registered language; `literal:` expressions decode
