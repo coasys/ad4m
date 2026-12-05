@@ -10,7 +10,7 @@
 import type { HostFunctionImpl } from "./base.ts";
 import { deserializeFromWasm, serializeResult } from "../serialization.ts";
 import { encode } from "@msgpack/msgpack";
-import { blake2b256 } from "../../hash/index.ts";
+import { sha512 } from "@noble/hashes/sha2.js";
 import { getLairClient } from "../../signing/index.ts";
 import { sliceCore32 } from "@holochain/client";
 
@@ -42,7 +42,7 @@ export interface SignedRemoteSignal {
  * For each target agent:
  * 1. Build ZomeCallParams structure matching Holochain format
  * 2. Serialize to msgpack
- * 3. Hash with blake2b-256
+ * 3. Hash with sha2-512 (matches ZomeCallParams::serialize_and_hash)
  * 4. Sign hash with sender's Ed25519 key via Lair
  * 5. Queue for delivery through linker WebSocket
  *
@@ -92,8 +92,9 @@ export const sendRemoteSignal: HostFunctionImpl = (context, inputPtr, inputLen) 
     const serialized = encode(zomeCallParams);
     const serializedBytes = new Uint8Array(serialized);
 
-    // Hash the serialized bytes with blake2b-256
-    const hash = blake2b256(serializedBytes);
+    // The conductor verifies the signature against sha2_512 of the encoded
+    // params (ZomeCallParams::serialize_and_hash), not blake2b.
+    const hash = sha512(serializedBytes);
 
     // Sign the hash with Lair (synchronous)
     const signature = lairClient.signSync(rawFromPubKey, hash);

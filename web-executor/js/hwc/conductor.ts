@@ -116,7 +116,7 @@ export class HwcConductor {
     private sessionToken: string | null = null
 
     private cells = new Map<string, InstalledCell>() // appId `${lang}-${nick}` -> cell
-    private cellLanguages = new Map<string, string>() // cellKey -> languageAddress
+    private cellsByWireKey = new Map<string, InstalledCell>() // `${dnaB64}:${agentB64}` -> cell
     // b64 of the pubkey's 32-byte core -> key: both sign paths (the ribosome's
     // signSync and the linker's sign_agent_info callback) arrive in this form.
     private keys = new Map<string, LanguageAgentKey>()
@@ -336,9 +336,9 @@ export class HwcConductor {
                 languageAddress,
             }
             this.cells.set(appId, cell)
-            this.cellLanguages.set(
+            this.cellsByWireKey.set(
                 `${encodeHashToBase64(dnaHash)}:${encodeHashToBase64(agent.agentPubKey)}`,
-                languageAddress,
+                cell,
             )
 
             this.ws?.registerAgent(
@@ -363,6 +363,23 @@ export class HwcConductor {
         const cell = this.cells.get(`${languageAddress}-${nick}`)
         if (!cell) throw new Error(`no DNA registered under nick "${nick}"`)
 
+        return this.callZomeBytes(
+            cell,
+            zome,
+            fn,
+            new Uint8Array(encode(args ?? null)),
+            cell.agentPubKey,
+        )
+    }
+
+    /** CALL_ZOME with an already-serialized ExternIO payload. */
+    private async callZomeBytes(
+        cell: InstalledCell,
+        zome: string,
+        fn: string,
+        payloadBytes: Uint8Array,
+        provenance: Uint8Array,
+    ): Promise<unknown> {
         const dnaKey = encodeHashToBase64(cell.dnaHash)
         const sendWasm = !this.wasmSent.has(dnaKey)
         const response = await this.request('CALL_ZOME', {
@@ -371,8 +388,8 @@ export class HwcConductor {
             cellId: [Array.from(cell.dnaHash), Array.from(cell.agentPubKey)],
             zome,
             fn,
-            payloadBytes: Array.from(new Uint8Array(encode(args ?? null))),
-            provenance: Array.from(cell.agentPubKey),
+            payloadBytes: Array.from(payloadBytes),
+            provenance: Array.from(provenance),
             dnaManifest: cell.dnaManifest,
         })
 
@@ -413,12 +430,16 @@ export class HwcConductor {
         for (const signal of signals) {
             const payload =
                 signal.signal instanceof Uint8Array ? decode(signal.signal) : signal.signal
+            const [dnaHashRaw, agentPubKeyRaw] = signal.cell_id ?? [
+                cell.dnaHash,
+                cell.agentPubKey,
+            ]
             await this.languageHost.call(
                 cell.languageAddress,
                 'handleHolochainSignal',
                 JSON.stringify([
                     {
-                        cell_id: signal.cell_id ?? [cell.dnaHash, cell.agentPubKey],
+                        cell_id: [Array.from(dnaHashRaw), Array.from(agentPubKeyRaw)],
                         zome_name: signal.zome_name ?? '',
                         payload,
                     },
@@ -439,28 +460,36 @@ export class HwcConductor {
         zome_name: string
         signal: Uint8Array
     }) {
-        const languageAddress = this.cellLanguages.get(`${signal.dna_hash}:${signal.to_agent}`)
-        if (!languageAddress) {
+        const cell = this.cellsByWireKey.get(`${signal.dna_hash}:${signal.to_agent}`)
+        if (!cell) {
             console.warn(`[hwc] remote signal for unknown cell ${signal.to_agent}`)
             return
         }
-        const payload = decode(signal.signal)
-        await this.languageHost.call(
-            languageAddress,
-            'handleHolochainSignal',
-            JSON.stringify([
-                {
-                    cell_id: [
-                        Array.from(decodeHashFromBase64(signal.dna_hash)),
-                        Array.from(decodeHashFromBase64(signal.to_agent)),
-                    ],
-                    zome_name: signal.zome_name,
-                    payload,
-                },
-            ]),
-        ).catch((error) =>
-            console.warn(`[hwc] remote signal delivery failed:`, error),
-        )
+
+        // The linker's `signal` is the serialized ZomeCallParams a conductor
+        // would hand to handle_call_remote: unwrap it and run the zome's
+        // recv_remote_signal extern so its routing/decoding runs and the app
+        // signal arrives through the normal emit path.
+        let zomeName = signal.zome_name
+        let provenance: Uint8Array = cell.agentPubKey
+        let innerPayload: Uint8Array = signal.signal
+        try {
+            const params = decode(signal.signal) as {
+                zome_name?: string
+                provenance?: Uint8Array
+                payload?: Uint8Array
+            }
+            zomeName = params.zome_name || zomeName
+            if (params.provenance) provenance = new Uint8Array(params.provenance)
+            if (params.payload) innerPayload = new Uint8Array(params.payload)
+        } catch {
+            // not ZomeCallParams — deliver the raw payload
+        }
+
+        await this.callZomeBytes(cell, zomeName, 'recv_remote_signal', innerPayload, provenance)
+            .catch((error) =>
+                console.warn(`[hwc] recv_remote_signal failed:`, error),
+            )
     }
 
     /** Publish a call's pending records as signed DhtOps. */

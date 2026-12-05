@@ -84,6 +84,13 @@ async function build() {
     entryPoints: [path.join(root, 'web-executor/js/browser-worker.ts')],
     outfile: path.join(out, 'worker.js'),
   });
+  // The nested ribosome worker (HWC bridge): a second module Worker the main
+  // Worker spawns for holochain-based languages; resolves beside worker.js.
+  await esbuild.build({
+    ...common,
+    entryPoints: [path.join(root, 'web-executor/js/hwc/ribosome-worker.ts')],
+    outfile: path.join(out, 'ribosome-worker.js'),
+  });
   await copyFile(path.join(glue, 'web_executor_bg.wasm'), path.join(out, 'web_executor_bg.wasm'));
   // The brotli shim's Wasm: brotli-wasm's web glue fetches it next to the Worker's script.
   await copyFile(path.join(root, 'web-executor/js/node_modules/brotli-wasm/pkg.web/brotli_wasm_bg.wasm'),
@@ -139,7 +146,7 @@ async function build() {
     '<!doctype html><meta charset="utf-8"><title>loading</title><script type="module" src="./page.js"></script>\n');
 }
 
-const EXECUTOR_FILES = ['worker.js', 'web_executor_bg.wasm', 'brotli_wasm_bg.wasm', 'ad4m-host-shim.mjs', 'mainnet_seed.json'];
+const EXECUTOR_FILES = ['worker.js', 'web_executor_bg.wasm', 'brotli_wasm_bg.wasm', 'ad4m-host-shim.mjs', 'mainnet_seed.json', 'ribosome-worker.js'];
 
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.wasm': 'application/wasm' };
 function serve(headers = {}) {
