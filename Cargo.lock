@@ -4,7 +4,7 @@ version = 3
 
 [[package]]
 name = "ad4m"
-version = "0.13.1-staging.23"
+version = "0.13.1-staging.25"
 dependencies = [
  "ad4m-client",
  "ad4m-executor",
@@ -15,6 +15,7 @@ dependencies = [
  "crossterm 0.27.0",
  "dirs 4.0.0",
  "futures",
+ "qrcode",
  "rand 0.8.5",
  "ratatui",
  "regex",
@@ -33,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "ad4m-client"
-version = "0.13.1-staging.23"
+version = "0.13.1-staging.25"
 dependencies = [
  "anyhow",
  "chrono",
@@ -58,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "ad4m-executor"
-version = "0.13.1-staging.23"
+version = "0.13.1-staging.25"
 dependencies = [
  "ad4m-client",
  "ad4m-hash-chain",
@@ -104,6 +105,7 @@ dependencies = [
  "futures-util",
  "hex",
  "hkdf 0.12.4",
+ "hmac 0.12.1",
  "holochain",
  "holochain_cli_bundle",
  "holochain_timestamp",
@@ -149,12 +151,12 @@ dependencies = [
  "rustls-pemfile 2.2.0",
  "schemars 1.2.2",
  "scryer-prolog",
- "secp256k1",
  "semver",
  "serde",
  "serde_ignored",
  "serde_json",
  "serde_yaml",
+ "sha1 0.10.7",
  "sha2 0.10.9",
  "signal-hook",
  "sodoken",
@@ -181,6 +183,7 @@ dependencies = [
  "urlencoding",
  "uuid 1.24.1",
  "voice_activity_detector",
+ "web-time",
  "webbrowser",
  "x509-parser 0.16.0",
  "zeroize",
@@ -239,12 +242,15 @@ name = "ad4m-identity-core"
 version = "0.1.0"
 dependencies = [
  "ad4m-hash-chain",
+ "base64 0.22.1",
  "bip39",
  "bs58 0.5.1",
+ "chacha20poly1305",
  "ed25519-dalek 2.2.0",
  "getrandom 0.2.17",
  "hkdf 0.12.4",
  "hmac 0.12.1",
+ "hpke",
  "js-sys",
  "proptest",
  "rand_core 0.6.4",
@@ -260,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "ad4m-launcher"
-version = "0.13.1-staging.23"
+version = "0.13.1-staging.25"
 dependencies = [
  "ad4m-client",
  "ad4m-executor",
@@ -8623,6 +8629,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "hpke"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4917627a14198c3603282c5158b815ad5534795451d3c074b53cf3cee0960b11"
+dependencies = [
+ "aead",
+ "aes-gcm",
+ "chacha20poly1305",
+ "digest 0.10.7",
+ "generic-array",
+ "hkdf 0.12.4",
+ "hmac 0.12.1",
+ "rand_core 0.6.4",
+ "sha2 0.10.9",
+ "subtle",
+ "x25519-dalek 2.0.1",
+ "zeroize",
+]
+
+[[package]]
 name = "hstr"
 version = "3.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -14289,6 +14315,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+
+[[package]]
 name = "quick-error"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -16116,26 +16148,6 @@ dependencies = [
  "hybrid-array",
  "subtle",
  "zeroize",
-]
-
-[[package]]
-name = "secp256k1"
-version = "0.27.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25996b82292a7a57ed3508f052cfff8640d38d32018784acd714758b43da9c8f"
-dependencies = [
- "rand 0.8.5",
- "secp256k1-sys",
- "serde",
-]
-
-[[package]]
-name = "secp256k1-sys"
-version = "0.8.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4473013577ec77b4ee3668179ef1186df3146e2cf2d927bd200974c6fe60fd99"
-dependencies = [
- "cc",
 ]
 
 [[package]]

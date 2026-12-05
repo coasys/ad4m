@@ -17,7 +17,8 @@
 use oxigraph::store::Store;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use super::writer::{ScopeChange, ScopeDelta};
 use super::{entry_prefix, prefix_end, ScopeId};

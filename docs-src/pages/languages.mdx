@@ -198,15 +198,16 @@ not support an extension refuses to load a Language targeting its world.
 The core KV (`storageGet` / `storagePut` / `storageDelete` /
 `storageListKeys`) is the portable way to persist per-Language data:
 
-- It never throws — on runtimes without a persistent backend it
-  degrades to in-memory-only within an isolate.
-- It is namespace-scoped by `languageAddress()` automatically: two
-  Language instances cannot read each other's keys.
-- It works unchanged on Deno, in a browser with IndexedDB, behind an
-  HTTP API to a remote store, etc.
+- Each Language has its own store: two Languages cannot read each
+  other's keys.
+- A put or delete that returns is durable across restarts; one that
+  fails throws. Reads go per key, so a large store costs no isolate
+  memory. The Deno executor keeps it in one SQLite file per Language.
+- It works unchanged on Deno, in a browser, behind an HTTP API to a
+  remote store, etc.
 
 The File I/O extension is for the cases the KV genuinely cannot
-express: custom storage layouts, very large blobs, or shared paths
+express: custom storage layouts or shared paths
 outside per-Language scope (the two test-fixture persistence
 Languages use it, because they need to share a path across agents).
 Every other Language should use the KV.

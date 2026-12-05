@@ -4,7 +4,7 @@ import { DID } from "../DID"
 import { OnlineAgent, TelepresenceSignalCallback } from "../language/Language"
 import { Perspective, PerspectiveExpression, PerspectiveUnsignedInput } from "../perspectives/Perspective"
 import { PerspectiveHandle } from "../perspectives/PerspectiveHandle"
-import { keepPerspective, perspectiveList } from "../perspectives/perspectiveList"
+import { keepNewPerspective, perspectiveList } from "../perspectives/perspectiveList"
 import { NeighbourhoodProxy } from "./NeighbourhoodProxy"
 import type {
     CallSessionInfo,
@@ -50,7 +50,7 @@ export class NeighbourhoodClient {
 
     async joinFromUrl(url: string, options?: CallOptions): Promise<PerspectiveHandle> {
         const handle = PerspectiveHandle.fromWire(await this.#apiClient.call('neighbourhood.join', { url }, options))
-        keepPerspective(this.#apiClient, handle)
+        keepNewPerspective(this.#apiClient, handle)
         return handle
     }
 
