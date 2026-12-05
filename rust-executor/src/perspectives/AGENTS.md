@@ -106,10 +106,14 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   `author`/`timestamp` with no other properties. Migrating it to `model_query` is planned (spec
   item 1). Prefer `model_query` for reads.
 - `commit`: holds `commit_order` from its pending-queue check until the diff is sent or queued,
-  so a commit whose language call fails is queued ahead of every later one. The immediate-commit
+  so a commit whose language call fails is queued ahead of every later one. It sends directly
+  only a diff of at most `MAX_COMMIT_BYTES` (or one link, `split_off_commit_batch` returns `None`);
+  a larger diff is queued at once, and the queue splits it. The immediate-commit
   counter has its own short lock: `set_immediate_commits` never waits for a language call.
 - `pending_diffs_loop`: a failed `commit_pending_diffs` is logged at warn and retried after
   100 ms doubling to 30 s, reset on success (tests: `perspective_instance_pending_diffs_tests.rs`).
+  A tick reads only row ids (`pending_diff_ids`), and `get_pending_diffs_by_size` picks the rows
+  by their stored length, so a commit parses only the rows it sends, not the whole queue.
   A batch is one diff, and a receiver applies its removals before its additions, so the rows are
   never concatenated: `merge_pending_diffs` (db.rs) keeps only the last operation on each link
   expression (`link_identity`: author, timestamp, source, target, and the predicate normalised
@@ -128,7 +132,9 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   error level by row id (its links stay local). The failure may have been transient, so the row
   is kept, but it is never sent again after its successors: that would reorder it behind newer diffs.
   The fallback sync (`ensure_public_links_are_shared`) skips every unsent addition, queued or
-  parked: the queue owns them. The commit loop
+  parked: the queue owns them. `fallback_sync_loop` runs no pass while a row is queued
+  (`has_queued_diffs`): a pass then would ask the language about every link sent so far while
+  the queue waits for the lock. The commit loop
   holds `share_links_mutex` from its first send of a batch until the clear or the park, so a
   fallback sync runs either before the batch is sent or after it is cleared or parked. The lock
   spans up to three `link_language.commit` calls, and a language commit has no timeout on this
@@ -153,9 +159,23 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   A language that does not know the remote returns null from `render()` or `missing` (skip). Only the creator's push at publish
   (`share_links_after_publish`: `publish` and `attach_link_language` in
   `NeighbourhoodCreationInitiated`) sends the whole set: the links made before the
-  neighbourhood existed were never sent. When that push fails (commit error, or `render()` or
-  `missing` null while the language's first render runs), it queues them as one pending diff, so the
-  queue, not the refusing fallback, delivers them.
+  neighbourhood existed were never sent. When a commit of that push fails, it queues that
+  batch and the ones after it; when any other step fails (`render()` or `missing` is null
+  while the language's first render runs, or that queue write fails), it queues every shared
+  link no queued diff holds. So the queue, not the refusing fallback, delivers them. A batch
+  the room took may be queued and sent again; the link server takes each hash once.
+  The push holds `share_links_mutex` until its links are queued too: a pass between would find
+  them neither sent nor queued and ask the language about the whole set while the commit loop
+  waits for the lock (`share_links_missing_remotely` takes the guard). The push and the queued rows go in batches
+  of at most `MAX_COMMIT_BYTES`, a larger link alone (`crate::db::commit_batches`): no commit and no row holds a
+  large set whole. Each batch, and the rest before it is queued, drops the links the store no
+  longer holds as Shared (`still_shared`, one `holds_shared` lookup per link, so the check costs
+  the batch, not the store): a removed link sent or queued after its removal comes back for
+  every member. The check and the queue write of the queued rows hold `persist_lock`
+  (`queue_still_shared`): a local removal writes the store under that lock and queues its
+  removal after it, so it lands before the check (the link is dropped) or after the write
+  (its removal is the newest queued operation). The queue is read once, before the first batch; a link queued during the push
+  is sent twice, which the link server takes once.
 - Background loops (`nh_sync_loop`, `pending_diffs_loop`, `fallback_sync_loop`,
   `subscribed_queries_loop`, `notification_check_loop`, auto-processor supervisor) exit on
   `is_teardown`; `teardown_background_tasks` must be called on remove.

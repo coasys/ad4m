@@ -382,18 +382,39 @@ pub trait Vault: Send + Sync {
     ///
     /// Not secret, needs no unlock.
     fn vault_id(&self, scid: &str) -> Result<VaultId, VaultError>;
-    /// The mark of `scid`: of the heads noted with [`Vault::mark_head_used`], the one with the
-    /// highest seq (`None` before the first use). An executor can serve an older log that is
+    /// The mark of `scid`: the head [`Vault::mark_head_used`] stored last, which has the highest
+    /// seq of those stored (`None` before the first use). An executor can serve an older log that is
     /// still valid, with a since-revoked device in it, also one it made long enough again with
     /// an event of its own, so a flow refuses to use the master key on a log that does not hold
     /// the mark's hash at the mark's seq (`crate::request`).
     fn head_used(&self, scid: &str) -> Result<Option<Head>, VaultError>;
     /// Notes `head`, an event of `scid`'s key log (its seq and hash), as served or published for
-    /// a use of the master key. A compare-and-set in one step: it changes nothing and answers
-    /// `false` when the mark holds another hash at `head.seq` (another flow of this vault used
-    /// the master key on another branch since this flow's check), and the flow then stops. Else
-    /// it answers `true`. The mark only rises: a head below its seq leaves it.
-    fn mark_head_used(&self, scid: &str, head: &Head) -> Result<bool, VaultError>;
+    /// a use of the master key. `holds` answers whether the log that ends at `head` has that
+    /// head's hash at its seq; it does not call the vault.
+    ///
+    /// A compare-and-set in one step: the mark is read, `holds` asked and the mark written under
+    /// one lock, so no other flow's mark comes between.
+    ///
+    /// | mark before | answer | mark after |
+    /// |---|---|---|
+    /// | none | `true` | `head` |
+    /// | `head` | `true` | unchanged |
+    /// | another hash at `head.seq` | `false` | unchanged |
+    /// | above `head.seq` | `true` | unchanged (it only rises) |
+    /// | below `head.seq`, `holds(mark)` | `true` | `head` |
+    /// | below `head.seq`, not `holds(mark)` | `false` | unchanged |
+    ///
+    /// `false` means another flow of this vault used the master key on another branch since this
+    /// flow's check, and the flow then stops. A mark above `head.seq` answers `true`: a flow on
+    /// that older log is refused by the check before it (`ServedLog`); when the mark rose after
+    /// that check, the flow can still sign, but [`Vault::keep_publish`] keeps its event from
+    /// being published.
+    fn mark_head_used(
+        &self,
+        scid: &str,
+        head: &Head,
+        holds: &dyn Fn(&Head) -> bool,
+    ) -> Result<bool, VaultError>;
     /// Keeps `event`, which a master key signed (the vault's, or the one the words derive: a
     /// `rotate`, or a `revoke` after the unlock), before it is published; the vault holds one
     /// slot per identity. A compare-and-set in one step: it keeps nothing and answers `false`
@@ -1032,15 +1053,20 @@ mod memory {
             Ok(self.head_used.lock().map_err(poisoned)?.get(scid).cloned())
         }
 
-        fn mark_head_used(&self, scid: &str, head: &Head) -> Result<bool, VaultError> {
+        fn mark_head_used(
+            &self,
+            scid: &str,
+            head: &Head,
+            holds: &dyn Fn(&Head) -> bool,
+        ) -> Result<bool, VaultError> {
             let mut marks = self.head_used.lock().map_err(poisoned)?;
             match marks.get(scid) {
                 Some(mark) if mark.seq == head.seq => return Ok(mark.hash == head.hash),
-                Some(mark) if mark.seq > head.seq => {}
-                _ => {
-                    marks.insert(scid.to_string(), head.clone());
-                }
+                Some(mark) if mark.seq > head.seq => return Ok(true),
+                Some(mark) if !holds(mark) => return Ok(false),
+                _ => {}
             }
+            marks.insert(scid.to_string(), head.clone());
             Ok(true)
         }
 
@@ -1277,22 +1303,30 @@ mod memory {
             ));
         }
 
-        /// The head mark takes a higher head, keeps its head against a lower one, and answers
-        /// `false`, unchanged, to another hash at its seq.
+        /// The head mark takes a higher head whose log holds it, keeps its head against a lower
+        /// one, and answers `false`, unchanged, to another hash at its seq and to a higher head
+        /// whose log does not hold it.
         #[test]
-        fn the_head_mark_refuses_another_head_at_its_seq() {
+        fn the_head_mark_rises_only_along_its_branch() {
             let vault = MemoryVault::new();
             let head = |seq, of: &str| Head {
                 seq,
                 hash: ad4m_hash_chain::hash_bytes(of.as_bytes()),
             };
-            assert!(vault.mark_head_used("Qm", &head(2, "a")).unwrap());
-            assert!(vault.mark_head_used("Qm", &head(2, "a")).unwrap());
-            assert!(!vault.mark_head_used("Qm", &head(2, "b")).unwrap());
-            assert!(vault.mark_head_used("Qm", &head(1, "b")).unwrap());
+            // The mark of a log that holds `held` and nothing else.
+            let mark = |at: Head, held: &[Head]| {
+                vault
+                    .mark_head_used("Qm", &at, &|m| held.contains(m))
+                    .unwrap()
+            };
+            assert!(mark(head(2, "a"), &[]));
+            assert!(mark(head(2, "a"), &[]));
+            assert!(!mark(head(2, "b"), &[]));
+            assert!(mark(head(1, "b"), &[]));
+            assert!(!mark(head(4, "b"), &[head(3, "b")]));
             assert_eq!(vault.head_used("Qm").unwrap(), Some(head(2, "a")));
-            assert!(vault.mark_head_used("Qm", &head(3, "b")).unwrap());
-            assert_eq!(vault.head_used("Qm").unwrap(), Some(head(3, "b")));
+            assert!(mark(head(3, "a"), &[head(2, "a")]));
+            assert_eq!(vault.head_used("Qm").unwrap(), Some(head(3, "a")));
         }
 
         /// Each identity's marks only rise, one by one, whatever order they are noted in;

@@ -26,20 +26,18 @@
 //! opens nothing), checks it against its own fold of the log, notes the mark it owes
 //! (an intent, before the key exists), keeps it in the vault — under the vault's
 //! never-go-back rule, so an older key taken late never replaces a newer one already kept —
-//! acknowledges the message, and marks itself
-//! `holdsMaster: true` with the `masterIndex` the vault keeps in the record ([`hold_mark`],
-//! fenced by the custody epoch and the note, so the mark never stands for a copy a
-//! `remove_master` on the shared vault already took), then clears the note. The mark carries
-//! the device's signed holder fact for the same index
-//! ([`ad4m_identity_core::record::HolderFact`]): the executor signs it for the custody service
-//! only, so another caller's entry has none, and a phone's `ViaStore` signs it with its own
-//! device key. When that write is
-//! refused because the record's recovery pair is stale after a rotation
-//! ([`ClientError::RecoveryNeedsReattest`]), the key, the note and the ack stand all the same —
-//! the master copy is never lost behind a record that cannot be written — and the take
-//! answers the marking owed ([`Taken::record_pending`]): [`complete_pending_mark`] signs the
-//! fenced mark with the master just taken, re-attesting the recovery key and landing the mark,
-//! and [`refresh_master`] makes it on such a take.
+//! marks itself `holdsMaster: true` with the `masterIndex` the vault keeps in the record
+//! ([`hold_mark`], fenced by the custody epoch and the note, so the mark never stands for a
+//! copy a `remove_master` on the shared vault already took), then clears the note, and only
+//! then acknowledges the message. The mark carries the device's signed holder fact for the
+//! same index ([`ad4m_identity_core::record::HolderFact`]): the executor signs it for the
+//! custody service only, so another caller's entry has none, and a phone's `ViaStore` signs it
+//! with its own device key. A record write that fails leaves the key stored, the note and the
+//! message in place. When the write is refused because the record's recovery pair is stale
+//! after a rotation ([`ClientError::RecoveryNeedsReattest`]), the take answers the marking owed
+//! ([`Taken::record_pending`]): [`complete_pending_mark`] signs the fenced mark with the
+//! master just taken, re-attesting the recovery key and landing the mark, and
+//! [`refresh_master`] makes it on such a take and then acknowledges.
 //!
 //! **The custody note** ([`CustodyNote`], kept by the vault per identity and per device key
 //! id, so two apps with their own executors on one shared vault never read each other's). The
@@ -64,8 +62,9 @@
 //!
 //! - **take** ([`take_master`]): read the custody epoch → push the intent with it → store the
 //!   key → settle ([`settle`]: a receipt when this store answered `Stored`, else the intent is
-//!   removed) → ack the inbox message → mark → clear when the mark met this receipt
-//!   ([`clear_own`]: the receipt and the layers below it go). A rotation's promote or store
+//!   removed) → mark → clear when the mark met this receipt
+//!   ([`clear_own`]: the receipt and the layers below it go) → ack the inbox message when the
+//!   record write passed. A rotation's promote or store
 //!   ([`super::rotate::rotate`], a restore's enrolment) and the promote of a staged rotation in
 //!   [`refresh_master`] do the same around their acquisition. A promote that another app made
 //!   first is not an acquisition of this device: its intent is removed.
@@ -206,26 +205,70 @@ pub struct Retried {
     pub record: Option<Result<u64, ClientError>>,
 }
 
-/// The master key a device took.
+/// The master key a device took: the vault keeps it, whatever the two fields below say.
 #[derive(Debug)]
 pub struct Taken {
     pub did: String,
     /// The index of the master key the vault keeps now: the key taken, or a newer one the
     /// vault already kept ([`Vault::store_master`] never replaces a newer kept key).
     pub index: u32,
-    /// The record write that marks this device `holdsMaster: true` with `index`. The vault
-    /// keeps the key either way.
+    /// The record write that marks this device `holdsMaster: true` with `index`, or the version
+    /// that says so already. The write follows the custody note ([`hold_mark`]): after a removal
+    /// that won over this take it says `false`. The vault keeps the key whether the write passes
+    /// or not. On an error the message stays in the inbox, and the next [`take_master`] takes it
+    /// again.
     pub record: Result<u64, ClientError>,
     /// The record's `holdsMaster` write is still owed: refused
     /// [`ClientError::RecoveryNeedsReattest`], since the record's recovery pair went stale
     /// with a rotation and waits for the new master's attestation. The key is stored and the
-    /// inbox message acked either way — the master copy is never lost behind a record that
-    /// cannot be written; [`complete_pending_mark`], which [`refresh_master`] makes on a
-    /// take that answers so, re-attests and lands the mark. The obligation is this device's
+    /// message stays in the inbox; [`complete_pending_mark`], which [`refresh_master`] makes on
+    /// a take that answers so, re-attests and lands the mark. The obligation is this device's
     /// [`CustodyNote::MarkOwed`] note, kept by the vault from before the store: if the
-    /// completion is cancelled, fails or never runs, the next [`refresh_master`] makes the
-    /// mark from it ([`Refreshed::Repaired`]).
+    /// completion is cancelled, fails or never runs, the next [`refresh_master`] takes the
+    /// waiting message again, or, when none waits, makes the mark from the note
+    /// ([`Refreshed::Repaired`]). The next [`take_master`] after the repair stores the same key
+    /// again, skips the record write and acknowledges the message.
     pub record_pending: bool,
+    /// The acknowledgement of the message, sent only once the record write passed: `None` when
+    /// `record` is an error. On an error here the message may stay, and the next
+    /// [`take_master`] stores the same key again, skips the record write and acknowledges it.
+    pub ack: Option<Result<(), ClientError>>,
+    /// The inbox message the key came in.
+    message_id: String,
+}
+
+/// Completes the owed mark of a pending take ([`complete_pending_mark`]) and then acknowledges
+/// its message. A take with no mark pending is left as it is.
+async fn complete_taken<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    did: &str,
+    taken: &mut Taken,
+    clock: &dyn Clock,
+    random: &dyn Random,
+) {
+    if taken.record_pending {
+        taken.record = complete_pending_mark(executor, vault, did, clock, random).await;
+        taken.record_pending = taken.record.is_err();
+        taken.ack = ack_recorded(executor, &taken.message_id, &taken.record).await;
+    }
+}
+
+/// Acknowledges the message a master key came in, only once the write of `record` passed.
+async fn ack_recorded<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    message_id: &str,
+    record: &Result<u64, ClientError>,
+) -> Option<Result<(), ClientError>> {
+    match record {
+        Ok(_) => Some(
+            executor
+                .inbox_ack(message_id)
+                .await
+                .map_err(ClientError::from),
+        ),
+        Err(_) => None,
+    }
 }
 
 /// An answer a later try may change: the store or the executor unreachable or busy, or a served
@@ -584,18 +627,17 @@ pub async fn retry_pushes<R: ExecutorRpc>(
 /// its intent on the custody note ([`CustodyNote::MarkOwed`] with the custody epoch read
 /// before it), keeps the key in `vault`, makes the intent a
 /// receipt when this store answered [`Stored::Stored`] ([`settle`]; else the intent is
-/// removed: a newer key that the vault keeps is another acquisition), acknowledges the
-/// message, marks this device in the record ([`hold_mark`], fenced by the custody epoch and
-/// the note: `holdsMaster: true` only for the receipt's index) and clears its receipt once
-/// that mark met it ([`clear_own`]). `None` when no master key waits. A key that does not
-/// check, or a vault that refuses it or its note, leaves the message for the next try. A store
-/// that fails leaves the open intent, and the next refresh takes the waiting message again
-/// ([`refresh_master`]). The key, the receipt and the ack stand even when the record write is
-/// refused [`ClientError::RecoveryNeedsReattest`] — the record's recovery pair waiting on the
-/// new master — and the take answers it owed ([`Taken::record_pending`]);
-/// [`complete_pending_mark`] completes it, and when that does not happen (cancelled, failed,
-/// the app restarted) the next [`refresh_master`] does ([`Refreshed::Repaired`]), from the
-/// receipt.
+/// removed: a newer key that the vault keeps is another acquisition), marks this device in the
+/// record ([`hold_mark`], fenced by the custody epoch and the note: `holdsMaster: true` only
+/// for the receipt's index), clears its receipt once that mark met it ([`clear_own`]) and then
+/// acknowledges the message. `None` when no master key waits. A key that does not check, a
+/// vault that refuses it or its note, or a record write that fails ([`Taken::record`]) leaves
+/// the message for the next try. A store or a record write that fails also leaves the note,
+/// and the next refresh takes the waiting message again ([`refresh_master`]). A write refused
+/// [`ClientError::RecoveryNeedsReattest`] — the record's recovery pair waiting on the new
+/// master — is also answered owed ([`Taken::record_pending`]), and [`complete_pending_mark`]
+/// completes it. A repeat of a take whose record write landed stores the checked key again
+/// (the same key), skips the record write and acknowledges.
 ///
 /// A removal of this device's copy ([`remove_master`]) whose release went over this take's
 /// receipt with a later epoch wins: its [`CustodyNote::Released`] stays on top, and the mark
@@ -635,36 +677,88 @@ pub async fn take_master<R: ExecutorRpc>(
         Stored::AlreadyNewer { kept } => (kept, false),
     };
     settle(vault, &scid, &key_id, &owed, acquired)?;
-    executor.inbox_ack(&taken.message_id).await?;
-    let record = match hold_mark_as(
-        executor,
-        vault,
-        &taken.did,
-        &scid,
-        &key_id,
-        &Reader::Executor,
-        random,
-    )
-    .await
-    {
+    // Read first: an earlier take whose write landed and whose acknowledgement did not has
+    // nothing left to write. A record that does not read is written over, as any other write.
+    let marked = match marked_already(executor, vault, &chain, &taken.did, &key_id, index).await? {
+        Some(marked) => Ok(marked),
+        None => {
+            hold_mark_as(
+                executor,
+                vault,
+                &taken.did,
+                &scid,
+                &key_id,
+                &Reader::Executor,
+                random,
+            )
+            .await
+        }
+    };
+    let record = match marked {
+        // The mark landed under this take's own note: the obligation is met. A mark decided
+        // under another note (a release since) leaves this note to whoever wrote the one in
+        // place. A vault that fails here leaves the note and the message to the next refresh;
+        // the key is kept.
         Ok(marked) => {
-            // The mark landed under this take's own note: the obligation is met. A mark
-            // decided under another note (a release since) leaves this note to whoever wrote
-            // the one in place.
-            // A vault that fails here leaves the note to the next refresh; the key is kept
-            // and the message acknowledged, so the take stands.
             clear_own(vault, &scid, &key_id, owed.token(), &marked).map(|()| marked.version)
         }
         Err(e) => Err(e),
     };
     // A write refused because the record's recovery pair waits for the new master's
-    // attestation is owed still: reported pending, the key, the note and the ack stand.
+    // attestation is owed still: reported pending, the key, the note and the message kept.
     let record_pending = matches!(record, Err(ClientError::RecoveryNeedsReattest));
+    let ack = ack_recorded(executor, &taken.message_id, &record).await;
     Ok(Some(Taken {
         did: taken.did,
         index,
         record,
         record_pending,
+        ack,
+        message_id: taken.message_id,
+    }))
+}
+
+/// The mark that the record of `did` carries already for the master `index` that `vault`
+/// keeps, so that a repeat take writes nothing: the entry of device `key_id` says
+/// `holdsMaster: true` with `index` on this vault, and the device's own holder fact says the
+/// same. `None` (write it) also while the custody note stands released or a removal of this
+/// vault is pending: that entry is then about to say `false`.
+async fn marked_already<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    chain: &KelChain,
+    did: &str,
+    key_id: &KeyId,
+    index: u32,
+) -> Result<Option<Marked>, ClientError> {
+    let scid = scid_of(did)?;
+    let Ok(Some(opened)) = record::read(executor, vault, did).await else {
+        return Ok(None);
+    };
+    let here = vault.vault_id(&scid)?;
+    let says = opened.record.devices.get(key_id).is_some_and(|entry| {
+        entry.holds_master == HoldsMaster::Yes
+            && entry.master_index == Some(index)
+            && entry.vault == Some(here)
+            && held_master(chain, key_id, entry) == Some(index)
+            && own_fact(chain, key_id, entry).and_then(|fact| fact.vault) == Some(here)
+    });
+    // Read after the record: a release written before a `false` is seen here.
+    let note = vault.custody_note(&scid, key_id)?;
+    let released = note
+        .as_ref()
+        .is_some_and(|note| note.standing() == Standing::Released);
+    if !says || released || vault_emptying(vault, &scid, vault.custody_epoch(&scid)?)? {
+        return Ok(None);
+    }
+    let met = note
+        .as_ref()
+        .filter(|note| note.standing() == Standing::Acquired(index))
+        .and_then(CustodyNote::receipt)
+        .map(|receipt| receipt.token());
+    Ok(Some(Marked {
+        version: opened.version,
+        met,
     }))
 }
 
@@ -1287,8 +1381,9 @@ pub enum Refreshed {
 ///    otherwise leaves the open intent, which proves nothing: the next refresh clears it.
 /// 2. The vault keeps the current master: the mark this device owes, by its custody note
 ///    ([`repair_mark`]). A [`CustodyNote::MarkOwed`] note (an acquisition cut off after its
-///    intent: before its store, before its ack, or before its mark lands) first takes a
-///    master key that still waits in the inbox ([`Refreshed::Taken`], the message consumed).
+///    intent: before its store, before its mark lands, or before its ack) first takes a
+///    master key that still waits in the inbox ([`Refreshed::Taken`]; the message is consumed
+///    once the record write passes).
 ///    Else, when the note has landed ([`CustodyNote::landed`]: a receipt for the index the
 ///    vault keeps), it is marked now and cleared ([`Refreshed::Repaired`]). When it has not
 ///    (open intents only, or a receipt for another index), it is cleared and marks nothing
@@ -1384,13 +1479,11 @@ pub async fn refresh_master<R: ExecutorRpc>(
     }
     if let Some(mut taken) = take_master(executor, vault, random).await? {
         if taken.did == did {
-            // The take stored and acked the key though its record write was refused: the
-            // record's recovery pair waited on the new master's attestation. The repair
-            // re-attests it and lands the held mark, fenced by the custody epoch.
-            if taken.record_pending {
-                taken.record = complete_pending_mark(executor, vault, did, clock, random).await;
-                taken.record_pending = taken.record.is_err();
-            }
+            // The take stored the key though its record write was refused: the record's
+            // recovery pair waited on the new master's attestation. The repair re-attests it
+            // and lands the held mark, fenced by the custody epoch; the message is
+            // acknowledged only then.
+            complete_taken(executor, vault, did, &mut taken, clock, random).await;
             return Ok(Refreshed::Taken(taken));
         }
     }
@@ -1428,9 +1521,9 @@ async fn own_key_id<R: ExecutorRpc>(executor: &ViaExecutor<R>) -> Result<KeyId, 
 
 /// The vault keeps the log's current master `current` of `did` and this device's custody note
 /// is a [`CustodyNote::MarkOwed`]: an acquisition was cut off after its intent — before its
-/// store, between the store and the ack, or before its mark. A master key that still waits in
-/// the inbox is taken again ([`take_master`]: a fresh intent, the store, the ack, the mark),
-/// so the message is consumed and the mark made in one go ([`Refreshed::Taken`]). `None` when
+/// store, between the store and its mark, or before its ack. A master key that still waits in
+/// the inbox is taken again ([`take_master`]: a fresh intent, the store, the mark, the ack),
+/// so the mark is made and the message consumed in one go ([`Refreshed::Taken`]). `None` when
 /// none waits, or the take fails in a way a retry would not pass (a key that does not check):
 /// [`repair_mark`] then marks from a landed note or clears a stale one. A take that fails in a
 /// way a later try may pass ([`unanswered`], or a vault that could not be used this time),
@@ -1453,10 +1546,7 @@ async fn retake_owed<R: ExecutorRpc>(
     }
     match take_master(executor, vault, random).await {
         Ok(Some(mut taken)) if taken.did == did => {
-            if taken.record_pending {
-                taken.record = complete_pending_mark(executor, vault, did, clock, random).await;
-                taken.record_pending = taken.record.is_err();
-            }
+            complete_taken(executor, vault, did, &mut taken, clock, random).await;
             Some(Refreshed::Taken(taken))
         }
         Ok(_) => None,

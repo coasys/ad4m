@@ -33,7 +33,7 @@ mod model_migration;
 mod rekey;
 mod tasks;
 pub use bots::{BotActivityRow, BotGrantRow, BotRow};
-pub use commit_batches::split_off_commit_batch;
+pub use commit_batches::{commit_batches, split_off_commit_batch};
 pub use endpoints::InvalidEndpoint;
 pub use grants::{GrantKeyRow, GrantRow};
 pub(crate) use identity::set_operator_record_if_empty_in;
@@ -2061,6 +2061,23 @@ impl Ad4mDb {
         Ok((merge_pending_diffs(diffs), ids))
     }
 
+    /// The ids of the oldest `max_count` queued rows, oldest first; no row is parsed.
+    pub fn pending_diff_ids(
+        &self,
+        perspective_uuid: &str,
+        max_count: usize,
+    ) -> Ad4mDbResult<Vec<u64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM perspective_diff WHERE perspective = ?1 AND is_pending = ?2 ORDER BY id LIMIT ?3",
+        )?;
+        let ids = stmt
+            .query_map(params![perspective_uuid, true, max_count as i64], |row| {
+                row.get::<_, u64>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
     /// The queued rows among `ids`, merged oldest first as in `get_pending_diffs`.
     pub fn get_pending_diffs_among(
         &self,
@@ -2119,24 +2136,42 @@ impl Ad4mDb {
         ))
     }
 
+    /// The oldest queued rows (at most `initial_count`, 100 by default) whose merged diff
+    /// serializes to at most `max_bytes`, merged as in `get_pending_diffs`; the oldest row
+    /// alone when it does not fit. The rows are chosen by their stored length, so only the
+    /// chosen rows are parsed: a long queue of large rows is not read on every commit.
     pub fn get_pending_diffs_by_size(
         &self,
         perspective_uuid: &str,
         max_bytes: usize,
         initial_count: Option<usize>,
     ) -> Ad4mDbResult<(PerspectiveDiff, Vec<u64>)> {
-        let mut count = initial_count.unwrap_or(100); // Start with provided count or default to 100
-        loop {
-            let (diffs, ids) = self.get_pending_diffs(perspective_uuid, Some(count))?;
-
-            // Check serialized size
-            let serialized = serde_json::to_string(&diffs)?;
-            if serialized.len() <= max_bytes || count == 1 {
-                return Ok((diffs, ids));
+        let mut stmt = self.conn.prepare(
+            "SELECT id, length(CAST(additions AS BLOB)) + length(CAST(removals AS BLOB)) FROM perspective_diff WHERE perspective = ?1 AND is_pending = ?2 ORDER BY id LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![perspective_uuid, true, initial_count.unwrap_or(100) as i64],
+                |row| Ok((row.get::<_, u64>(0)?, row.get::<_, usize>(1)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut ids = Vec::new();
+        let mut bytes = 0;
+        for (id, length) in rows {
+            bytes += length;
+            if bytes > max_bytes && !ids.is_empty() {
+                break;
             }
-
-            // Reduce count and try again
-            count /= 2;
+            ids.push(id);
+        }
+        // The stored lengths only estimate the merged diff's: drop the newest row
+        // until it fits.
+        loop {
+            let diff = self.get_pending_diffs_among(perspective_uuid, &ids)?;
+            if ids.len() <= 1 || serde_json::to_string(&diff)?.len() <= max_bytes {
+                return Ok((diff, ids));
+            }
+            ids.pop();
         }
     }
 
@@ -5660,6 +5695,39 @@ mod tests {
         assert_eq!(full_ids.len(), 10);
         assert_eq!(full_diffs.additions.len(), 50); // 10 diffs * 5 additions
         assert_eq!(full_diffs.removals.len(), 50); // 10 diffs * 5 removals
+    }
+
+    /// The size pick takes the longest run of oldest rows that fits, and it and the id
+    /// read parse only the rows they return: a row past them that does not parse (a
+    /// panic in the row reader) is never read.
+    #[test]
+    fn the_size_pick_and_the_id_read_parse_only_the_rows_they_return() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        let p_uuid = Uuid::new_v4().to_string();
+        for _ in 0..10 {
+            let diff = PerspectiveDiff {
+                additions: vec![construct_dummy_link_expression(LinkStatus::Shared)],
+                removals: vec![],
+            };
+            db.add_pending_diff(&p_uuid, &diff).unwrap();
+        }
+        let ids = db.pending_diff_ids(&p_uuid, 10).unwrap();
+        assert_eq!(ids.len(), 10);
+        let three = serde_json::to_string(&db.get_pending_diffs_among(&p_uuid, &ids[..3]).unwrap())
+            .unwrap()
+            .len();
+        db.conn
+            .execute(
+                "INSERT INTO perspective_diff (perspective, additions, removals, is_pending) VALUES (?1, ?2, ?3, ?4)",
+                params![p_uuid, "{\"not\": \"a list of links\"}", "[]", true],
+            )
+            .unwrap();
+
+        let (diff, picked) = db.get_pending_diffs_by_size(&p_uuid, three, None).unwrap();
+        assert_eq!(picked, ids[..3].to_vec());
+        assert_eq!(diff.additions.len(), 3);
+        assert_eq!(db.pending_diff_ids(&p_uuid, 100).unwrap().len(), 11);
+        assert_eq!(db.pending_diff_ids(&p_uuid, 2).unwrap(), ids[..2].to_vec());
     }
 
     #[test]
