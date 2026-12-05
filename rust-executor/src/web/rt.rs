@@ -195,7 +195,8 @@ impl<T: 'static> JoinSet<T> {
         self.tasks.next().await
     }
 
-    /// Aborts every task; each still comes back from `join_next`, cancelled.
+    /// Aborts every task that is still running. A task that already finished keeps its
+    /// `Ok` result. A task that was still running comes back from `join_next`, cancelled.
     pub fn abort_all(&mut self) {
         for task in self.tasks.iter() {
             task.abort();

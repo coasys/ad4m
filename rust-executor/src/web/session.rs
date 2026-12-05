@@ -34,8 +34,8 @@ impl Socket {
         self.input.unbounded_send(frame).is_ok()
     }
 
-    /// Ends the connection as a closed socket does: its live queries end, and calls still in
-    /// flight finish and their replies still go out.
+    /// Ends the connection. Live queries end. Calls that open one, and `user.loginWithKey`,
+    /// are cancelled. The other calls finish, and their replies still leave the core.
     pub fn close(&self) {
         self.input.close_channel();
     }
