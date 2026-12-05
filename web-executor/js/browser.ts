@@ -23,7 +23,7 @@ export interface WebExecutorOptions {
 }
 
 export interface StorageStatus {
-  backend: 'opfs' | 'indexeddb' | 'file-store' | 'memory'
+  backend: 'opfs' | 'file-store' | 'memory'
   persistent: boolean
   skipped: { backend: string; reason: string }[]
 }
@@ -38,8 +38,10 @@ export interface WebExecutor {
   persistent: boolean
   /**
    * Where the database (settings, API keys, perspectives' records) lives (phase A2):
-   * `opfs`, `indexeddb` (a tab killed right after a write can lose it), or `memory`
-   * (`files: null`, or the OPFS database is held by another tab). `skipped` says why each
+   * `opfs`, `file-store` (a snapshot in the IndexedDB file store; a tab killed before
+   * `flush` can lose up to a second of writes), or `memory` (`files: null`, the OPFS
+   * database is held by another tab, or the recorded backend is missing). The backend an
+   * earlier boot chose is reused. Unencrypted at rest, API keys included. `skipped` says why each
    * earlier choice was passed over.
    */
   storage: StorageStatus

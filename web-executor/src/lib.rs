@@ -95,8 +95,8 @@ pub fn flush_files() -> js_sys::Promise {
     })
 }
 
-/// Chooses where the database lives (phase A2: OPFS, IndexedDB, a snapshot in the file
-/// store, memory; `rust_executor::web::db`) and installs it. Call once, after `restore_files`
+/// Chooses where the database lives (phase A2: OPFS, a snapshot in the file store,
+/// memory, or the backend recorded by an earlier boot; `rust_executor::web::db`) and installs it. Call once, after `restore_files`
 /// (when there is a store) and before `boot`. Resolves to the choice as JSON (see
 /// `storage_status`); never rejects: the last choice is memory. `persist: false` (the page
 /// asked for no storage) chooses memory.
@@ -108,7 +108,7 @@ pub fn open_storage(persist: bool) -> js_sys::Promise {
     })
 }
 
-/// The database's backend as JSON: `{"backend": "opfs"|"indexeddb"|"file-store"|"memory",
+/// The database's backend as JSON: `{"backend": "opfs"|"file-store"|"memory",
 /// "persistent": bool, "skipped": [{"backend", "reason"}]}`. `memory` before `open_storage`.
 #[wasm_bindgen]
 pub fn storage_status() -> String {

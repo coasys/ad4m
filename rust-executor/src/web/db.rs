@@ -1,39 +1,52 @@
 //! Where the web executor's SQLite database lives (phase A2). [`open_storage`] chooses once
-//! per Worker, before `boot`, the first backend that works, in this order:
+//! per Worker, before `boot`:
 //!
 //! 1. [`Backend::Opfs`]: the OPFS SAHPool VFS (`opfs-sahpool`). Needs a dedicated Worker
 //!    (`createSyncAccessHandle`). A commit is on disk when it returns (~2 ms each, so hot
-//!    write paths batch in one transaction: `Ad4mDb::add_many_links`).
-//! 2. [`Backend::IndexedDb`]: the `relaxed-idb` VFS, preloaded before the database opens.
-//!    Commits reach IndexedDB asynchronously: a tab killed within ~100 ms of a write can lose
-//!    that write.
-//! 3. [`Backend::FileStore`]: an in-memory database whose snapshot is the file
+//!    write paths batch in one transaction: `Ad4mDb::add_many_links`). The pool's held
+//!    access handles make one Worker its only owner.
+//! 2. [`Backend::FileStore`]: an in-memory database whose snapshot is the file
 //!    [`SNAPSHOT_PATH`] of the page's file store (phase A1, `rt::fs`), restored before boot
 //!    and written back a second after a change and on [`flush`]. Node hosts (a directory
-//!    store) land here.
-//! 4. [`Backend::Memory`]: `:memory:`, gone with the Worker.
+//!    store), and browsers without OPFS sync handles (the A1 store is IndexedDB), land here.
+//! 3. [`Backend::Memory`]: `:memory:`, gone with the Worker.
+//!
+//! No IndexedDB VFS (`relaxed-idb`): it has no single-owner guard (two tabs write one
+//! database), commits reach IndexedDB later with no barrier, and the crate drops commit
+//! errors. The file-store rung covers those browsers with a real `flush`.
+//!
+//! **Owner record.** The first persistent choice is written to [`OWNER_PATH`] in the file
+//! store, and later boots reopen that backend instead of choosing afresh: a database in the
+//! file store is not hidden once OPFS appears, and one in OPFS is not replaced by an empty
+//! snapshot where OPFS is missing or held (then the choice is `memory`, with the reason).
+//! A snapshot without a record (older builds) counts as `file-store`. No migration yet.
 //!
 //! The installed VFS is SQLite's default, so `Ad4mDb`'s unchanged `Connection::open` and
-//! everything kept in that database (settings, API keys, the KelCache, perspectives' handles,
-//! pending diffs) use it. Perspectives' link stores are Oxigraph in memory until A3.
+//! everything kept in that database (settings, AI endpoints with their API keys,
+//! perspectives' handles, pending diffs) use it. The KelCache is stubbed on wasm and not in
+//! it. **The whole database is unencrypted at rest**, `ai_endpoints.api_key` included, in
+//! OPFS or the file store alike: anyone with the origin's storage reads it. Perspectives'
+//! link stores are Oxigraph in memory until A3.
 //!
-//! One Worker owns an SAHPool directory: a second tab's install fails on the held handles.
-//! Then the choice is `memory`, never IndexedDB beside the OPFS copy (two diverging
-//! databases). Multi-tab is A4 (a leader tab runs the Worker).
+//! One Worker owns an SAHPool directory: a second tab's install fails on the held handles,
+//! and its choice is `memory`, never a second copy beside the OPFS one. Multi-tab is A4 (a
+//! leader tab runs the Worker).
 
 use std::cell::{Cell, RefCell};
 
 use rusqlite::Connection;
 use sqlite_wasm_rs::WasmOsCallback;
-use sqlite_wasm_vfs::{relaxed_idb, sahpool};
+use sqlite_wasm_vfs::sahpool;
 use wasm_bindgen::JsValue;
 
-/// The database's file name inside the VFS (OPFS pool, IndexedDB) or the file store.
+/// The database's file name inside the OPFS pool.
 pub const DB_FILE: &str = "/ad4m_db.sqlite";
 /// The database snapshot's path in the file store ([`Backend::FileStore`]).
 pub const SNAPSHOT_PATH: &str = "/ad4m-web/ad4m_db.sqlite";
-/// The OPFS directory and the IndexedDB database name: the executor's own, not the VFS
-/// crate's defaults, so another SQLite user of the same origin does not share them.
+/// Which backend owns the database (`opfs` or `file-store`), in the file store.
+pub const OWNER_PATH: &str = "/ad4m-web/db-backend";
+/// The OPFS directory: the executor's own, not the VFS crate's default, so another SQLite
+/// user of the same origin does not share it.
 const STORE_NAME: &str = "ad4m-executor-db";
 /// How long after a change [`Backend::FileStore`] writes its snapshot.
 const SNAPSHOT_DELAY_MS: u64 = 1000;
@@ -41,7 +54,6 @@ const SNAPSHOT_DELAY_MS: u64 = 1000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     Opfs,
-    IndexedDb,
     FileStore,
     Memory,
 }
@@ -51,7 +63,6 @@ impl Backend {
     pub fn name(self) -> &'static str {
         match self {
             Backend::Opfs => "opfs",
-            Backend::IndexedDb => "indexeddb",
             Backend::FileStore => "file-store",
             Backend::Memory => "memory",
         }
@@ -72,7 +83,7 @@ pub struct Opened {
 
 thread_local! {
     static OPENED: RefCell<Option<Opened>> = const { RefCell::new(None) };
-    /// `total_changes` at the last snapshot ([`Backend::FileStore`]).
+    /// `total_changes` at the last snapshot that reached the store ([`Backend::FileStore`]).
     static SNAPSHOT_AT: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
@@ -87,47 +98,20 @@ pub fn opened() -> Option<Opened> {
 }
 
 /// Chooses the database's backend (module docs) and installs its VFS. Once per Worker:
-/// a later call returns the first choice. Call after `rt::fs::restore` (the file-store
-/// rung needs the store attached) and before `boot`. Never fails: the last rung is memory.
+/// a later call returns the first choice. Call after `rt::fs::restore` (the owner record and
+/// the snapshot are in the store) and before `boot`. Never fails: the last rung is memory.
 /// `persist: false` (a page that asked for no storage) chooses memory at once.
 pub async fn open_storage(persist: bool) -> Opened {
     if let Some(opened) = opened() {
         return opened;
     }
     let mut skipped = Vec::new();
-    let backend = 'choose: {
-        if !persist {
-            break 'choose Backend::Memory;
+    let backend = choose(persist, &mut skipped).await;
+    if backend.persistent() && crate::rt::fs::is_persistent() {
+        if let Err(e) = crate::rt::fs::write(OWNER_PATH, backend.name()) {
+            log::warn!("database storage: owner record: {e}");
         }
-        match install_opfs().await {
-            Ok(()) => break 'choose Backend::Opfs,
-            Err((reason, opfs_present)) => {
-                skipped.push((Backend::Opfs, reason));
-                if opfs_present {
-                    // OPFS sync handles exist but the pool did not install: another Worker
-                    // (tab) holds it. Never open a second, IndexedDB copy beside it.
-                    skipped.push((
-                        Backend::IndexedDb,
-                        "skipped: the OPFS database exists but is held (another tab?)".to_string(),
-                    ));
-                    skipped.push((
-                        Backend::FileStore,
-                        "skipped: the OPFS database exists but is held".to_string(),
-                    ));
-                    break 'choose Backend::Memory;
-                }
-            }
-        }
-        match install_indexeddb().await {
-            Ok(()) => break 'choose Backend::IndexedDb,
-            Err(reason) => skipped.push((Backend::IndexedDb, reason)),
-        }
-        if crate::rt::fs::is_persistent() {
-            break 'choose Backend::FileStore;
-        }
-        skipped.push((Backend::FileStore, "no file store attached".to_string()));
-        Backend::Memory
-    };
+    }
     for (rung, reason) in &skipped {
         log::info!("database storage: not {}: {reason}", rung.name());
     }
@@ -137,12 +121,76 @@ pub async fn open_storage(persist: bool) -> Opened {
     opened
 }
 
+async fn choose(persist: bool, skipped: &mut Vec<(Backend, String)>) -> Backend {
+    if !persist {
+        return Backend::Memory;
+    }
+    let store = crate::rt::fs::is_persistent();
+    match recorded_owner() {
+        Some(Backend::Opfs) => {
+            return match install_opfs().await {
+                Ok(()) => Backend::Opfs,
+                Err((reason, _)) => {
+                    skipped.push((Backend::Opfs, reason));
+                    skipped.push((
+                        Backend::FileStore,
+                        "skipped: the database is recorded in opfs; a snapshot would hide it"
+                            .to_string(),
+                    ));
+                    Backend::Memory
+                }
+            };
+        }
+        Some(Backend::FileStore) if store => {
+            skipped.push((
+                Backend::Opfs,
+                "skipped: the database is recorded in the file store".to_string(),
+            ));
+            return Backend::FileStore;
+        }
+        _ => {}
+    }
+    match install_opfs().await {
+        Ok(()) => Backend::Opfs,
+        Err((reason, opfs_present)) => {
+            skipped.push((Backend::Opfs, reason));
+            if opfs_present {
+                // OPFS sync handles exist but the pool did not install: another Worker (tab)
+                // holds it. Never open a second copy beside it.
+                skipped.push((
+                    Backend::FileStore,
+                    "skipped: the OPFS database exists but is held (another tab?)".to_string(),
+                ));
+                return Backend::Memory;
+            }
+            if !store {
+                skipped.push((Backend::FileStore, "no file store attached".to_string()));
+                return Backend::Memory;
+            }
+            Backend::FileStore
+        }
+    }
+}
+
+/// The backend recorded in [`OWNER_PATH`]; a snapshot without a record is `file-store`.
+fn recorded_owner() -> Option<Backend> {
+    if !crate::rt::fs::is_persistent() {
+        return None;
+    }
+    match crate::rt::fs::read_to_string(OWNER_PATH).ok().as_deref() {
+        Some("opfs") => Some(Backend::Opfs),
+        Some("file-store") => Some(Backend::FileStore),
+        _ if crate::rt::fs::exists(SNAPSHOT_PATH).unwrap_or(false) => Some(Backend::FileStore),
+        _ => None,
+    }
+}
+
 /// Opens the global `Ad4mDb` on the chosen backend (`:memory:` before [`open_storage`]).
 /// `boot` calls it.
 pub(crate) fn open_database() -> Result<(), String> {
     let backend = backend().unwrap_or(Backend::Memory);
     match backend {
-        Backend::Opfs | Backend::IndexedDb => {
+        Backend::Opfs => {
             crate::db::Ad4mDb::init_global_instance(DB_FILE).map_err(|e| e.to_string())
         }
         Backend::Memory => {
@@ -157,20 +205,21 @@ pub(crate) fn open_database() -> Result<(), String> {
                     .map_err(|e| format!("database snapshot {SNAPSHOT_PATH}: {e}"))?;
             }
             crate::db::Ad4mDb::init_global_instance_with(conn).map_err(|e| e.to_string())?;
-            // The schema the open created or migrated is a change too.
-            snapshot()?;
+            // The schema the open created or migrated is a change too: the loop's first
+            // pass writes it.
             wasm_bindgen_futures::spawn_local(snapshot_loop());
             Ok(())
         }
     }
 }
 
-/// Writes the database's pending changes where they persist: the snapshot for
-/// [`Backend::FileStore`] (into `rt::fs`; `rt::fs::flush` then waits for the store). The
-/// other backends commit by themselves; nothing to do.
+/// Writes the database's pending changes where they persist, and fails if they did not.
+/// [`Backend::FileStore`]: writes the snapshot and waits until the file store settled it
+/// (`rt::fs::flush`), reporting a failed put. [`Backend::Opfs`]: a commit is durable when it
+/// returns; nothing is pending. Memory: nothing to do.
 pub async fn flush() -> Result<(), String> {
     if backend() == Some(Backend::FileStore) {
-        snapshot()?;
+        snapshot().await?;
     }
     Ok(())
 }
@@ -189,21 +238,6 @@ async fn install_opfs() -> Result<(), (String, bool)> {
         .await
         .map(|_| ())
         .map_err(|e| (format!("SAHPool install: {e:?}"), true))
-}
-
-async fn install_indexeddb() -> Result<(), String> {
-    if !global_has(&["indexedDB"]) {
-        return Err("no IndexedDB".to_string());
-    }
-    // Preload::All (the default): the database is in memory before `Connection::open`,
-    // because the VFS's reads are synchronous and IndexedDB's are not.
-    let cfg = relaxed_idb::RelaxedIdbCfgBuilder::new()
-        .vfs_name(STORE_NAME)
-        .build();
-    relaxed_idb::install::<WasmOsCallback>(&cfg, true)
-        .await
-        .map(|_| ())
-        .map_err(|e| format!("relaxed-idb install: {e:?}"))
 }
 
 /// Whether `createSyncAccessHandle` exists: a dedicated Worker with OPFS.
@@ -231,33 +265,39 @@ fn read_file(path: &str) -> Result<Vec<u8>, String> {
     crate::web::fs::read(path).map_err(|e| format!("{path}: {e}"))
 }
 
-/// Writes the snapshot when the database changed since the last one.
-fn snapshot() -> Result<(), String> {
-    let db = crate::db::Ad4mDb::global_instance();
-    let db = db
-        .lock()
-        .map_err(|_| "the database lock is poisoned".to_string())?;
-    let Some(db) = db.as_ref() else {
-        return Ok(());
+/// Writes the snapshot when the database changed since the last one that reached the
+/// store, and waits for the store. Marks it written only after the put settled, so a failed
+/// snapshot is written again by the next call.
+async fn snapshot() -> Result<(), String> {
+    let (changes, image) = {
+        let db = crate::db::Ad4mDb::global_instance();
+        let db = db
+            .lock()
+            .map_err(|_| "the database lock is poisoned".to_string())?;
+        let Some(db) = db.as_ref() else {
+            return Ok(());
+        };
+        let conn = db.connection();
+        let changes = conn.total_changes();
+        if SNAPSHOT_AT.with(|at| at.get()) == Some(changes) {
+            return Ok(());
+        }
+        let image = conn
+            .serialize(rusqlite::MAIN_DB)
+            .map_err(|e| format!("database snapshot: {e}"))?;
+        (changes, image.to_vec())
     };
-    let conn = db.connection();
-    let changes = conn.total_changes();
-    if SNAPSHOT_AT.with(|at| at.get()) == Some(changes) {
-        return Ok(());
-    }
-    let image = conn
-        .serialize(rusqlite::MAIN_DB)
-        .map_err(|e| format!("database snapshot: {e}"))?;
-    crate::rt::fs::write(SNAPSHOT_PATH, &*image).map_err(|e| e.to_string())?;
+    crate::rt::fs::write(SNAPSHOT_PATH, &image).map_err(|e| e.to_string())?;
+    crate::rt::fs::flush().await?;
     SNAPSHOT_AT.with(|at| at.set(Some(changes)));
     Ok(())
 }
 
 async fn snapshot_loop() {
     loop {
-        crate::rt::time::sleep(crate::rt::time::Duration::from_millis(SNAPSHOT_DELAY_MS)).await;
-        if let Err(e) = snapshot() {
+        if let Err(e) = snapshot().await {
             log::warn!("database snapshot: {e}");
         }
+        crate::rt::time::sleep(crate::rt::time::Duration::from_millis(SNAPSHOT_DELAY_MS)).await;
     }
 }
