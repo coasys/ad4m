@@ -10,6 +10,15 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
 | `test-sfu-capacity`: the executor's CPU, datagrams sent and media-loop passes per second for calls of 3, 8 and 16 participants in Chromium (under 2 min after the prepare step) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-capacity` does both) | nightly, `integration-tests-sfu-capacity` |
 | `test-sfu`: `sfu-cascade`, `sfu-session` (T20, T21), `sfu-mesh` (network baselines) | Holochain: `pnpm run prepare-test` | nightly, `integration-tests-sfu` |
 
+- **A scenario attaches its renegotiation wire before the join.** The SFU
+  publishes a joining peer's first offer as soon as it processes
+  `sfu.callJoin` and sends it again only 10 s later, so a wire attached after
+  the join leaves the peer without media for most of a media window. Join
+  with `joinWithRenegotiation` (`renegotiation.ts`; `clusterJoinNode` in
+  `users.ts` builds its node argument): it attaches the wire, follows cascade
+  redirects to `redirectTargets`, and holds offers until the join answer is
+  applied. `tests/sfu-renegotiation.unit.test.ts` (`pnpm run test-perf-unit`)
+  pins it.
 - **Browser suite (`tests/js/tests/sfu-browsers.test.ts`, helpers in
   `tests/js/helpers/sfu/browser/`).** Each user calls from its own
   Playwright browser context, loading `core/lib/index.js` from a loopback
