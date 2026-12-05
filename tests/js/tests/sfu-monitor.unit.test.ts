@@ -1,0 +1,170 @@
+import { expect } from "chai";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import sinon from "sinon";
+import { Monitor, type Tick, type Rules } from "../helpers/sfu/invariants.js";
+import { injectFault } from "../helpers/sfu/faults/inject.js";
+
+const rules: Rules = { recoverMs: 200, deadPairMs: 100, rosterConvergeMs: 100, rpcP95Ms: 50, rpcMaxMs: 100 };
+const names = ["a", "b", "c"];
+function ticks(at: number, count = at + 1): Tick[] {
+  return names.map((user) => ({
+    at, user, joined: true, participantId: `${user}-1`, incarnation: "1", rebuilds: 0,
+    roster: names.filter((n) => n !== user).map((n) => `${n}-1`),
+    pairs: names.filter((n) => n !== user).map((sender) => ({ receiver: user, sender: `${sender}-1`, audioPkts: count, videoPkts: count, videoFrames: count })),
+    intent: { audio: "send", video: "send" }, ice: [], rpcLatencyMs: [], rpcInFlight: [], errors: [], left: [], rebuildEvents: [], failures: [],
+  }));
+}
+function setup() {
+  const truth = new Set(names);
+  const monitor = new Monitor([], rules, () => truth, { evidence: false });
+  const feed = (at: number, edit: (t: Tick[]) => void = () => {}, count?: number) => {
+    const t = ticks(at, count); edit(t); monitor.observe(t, at); return t;
+  };
+  const violations = (rule: string) => monitor.result().violations.filter((v) => v.rule === rule);
+  return { monitor, truth, feed, violations };
+}
+
+describe("SFU Monitor", () => {
+  it("passes all six rules on a healthy call", () => {
+    const { feed, monitor } = setup(); feed(0); feed(50); feed(250); feed(300);
+    expect(monitor.result().violations).to.deep.equal([]);
+  });
+  it("flags a stalled pair outside faults", () => {
+    const { feed, violations } = setup(); feed(0); feed(50); feed(201, (t) => { t[0].pairs[0].videoFrames = 51; });
+    expect(violations("media")).to.have.length(1);
+  });
+  it("requires fresh media by the recovery deadline, including missing pairs", () => {
+    const { feed, monitor, violations } = setup(); feed(0);
+    monitor.addFault({ id: "f", kind: "loss", users: ["a"], start: 10, end: 100 });
+    feed(101); feed(301, (t) => { t[0].pairs = []; });
+    expect(violations("recovery")).to.have.length(1);
+  });
+  it("accepts media recovered from a baseline wholly after clear", () => {
+    const { feed, monitor } = setup(); feed(0);
+    monitor.addFault({ id: "f", kind: "loss", users: ["a"], start: 10, end: 100 });
+    feed(101); feed(150); feed(301);
+    expect(monitor.result().violations).to.deep.equal([]);
+  });
+  it("does not use a collection that straddled clear as recovery evidence", () => {
+    const { monitor, feed, violations } = setup(); feed(0);
+    monitor.addFault({ id: "f", kind: "loss", users: ["a"], start: 10, end: 100 });
+    monitor.observe(ticks(110), 90); feed(301);
+    expect(violations("recovery")).to.have.length(1);
+  });
+  for (const intent of ["muted", "removed", "receive-only"] as const) {
+    it(`${intent} tracks are not stalls`, () => {
+      const { feed, monitor } = setup();
+      const mute = (t: Tick[]) => { for (const s of t) s.intent = { audio: intent, video: intent }; };
+      feed(0, mute, 0); feed(500, mute, 0);
+      expect(monitor.result().violations).to.deep.equal([]);
+    });
+  }
+  it("starts a new media grace when a track is unmuted", () => {
+    const { feed, monitor } = setup();
+    feed(0, (t) => { for (const s of t) s.intent.video = "muted"; });
+    feed(500, () => {}, 1); feed(550);
+    expect(monitor.result().violations).to.deep.equal([]);
+  });
+  const rebuilt = (at: number, failure = false) => (t: Tick[]) => {
+    t[0].incarnation = "2"; t[0].rebuilds = 1;
+    t[0].rebuildEvents = [{ at, incarnation: "2", reason: "connection recreated" }];
+    if (failure) t[0].failures = [{ at: at - 1, kind: "ice", reason: "failed" }];
+  };
+  it("allows a rebuild inside a fault and its bounded recovery window", () => {
+    for (const at of [50, 250]) {
+      const { feed, monitor, violations } = setup(); feed(0);
+      monitor.addFault({ id: "f", kind: "cut", users: ["a"], start: 10, end: 100 });
+      feed(at, rebuilt(at)); expect(violations("rebuild")).to.deep.equal([]);
+    }
+  });
+  it("flags a rebuild outside recovery, even when sampled later", () => {
+    const { feed, monitor, violations } = setup(); feed(0);
+    monitor.addFault({ id: "f", kind: "cut", users: ["a"], start: 10, end: 100 });
+    feed(400, rebuilt(301)); expect(violations("rebuild")).to.have.length(1);
+  });
+  it("allows an ICE/SDP failure to cover a rebuild, but not forever", () => {
+    const { feed, violations } = setup(); feed(0); feed(50, rebuilt(50, true));
+    expect(violations("rebuild")).to.deep.equal([]);
+    feed(500, (t) => { rebuilt(500)(t); t[0].incarnation = "3"; t[0].rebuilds = 2; t[0].rebuildEvents[0].incarnation = "3"; });
+    expect(violations("rebuild")).to.have.length(1);
+  });
+  it("flags a silently changed incarnation without a rebuild event", () => {
+    const { feed, violations } = setup(); feed(0); feed(50, (t) => { t[0].incarnation = "2"; });
+    expect(violations("rebuild")).to.have.length(1);
+  });
+  it("bounds roster convergence from scenario truth, not the observed roster", () => {
+    const { feed, violations } = setup(); feed(0, (t) => { t[0].roster = []; });
+    feed(101, (t) => { t[0].roster = []; });
+    expect(violations("roster")).to.have.length(1);
+  });
+  it("allows a replacement id to converge without confusing a late old-id departure", () => {
+    const { feed, monitor, truth } = setup(); feed(0); truth.delete("b");
+    feed(50, (t) => { t[0].left = [{ at: 50, participantId: "b-1" }]; });
+    truth.add("b");
+    const replacement = (t: Tick[]) => {
+      t[1].participantId = "b-2";
+      for (const s of t) { s.roster = s.roster.map((p) => p === "b-1" ? "b-2" : p); for (const p of s.pairs) if (p.sender === "b-1") p.sender = "b-2"; }
+      t[0].left = [{ at: 75, participantId: "b-1" }];
+    };
+    feed(75, replacement); feed(150, replacement);
+    expect(monitor.result().violations).to.deep.equal([]);
+  });
+  it("flags unexpected participant-left even if the peer rejoins before sampling", () => {
+    const { feed, violations } = setup(); feed(0); feed(50, (t) => { t[0].left = [{ at: 25, participantId: "b-1" }]; });
+    expect(violations("departure")).to.have.length(1);
+  });
+  it("flags completed RPC maximum and p95", () => {
+    for (const ms of [75, 101]) {
+      const { feed, violations } = setup(); feed(0); feed(150, (t) => { t[0].rpcLatencyMs = [{ id: "r", method: "sfu.callResume", start: 1, at: 1 + ms, ms }]; });
+      expect(violations("rpc")).to.have.length(1);
+    }
+  });
+  it("counts ages of RPCs still in flight", () => {
+    const { feed, violations } = setup(); feed(0); feed(150, (t) => { t[0].rpcInFlight = [{ id: "hung", method: "sfu.callResume", start: 1 }]; });
+    expect(violations("rpc")).to.have.length(1);
+  });
+  it("exempts RPCs overlapping faults but catches ones hung beyond recovery", () => {
+    const { feed, monitor, violations } = setup(); feed(0);
+    monitor.addFault({ id: "f", kind: "cut", users: ["a"], start: 10, end: 100 });
+    const pending = (t: Tick[]) => { t[0].rpcInFlight = [{ id: "r", method: "sfu.callResume", start: 20 }]; };
+    feed(150, pending); expect(violations("rpc")).to.deep.equal([]);
+    feed(401, pending); expect(violations("rpc")).to.have.length(1);
+  });
+  it("flags a dead receiver only when other receivers get every intended sender", () => {
+    const { feed, violations } = setup(); feed(0); feed(50);
+    feed(251, (t) => { for (const p of t[0].pairs) p.audioPkts = p.videoPkts = p.videoFrames = 51; });
+    expect(violations("asymmetric")).to.have.length(1);
+    const allDead = setup(); allDead.feed(0); allDead.feed(50); allDead.feed(251, () => {}, 51);
+    expect(allDead.violations("asymmetric")).to.deep.equal([]);
+  });
+  it("honours injector-owned windows on apply and clear", async () => {
+    const clock = sinon.useFakeTimers();
+    try {
+      const { feed, monitor } = setup(); feed(0);
+      let applied = false;
+      const fault = injectFault(monitor, { kind: "loss", apply: async () => { applied = true; }, clear: async () => { applied = false; } }, ["a"]);
+      await fault.apply(); expect(applied).to.equal(true);
+      feed(500, (t) => { t[0].pairs = []; });
+      await clock.tickAsync(500); await fault.clear(); expect(applied).to.equal(false);
+      feed(501); feed(550);
+      expect(monitor.result().violations).to.deep.equal([]);
+      expect(monitor.faults[0].end).to.equal(500);
+    } finally { clock.restore(); }
+  });
+  it("writes bounded evidence and replay metadata", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sfu-monitor-"));
+    try {
+      const monitor = new Monitor([], rules, () => new Set(names), { directory: dir, run: "unit", seed: 7, replay: "pnpm run test-sfu-monitor-unit" });
+      monitor.observe(ticks(0), 0); monitor.observe(ticks(30_000), 30_000);
+      const bad = ticks(30_200); bad[0].roster = []; monitor.observe(bad, 30_200);
+      monitor.observe(bad.map((t) => ({ ...t, at: 30_301 })), 30_301);
+      await monitor.stop();
+      const folder = readdirSync(join(dir, "unit"))[0];
+      const evidence = JSON.parse(readFileSync(join(dir, "unit", folder, "evidence.json"), "utf8"));
+      expect(evidence.seed).to.equal(7); expect(evidence.replay).to.contain("test-sfu-monitor-unit");
+      expect(evidence.ticks.every((t: Tick) => t.at >= 10_000)).to.equal(true);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
