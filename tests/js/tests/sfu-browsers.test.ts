@@ -167,7 +167,7 @@ describe("SFU: calls in real browsers, mixed, through the SDK", function () {
     };
     let before = await readAll();
     for (;;) {
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
       const now = await readAll();
       const problems = users.flatMap((user) =>
         users.filter((other) => other !== user).flatMap((other) =>
@@ -185,6 +185,7 @@ describe("SFU: calls in real browsers, mixed, through the SDK", function () {
             users.map((u) => `${u.name} (${u.kind}, ${short(u.did)}): ${JSON.stringify(now[u.name])}\n  console errors: ${JSON.stringify(u.consoleErrors.slice(-10))}`).join("\n"),
         );
       }
+      before = now;
     }
   }
 
@@ -306,7 +307,7 @@ describe("SFU: calls in real browsers, mixed, through the SDK", function () {
             });
             if (want(counted)) return;
             if (Date.now() > deadline) throw new Error(`${what} within ${timeoutMs / 1000} s; firefox listed: ${JSON.stringify(counted)}`);
-            await new Promise((resolve) => setTimeout(resolve, 100));
+            await new Promise((resolve) => setTimeout(resolve, 1_500));
           }
         };
         // Every other user lists both firefox devices; each firefox device lists the other.
