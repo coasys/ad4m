@@ -93,7 +93,8 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   network listener gets 403 `local-only`. It is on `agent.unlock`,
   `agent.signSessionStatement`, `identity.rekey`, `identity.custodyStatus`,
   `identity.inboxSealed`, `identity.prepareDevice`, `identity.endPrepared`, `identity.inbox`,
-  `identity.inboxAck`, `identity.unwrapRecordKey`, `identity.acceptJoin`, `identity.cancelJoin`,
+  `identity.inboxAck`, `identity.unwrapRecordKey`, `identity.signHolderFact`,
+  `identity.acceptJoin`, `identity.cancelJoin`,
   `runtime.quit` and `runtime.restart`, and `runtime.setConfig`
   refuses its `machine` keys the same way (the guard table in `api/AGENTS.md` marks them).
   An operator from a key login is never on this machine, so these refuse it too; it calls
@@ -262,7 +263,7 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   `ad4m-executor rekey`) gives the main agent a new wallet key and moves the places that hold
   its DID (`identity/rekey.rs`); tokens signed with the old key stop working. A perspective
   that is not open at the time keeps the retired DID as owner until a later unlock moves it.
-  `identity.custodyStatus` and `identity.inboxSealed` are the custody channel
+  `identity.custodyStatus`, `identity.inboxSealed` and `identity.signHolderFact` are the custody channel
   (`identity/custody.rs`): only the custody credential (a session with
   `Principal::Custody`) on a loopback listener opens it, never the admin credential,
   which an app's window may hold. The custody credential is no operator: off a loopback
