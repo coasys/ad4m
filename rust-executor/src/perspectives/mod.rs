@@ -23,7 +23,6 @@ pub(crate) mod flow_spawn;
 pub(crate) mod hardwired_class;
 pub(crate) mod hosted_status;
 pub(crate) mod ingest;
-pub mod link_rows;
 pub mod instances;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod interpretation;
@@ -36,6 +35,7 @@ mod interpretation_e2e;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod interpretation_harness_e2e;
+pub mod link_rows;
 // `pub(crate)` so test modules outside `perspectives` (e.g. the MCP flow
 // tools, which read flow state through the same loaders) can seed a real
 // `PerspectiveInstance` instead of duplicating the setup. Still `#[cfg(test)]`,

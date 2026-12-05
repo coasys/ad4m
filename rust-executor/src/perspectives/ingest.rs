@@ -81,12 +81,12 @@ impl PerspectiveInstance {
         };
         // A tombstone ends only a Shared link (`monotonic::ends`), so its
         // removals need no Local check; `fold_into` publishes them.
+        let mut retracted_removed = Vec::with_capacity(effects.retracted.len());
         for retracted in &effects.retracted {
-            if let Err(e) = self
-                .sparql_store
-                .remove_link(&LinkExpression::from(retracted.clone()))
-            {
-                log::warn!("Failed to remove retracted link from SPARQL store: {:?}", e);
+            let link = LinkExpression::from(retracted.clone());
+            match self.sparql_store.remove_link(&link) {
+                Ok(()) => retracted_removed.push(link),
+                Err(e) => log::warn!("Failed to remove retracted link from SPARQL store: {:?}", e),
             }
         }
         let removals = diff
@@ -105,17 +105,16 @@ impl PerspectiveInstance {
             removals,
         };
         // The durable copy on wasm32 (no-op on native): what the store took, and the links
-        // a tombstone retracted.
-        let retracted: Vec<LinkExpression> = effects
-            .retracted
-            .iter()
-            .cloned()
-            .map(LinkExpression::from)
+        // a tombstone retracted that the store did remove. A peer's diff has no caller to
+        // fail: a row write that failed is latched for `web::db::flush` (and logged).
+        let removed: Vec<LinkExpression> = retracted_removed
+            .into_iter()
             .chain(applied.removals.iter().cloned())
             .collect();
-        super::link_rows::mirror(
+        let _ = super::link_rows::mirror(
             &self.persisted.load().uuid,
-            &retracted,
+            &self.sparql_store,
+            &removed,
             &applied.additions,
             false,
         );

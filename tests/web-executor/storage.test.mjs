@@ -51,6 +51,15 @@ const cases = [
     ]);
     const gone = await ad4m.perspective.addLink(uuid, { source: 'test://a3/s', predicate: 'test://a3/p', target: 'test://a3/gone' });
     await ad4m.perspective.removeLink(uuid, gone);
+    // Lal P1 (#2092): the same expression handed in again, then with a bad signature. The
+    // store keeps the agent's proof and verdict; so must the row.
+    const resubmitted = await ad4m.perspective.addLink(uuid, { source: 'test://a3/s', predicate: 'test://a3/p', target: 'test://a3/four' });
+    await ad4m.perspective.addLinkExpression(uuid, resubmitted);
+    await ad4m.perspective.addLinkExpression(uuid, { ...resubmitted, proof: { ...resubmitted.proof, signature: '00' } });
+    // Lal P2 (#2092): a link signed with a non-canonical target, removed by the spelling the
+    // store reads it back with.
+    const spaced = await ad4m.perspective.addLink(uuid, { source: 'test://a3/s', predicate: 'test://a3/p', target: 'literal:string:a b' });
+    await ad4m.perspective.removeLink(uuid, { ...spaced, data: { ...spaced.data, target: 'literal:string:a%20b' } });
     await host.terminate(); // flushes: snapshot + file store
     const stored = (await readdir(dir)).map(decodeURIComponent);
     if (!stored.some((f) => f.endsWith('ad4m_db.sqlite'))) fail(`stored: ${stored}`);
@@ -65,7 +74,7 @@ const cases = [
     // A3: the links are back in Oxigraph, the removed one stays removed.
     const links = await ad4m.perspective.queryLinks(uuid, { source: 'test://a3/s' });
     const targets = links.map((l) => l.data.target).sort().join(',');
-    if (targets !== 'test://a3/one,test://a3/three,test://a3/two') fail(`links after restart: ${targets}`);
+    if (targets !== 'test://a3/four,test://a3/one,test://a3/three,test://a3/two') fail(`links after restart: ${targets}`);
     // The agent signed them: they come back with the verdict they were stored with.
     const verdicts = [...new Set(links.map((l) => l.verdict?.kind ?? JSON.stringify(l.verdict)))].join(',');
     if (verdicts !== 'valid') fail(`verdicts after restart: ${verdicts}`);

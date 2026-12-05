@@ -44,7 +44,7 @@ impl PerspectiveInstance {
     async fn import_and_refresh(&self, path: &Path) -> Result<LinkImportStats, Error> {
         let this = self.clone();
         let path = path.to_path_buf();
-        let stats = crate::rt::spawn_blocking(move || {
+        let (stats, resynced) = crate::rt::spawn_blocking(move || {
             // `persist_lock` first, as `persist_link_diff` takes it: a diff's tombstone
             // effects and `commit_batch_if`'s expectations are read and written under it,
             // and the load must land before or after them, never between.
@@ -53,24 +53,17 @@ impl PerspectiveInstance {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let stats = this.sparql_store.import_links_file(&path)?;
-            // wasm32: the store is in memory, so its links are written to SQLite again as
-            // rows (`link_rows`). An import is rare; it rewrites every row, in one write.
-            #[cfg(target_arch = "wasm32")]
-            {
-                let uuid = this.persisted.load().uuid.clone();
-                let links: Vec<crate::types::LinkExpression> = this
-                    .sparql_store
-                    .get_all_links(&crate::perspectives::sparql_store::EvalStop::none())?
-                    .into_iter()
-                    .map(crate::types::LinkExpression::from)
-                    .collect();
-                crate::perspectives::link_rows::forget(&uuid);
-                crate::perspectives::link_rows::mirror(&uuid, &[], &links, false);
-            }
+            // wasm32: the store is in memory, so its rows are replaced by what it now holds,
+            // in one SQLite transaction that keeps each link's `own` (`link_rows::resync`).
+            // A failure fails the import and is latched for `web::db::flush`.
+            let resynced = crate::perspectives::link_rows::resync(
+                &this.persisted.load().uuid,
+                &this.sparql_store,
+            );
             // In the write itself, with no await after the store write: a shape cached
             // from the old graph must not outlive the load.
             this.clear_shape_cache();
-            Ok::<_, Error>(stats)
+            Ok::<_, Error>((stats, resynced))
         })
         .await
         .map_err(|e| anyhow::anyhow!("import task join: {}", e))??;
@@ -118,6 +111,8 @@ impl PerspectiveInstance {
                 e
             )
         })?;
+        // The store holds the import either way; the rows did not take it.
+        resynced?;
         Ok(stats)
     }
 }

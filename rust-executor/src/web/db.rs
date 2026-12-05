@@ -23,10 +23,10 @@
 //!
 //! The installed VFS is SQLite's default, so `Ad4mDb`'s unchanged `Connection::open` and
 //! everything kept in that database (settings, AI endpoints with their API keys,
-//! perspectives' handles, pending diffs) use it. The KelCache is stubbed on wasm and not in
+//! perspectives' handles, pending diffs, and since A3 their link rows) use it. The KelCache is stubbed on wasm and not in
 //! it. **The whole database is unencrypted at rest**, `ai_endpoints.api_key` included, in
 //! OPFS or the file store alike: anyone with the origin's storage reads it. Perspectives'
-//! link stores are Oxigraph in memory until A3.
+//! Oxigraph stores are in memory, rebuilt at boot from the link rows (A3).
 //!
 //! One Worker owns an SAHPool directory: a second tab's install fails on the held handles,
 //! and its choice is `memory`, never a second copy beside the OPFS one. Multi-tab is A4 (a
@@ -217,12 +217,15 @@ pub(crate) fn open_database() -> Result<(), String> {
 /// [`Backend::FileStore`]: writes the snapshot and waits until the file store settled it
 /// (its own put only), reporting a failed put; other files' puts are `rt::fs::flush`'s.
 /// [`Backend::Opfs`]: a commit is durable when it returns; nothing is pending. Memory: nothing
-/// to do.
+/// to do. Also fails, once, with a link row write that failed since the last flush.
 pub async fn flush() -> Result<(), String> {
+    // A link row SQLite did not take (phase A3, `perspectives::link_rows`): latched there,
+    // reported here once, after the snapshot of what it did take.
+    let rows = crate::perspectives::link_rows::take_error();
     if backend() == Some(Backend::FileStore) {
         snapshot().await?;
     }
-    Ok(())
+    rows.map_or(Ok(()), Err)
 }
 
 async fn install_opfs() -> Result<(), (String, bool)> {
