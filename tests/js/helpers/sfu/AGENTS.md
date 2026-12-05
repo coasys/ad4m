@@ -134,7 +134,9 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   Muted, removed and receive-only tracks owe no media. Audio and video keep
   independent readiness and stall clocks. Missing observations retain their
   counter baselines; only explicit identity/connection replacement resets them.
-  `telemetry.ts` records SDK rebuild reason/time and physical connections.
+  `telemetry.ts` records SDK rebuild peer/reason/time and physical connections.
+  Both evidence sources use one authorization decision covering either endpoint
+  of a mesh connection, bounded fault recovery, ICE/SDP failure and explicit rejoin.
   Receiver tracks bind mesh connections to public participant streams; closed
   connection records survive sampling gaps. A replacement of a bound connection
   is judged even without a recovery event; a new peer's first receiving

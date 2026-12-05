@@ -46,9 +46,9 @@ export function createTelemetry(api: any) {
     sendBroadcast: "neighbourhood.sendBroadcast", onlineAgents: "neighbourhood.onlineAgents",
     ownOnlineStatus: "neighbourhood.ownOnlineStatus", setOnlineStatus: "neighbourhood.setOnlineStatus",
   };
-  const rebuild = (reason: string) => {
+  const rebuild = (reason: string, peer?: string) => {
     incarnation++;
-    rebuildEvents.push({ at: Date.now(), incarnation: String(incarnation), reason, connection: `${rpcEpoch}:${connectionId}` });
+    rebuildEvents.push({ at: Date.now(), incarnation: String(incarnation), reason, peer, connection: `${rpcEpoch}:${connectionId}` });
   };
   for (const [name, method] of Object.entries(methods)) {
     if (typeof api[name] !== "function") continue;
@@ -85,7 +85,7 @@ export function createTelemetry(api: any) {
       session.on("participant-left", (p: any) => { roster.delete(key(p)); left.push({ at: Date.now(), participantId: key(p) }); });
       for (const event of ["participant-joined", "participant-updated", "stream-added"]) session.on(event, bindConnections);
       session.on("peer-recovery", (peer: string, attempt: { rung: string }) => {
-        if (attempt?.rung === "rebuild") rebuild(`mesh rebuild of ${peer}`);
+        if (attempt?.rung === "rebuild") rebuild(`mesh rebuild of ${peer}`, peer);
       });
     },
     connection(pc: RTCPeerConnection) {

@@ -14,7 +14,7 @@ export interface PairView {
   videoPkts: number;
   videoFrames: number;
 }
-export interface Rebuild { at: number; incarnation: string; reason: string; connection?: string }
+export interface Rebuild { at: number; incarnation: string; reason: string; connection?: string; peer?: string }
 export interface Connection { incarnation: string; at: number; ice: string; session: number; peers: string[] }
 export interface Failure { at: number; kind: "ice" | "sdp"; reason: string }
 export interface RpcPending { id: string; method: string; start: number }
@@ -273,27 +273,28 @@ export class Monitor {
       if (previous?.incarnation === connection.incarnation || previous && previous.at > connection.at) continue;
       this.connections.set(key, connection);
       if (!previous) continue; // A new mesh peer's first receiving connection.
-      const remote = [...this.membership].reverse().flatMap((m) => [...m.ids]).find(([, id]) => id === peer)?.[0];
-      const users = [tick.user, ...(remote ? [remote] : [])];
-      const rejoined = this.membership.some((m) => m.at >= previous.at && m.at <= connection.at && users.some((u) => !m.users.has(u)));
-      const failure = [...(old?.failures ?? []), ...tick.failures].some((f) => f.at <= connection.at && connection.at - f.at <= this.rules.recoverMs);
-      if (!rejoined && !events.some((e) => e.connection === connection.incarnation)) {
-        this.metrics.rebuilds++;
-        if (!this.covered(users, connection.at).length && !failure) this.fail("rebuild", connection.at, `physical:${key}:${connection.incarnation}`,
-          `${tick.user} replaced physical connection to ${peer} (${previous.incarnation} -> ${connection.incarnation}) without a rebuild record`, tick.user);
+      if (!events.some((e) => e.connection === connection.incarnation && (!e.peer || e.peer === peer))) {
+        this.judgeRebuild(tick, old, {
+          at: connection.at, incarnation: connection.incarnation, peer,
+          reason: `replaced physical connection to ${peer} (${previous.incarnation} -> ${connection.incarnation}) without a rebuild record`,
+        }, `physical:${key}:${connection.incarnation}`, previous.at);
       }
     }
-    // A user-directed leave/rejoin starts another call; it is not an autonomous rebuild.
-    if (old && this.membership.some((m) => m.at >= old!.at && m.at <= tick.at && !m.users.has(tick.user))) old = undefined;
     if (old && tick.incarnation !== old.incarnation && events.every((e) => e.incarnation !== tick.incarnation)) events.push({ at: tick.at, incarnation: tick.incarnation, reason: "incarnation changed without a rebuild record" });
     if (old && tick.rebuilds > old.rebuilds && !events.length) events.push({ at: tick.at, incarnation: tick.incarnation, reason: "rebuild count increased without a record" });
-    for (const event of events) {
-      const key = `rebuild:${tick.user}:${event.at}:${event.incarnation}`;
-      if (this.seen.has(key)) continue;
-      this.seen.add(key); this.metrics.rebuilds++;
-      const failure = [...(old?.failures ?? []), ...tick.failures].some((f) => f.at <= event.at && event.at - f.at <= this.rules.recoverMs);
-      if (!this.covered([tick.user], event.at).length && !failure) this.fail("rebuild", event.at, key, `${tick.user} rebuilt ${event.incarnation}: ${event.reason}`, tick.user);
-    }
+    for (const event of events) this.judgeRebuild(tick, old, event, `rebuild:${tick.user}:${event.at}:${event.incarnation}`);
+  }
+  /** Physical replacements and SDK reports use the same endpoint-aware authorization. */
+  private judgeRebuild(tick: Tick, old: Tick | undefined, event: Rebuild, key: string, since = old?.at): void {
+    if (this.seen.has(key)) return;
+    this.seen.add(key);
+    const remote = [...this.membership].reverse().flatMap((m) => [...m.ids]).find(([, id]) => id === event.peer)?.[0];
+    const users = [tick.user, ...(remote ? [remote] : [])];
+    // A user-directed leave/rejoin starts another call, not an autonomous rebuild.
+    if (since !== undefined && this.membership.some((m) => m.at >= since && m.at <= event.at && users.some((u) => !m.users.has(u)))) return;
+    this.metrics.rebuilds++;
+    const failure = [...(old?.failures ?? []), ...tick.failures].some((f) => f.at <= event.at && event.at - f.at <= this.rules.recoverMs);
+    if (!this.covered(users, event.at).length && !failure) this.fail("rebuild", event.at, key, `${tick.user} rebuilt ${event.incarnation}: ${event.reason}`, tick.user);
   }
   private checkDepartures(tick: Tick): void {
     for (const event of tick.left) {
