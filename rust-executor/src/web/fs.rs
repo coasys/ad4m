@@ -79,8 +79,29 @@ pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> io::Result
             .borrow_mut()
             .insert(path.as_ref().to_path_buf(), contents.as_ref().to_vec())
     });
-    put(path.as_ref(), contents.as_ref());
+    put(path.as_ref(), contents.as_ref(), true);
     Ok(())
+}
+
+/// Stores `contents` at `path` like [`write`], then waits until the store settled this put
+/// only, and fails with its error. Other puts are not waited for, and their failures stay
+/// latched for [`flush`]; this put's failure is reported here, not latched (the caller owns
+/// it; it is still logged). `Ok` once the map has the file when no store is attached.
+pub async fn write_and_wait<P: AsRef<Path>, C: AsRef<[u8]>>(
+    path: P,
+    contents: C,
+) -> Result<(), String> {
+    FILES.with(|files| {
+        files
+            .borrow_mut()
+            .insert(path.as_ref().to_path_buf(), contents.as_ref().to_vec())
+    });
+    let Some(settled) = put(path.as_ref(), contents.as_ref(), false) else {
+        return Ok(());
+    };
+    // Resolves with the error text, or undefined; never rejects.
+    let outcome = JsFuture::from(settled).await.unwrap_or(JsValue::UNDEFINED);
+    outcome.as_string().map_or(Ok(()), Err)
 }
 
 /// Nothing to do: there are no directories.
@@ -147,7 +168,7 @@ pub async fn restore(store: js_sys::Object) -> Result<usize, String> {
     });
     STORE.with(|slot| *slot.borrow_mut() = Some(store));
     for (path, bytes) in only_in_map {
-        put(&path, &bytes);
+        put(&path, &bytes, true);
     }
     Ok(count)
 }
@@ -174,10 +195,12 @@ pub fn unsettled_puts() -> usize {
     UNSETTLED.with(Cell::get)
 }
 
-fn put(path: &Path, contents: &[u8]) {
-    let Some(store) = STORE.with(|store| store.borrow().clone()) else {
-        return;
-    };
+/// Starts the store's put of `contents` at `path`; `None` without a store. Returns a promise
+/// that resolves once the put settled: with the error text when it failed, else undefined.
+/// `latch`: a failure is also latched for [`flush`]; without it, only the returned promise
+/// carries it.
+fn put(path: &Path, contents: &[u8], latch: bool) -> Option<js_sys::Promise> {
+    let store = STORE.with(|store| store.borrow().clone())?;
     let started = method(&store, "put").and_then(|put| {
         put.call2(
             &store,
@@ -192,15 +215,24 @@ fn put(path: &Path, contents: &[u8]) {
     };
     let display = path.display().to_string();
     UNSETTLED.with(|n| n.set(n.get() + 1));
+    let mut done: Option<js_sys::Function> = None;
+    let settled = js_sys::Promise::new(&mut |resolve, _reject| done = Some(resolve));
     // Settles the put: logs and latches a failure (so a write nobody flushes is not silent,
     // and the rejection is never unhandled), then opens the barrier when it was the last.
     wasm_bindgen_futures::spawn_local(async move {
+        let mut outcome = JsValue::UNDEFINED;
         if let Err(e) = JsFuture::from(promise).await {
             let message = format!("file store put {display}: {}", js_text(&e));
             log::error!("rt::fs: could not persist: {message}");
-            FIRST_ERROR.with(|error| {
-                error.borrow_mut().get_or_insert(message);
-            });
+            outcome = JsValue::from_str(&message);
+            if latch {
+                FIRST_ERROR.with(|error| {
+                    error.borrow_mut().get_or_insert(message);
+                });
+            }
+        }
+        if let Some(done) = done {
+            let _ = done.call1(&JsValue::UNDEFINED, &outcome);
         }
         let left = UNSETTLED.with(|n| {
             n.set(n.get() - 1);
@@ -212,6 +244,7 @@ fn put(path: &Path, contents: &[u8]) {
             }
         }
     });
+    Some(settled)
 }
 
 fn method(store: &js_sys::Object, name: &str) -> Result<js_sys::Function, String> {

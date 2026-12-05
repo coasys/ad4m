@@ -215,8 +215,9 @@ pub(crate) fn open_database() -> Result<(), String> {
 
 /// Writes the database's pending changes where they persist, and fails if they did not.
 /// [`Backend::FileStore`]: writes the snapshot and waits until the file store settled it
-/// (`rt::fs::flush`), reporting a failed put. [`Backend::Opfs`]: a commit is durable when it
-/// returns; nothing is pending. Memory: nothing to do.
+/// (its own put only), reporting a failed put; other files' puts are `rt::fs::flush`'s.
+/// [`Backend::Opfs`]: a commit is durable when it returns; nothing is pending. Memory: nothing
+/// to do.
 pub async fn flush() -> Result<(), String> {
     if backend() == Some(Backend::FileStore) {
         snapshot().await?;
@@ -287,8 +288,9 @@ async fn snapshot() -> Result<(), String> {
             .map_err(|e| format!("database snapshot: {e}"))?;
         (changes, image.to_vec())
     };
-    crate::rt::fs::write(SNAPSHOT_PATH, &image).map_err(|e| e.to_string())?;
-    crate::rt::fs::flush().await?;
+    // Waits for this put only: another file's failed put stays latched for `rt::fs::flush`
+    // (the loop below only logs, so draining the latch here would lose it).
+    crate::web::fs::write_and_wait(SNAPSHOT_PATH, &image).await?;
     SNAPSHOT_AT.with(|at| at.set(Some(changes)));
     Ok(())
 }
