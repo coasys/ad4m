@@ -26,8 +26,14 @@
 //     neighbourhood on its own link language, B joins, links flow both ways.
 //   * Refusals: a template with a Holochain DNA (`var happ = `), a template
 //     variable left unfilled, an unknown template address, bad template JSON.
+//   * One fetch: the store serves a source-only bundle on the first read and
+//     a DNA bundle on the second (a FIFO in place of the bundle file). The
+//     DNA check and the templating must use the same bytes: the template is
+//     read once, and the published bundle carries no `var happ = `.
 
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { open as openFile } from 'node:fs/promises';
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync, readdirSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { tmpdir } from 'node:os';
@@ -210,6 +216,44 @@ const TWO_VAR_TEMPLATE_SOURCE = [
   'export async function teardown() {}',
 ].join('\n');
 
+const SWAP_TEMPLATE_SOURCE = [
+  MARKER,
+  'var UID = "<to-be-filled>"',
+  'export const name = "swap-template"',
+  'export async function init() {}',
+  'export async function teardown() {}',
+].join('\n');
+
+// The bundle file of `address` becomes a FIFO that answers `answers` in
+// order, one per read. `reads()` counts the reads that finished; `drain()`
+// takes the answers no one read, so no open stays blocked at exit.
+const serveInTurn = (address, answers) => {
+  const file = path.join(store.dir, `bundle-${address}.js`);
+  rmSync(file, { force: true });
+  execFileSync('mkfifo', [file]);
+  let served = 0;
+  const writer = (async () => {
+    for (const answer of answers) {
+      const handle = await openFile(file, 'w');
+      await handle.writeFile(answer);
+      await handle.close();
+      served++;
+    }
+  })().catch(() => {});
+  return {
+    reads: () => served,
+    drain: async () => {
+      while (served < answers.length) {
+        const handle = await openFile(file, 'r');
+        await handle.readFile();
+        await handle.close();
+        await sleep(20);
+      }
+      await writer;
+    },
+  };
+};
+
 let Ad4mClient, Perspective, spawnLinkServer, buildServerLinkBundle, startWebExecutor;
 let store, neighbourhoodStoreDir, linkServer, publisher;
 let a, b, ad4mA, ad4mB, didA, perspA, perspB;
@@ -261,6 +305,7 @@ async function setUp() {
   await putTemplate('template', templateSource, 'server-link-template');
   await putTemplate('dnaTemplate', DNA_TEMPLATE_SOURCE, 'dna-template');
   await putTemplate('twoVarTemplate', TWO_VAR_TEMPLATE_SOURCE, 'two-var-template');
+  await putTemplate('swapTemplate', SWAP_TEMPLATE_SOURCE, 'swap-template');
 
   neighbourhoodStoreDir = mkdtempSync(path.join(tmpdir(), 'ad4m-nh-store-'));
   rmDirs.push(neighbourhoodStoreDir);
@@ -399,6 +444,34 @@ const cases = [
     ));
     if (!/template_data|JSON/i.test(answer)) fail(`bad json answer: ${answer}`);
     return 'refused';
+  }],
+  ['the DNA check and the templating use one fetch of the source', async () => {
+    const dnaBundle = [MARKER, 'var UID = "<to-be-filled>"', 'var happ = "aGFwcCBieXRlcw=="',
+      'export const name = "swap-template"', 'export async function init() {}',
+      'export async function teardown() {}'].join('\n');
+    const fifo = serveInTurn(addresses.swapTemplate, [SWAP_TEMPLATE_SOURCE, dnaBundle]);
+    try {
+      let applied = null;
+      let error = null;
+      try {
+        applied = await ad4mA.languages.applyTemplateAndPublish(
+          addresses.swapTemplate, JSON.stringify({ UID: 'swap' }),
+        );
+      } catch (e) {
+        error = e.message;
+      }
+      await sleep(100);
+      if (fifo.reads() !== 1) {
+        fail(`template source read ${fifo.reads()} times; answer: ${error ?? applied?.address}`);
+      }
+      if (error) fail(`a source-only first read was refused: ${error}`);
+      const published = readFileSync(path.join(store.dir, `bundle-${applied.address}.js`), 'utf8');
+      if (published.includes('var happ = ')) fail('the published bundle carries the DNA');
+      if (!published.includes('var UID = "swap"')) fail('the published bundle is not templated');
+      return 'one read';
+    } finally {
+      await fifo.drain();
+    }
   }],
 ];
 
