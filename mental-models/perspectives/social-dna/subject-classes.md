@@ -20,7 +20,7 @@ Writes: `perspective.mutate` is the one model write RPC (`instances::mutate`). I
 
 | Op | Runs |
 |---|---|
-| `create` (`class`, `id?`, `values`, `parent?`) | constructor actions, then the setter of each value; required properties must be present; `parent` adds it to a parent's relation or links it under a predicate |
+| `create` (`class`, `id?`, `values`, `parent?`) | constructor actions, then the setter of each value; required properties must be present; `parent: { id }` uses the parent's own `children` relation, else `ad4m://has_child` ([containment reads](../querying/model-queries.md)); `{ id, relation, model? }` selects a relation, and `{ id, predicate }` writes a plain link |
 | `update` (`class`, `id`, `set`, `add`, `remove`) | setters for `set` (`null` or `""` clears; an array on a relation sets its members), then the remover and adder of each collection item |
 | `delete` (`class`, `id`) | destructor actions, else the links of the class's declared predicates; then every link that points at the instance |
 
@@ -37,7 +37,7 @@ Reads go through [Model queries](../querying/model-queries.md). `perspective.sub
 - [perspectives/shacl_parser.rs](../../../rust-executor/src/perspectives/shacl_parser.rs): `SHACLShape`, `PropertyShape`, `AD4MAction`, `shape_links`, `shape_from_links`, `is_own_link`, `parse_shacl_to_links`, `class_name_of`.
 - [perspectives/perspective_instance/shapes.rs](../../../rust-executor/src/perspectives/perspective_instance/shapes.rs): `register_shapes`, `shapes`, `RegisterResult`, `ShapeSummary`.
 - [perspectives/perspective_instance.rs](../../../rust-executor/src/perspectives/perspective_instance.rs): `Command`, `Action`, `create_subject_raw`, `execute_commands`, `apply_collection_ordering`, `get_constructor_actions`, `resolve_property_value`.
-- [perspectives/instances/](../../../rust-executor/src/perspectives/instances): `mutate.rs` (`mutate`, `MutateOp`, `ParentRef`, `Returns`) plans the ops of `perspective.mutate` over the validated writes in `write.rs` (`create`, `update`, `remove`, `add_to_collection`, `remove_from_collection`), which the MCP `instance_*` tools share; the RPC is in [api/perspective_instances_ws.rs](../../../rust-executor/src/api/perspective_instances_ws.rs).
+- [perspectives/instances/](../../../rust-executor/src/perspectives/instances): [mutate.rs](../../../rust-executor/src/perspectives/instances/mutate.rs) (`mutate`, `MutateOp`, `ParentRef`, `Returns`) plans the ops of `perspective.mutate` over the validated writes in `write.rs` (`create`, `update`, `remove`, `add_to_collection`, `remove_from_collection`), which the MCP `instance_*` tools share; the RPC is in [api/perspective_instances_ws.rs](../../../rust-executor/src/api/perspective_instances_ws.rs).
 - [perspectives/perspective_instance/abstract_classes.rs](../../../rust-executor/src/perspectives/perspective_instance/abstract_classes.rs), [model_query/abstract_classes.rs](../../../rust-executor/src/perspectives/model_query/abstract_classes.rs), [model_query/builtin_classes.rs](../../../rust-executor/src/perspectives/model_query/builtin_classes.rs).
 - [perspectives/subject_classes_of.rs](../../../rust-executor/src/perspectives/subject_classes_of.rs), [perspectives/ordering/](../../../rust-executor/src/perspectives/ordering).
 - MCP tools generated from SHACL: [mcp/shacl.rs](../../../rust-executor/src/mcp/shacl.rs), [mcp/tools/dynamic.rs](../../../rust-executor/src/mcp/tools/dynamic.rs).
