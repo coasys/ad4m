@@ -18,7 +18,9 @@ JS calls and sends the core's `log` records to the console.
 - `js/` (erasable TypeScript: Node runs it as it is; a bundler builds the browser side):
   `WorkerSocket.ts` (`WorkerHost`, and the WebSocket surface `ApiClient` uses: each socket is
   one connection), `worker.ts` (the Worker's side), `node.ts` + `node-worker.ts`
-  (`worker_threads`), `browser.ts` + `browser-worker.ts` (a module Worker), `protocol.ts`
+  (`worker_threads`), `browser.ts` + `browser-worker.ts` (a module Worker; `startTabExecutor` shares one Worker per
+  origin), `multitab.ts` (Web Locks leader election and the BroadcastChannel relay followers'
+  sockets take; `tests/web-executor/multitab.test.mjs`), `protocol.ts`
   (the messages), `language-host.ts` (the page's languages behind the fixed export table;
   `serveCore` registers the host at boot, and the one test fixture only when the boot
   message's `testFixture` asks for it — `node.ts`'s test option, never a production boot),

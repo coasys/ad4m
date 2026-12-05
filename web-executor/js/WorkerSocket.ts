@@ -15,12 +15,26 @@ type Listener = (event: any) => void
 
 const CLOSE_GOING_AWAY = 1001
 
-interface SocketEnd {
+/** One socket's end as its backend sees it: frames in, and its close. */
+export interface SocketEnd {
   deliver(text: string): void
   ended(code: number, reason: string, wasClean: boolean): void
 }
 
-export class WorkerHost {
+/**
+ * What a WorkerSocket talks to: a `WorkerHost` (this tab's Worker), or a multi-tab
+ * follower's relay to the leader tab (`multitab.ts`).
+ */
+export interface SocketBackend {
+  readonly deadReason: string | null
+  readonly deadCode: number
+  /** Opens one connection; null when none opens any more. */
+  _open(socket: SocketEnd): number | null
+  _send(cid: number, text: string): void
+  _close(cid: number, tellWorker: boolean): void
+}
+
+export class WorkerHost implements SocketBackend {
   /** Resolves with the reason once the Worker is dead; every socket is then closed. */
   readonly dead: Promise<string>
   /** Resolves when the core booted; rejects if the Worker dies first. */
@@ -144,7 +158,8 @@ function callListener(listener: Listener, self: unknown, event: object): void {
   }
 }
 
-function makeWorkerSocket(host: WorkerHost) {
+/** The WebSocket class whose sockets are connections of `host`. */
+export function makeWorkerSocket(host: SocketBackend) {
   return class WorkerSocket {
     static readonly CONNECTING = 0
     static readonly OPEN = 1

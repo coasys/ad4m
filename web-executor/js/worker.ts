@@ -77,12 +77,15 @@ export function serveCore(
   core: WebExecutorCore,
   port: Port,
   files?: () => Promise<FileStore | null>,
+  /** Runs after the `worker.close` ack was posted: the browser entry closes its Worker. */
+  closed?: () => void,
 ): ServedCore {
   const connections = new Map<number, CoreConnection>()
   let calls: Record<string, (args: never) => Promise<unknown>> | null = null
   let booted = false
   let booting = false
   let deadReason: string | null = null
+  let closing = false
   let panicMessage: string | null = null
   const waiting: ToWorker[] = []
 
@@ -122,6 +125,10 @@ export function serveCore(
     switch (message.op) {
       case 'connect': guarded(() => {
         const cid = message.cid
+        if (closing) {
+          port.post({ op: 'closed', cid, code: 1001, reason: 'the web executor is stopping' })
+          return
+        }
         connections.set(cid, core.connect(
           (text) => port.post({ op: 'frame', cid, text }),
           () => {
@@ -210,6 +217,18 @@ export function serveCore(
         'files.status': async () => ({ persistent: core.files_persistent() }),
         // Phase A2: the database's backend, `{ backend, persistent, skipped }`.
         'storage.status': async () => JSON.parse(core.storage_status()),
+        // A planned stop (stop.ts): flush once more, end every connection, take no new one,
+        // and ack; the entry's `closed` then ends the Worker (its OPFS handles with it).
+        'worker.close': async () => {
+          await core.flush_database()
+          closing = true
+          for (const [cid, connection] of [...connections]) {
+            connections.delete(cid)
+            connection.close()
+          }
+          if (closed) setTimeout(closed, 0)
+          return { closed: true }
+        },
       }
       if (message.testFixture) {
         languageHost.register(TEST_FIXTURE_LANGUAGE, testLanguageFixture(core))
