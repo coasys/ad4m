@@ -52,9 +52,12 @@ export type WebExecutorOptions = {
    * used; a build without them refuses a cross-origin or package source.
    */
   integrity?: Record<string, string>;
-  /** Web Lock / BroadcastChannel name: one executor per name and origin (default `ad4m-web-executor`). */
+  /**
+   * The executor's one name on this origin (default `ad4m-web`): its Web Lock, BroadcastChannel,
+   * IndexedDB file store and OPFS database all derive from it. Two names, two executors.
+   */
   name?: string;
-  /** IndexedDB database of the core's files (default `ad4m-web`). */
+  /** Older spelling of `name`; must equal `name` when both are given. */
   files?: string;
   /** The core's log level in the Worker. */
   logLevel?: string;
