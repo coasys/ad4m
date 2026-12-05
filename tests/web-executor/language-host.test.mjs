@@ -97,7 +97,21 @@ const cases = [
     const missing = await languageHost.call('QmTsHostMissing', 'expressionGet', '[]')
       .then(() => 'answered', (e) => `error: ${e.message}`);
     if (!/not registered/.test(missing)) throw new Error(missing);
-    return 'expressionGet answered, non-served and unknown refused';
+    // `perspectiveSyncMissing` is served on both sides of the channel: the JS
+    // EXPORTS table dispatches it and the core's registerLanguage accepts it
+    // (the fallback sync asks a link language which links it lacks).
+    languageHost.register('QmTsMissing', {
+      perspectiveSyncMissing: async (links) => links.slice(0, 1),
+    });
+    if (!core.isLanguageRegistered('QmTsMissing')) {
+      throw new Error('perspectiveSyncMissing did not register in the core');
+    }
+    const lacked = JSON.parse(await languageHost.call('QmTsMissing', 'perspectiveSyncMissing',
+      JSON.stringify([[{ data: { target: 'a' } }, { data: { target: 'b' } }]])));
+    if (lacked?.length !== 1 || lacked[0].data?.target !== 'a') {
+      throw new Error(`perspectiveSyncMissing answer: ${JSON.stringify(lacked)}`);
+    }
+    return 'expressionGet answered, non-served and unknown refused, perspectiveSyncMissing served';
   }],
   ['a language that unloaded refuses to load again in the same Worker', async () => {
     const { loadLocalLanguage } = await import(path.join(root, 'web-executor/js/local-language.ts'));

@@ -258,11 +258,11 @@ pub fn register_language_with_deadline(
 }
 
 /// The capabilities the JS host's dispatch table serves
-/// (web-executor/js/language-host.ts `EXPORTS`): the 14 flat exports it can
+/// (web-executor/js/language-host.ts `EXPORTS`): the 15 flat exports it can
 /// actually call. `handleHolochainSignal` and the identity/token exports are
 /// real capabilities but the web host has no dispatch case for them;
 /// registering them would claim a capability that can never be invoked.
-const DISPATCHED: [Capability; 14] = [
+const DISPATCHED: [Capability; 15] = [
     Capability::ExpressionGet,
     Capability::ExpressionCreate,
     Capability::LanguageGetSource,
@@ -270,6 +270,7 @@ const DISPATCHED: [Capability; 14] = [
     Capability::PerspectiveSync,
     Capability::PerspectiveRender,
     Capability::PerspectiveCurrentRevision,
+    Capability::PerspectiveMissing,
     Capability::PerspectiveQuery,
     Capability::PeersLocal,
     Capability::PeersRemote,

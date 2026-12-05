@@ -29,7 +29,7 @@ const EMPTY: &str = "QmWebEmptyLanguage";
 const BY_EXPORTS: &str = "QmWebByExportsLanguage";
 /// The flat exports the TS host's dispatch table serves
 /// (web-executor/js/language-host.ts `EXPORTS`).
-const DISPATCHED: [&str; 14] = [
+const DISPATCHED: [&str; 15] = [
     "expressionGet",
     "expressionCreate",
     "languageGetSource",
@@ -37,6 +37,7 @@ const DISPATCHED: [&str; 14] = [
     "perspectiveSyncSync",
     "perspectiveSyncRender",
     "perspectiveSyncCurrentRevision",
+    "perspectiveSyncMissing",
     "perspectiveQueryRun",
     "peersSetLocal",
     "peersRemote",

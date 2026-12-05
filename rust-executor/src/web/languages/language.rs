@@ -12,7 +12,9 @@ use super::call;
 use crate::languages::byte_array::ByteArray;
 use crate::languages::capability::{get_capabilities, Capability};
 use crate::languages::error::LanguageError;
-use crate::types::{OnlineAgent, Perspective, PerspectiveDiff, PerspectiveExpression};
+use crate::types::{
+    LinkExpression, OnlineAgent, Perspective, PerspectiveDiff, PerspectiveExpression,
+};
 
 /// `LanguageController::get_expression` through the host: `None` when the
 /// language does not advertise `expression-get` (native's `typeof` guard
@@ -102,6 +104,21 @@ pub async fn current_revision(address: &str) -> Result<Option<String>, AnyError>
 
 pub async fn render(address: &str) -> Result<Option<Perspective>, AnyError> {
     let result = call(address, Capability::PerspectiveRender.export_name(), vec![]).await?;
+    Ok(serde_json::from_value(result)?)
+}
+
+/// `Language::missing` on native: `perspectiveSyncMissing(links)` — of `links`,
+/// the ones the remote lacks, or `None` when the language does not know.
+pub async fn missing(
+    address: &str,
+    links: &[LinkExpression],
+) -> Result<Option<Vec<LinkExpression>>, AnyError> {
+    let result = call(
+        address,
+        Capability::PerspectiveMissing.export_name(),
+        vec![serde_json::to_value(links)?],
+    )
+    .await?;
     Ok(serde_json::from_value(result)?)
 }
 
