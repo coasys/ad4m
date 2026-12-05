@@ -80,12 +80,13 @@ const cases = [
   ['the filter is per socket', async () => {
     // Two more clients, each on its own WorkerSocket of the same Worker: A watches
     // `link-added` on the perspective, B watches only `perspective-added`. Each must get its
-    // own kind and never the other's.
+    // own kind and never the other's. A subscribes on the client. `byUUID().on('link-added')`
+    // also mounts the perspective list, which watches `perspective-added`.
     const a = recording(host.WorkerSocket), b = recording(host.WorkerSocket);
     const clientA = new Ad4mClient(URL_, '', { webSocketImpl: a.Recording });
     const clientB = new Ad4mClient(URL_, '', { webSocketImpl: b.Recording });
     const seenA = [], seenB = [];
-    (await clientA.perspective.byUUID(perspective.uuid)).on('link-added', (e) => seenA.push(e));
+    clientA.on('link-added', (e) => seenA.push(e), { perspective: perspective.uuid });
     clientB.on('perspective-added', (e) => seenB.push(e));
     // A call sends the client's `events.watch` ahead of itself.
     await clientA.agent.status();
