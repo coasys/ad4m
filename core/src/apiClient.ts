@@ -4,6 +4,7 @@ import { agentStatusEntry } from './agent/statusEntry'
 import { LONG_METHODS, OPENS_METHODS, READ_METHODS } from './generated/api/RpcMethods'
 import type { RpcMethod, RpcMethods } from './generated/api/RpcMethods'
 import type { EventMap, EventName } from './generated/api/Events'
+import type { SubscriptionEndedEvent } from './generated/api/SubscriptionEndedEvent'
 
 /** Shape of event data pushed via WebSocket. Callers can narrow via generics. */
 export interface WsEvent {
@@ -46,6 +47,12 @@ export interface CallOptions {
      *  cancelled there when it times out, as when `signal` aborts it; any other
      *  call that times out still runs to its end. */
     timeoutMs?: number
+    /**
+     * Why the call is made, sent as `meta.reason` (at most 280 characters are kept). A bot's
+     * write or join needs one; its owner reads it in the bot's activity log. Overrides the
+     * client's {@link ApiClient.setReason}.
+     */
+    reason?: string
     /** `true` for a request that cannot wait the normal socket check. On a
      *  socket nothing arrived on since it went out, it probes after
      *  URGENT_PENDING_PROBE_MS rather than PENDING_PROBE_MS, and that probe
@@ -228,6 +235,16 @@ export class ApiClient {
 
     getBaseUrl(): string { return this.baseUrl }
     getToken(): string | undefined { return this.token }
+
+    /** The reason sent with every call that names none (`meta.reason`); see {@link CallOptions.reason}. */
+    private _reason: string | undefined
+
+    /**
+     * Sends `reason` as `meta.reason` with every call from now on, until set again;
+     * `undefined` stops. A bot's harness sets it before a write made through the SDK's
+     * clients, whose methods take no call options.
+     */
+    setReason(reason: string | undefined): void { this._reason = reason }
 
     /** Use `token` from now on: a renewed key session's, of the same principal
      *  (see `Ad4mClient.setToken`). A socket opened
@@ -434,6 +451,8 @@ export class ApiClient {
             if (parsed.type === 'pong' || this._ws !== ws) return
             // The executor sends this on a socket that dropped events: pushes may be lost.
             if (parsed.type === 'query-subscription-update' && parsed.lagged === true) this.mirror.markAllStale()
+            // Live queries hear of their end here, not through a handler of their own.
+            if (parsed.type === 'subscription-ended') this.mirror.subscriptionEnded(parsed as unknown as SubscriptionEndedEvent)
             const perspective = parsed.perspectiveUuid
             const regs = this._handlers.get(parsed.type as string)
             // Like DOM events: a handler added during dispatch waits for the
@@ -930,7 +949,10 @@ export class ApiClient {
         const timeoutMs = options?.timeoutMs ?? ((LONG_METHODS as ReadonlySet<string>).has(type) ? LONG_TIMEOUT_MS : DEFAULT_TIMEOUT_MS)
         const id = nextId()
         // Params go under "params" so they cannot clash with "id" and "type".
-        const message = JSON.stringify({ id, type, params: params || {} })
+        const reason = options?.reason ?? this._reason
+        const message = JSON.stringify(
+            reason === undefined ? { id, type, params: params || {} } : { id, type, params: params || {}, meta: { reason } }
+        )
 
         return new Promise<unknown>((resolve, reject) => {
             const settle = (fn: () => void) => {

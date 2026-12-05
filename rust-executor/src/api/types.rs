@@ -285,6 +285,14 @@ pub struct ExpressionUrlRequest {
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
+pub struct PerspectiveLinkedExpressionRequest {
+    pub uuid: String,
+    pub url: String,
+}
+
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct ExpressionInteractRequest {
     pub url: String,
     pub interaction_call: InteractionCall,

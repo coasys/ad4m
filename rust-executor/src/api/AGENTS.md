@@ -80,8 +80,11 @@ map.method::<AiIdParams, bool>("ai.removeTask", remove_task)
 `Guard::perspective(cap)` builds `Guard::Owns { owner: Perspective }` on the `uuid` param.
 
 `HandlerMap::dispatch` runs, in order: find the method (404) → params deserialize into `P`
-(400) → the guard's capability (403) → the guard's rule (403, or 404 for a resource) → the
-handler. `HandlerMap::admit` runs the steps before the handler alone.
+(400) → for a session on a bot's agent, the bot's grant (`bots::admit`: 403 `bot-grant`,
+`bot-paused`, `not-in-can`, ...; see `src/bots/AGENTS.md`) → the guard's capability (403) →
+the guard's rule (403, or 404 for a resource) → the handler. `HandlerMap::admit` runs the
+steps before the handler alone and writes nothing to the bot's activity log; `dispatch`
+writes it, and so does `bots::admit_watch` (a refused `events.watch`).
 
 | Guard | Rule after the capability |
 |---|---|
@@ -208,7 +211,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-251 methods: Cap 86, CapAnyPointer 1, Executor 43, Open 9, Operator 40, Owns 64, UserLoginOrOperator 1, UserOrOperator 7. Local only (the operator on this machine): 15.
+257 methods: Cap 89, CapAnyPointer 1, Executor 45, Open 9, Operator 40, Owns 65, UserLoginOrOperator 1, UserOrOperator 7. Local only (the operator on this machine): 15.
 
 | Method | Guard |
 |---|---|
@@ -274,6 +277,11 @@ the guard checked:
 | `ai.updateEndpoint` | `Executor(artificial intelligence:UPDATE)` |
 | `ai.updateModel` | `Executor(artificial intelligence:UPDATE)` |
 | `ai.updateTask` | `Owns(Task task.taskId, artificial intelligence:CREATE)` |
+| `bot.createAgent` | `Executor(agent:UPDATE)` |
+| `bot.grant` | `Cap(agent:READ)` |
+| `bot.list` | `Cap(agent:READ)` |
+| `bot.log` | `Executor(agent:READ)` |
+| `bot.setGrant` | `Cap(agent:UPDATE)` |
 | `expression.create` | `Cap(expression:CREATE)` |
 | `expression.get` | `Cap(expression:READ)` |
 | `expression.getMany` | `Cap(expression:READ)` |
@@ -350,6 +358,7 @@ the guard checked:
 | `perspective.flowStates` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.flowValidOutputs` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.get` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
+| `perspective.getLinkedExpression` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.getSubjectData` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.interpretationOverlays` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.linkMutations` | `Owns(Perspective uuid, perspective:UPDATE)` |

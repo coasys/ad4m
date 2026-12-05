@@ -431,7 +431,10 @@ impl Ad4mMcpHandler {
     }
 
     /// Context-free body of [`Self::auth_status`]: the same session every other tool call
-    /// resolves, so `authenticated` is true exactly when a tool call would pass (#851 1).
+    /// resolves, so `authenticated` is true exactly when a tool call passes the session check
+    /// (#851 1). Past that check, `admit_tool_call` still refuses a bot a tool outside
+    /// `bots::BOT_MCP_TOOLS`, and a managed agent every tool while the bot registry is not
+    /// loaded (the auth tools aside).
     pub(crate) async fn auth_status_as(&self, request: RequestAuth) -> String {
         let caller = self.caller(request).await;
         // The app is the grant's: a token carries no app name.

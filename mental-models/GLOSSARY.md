@@ -8,6 +8,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Action** (`AD4MAction`, `Command`): A JSON list of commands that a subject class stores for its constructor, its destructor, or the setter, adder or remover of a property. Example: "The constructor action of the class writes one `ad4m://type` link." [Subject classes](perspectives/social-dna/subject-classes.md)
 
+**Activity log** (`bots/log.rs`, `bot.log`, `BotActivity`): The executor's record of the writes, joins and refused calls of a bot, with the reason and the outcome of each. Example: "The person reads the bot's activity log." [Bot activity log](agents/identity/person-identity/bots/activity-log.md)
+
 **ad4m-connect** (`@coasys/ad4m-connect`, `connect/`): The browser and Node library that finds an executor, runs a login flow and gives an app an authenticated `Ad4mClient`. Example: "The app gets its `Ad4mClient` from ad4m-connect." [ad4m-connect](agents/interfaces/typescript-sdk/ad4m-connect.md)
 
 **ad4m:host** (`rust-executor/src/js_core/host.js`): The ES module that every language imports to call the executor: agent, Holochain, HTTP, hash, context, emit and storage functions. Example: "The language reads its agent DID through `ad4m:host`." [Language isolates](languages/runtime/isolates.md)
@@ -52,6 +54,12 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Bootstrap seed** (`BootstrapSeed`, `mainnet_seed.json`): The JSON file that gives an executor its language-language bundle, the system language addresses, the known link languages and the seed's trusted agents. Example: "The executor reads the system language addresses from the bootstrap seed." [Bootstrap languages](languages/runtime/bootstrap-languages.md)
 
+**Bot** (`rust-executor/src/bots/`, `bot.createAgent`): A managed agent that acts for a person under a bot grant, with a device key that the person's key log lists with the bot mark. Example: "The bot writes a link, and the link's `person` is the person that the bot acts for." [Bots](agents/identity/person-identity/bots/README.md)
+
+**Bot grant** (`BotGrantRow`, `bot.setGrant`): The limit that the hosting executor keeps on a bot: its spaces, actions, expiry and state. It is not the grant behind a token. Example: "The person pauses the bot grant." [Bot grant](agents/identity/person-identity/bots/grant.md)
+
+**Bot mark** (`KeyLife::Bot`, `BotScope`): The mark on a device key in a key log that makes it the key of a bot, with the actions that the key may take and until when. A key with the bot mark does not speak for the person. Example: "The `add` lists the key with the bot mark." [Bots](agents/identity/person-identity/bots/README.md)
+
 **Broadcast** (`PerspectiveInstance::send_broadcast`, `neighbourhood.sendBroadcast`): A signed payload that the link language sends to all agents of a neighbourhood and does not store. Example: "A device sends a `beat` as a broadcast every 20 s." [Presence and signals](perspectives/neighbourhoods/presence-and-signals.md)
 
 **Call** (SDK `Session` in `core/src/neighbourhood/Session.ts`, `createSession`, `SessionTopology`): An audio and video connection among members of a neighbourhood. Media goes directly between the participants (mesh) or through the executor's SFU. In RPC pages, "method call" names a request to an RPC method. Example: "Three members join the call through the SFU." [Neighbourhood calls](perspectives/neighbourhoods/calls.md)
@@ -70,7 +78,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Device inbox** (`InboxAddress`, `InboxPayload`): The place in the identity store that holds sealed messages for one device of a person identity. A master key signs each message. Example: "The new device finds the offer in its device inbox." [Device inbox](agents/identity/person-identity/store-data/device-inbox.md)
 
-**Device key** (an agent's `did:key` in a `did:scid` key log, `record_agent_if_listed`): An agent key that the person's key log lists as one of its devices; the agent then speaks for the person. The executor holds device keys only, never the master keys. Example: "The phone's agent is a device key of the person's identity." [Person identity](agents/identity/person-identity/README.md)
+**Device key** (an agent's `did:key` in a `did:scid` key log, `record_agent_if_listed`): An agent key that the person's key log lists as one of its devices; the agent then speaks for the person, unless the key has the bot mark. The executor holds device keys only, never the master keys. Example: "The phone's agent is a device key of the person's identity." [Person identity](agents/identity/person-identity/README.md)
 
 **Device string** (`DeviceString`, `identity.prepareDevice`): The short-lived text, shown also as a QR code, that names a device's signing key, encryption key, random value and identity store. A holder of an identity reads it and sends an offer to the device. Example: "The phone scans the device string of the headless executor." [Joining](agents/identity/person-identity/joining.md)
 
@@ -178,7 +186,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Main key** (wallet key `main`, `KEY_NAME_MAIN`): The wallet key of the main agent, which the operator's passphrase unlocks. It is not the master key of an identity in `ad4m-identity-client`, which is a different key that never reaches an executor. Example: "`agent.generate` writes the main key to the wallet." [Wallet and keys](agents/identity/wallet-and-keys.md)
 
-**Managed agent** (`AgentContext::Managed { did }`): An agent other than the main agent that the executor hosts for a user account in multi-user mode. Identifiers and RPC text keep "managed user". Example: "Each signed-up user gets a managed agent." [Managed agents](agents/executor/managed-agents.md) — not: hosted agent
+**Managed agent** (`AgentContext::Managed { did }`): An agent other than the main agent that the executor hosts for a user account: the account of a user in multi-user mode, or of a bot. Identifiers and RPC text keep "managed user". Example: "Each signed-up user gets a managed agent." [Managed agents](agents/executor/managed-agents.md) — not: hosted agent
 
 **Master key** (`words::master_key`, `masterIndex`): The key that signs the key log of a person identity. The 12 words derive each master key by its index, and the log names the current one. Example: "A rotation makes the next master key current." [Master key](agents/identity/person-identity/master-key/README.md) — not: main key
 
@@ -208,7 +216,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Oxigraph store** (`SparqlStore` in `perspectives/sparql_store.rs`, `make_reifier_iri`): The store that holds all links of one perspective, on RocksDB. For each link, a reifier holds the author, timestamp, proof, verdict and link status. Example: "The Oxigraph store keeps the link's proof on its reifier." [Oxigraph store](perspectives/links/oxigraph-store.md) — not: SPARQL store
 
-**Person identity** (`did:scid:coasys:1`, `rust-executor/src/identity/`): A person's DID, defined by a key log that the person's master keys sign (a device key signs only its own `unlink`). Agents whose keys the log lists as devices speak for the person. Example: "The laptop and phone agents speak for one person identity." [Person identity](agents/identity/person-identity/README.md)
+**Person identity** (`did:scid:coasys:1`, `rust-executor/src/identity/`): A person's DID, defined by a key log that the person's master keys sign (a device key signs only its own `unlink`). Agents whose keys the log lists as devices speak for the person, except bots. Example: "The laptop and phone agents speak for one person identity." [Person identity](agents/identity/person-identity/README.md)
 
 **Person profile** (`IdentityService::publish_person_profile` in `identity/person.rs`): The agent record published under a person's `did:scid`, signed by one of its device keys. A device agent's profile publish writes it too. Example: "The phone's new name shows on the person profile." [Person identity](agents/identity/person-identity/README.md)
 
@@ -282,7 +290,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **TypeScript SDK** (`@coasys/ad4m`, `core/`, `Ad4mClient`, `ApiClient`): The TypeScript client of the RPC API, with the shared types and the model class decorators. Example: "The app uses `Ad4mClient` from the TypeScript SDK." [TypeScript SDK](agents/interfaces/typescript-sdk/README.md)
 
-**User account** (`users` table, `user_management.rs`): The login of a managed agent: email, DID and password hash. Example: "A user account holds the email and the password hash." [Managed agents](agents/executor/managed-agents.md)
+**User account** (`users` table, `user_management.rs`): The account record of a managed agent: email, DID and password hash. Example: "A user account holds the email and the password hash." [Managed agents](agents/executor/managed-agents.md)
 
 **User cell** (`UserCells`, `user_app_id`, app id `<app id>@<did>`): A managed agent's own copy of a language's Holochain app, installed from the main app's payload under the agent's own key for that language on its first call. It has the main cell's DNA hash, so it joins the same network, and it writes and signs as the managed agent. System languages have no user cells. Example: "The user's zome call goes to its user cell, not to the main agent's cell." [Holochain service](agents/executor/services/holochain.md)
 

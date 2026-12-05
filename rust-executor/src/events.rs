@@ -37,6 +37,7 @@ pub enum Topic {
     AiEndpointStatus,
     AiLocalProgress,
     PerspectiveQuerySubscription,
+    SubscriptionEnded,
     AutoProcessorEvent,
     AutoProcessorNeighbourhoodState,
     SfuCallRenegotiationOffer,
@@ -53,7 +54,7 @@ pub enum Topic {
 
 impl Topic {
     /// Every topic, in the order of `events_ws::event_specs`.
-    pub const ALL: [Topic; 32] = [
+    pub const ALL: [Topic; 33] = [
         Topic::AiSessionChanged,
         Topic::AgentStatusChanged,
         Topic::AgentUpdated,
@@ -74,6 +75,7 @@ impl Topic {
         Topic::AiEndpointStatus,
         Topic::AiLocalProgress,
         Topic::PerspectiveQuerySubscription,
+        Topic::SubscriptionEnded,
         Topic::AutoProcessorEvent,
         Topic::AutoProcessorNeighbourhoodState,
         Topic::SfuCallRenegotiationOffer,
@@ -112,6 +114,7 @@ impl Topic {
             Topic::AiEndpointStatus => "ai-endpoint-status",
             Topic::AiLocalProgress => "ai-local-progress",
             Topic::PerspectiveQuerySubscription => "query-subscription-update",
+            Topic::SubscriptionEnded => "subscription-ended",
             Topic::AutoProcessorEvent => "auto-processor-event",
             Topic::AutoProcessorNeighbourhoodState => "auto-processor-neighbourhood-state",
             Topic::SfuCallRenegotiationOffer => "sfu-call-renegotiation-offer",
@@ -165,6 +168,7 @@ impl Topic {
             | Topic::LinkRemoved
             | Topic::LinkUpdated
             | Topic::PerspectiveQuerySubscription
+            | Topic::SubscriptionEnded
             | Topic::AutoProcessorEvent
             | Topic::AutoProcessorNeighbourhoodState
             // `perspective.flowStates` reads the same per-agent bookkeeping.
@@ -281,9 +285,10 @@ pub struct Event {
     /// The socket message without `type`.
     pub payload: Value,
     /// The RPC connection (`RequestContext::connection_id`) the event is for, or `None`
-    /// for every socket. Only a live query update sets it ([`Event::for_connection`]): it
-    /// goes to the socket of the connection that opened the query, and to no other, even a
-    /// socket of the same agent. The key is not part of the wire message.
+    /// for every socket. Only a live query update and `subscription-ended` set it
+    /// ([`Event::for_connection`]): they go to the socket of the connection that opened the
+    /// query, and to no other, even a socket of the same agent. The key is not part of the
+    /// wire message.
     pub connection: Option<String>,
 }
 

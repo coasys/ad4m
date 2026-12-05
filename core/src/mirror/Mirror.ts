@@ -1,5 +1,7 @@
 import { canonical, Entry } from './Entry'
 import type { EventMap, EventName } from '../generated/api/Events'
+import type { SubscriptionEndedEvent } from '../generated/api/SubscriptionEndedEvent'
+import { callSafely } from '../notifyListeners'
 import { KeyedCache, type KeyedCacheOptions } from '../cache/KeyedCache'
 import type { LiveQuery, LiveSubscription } from '../perspectives/LiveQuery'
 import { SharedLive } from './live'
@@ -30,6 +32,7 @@ export class Mirror {
     /** Every open live subscription per key, the newest last: one a write displaced stays here until it ends, so a reset closes it too. */
     #lives = new Map<string, SharedLive[]>()
     #flights = new Map<string, Promise<any>>()
+    #endedListeners = new Set<(ended: SubscriptionEndedEvent) => void>()
     /** The executor refused the client's token (see {@link refuse}); no later cache escapes it. */
     #refused = false
     /** Counts the resets and refusals: a drain that sees it change knows the mirror was reset under it. */
@@ -176,6 +179,20 @@ export class Mirror {
     wrote(perspective: string): void {
         this.#writes.set(perspective, (this.#writes.get(perspective) ?? 0) + 1)
         for (const shared of this.#lives.values()) for (const one of shared) if (one.perspective === perspective) one.wrote()
+    }
+
+    /**
+     * Call `listener` with each `subscription-ended` event of the socket. The executor sends
+     * it without a watch, so this registers no event handler and opens no socket.
+     */
+    onSubscriptionEnded(listener: (ended: SubscriptionEndedEvent) => void): () => void {
+        this.#endedListeners.add(listener)
+        return () => { this.#endedListeners.delete(listener) }
+    }
+
+    /** The executor ended live query subscriptions: every listener checks whether one is its own. */
+    subscriptionEnded(ended: SubscriptionEndedEvent): void {
+        for (const listener of [...this.#endedListeners]) callSafely(listener, "Error in 'subscription-ended' handler:", ended)
     }
 
     /**

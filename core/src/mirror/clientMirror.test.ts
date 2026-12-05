@@ -302,6 +302,51 @@ describe('values and events across a lost socket, a close and a cold start', () 
         expect(live.getSnapshot()).toMatchObject({ status: 'ready', data: [{ s: 'live' }] })
     })
 
+    it('a subscription the executor ends stays ended for every handle on it until one resubscribes', async () => {
+        let opens = 0
+        Sock.handle = (msg) => {
+            if (msg.type === 'perspective.subscribe') return { subscriptionId: msg.params.subscriptionId, revision: 0, result: [{ s: ++opens }] }
+            if (msg.type === 'perspective.querySparql') return JSON.stringify([{ s: 'one-shot' }])
+            return {}
+        }
+        const open = () => ad4m.perspective.liveQuery('p1', { sparql: 'q' }, (rows) => rows)
+        const a = open()
+        const b = open()
+        await a.first
+        const heard: string[] = []
+        a.onStatus((s) => heard.push(`a ${s.state}`))
+        b.onStatus((s) => heard.push(`b ${s.state}`))
+        const subscriptionId = lastSock().sent.find((m) => m.type === 'perspective.subscribe')!.params.subscriptionId
+
+        lastSock().reply({ type: 'subscription-ended', subscriptionIds: [subscriptionId], perspectiveUuid: 'p1', reason: 'not-authorized' })
+        expect(heard).toEqual(['a ended', 'b ended'])
+        // The last result is no answer any more.
+        expect(await ad4m.perspective.querySparql('p1', 'q')).toEqual([{ s: 'one-shot' }])
+        await reconnect()
+        await settle()
+        expect(asks('perspective.subscribe')).toBe(1)
+
+        await Promise.all([a.resubscribe(), b.resubscribe()])
+        await b.resubscribe()
+        expect(asks('perspective.subscribe')).toBe(2)
+        expect(a.getSnapshot().data).toEqual([{ s: 2 }])
+        expect(b.getSnapshot().data).toEqual([{ s: 2 }])
+    })
+
+    it('a handle opened after the executor ended a subscription subscribes for itself', async () => {
+        Sock.handle = (msg) => msg.type === 'perspective.subscribe'
+            ? { subscriptionId: msg.params.subscriptionId, revision: 0, result: [] }
+            : {}
+        const open = () => ad4m.perspective.liveQuery('p1', { sparql: 'q' }, (rows) => rows)
+        const ended = open()
+        await ended.first
+        const subscriptionId = lastSock().sent.find((m) => m.type === 'perspective.subscribe')!.params.subscriptionId
+        lastSock().reply({ type: 'subscription-ended', subscriptionIds: [subscriptionId], perspectiveUuid: 'p1', reason: 'not-authorized' })
+
+        await open().first
+        expect(asks('perspective.subscribe')).toBe(2)
+    })
+
     it('a client reused after close() reads from the executor again and hears events', async () => {
         Sock.handle = (msg) => {
             if (msg.type === 'perspective.subscribe') return { subscriptionId: msg.params.subscriptionId, revision: 0, result: [] }
