@@ -59,7 +59,8 @@ pub struct Settings {
     pub pow_bits: u8,
     /// `FEED_TOKEN`: the mirror token of `GET /v1/feed`. None: the feed answers `401` to all.
     pub feed_token: Option<String>,
-    /// `CORS_ORIGINS`: the origins allowed to call from a browser (the auth domain, the web app).
+    /// `CORS_ORIGINS`: the origins allowed to call from a browser (the auth domain, the web app);
+    /// `*` allows any.
     pub cors_origins: Vec<String>,
     /// `IDENTITY_BURST`: writes per identity at once (offer opens, inbox writes, record writes,
     /// request posts), the identity bucket's size (default 10; 0 counts as 1). Each writing
