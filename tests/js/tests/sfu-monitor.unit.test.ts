@@ -92,8 +92,18 @@ describe("SFU Monitor", () => {
   it("starts a new media grace when a track is unmuted", () => {
     const { feed, monitor } = setup();
     feed(0, (t) => { for (const s of t) s.intent.video = "muted"; });
-    feed(500, () => {}, 1); feed(550);
+    feed(500, (t) => { for (const s of t) for (const p of s.pairs) p.videoPkts = p.videoFrames = 0; }); feed(550);
     expect(monitor.result().violations).to.deep.equal([]);
+  });
+  it("video intent changes cannot renew a stalled audio track's obligation", () => {
+    for (const count of [0, 100]) {
+      const { feed, violations } = setup();
+      for (const at of [0, 50, 100, 150, 201]) feed(at, (t) => {
+        t[1].intent.video = at % 100 ? "muted" : "send";
+        t[0].pairs.find((p) => p.sender === "b-1")!.audioPkts = count;
+      });
+      expect(violations("media").some((v) => v.user === "a" && v.detail.includes("from b"))).to.equal(true);
+    }
   });
   const rebuilt = (at: number, failure = false) => (t: Tick[]) => {
     t[0].incarnation = "2"; t[0].rebuilds = 1;

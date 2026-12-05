@@ -85,13 +85,9 @@ interface PairState {
   sender: string;
   previous?: PairView;
   history: { pair: PairView; from: number; at: number }[];
-  from: number;
   at: number;
-  audioAt: number;
-  videoAt: number;
-  ready: boolean;
-  intent: string;
-  since: number;
+  audio: { intent: TrackIntent; at: number; ready: boolean };
+  video: { intent: TrackIntent; at: number; ready: boolean };
   grewAt: number;
   growthFrom: number;
 }
@@ -195,33 +191,43 @@ export class Monitor {
         const source = this.latest.get(sender);
         const id = source?.participantId;
         const intent: Tick["intent"] = source?.intent ?? { audio: "send", video: "send" };
-        const intentKey = `${intent.audio}/${intent.video}`;
         const key = `${tick.user}/${sender}/${id ?? "pending"}`;
         livePairs.add(key);
         const current = tick.pairs.find((p) => p.sender === id);
         let state = this.pairs.get(key);
-        if (!state || state.intent !== intentKey) {
-          state = { receiver: tick.user, sender, history: [], from, at: tick.at, audioAt: tick.at, videoAt: tick.at, ready: false, intent: intentKey, since: tick.at, grewAt: -Infinity, growthFrom: -Infinity };
+        if (!state) {
+          state = { receiver: tick.user, sender, history: [], at: tick.at,
+            audio: { intent: intent.audio, at: tick.at, ready: false },
+            video: { intent: intent.video, at: tick.at, ready: false },
+            grewAt: -Infinity, growthFrom: -Infinity };
           this.pairs.set(key, state);
         }
         const needed = intent.audio === "send" || intent.video === "send";
         const growth = mediaGrowth(state.previous, current, intent);
         const growing = needed && growth.length === 0 && state.previous !== undefined;
-        if (intent.audio !== "send" || !growth.some((p) => p.startsWith("audio"))) state.audioAt = tick.at;
-        if (intent.video !== "send" || !growth.some((p) => p.startsWith("video"))) state.videoAt = tick.at;
-        if (growing || needed && current && mediaGrowth(undefined, current, intent).length === 0) state.ready = true;
+        const initial = mediaGrowth(undefined, current, intent);
+        for (const kind of ["audio", "video"] as const) {
+          if (state[kind].intent !== intent[kind]) {
+            state[kind] = { intent: intent[kind], at: tick.at, ready: false };
+            state.history = []; state.grewAt = state.growthFrom = -Infinity;
+          }
+          if (intent[kind] !== "send" || !growth.some((p) => p.startsWith(kind))) state[kind].at = tick.at;
+          if (intent[kind] === "send" && !initial.some((p) => p.startsWith(kind))) state[kind].ready = true;
+        }
         // A whole baseline collection must predate this collection by a growth span.
         const baseline = [...state.history].reverse().find((b) => b.at <= from - Math.min(GROWTH_MS, this.rules.deadPairMs));
         const judgedGrowth = needed && !!baseline && mediaGrowth(baseline.pair, current, intent).length === 0;
         if (judgedGrowth) { state.grewAt = tick.at; state.growthFrom = baseline!.from; }
         const windows = this.covered([tick.user, sender], tick.at);
-        const exempt = windows.some((w) => !w.uninterrupted || !state!.ready);
-        const staleFor = Math.max(intent.audio === "send" ? tick.at - state.audioAt : 0, intent.video === "send" ? tick.at - state.videoAt : 0);
-        const stalled = needed && staleFor >= (state.ready ? this.rules.deadPairMs : this.rules.recoverMs);
-        if (stalled && !exempt) this.fail("media", tick.at, key, `${tick.user} receives no growth from ${sender} for ${staleFor}ms`, tick.user);
+        const tracks = [state.audio, state.video].filter((t) => t.intent === "send");
+        const overdue = tracks.filter((t) => tick.at - t.at >= (t.ready ? this.rules.deadPairMs : this.rules.recoverMs));
+        const staleFor = Math.max(0, ...tracks.map((t) => tick.at - t.at));
+        const stalled = overdue.length > 0;
+        const accountable = overdue.some((t) => !windows.some((w) => !w.uninterrupted || !t.ready));
+        if (accountable) this.fail("media", tick.at, key, `${tick.user} receives no growth from ${sender} for ${staleFor}ms`, tick.user);
         if (stalled) this.metrics.deadPairSeconds += Math.max(0, tick.at - state.at) / 1000;
-        const completelyDead = needed && (intent.audio !== "send" || tick.at - state.audioAt >= this.rules.deadPairMs) && (intent.video !== "send" || tick.at - state.videoAt >= this.rules.deadPairMs);
-        const rows = dead.get(tick.user) ?? []; rows.push({ sender, stalled: completelyDead && stalled && !exempt, flowing: growing }); dead.set(tick.user, rows);
+        const completelyDead = needed && tracks.every((t) => tick.at - t.at >= this.rules.deadPairMs);
+        const rows = dead.get(tick.user) ?? []; rows.push({ sender, stalled: completelyDead && accountable, flowing: growing }); dead.set(tick.user, rows);
         for (const w of this.faults) {
           if (!w.users.includes(tick.user) && !w.users.includes(sender)) continue;
           if (judgedGrowth && from >= w.start && tick.at <= (w.end === null ? Infinity : w.end + (w.recoverMs ?? this.rules.recoverMs))) this.judged.add(w.id);
@@ -229,7 +235,7 @@ export class Monitor {
         // A missing observation is not a new counter generation. Participant-id
         // replacement gets its own pair state; absence keeps the last baseline.
         if (current) state.previous = current;
-        state.from = from; state.at = tick.at;
+        state.at = tick.at;
         state.history = state.history.filter((b) => b.at >= tick.at - 20_000);
         if (current) state.history.push({ pair: current, from, at: tick.at });
       }
@@ -314,7 +320,7 @@ export class Monitor {
     for (const w of this.faults) {
       if (w.end === null || this.recovered.has(w.id)) continue;
       const relevant = [...this.pairs].filter(([, p]) => w.users.includes(p.receiver) || w.users.includes(p.sender));
-      const healthy = relevant.every(([, p]) => !p.intent.split("/").includes("send") || p.growthFrom >= w.end! && p.grewAt <= w.end! + (w.recoverMs ?? this.rules.recoverMs));
+      const healthy = relevant.every(([, p]) => ![p.audio, p.video].some((t) => t.intent === "send") || p.growthFrom >= w.end! && p.grewAt <= w.end! + (w.recoverMs ?? this.rules.recoverMs));
       if (at >= w.end && healthy && relevant.length) {
         this.recovered.add(w.id);
         (this.metrics.recoveryMs[w.kind] ??= []).push(at - w.end);
@@ -387,7 +393,7 @@ export class Monitor {
       for (const sender of others) {
         const source = this.latest.get(sender);
         const pair = this.pairs.get(`${user}/${sender}/${source?.participantId ?? "pending"}`);
-        if ((!source || source.intent.audio === "send" || source.intent.video === "send") && !pair?.ready) {
+        if ((!source || source.intent.audio === "send" || source.intent.video === "send") && (!pair || [pair.audio, pair.video].some((t) => t.intent === "send" && !t.ready))) {
           this.fail("media", at, `unfinished:${user}/${sender}`, `${user}: run ended without initial media from ${sender}`, user);
         }
       }
