@@ -162,6 +162,7 @@ describe("SFU Monitor", () => {
   });
   it("allows a replacement id to converge without confusing a late old-id departure", () => {
     const { feed, monitor, truth } = setup(); feed(0); truth.delete("b");
+    monitor.truthChanged(49);
     feed(50, (t) => { t[0].left = [{ at: 50, participantId: "b-1" }]; });
     truth.add("b");
     const replacement = (t: Tick[]) => {
@@ -175,6 +176,31 @@ describe("SFU Monitor", () => {
   it("flags unexpected participant-left even if the peer rejoins before sampling", () => {
     const { feed, violations } = setup(); feed(0); feed(50, (t) => { t[0].left = [{ at: 25, participantId: "b-1" }]; });
     expect(violations("departure")).to.have.length(1);
+  });
+  it("orders teardown departures before a same-millisecond reporter rejoin, but flags the next millisecond", () => {
+    const { feed, monitor, truth, violations } = setup(); feed(0);
+    truth.delete("a"); monitor.truthChanged(25);
+    const teardown = ["b-1", "c-1"].map((participantId) => ({ at: 50, participantId }));
+    // The awaited leave finishes, then the parent records rejoin in the same millisecond.
+    truth.add("a"); monitor.truthChanged(50);
+    const rejoined = (t: Tick[]) => {
+      t[0].participantId = "a-2";
+      t[0].identities = [{ at: 0, participantId: "a-1" }, { at: 50, participantId: "a-2" }];
+      for (const tick of t) {
+        tick.roster = tick.roster.map((id) => id === "a-1" ? "a-2" : id);
+        for (const pair of tick.pairs) if (pair.sender === "a-1") pair.sender = "a-2";
+      }
+      t[0].left = teardown;
+    };
+    feed(75, rejoined);
+    expect(monitor.result().violations).to.deep.equal([]);
+    feed(100, (t) => {
+      rejoined(t);
+      t[0].left = [...teardown, ...teardown.map((event) => ({ ...event, at: 51 }))];
+    });
+    expect(violations("departure").map(({ at, user, detail }) => ({ at, user, detail }))).to.deep.equal(
+      ["b-1", "c-1"].map((id) => ({ at: 51, user: "a", detail: `a reported participant-left for still-joined ${id}` })),
+    );
   });
   it("allows only the long media dropout's bounded expected expiration before rejoin", () => {
     for (const [at, uninterrupted, subject, expected] of [
@@ -723,12 +749,23 @@ describe("SFU Monitor healthy signalling and mixed intent", () => {
 });
 
 describe("SFU Monitor timestamped identity replacements", () => {
-  for (const [leftAt, count] of [[75, 0], [25, 1]]) {
+  for (const [leftAt, count] of [[75, 0], [25, 1], [50, 1], [51, 0]]) {
     it(`judges a departure at ${leftAt} against the identity held then, not when the batch returned`, () => {
       const { feed, violations } = setup(); feed(0);
       feed(100, (t) => {
         t[1].participantId = "b-2";
         t[1].identities = [{ at: 0, participantId: "b-1" }, { at: 50, participantId: "b-2" }];
+        t[0].left = [{ at: leftAt, participantId: "b-1" }];
+      });
+      expect(violations("departure")).to.have.length(count);
+    });
+  }
+  for (const [leftAt, count] of [[50, 0], [51, 1]]) {
+    it(`does not use a future identity fallback for a departure at ${leftAt}`, () => {
+      const { feed, violations } = setup();
+      feed(0, (t) => { t[1].participantId = null; t[1].identities = []; });
+      feed(100, (t) => {
+        t[1].identities = [{ at: 50, participantId: "b-1" }];
         t[0].left = [{ at: leftAt, participantId: "b-1" }];
       });
       expect(violations("departure")).to.have.length(count);

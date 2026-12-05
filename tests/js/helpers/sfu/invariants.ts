@@ -307,10 +307,14 @@ export class Monitor {
       const key = `left:${tick.user}:${event.at}:${event.participantId}`;
       if (this.seen.has(key)) continue;
       this.seen.add(key);
-      const truth = [...this.membership].reverse().find((m) => m.at <= event.at);
+      // Teardown can precede an awaited command's reply and the parent's rejoin
+      // record in one millisecond. Ties belong to the state before the change.
+      const truth = [...this.membership].reverse().find((m) => m.at < event.at);
       const identityAt = (name: string) => {
         const source = this.latest.get(name);
-        return source?.identities?.filter((id) => id.at <= event.at).slice(-1)[0]?.participantId ?? truth?.ids.get(name) ?? source?.participantId;
+        return source?.identities?.filter((id) => id.at < event.at).slice(-1)[0]?.participantId ?? truth?.ids.get(name)
+          // A known binding at/after the event must not leak through the fallback.
+          ?? (source?.identities?.length ? undefined : source?.participantId);
       };
       const subject = truth && [...truth.users].find((name) => identityAt(name) === event.participantId);
       const expected = subject && this.covered([subject], event.at).some((w) => !w.uninterrupted && w.expectedDepartures?.some((p) =>

@@ -125,6 +125,8 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   and stops it after the last step. Browser and capacity runs use the same
   checker through `browser/probe.ts`. Probes report observations only; joined
   truth comes from scenario actions, with a participant id per device/session.
+  Departures use membership and identity bindings strictly before the event;
+  a same-millisecond change belongs after it, including an immediate rejoin.
   The six rules cover media growth and bounded recovery, justified rebuilds,
   bounded roster convergence, signalling RPC p95/max (pending ages included),
   no departure of a joined participant, and a receiver dead for every sender
