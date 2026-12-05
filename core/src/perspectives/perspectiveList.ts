@@ -107,6 +107,17 @@ export function keepUpdatedPerspective(apiClient: ApiClient, handle: Perspective
     else if (heldPerspective(apiClient, handle.uuid) === was) keepPerspective(apiClient, handle)
 }
 
+/**
+ * Keeps the handle a join returned, unless the list already holds the perspective: its
+ * `perspective-added` or `perspective-updated` event came before the reply and is newer, as the
+ * executor changes the state (link language installed) while the join is still answering.
+ */
+export function keepJoinedPerspective(apiClient: ApiClient, handle: PerspectiveHandle): void {
+    const held = heldPerspective(apiClient, handle.uuid)
+    if (held === null) keepPerspective(apiClient, handle)
+    else if (held === undefined) perspectiveList(apiClient).invalidate()
+}
+
 /** Keeps a handle the executor returned from an own write: added, or replacing the one of its uuid. */
 export function keepPerspective(apiClient: ApiClient, handle: PerspectiveHandle): void {
     keep(perspectiveList(apiClient), handle)
