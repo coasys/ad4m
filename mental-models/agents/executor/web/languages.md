@@ -17,7 +17,8 @@ The **web language host** is how the web executor (wasm32) calls a language. The
 7. `attach_link_language` in `boot.rs` binds one link language per perspective for the Worker's lifetime: the same address again is a no-op, a different address is refused, and detach is refused.
 8. Install by address (`install.rs`) has two trust paths, as native. Hash-only (joins, the boot seed's pins, `knownLinkLanguages`) checks that the fetched source hashes to the requested address. The trusted path (`language.get`) also needs a meta expression whose signature holds under its `did:key` author (`signature_holds`, not the link verdict) and whose author is trusted, or a templated meta whose template a trusted author signed. On both paths the bytes must hash to the requested address before the bundle is evaluated.
 9. One install record per address dedups concurrent installs; a failed record re-runs on the next caller, and a `language.get` during a running install waits for it. At boot the seed's `languageLanguageBundle` is evaluated directly as the trust root, and the seed's system languages install by address through it.
-10. RPC: `language.get` is the only `language.*` method; the native `neighbourhood.*` handlers (`join`, `publish`, telepresence) run unchanged.
+10. Brotli in the language's global scope: in a browser Worker without brotli in `CompressionStream` (Chromium), `browser-worker.ts` wraps `CompressionStream` and `DecompressionStream` (`brotli-shim.ts`) so the `'brotli'` format is a Wasm brotli (brotli-wasm) and every other format stays native. server-link-language seals each commit batch with it; the bundle stays as it is, because its hash is its address. Brotli is a standard format, so Node peers read what the shim writes. The Wasm loads on the first brotli stream only. Where brotli is native (Node, a later browser) the shim does not install.
+11. RPC: `language.get` is the only `language.*` method; the native `neighbourhood.*` handlers (`join`, `publish`, telepresence) run unchanged.
 
 </details>
 
@@ -30,6 +31,7 @@ The **web language host** is how the web executor (wasm32) calls a language. The
 - [rust-executor/src/web/stubs/languages/](../../../../rust-executor/src/web/stubs/languages/): the wasm32 `LanguageController` and `Language`.
 - [web-executor/js/local-language.ts](../../../../web-executor/js/local-language.ts), [web-executor/js/ad4m-host-shim.mjs](../../../../web-executor/js/ad4m-host-shim.mjs): local bundles and their `ad4m:host`.
 - [rust-executor/src/web/boot.rs](../../../../rust-executor/src/web/boot.rs): `attach_link_language`, `detach_link_language`.
+- [web-executor/js/brotli-shim.ts](../../../../web-executor/js/brotli-shim.ts): the brotli fallback; installed in [web-executor/js/browser-worker.ts](../../../../web-executor/js/browser-worker.ts).
 - [web-executor/js/language-host.ts](../../../../web-executor/js/language-host.ts): the page side and its export table.
 - [web-executor/AGENTS.md](../../../../web-executor/AGENTS.md): the JS exports and tests.
 
