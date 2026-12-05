@@ -22,6 +22,14 @@ import type { Agent as AgentData } from "../generated/api/Agent";
 import type { HostingUserInfo as HostingUserInfoData } from "../generated/api/HostingUserInfo";
 import type { AgentSignature } from "../generated/api/AgentSignature";
 import type { AgentWithIdentity } from "../generated/api/AgentWithIdentity";
+import type { AuthInfoInput as AuthInfoWire } from "../generated/api/AuthInfoInput";
+import type { EndedSessions } from "../generated/api/EndedSessions";
+import type { KeySessionResult } from "../generated/api/KeySessionResult";
+import type { RenewedSession } from "../generated/api/RenewedSession";
+import type { SessionChallenge } from "../generated/api/SessionChallenge";
+import type { SessionInfo } from "../generated/api/SessionInfo";
+import type { SignedKeyStatement } from "../generated/api/SignedKeyStatement";
+import type { UnsignedKeyStatement } from "../generated/api/UnsignedKeyStatement";
 
 function toAgent(data: AgentData | AgentWithIdentity | null): Agent | null {
   return data ? Agent.fromWire(data) : null;
@@ -206,12 +214,14 @@ export class AgentClient {
   }
 
   /**
-   * Keeps the agent an own profile write returned: its profile entry and the own entry, unless
-   * an event or an invalidation changed the own entry since the write went out (`since` is its
-   * version then): what came is newer than the reply, which the executor may have computed earlier.
+   * Keeps the agent an own profile write returned: its profile entry and the own entry. When an
+   * event or an invalidation changed the own entry since the write went out (`since` is its
+   * version then), nothing orders the two: the event may be newer than the reply, or a late one
+   * of an earlier write. The own entry is then invalidated, so the next read asks the executor.
    */
   #cacheAgent(agent: Agent | null, since: number): void {
-    if (!agent?.did || this.#meEntry().version !== since) return;
+    if (!agent?.did) return;
+    if (this.#meEntry().version !== since) return this.#meEntry().invalidate();
     this.#agents().set(agent.did, agent);
     pushAgent(this.#meEntry(), agent);
   }
@@ -364,7 +374,10 @@ export class AgentClient {
     return this.#apiClient.call('user.verifyEmail', { email, code, verificationType });
   }
 
-  /** Revokes this client's user token. The executor then closes the client's sockets. */
+  /**
+   * Revokes this client's token: a user's login, an app's, or a key session's. The executor
+   * then closes the client's sockets. A key session's device key stays valid.
+   */
   async logout(): Promise<boolean> {
     return this.#apiClient.call('user.logout', {});
   }
@@ -376,6 +389,71 @@ export class AgentClient {
    */
   async revokeAllSessions(email?: string): Promise<boolean> {
     return this.#apiClient.call('user.revokeAllSessions', email === undefined ? {} : { email });
+  }
+
+  // Key sessions: login with one of the person's device keys
+
+  /**
+   * A one-use challenge (60 s) for a key statement, the executor's DID (the statement's
+   * `executor`) and the challenge's expiry by the executor's clock. Each address holds at
+   * most 100 open challenges (`too-many-challenges` past that). On a key session the
+   * challenge is the session's renewal challenge: one per session, so asking again closes the
+   * one before.
+   */
+  async sessionChallenge(): Promise<SessionChallenge> {
+    return this.#apiClient.call('user.sessionChallenge', {});
+  }
+
+  /**
+   * Logs in with a `login` statement that a device key signed under `coasys:session`. The
+   * executor gives the operator role to its operator record's identity, or a session on the
+   * local agent that speaks for the identity; it refuses with one reason: `challenge`,
+   * `audience`, `no-public-origin`, `signature`, `key`, `not-known` or `store-unavailable`.
+   * The statement's `audience` is the origin this client dialed (`https://host[:port]`): the
+   * executor accepts only its configured `public_origins`. Without them, a loopback-only
+   * executor accepts its own loopback origins, and a listener the network reaches accepts no
+   * origin. So a statement a relaying server obtained for its own origin is refused. The
+   * token lives one hour.
+   */
+  async loginWithKey(proof: SignedKeyStatement, app: AuthInfoWire): Promise<KeySessionResult> {
+    return this.#apiClient.call('user.loginWithKey', { proof, app });
+  }
+
+  /**
+   * Renews this client's key session with a `renew` statement of the same key naming its
+   * grant: one more hour, the same grant id. Open sockets stay open. Use the returned token for
+   * new connections.
+   */
+  async renewSession(proof: SignedKeyStatement): Promise<RenewedSession> {
+    return this.#apiClient.call('user.renewSession', { proof });
+  }
+
+  /** This client's own session: its role, agent, identity, grant and expiry. */
+  async currentSession(): Promise<SessionInfo> {
+    return this.#apiClient.call('user.currentSession', {});
+  }
+
+  /**
+   * Log out everywhere on this executor: ends every session of this client's identity (and,
+   * on a managed agent, every session of that agent). `keepCurrent` keeps this client's own;
+   * `before` (Unix seconds) ends only sessions opened before it.
+   */
+  async endAllSessions(keepCurrent: boolean, before?: number): Promise<EndedSessions> {
+    return this.#apiClient.call(
+      'user.endAllSessions',
+      before === undefined ? { keepCurrent } : { keepCurrent, before },
+    );
+  }
+
+  /**
+   * Signs a native key statement with this executor's own device key, as the identity it
+   * speaks for. Local only: it answers only the operator on this machine, that is the admin
+   * credential, or no token on an executor without one, on a loopback listener. Every other caller
+   * gets 403 `local-only`, the admin credential on a network listener and an operator from a key
+   * login included. Its caller is the shell on the machine that signs a login to another executor.
+   */
+  async signSessionStatement(statement: UnsignedKeyStatement): Promise<SignedKeyStatement> {
+    return this.#apiClient.call('agent.signSessionStatement', { statement });
   }
 
   // Hosting methods

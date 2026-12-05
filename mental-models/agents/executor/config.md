@@ -1,8 +1,8 @@
 # Executor config
 
-`Ad4mConfig` is the one struct that `run()` reads. `ad4m-executor run` builds it from a JSON config file (`--config` / `AD4M_CONFIG`), then applies `AD4M_*` environment variables and flags on top. Secrets never sit in the file. `ExecutorSecrets` (admin credential, SMTP password, unlock passphrase) come from `AD4M_*_FILE` paths or environment variables; the SMTP password also from the file's `multi_user_config.smtp_config.password_file` path, and a `--admin-credential` flag beats both. The launcher maps its own state through the same file type.
+`Ad4mConfig` is the one struct that `run()` reads. `ad4m-executor run` builds it from a JSON config file (`--config` / `AD4M_CONFIG`), then applies `AD4M_*` environment variables and flags on top. The executor's own secrets never sit in the file. The inline credentials are a TURN relay's, in `sfu_ice_servers`: a fixed `credential`, which `sfu.getConfig` hands to every member, or the relay's shared `secret`, from which it mints each member their own ([SFU](services/sfu.md)). Neither is a secret of the executor's own. A shape error in that key names the key, never its value. `ExecutorSecrets` (admin credential, SMTP password, unlock passphrase) come from `AD4M_*_FILE` paths or environment variables; the SMTP password also from the file's `multi_user_config.smtp_config.password_file` path, and a `--admin-credential` flag beats both. The launcher maps its own state through the same file type.
 
-**Why:** A headless executor and the launcher must give every key the same meaning, so one mapping (`ExecutorConfigFile::to_ad4m_config`) serves both. Unknown keys and inline secrets fail the parse. A typo or a pasted secret therefore stops the start; it is not ignored.
+**Why:** A headless executor and the launcher must give every key the same meaning, so one mapping (`ExecutorConfigFile::to_ad4m_config`) serves both. Unknown keys and inline executor secrets fail the parse. A typo or a pasted secret therefore stops the start; it is not ignored.
 
 **Parent:** [Executor](README.md)
 
@@ -24,9 +24,10 @@ Settings that decide who the operator is and who can connect:
 | `admin_credential` (`--admin-credential`, else `AD4M_ADMIN_CREDENTIAL[_FILE]`) | none: `run` refuses to start | the operator's token |
 | `insecure_no_admin_credential` | `false` | tests only: no token on a loopback listener is the operator |
 | `localhost` | `true` | RPC listener on `127.0.0.1`; `false` binds `0.0.0.0` |
+| `public_origins` (`--public-origin`, `AD4M_PUBLIC_ORIGINS`) | none | the origins that a key login may name; without them, the executor's own loopback origins, and none on a network listener ([Key login](../identity/key-login.md)) |
 | `tls` (file: `multi_user_config.tls_config`) | none | HTTPS/WSS on `0.0.0.0:tls_port`; the cleartext listener moves to loopback |
 | `enable_multi_user` (file: `multi_user_config.enabled`) | `false` | managed agents: sign-up and login; see below |
-| `custody_channel` (only the flag `--custody-channel`) | `false` | serve the custody channel to the desktop app's custody service; refused with multi-user mode |
+| `custody_channel` (only the flag `--custody-channel`) | `false` | serve the [custody channel](../identity/person-identity/custody-channel.md) to the desktop app's custody service; needs the custody credential as the first line of stdin; refused with multi-user mode |
 | `auto_permit_cap_requests` | `true` for `ad4m-executor run` without a config file, else `false` | approve every app capability request for the main agent without the operator |
 | `enable_mcp` (file: `mcp_enabled`), `mcp_port` | `false`, `3001` | MCP server |
 | `port` | `12000` | RPC port |

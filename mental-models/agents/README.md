@@ -1,6 +1,6 @@
 # Agents
 
-An **agent** is a DID with an Ed25519 key pair; the executor signs and stores data on its behalf. One **executor** hosts the **main agent**, which the **operator** owns, and in multi-user mode one **managed agent** per user account. Each caller opens a **session**: it is the operator, an agent within a **grant**, or anonymous.
+An **agent** is a DID with an Ed25519 key pair; the executor signs and stores data on its behalf. One **executor** hosts the **main agent**, which the **operator** owns, and in multi-user mode one **managed agent** per user account. Each caller opens a **session**: it is the operator, an agent within a **grant**, the custody service, or anonymous.
 
 **Why:** The agent signs every expression, not the app or the server. The code names an agent only by its DID (`AgentContext`). One executor can therefore host many agents on the same code paths.
 
@@ -16,12 +16,12 @@ An **agent** is a DID with an Ed25519 key pair; the executor signs and stores da
 
 ```
  caller (app, launcher, CLI, MCP client)
-   │  token: admin credential │ JWT (grant) │ none
+   │  token: admin credential │ JWT (grant) │ custody credential │ none
    ▼
  Executor interfaces ── /api/v1/ws (RPC + events), MCP, /v1 (OpenAI-compatible)
    │
    ▼
- Access: Session::open ──► Principal = Operator │ Agent(AgentContext) │ Anonymous
+ Access: Session::open ──► Principal = Operator │ Agent(AgentContext) │ Custody │ Anonymous
    │        method guard: capability check + ownership check, before each handler
    ▼
  Identity: AgentContext::Main │ Managed { did } ──► wallet key ──► sign / DID
@@ -32,10 +32,11 @@ An **agent** is a DID with an Ed25519 key pair; the executor signs and stores da
 
 | Role | Code | Has a DID | Who holds it |
 |---|---|---|---|
-| Operator | `Principal::Operator` | no (acts as the main agent) | the admin credential |
+| Operator | `Principal::Operator` | no (acts as the main agent) | the admin credential, or a key login of the operator record's identity |
 | Main agent | `AgentContext::Main` | yes | the operator |
 | Managed agent | `AgentContext::Managed { did }` | yes | a user account (email + password) |
 | App | `Principal::Agent(..)` from a JWT | no; acts as the agent of its grant | a grant on one agent |
+| Custody service | `Principal::Custody` | no; acts as the main agent | the custody credential ([Custody channel](identity/person-identity/custody-channel.md)) |
 | Anonymous | `Principal::Anonymous` | no | nobody |
 
 </details>

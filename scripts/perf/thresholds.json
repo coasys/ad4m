@@ -15,6 +15,7 @@
     { "job": "llm-e2e", "metric": "suite.*", "min_delta": 120 },
     { "job": "llm-e2e", "metric": "test.*", "factor": 2.0, "min_delta": 30 },
     { "job": "llm-e2e", "metric": "llm.*.latency_ms*", "min_delta": 1000 },
+    { "job": "llm-e2e", "metric": "llm.*.latency_ms.max", "factor": 3, "_factor": "One call decides a maximum: it differed 2.4 times between passing runs while the median and p90 held." },
     { "job": "llm-e2e", "metric": "llm.*.calls", "factor": 2.0, "min_delta": 20 },
     { "job": "llm-e2e", "metric": "llm.*.failures", "factor": 2.0, "min_delta": 3, "ceiling": 5, "_ceiling": "Passing runs fail 0 prompts (the median is 0, so the factor never fires): more than 5 is a broken model or GPU (the out-of-memory runs failed 130 to 140). A few are tolerated: interpretation retries a failed prompt." },
     { "job": "llm-e2e", "metric": "llm.*.output_tokens_per_s*", "min_delta": 2 },
@@ -45,6 +46,18 @@
     { "job": "agent-scale", "metric": "agent_scale.threads_peak", "factor": 1.3, "min_delta": 20 },
     { "job": "agent-scale", "metric": "agent_scale.fds_peak", "factor": 1.3, "min_delta": 50 },
     { "job": "agent-scale", "metric": "agent_scale.*_open", "factor": 1.1, "min_delta": 1, "_factor": "The executor's own gauges of perspectives and SPARQL stores held open: fixed by what the test creates, so a change is a change in what the executor keeps open." },
-    { "job": "agent-scale", "metric": "agent_scale.*.growth_*", "factor": 1.5, "min_delta": 1, "_metric": "The value at the largest agent count over the value at the smallest (a ratio, no unit). It is judged against its own history like the others: a ratio past 1.5x the median and 1 more is a metric that scales worse than it did. The test's own flags (per call above 2, totals above 15) are in its printed table, and do not fail a run." }
+    { "job": "agent-scale", "metric": "agent_scale.*.growth_*", "factor": 1.5, "min_delta": 1, "_metric": "The value at the largest agent count over the value at the smallest (a ratio, no unit). It is judged against its own history like the others: a ratio past 1.5x the median and 1 more is a metric that scales worse than it did. The test's own flags (per call above 2, totals above 15) are in its printed table, and do not fail a run." },
+
+    { "job": "link-scale", "metric": "link_scale.*", "min_delta": 2000, "_min_delta": "The default for a time in ms over a whole room: publish, join, catch-up. Every metric has one series per room size and network profile (params links, profile), so loopback and wan never compare." },
+    { "job": "link-scale", "metric": "link_scale.*.p50", "min_delta": 500, "_metric": "One small call or commit. Over wan a round trip is 285 ms, so a few hundred ms is one more trip." },
+    { "job": "link-scale", "metric": "link_scale.*.p95", "min_delta": 2000, "_min_delta": "One slow call out of tens: a small call that lands behind a render page waits for all of it." },
+    { "job": "link-scale", "metric": "link_scale.server.commit_attempts", "factor": 1.3, "min_delta": 3, "_metric": "Every commit the link server saw in one case (publish, 20 small commits, the offline diff). Duplicates and retries raise it." },
+    { "job": "link-scale", "metric": "link_scale.max_received_diff_links", "factor": 1.5, "min_delta": 1, "floor": 2000, "_floor": "The largest diff, added in one call, that the other member held whole within the deadline, from the ramp's sizes. Below the ramp's first size is a room that cannot take 2000 links at once." },
+    { "job": "link-scale", "metric": "link_scale.bench.*_bytes", "factor": 1.1, "min_delta": 1024, "_metric": "The link server's large-room bench: the bytes are fixed by the data and the encoding, so a change is a change in the format." },
+    { "job": "link-scale", "metric": "link_scale.bench.*_ms", "min_delta": 200, "_metric": "The bench's render and sync on loopback, no executor: CPU and SQLite only." },
+    { "job": "link-scale", "metric": "link_scale.bench.server_bytes_per_link", "factor": 1.1, "min_delta": 64, "_metric": "The bench room's SQLite file over its links: fixed by the format, so a change is a change in the schema or the batch." },
+    { "job": "link-scale", "metric": "link_scale.large.*_ms", "min_delta": 10000, "_metric": "The large room (LINK_SCALE_LARGE, 100000 links, loopback), one series per member (params links, profile, member): publish, join, catch-up after a restart. A whole-room time of minutes jitters by seconds." },
+    { "job": "link-scale", "metric": "link_scale.large.peak_rss_mib", "factor": 1.3, "min_delta": 200, "_metric": "One executor's peak resident memory (VmHWM) over the large room, in MiB." },
+    { "job": "link-scale", "metric": "link_scale.large.language_dir_bytes", "factor": 1.5, "min_delta": 65536, "ceiling": 1000000, "_ceiling": "One member's directory of the room's language: the bundle (about 160 kB) and a store of a cursor and the entries held for a key. The language keeps no link, so the size does not grow with the room; 1 MB is far below a store of 100000 links (some 60 MB)." }
   ]
 }

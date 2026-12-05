@@ -1,4 +1,3 @@
-use super::fallback_sync::{fallback_push_refused, ShareScope};
 use super::hosted_status;
 use super::model_query::is_safe_iri_target;
 use super::model_query::load_shape_from_store;
@@ -103,6 +102,8 @@ mod stored_judgements;
 mod import;
 // Remote telepresence broadcasts, off the link-language queue's critical path.
 mod language_broadcasts;
+// Committing one queued pending-diff row, a batch at a time.
+mod commit_pending_row;
 
 #[cfg(test)]
 #[path = "perspective_instance_subscription_tests.rs"]
@@ -139,7 +140,18 @@ mod import_tests;
 #[path = "perspective_instance_telepresence_tests.rs"]
 mod telepresence_tests;
 
-static MAX_COMMIT_BYTES: usize = 3_000_000; //3MiB
+/// The most one commit from the pending-diff queue, or of the shared links sent after a
+/// publish or by the fallback sync, carries, serialized. A single link above it goes alone.
+/// `commit` sends a larger diff to the queue, which splits it.
+///
+/// The limit is the Holochain entry: p-diff-sync stores a diff of up to 500 links as one
+/// entry, and an entry holds at most 4,000,000 bytes. Its msgpack is 0.93 to 1.0 times this
+/// JSON, so 3 MB keeps a margin of 25%. The other limits are far: the server link language
+/// refuses more than 10 MiB of JSON; a 3 MB commit seals (brotli, AES-GCM) in about 0.25 s
+/// against the 60 s call deadline, takes about 27 MiB of isolate heap, and posts about 0.8 MB.
+/// A larger cap does not make a publish faster: 100k links over loopback took as long at 4
+/// and 8 MB as at 1 and 3 MB.
+pub(crate) static MAX_COMMIT_BYTES: usize = 3_000_000;
 static MAX_PENDING_DIFFS_COUNT: usize = 150;
 static MAX_PENDING_SECONDS: u64 = 3;
 static IMMEDIATE_COMMITS_COUNT: usize = 20;
@@ -682,13 +694,13 @@ pub struct PerspectiveInstance {
     /// each find the remote empty and commit every shared link. The commit
     /// loop holds it from sending the rest of a batch to parking the oldest
     /// diff, so a fallback sync either runs before the rest or sees the park.
-    share_links_mutex: Arc<Mutex<()>>,
+    pub(super) share_links_mutex: Arc<Mutex<()>>,
     /// Serialises `register_local_agents`. server-link-language replaces its
     /// local agent list (p-diff-sync adds to it), so a registration that
     /// read the owners earlier must not land after one that read them later.
     local_agents_mutex: Arc<Mutex<()>>,
     prolog_update_mutex: Arc<RwLock<()>>,
-    link_language: Arc<RwLock<Option<Language>>>,
+    pub(super) link_language: Arc<RwLock<Option<Language>>>,
     /// Remote telepresence broadcasts waiting on the link language, drained
     /// one at a time by a background task so `send_broadcast` never waits on
     /// the language's serial queue (see `language_broadcasts`).
@@ -723,7 +735,8 @@ pub struct PerspectiveInstance {
     pub(crate) sparql_store: Arc<crate::perspectives::sparql_store::SparqlStore>,
     /// Held by every write to `sparql_store` ([`Self::persist_link_diff`]), and by
     /// [`Self::commit_batch_if`] from checking what it expects through its write, so no other
-    /// write lands in between. A std mutex: held for store calls, never across an await.
+    /// write lands in between; and by `queue_still_shared` from its store check through its
+    /// queue write. A std mutex: held for store and queue calls, never across an await.
     pub(super) persist_lock: Arc<std::sync::Mutex<()>>,
     /// In-memory cache of parsed `ModelShape` instances keyed by class name.
     /// Populated lazily from SHACL triples in `sparql_store`; invalidated by
@@ -1471,9 +1484,9 @@ impl PerspectiveInstance {
             interval.tick().await;
 
             if Instant::now() >= retry_at && self.has_link_language().await {
-                let (_, ids) = crate::db_backend::db_backend()
-                    .get_pending_diffs(&uuid, Some(MAX_PENDING_DIFFS_COUNT))
-                    .unwrap_or((PerspectiveDiff::empty(), Vec::new()));
+                let ids = crate::db_backend::db_backend()
+                    .pending_diff_ids(&uuid, MAX_PENDING_DIFFS_COUNT)
+                    .unwrap_or_default();
 
                 if ids.is_empty() {
                     continue;
@@ -1553,6 +1566,53 @@ impl PerspectiveInstance {
                 // rest. It holds this lock across its read and commit, and never
                 // waits on this loop.
                 let _sharing = self.share_links_mutex.lock().await;
+                // A row the size cap selects alone (one above the cap, or one that
+                // does not fit with the next) is isolated like a batch below: if the
+                // language fails it twice (the first failure can be transient) and
+                // then takes the next row, it is parked before the next row's
+                // checkpoint, so a failed park leaves the next row queued, to go again
+                // after it; if it takes neither, it is down. A failed database write
+                // is not a refusal: it returns.
+                if let [id] = pending_ids[..] {
+                    match Self::send_pending_row(&mut link_language, id, &pending_diffs).await {
+                        Ok(rest) => Self::checkpoint_pending_row(&uuid, id, rest)?,
+                        Err(failure) => {
+                            let ids = crate::db_backend::db_backend().pending_diff_ids(&uuid, 2)?;
+                            let Some(&next) = ids.iter().find(|&&other| other != id) else {
+                                return Err(failure);
+                            };
+                            match Self::send_pending_row(&mut link_language, id, &pending_diffs)
+                                .await
+                            {
+                                Ok(rest) => Self::checkpoint_pending_row(&uuid, id, rest)?,
+                                Err(refusal) => {
+                                    let next_diff = crate::db_backend::db_backend()
+                                        .get_pending_diffs_among(&uuid, &[next])?;
+                                    let Ok(next_rest) = Self::send_pending_row(
+                                        &mut link_language,
+                                        next,
+                                        &next_diff,
+                                    )
+                                    .await
+                                    else {
+                                        return Err(refusal);
+                                    };
+                                    log::error!(
+                                        "💾 perspective {}: the link language failed pending diff {} twice and accepted the one after it; parked it (kept, no longer sent), its links stay local only: {:#}",
+                                        uuid,
+                                        id,
+                                        refusal
+                                    );
+                                    crate::db_backend::db_backend()
+                                        .park_pending_diffs(&uuid, vec![id])?;
+                                    Self::checkpoint_pending_row(&uuid, next, next_rest)?;
+                                }
+                            }
+                        }
+                    }
+                    self.set_immediate_commits(IMMEDIATE_COMMITS_COUNT).await;
+                    return Ok(());
+                }
                 log::debug!("💾 committing {} pending diffs...", pending_ids.len());
                 let committed_ids = match link_language.commit(pending_diffs.clone()).await {
                     // Spec §5.2 splits perspective-commit (write) from
@@ -1574,7 +1634,7 @@ impl PerspectiveInstance {
                     // either, since that would reorder it behind newer diffs.
                     // If it takes neither, it is down: keep the batch and back
                     // off.
-                    Err(e) if pending_ids.len() > 1 => {
+                    Err(e) => {
                         let (oldest, oldest_ids) =
                             crate::db_backend::db_backend().get_pending_diffs(&uuid, Some(1))?;
                         match link_language.commit(oldest.clone()).await {
@@ -1608,11 +1668,6 @@ impl PerspectiveInstance {
                                 rest_ids
                             }
                         }
-                    }
-                    // The batch this commit sent: the size cap can make it smaller
-                    // than the queue.
-                    Err(e) => {
-                        return Err(e.context(format!("a batch of {} diffs", pending_ids.len())))
                     }
                 };
                 crate::db_backend::db_backend().clear_pending_diffs(&uuid, committed_ids)?;
@@ -1664,154 +1719,6 @@ impl PerspectiveInstance {
         }
     }
 
-    /// Commits the Shared links the link language's `render()` lacks. Callers:
-    /// `ensure_public_links_are_shared` and `share_links_after_publish`
-    /// (`fallback_sync.rs`); `scope` says how many it may send.
-    pub(crate) async fn share_links_missing_remotely(&self, scope: ShareScope) -> bool {
-        let _sharing = self.share_links_mutex.lock().await;
-        let uuid = self.uuid.clone();
-
-        // Clone link_language without holding the lock
-        let link_language_clone = {
-            let link_language_guard = self.link_language.read().await;
-            link_language_guard.clone()
-        };
-
-        if let Some(mut link_language) = link_language_clone {
-            // Query SPARQL store for all links
-            let decorated_links = match self.sparql_store.get_all_links(&EvalStop::none()) {
-                Ok(links) => links,
-                Err(e) => {
-                    log::error!(
-                        "Failed to get links from SPARQL store in ensure_public_links_are_shared for perspective {}: {}",
-                        uuid, e
-                    );
-                    return false;
-                }
-            };
-
-            let mut local_links: Vec<(LinkExpression, LinkStatus)> = decorated_links
-                .into_iter()
-                .map(|decorated| {
-                    let status = decorated.status.clone().unwrap_or(LinkStatus::Local);
-                    (LinkExpression::from(decorated), status)
-                })
-                .collect();
-
-            local_links.retain(|(_, status)| status == &LinkStatus::Shared);
-
-            // `current_revision()` returns `Ok(None)` both when the link language
-            // genuinely has no committed revision yet AND when it lacks the
-            // `PerspectiveCurrentRevision` capability at all (see
-            // `Language::current_revision`) — the two cases are indistinguishable from
-            // the return value alone. Only trust `Ok(None)` as "nothing committed yet"
-            // when the capability is actually present; otherwise go straight to
-            // `render()`, which has its own capability check and safely reports
-            // "unavailable" as `Ok(None)` too.
-            //
-            // Any other non-success outcome (a transport/timeout error from either call,
-            // or an unexpected `Ok(None)` from `render()` despite a revision existing)
-            // means we don't actually know the remote state. Treating that the same as
-            // "remote is empty" — which the previous `.unwrap_or(None).unwrap_or_default()`
-            // did — makes every local shared link look "missing" below, so a single
-            // transient timeout resubmits the perspective's *entire* shared link set
-            // (SDNA included) as a fresh batch of creates. Bail out and let the caller's
-            // backoff loop retry once the link language is actually reachable again.
-            let has_revision_capability = link_language
-                .has(crate::languages::capability::Capability::PerspectiveCurrentRevision);
-
-            // `Ok(Some(_))` here just means "we're clear to call render()" — it's reached
-            // both when a revision genuinely exists and when we skip the check entirely
-            // because the capability isn't supported.
-            let known_revision = if has_revision_capability {
-                match link_language.current_revision().await {
-                    Ok(None) => None,
-                    Ok(Some(_)) => Some(()),
-                    Err(e) => {
-                        log::warn!(
-                            "ensure_public_links_are_shared: current_revision() failed for perspective {}: {:?} — skipping this sync attempt",
-                            uuid, e
-                        );
-                        return false;
-                    }
-                }
-            } else {
-                Some(())
-            };
-
-            let remote_links = match known_revision {
-                None => vec![],
-                Some(()) => match link_language.render().await {
-                    Ok(Some(rendered)) => rendered.links,
-                    Ok(None) => {
-                        log::warn!(
-                            "ensure_public_links_are_shared: render() returned no perspective for {} — skipping this sync attempt rather than risk resubmitting the whole shared link set",
-                            uuid
-                        );
-                        return false;
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "ensure_public_links_are_shared: render() failed for perspective {}: {:?} — skipping this sync attempt",
-                            uuid, e
-                        );
-                        return false;
-                    }
-                },
-            };
-
-            // A queued or parked diff's links stay Shared in the store, but the queue owns
-            // them: a queued one would be sent twice, a parked one after its successors.
-            let unsent = match crate::db_backend::db_backend().get_unsent_additions(&uuid) {
-                Ok(unsent) => unsent,
-                Err(e) => {
-                    log::warn!(
-                        "ensure_public_links_are_shared: could not read queued and parked diffs for perspective {}: {} — skipping this sync attempt",
-                        uuid, e
-                    );
-                    return false;
-                }
-            };
-            let links_to_commit = links_missing_remotely(&local_links, &remote_links, &unsent);
-
-            if !links_to_commit.is_empty() {
-                let links_count = links_to_commit.len();
-
-                // A fallback sync catches up the few links a commit missed. Most of
-                // the shared set missing means the language's view of the remote is
-                // wrong (an empty or partial mirror): sending would push the room's
-                // whole set again. Send nothing; the caller's backoff retries.
-                if fallback_push_refused(links_count, local_links.len(), scope) {
-                    log::error!(
-                        "ensure_public_links_are_shared: refusing to commit {} of {} local shared links for perspective {}: the link language's render() lacks most of them, so its view of the remote is incomplete, not the remote",
-                        links_count, local_links.len(), uuid
-                    );
-                    return false;
-                }
-
-                let result = link_language
-                    .commit(PerspectiveDiff {
-                        additions: links_to_commit,
-                        removals: vec![],
-                    })
-                    .await;
-
-                if let Err(e) = result {
-                    log::error!("Error calling link language's commit in ensure_public_links_are_shared: {:?}", e);
-                    return false;
-                }
-                log::debug!(
-                    "Successfully committed {} links to link language in fallback sync",
-                    links_count
-                );
-            }
-
-            //crate::db_backend::db_backend().add_many_links(&self.persisted.load().uuid, &remote_links).unwrap(); // Assuming add_many_links takes a reference to a Vec<LinkExpression> and returns Result<(), AnyError>
-            return true;
-        }
-        false
-    }
-
     pub async fn update_perspective_state(&self, state: PerspectiveState) -> Result<(), AnyError> {
         if self.persisted.load().state != state {
             let handle = update_perspective_with(&self.uuid, |h| h.state = state.clone())
@@ -1861,21 +1768,32 @@ impl PerspectiveInstance {
         let _commit_order = self.commit_order.lock().await;
 
         // Seeing if we already have pending diffs, to not overtake older commits but instead add this one to the queue
-        let (_, pending_ids) = crate::db_backend::db_backend()
-            .get_pending_diffs(&handle.uuid, Some(1))
-            .unwrap_or((PerspectiveDiff::empty(), Vec::new()));
+        let queued = self.has_queued_diffs();
 
         log::debug!(
-            "commit({}): state={:?} link_language={} pending_ids={} adds={} removes={}",
+            "commit({}): state={:?} link_language={} queued={} adds={} removes={}",
             handle.uuid,
             handle.state,
             self.has_link_language().await,
-            pending_ids.len(),
+            queued,
             diff.additions.len(),
             diff.removals.len(),
         );
 
-        let commit_result = if pending_ids.is_empty() {
+        // A diff queued by choice, not after a failure: logged at debug.
+        let mut queue_reason = if queued {
+            Some("older diffs are queued")
+        } else if crate::db::split_off_commit_batch(diff, MAX_COMMIT_BYTES)?.is_some() {
+            // Only the queue splits a diff into commits of at most
+            // `MAX_COMMIT_BYTES` (a larger link alone): queue it at once.
+            Some("the diff is above MAX_COMMIT_BYTES, the queue splits it")
+        } else {
+            None
+        };
+
+        let commit_result = if queue_reason.is_some() {
+            Ok(None)
+        } else {
             // No pending diffs, let's try
             // Clone link_language without holding the lock
             let link_language_clone = {
@@ -1915,17 +1833,20 @@ impl PerspectiveInstance {
                 if immediate {
                     link_language.commit(diff.clone()).await
                 } else {
-                    Err(anyhow!("Debouncing commit burst"))
+                    queue_reason = Some("a commit burst is debounced");
+                    Ok(None)
                 }
             } else {
                 Err(anyhow!("LinkLanguage not available"))
             }
-        } else {
-            Err(anyhow!("Other pending diffs already in queue"))
         };
 
-        let ok = match commit_result {
-            Ok(Some(rev)) => {
+        let ok = match (queue_reason, commit_result) {
+            (Some(reason), _) => {
+                log::debug!("commit({}): queued, {}", handle.uuid, reason);
+                false
+            }
+            (None, Ok(Some(rev))) => {
                 if rev.trim().is_empty() {
                     log::warn!("LinkLanguage.commit returned an empty revision string; treating as success");
                     true
@@ -1934,8 +1855,8 @@ impl PerspectiveInstance {
                     true
                 }
             }
-            Ok(None) => true,
-            Err(e) => {
+            (None, Ok(None)) => true,
+            (None, Err(e)) => {
                 log::warn!(
                     "Error trying to commit diff: {:?}\nStoring in pending diffs for later",
                     e
@@ -2044,9 +1965,17 @@ impl PerspectiveInstance {
 
         // Write to SPARQL store (primary storage for links). Only what was
         // applied is decorated and published, with what the diff's
-        // tombstones did folded in.
-        let (applied, effects) = self.persist_remote_diff(store_diff)?;
-        drop(signers);
+        // tombstones did folded in. The write is synchronous (SQLite and the
+        // SPARQL store, under `persist_lock`): on the blocking pool, so many
+        // neighbourhoods catching up at once hold no runtime worker. The
+        // signer hold goes with it and ends when the store has judged the links.
+        let this = self.clone();
+        let (applied, effects) = tokio::task::spawn_blocking(move || {
+            let persisted = this.persist_remote_diff(store_diff);
+            drop(signers);
+            persisted
+        })
+        .await??;
         // Synced links count like a local write, for no caller: the
         // perspective's added/removed counters, no user's
         // (`metrics::record_link_writes`).
@@ -6975,7 +6904,12 @@ impl PerspectiveInstance {
                         result
                     };
 
-                    if !link_lang_available {
+                    if !link_lang_available || self.has_queued_diffs() {
+                        // While the queue drains, it sends its own links. A
+                        // pass then would ask the language about every link
+                        // sent so far and hold `share_links_mutex`, which the
+                        // queue needs for each commit. The first check that
+                        // finds the queue empty runs the pass.
                         false
                     } else {
                         // Check timing conditions
@@ -10235,7 +10169,7 @@ mod tests {
         let device = DeviceKey {
             id: chain.state().next_device_id(),
             sign: bot.key(),
-            enc: ad4m_identity_core::encode_x25519_multikey(&[seed + 1; 32]),
+            enc: crate::identity::device::enc_key_of(&bot.key()).unwrap(),
             life: KeyLife::Bot(BotScope {
                 can: vec!["read".into()],
                 expires: start + 2,
