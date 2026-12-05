@@ -2,7 +2,7 @@
 
 The [web executor](README.md) starts in memory and serves RPC frames in process. The crate `web-executor` turns that into three wasm-bindgen exports: `boot`, `dispatch` and `on_event`. A reload starts with no agent and no perspectives.
 
-**Why:** A browser tab has no disk and no HTTP server of its own. The page that starts the Worker is the operator, by the same rule as an empty token on a loopback listener of an executor with no admin credential. Any script on the page is the operator.
+**Why:** The host has no disk path and no HTTP server of its own. `boot` opens one operator session with an empty token on a loopback listener, the same rule as an executor with no admin credential. Every `dispatch` uses that session.
 
 **Parent:** [Web executor](README.md)
 
@@ -22,7 +22,7 @@ The [web executor](README.md) starts in memory and serves RPC frames in process.
 <details><summary>Where in the code</summary>
 
 - [rust-executor/src/web/boot.rs](../../../../rust-executor/src/web/boot.rs): `boot`, `dispatch`, `on_event`, `BootConfig`.
-- [web-executor/src/lib.rs](../../../../web-executor/src/lib.rs): the wasm-bindgen exports. Logs go to the console. The level argument defaults to `warn`. The Worker has no environment, so `AD4M_WEB_LOG` is not read. Empty on native.
+- [web-executor/src/lib.rs](../../../../web-executor/src/lib.rs): the wasm-bindgen exports. Logs go to the console. The level argument defaults to `warn`. The code does not read `AD4M_WEB_LOG`. Empty on native.
 - [scripts/web-executor/build.sh](../../../../scripts/web-executor/build.sh): release build, then wasm-bindgen glue for Node (`web-executor/pkg/node`) or the browser (`web-executor/pkg/web`). The CLI version must match `wasm-bindgen` in `Cargo.lock`. `wasm-opt -Oz` runs when it is installed.
 - [tests/web-executor/smoke.mjs](../../../../tests/web-executor/smoke.mjs): the six calls.
 
