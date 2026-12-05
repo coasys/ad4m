@@ -63,10 +63,9 @@ fn collection_error(error: &InstanceError) -> String {
             WriteStep::RemoveCollectionItem {
                 collection,
                 item,
-                removed,
+                removed: _,
             } => format!(
-                "Error removing '{item}' from collection '{collection}' ({removed} link(s) \
-                 already removed): {error:#}"
+                "Error removing '{item}' from collection '{collection}': {error:#}. No staged graph writes were published."
             ),
             other => format!("Error writing collection ({other:?}): {error:#}"),
         }),

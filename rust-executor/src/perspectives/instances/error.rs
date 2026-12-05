@@ -50,6 +50,12 @@ pub enum InstanceError {
     /// (two calls replacing the same single-valued property). Nothing was written; the call
     /// can be sent again.
     ConcurrentWrite,
+    /// Language interactions ran before the failure; their effects cannot be rolled back.
+    /// A failed interaction may itself have written. Repeating the mutate is unsafe.
+    PartialEffects {
+        minted_ids: Vec<String>,
+        cause: Box<InstanceError>,
+    },
     /// The write breaks the class's shape. Validation runs before any link write, so the call
     /// staged and wrote nothing.
     Validation {
