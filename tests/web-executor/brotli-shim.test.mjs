@@ -8,11 +8,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { brotliCompressSync, brotliDecompressSync } from 'node:zlib';
+import { brotliCompressSync, brotliDecompressSync, constants as zlibConstants } from 'node:zlib';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { hasNativeBrotli, installBrotliShim } from '../../web-executor/js/brotli-shim.ts';
+import { DEFAULT_MAX_DECOMPRESSED_BYTES, hasNativeBrotli, installBrotliShim } from '../../web-executor/js/brotli-shim.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(path.join(here, '../../web-executor/js/package.json'));
@@ -99,4 +99,73 @@ test('other formats stay native; the Wasm loads once, on the first brotli stream
 test('corrupt brotli input fails the stream', async () => {
   const { scope } = shimmed();
   await assert.rejects(pipe(new scope.DecompressionStream('brotli'), [new Uint8Array([1, 2, 3, 4])]));
+});
+
+// A decompression bomb: a few hundred bytes that expand to 256 MiB of zeros.
+// Room members hold the key, so one of them can send this. The shim must stop early: when the
+// consumer cancels (server-link-language does at 10 MiB) and, without that, at its own cap.
+const BOMB_BYTES = 256 * 1024 * 1024;
+let bombBytes;
+function bomb() {
+  // 211 bytes at quality 11 with a 16 MiB window; built once (~9 s), not per test.
+  bombBytes ??= new Uint8Array(brotliCompressSync(Buffer.alloc(BOMB_BYTES), {
+    params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11, [zlibConstants.BROTLI_PARAM_LGWIN]: 24 },
+  }));
+  return bombBytes;
+}
+
+/** Reads like encryption.ts's `transform`: cancels once the output passes `limit`. */
+async function readUpTo(stream, input, limit) {
+  const writer = stream.writable.getWriter();
+  writer.write(input).then(() => writer.close()).catch(() => undefined);
+  const reader = stream.readable.getReader();
+  let produced = 0;
+  let peakRss = process.memoryUsage().rss;
+  const startRss = peakRss;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      peakRss = Math.max(peakRss, process.memoryUsage().rss);
+      if (done) return { produced, error: undefined, rssGrowth: peakRss - startRss };
+      produced += value.byteLength;
+      if (produced > limit) { await reader.cancel(); return { produced, error: 'cancelled', rssGrowth: peakRss - startRss }; }
+    }
+  } catch (error) {
+    return { produced, error, rssGrowth: peakRss - startRss };
+  }
+}
+
+test('brotli bomb: the consumer cancel at 10 MiB stops the decompression early', async () => {
+  const { scope } = shimmed();
+  const input = bomb();
+  assert.ok(input.byteLength < 4096, `bomb is ${input.byteLength} bytes`);
+  const r = await readUpTo(new scope.DecompressionStream('brotli'), input, 10 * 1024 * 1024);
+  console.log(`# bomb ${input.byteLength} B → ${BOMB_BYTES} B; consumer cancel: produced ${r.produced} B, peak RSS growth ${(r.rssGrowth / 1048576).toFixed(1)} MiB`);
+  assert.equal(r.error, 'cancelled');
+  assert.ok(r.produced <= 10 * 1024 * 1024 + 64 * 1024, `produced ${r.produced}`);
+  assert.ok(r.rssGrowth < 100 * 1024 * 1024, `RSS grew ${r.rssGrowth}`);
+});
+
+test('brotli bomb: without a consumer cap, the shim cap errors the stream', async () => {
+  const scope = chromiumLike();
+  installBrotliShim(scope, async () => brotliWasm, false, { maxDecompressedBytes: 16 * 1024 * 1024 });
+  const input = bomb();
+  const r = await readUpTo(new scope.DecompressionStream('brotli'), input, Infinity);
+  console.log(`# bomb, shim cap 16 MiB: produced ${r.produced} B, error ${r.error?.message}, peak RSS growth ${(r.rssGrowth / 1048576).toFixed(1)} MiB`);
+  assert.ok(r.error instanceof RangeError, String(r.error));
+  assert.ok(r.produced <= 16 * 1024 * 1024, `produced ${r.produced}`);
+  assert.ok(r.rssGrowth < 100 * 1024 * 1024, `RSS grew ${r.rssGrowth}`);
+});
+
+test('the default shim cap is 32 MiB', async () => {
+  const { scope } = shimmed();
+  const r = await readUpTo(new scope.DecompressionStream('brotli'), bomb(), Infinity);
+  assert.ok(r.error instanceof RangeError, String(r.error));
+  assert.ok(r.produced <= DEFAULT_MAX_DECOMPRESSED_BYTES);
+});
+
+test('truncated brotli fails the stream', async () => {
+  const { scope } = shimmed();
+  const sealed = new Uint8Array(brotliCompressSync(payloads.random));
+  await assert.rejects(pipe(new scope.DecompressionStream('brotli'), [sealed.subarray(0, sealed.length - 10)]));
 });
