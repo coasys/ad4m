@@ -109,6 +109,7 @@ Beside agents, languages and perspectives, the executor holds AI, SFU, Holochain
         - [Language trust and templates](languages/runtime/installing/trust-and-templates.md)
         - [Language language](languages/runtime/installing/language-language.md)
       - [Bootstrap languages](languages/runtime/bootstrap-languages.md)
+      - [Web language host](languages/runtime/web-host.md)
     - [Link languages](languages/link-languages/README.md)
       - [Perspective diff sync](languages/link-languages/perspective-diff-sync.md)
       - [Server link language](languages/link-languages/server-link-language.md)

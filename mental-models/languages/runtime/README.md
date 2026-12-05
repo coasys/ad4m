@@ -12,6 +12,7 @@ The **language runtime** is the part of the executor that loads and runs languag
 - [Language interface](interface.md): what a bundle exports, language capability detection, and the ALDK.
 - [Installing languages](installing/README.md): fetch by address, hash check, trust check, publishing.
 - [Bootstrap languages](bootstrap-languages.md): the bootstrap seed, and which languages load at start.
+- [Web language host](web-host.md): how the web executor (wasm32) calls a language, without isolates.
 
 <details><summary>How it works</summary>
 
