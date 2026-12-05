@@ -29,6 +29,27 @@ export type Ad4mConnectOptions = {
   // Credit lifecycle callbacks
   onCreditsDepleted?: () => void; // Called once when credits reach zero and the modal is opened
   onUseApp?: () => void;          // Called when the user clicks "Use App" after a credit-depletion session
+  // "Run ADAM in this browser" (the web executor in this tab); `false` hides the option.
+  webExecutor?: WebExecutorOptions | false;
+};
+
+/** The in-tab executor (see browserExecutor.ts). Every tab of the app must pass the same. */
+export type WebExecutorOptions = {
+  /**
+   * Where worker.js, web_executor_bg.wasm, brotli_wasm_bg.wasm and ad4m-host-shim.mjs are
+   * served. Relative URLs resolve against `document.baseURI`. Default `ad4m-web-executor/`.
+   */
+  assetBaseUrl?: string | URL;
+  /** Web Lock / BroadcastChannel name: one executor per name and origin (default `ad4m-web-executor`). */
+  name?: string;
+  /** IndexedDB database of the core's files (default `ad4m-web`). */
+  files?: string;
+  /** The core's log level in the Worker. */
+  logLevel?: string;
+  /** Executor config passed to the core at boot. */
+  config?: object;
+  /** Override the module load (tests, or an app that bundles the executor itself). */
+  load?: () => Promise<import('./browserExecutor').WebExecutorModule>;
 };
 
 export type ConfigStates = "port" | "url" | "token";

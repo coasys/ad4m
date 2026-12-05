@@ -1,14 +1,19 @@
 import { LitElement, html, css } from "lit";
 import { customElement, property } from "lit/decorators.js";
 import { sharedStyles } from "../../styles/shared-styles";
-import { CrossIcon, LocalIcon, RemoteIcon } from "../icons";
+import { BrowserIcon, CrossIcon, LocalIcon, RemoteIcon } from "../icons";
 import type { AuthStates } from "../../types";
+import type { BrowserStorage } from "../../browserExecutor";
 
 @customElement("current-state")
 export class CurrentState extends LitElement {
   @property({ type: String }) url: string = "";
   @property({ type: Number }) port: number = 12000;
   @property({ type: String }) authState: AuthStates = "unauthenticated";
+  /** Set when connected to the in-tab executor ("Run ADAM in this browser"). */
+  @property({ type: Boolean }) inBrowser = false;
+  @property({ attribute: false }) browserStorage: BrowserStorage | null = null;
+  @property({ type: String }) did = "";
 
   static styles = [
     sharedStyles,
@@ -23,6 +28,19 @@ export class CurrentState extends LitElement {
 
       .detail-value {
         color: var(--ac-primary-color);
+      }
+
+      .did {
+        font-family: monospace;
+        font-size: 11px;
+        word-break: break-all;
+        text-align: right;
+        max-width: 70%;
+      }
+
+      .hint {
+        font-size: 13px;
+        opacity: 0.7;
       }
 
       .auth-status {
@@ -64,7 +82,66 @@ export class CurrentState extends LitElement {
     this.dispatchEvent(new CustomEvent("disconnect", { bubbles: true, composed: true }));
   }
 
+  private renderBrowser() {
+    const s = this.browserStorage;
+    return html`
+      <div class="box">
+        <div class="box-header">
+          ${BrowserIcon()}
+          <h3>This Browser</h3>
+        </div>
+        ${this.did ? html`
+          <div class="row">
+            <span>Agent:</span>
+            <span class="detail-value did">${this.did}</span>
+          </div>
+        ` : ''}
+        <div class="row">
+          <span>Storage:</span>
+          <span class="detail-value" data-testid="storage-backend">${s?.backend ?? '…'}</span>
+        </div>
+        <div class="row">
+          <span>Persistent:</span>
+          <span class="detail-value" data-testid="storage-persistent">${s ? (s.persistent ? 'yes' : 'no') : '…'}</span>
+        </div>
+        <div class="row">
+          <span>This tab:</span>
+          <span class="detail-value">${s?.role ?? '…'}</span>
+        </div>
+        ${s && (s.backend === 'memory' || !s.persistent) ? html`
+          <p class="hint">${s.backend === 'memory'
+            ? 'Memory only: the agent is lost when the page closes.'
+            : 'The browser may clear this data under storage pressure.'}</p>
+        ` : ''}
+        <div class="row">
+          <span>Status:</span>
+          <span class="auth-status ${this.authState}">${this.authState}</span>
+        </div>
+      </div>
+    `;
+  }
+
   render() {
+    if (this.inBrowser) {
+      return html`
+        <div class="container">
+          <div class="close-button" @click=${this.close}>
+            ${CrossIcon()}
+          </div>
+          <div class="header">
+            <h1>AD4M Connected</h1>
+            <h3>ADAM runs in this browser:</h3>
+          </div>
+          ${this.renderBrowser()}
+          <div class="row center">
+            <button class="danger" @click=${this.disconnect}>
+              Disconnect
+            </button>
+          </div>
+        </div>
+      `;
+    }
+
     const isLocal = this.connectionType === 'local';
 
     return html`

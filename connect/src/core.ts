@@ -6,6 +6,7 @@ import autoBind from "auto-bind";
 
 import { Ad4mConnectOptions, ConnectionStates, AuthStates, ConfigStates, RemoteHost, UserInfo } from './types';
 import { toUserInfo, requestPayment } from './services/hostIndex';
+import { BROWSER_MODE, MODE_KEY, readBrowserStorage, startBrowserTab, type BrowserStorage, type BrowserTab } from './browserExecutor';
 
 const DEFAULT_PORT = 12000;
 /** What the executor says, in words, when a call needs keys a locked wallet cannot open. */
@@ -96,6 +97,16 @@ export default class Ad4mConnect extends EventTarget {
   private creditRetry?: ReturnType<typeof setTimeout>;
   /** How \`buildClient\` reaches the executor in embedded proxy mode; unset for a direct connection. */
   private proxy?: { baseUrl: string; options: ClientOptions };
+
+  /** The in-tab executor, once "Run ADAM in this browser" started it. */
+  browserTab?: BrowserTab;
+  /** Its agent: `initialized` false means the user must create one first. */
+  browserAgent: { initialized: boolean; did?: string } | null = null;
+
+  /** The user's stored choice: `browser` reconnects to the in-tab executor on load. */
+  get mode(): 'browser' | 'node' {
+    return getLocal(MODE_KEY) === BROWSER_MODE ? 'browser' : 'node';
+  }
 
   private embeddedResolve?: (client: Ad4mClient) => void;
   private embeddedReject?: (error: Error) => void;
@@ -193,6 +204,8 @@ export default class Ad4mConnect extends EventTarget {
         }
       });
     }
+
+    if (this.mode === 'browser') return this.connectInBrowser();
 
     // Resolves a client: not a background try, so it never gives up.
     return this.connectStandalone() as Promise<Ad4mClient>;
@@ -416,9 +429,88 @@ export default class Ad4mConnect extends EventTarget {
     return false;
   }
 
+  // "Run ADAM in this browser"
+
+  /**
+   * Start (or join) the web executor of this origin and make its client the connection. The
+   * Worker socket is an operator connection: no token. Resolves with the client; the auth state
+   * is `authenticated` when the agent is unlocked, else `locked` (`browserAgent.initialized`
+   * says whether to create or to unlock). The choice is stored: the next load reconnects here.
+   */
+  async connectInBrowser(): Promise<Ad4mClient> {
+    if (this.options.webExecutor === false) throw new Error('webExecutor is disabled in the Connect options');
+    if (!this.browserTab || this.browserTab.role === 'closed') {
+      this.notifyConnectionChange('connecting');
+      try {
+        this.browserTab = await startBrowserTab(this.options.webExecutor || {});
+      } catch (error) {
+        this.notifyConnectionChange('error');
+        throw error;
+      }
+      this.token = '';
+      removeLocal('ad4m-token');
+      this.adoptClient(new Ad4mClient(window.location.origin, '', { webSocketImpl: this.browserTab.WorkerSocket }));
+    }
+    setLocal(MODE_KEY, BROWSER_MODE);
+    const status = await this.ad4mClient!.agent.status();
+    this.applyBrowserStatus(status);
+    return this.ad4mClient!;
+  }
+
+  /** Create the in-tab agent. Resolves false when the core refused. */
+  async createBrowserAgent(passphrase: string): Promise<boolean> {
+    const status = await this.ad4mClient!.agent.generate(passphrase);
+    // The agent file must reach IndexedDB before a reload can find it.
+    await this.browserTab?.call('files.flush').catch(() => undefined);
+    this.applyBrowserStatus(status);
+    return !!status.isUnlocked;
+  }
+
+  /** Unlock the in-tab agent. Resolves false on a wrong passphrase. */
+  async unlockBrowserAgent(passphrase: string): Promise<boolean> {
+    let status;
+    try {
+      status = await this.ad4mClient!.agent.unlock(passphrase, false);
+    } catch (error) {
+      console.warn('[Ad4m Connect] Unlock failed:', error);
+      return false;
+    }
+    this.applyBrowserStatus(status);
+    return !!status.isUnlocked;
+  }
+
+  /** Storage backend and persistence of the in-tab executor; null when not running. */
+  async browserStorage(): Promise<BrowserStorage | null> {
+    return this.browserTab ? readBrowserStorage(this.browserTab) : null;
+  }
+
+  /**
+   * Forget the "this browser" choice and stop this tab's part of the in-tab executor (a leader
+   * flushes and stops its Worker). The agent and its data stay in the browser's storage for a
+   * later "Run ADAM in this browser". Called when the user picks another way to connect.
+   */
+  leaveBrowser(): void {
+    removeLocal(MODE_KEY);
+    this.browserAgent = null;
+    if (!this.browserTab) return;
+    if (this.ad4mClient) {
+      this.ad4mClient.close?.();
+      this.ad4mClient = undefined;
+    }
+    this.browserTab.close();
+    this.browserTab = undefined;
+  }
+
+  private applyBrowserStatus(status: { isInitialized: unknown; isUnlocked: unknown; did?: string }): void {
+    this.browserAgent = { initialized: !!status.isInitialized, did: status.did };
+    this.notifyAuthChange(status.isUnlocked ? 'authenticated' : 'locked');
+  }
+
   // Disconnect and clean up
   async disconnect(): Promise<void> {
     console.log('[Ad4m Connect] Disconnecting...');
+
+    this.leaveBrowser();
     
     // Clear client reference
     this.ad4mClient = undefined;

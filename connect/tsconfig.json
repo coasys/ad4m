@@ -6,6 +6,7 @@
     "outDir": "./dist",
     "rootDir": "./src",
     "target": "es6",
+    "module": "es2020",
     "moduleResolution": "Node",
     "resolveJsonModule": true,
     "allowSyntheticDefaultImports": true,
