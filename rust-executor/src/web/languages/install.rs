@@ -612,15 +612,19 @@ async fn fetch_source(language_language: &str, address: &str) -> Result<String, 
     Ok(source)
 }
 
-/// `verify_expression_proof` for the web executor: `signatures::verify`
-/// under the expression's own author. Native asks the identity service
-/// first for a `did:scid` author; the web executor has none, so only a
-/// `did:key` author can prove — anything else answers not verified here.
+/// `verify_expression_proof` for the web executor: the signature holds under
+/// the expression's own `did:key` author (`signatures::signature_holds`).
+/// Not `signatures::verify`: the web identity has no key map, so its link
+/// verdict for any author but this executor's agents is `cantCheck`, and no
+/// published meta would ever verify. Whether the author is trusted is the
+/// separate check after this one. Native asks the identity service first for
+/// a `did:scid` author; the web executor has none, so only a `did:key` author
+/// can prove — anything else answers not verified here.
 fn proof_valid(expression: &Expression<JsonValue>) -> bool {
     if expression.proof.signature.is_empty() {
         return false;
     }
-    crate::agent::signatures::verify(expression).unwrap_or(false)
+    crate::agent::signatures::signature_holds(expression)
 }
 
 /// The DIDs a meta's author may be: the runtime's list (the database's plus

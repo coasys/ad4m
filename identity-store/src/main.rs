@@ -9,7 +9,7 @@
 //! | `IDENTITY_STORE_KEY` | `store-key` | the head key file; `serve` makes one when it is missing |
 //! | `IDENTITY_STORE_LISTEN` | `0.0.0.0:8080` | the listen address; port 0 picks a free port |
 //! | `POW_BITS` | `22` | the proof-of-work cost `GET /v1/pow` publishes |
-//! | `CORS_ORIGINS` | none | comma-separated origins allowed from a browser |
+//! | `CORS_ORIGINS` | none | comma-separated origins allowed from a browser; `*` allows any |
 //! | `FEED_TOKEN` | none | the mirror token of `GET /v1/feed` |
 //! | `IDENTITY_BURST` | `10` | writes per identity at once (the identity bucket); each writing key gets 6/10 of it; 0 counts as 1 |
 //! | `IDENTITY_REFILL_S` | `60` | seconds per write the identity bucket refills; a key's bucket takes twice as long |

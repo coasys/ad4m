@@ -25,6 +25,11 @@ path = "src/lib.rs"
 [[bin]]
 name = "generate_snapshot"
 path = "src/bin/generate_snapshot.rs"
+# Imports deno_runtime, which the wasm32 table does not have. Cargo checks bins
+# on `cargo check` unless a required feature is off, so a wasm32 check without
+# `--lib` would fail to resolve that import. scripts/build-deno-snapshot.sh
+# already passes this feature.
+required-features = ["generate_snapshot"]
 
 [features]
 default = []
