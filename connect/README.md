@@ -190,10 +190,9 @@ cp -r dist/ad4m-web-executor <app>/public/
 getAd4mConnect({
   ...,
   webExecutor: {
-    assetBaseUrl: "/static/adam/", // optional; where the files are
+    assetBaseUrl: "/static/adam/", // optional; where the four files are
     // integrity: { ...digests.json },  // for a cross-origin assetBaseUrl
-    name: "my-app",   // Web Lock + BroadcastChannel name (default ad4m-web-executor)
-    files: "ad4m-web", // IndexedDB name of the agent's files
+    name: "my-app",   // one name for all resources: lock, channel, IndexedDB, OPFS (default ad4m-web)
   },
 });
 ```

@@ -57,8 +57,11 @@ export type WebExecutorOptions = {
    * IndexedDB file store and OPFS database all derive from it. Two names, two executors.
    */
   name?: string;
-  /** Older spelling of `name`; must equal `name` when both are given. */
-  files?: string;
+  /**
+   * Back-compat alias for `name`; must equal `name` when both are given. `null` selects
+   * memory-only mode (no OPFS, no IndexedDB).
+   */
+  files?: string | null;
   /** The core's log level in the Worker. */
   logLevel?: string;
   /** Executor config passed to the core at boot. */
