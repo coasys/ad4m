@@ -68,6 +68,39 @@ pub fn boot(config_json: &str, log_level: Option<String>) -> Result<(), JsValue>
     boot::boot(config_json).map_err(|e| JsValue::from_str(&e))
 }
 
+/// Loads the page's file store into the core's files and writes every later file through to
+/// it (phase A1). Call once, before `boot`. `store`: `{ load(): Promise<Array<[string,
+/// Uint8Array]>>, put(path, bytes): Promise<void> }` (`js/file-store.ts`). Resolves to the
+/// number of files loaded; rejects with a string when the store cannot be read or one is
+/// already attached.
+#[wasm_bindgen]
+pub fn restore_files(store: js_sys::Object) -> js_sys::Promise {
+    wasm_bindgen_futures::future_to_promise(async move {
+        rust_executor::rt::fs::restore(store)
+            .await
+            .map(|count| JsValue::from_f64(count as f64))
+            .map_err(|e| JsValue::from_str(&e))
+    })
+}
+
+/// Waits for every file write started so far to reach the store. Rejects with the first failed
+/// write's path and error. Resolves at once without a store.
+#[wasm_bindgen]
+pub fn flush_files() -> js_sys::Promise {
+    wasm_bindgen_futures::future_to_promise(async move {
+        rust_executor::rt::fs::flush()
+            .await
+            .map(|()| JsValue::UNDEFINED)
+            .map_err(|e| JsValue::from_str(&e))
+    })
+}
+
+/// Whether a file store is attached (the core's files outlive the Worker).
+#[wasm_bindgen]
+pub fn files_persistent() -> bool {
+    rust_executor::rt::fs::is_persistent()
+}
+
 /// One request frame (`{"id", "type", "params"}`, a JSON string) in; resolves to its reply
 /// frame (`{"id", "result"}` or `{"id", "error"}`, a JSON string). Never rejects.
 #[wasm_bindgen]
