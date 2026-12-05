@@ -199,6 +199,14 @@ const EXTENSION_LATE_SOURCE = [
   'export async function teardown() {}',
   'export async function expressionGet() { return holochainCall() }',
 ].join('\n');
+// The seed's link language template (`knownLinkLanguages`): what
+// `runtime.linkLanguageTemplates` answers with its meta.
+const TEMPLATE_SOURCE = [
+  'export const name = "template-probe"',
+  'export async function init() {}',
+  'export async function teardown() {}',
+].join('\n');
+
 const DEDUPE_SOURCE = [
   'export const name = "dedupe-probe"',
   'export async function init() {}',
@@ -302,6 +310,11 @@ async function setUp() {
     languageMetaData(dedupeAddress, publisher.did, 'dedupe-probe'),
   ));
   addresses.dedupe = dedupeAddress;
+  addresses.template = languageHash(TEMPLATE_SOURCE);
+  store.putBundle(addresses.template, TEMPLATE_SOURCE);
+  store.putMeta(addresses.template, await publisher.sign(
+    languageMetaData(addresses.template, publisher.did, 'template-probe'),
+  ));
 
   // The init-gate language: installs on demand, and its init holds the
   // load open until the test writes `gate-open` into its storage dir.
@@ -335,7 +348,7 @@ async function setUp() {
     perspectiveLanguage: addresses.perspectiveLanguage,
     directMessageLanguage: '',
     trustedAgents: [publisher.did],
-    knownLinkLanguages: [],
+    knownLinkLanguages: [addresses.template],
     // Per-language settings by address: the language-language and the
     // neighbourhood language each get a shared on-disk store; the rest run
     // on the in-memory KV.
@@ -378,6 +391,22 @@ const hasTarget = async (persp, target) =>
   (await persp.get({ source: 'test://s13/source' })).some((l) => l.data.target === target);
 
 const cases = [
+  ['runtime.linkLanguageTemplates answers the seed\'s templates with their metas', async () => {
+    // What WE's SpaceStore reads first when it shares a space
+    // (`knownLinkLanguageTemplates`). Native reads the seed's
+    // knownLinkLanguages and each one's meta through the language language.
+    const templates = await ad4mA.runtime.knownLinkLanguageTemplates();
+    if (!Array.isArray(templates) || templates.length !== 1) {
+      fail(`templates: ${JSON.stringify(templates)}`);
+    }
+    const [meta] = templates;
+    if (meta.address !== addresses.template) fail(`address ${meta.address}`);
+    if (meta.name !== 'template-probe') fail(`name ${meta.name}`);
+    if (JSON.stringify(meta.possibleTemplateParams) !== '["name","uid"]') {
+      fail(`params ${JSON.stringify(meta.possibleTemplateParams)}`);
+    }
+    return `1 template, "${meta.name}"`;
+  }],
   ['language.get installs the link language by address on A', async () => {
     // The install request itself: meta + bundle fetched through the
     // language language, meta proof and author verified, the source's hash
@@ -444,6 +473,18 @@ const cases = [
     await waitFor('removal on A',
       async () => (!(await hasTarget(perspA, 'test://s13/target-b-to-a'))) || null, 5000);
     return 'gone on A';
+  }],
+  ['neighbourhood.sendBroadcast answers and the executor lives on', async () => {
+    // WE broadcasts presence as soon as a space is open. The handler timed
+    // itself with std::time::Instant, which panics on wasm32 ("time not
+    // implemented on this platform") and takes the Worker down.
+    const sent = await ad4mB.neighbourhood.sendBroadcastU(
+      perspB.uuid, { links: [link('broadcast')] },
+    );
+    if (sent !== true) fail(`sendBroadcast answered ${sent}`);
+    const status = await ad4mB.agent.status();
+    if (!status.isUnlocked) fail(`B after the broadcast: ${JSON.stringify(status)}`);
+    return 'sent, B still answers';
   }],
   ['a bundle whose hash is not its address is refused', async () => {
     // The address names different bytes than the store serves: the CID is

@@ -25,6 +25,10 @@ pub mod languages_ws;
 // `neighbourhood.*` is the native file: join, publish and the telepresence
 // handlers all run on the channel-backed languages.
 pub mod neighbourhoods_ws;
+// `runtime.*` gets only `runtime.linkLanguageTemplates`: the seed's templates
+// with their metas, what a client reads before it shares a space.
+#[path = "runtime_ws_wasm.rs"]
+pub mod runtime_ws;
 
 /// Handler modules outside ring 2: each registers no method on wasm32.
 macro_rules! no_handlers {
@@ -45,7 +49,6 @@ no_handlers!(
     expressions_ws,
     hosting_ws,
     key_login_ws,
-    runtime_ws,
     sfu_ws,
     users_ws,
 );
