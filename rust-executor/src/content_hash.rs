@@ -30,13 +30,7 @@ pub fn legacy_content_hash(data: &str) -> String {
 
 /// The CIDv1 content-address format: SHA-256 multihash in a CIDv1 with the
 /// raw codec (`0x55`), base32-lower multibase-encoded. Addresses start with
-/// `bafkrei`. Defined here so the hash-vector tests can cover it and so the
-/// `web/cidv1-switch` branch can cherry-pick it without touching any other
-/// path.
-///
-/// Not yet wired as the default: `content_hash` still returns the legacy
-/// format. This function is preserved for the protocol decision described in
-/// the `web/cidv1-switch` PR.
+/// `bafkrei`. [`content_hash`] returns this format.
 pub fn cidv1_content_hash(data: &str) -> String {
     let multihash = Code::Sha2_256.digest(data.as_bytes());
     let cid = Cid::new_v1(0x55, multihash);
@@ -76,12 +70,10 @@ mod tests {
 
     /// `content_hash()` is the content address every content-addressed
     /// Language computes (spec section 7.7): two runtimes must agree or
-    /// Expression URLs stop being portable. These vectors pin both the
-    /// current legacy (`ad4m-legacy-hash-v0`) format and the future CIDv1
-    /// format; the same JSON is shared with JS-side tests.
-    ///
-    /// `content_hash` now produces CIDv1 addresses; it matches the cidv1
-    /// vectors. `legacy_content_hash` matches legacy vectors.
+    /// Expression URLs stop being portable. The `cidv1` vectors pin what
+    /// `content_hash` returns; the `legacy` vectors pin the frozen
+    /// `ad4m-legacy-hash-v0` format that existing `Qmz` addresses verify
+    /// against. Other runtimes test against the same JSON.
     #[test]
     fn hash_vectors_match_pinned_json() {
         let path = concat!(

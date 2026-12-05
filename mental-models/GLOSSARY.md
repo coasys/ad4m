@@ -116,7 +116,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Language** (`rust-executor/src/languages/`): A JavaScript bundle that runs in its own language isolate. Each language capability it exports adds one job: create and get expressions, commit, sync, render and query links, list peers, or carry telepresence. Example: "The language exports `expressionGet`, so it is an expression language." [Languages](languages/README.md)
 
-**Language address** (`calculate_language_hash`, op `hash`): The ID of a language: `Qm` followed by the base58btc string of a CIDv1, with codec `0x00`, over the SHA-256 of the bundle text. Example: "Installing checks that the bundle hashes to the language address." [Language addresses](languages/expressions/addresses.md)
+**Language address** (`calculate_language_hash`, op `hash`): The ID of a language: a CIDv1 (raw codec `0x55`) over the SHA-256 of the bundle text, base32-lower, so it starts with `bafk`. Languages published before the switch keep their legacy `Qmz…` address (`ad4m-legacy-hash-v0`). Example: "Installing checks that the bundle hashes to the language address." [Language addresses](languages/expressions/addresses.md)
 
 **Language capability** (`Capability` in `languages/capability.rs`): One function group that a language exports. The executor detects it once at load, and the presence of the export is the capability. Example: "The language has the capability `PerspectiveCommit`, so the executor can commit to it." [Language interface](languages/runtime/interface.md)
 
