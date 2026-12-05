@@ -14918,6 +14918,70 @@ async fn a_removal_whose_forget_fails_releases_nothing() {
     remove_master(&c, &c_vault, &did, &OsRandom).await.unwrap();
 }
 
+/// A removal whose acknowledgement of a waiting master-key message fails releases nothing, as
+/// a failed forget: the key stays, its releases are taken out, and the entries its write
+/// marked `false` (this device's and the other app's on the same vault) are marked from the
+/// vault again. The retry removes the key, and no message is left to bring it back.
+#[tokio::test]
+async fn a_removal_whose_acknowledgement_fails_releases_nothing() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let b = custody(&store, 2);
+    let c = custody(&store, 3);
+    let shared = Arc::new(MemoryVault::new());
+    let c_vault = MemoryVault::new();
+    let did = create(&a, &shared, 159).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    let d2 = holding_app(
+        &a,
+        &shared,
+        &did,
+        &b,
+        &shared,
+        entry("Other app", DeviceKind::DesktopApp),
+    )
+    .await;
+    holding_app(
+        &a,
+        &shared,
+        &did,
+        &c,
+        &c_vault,
+        entry("Desk", DeviceKind::DesktopApp),
+    )
+    .await;
+    send_master(&c, &c_vault, &did, "d1", &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(a.waiting_masters().await.unwrap().len(), 1);
+
+    a.fake().refuse_inbox_ack.set(true);
+    let failed = remove_master(&a, &*shared, &did, &OsRandom).await;
+    assert!(
+        matches!(&failed, Err(ClientError::Rpc(e)) if e.code == 503),
+        "{failed:?}"
+    );
+    assert_eq!(shared.master_index(&scid).unwrap(), Some(0));
+    assert_eq!(note_of(&*shared, &scid, "d1"), None, "the release stayed");
+    assert_eq!(
+        note_of(&*shared, &scid, ad4m_identity_client::VAULT_NOTE),
+        None
+    );
+    let id = Some(vault_of(&*shared, &did));
+    for key_id in ["d1", &d2] {
+        assert_eq!(
+            holding_of(&c, &c_vault, &did, key_id).await,
+            (HoldsMaster::Yes, Some(0), id),
+            "{key_id}"
+        );
+    }
+
+    a.fake().refuse_inbox_ack.set(false);
+    remove_master(&a, &*shared, &did, &OsRandom).await.unwrap();
+    assert_eq!(shared.master_index(&scid).unwrap(), None);
+    assert!(a.waiting_masters().await.unwrap().is_empty());
+}
+
 /// A removal whose epoch read after its release fails takes the release out: nothing was
 /// removed, so no release may stand.
 #[tokio::test]
@@ -19931,6 +19995,59 @@ async fn a_take_whose_acknowledgement_failed_has_recorded_the_key() {
                     .is_none());
             }
         }
+    }
+}
+
+/// A take whose record write failed leaves its message waiting. A removal on that device then
+/// deletes the message, so no later refresh or take brings the removed key back. A removal
+/// whose acknowledgement fails answers the error and keeps the key, and its retry finishes.
+#[tokio::test]
+async fn a_removed_master_key_does_not_come_back_from_a_waiting_message() {
+    for fail_ack in [false, true] {
+        let store = TestStore::new();
+        let a = custody(&store, 1);
+        let desk = custody(&store, 2);
+        let vault = MemoryVault::new();
+        let (did, d2, _) = with_a_keeper(&a, &desk, &vault, 83).await;
+        let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+        send_master(&a, &vault, &did, &d2, &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+        let desk_vault = MemoryVault::new();
+
+        desk.fake().refuse_record_put.set(true);
+        let taken = take_master(&desk, &desk_vault, &OsRandom)
+            .await
+            .unwrap()
+            .expect("a master key waits");
+        assert!(taken.record.is_err(), "{:?}", taken.record);
+        assert_eq!(desk_vault.master_index(&scid).unwrap(), Some(0));
+
+        if fail_ack {
+            desk.fake().refuse_inbox_ack.set(true);
+            let failed = remove_master(&desk, &desk_vault, &did, &OsRandom).await;
+            assert!(
+                matches!(&failed, Err(ClientError::Rpc(e)) if e.code == 503),
+                "{failed:?}"
+            );
+            assert_eq!(desk_vault.master_index(&scid).unwrap(), Some(0));
+        }
+        remove_master(&desk, &desk_vault, &did, &OsRandom)
+            .await
+            .unwrap();
+
+        let refreshed = refresh_master(&desk, &desk_vault, &did, &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+        assert!(
+            matches!(refreshed, Refreshed::Unknown),
+            "fail_ack: {fail_ack}: {refreshed:?}"
+        );
+        let again = take_master(&desk, &desk_vault, &OsRandom).await.unwrap();
+        assert!(again.is_none(), "{again:?}");
+        assert_eq!(desk_vault.master_index(&scid).unwrap(), None);
+        let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
+        assert_eq!(opened.record.devices[&d2].holds_master, HoldsMaster::No);
     }
 }
 

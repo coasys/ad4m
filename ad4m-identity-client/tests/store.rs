@@ -9,7 +9,7 @@
 use ad4m_hash_chain::Multikey;
 use ad4m_identity_client::flows::create::{CreateFlow, CreateScreen};
 use ad4m_identity_client::flows::link::LinkFlow;
-use ad4m_identity_client::flows::master::take_master;
+use ad4m_identity_client::flows::master::{refresh_master, remove_master, take_master, Refreshed};
 use ad4m_identity_client::flows::requests::{answer, ask_for_master, check_poster, Answered};
 use ad4m_identity_client::flows::revoke::revoke;
 use ad4m_identity_client::record::{self, Change};
@@ -1283,6 +1283,104 @@ async fn a_phones_enc_key_does_not_open_a_ticket_without_r() {
             ),
             "opened with r = {wrong:?}"
         );
+    }
+}
+
+/// A `HttpClient` over the router that answers `503` to a record write or to the deletion of
+/// an inbox message while the matching flag is set: the request never reaches the store.
+struct OutageHttp {
+    inner: RouterHttp,
+    record_puts: Rc<Cell<bool>>,
+    inbox_deletes: Rc<Cell<bool>>,
+}
+
+#[async_trait(?Send)]
+impl HttpClient for OutageHttp {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let down = |path: &str| request.url.starts_with(&format!("{STORE_URL}{path}"));
+        if (self.record_puts.get() && request.method == "PUT" && down("/v1/private/"))
+            || (self.inbox_deletes.get() && request.method == "DELETE" && down("/v1/inbox/"))
+        {
+            return Ok(HttpResponse {
+                status: 503,
+                headers: Vec::new(),
+                body: Vec::new(),
+            });
+        }
+        self.inner.send(request).await
+    }
+}
+
+/// The phone's removal through `ViaStore`: a take whose record write failed leaves its message
+/// in the phone's inbox, and `remove_master` deletes it before the vault forgets the key, so no
+/// later refresh or take brings the key back. A removal whose deletion fails answers the error
+/// and keeps the key, and its retry finishes.
+#[tokio::test]
+async fn a_phones_removed_master_key_does_not_come_back_from_a_waiting_message() {
+    for fail_ack in [false, true] {
+        let (router, _dir) = store();
+        let holder = phone(&router, 1, None);
+        let holder_vault = MemoryVault::new();
+        let did = create(&holder, &holder_vault, 61).await;
+        let record_puts = Rc::new(Cell::new(false));
+        let inbox_deletes = Rc::new(Cell::new(false));
+        let phone_rpc = phone_with(
+            OutageHttp {
+                inner: RouterHttp {
+                    router: router.clone(),
+                },
+                record_puts: record_puts.clone(),
+                inbox_deletes: inbox_deletes.clone(),
+            },
+            2,
+            None,
+        );
+        let phone_vault = MemoryVault::new();
+        let flow = open_offer(&holder, &holder_vault, &did, &OsRandom).await;
+        let claimed = claim(&phone_rpc, &flow.offer_string(), None).await;
+        accept(&phone_rpc, &claimed["offerId"]).await;
+        let seen = flow.wait_for_claim().await.unwrap();
+        flow.confirm(&seen, this_phone(), true).await.unwrap();
+        join_status(&phone_rpc, &claimed["offerId"]).await;
+
+        record_puts.set(true);
+        let taken = take_master(&phone_rpc, &phone_vault, &OsRandom)
+            .await
+            .unwrap()
+            .expect("a master key waits in the phone's inbox");
+        assert!(taken.record.is_err(), "{:?}", taken.record);
+        record_puts.set(false);
+        assert_eq!(phone_vault.master_index(scid(&did)).unwrap(), Some(0));
+        assert_eq!(inbox(&phone_rpc).await.len(), 1);
+
+        if fail_ack {
+            inbox_deletes.set(true);
+            let failed = remove_master(&phone_rpc, &phone_vault, &did, &OsRandom).await;
+            assert!(
+                matches!(&failed, Err(ClientError::Rpc(e)) if e.code == 503),
+                "{failed:?}"
+            );
+            assert_eq!(phone_vault.master_index(scid(&did)).unwrap(), Some(0));
+            inbox_deletes.set(false);
+        }
+        remove_master(&phone_rpc, &phone_vault, &did, &OsRandom)
+            .await
+            .unwrap();
+        assert_eq!(inbox(&phone_rpc).await, Vec::<Value>::new());
+
+        let refreshed = refresh_master(&phone_rpc, &phone_vault, &did, &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+        assert!(
+            matches!(refreshed, Refreshed::Unknown),
+            "fail_ack: {fail_ack}: {refreshed:?}"
+        );
+        assert_eq!(phone_vault.master_index(scid(&did)).unwrap(), None);
+        let opened = record::read(&holder, &holder_vault, &did)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(opened.record.devices["d2"].holds_master, HoldsMaster::No);
     }
 }
 

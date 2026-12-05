@@ -71,7 +71,8 @@
 //! - **remove** ([`remove_master`]): read the custody epoch → push the release with it → read
 //!   the epoch again (when it moved, a store came between: the release is removed and the
 //!   steps start again) → record `holdsMaster: false`, only while the release is still the top
-//!   layer → forget at that epoch → mark again from the vault and the note. A removal that is
+//!   layer → acknowledge the waiting master-key messages → forget at that epoch → mark again
+//!   from the vault and the note. A removal that is
 //!   refused or fails removes only its own release, wherever it is. A forget that finds a key
 //!   installed since ([`Forgot::Kept`]) released nothing: the release is removed and the
 //!   record is marked from the vault and the note in place. A removal that finished retires
@@ -150,7 +151,10 @@
 //! count). Otherwise the record
 //! marks this device `holdsMaster: false`, with its own fact saying so, and every other entry
 //! on this vault `false` in one
-//! write, then the vault forgets the key and its retry list for the identity. When the custody
+//! write; then every master-key message waiting in this device's inbox is acknowledged, so a
+//! later take cannot bring the removed key back; then the vault forgets the key and its retry
+//! list for the identity. A failed acknowledgement or forget releases nothing: the key stays
+//! and the entries are marked from the vault again ([`mark_kept_again`]). When the custody
 //! epoch moved between the release and that write (a store came between), the write marks only
 //! this device: the other entries can name the new key. Before that write the release goes on
 //! the vault's own note too, so no mark through another device key on this vault writes `true`
@@ -1753,7 +1757,9 @@ async fn mark_gated<R: ExecutorRpc>(
 /// release goes on the vault's own note ([`VAULT_NOTE`]), so no mark through another device
 /// key on this vault writes `true` while this removal is pending (the releases there that read
 /// an older epoch go); the record
-/// marks this device `holdsMaster: false`, only while the release is still the top layer; the
+/// marks this device `holdsMaster: false`, only while the release is still the top layer; every
+/// master-key message waiting in this device's inbox is acknowledged
+/// ([`ViaExecutor::waiting_masters`]); the
 /// vault forgets the key ([`Vault::forget_master_at`] that epoch, so a key another app sharing
 /// the vault installed in between, the same one included, is never removed); and, when it
 /// forgot, the entry is marked again from the vault ([`hold_mark`]: `false`, the note standing
@@ -1769,12 +1775,21 @@ async fn mark_gated<R: ExecutorRpc>(
 /// the vault and the note in place ([`hold_mark`]), and the other entries on this vault that
 /// the write marked `false` are marked again from the vault ([`mark_cleared_again`]). The
 /// vault's release is taken out right after the forget, and before this device's release on
-/// every failure. A forget that fails released nothing either: this device's release is
-/// removed too, the error is the answer, and the entries the write marked `false` are marked
-/// from the vault again ([`mark_kept_again`]). When the removal finished with its release
+/// every failure. A failed inbox read, acknowledgement or forget released nothing either, the
+/// key still in the vault: this device's release is removed too, the error is the answer, and
+/// the entries the write marked `false` are marked from the vault again ([`mark_kept_again`]),
+/// so the caller calls again. When the removal finished with its release
 /// in place, it retires the releases below that release ([`retire_below`]), so a repeat removal
 /// (a retry after an uncertain answer, on a vault that is empty already) keeps one release in
 /// the note, not one per removal. Answers the record version written.
+///
+/// The acknowledgement is there because a take whose record write failed leaves its message in
+/// the inbox, and a later take would store the removed key again. It comes after the only-copy
+/// check, which the write carries, and before the forget, so a stop in between leaves the key in
+/// the vault. A key a holder sends after the removal is a new delivery. Only an adapter with the
+/// enc key ([`crate::WithEncKey`], a phone's `ViaStore`) names a message's kind, so through a
+/// plain executor connection the removal acknowledges nothing: no app takes a master key through
+/// one.
 pub async fn remove_master<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -1888,23 +1903,30 @@ pub async fn remove_master<R: ExecutorRpc>(
             return Err(e);
         }
     };
-    // Compare-and-delete on the custody epoch read before the only-copy check: a key another
-    // app sharing the vault installed since (a duplicate delivery of the same master taken, a
-    // promote) is never removed, whatever its index, since the check did not see it; an
-    // unknown index (`None`) forgets nothing.
-    let forgot = match vault.master_index(&scid) {
-        Ok(Some(_)) => vault.forget_master_at(&scid, epoch).map(Some),
-        Ok(None) => Ok(None),
-        Err(e) => Err(e),
-    };
+    let forgot = async {
+        // Before the forget: a stop or a failure here leaves the key in the vault, never a
+        // removed key waiting to be taken again.
+        for id in executor.waiting_masters().await? {
+            executor.inbox_ack(&id).await?;
+        }
+        // Compare-and-delete on the custody epoch read before the only-copy check: a key
+        // another app sharing the vault installed since (a duplicate delivery of the same
+        // master taken, a promote) is never removed, whatever its index, since the check did
+        // not see it; an unknown index (`None`) forgets nothing.
+        Ok::<_, ClientError>(match vault.master_index(&scid)? {
+            Some(_) => Some(vault.forget_master_at(&scid, epoch)?),
+            None => None,
+        })
+    }
+    .await;
     // The forget is done (or failed, or there was none): the vault keeps no key at the epoch
     // the release read any more, or keeps it on purpose. The vault's release goes.
     pop_own(vault, &scid, VAULT_NOTE, token)?;
     let forgot = match forgot {
         Ok(forgot) => forgot,
         Err(e) => {
-            // Nothing was forgotten: this removal released nothing. The forget's error is
-            // the answer, whatever the marking below meets.
+            // Nothing was forgotten: this removal released nothing. The error of the
+            // acknowledgement or of the forget is the answer, whatever the marking below meets.
             pop_own(vault, &scid, &own, token)?;
             let _ = mark_kept_again(
                 executor,
@@ -1918,7 +1940,7 @@ pub async fn remove_master<R: ExecutorRpc>(
                 random,
             )
             .await;
-            return Err(e.into());
+            return Err(e);
         }
     };
     if let Some(forgot) = forgot {
@@ -1991,7 +2013,8 @@ pub async fn remove_master<R: ExecutorRpc>(
     Ok(version)
 }
 
-/// After a removal's forget failed: the vault still keeps its key, so the entries the removal's
+/// After a removal's acknowledgement or forget failed: the vault still keeps its key, so the
+/// entries the removal's
 /// write marked `false` are marked from it again. This device's own (when it was listed holding,
 /// `held_own`) as an owed mark with its receipt, so a refresh makes the mark when this write
 /// fails; the others (`cleared`) by [`mark_cleared_again`].

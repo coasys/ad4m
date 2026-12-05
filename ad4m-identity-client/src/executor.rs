@@ -343,6 +343,19 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
         self.rpc.keys().take_master().await
     }
 
+    /// The ids of the master-key messages in this device's inbox. Only an adapter with the
+    /// device's enc key names a message's kind (`identity.inbox`, each message opened with it):
+    /// [`crate::WithEncKey`] and a phone's `ViaStore`. A plain executor's answer names none: no
+    /// app takes a master key through it.
+    pub async fn waiting_masters(&self) -> Result<Vec<String>, RpcError> {
+        let messages: Vec<Value> = self.call("identity.inbox", json!({})).await?;
+        Ok(messages
+            .iter()
+            .filter(|message| message["kind"] == "master")
+            .filter_map(|message| message["id"].as_str().map(str::to_string))
+            .collect())
+    }
+
     /// Acknowledges message `id` of this device's inbox: the store deletes it.
     pub async fn inbox_ack(&self, id: &str) -> Result<(), RpcError> {
         let _: Value = self.call("identity.inboxAck", json!({ "id": id })).await?;
