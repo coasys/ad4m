@@ -29,6 +29,12 @@ export interface RenegotiationWireConfig {
   host?: string;
   neighbourhoodUrl: string;
   roomName: string;
+  /**
+   * Offers wait for this promise before they are applied. Attach the wire
+   * before the join, so no offer is missed, and resolve this after the join
+   * answer is applied, so the offer meets a peer in the stable state.
+   */
+  holdUntil?: Promise<void>;
   /** Optional callback fired after every successful renegotiation roundtrip. */
   onRenegotiated?: () => void;
 }
@@ -66,6 +72,7 @@ export async function wireRenegotiation(cfg: RenegotiationWireConfig): Promise<R
   async function applyOffer(frame: EventFrame): Promise<void> {
     if (frame.neighbourhoodUrl !== cfg.neighbourhoodUrl) return;
     if (frame.roomName !== cfg.roomName) return;
+    await cfg.holdUntil;
     const sdpOfferJson = frame.sdpOffer;
     if (typeof sdpOfferJson !== "string") return;
     const offer = JSON.parse(sdpOfferJson) as RTCSessionDescriptionInit;
@@ -73,6 +80,7 @@ export async function wireRenegotiation(cfg: RenegotiationWireConfig): Promise<R
     await cfg.client.call("sfu.callAnswerServerOffer", {
       neighbourhoodUrl: cfg.neighbourhoodUrl,
       roomName: cfg.roomName,
+      offerId: frame.offerId,
       sdpAnswer: JSON.stringify(answer),
     });
     applied += 1;

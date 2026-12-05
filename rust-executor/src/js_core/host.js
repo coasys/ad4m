@@ -98,6 +98,11 @@ export function agentDidForUser(userEmail) { return agent().didForUser(userEmail
 export function holochainRegisterDnas(dnas) {
     return holochainDelegate().registerDNAs(dnas, undefined);
 }
+// The AppInfo of the calling agent's own app for `dnaNick` (#1775): every
+// managed user has its own cell, so its own Holochain agent key.
+export function holochainAppInfo(dnaNick) {
+    return holochainDelegate().appInfo(dnaNick);
+}
 export function holochainCall(dnaNick, zome, fnName, params) {
     return holochainDelegate().call(dnaNick, zome, fnName, params);
 }
@@ -343,7 +348,6 @@ export function emitSignal(data) {
 // below -- it is part of the core spec and always works. Use the File
 // I/O extension only when you genuinely need:
 //   * Custom storage layouts (e.g. one file per expression)
-//   * Large blobs where the KV's full-rewrite semantics are a problem
 //   * Shared paths outside the per-language storage scope
 //     (e.g. test fixtures storing language bundles in a shared dir)
 //
@@ -381,150 +385,21 @@ export function writeStorageFile(path, content) {
 // Per-language key-value storage, always available. This is part of the
 // core host interface -- every runtime implements it.
 //
-// Persistence is best-effort: the KV store tries to back the in-memory
-// cache with a single JSON file via LANGUAGE_CONTROLLER.readStorageFile /
-// writeStorageFile (the underlying methods of the optional File I/O
-// extension). If those methods are not installed, or I/O fails, the KV
-// degrades to in-memory-only for the isolate and logs a warning. The
-// storage API itself never throws -- callers don't have to handle the
-// absence of persistence.
-//
-// Note: because the KV uses the same underlying runtime methods as the
-// File I/O extension, a runtime that wants the KV to actually persist
-// has to install those methods. The difference is just in the contract:
-// the KV *gracefully degrades* when they are missing, while the File I/O
-// exports throw a clear error -- because a language importing
-// readStorageFile explicitly has opted into filesystem-like semantics.
-//
-// Design:
-//   * Read-through cache: persistent storage is loaded lazily into an
-//     in-memory Map on the first storage call and kept consistent on
-//     every mutation via a full rewrite.
-//   * A put/delete marks the store dirty and schedules one flush at the
-//     end of the current turn (a microtask), so many writes in one turn
-//     cost one file write. Rewriting the whole file on every write made a
-//     1,833-link commit take 42.6 s (7,352 rewrites).
-//   * Any I/O failure degrades to in-memory semantics and logs a warning.
+// The runtime installs LANGUAGE_CONTROLLER.storageGet / storagePut /
+// storageDelete / storageListKeys and scopes them to the calling language.
+// The Deno executor stores each key as a row of one SQLite file per
+// language (js_core/language_kv.rs): a read fetches one key, a write is
+// one transaction. A write that fails throws.
 
-var KV_FILENAME = "ad4m-language-kv.json";
-var __storage = new Map();
-var __storageLoaded = false;
-var __storagePersistOk = true;
-
-function kvFilePath() {
-    try {
-        var dir = langCtrl().languageStorageDirectory();
-        if (!dir) return null;
-        var sep = dir.endsWith("/") || dir.endsWith("\\") ? "" : "/";
-        return dir + sep + KV_FILENAME;
-    } catch (_) {
-        return null;
-    }
-}
-
-function hasFileIo() {
-    var lc = langCtrl();
-    return !!lc && typeof lc.readStorageFile === "function"
-                && typeof lc.writeStorageFile === "function";
-}
-
-function ensureStorageLoaded() {
-    if (__storageLoaded) return;
-    __storageLoaded = true;
-    var path = kvFilePath();
-    if (!path || !hasFileIo()) {
-        // No File I/O extension installed: the KV is in-memory only for
-        // this isolate. Not an error -- the runtime simply didn't opt in.
-        __storagePersistOk = false;
-        return;
-    }
-    try {
-        var raw = langCtrl().readStorageFile(path);
-        var parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === "object") {
-            var entries = Object.entries(parsed);
-            for (var i = 0; i < entries.length; i++) {
-                if (typeof entries[i][1] === "string") __storage.set(entries[i][0], entries[i][1]);
-            }
-        }
-    } catch (e) {
-        var msg = String(e && e.message ? e.message : e);
-        if (msg.indexOf("NotFound") === -1 && msg.indexOf("No such file") === -1) {
-            try {
-                console.warn(
-                    "[ad4m-kv] Failed to load KV file '" + path + "': " + msg + ". " +
-                    "Falling back to in-memory storage for this isolate."
-                );
-            } catch (_) { /* ignore */ }
-            __storagePersistOk = false;
-        }
-    }
-}
-
-function flushStorage() {
-    if (!__storagePersistOk) return;
-    var path = kvFilePath();
-    if (!path || !hasFileIo()) {
-        __storagePersistOk = false;
-        return;
-    }
-    try {
-        var obj = {};
-        var keys = Array.from(__storage.keys()).sort();
-        for (var i = 0; i < keys.length; i++) obj[keys[i]] = __storage.get(keys[i]);
-        langCtrl().writeStorageFile(path, JSON.stringify(obj));
-    } catch (e) {
-        var msg = String(e && e.message ? e.message : e);
-        try {
-            console.warn(
-                "[ad4m-kv] Failed to persist KV file '" + path + "': " + msg + ". " +
-                "Subsequent writes will not be persisted in this isolate."
-            );
-        } catch (_) { /* ignore */ }
-        __storagePersistOk = false;
-    }
-}
-
-var __storageFlushQueued = false;
-
-function scheduleFlush() {
-    if (__storageFlushQueued) return;
-    __storageFlushQueued = true;
-    queueMicrotask(function () {
-        __storageFlushQueued = false;
-        flushStorage();
-    });
-}
-
-function storageKey(key) {
-    var addr = "";
-    try { addr = languageAddress(); } catch (_) { addr = "unknown"; }
-    return addr + "::" + key;
-}
 export function storageGet(key) {
-    ensureStorageLoaded();
-    var v = __storage.get(storageKey(key));
-    return v === undefined ? null : v;
+    return langCtrl().storageGet(key);
 }
 export function storagePut(key, value) {
-    ensureStorageLoaded();
-    __storage.set(storageKey(key), value);
-    scheduleFlush();
+    langCtrl().storagePut(key, value);
 }
 export function storageDelete(key) {
-    ensureStorageLoaded();
-    __storage.delete(storageKey(key));
-    scheduleFlush();
+    langCtrl().storageDelete(key);
 }
 export function storageListKeys(prefix) {
-    ensureStorageLoaded();
-    var addr;
-    try { addr = languageAddress(); } catch (_) { addr = "unknown"; }
-    var scopePrefix = addr + "::";
-    var fullPrefix = prefix ? scopePrefix + prefix : scopePrefix;
-    var out = [];
-    for (var k of __storage.keys()) {
-        if (k.indexOf(fullPrefix) === 0) out.push(k.substring(scopePrefix.length));
-    }
-    return out;
+    return langCtrl().storageListKeys(prefix || "");
 }

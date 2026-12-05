@@ -113,22 +113,75 @@ fn build_signed_perspective(
     }
 }
 
+/// A `neighbourhood.sendBroadcast` slower than this logs where its time went.
+const SLOW_BROADCAST: std::time::Duration = std::time::Duration::from_secs(1);
+
 async fn send_broadcast(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let body: BroadcastRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let agent_context = ctx.acts_as();
-    let perspective_instance = guarded_perspective(&params).await?;
+    let start = std::time::Instant::now();
+    let (sent, phases) = crate::call_diag::timed(async {
+        let agent_context = ctx.acts_as();
+        let mut mark = std::time::Instant::now();
+        let perspective_instance = guarded_perspective(&params).await?;
+        crate::call_diag::phase("perspective_lookup", mark.elapsed());
+        mark = std::time::Instant::now();
+        let signed_perspective =
+            build_signed_perspective(&body.payload, body.signed.unwrap_or(true), &agent_context)?;
+        crate::call_diag::phase("sign", mark.elapsed());
 
-    let signed_perspective =
-        build_signed_perspective(&body.payload, body.signed.unwrap_or(true), &agent_context)?;
-
-    perspective_instance
-        .send_broadcast(signed_perspective, body.loopback.unwrap_or(false))
-        .await
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
+        perspective_instance
+            .send_broadcast(signed_perspective, body.loopback.unwrap_or(false))
+            .await
+            .map_err(|e| WsRpcError::internal(e.to_string()))
+    })
+    .await;
+    let total = start.elapsed();
+    if total > SLOW_BROADCAST {
+        log_slow_broadcast(&params, &ctx, &phases, total, &sent);
+    }
+    sent?;
 
     Ok(Value::Bool(true))
+}
+
+/// One `[call-diag] event=broadcast.slow` line: where a slow broadcast spent its time.
+/// `language` is the hand-off to the link language: since #1855 the remote send is queued
+/// for a background task, so `language_queue` (the wait behind the language's other calls)
+/// and `language_call` (the call itself) are only set by a send made inside the RPC, and
+/// `language_other` is the rest of `language`.
+fn log_slow_broadcast(
+    params: &Value,
+    ctx: &RequestContext,
+    phases: &[(&'static str, std::time::Duration)],
+    total: std::time::Duration,
+    sent: &Result<(), WsRpcError>,
+) {
+    use crate::call_diag::phase_ms;
+    let language = phase_ms(phases, "language");
+    let queue = phase_ms(phases, "language_queue");
+    let call = phase_ms(phases, "language_call");
+    crate::call_diag!(
+        log::Level::Warn,
+        "broadcast.slow",
+        "perspective" => params.get("uuid").and_then(Value::as_str).unwrap_or_default(),
+        "did" => crate::api::rpc_session::caller_label(ctx),
+        "payload_bytes" => params.get("payload").map_or(0, |p| p.to_string().len()),
+        "perspective_lookup_ms" => phase_ms(phases, "perspective_lookup"),
+        "sign_ms" => phase_ms(phases, "sign"),
+        "handle_lock_ms" => phase_ms(phases, "handle_lock"),
+        "local_delivery_ms" => phase_ms(phases, "local_delivery"),
+        "link_language_lock_ms" => phase_ms(phases, "link_language_lock"),
+        "language_queue_ms" => queue,
+        "language_call_ms" => call,
+        "language_other_ms" => language.saturating_sub(queue + call),
+        "total_ms" => total.as_millis(),
+        "outcome" => match sent {
+            Ok(()) => "ok".to_string(),
+            Err(e) => format!("error:{}", e.code),
+        },
+    );
 }
 
 async fn send_signal(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
@@ -364,6 +417,117 @@ mod tests {
             Some(true),
             "link signature"
         );
+        assert_eq!(
+            received.data.links[0].verdict,
+            Some(crate::identity::verdict::LinkVerdict::Valid),
+            "link verdict"
+        );
         assert_eq!(received.proof.valid, Some(true), "perspective signature");
+    }
+
+    // `sendSignal` / `setOnlineStatus` with a link the caller built: the executor
+    // passes it on as given, and the receiver marks a bad signature invalid. The
+    // SDK's telepresence payloads carry that verdict.
+    #[test]
+    fn a_forged_link_in_a_payload_comes_back_invalid() {
+        use crate::identity::verdict::{InvalidReason, LinkVerdict};
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
+        let signal: PerspectiveExpression = serde_json::from_value(json!({
+            "author": "did:test",
+            "timestamp": "2026-10-30T00:00:00.000Z",
+            "data": { "links": [{
+                "author": "did:test",
+                "timestamp": "2026-10-30T00:00:00.000Z",
+                "data": { "source": "alice", "target": "bob", "predicate": "signal" },
+                "proof": { "key": "key", "signature": "sig" },
+            }]},
+            "proof": { "key": "key", "signature": "sig" },
+        }))
+        .unwrap();
+
+        let mut received = through_link_language(&signal);
+        received.verify_signatures();
+
+        let link = &received.data.links[0];
+        assert_eq!(link.proof.valid, Some(false));
+        assert_eq!(link.proof.invalid, Some(true));
+        assert_eq!(
+            link.verdict,
+            Some(LinkVerdict::Invalid(InvalidReason::BadSignature))
+        );
+        assert_eq!(
+            serde_json::to_value(&link.verdict).unwrap(),
+            json!({ "kind": "invalid", "reason": "badSignature" })
+        );
+    }
+
+    /// The `broadcast.slow` line a broadcast past the 1 s bound gets, from the phases it
+    /// recorded: one warning, each phase in its own field, `language_other` the language
+    /// hand-off less its queue and call, the total, the payload's size, the caller and the
+    /// outcome. The real wait past the bound is
+    /// `broadcast_diag_tests::a_slow_broadcast_logs_its_phases_and_names_the_largest`.
+    #[test]
+    fn a_slow_broadcast_line_names_each_phase() {
+        use crate::call_diag::capture;
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        let phases = [
+            ("perspective_lookup", ms(1)),
+            ("sign", ms(2)),
+            ("handle_lock", ms(3)),
+            ("local_delivery", ms(4)),
+            ("link_language_lock", ms(1200)),
+            ("language", ms(30)),
+            ("language_queue", ms(10)),
+            ("language_call", ms(15)),
+        ];
+        let ctx = RequestContext::operator_for_test();
+        let ok_uuid = uuid::Uuid::new_v4().to_string();
+        let params = json!({ "uuid": ok_uuid, "payload": { "links": [] } });
+        log_slow_broadcast(&params, &ctx, &phases, ms(1300), &Ok(()));
+
+        let lines = capture::lines("broadcast.slow", &[&format!("perspective={ok_uuid}")]);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].level, log::Level::Warn);
+        let line = &lines[0].line;
+        capture::assert_format(line);
+        let field =
+            |key: &str| capture::field(line, key).unwrap_or_else(|| panic!("no {key} in {line}"));
+        for (key, value) in [
+            ("perspective_lookup_ms", "1"),
+            ("sign_ms", "2"),
+            ("handle_lock_ms", "3"),
+            ("local_delivery_ms", "4"),
+            ("link_language_lock_ms", "1200"),
+            ("language_queue_ms", "10"),
+            ("language_call_ms", "15"),
+            ("language_other_ms", "5"),
+            ("total_ms", "1300"),
+            ("did", "admin"),
+            ("outcome", "ok"),
+        ] {
+            assert_eq!(field(key), value, "{key} in {line}");
+        }
+        assert_eq!(
+            field("payload_bytes"),
+            params["payload"].to_string().len().to_string()
+        );
+
+        let failed_uuid = uuid::Uuid::new_v4().to_string();
+        let failed = json!({ "uuid": failed_uuid, "payload": { "links": [] } });
+        log_slow_broadcast(
+            &failed,
+            &ctx,
+            &phases,
+            ms(1300),
+            &Err(WsRpcError::internal("x")),
+        );
+        let lines = capture::lines("broadcast.slow", &[&format!("perspective={failed_uuid}")]);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(
+            capture::field(&lines[0].line, "outcome").as_deref(),
+            Some(format!("error:{}", WsRpcError::internal("x").code).as_str())
+        );
     }
 }

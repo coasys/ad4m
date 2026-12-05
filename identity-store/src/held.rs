@@ -136,9 +136,12 @@ pub fn fold_bytes_of(chain: &KelChain) -> FoldBytes {
     // A device key sits in a B-tree under its id: the entry, the key's bytes, and a node's
     // spare room (a node can be half empty).
     let entry = (size_of::<String>() + size_of::<KeyRecord>()) * 2;
+    // Its `enc` sits in the hash set too: a slot and a control byte, twice for the table's
+    // spare room, and the string's bytes.
+    let seen = 2 * (size_of::<String>() + 1);
     let mut keys = 0;
     for (id, r) in &state.keys {
-        let heap = entry + bytes(id) + record(r);
+        let heap = entry + bytes(id) + record(r) + r.enc.as_ref().map_or(0, |e| seen + bytes(e));
         keys += heap;
         if r.revoked.is_some() {
             revoked += heap;
@@ -174,6 +177,10 @@ pub fn state_before(state: &KeyState, seq: u64, next: Option<Hash>) -> KeyState 
         enc: r.enc.clone(),
         added: r.added,
         revoked: r.revoked.filter(|at| *at < seq),
+        unlinked: r.unlinked.filter(|at| *at < seq),
+        revoked_since: r
+            .revoked_since
+            .filter(|_| r.revoked.is_some_and(|at| at < seq)),
         scopes: r
             .scopes
             .iter()
@@ -181,6 +188,12 @@ pub fn state_before(state: &KeyState, seq: u64, next: Option<Hash>) -> KeyState 
             .cloned()
             .collect(),
     };
+    let keys: BTreeMap<_, _> = state
+        .keys
+        .iter()
+        .filter(|(_, r)| r.added < seq)
+        .map(|(id, r)| (id.clone(), rewind(r)))
+        .collect();
     KeyState {
         did: state.did.clone(),
         scid: state.scid.clone(),
@@ -192,12 +205,8 @@ pub fn state_before(state: &KeyState, seq: u64, next: Option<Hash>) -> KeyState 
             .map(rewind)
             .collect(),
         next,
-        keys: state
-            .keys
-            .iter()
-            .filter(|(_, r)| r.added < seq)
-            .map(|(id, r)| (id.clone(), rewind(r)))
-            .collect(),
+        encs: keys.values().filter_map(|r| r.enc.clone()).collect(),
+        keys,
         ended: false,
     }
 }

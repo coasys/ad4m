@@ -49,6 +49,10 @@ pub struct LogPage {
 pub const LOG_PAGE_EVENTS: u32 = 256;
 /// The largest request body a store takes, so the largest one event can be.
 pub const MAX_STORE_BODY: usize = 64 * 1024;
+/// The most serialized message bytes one inbox page carries (a page always holds at least one
+/// message). It is far under the reply limit of a language, so any number of writers leaves
+/// every message readable.
+pub const MAX_INBOX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 /// The largest log page a client reads: a full page of the largest events, plus one body's
 /// room for the head, `appendedAt` and the JSON around them.
 pub const MAX_LOG_PAGE_BYTES: usize = (LOG_PAGE_EVENTS as usize + 1) * MAX_STORE_BODY;
@@ -95,6 +99,9 @@ pub struct KeyIndexEntry {
     /// Seq of the revoke or rotate that ended it.
     #[serde(default)]
     pub revoked: Option<u64>,
+    /// Seq of the unlink that stopped it signing anything new.
+    #[serde(default)]
+    pub unlinked: Option<u64>,
     /// The bot scope in force at the head.
     #[serde(default)]
     pub bot: Option<serde_json::Value>,
@@ -347,6 +354,225 @@ pub struct OfferProgress {
     pub seq: Option<u64>,
 }
 
+/// An inbox's address: before the device joins, `{pre}` (the pre-join address of its device
+/// string); after, `{scid, keyId}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+pub enum InboxAddress {
+    Pre { pre: String },
+    Joined { scid: String, key_id: String },
+}
+
+/// The bound offer a pre-join write is for: only the holder of the master key that opened an
+/// offer bound to the device string's key writes. It carries no `r`: `r` is the secret the
+/// device string shares with the holder that scanned it, and it enters the seal, never the
+/// store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InboxBind {
+    pub scid: String,
+    pub offer_id: String,
+    /// The device string's signing key, the offer's bound key.
+    pub sign: String,
+}
+
+/// `PUT /v1/inbox/pre/{address}` (with `bind`) and `PUT /v1/inbox/{scid}/{keyId}` (without).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxWrite {
+    /// base64url HPKE ciphertext, at most 8 KiB.
+    pub sealed: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind: Option<InboxBind>,
+    /// Seconds the message lives, at least 1: the store cuts a longer one to the message's
+    /// normal life (pre-join: the offer's `expires`; joined: 30 days), which it also is
+    /// without `ttl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<u64>,
+}
+
+/// The answer of an inbox write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxStored {
+    pub id: String,
+    pub expires: u64,
+}
+
+/// Who wrote an inbox message, as the store checked it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum InboxWriter {
+    /// A pre-join message: the holder of the bound offer.
+    Offer { scid: String, offer_id: String },
+    /// A joined message: the master key `keyId` of the identity.
+    Master { scid: String, key_id: String },
+}
+
+/// One stored inbox message. The store reads only these outer fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxMessage {
+    /// The store's order of arrival at the address: it only grows, and a reader passes the
+    /// last one it has as `after` to get the next page.
+    pub seq: u64,
+    /// 16 bytes, base58btc, set by the store.
+    pub id: String,
+    pub sealed: String,
+    pub writer: InboxWriter,
+    pub stored_at: u64,
+    pub expires: u64,
+}
+
+/// A pre-join read or acknowledgement: header `X-Coasys-Inbox` = base64url(JCS(PreInboxAuth)),
+/// signed by the device string's key under `coasys:inbox-read` over every field but `sig`.
+/// It carries no `r`; the store serves the reader only the messages bound to its `sign`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreInboxAuth {
+    pub address: String,
+    pub sign: String,
+    /// did:key of the store the read is for, as a [`SignedRequest`]'s `store`: a store refuses
+    /// a read for another (`403 store`).
+    pub store: String,
+    pub method: String,
+    pub path: String,
+    pub nonce: String,
+    pub expires: u64,
+    pub sig: String,
+}
+
+/// How an inbox read authenticates: a signed request by the device key (joined), or a
+/// pre-join read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum InboxAuth {
+    Request(SignedRequest),
+    Pre(PreInboxAuth),
+}
+
+/// `GET`/`PUT /v1/private/{scid}`: the private details record, encrypted; the store never
+/// reads it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SealedRecord {
+    pub version: u64,
+    /// Key id or `"recovery"` → the record key sealed to that reader.
+    pub wrapped: std::collections::BTreeMap<String, String>,
+    /// sha2-256 multihash of the record key, base58btc: a reader refuses a wrap that holds
+    /// another key.
+    pub key_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_key: Option<String>,
+    /// The current master's attestation of `recovery_key`; present exactly when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_attestation: Option<RecoveryAttestation>,
+    pub nonce: String,
+    pub ciphertext: String,
+    /// The writer's key id: a device key without the bot mark, or the current master.
+    pub signer: String,
+    /// That key over the envelope (`coasys:private-record`).
+    pub sig: String,
+}
+
+/// A master key over `{scid, recoveryKey, keyId, n}` (`coasys:recovery-key`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryAttestation {
+    /// The master key's id (`"m0"`).
+    pub key_id: String,
+    /// The master's counter for its attestations; a reader refuses a lower one than it has seen.
+    pub n: u64,
+    pub sig: String,
+}
+
+/// The store's word that it accepted a record write: its head key (`store`, a `did:key`) over
+/// `{scid, version, envelope, seq, kelHash, time, store}` (`coasys:record-receipt`), where
+/// `envelope` is the hash of the signed envelope, `seq` and `kelHash` the log's head the write was
+/// checked against and `time` the store's clock then. A reader checks that its log holds `kelHash`
+/// at `seq` and the record's writer there, so a record outlives its writer's revocation unless the
+/// revoke's `since` is at or before `time`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordReceipt {
+    pub scid: String,
+    pub version: u64,
+    /// sha2-256 multihash of the signed envelope, base58btc.
+    pub envelope: String,
+    pub seq: u64,
+    /// sha2-256 multihash of the log's event at `seq`, base58btc.
+    pub kel_hash: String,
+    /// When the store accepted the write, in seconds since the Unix epoch.
+    pub time: u64,
+    /// did:key of the store.
+    pub store: String,
+    pub sig: String,
+}
+
+/// `GET /v1/private/{scid}`: the stored record with the store's receipt for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredRecord {
+    pub record: SealedRecord,
+    pub receipt: RecordReceipt,
+}
+
+/// The answer of a record write: the version and the store's receipt for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordStored {
+    pub version: u64,
+    pub receipt: RecordReceipt,
+}
+
+/// What a device asks in the request box.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum DeviceRequestBody {
+    SendMaster {},
+    ConfirmRevoke { key_ids: Vec<String>, rotate: bool },
+}
+
+/// `POST /v1/requests/{scid}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PostedRequest {
+    pub body: DeviceRequestBody,
+    /// At most 7 days ahead.
+    pub expires: u64,
+}
+
+/// The answer of a request post.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestPosted {
+    pub id: String,
+}
+
+/// One request of the box. `signed` is the store request the device posted it with, whose
+/// `bodyHash` covers `JCS({body, expires})` (the only bytes a store takes), so a reader checks
+/// the poster itself with `ad4m_identity_core::requests::verify_posted` against its own copy
+/// of the log.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceRequest {
+    pub id: String,
+    pub body: DeviceRequestBody,
+    /// The posting device key's id.
+    pub by: String,
+    pub created: u64,
+    pub expires: u64,
+    pub signed: SignedRequest,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ForbiddenReason {
@@ -358,7 +584,7 @@ pub enum ForbiddenReason {
     Bound,
     Cosig,
     Writer,
-    /// A signed request for another store.
+    /// A signed request or a pre-join inbox read for another store.
     Store,
 }
 

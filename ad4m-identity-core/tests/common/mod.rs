@@ -5,17 +5,30 @@
 use ad4m_hash_chain::{encode_ed25519_multikey, sha256, verify_proof};
 use ad4m_identity_core::build::{self, Signer};
 use ad4m_identity_core::domain::{LABELS, SIGNING_DOMAINS};
+use ad4m_identity_core::inbox::{
+    check_payload, open, payload_signing_bytes, pre_address, pre_auth_signing_bytes, seal,
+    seal_info, sign_payload, sign_pre_auth, verify_pre_auth, Accept, InboxAddress, InboxBody,
+    InboxPayload, PreInboxAuth,
+};
 use ad4m_identity_core::link::{
     check_add, check_secret, claim_body, claim_view, decode_secret, make_claim, match_code,
     match_input, offer_commit, offer_signing_bytes, sign_offer, verify_claim, verify_offer, Claim,
     ClaimView, DeviceString, Offer, OfferKind, OfferString, SignedBy, SignedOffer, CLAIM_DOMAIN,
     OFFER_TTL_S,
 };
+use ad4m_identity_core::record::{
+    attest_recovery_key, attestation_signing_bytes, check_sealed, envelope_hash,
+    envelope_signing_bytes, open_record, record_aad, recovery_of, seal_record, sign_receipt,
+    verify_receipt, wrap_info, DeviceEntry, DeviceKind, HoldsMaster, PendingRevocation,
+    PrivateRecord, RecordReceipt, RevocationReason, SealedRecord, Seen, Writer,
+};
+use ad4m_identity_core::requests::{check_post, DeviceRequestBody, PostedRequest, REQUEST_TTL_S};
 use ad4m_identity_core::{
     commitment, derive_scid, did_document, encode_x25519_multikey, error_code, event_hash, fold,
     fold_json, pow, signing_bytes, verify_signed, BotScope, DeviceKey, Event, FoldError, KelChain,
     KelPolicy, KeyLife, Multikey, Op, KEL_DOMAIN,
 };
+use ad4m_identity_core::{x25519_multikey_of, X25519Secret};
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
 
@@ -28,8 +41,12 @@ pub fn mk(key: &SigningKey) -> Multikey {
     encode_ed25519_multikey(key.verifying_key().as_bytes())
 }
 
+/// An X25519 multikey from a label: `sha256("enc <label>")` with the top bit cleared, which makes
+/// it a canonical u-coordinate of the same key.
 pub fn enc(label: &str) -> Multikey {
-    encode_x25519_multikey(&sha256(format!("enc {label}").as_bytes()))
+    let mut key = sha256(format!("enc {label}").as_bytes());
+    key[31] &= 0x7f;
+    encode_x25519_multikey(&key)
 }
 
 pub fn master(n: u32) -> SigningKey {
@@ -134,6 +151,14 @@ impl Log {
         event
     }
 
+    /// Appends the `add` of `key`, signed by the current master.
+    pub fn add_key(&mut self, key: DeviceKey) {
+        let mut event = build::add_unsigned(&self.chain, key, "offer-1", "z3coSig").unwrap();
+        let id = self.chain.state().current_master().unwrap().id.clone();
+        sign(&mut event, &id, &master(self.n));
+        self.push(event);
+    }
+
     pub fn add(&mut self, life: KeyLife) -> String {
         let id = self.chain.state().next_device_id();
         let event = self.add_event(life);
@@ -143,7 +168,20 @@ impl Log {
 
     pub fn revoke(&mut self, ids: &[&str]) {
         let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
-        let event = build::revoke(&self.chain, &master(self.n), &ids).unwrap();
+        let event = build::revoke(&self.chain, &master(self.n), &ids, None).unwrap();
+        self.push(event);
+    }
+
+    /// A `revoke` with a `since`, signed by the current master key.
+    pub fn revoke_since(&mut self, ids: &[&str], since: u64) {
+        let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+        let event = build::revoke(&self.chain, &master(self.n), &ids, Some(since)).unwrap();
+        self.push(event);
+    }
+
+    /// An `unlink` of `id` signed by the current master key.
+    pub fn unlink(&mut self, id: &str) {
+        let event = build::unlink(&self.chain, &master(self.n), &id.to_string()).unwrap();
         self.push(event);
     }
 
@@ -194,10 +232,11 @@ pub fn vector_log() -> Log {
     ]);
     let bot_id = log.add(bot(&["read", "write"], 1_750_000_000)); // d3, seq 1
     log.scope(&bot_id, &["read"], 1_900_000_000); // seq 2
-    log.revoke(&["d2"]); // seq 3
-    log.rotate(&["d1"], false); // seq 4: m1
-    log.add(KeyLife::Standing); // d4, seq 5
-    log.rotate(&[], true); // seq 6: m2, end
+    log.unlink("d2"); // seq 3
+    log.revoke_since(&["d2"], 1_700_000_000_000); // seq 4
+    log.rotate(&["d1"], false); // seq 5: m1
+    log.add(KeyLife::Standing); // d4, seq 6
+    log.rotate(&[], true); // seq 7: m2, end
     log
 }
 
@@ -545,7 +584,7 @@ pub fn refusal_cases() -> Vec<Case> {
         policy("BadProof"),
     );
 
-    let unknown = build::revoke(&base.chain, &master(0), &["d9".to_string()]).unwrap();
+    let unknown = build::revoke(&base.chain, &master(0), &["d9".to_string()], None).unwrap();
     case(
         "revoke of an unknown key",
         "4",
@@ -555,10 +594,38 @@ pub fn refusal_cases() -> Vec<Case> {
 
     let mut revoked = Log::new();
     revoked.revoke(&["d1"]);
-    let again = build::revoke(&revoked.chain, &master(0), &["d1".to_string()]).unwrap();
+    let again = build::revoke(&revoked.chain, &master(0), &["d1".to_string()], None).unwrap();
     let mut events = revoked.events.clone();
     events.push(again);
     case("revoke twice", "4", typed(&events), policy("RevokedKey"));
+
+    let unlink_master = build::unlink(&base.chain, &master(0), &"m0".to_string()).unwrap();
+    case(
+        "unlink of a master key",
+        "16",
+        typed(&[first.clone(), unlink_master]),
+        policy("UnknownKey"),
+    );
+
+    let mut unlinked = Log::new();
+    unlinked.unlink("d1");
+    let again = build::unlink(&unlinked.chain, &master(0), &"d1".to_string()).unwrap();
+    let mut events = unlinked.events.clone();
+    events.push(again);
+    case("unlink twice", "16", typed(&events), policy("UnlinkedKey"));
+
+    let mut by_other = Log::new();
+    by_other.add(KeyLife::Standing);
+    let mut unlink_by_d2 = build::unlink_unsigned(&by_other.chain, &"d1".to_string()).unwrap();
+    sign(&mut unlink_by_d2, "d2", &dev(2));
+    let mut events = by_other.events.clone();
+    events.push(unlink_by_d2);
+    case(
+        "unlink signed by another device",
+        "16",
+        typed(&events),
+        policy("MissingProof"),
+    );
 
     let not_bot = build::scope(
         &base.chain,
@@ -653,7 +720,7 @@ pub fn refusal_cases() -> Vec<Case> {
         format("BadHash"),
     );
 
-    let mut empty_revoke = build::revoke_unsigned(&base.chain, &[]).unwrap();
+    let mut empty_revoke = build::revoke_unsigned(&base.chain, &[], None).unwrap();
     sign(&mut empty_revoke, "m0", &master(0));
     case(
         "revoke of no key",
@@ -665,7 +732,7 @@ pub fn refusal_cases() -> Vec<Case> {
     let mut ended = Log::new();
     ended.rotate(&[], true);
     assert_eq!(
-        build::revoke_unsigned(&ended.chain, &["d1".to_string()]).unwrap_err(),
+        build::revoke_unsigned(&ended.chain, &["d1".to_string()], None).unwrap_err(),
         build::BuildError::Ended,
         "the builder refuses to build on an ended log"
     );
@@ -676,6 +743,7 @@ pub fn refusal_cases() -> Vec<Case> {
         prev: Some(ended.chain.head().hash.clone()),
         op: Op::Revoke {
             revoke: vec!["d1".into()],
+            since: None,
         },
         proof: Vec::new(),
     };
@@ -766,6 +834,7 @@ pub const VECTOR_NAMES: &[&str] = &[
     "domains",
     "link",
     "document",
+    "devices",
 ];
 
 /// The fixed entropy of the words vector.
@@ -785,6 +854,7 @@ pub fn build_vectors() -> Vec<(&'static str, Value)> {
         ("domains", build_domains()),
         ("link", build_link()),
         ("document", build_document()),
+        ("devices", build_devices()),
     ]
 }
 
@@ -978,6 +1048,7 @@ pub fn check_vector_file(name: &str, file: &Value) {
         "domains" => check_domains(file),
         "link" => check_link(file),
         "document" => check_document(file),
+        "devices" => check_devices(file),
         other => panic!("unknown vector file {other}"),
     }
 }
@@ -1264,8 +1335,16 @@ fn build_link() -> Value {
             "scid": scid,
             "offerId": link_offer_id(),
             "deviceKey": mk(&dev(2)),
-            "input": String::from_utf8(match_input(&scid, &link_offer_id(), &mk(&dev(2)))).unwrap(),
-            "code": match_code(&scid, &link_offer_id(), &mk(&dev(2))),
+            "input": String::from_utf8(match_input(&scid, &link_offer_id(), &mk(&dev(2)), None)).unwrap(),
+            "code": match_code(&scid, &link_offer_id(), &mk(&dev(2)), None),
+        },
+        "matchDeviceString": {
+            "scid": scid,
+            "offerId": link_offer_id(),
+            "deviceKey": mk(&dev(2)),
+            "r": device_r(),
+            "input": String::from_utf8(match_input(&scid, &link_offer_id(), &mk(&dev(2)), Some(&device_r()))).unwrap(),
+            "code": match_code(&scid, &link_offer_id(), &mk(&dev(2)), Some(&device_r())),
         },
         "addClaimed": json(&add),
         "botOffer": bot_offer,
@@ -1313,10 +1392,23 @@ fn check_link(file: &Value) {
         m["deviceKey"].as_str().unwrap(),
     );
     assert_eq!(
-        match_input(scid, offer_id, key),
+        match_input(scid, offer_id, key, None),
         m["input"].as_str().unwrap().as_bytes()
     );
-    assert_eq!(match_code(scid, offer_id, key), m["code"].as_str().unwrap());
+    assert_eq!(
+        match_code(scid, offer_id, key, None),
+        m["code"].as_str().unwrap()
+    );
+    let m = &file["matchDeviceString"];
+    let r = m["r"].as_str().unwrap();
+    assert_eq!(
+        match_input(scid, offer_id, key, Some(r)),
+        m["input"].as_str().unwrap().as_bytes()
+    );
+    assert_eq!(
+        match_code(scid, offer_id, key, Some(r)),
+        m["code"].as_str().unwrap()
+    );
 
     for (offer_key, add_key) in [("signedOffer", "addClaimed"), ("botOffer", "botAddClaimed")] {
         let offer: SignedOffer = serde_json::from_value(file[offer_key].clone()).unwrap();
@@ -1391,6 +1483,462 @@ fn check_document(file: &Value) {
         let err = did_document(&chain, case["version"].as_u64(), &aka).unwrap_err();
         assert_eq!(err.name(), case["error"]);
     }
+}
+
+// ----- The device inbox, the private record and the request box -----
+
+/// A repeatable RNG: block i of the stream is `sha256(seed ‖ i as u64 big-endian)`.
+pub struct TestRng {
+    seed: Vec<u8>,
+    block: u64,
+    buf: Vec<u8>,
+}
+
+impl TestRng {
+    pub fn new(seed: &str) -> TestRng {
+        TestRng {
+            seed: seed.as_bytes().to_vec(),
+            block: 0,
+            buf: Vec::new(),
+        }
+    }
+}
+
+impl rand_core::RngCore for TestRng {
+    fn next_u32(&mut self) -> u32 {
+        rand_core::impls::next_u32_via_fill(self)
+    }
+    fn next_u64(&mut self) -> u64 {
+        rand_core::impls::next_u64_via_fill(self)
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        for b in dest {
+            if self.buf.is_empty() {
+                let mut input = self.seed.clone();
+                input.extend_from_slice(&self.block.to_be_bytes());
+                self.buf = sha256(&input).to_vec();
+                self.block += 1;
+            }
+            *b = self.buf.remove(0);
+        }
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+impl rand_core::CryptoRng for TestRng {}
+
+/// The X25519 secret of a sealable device key `d<n>`: `sha256("enc secret d<n>")`.
+pub fn enc_secret(n: u32) -> X25519Secret {
+    X25519Secret::from(sha256(format!("enc secret d{n}").as_bytes()))
+}
+
+/// Device key `d<n>` whose `enc` has a known secret ([`enc_secret`]).
+pub fn sealable_device(n: u32, life: KeyLife) -> DeviceKey {
+    DeviceKey {
+        id: format!("d{n}"),
+        sign: mk(&dev(n)),
+        enc: x25519_multikey_of(&enc_secret(n)),
+        life,
+    }
+}
+
+/// The log of the device vectors: `d1` and `d2` standing at #0, the bot key `d3` at seq 1, all
+/// sealable.
+pub fn devices_log() -> Log {
+    let mut log = Log::incept(vec![
+        sealable_device(1, KeyLife::Standing),
+        sealable_device(2, KeyLife::Standing),
+    ]);
+    log.add_key(sealable_device(3, bot(&["read"], 1_900_000_000)));
+    log
+}
+
+/// The secret of the recovery key in the record vectors: `sha256("recovery secret")`.
+pub fn recovery_secret_fixture() -> X25519Secret {
+    X25519Secret::from(sha256(b"recovery secret"))
+}
+
+/// A device string's `r`: 16 bytes, base58btc.
+pub fn device_r() -> String {
+    bs58::encode(&sha256(b"device r")[..16]).into_string()
+}
+
+/// The `did:key` of the store the pre-join read vector is signed for: the key `sk("store")`.
+pub fn store_did() -> String {
+    format!("did:key:{}", mk(&sk("store")))
+}
+
+/// A `Master` payload of master `index` for `d<to>`, signed by the current master at the head.
+pub fn master_payload(log: &Log, to: u32, index: u32) -> InboxPayload {
+    let body = InboxBody::Master {
+        did: log.chain.state().did.clone(),
+        index,
+        secret: bs58::encode(master(index).to_bytes()).into_string().into(),
+    };
+    sign_payload(mk(&dev(to)), body, LINK_NOW, signed_by(log), &master(log.n)).unwrap()
+}
+
+/// The joined inbox of `d<n>` on `log`.
+pub fn joined(log: &Log, n: u32) -> InboxAddress {
+    InboxAddress::Joined {
+        scid: log.chain.state().scid.clone(),
+        key_id: format!("d{n}"),
+    }
+}
+
+/// A record that names every device of the device vectors' log.
+pub fn record_fixture() -> PrivateRecord {
+    let entry = |name: &str, kind, holds| DeviceEntry {
+        name: name.into(),
+        kind,
+        place: None,
+        address: None,
+        runs_executor: kind == DeviceKind::DesktopApp,
+        holds_master: holds,
+        operator: None,
+    };
+    PrivateRecord {
+        devices: [
+            (
+                "d1".to_string(),
+                entry("MacBook Pro", DeviceKind::DesktopApp, HoldsMaster::Yes),
+            ),
+            (
+                "d2".to_string(),
+                entry("Pixel 8", DeviceKind::PhoneApp, HoldsMaster::Offered),
+            ),
+            (
+                "d3".to_string(),
+                entry("Helper", DeviceKind::Bot, HoldsMaster::No),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        words_checked_at: Some(LINK_NOW),
+        pending_revocations: vec![PendingRevocation {
+            key_id: "d2".into(),
+            reason: RevocationReason::AccountDeleted,
+            at: LINK_NOW,
+        }],
+        safeguards: Default::default(),
+    }
+}
+
+fn build_devices() -> Value {
+    let log = devices_log();
+    let state = log.chain.state();
+    let r = device_r();
+    let pre = pre_address(&mk(&dev(4)), &r).unwrap();
+    let payload = master_payload(&log, 1, 0);
+    let address = joined(&log, 1);
+    let sealed = seal(
+        &x25519_multikey_of(&enc_secret(1)),
+        &address,
+        None,
+        &payload,
+        &mut TestRng::new("inbox seal"),
+    )
+    .unwrap();
+    let auth = sign_pre_auth(
+        &r,
+        &store_did(),
+        "GET",
+        &format!("/v1/inbox/pre/{pre}"),
+        &bs58::encode(&sha256(b"nonce")[..16]).into_string(),
+        LINK_NOW + 60,
+        &dev(4),
+    )
+    .unwrap();
+    let recovery = x25519_multikey_of(&recovery_secret_fixture());
+    let record = record_fixture();
+    let attested = attest_recovery_key(
+        &log.chain,
+        recovery.clone(),
+        &Seen::default(),
+        &master(log.n),
+    )
+    .unwrap();
+    let sealed_record = seal_record(
+        &log.chain,
+        1,
+        &record,
+        Some(attested),
+        &dev(1),
+        &mut TestRng::new("record seal"),
+    )
+    .unwrap();
+    let receipt = sign_receipt(
+        &state.scid,
+        &sealed_record,
+        &log.chain.head(),
+        LINK_NOW + 1,
+        &sk("vector store"),
+    )
+    .unwrap();
+    let mut hashed = serde_json::to_value(&sealed_record).unwrap();
+    hashed["scid"] = json!(state.scid);
+    let post = PostedRequest {
+        body: DeviceRequestBody::ConfirmRevoke {
+            key_ids: vec!["d2".into()],
+            rotate: true,
+        },
+        expires: LINK_NOW + REQUEST_TTL_S,
+    };
+    json!({
+        "description": "The device inbox, the private record and the request box. HPKE base mode (RFC 9180): DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD; sealed = base64url(enc || ciphertext). An inbox seal's info is \"coasys:inbox\" || 0x00 || \"<scid>/<keyId>\" for a joined address, and \"coasys:inbox\" || 0x00 || \"pre:<a>\" || 0x00 || r for a pre-join address (r, the device string's secret, is never sent to the store); a record key's is \"coasys:record\" || 0x00 || scid. The record's aad is JCS({scid, version, recoveryKey, keyHash}), keyHash the sha2-256 multihash of the record key; its recoveryKey carries recoveryAttestation {keyId, n, sig}, the current master m0 over signing_bytes(\"coasys:recovery-key\", {scid, recoveryKey, keyId, n}), n the master's attestation counter; its envelope is signed by d1 over signing_bytes(\"coasys:private-record\", {scid, version, wrapped, keyHash, recoveryKey, recoveryAttestation, nonce, ciphertext, signer}); the store's receipt for it is its head key over signing_bytes(\"coasys:record-receipt\", {scid, version, envelope, seq, kelHash, time, store}), envelope the sha2-256 multihash of JCS(the signed envelope with scid and sig), seq and kelHash the head and time the store's clock (seconds) when it accepted the write. A pre-join address is base58btc(sha256(hashInput)); a pre-join read carries no r and is signed over signing_bytes(\"coasys:inbox-read\", the read without sig). The RNG is one byte stream: the blocks sha256(seed || u64be(i)), i from 0, joined end to end, with the named seed; a draw takes the next bytes where the last one stopped, not at a block start. Each HPKE seal draws 32 bytes that are the ikm of DeriveKeyPair (RFC 9180), and the ephemeral key is the pair that derives, not the draw itself. The inbox seal draws once. The record seal draws the 32-byte record key, then the 24-byte nonce, then 32 bytes for the wrap of each reader in the order of the wrapped keys sorted as strings: d1, d2, recovery. The X25519 secrets are sha256(\"enc secret d<n>\") and sha256(\"recovery secret\").",
+        "log": log.json(),
+        "now": LINK_NOW,
+        "preAddress": {
+            "sign": mk(&dev(4)),
+            "r": r,
+            "hashInput": address_hash_input(&mk(&dev(4)), &r),
+            "address": pre,
+        },
+        "payload": {
+            "value": payload,
+            "signingBytes": String::from_utf8(payload_signing_bytes(&payload.to, &payload.body, payload.sent_at, &payload.by).unwrap().to_vec()).unwrap(),
+        },
+        "seal": {
+            "recipientSecret": hex(&enc_secret(1).to_bytes()),
+            "to": x25519_multikey_of(&enc_secret(1)),
+            "address": address.text(),
+            "info": hex(&seal_info(&address, None).unwrap()),
+            "rngSeed": "inbox seal",
+            "sealed": sealed,
+        },
+        "preSeal": {
+            "address": InboxAddress::Pre(pre.clone()).text(),
+            "r": r,
+            "info": hex(&seal_info(&InboxAddress::Pre(pre.clone()), Some(&r)).unwrap()),
+        },
+        "preAuth": {
+            "value": auth,
+            "signingBytes": String::from_utf8(pre_auth_signing_bytes(&auth).unwrap()).unwrap(),
+        },
+        "record": {
+            "value": record,
+            "plaintext": ad4m_hash_chain::canonical_json(&serde_json::to_value(&record).unwrap()).unwrap(),
+            "aad": String::from_utf8(record_aad(&state.scid, 1, Some(&recovery), &sealed_record.key_hash).unwrap()).unwrap(),
+            "signingBytes": String::from_utf8(envelope_signing_bytes(&state.scid, &sealed_record).unwrap()).unwrap(),
+            "attestationSigningBytes": String::from_utf8(attestation_signing_bytes(&state.scid, &recovery, "m0", 1).unwrap()).unwrap(),
+            "wrapInfo": hex(&wrap_info(&state.scid)),
+            "recoverySecret": hex(&recovery_secret_fixture().to_bytes()),
+            "rngSeed": "record seal",
+            "sealed": sealed_record,
+            "receipt": {
+                "storeKey": mk(&sk("vector store")),
+                "envelopeHashInput": ad4m_hash_chain::canonical_json(&hashed).unwrap(),
+                "signingBytes": String::from_utf8(receipt.signing_bytes().unwrap()).unwrap(),
+                "value": receipt,
+            },
+        },
+        "request": {
+            "value": post,
+            "body": ad4m_hash_chain::canonical_json(&serde_json::to_value(&post).unwrap()).unwrap(),
+        },
+    })
+}
+
+/// The bytes a pre-join address hashes, written here apart from `pre_address`.
+fn address_hash_input(sign: &str, r: &str) -> String {
+    ad4m_hash_chain::canonical_json(
+        &json!({"domain": "coasys:inbox-address", "sign": sign, "r": r}),
+    )
+    .unwrap()
+}
+
+fn check_devices(file: &Value) {
+    let events: Vec<Value> = serde_json::from_value(file["log"].clone()).unwrap();
+    let chain = fold_json(&events).unwrap();
+    let now = file["now"].as_u64().unwrap();
+
+    let pre = &file["preAddress"];
+    let (sign, r) = (pre["sign"].as_str().unwrap(), pre["r"].as_str().unwrap());
+    assert_eq!(address_hash_input(sign, r), pre["hashInput"]);
+    assert_eq!(
+        bs58::encode(ad4m_hash_chain::sha256(
+            address_hash_input(sign, r).as_bytes()
+        ))
+        .into_string(),
+        pre["address"]
+    );
+    assert_eq!(pre_address(sign, r).unwrap(), pre["address"]);
+
+    let payload: InboxPayload = serde_json::from_value(file["payload"]["value"].clone()).unwrap();
+    assert_eq!(
+        payload_signing_bytes(&payload.to, &payload.body, payload.sent_at, &payload.by)
+            .unwrap()
+            .as_slice(),
+        file["payload"]["signingBytes"].as_str().unwrap().as_bytes()
+    );
+    assert_eq!(
+        check_payload(&payload, &payload.to, &chain, now).unwrap(),
+        Accept::KeepMaster { index: 0 }
+    );
+
+    let s = &file["seal"];
+    let secret: [u8; 32] = unhex(s["recipientSecret"].as_str().unwrap())
+        .try_into()
+        .unwrap();
+    let secret = X25519Secret::from(secret);
+    assert_eq!(x25519_multikey_of(&secret), s["to"]);
+    let address = InboxAddress::Joined {
+        scid: chain.state().scid.clone(),
+        key_id: "d1".into(),
+    };
+    assert_eq!(address.text(), s["address"]);
+    assert_eq!(hex(&seal_info(&address, None).unwrap()), s["info"]);
+    let sealed = s["sealed"].as_str().unwrap();
+    assert_eq!(open(&secret, &address, None, sealed).unwrap(), payload);
+    let mut rng = TestRng::new(s["rngSeed"].as_str().unwrap());
+    assert_eq!(
+        seal(
+            s["to"].as_str().unwrap(),
+            &address,
+            None,
+            &payload,
+            &mut rng
+        )
+        .unwrap(),
+        sealed
+    );
+
+    let ps = &file["preSeal"];
+    let pre_at = InboxAddress::Pre(pre["address"].as_str().unwrap().to_string());
+    assert_eq!(pre_at.text(), ps["address"]);
+    let mut info = b"coasys:inbox\0".to_vec();
+    info.extend_from_slice(pre_at.text().as_bytes());
+    info.push(0);
+    info.extend_from_slice(ps["r"].as_str().unwrap().as_bytes());
+    assert_eq!(hex(&info), ps["info"]);
+    assert_eq!(
+        hex(&seal_info(&pre_at, Some(ps["r"].as_str().unwrap())).unwrap()),
+        ps["info"]
+    );
+
+    let auth: PreInboxAuth = serde_json::from_value(file["preAuth"]["value"].clone()).unwrap();
+    assert!(file["preAuth"]["value"].get("r").is_none());
+    assert_eq!(
+        pre_auth_signing_bytes(&auth).unwrap(),
+        file["preAuth"]["signingBytes"].as_str().unwrap().as_bytes()
+    );
+    verify_pre_auth(&auth).unwrap();
+    assert_eq!(auth.store, store_did());
+    let mut elsewhere = auth.clone();
+    elsewhere.store = format!("did:key:{}", mk(&sk("another store")));
+    assert!(verify_pre_auth(&elsewhere).is_err());
+
+    let rec = &file["record"];
+    let record: PrivateRecord = serde_json::from_value(rec["value"].clone()).unwrap();
+    let scid = &chain.state().scid;
+    // The plaintext a reader decrypts is the canonical JSON of the record, byte for byte.
+    assert_eq!(
+        ad4m_hash_chain::canonical_json(&serde_json::to_value(&record).unwrap()).unwrap(),
+        rec["plaintext"].as_str().unwrap()
+    );
+    assert_eq!(hex(&wrap_info(scid)), rec["wrapInfo"]);
+    let sealed: SealedRecord = serde_json::from_value(rec["sealed"].clone()).unwrap();
+    assert_eq!(
+        record_aad(
+            scid,
+            1,
+            Some(&x25519_multikey_of(&recovery_secret_fixture())),
+            &sealed.key_hash
+        )
+        .unwrap(),
+        rec["aad"].as_str().unwrap().as_bytes()
+    );
+    assert_eq!(
+        envelope_signing_bytes(scid, &sealed).unwrap(),
+        rec["signingBytes"].as_str().unwrap().as_bytes()
+    );
+    let attestation = sealed.recovery_attestation.clone().unwrap();
+    assert_eq!(attestation.key_id, "m0");
+    assert_eq!(
+        attestation_signing_bytes(
+            scid,
+            sealed.recovery_key.as_deref().unwrap(),
+            "m0",
+            attestation.n
+        )
+        .unwrap(),
+        rec["attestationSigningBytes"].as_str().unwrap().as_bytes()
+    );
+    assert!(recovery_of(&sealed, &chain).is_some());
+    assert_eq!(
+        check_sealed(&sealed, &chain).unwrap(),
+        Writer::Device("d1".into())
+    );
+    let recovery: [u8; 32] = unhex(rec["recoverySecret"].as_str().unwrap())
+        .try_into()
+        .unwrap();
+    let recovery = X25519Secret::from(recovery);
+    let r = &rec["receipt"];
+    let receipt: RecordReceipt = serde_json::from_value(r["value"].clone()).unwrap();
+    let stores = vec![r["storeKey"].as_str().unwrap().to_string()];
+    assert_eq!(receipt.store, format!("did:key:{}", stores[0]));
+    assert_eq!(
+        receipt.envelope,
+        ad4m_hash_chain::hash_bytes(r["envelopeHashInput"].as_str().unwrap().as_bytes())
+    );
+    assert_eq!(envelope_hash(scid, &sealed).unwrap(), receipt.envelope);
+    assert_eq!(
+        receipt.signing_bytes().unwrap(),
+        r["signingBytes"].as_str().unwrap().as_bytes()
+    );
+    assert_eq!(
+        verify_receipt(&sealed, &receipt, &chain, &stores).unwrap(),
+        Writer::Device("d1".into())
+    );
+    assert_eq!(
+        open_record(
+            &sealed,
+            &receipt,
+            &chain,
+            &stores,
+            &mut Seen::default(),
+            "d1",
+            &enc_secret(1)
+        )
+        .unwrap(),
+        record
+    );
+    assert_eq!(
+        open_record(
+            &sealed,
+            &receipt,
+            &chain,
+            &stores,
+            &mut Seen::default(),
+            "recovery",
+            &recovery
+        )
+        .unwrap(),
+        record
+    );
+    let mut rng = TestRng::new(rec["rngSeed"].as_str().unwrap());
+    assert_eq!(
+        seal_record(
+            &chain,
+            sealed.version,
+            &record,
+            recovery_of(&sealed, &chain),
+            &dev(1),
+            &mut rng
+        )
+        .unwrap(),
+        sealed
+    );
+
+    let post: PostedRequest = serde_json::from_value(file["request"]["value"].clone()).unwrap();
+    assert_eq!(
+        ad4m_hash_chain::canonical_json(&serde_json::to_value(&post).unwrap()).unwrap(),
+        file["request"]["body"]
+    );
+    check_post(&post, chain.state(), chain.head().seq, now).unwrap();
 }
 
 // ----- Time -----

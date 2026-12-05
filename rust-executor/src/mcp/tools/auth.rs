@@ -136,7 +136,7 @@ impl Ad4mMcpHandler {
 
     /// Request a capability token (local connect flow - step 1)
     #[tool(
-        description = "Request a capability token (step 1/2 of local auth flow). This is the primary way to authenticate with a local/single-user AD4M executor. Returns request_id and code — pass both to generate_jwt to get a JWT token. Optional `agent` (a user's email or an agent's DID) asks for a token acting as that agent; absent, the main agent. On an executor started with --admin-credential, the request is only auto-permitted (code returned inline) when the caller may approve it: the admin credential, or a token that holds the PERMIT capability and acts as the requested agent (a user token for that user's own agent). Any other caller gets only the request_id; the agent's owner approves the request and provides the code out-of-band. For multi-user executors, use login_email or signup instead. Note: when using the ad4m-executor CLI, the verification code is logged to stdout."
+        description = "Request a capability token (step 1/2 of local auth flow). This is the primary way to authenticate with a local/single-user AD4M executor. Returns request_id and code — pass both to generate_jwt to get a JWT token. Optional `agent` (a user's email or an agent's DID) asks for a token acting as that agent; absent, the main agent. On an executor started with --admin-credential, the request is only auto-permitted (code returned inline) when the caller may approve it: the operator (the admin credential, or an operator key login's token), or a token that holds the PERMIT capability and acts as the requested agent (a user token for that user's own agent). Any other caller gets only the request_id; the agent's owner approves the request and provides the code out-of-band. For multi-user executors, use login_email or signup instead. Note: when using the ad4m-executor CLI, the verification code is logged to stdout."
     )]
     pub async fn request_capability(
         &self,
@@ -238,8 +238,8 @@ impl Ad4mMcpHandler {
                 "message": "Capability request created but NOT auto-permitted: this session may \
                     not grant capabilities on the requested agent. Its owner (the executor admin \
                     for the main agent, the user for theirs) must approve the request, then call \
-                    generate_jwt with this request_id and the code shown to them. Only the admin \
-                    credential, or a token that holds the PERMIT capability and acts as the \
+                    generate_jwt with this request_id and the code shown to them. Only the \
+                    operator, or a token that holds the PERMIT capability and acts as the \
                     requested agent, auto-permits."
             })
             .to_string()
@@ -487,6 +487,7 @@ fn auth_status_json(
             // a managed agent.
             let principal = match &session.principal {
                 Principal::Operator => "operator",
+                Principal::Custody => "custody",
                 Principal::Agent(agent) if agent.is_main_agent() => "app",
                 Principal::Agent(_) => "user",
                 Principal::Anonymous => unreachable!("an authenticated session"),
@@ -691,6 +692,8 @@ mod auth_status_session_tests {
     // tool as the operator, but auth_status answered "Not authenticated".
     #[tokio::test]
     async fn no_token_on_a_local_executor_without_a_credential_reports_the_operator() {
+        setup_wallet();
+        setup_agent();
         ensure_test_db();
         let v = status(&handler(ListenerReach::Loopback, None), None).await;
         assert_eq!(v["authenticated"], true, "{v}");
@@ -758,6 +761,8 @@ mod auth_status_session_tests {
 
     #[tokio::test]
     async fn no_token_on_an_executor_with_a_credential_is_anonymous() {
+        setup_wallet();
+        setup_agent();
         ensure_test_db();
         let v = status(&handler(ListenerReach::Loopback, Some(ADMIN)), None).await;
         assert_eq!(v["authenticated"], false);
@@ -798,6 +803,8 @@ mod capability_mint_tests {
     /// `"code"` and "auto-permitted".
     #[tokio::test]
     async fn an_unauthenticated_caller_gets_no_mint_code() {
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
         crate::test_utils::ensure_test_db();
         let handler = handler_with_admin_credential();
         let anonymous = Session::for_test(Principal::Anonymous).with_caps(
@@ -849,6 +856,8 @@ mod capability_mint_tests {
     async fn an_authenticated_caller_still_gets_a_permitted_code() {
         use crate::agent::capabilities::pending::PendingRequests;
 
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
         crate::test_utils::ensure_test_db();
         let handler = handler_with_admin_credential();
         let operator = Session::for_test(Principal::Operator);
@@ -876,6 +885,8 @@ mod capability_mint_tests {
     /// Runs the tool's real path, `request_capability_as`, with no header.
     #[tokio::test]
     async fn without_admin_credential_a_local_caller_is_still_auto_permitted() {
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
         crate::test_utils::ensure_test_db();
         let gets_code = |reach| async move {
             let handler = Ad4mMcpHandler::new(McpContext::new(None, reach, false));
@@ -970,6 +981,8 @@ mod capability_mint_tests {
     /// token holding it got the code for the main agent.
     #[tokio::test]
     async fn a_user_session_holding_permit_gets_no_mint_code_for_the_main_agent() {
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
         crate::test_utils::ensure_test_db();
         let user = Session::for_test(Principal::Agent(crate::agent::AgentContext::managed(
             "did:key:mint-user".into(),
