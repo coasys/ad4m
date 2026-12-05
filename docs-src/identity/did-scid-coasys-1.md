@@ -1164,7 +1164,11 @@ current master key:
   without such a fact, and the 12 words, are no copy. The app checks this on the record version
   its write (this device `holdsMaster: false`, with its `holderFact` saying it keeps none)
   builds on, again on each
-  re-read after a stale version, and the vault forgets the key only after the write; of two
+  re-read after a stale version. After the write, the app acknowledges each master-key message
+  that waits in this device's inbox, so that a message whose take did not finish cannot bring
+  the removed key back. The vault forgets the key only after the write and these
+  acknowledgements; when one fails, the app keeps the key and reports the error, and the
+  person removes it again. A master key sent after the removal is a new delivery. Of two
   devices removing it at once, the second write builds on the first's version and is refused.
 - *Lists itself at creation.* The record's first version, written right after the `incept`
   lands, lists the creating device as `d1` with `holdsMaster: true`, `masterIndex` 0 and its
