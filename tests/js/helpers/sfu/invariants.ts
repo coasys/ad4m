@@ -361,6 +361,29 @@ export class Monitor {
       while (this.faults.some((w) => w.end !== null && !this.recovered.has(w.id) && Date.now() < w.end + (w.recoverMs ?? this.rules.recoverMs))) await new Promise((r) => setTimeout(r, Math.min(100, this.sampleMs)));
       this.running = false; clearTimeout(this.timer); await this.inflight; await this.sample();
     }
+    // Ending before a convergence deadline is incomplete evidence, not success.
+    // Scenarios can wait for readiness; stop never adds a fixed roster hold.
+    const truth = this.truth();
+    const at = Math.max(0, ...[...this.latest.values()].map((t) => t.at));
+    for (const user of truth) {
+      const tick = this.latest.get(user);
+      if (!tick) {
+        this.fail("probe", at, `unfinished:${user}`, `${user}: run ended without a sample for a truth member`, user);
+        continue;
+      }
+      const others = [...truth].filter((n) => n !== user);
+      const expected = others.map((n) => this.latest.get(n)?.participantId ?? `pending:${n}`);
+      if (!tick.joined || !tick.participantId || !same(tick.roster, expected) || tick.participantIds && !same(tick.participantIds, expected)) {
+        this.fail("roster", at, `unfinished:${user}`, `${user}: run ended before roster convergence`, user);
+      }
+      for (const sender of others) {
+        const source = this.latest.get(sender);
+        const pair = this.pairs.get(`${user}/${sender}/${source?.participantId ?? "pending"}`);
+        if ((!source || source.intent.audio === "send" || source.intent.video === "send") && !pair?.ready) {
+          this.fail("media", at, `unfinished:${user}/${sender}`, `${user}: run ended without initial media from ${sender}`, user);
+        }
+      }
+    }
     for (const w of this.faults) {
       if (w.end === null) this.fail("recovery", Date.now(), w.id, `${w.kind}: injector never cleared its fault`);
       else if (!this.recovered.has(w.id)) this.fail("recovery", Date.now(), w.id, `${w.kind}: run ended without evidence of recovery`);

@@ -28,6 +28,25 @@ function setup() {
 }
 
 describe("SFU Monitor", () => {
+  it("stop rejects unresolved roster and initial media before their deadlines", async () => {
+    for (const missing of ["roster", "media"] as const) {
+      const { monitor, feed } = setup();
+      feed(0, (t) => {
+        if (missing === "roster") t[0].roster.push("ghost");
+        else t[0].pairs = [];
+      });
+      expect((await monitor.stop()).violations.some((v) => v.rule === missing)).to.equal(true);
+    }
+  });
+  it("stop rejects truth members without any probe evidence", async () => {
+    const { monitor } = setup();
+    monitor.observe(ticks(0).slice(0, 2), 0);
+    expect((await monitor.stop()).violations.some((v) => v.rule === "probe" && v.user === "c")).to.equal(true);
+  });
+  it("stop returns immediately when membership and media evidence is complete", async () => {
+    const { monitor, feed } = setup(); feed(0); feed(50);
+    expect((await monitor.stop()).violations).to.deep.equal([]);
+  });
   it("passes all six rules on a healthy call", () => {
     const { feed, monitor } = setup(); feed(0); feed(50); feed(250); feed(300);
     expect(monitor.result().violations).to.deep.equal([]);
