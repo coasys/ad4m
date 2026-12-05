@@ -65,6 +65,7 @@ function fakeMediaStream(): MediaStream {
 
 function fakeApi() {
     return {
+        sfuGetConfig: jest.fn(),
         sfuCallJoin: jest.fn(),
         sfuCallLeave: jest.fn(),
         sfuCallSetQualityPreference: jest.fn(),

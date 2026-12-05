@@ -227,7 +227,7 @@ pub struct Ad4mConfig {
     pub sfu_stun_server: Option<String>,
     /// ICE servers (STUN and TURN) callers get from `sfu.getConfig`, for mesh
     /// and SFU calls. Unset: none, and the SDK uses public STUN.
-    pub sfu_ice_servers: Option<Vec<crate::sfu::IceServer>>,
+    pub sfu_ice_servers: Option<Vec<crate::sfu::IceServerSetting>>,
     /// UDP port the SFU binds. Unset (or 0): a free port, chosen at each
     /// start. Fixed, a router can forward it; startup fails when it is taken.
     pub sfu_udp_port: Option<u16>,
@@ -480,11 +480,15 @@ impl Ad4mConfig {
                 redact(value);
             }
         }
-        // TURN credentials, in the setting and in the override that pins it.
+        // TURN credentials and shared secrets, in the setting and in the override that pins it.
         for pointer in ["/sfuIceServers", "/configOverrides/sfu_ice_servers"] {
             if let Some(servers) = json.pointer_mut(pointer).and_then(|s| s.as_array_mut()) {
-                for credential in servers.iter_mut().filter_map(|s| s.get_mut("credential")) {
-                    redact(credential);
+                for server in servers {
+                    for key in ["credential", "secret"] {
+                        if let Some(value) = server.get_mut(key) {
+                            redact(value);
+                        }
+                    }
                 }
             }
         }

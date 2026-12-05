@@ -278,7 +278,7 @@ async fn publish_staged<R: ExecutorRpc>(
                 ClientError::Protocol("the executor accepted no head for the log".into())
             })?;
             let index = current_index(&chain, seed)?;
-            mark_published(vault, event);
+            mark_published(vault, &chain, event);
             return Ok(Published {
                 head,
                 signer: master_of(seed, index)?,

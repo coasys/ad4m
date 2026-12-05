@@ -4,18 +4,18 @@
  * AD4M link language that syncs a perspective through a self-hosted
  * `link-server` instance over HTTP (auth, commit, catch-up sync,
  * peers, ACL, E2E key exchange) and native WebSocket (real-time diff
- * push, telepresence, presence). Implements every link-language
- * capability: perspective-commit, perspective-sync, perspective-query,
- * peers, and telepresence.
+ * push, telepresence, presence). Implements perspective-commit,
+ * perspective-sync, peers and telepresence. It holds no links: every
+ * inbound link goes to the executor, which keeps the perspective, so it
+ * has no perspective-query capability.
  *
  * See README.md for architecture and AGENTS.md for operational notes /
  * known limitations.
  */
 
-import { defineLanguage, hash } from "@coasys/ad4m-ldk";
+import { defineLanguage } from "@coasys/ad4m-ldk";
 
 import type { LinkExpression, PerspectiveDiff } from "./src/types.js";
-import * as store from "./src/store.js";
 import * as api from "./src/api.js";
 import * as auth from "./src/auth.js";
 import * as syncModule from "./src/sync.js";
@@ -103,7 +103,7 @@ function openKeyVersions(): number[] {
 /**
  * A successful refresh. Info when the status or the open versions changed
  * since `before` (a `keyRingState()`); debug when this cycle saw the same
- * ring, as catch-up refreshes on every cycle while a link is held. Errors
+ * ring, as the pull refreshes on every cycle while an entry is held. Errors
  * stay on `console.error`.
  */
 function logKeyRingRefresh(before: string, message: string): void {
@@ -129,6 +129,12 @@ function setupKeyRingCoalesced(): Promise<void> {
 // Startup helpers
 // ---------------------------------------------------------------------------
 
+/**
+ * Reads this agent's room keys from the server into the key ring. Entries
+ * held for a key it loads open on the next pull, which every caller that
+ * needs them soon starts (init, a key grant) and the pull itself runs while
+ * entries are held.
+ */
 async function setupKeyRing(): Promise<void> {
     const gen = lifecycleGen;
     const before = keyRingState();
@@ -189,13 +195,6 @@ async function setupKeyRing(): Promise<void> {
                   "commits wait until this resolves:",
             err,
         );
-        return;
-    }
-    // Links that arrived before this key are held, not lost: open them now.
-    try {
-        await syncModule.retryHeld();
-    } catch (err) {
-        console.error("[server-link-language] opening held links failed:", err);
     }
 }
 
@@ -298,7 +297,6 @@ const language = defineLanguage({
         });
 
         myDid = getAgent().did();
-        store.initStore(hash);
 
         configured = !isPlaceholder(SERVER_URL) && !isPlaceholder(UID);
         if (!configured) {
@@ -333,9 +331,9 @@ const language = defineLanguage({
             invalidateToken: () => auth.invalidateSession(),
             handlers: {
                 onDiff(msg) {
-                    // A batch no key opens yet is held, and the next catch-up
+                    // An entry no key opens yet is held, and the next pull
                     // re-reads the key ring for it.
-                    syncModule.applyInboundCommit(msg.payload, msg.sequence, msg.revision).catch((err) => {
+                    syncModule.receivePush(msg.entry).catch((err) => {
                         console.error("[server-link-language] applying a pushed diff failed:", err);
                     });
                 },
@@ -376,8 +374,8 @@ const language = defineLanguage({
                     telepresenceModule.handleStatusChanged(msg);
                 },
                 onKeysGranted() {
-                    // Load the granted key (which opens the held links), then
-                    // catch up on what arrived since.
+                    // Load the granted key, then pull: the pull opens the
+                    // entries held for it and brings what arrived since.
                     void setupKeyRingCoalesced().then(() => syncModule.catchUp()).catch((err) => {
                         console.error("[server-link-language] catch-up after key grant failed:", err);
                     });
@@ -412,11 +410,6 @@ const language = defineLanguage({
             getMyDid: () => myDid,
         });
 
-        // A fresh member (cursor 0) stores its render, or keeps the one a
-        // previous run left unfinished, before anything can fail: until its
-        // last page, every catch-up resumes it with backoff, whichever step
-        // below fails first. A member with a cursor above 0 only catches up.
-        syncModule.needRender();
         try {
             await auth.authenticate();
 
@@ -431,9 +424,10 @@ const language = defineLanguage({
             await rotateIfAdminWithoutKey();
 
             // The room's current links (a fresh member's snapshot, or the
-            // diffs after the cursor), emitted to the executor; those no key
-            // opens yet are held until one does.
-            await syncModule.bootstrap();
+            // log after the cursor), emitted to the executor; entries no key
+            // opens yet are held until one does. A pull that fails here runs
+            // again on every sync() and WebSocket open.
+            await syncModule.catchUp();
 
             // With a key ring, grant the versions we hold to any member
             // who joined while we were offline.
@@ -443,8 +437,7 @@ const language = defineLanguage({
         } catch (err) {
             console.error(
                 "[server-link-language] initial startup sequence failed — will keep retrying via " +
-                "websocket reconnect backoff and the runtime's periodic sync(), which also retries " +
-                "the room render with backoff until it succeeds:",
+                "websocket reconnect backoff and the runtime's periodic sync():",
                 err,
             );
         }
@@ -492,7 +485,7 @@ const language = defineLanguage({
                 );
             }
             if (keyRingStatus === "pending" || keyRingStatus === "error") {
-                // Loading the key also opens any links held for it.
+                // The next pull opens any entries held for the key loaded here.
                 await setupKeyRingCoalesced();
             }
             if (keyRingStatus === "error") {
@@ -518,9 +511,8 @@ const language = defineLanguage({
                 `${diff.removals.length} removes (keyRingStatus=${keyRingStatus})`,
             );
 
-            // Push the diff to the server; syncModule.commit stores it
-            // locally only once the server accepted it, and does not echo
-            // it back (the executor committed it and already holds it).
+            // Push the diff to the server. Nothing is stored locally or
+            // echoed back (the executor committed it and already holds it).
             // Awaiting the POST ensures the executor only clears its
             // pending-diff DB entry AFTER the server accepted the commit.
             await syncModule.commit(diff);
@@ -548,24 +540,6 @@ const language = defineLanguage({
 
         async missing(links: LinkExpression[]) {
             return syncModule.missing(links);
-        },
-    },
-
-    // -----------------------------------------------------------------------
-    // perspective-query
-    // -----------------------------------------------------------------------
-    query: {
-        supportedKinds() {
-            return ["link-pattern"];
-        },
-
-        async run(req: { kind: string; payload: unknown }) {
-            if (req.kind !== "link-pattern") {
-                return { kind: "error", payload: `Unsupported query kind: ${req.kind}` };
-            }
-            const pattern = (req.payload ?? {}) as { source?: string; target?: string; predicate?: string };
-            const links = store.queryLinks(pattern);
-            return { kind: "links", payload: links };
         },
     },
 
@@ -624,8 +598,6 @@ export const {
     perspectiveSyncRender,
     perspectiveSyncCurrentRevision,
     perspectiveSyncMissing,
-    perspectiveQuerySupportedKinds,
-    perspectiveQueryRun,
     peersSetLocal,
     peersRemote,
     telepresenceSetOnlineStatus,

@@ -3454,6 +3454,17 @@ impl SparqlStore {
         ))?)
     }
 
+    /// Whether the store holds `link` (by its reifier) as `Shared`. One index
+    /// lookup on the reifier's status, without a query.
+    pub(crate) fn holds_shared(&self, link: &LinkExpression) -> Result<bool, Error> {
+        Ok(self.store.contains(QuadRef::new(
+            make_reifier_iri(link).as_ref(),
+            NamedNodeRef::new_unchecked(ONT_STATUS),
+            literal(status_str(&LinkStatus::Shared)).as_ref(),
+            GraphNameRef::DefaultGraph,
+        ))?)
+    }
+
     /// `(predicate, other end)` of every link triple with `node` at either
     /// end, and with `predicate` when one is given, other ends in wire
     /// spelling. `None` when there are more than `limit`: the caller asked to
@@ -8502,6 +8513,42 @@ mod tests {
                 .any(|l| l.data.source == "literal:string:hello"),
             "link should no longer appear after removal"
         );
+    }
+
+    /// `holds_shared` finds a stored Shared link, also as read back from the
+    /// store (a JSON target in another spelling), and not a Local or a
+    /// removed one.
+    #[test]
+    fn holds_shared_answers_by_the_links_reifier() {
+        let signer = TestSigner::generate();
+        let store = new_service();
+        let json = make_link(
+            &signer,
+            "ad4m://s",
+            "test://pred",
+            "literal:json:{\"b\": 1, \"a\": 2}",
+        );
+        let local = LinkExpression {
+            status: Some(LinkStatus::Local),
+            ..make_link(&signer, "ad4m://s", "test://pred", "test://local")
+        };
+        let removed = make_link(&signer, "ad4m://s", "test://pred", "test://removed");
+        for link in [&json, &local, &removed] {
+            store.add_link(link).unwrap();
+        }
+        store.remove_link(&removed).unwrap();
+
+        let read_back = store
+            .get_all_links(&EvalStop::none())
+            .unwrap()
+            .into_iter()
+            .find(|l| l.data.target.starts_with("literal:json:"))
+            .map(LinkExpression::from)
+            .unwrap();
+        assert!(store.holds_shared(&json).unwrap());
+        assert!(store.holds_shared(&read_back).unwrap());
+        assert!(!store.holds_shared(&local).unwrap());
+        assert!(!store.holds_shared(&removed).unwrap());
     }
 
     #[tokio::test]

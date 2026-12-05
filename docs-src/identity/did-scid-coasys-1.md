@@ -1147,9 +1147,10 @@ current master key:
   once its vault keeps the key, and only the operation that keeps it does so, fenced by the vault's custody epoch: the mark
   names the index the vault keeps, and once it lands the epoch is read again — moved, a
   removal won and the entry is written to `false` (or to the index the vault keeps then).
-  A take whose mark is refused while the recovery pair waits on the new master is owed the
-  mark still: the key is stored and the message acknowledged either way, and the caller
-  completes it — there is no persistent repair queue, and a later refresh that finds the
+  A take acknowledges the message only after the record says the device holds the key, so a
+  failed write is made on a later take. A take whose mark is refused while the recovery pair
+  waits on the new master is owed the mark still: the key is stored, the message stays in the
+  inbox until the mark lands, and the caller completes it — there is no persistent repair queue, and a later refresh that finds the
   current key kept repairs nothing on its own. An
   `"offered"` never replaces `true`: the holder writes it only on a version where the device's
   entry is not `true`, and checks again on every newer version it reads after a stale one, so
@@ -1218,8 +1219,8 @@ current master key:
   answered whose delete failed stays in the box and may be answered again. Both sides act
   idempotently: a device keeps a master key it already keeps without change and never lets
   an older one replace a newer kept one (its vault forgets or replaces a key only on the
-  index it checked, a shared custody folder is generation-aware), acknowledges each
-  message, and the holder refuses a `confirm-revoke` naming a key no longer valid at the
+  index it checked, a shared custody folder is generation-aware), writes no record that says
+  so already, acknowledges each message once its record says it holds the key, and the holder refuses a `confirm-revoke` naming a key no longer valid at the
   head before it signs anything.
 - *Writes the record* by reading the newest version, applying its own changes (a device's
   entry, a name, `holdsMaster`, a pending revocation), dropping the entries of keys no
