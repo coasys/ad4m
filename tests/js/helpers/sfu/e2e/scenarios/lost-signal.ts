@@ -25,7 +25,7 @@
 import { all } from "../call.js";
 import { e2eScenario, type E2eDefinition } from "../scenario.js";
 import { within } from "../time.js";
-import { RunChecks, WsShaper, type InterceptedMessage } from "../../faults/index.js";
+import { injectFault, WsShaper, type InterceptedMessage } from "../../faults/index.js";
 import { DROP_TIMEOUT_MS } from "../../faults/timing.js";
 
 const PRESENT = ["alice", "bob", "carol"];
@@ -61,14 +61,15 @@ export function lostSignalRow(row: LostSignalRow): ReturnType<typeof e2eScenario
       const proxy = new WsShaper(world.users.carol.port);
       await proxy.listen();
       world.routeThrough("carol", proxy.port);
-      let checks: RunChecks | undefined;
       try {
         await step("three join and settle", () => call.settle(PRESENT));
 
-        checks = new RunChecks(call);
-        await checks.start();
-        const fault = checks.fault(row.kind, ["carol"], { uninterrupted: true });
-        const { first, what } = row.arm(proxy);
+        let armed!: ReturnType<LostSignalRow["arm"]>;
+        const fault = injectFault(call.monitor, {
+          kind: row.kind, apply: async () => { armed = row.arm(proxy); }, clear: async () => {},
+        }, ["carol"], { uninterrupted: true, recoverMs: row.recoverMs });
+        await fault.apply();
+        const { first, what } = armed;
         let droppedAt = 0;
         // Any layer: the row tests the signalling's recovery, not the bandwidth estimate (as e17 after its switch).
         const everyone = all(call.rosterIsEveryone(), call.hearsEveryone(), call.seesEveryone());
@@ -79,6 +80,7 @@ export function lostSignalRow(row: LostSignalRow): ReturnType<typeof e2eScenario
           joined.catch(() => {});
           const message = await within(DROP_TIMEOUT_MS, first, `no ${what} crossed carol's proxy`);
           droppedAt = message.at;
+          await fault.clear();
           row.check?.(message);
           await joined;
         });
@@ -91,19 +93,15 @@ export function lostSignalRow(row: LostSignalRow): ReturnType<typeof e2eScenario
 
         await step("the call holds past the dropped call's timeout", async () => {
           await call.holds(everyone, Math.max(0, droppedAt + row.holdMs - Date.now()), "the call after the drop");
-          // Where the hold is skipped, a quick recovery would end the window before any sample in it could judge media.
-          await checks!.untilJudged(fault);
-          fault.end();
           await call.now(everyone, "after the hold");
         });
 
         await step("nobody left, and media flowed on every pair throughout", async () => {
-          const violations = await checks!.stop();
-          if (violations.length) throw new Error(violations.join("\n"));
+          const { violations } = call.monitor.result();
+          if (violations.length) throw new Error(violations.map((v) => v.detail).join("\n"));
         });
         await step("no session reported an error", () => call.now(call.noErrors(), "errors"));
       } finally {
-        await checks?.abort();
         proxy.close();
       }
     },

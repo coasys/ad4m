@@ -7,6 +7,7 @@
  * the pairs that did not work.
  */
 
+import { Monitor, DEFAULT_RULES, type MonitorOptions, type Rules } from "../invariants.js";
 import { CAMERA, toneFor } from "./media.js";
 import { Participant } from "./participant.js";
 import type { JoinOptions, Size, Snapshot } from "./protocol.js";
@@ -33,6 +34,8 @@ export function all(...checks: Check[]): Check {
 const PAUSE_MS = 250;
 
 export class Call {
+  monitor!: Monitor;
+  private devices = new Map<string, string>();
   readonly participants: Participant[] = [];
   /** Who is meant to be in the call right now. */
   readonly present = new Set<string>();
@@ -57,6 +60,13 @@ export class Call {
     for (const [index, name] of [...Object.keys(world.users), ...clients].entries()) this.tones.set(name, toneFor(index));
   }
 
+  /** Enabled by the scenario runner before any participant joins. */
+  monitorWith(rules: Partial<Rules>, options: MonitorOptions): Monitor {
+    this.monitor = new Monitor([], { ...DEFAULT_RULES, ...rules }, () => this.present, options);
+    this.monitor.start();
+    return this.monitor;
+  }
+
   /**
    * Bring `names` into the call: each starts a process and joins. Concurrently unless `oneByOne`.
    * `device` is the device they call from (unset: each process its own); `failOffer` makes the join fail.
@@ -66,8 +76,16 @@ export class Call {
       // A participant whose process ended (killed, or crashed) comes back as a new process.
       const existing = this.who(name, false);
       const participant = existing && !existing.exit ? existing : await this.start(name);
-      await participant.join({ ...this.options(participant, device), ...(failOffer ? { failOffer } : {}) });
+      const displaced: string[] = [];
+      if (device && !failOffer) {
+        // Scenario intent: joining on the same device replaces its previous tab.
+        for (const [other, held] of this.devices) if (held === device && userOf(other) === userOf(name) && this.present.has(other)) { displaced.push(other); this.present.delete(other); }
+      }
+      this.devices.set(name, device ?? `e2e-${participant.pid}`);
       this.present.add(name);
+      this.monitor?.truthChanged();
+      try { await participant.join({ ...this.options(participant, device), ...(failOffer ? { failOffer } : {}) }); }
+      catch (error) { this.present.delete(name); for (const other of displaced) this.present.add(other); this.monitor?.truthChanged(); throw error; }
     };
     if (oneByOne) for (const name of names) await joinOne(name);
     else await Promise.all(names.map(joinOne));
@@ -82,20 +100,22 @@ export class Call {
 
   /** `name` destroys its session and its process ends, as a closed tab. */
   async close(name: string): Promise<void> {
-    await this.who(name).close();
     this.present.delete(name);
+    this.monitor?.truthChanged();
+    await this.who(name).close();
   }
 
   private options(participant: Participant, device?: string): JoinOptions {
     return {
       port: participant.user.port,
+      did: participant.did,
       token: participant.user.token,
       neighbourhoodUrl: this.world.url(this.neighbourhood),
       room: this.room,
       tone: this.tones.get(participant.name)!,
       tones: [...this.tones.values()],
       video: this.video,
-      ...(device ? { deviceId: device } : {}),
+      deviceId: device ?? this.devices.get(participant.name) ?? `e2e-${participant.pid}`,
     };
   }
 
@@ -106,6 +126,7 @@ export class Call {
     const participant = await Participant.start(user, name);
     this.participants.push(participant);
     this.onStart(participant);
+    if (this.monitor && !this.monitor.probes.some((p) => p.name === name)) this.monitor.probes.push({ name, tick: async () => (await this.who(name).snapshot()).monitor });
     return participant;
   }
 
@@ -118,19 +139,29 @@ export class Call {
   }
 
   async leave(name: string): Promise<void> {
-    await this.who(name).leave();
     this.present.delete(name);
+    this.monitor?.truthChanged();
+    await this.who(name).leave();
   }
 
   async rejoin(name: string): Promise<void> {
-    await this.who(name).rejoin();
     this.present.add(name);
+    this.monitor?.truthChanged();
+    await this.who(name).rejoin();
+  }
+
+  /** App-directed session replacement on a different topology. */
+  async switchTo(name: string, topology: "sfu" | "mesh"): Promise<void> {
+    this.present.delete(name); this.monitor?.truthChanged();
+    await this.who(name).switchTo(topology);
+    this.present.add(name); this.monitor?.truthChanged();
   }
 
   /** End `name`'s process without a word, as a closed tab does. */
   kill(name: string): void {
-    this.who(name).kill();
     this.present.delete(name);
+    this.monitor?.truthChanged();
+    this.who(name).kill();
   }
 
   async snapshots(): Promise<Map<string, Snapshot>> {
@@ -204,7 +235,7 @@ export class Call {
     while (Date.now() < until) {
       const problems = check(await this.snapshots(), true);
       if (problems.length) throw new Error(`${label}: broke — ${problems.slice(0, 12).join("; ")}`);
-      await new Promise((r) => setTimeout(r, 500));
+      await new Promise((r) => setTimeout(r, POLL_MS));
     }
   }
 
@@ -274,30 +305,6 @@ export class Call {
       if (theirs.length === 0) return `hears nothing from ${other}`;
       const heard = theirs.map((s) => (s.tone == null ? "silence" : `${s.tone} Hz (${this.toneOwner(s.tone)})`)).join(", ");
       return `hears ${heard} from ${other}, who sends ${expected} Hz`;
-    }, among);
-  }
-
-  /**
-   * Audio and video frames from every other participant grew since `since`
-   * (an earlier snapshot of the call, `spanMs` ago): the media flows now, not
-   * only did once. A pair is skipped while `since` has no counters for it
-   * (one of them joined after it). While holding, it is also skipped when
-   * either process just stood still (`pausedMs`: the harness stopped, not the
-   * call), as `hearsEveryone` does; while waiting, a paused sample is not yet
-   * growth, so `eventually` looks again. `among` narrows it to those
-   * participants.
-   */
-  framesGrow(since: Map<string, Snapshot>, spanMs: number, among?: string[]): Check {
-    return this.pairs((snapshot, other, me, snapshots, holding) => {
-      if (holding && [me, other].some((name) => (snapshots.get(name)?.pausedMs ?? 0) >= PAUSE_MS)) return null;
-      const did = this.did(other);
-      const now = snapshot.remotes[did];
-      const then = since.get(me)?.remotes[did];
-      if (!then) return null;
-      const problems = ([["audio", "audioFrames"], ["video", "videoFrames"]] as const)
-        .filter(([, key]) => !now || now[key] <= then[key])
-        .map(([kind]) => `${kind} frames from ${other} did not grow over ${spanMs}ms`);
-      return problems.length ? problems.join("; ") : null;
     }, among);
   }
 
@@ -385,6 +392,7 @@ export class Call {
   }
 
   async end(): Promise<void> {
+    await this.monitor?.abort();
     await Promise.all(this.participants.map((p) => p.close()));
   }
 }

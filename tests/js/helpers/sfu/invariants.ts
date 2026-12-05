@@ -60,6 +60,7 @@ export interface Metrics {
   rebuilds: number;
   rpc: { p50: number; p95: number; max: number };
   recoveryMs: Record<string, number[]>;
+  recovery: Record<string, { p50: number; p95: number; max: number }>;
   rosterConvergeMs: number[];
   deadPairSeconds: number;
   asymmetricEvents: number;
@@ -116,7 +117,7 @@ export class Monitor {
   private recovered = new Set<string>();
   private judged = new Set<string>();
   private rpc: (RpcLatency & { user: string })[] = [];
-  private metrics: Metrics = { ticks: 0, rebuilds: 0, rpc: { p50: 0, p95: 0, max: 0 }, recoveryMs: {}, rosterConvergeMs: [], deadPairSeconds: 0, asymmetricEvents: 0 };
+  private metrics: Metrics = { ticks: 0, rebuilds: 0, rpc: { p50: 0, p95: 0, max: 0 }, recoveryMs: {}, recovery: {}, rosterConvergeMs: [], deadPairSeconds: 0, asymmetricEvents: 0 };
   private timer?: ReturnType<typeof setTimeout>;
   private inflight?: Promise<void>;
   private running = false;
@@ -339,7 +340,10 @@ export class Monitor {
     }));
     this.observe(results.filter((t): t is Tick => t !== null), from);
   }
-  result(): { violations: Violation[]; metrics: Metrics } { return { violations: [...this.violations], metrics: this.metrics }; }
+  result(): { violations: Violation[]; metrics: Metrics } {
+    this.metrics.recovery = Object.fromEntries(Object.entries(this.metrics.recoveryMs).map(([kind, ms]) => [kind, { p50: percentile(ms, .5), p95: percentile(ms, .95), max: Math.max(...ms) }]));
+    return { violations: [...this.violations], metrics: this.metrics };
+  }
   stop(): Promise<{ violations: Violation[]; metrics: Metrics }> { return this.stopping ??= this.finish(); }
   private async finish(): Promise<{ violations: Violation[]; metrics: Metrics }> {
     if (this.running) {
@@ -348,6 +352,7 @@ export class Monitor {
     }
     for (const w of this.faults) {
       if (w.end === null) this.fail("recovery", Date.now(), w.id, `${w.kind}: injector never cleared its fault`);
+      else if (!this.recovered.has(w.id)) this.fail("recovery", Date.now(), w.id, `${w.kind}: run ended without evidence of recovery`);
       if (w.uninterrupted && !this.hasJudged(w)) this.fail("media", Date.now(), `unjudged:${w.id}`, `no sample inside ${w.kind} could judge media: no evidence it flowed`);
     }
     return this.result();

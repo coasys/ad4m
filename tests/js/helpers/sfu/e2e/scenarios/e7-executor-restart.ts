@@ -7,6 +7,7 @@
  * hear everyone again.
  */
 
+import { injectFault } from "../../faults/inject.js";
 import { e2eScenario } from "../scenario.js";
 
 const EVERYONE = ["u1", "u2", "u3", "u4"];
@@ -28,7 +29,8 @@ export const e7ExecutorRestart = e2eScenario({
       await call.eventually(call.hearsEveryone(), 60_000, "audio");
     });
 
-    await step("the executor restarts", () => world.restartExecutor());
+    const fault = injectFault(call.monitor, { kind: "executor-restart", apply: () => world.restartExecutor(), clear: async () => {} }, EVERYONE, { recoverMs: 90_000 });
+    await step("the executor restarts", async () => { await fault.apply(); await fault.clear(); });
     metric("recovered_ms", await step("every session brings the call back by itself", async () => {
       const started = Date.now();
       await call.eventually(call.rosterIsEveryone(), 90_000, "roster after the restart");

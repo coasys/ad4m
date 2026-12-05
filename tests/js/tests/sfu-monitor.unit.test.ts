@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import sinon from "sinon";
 import { Monitor, type Tick, type Rules } from "../helpers/sfu/invariants.js";
+import { createTelemetry } from "../helpers/sfu/telemetry.js";
 import { injectFault } from "../helpers/sfu/faults/inject.js";
 
 const rules: Rules = { recoverMs: 200, deadPairMs: 100, rosterConvergeMs: 100, rpcP95Ms: 50, rpcMaxMs: 100 };
@@ -267,8 +268,6 @@ describe("SFU Monitor replacement and recovery boundaries", () => {
   });
 });
 
-// The same factory is serialized into browser pages and used in each wrtc process.
-import { createTelemetry } from "../helpers/sfu/telemetry.js";
 describe("SFU probe telemetry", () => {
   it("keeps pending RPCs visible and records their eventual duration without changing results", async () => {
     const clock = sinon.useFakeTimers();

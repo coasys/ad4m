@@ -77,6 +77,7 @@ export class Participant {
 
   join(options: JoinOptions): Promise<void> { return this.send({ kind: "join", options }); }
   open(options: JoinOptions): Promise<void> { return this.send({ kind: "open", options }); }
+  switchTo(topology: "sfu" | "mesh"): Promise<void> { return this.send({ kind: "switchTo", topology }); }
   rejoin(): Promise<void> { return this.send({ kind: "rejoin" }); }
   leave(): Promise<void> { return this.send({ kind: "leave" }); }
   mute(media: "audio" | "video"): Promise<void> { return this.send({ kind: "mute", media }); }

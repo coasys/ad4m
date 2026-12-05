@@ -11,7 +11,7 @@ import type { WorldUser } from "./world.js";
 const port = Number(process.argv[2]);
 const participant = await Participant.start({ name: "orphan-check", did: "did:test:orphan-check" } as WorldUser);
 participant
-  .join({ port, token: "", neighbourhoodUrl: "neighbourhood://orphan-check", room: "orphan-check", tone: 440, tones: [440], video: null })
+  .join({ port, did: "did:orphan", token: "", neighbourhoodUrl: "neighbourhood://orphan-check", room: "orphan-check", tone: 440, tones: [440], video: null })
   .catch(() => {});
 console.log(participant.pid);
 setInterval(() => {}, 1 << 30);
