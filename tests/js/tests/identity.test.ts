@@ -1094,7 +1094,8 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
         // The executor relays it sealed: the custody service's adapter opens it
         // (`identity.inboxSealed`, its own fold of the log) and acknowledges it.
         const taken = await custody.send({ cmd: "takeMaster" });
-        expect(taken).to.deep.equal({ did, index: 0, record: sent.record + 1 });
+        // The record says the desktop holds the key, then the message is acknowledged.
+        expect(taken).to.deep.equal({ did, index: 0, record: sent.record + 1, acked: true });
         expect(await desk.client.identity.inbox()).to.deep.equal([]);
         // Both devices read the same record: the desktop holds the master key.
         for (const reader of [holder, custody]) {
