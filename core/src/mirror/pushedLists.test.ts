@@ -427,24 +427,44 @@ describe('agent.get, a pushed entry', () => {
         expect(asks('agent.get')).toBe(2)
     })
 
-    it('the reply of an own profile write does not overwrite a newer agent-updated event that arrived before it', async () => {
+    /** An executor whose own agent is `latest`, and a profile write held until `release`. */
+    function heldProfileWrite(first: string) {
         const before = Sock.handle
-        let release!: () => void
+        const state = { latest: first, release: (_reply: string) => {} }
         Sock.handle = (msg, sock) => {
-            if (msg.type === 'agent.get') return { ...wire(), directMessageLanguage: 'p0' }
-            // byDID is a keyed read: the dropped reply left nothing in its cache, so it asks the executor, whose latest is p2.
-            if (msg.type === 'agent.byDIDs') return [{ ...wire(), directMessageLanguage: 'p2' }]
-            if (msg.type === 'agent.updateProfile') return new Promise((resolve) => { release = () => resolve({ ...wire(), directMessageLanguage: 'p1' }) })
+            if (msg.type === 'agent.get') return { ...wire(), directMessageLanguage: state.latest }
+            // byDID is a keyed read: the dropped reply left nothing in its cache, so it asks the executor.
+            if (msg.type === 'agent.byDIDs') return [{ ...wire(), directMessageLanguage: state.latest }]
+            if (msg.type === 'agent.updateProfile') return new Promise((resolve) => { state.release = (reply) => resolve({ ...wire(), directMessageLanguage: reply }) })
             return before(msg, sock)
         }
+        return state
+    }
+
+    it('the reply of an own profile write does not overwrite a newer agent-updated event that arrived before it', async () => {
+        const executor = heldProfileWrite('p0')
         await ad4m.agent.me()
         const write = ad4m.agent.updateDirectMessageLanguage('p1')
         await settle()
+        executor.latest = 'p2'
         emit({ type: 'agent-updated', agent: { ...wire(), directMessageLanguage: 'p2' } })
-        release()
+        executor.release('p1')
         await write
         expect((await ad4m.agent.me()).directMessageLanguage).toBe('p2')
         expect((await ad4m.agent.byDID('did:test:me'))?.directMessageLanguage).toBe('p2')
+    })
+
+    it('the reply of an own profile write is not lost to an older agent-updated event that arrived during it', async () => {
+        const executor = heldProfileWrite('p0')
+        await ad4m.agent.me()
+        const write = ad4m.agent.updateDirectMessageLanguage('p2')
+        await settle()
+        // The event of an earlier write, late: the executor is already at p2.
+        executor.latest = 'p2'
+        emit({ type: 'agent-updated', agent: { ...wire(), directMessageLanguage: 'p1' } })
+        executor.release('p2')
+        await write
+        expect((await ad4m.agent.me()).directMessageLanguage).toBe('p2')
     })
 
     it('an uncontested profile write reply still updates me()', async () => {

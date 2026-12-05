@@ -87,8 +87,10 @@ Each of these values has this one getter.
   `client.agent.me()`) is pushed: `agent-updated`
   for the own DID (while the own DID is not known yet, the event only makes the entry
   stale: a read in flight is not kept, and its reader gets the next read) and the result of `updatePublicPerspective` /
-  `updateDirectMessageLanguage` (read-your-writes) replace it; a write's reply is dropped when
-  an event or an invalidation changed the entry since the write went out. `agent-status-changed`
+  `updateDirectMessageLanguage` (read-your-writes) replace it. When an event or an
+  invalidation changed the entry since the write went out, nothing orders the reply and the
+  event (it may be a late one of an earlier write): the reply is dropped and the entry is
+  invalidated, so the next read asks the executor. `agent-status-changed`
   with another `identity` makes the held agent stale, and an agent pushed when the entry is not
   fresh (it carries no identity) makes it stale instead of keeping a revoked one. Other agents
   (`agent.byDIDs`, `client.agent.byDID(did)`) are
