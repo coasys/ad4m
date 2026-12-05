@@ -92,7 +92,7 @@ export async function callZome(request: ZomeCallRequest): Promise<ZomeCallResult
   const [dnaHash, agentPubKey] = cellId;
   let genesisRecords: { action: any; entry?: any }[] = [];
   await timeAsync('genesisCheck', async () => {
-    const { initializeGenesis } = await import('../storage/genesis');
+    const { initializeGenesis } = await import('../storage/genesis.ts');
     const genesisResult = await initializeGenesis(storage as any, dnaHash, agentPubKey);
     if (genesisResult.initialized) {
       genesisRecords = genesisResult.pendingRecords;
@@ -310,7 +310,7 @@ export async function callZome(request: ZomeCallRequest): Promise<ZomeCallResult
     const zomeCallPendingRecords = context.pendingRecords || [];
     if (zomeCallPendingRecords.length > 0 && dnaManifest) {
       try {
-        const { invokeInlineValidation } = await import('./validate');
+        const { invokeInlineValidation } = await import('./validate.ts');
         await invokeInlineValidation(zomeCallPendingRecords, context, dnaManifest);
         log.debug(' Inline validation passed');
       } catch (validationError) {

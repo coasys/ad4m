@@ -305,7 +305,7 @@ export class HwcConductor {
             const agent = await this.agentFor(languageAddress, nick)
 
             const happ = unpackHappBundle(fromB64(bundle))
-            const role = happ.manifest.app_manifest.roles[0]
+            const role = happ.manifest.roles[0]
             const dnaBytes = happ.resources.get(role.dna.path)
             if (!dnaBytes) throw new Error(`bundle missing DNA resource ${role.dna.path}`)
             const dnaBundle = unpackDnaBundle(dnaBytes)
@@ -378,7 +378,9 @@ export class HwcConductor {
 
         this.wasmSent.add(dnaKey)
         if (response.pendingRecords?.length) {
-            void this.publishRecords(cell, response.pendingRecords)
+            void this.publishRecords(cell, response.pendingRecords).catch((error) =>
+                console.warn(`[hwc] publish failed:`, error),
+            )
         }
         if (response.signals?.length) {
             void this.deliverSignals(cell, response.signals)
@@ -463,6 +465,11 @@ export class HwcConductor {
 
     /** Publish a call's pending records as signed DhtOps. */
     private async publishRecords(cell: InstalledCell, transported: any[]) {
+        if (!this.linkerUrl) {
+            // Offline (no configure()): the chain stays local-only.
+            console.warn(`[hwc] dropping ${transported.length} pending records (no linker)`)
+            return
+        }
         const dnaB64 = encodeHashToBase64(cell.dnaHash)
         const ops: { op_data: string; signature: string }[] = []
         for (const record of transported) {
