@@ -67,6 +67,11 @@ impl PrologService {
         Err(not_available())
     }
 
+    /// Nothing to remove.
+    pub async fn _remove_perspective_pool(&self, _perspective_id: String) -> Result<(), Error> {
+        Err(not_available())
+    }
+
     pub async fn run_query_sdna(
         &self,
         _perspective_id: String,
@@ -148,6 +153,7 @@ mod tests {
             .ensure_perspective_pool(id.clone(), None)
             .await
             .is_err());
+        assert!(service._remove_perspective_pool(id.clone()).await.is_err());
         assert!(service
             .update_perspective_links(id.clone(), "m".to_string(), vec![], None, None)
             .await
