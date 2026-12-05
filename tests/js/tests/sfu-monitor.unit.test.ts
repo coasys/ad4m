@@ -185,6 +185,57 @@ describe("SFU Monitor", () => {
       expect(violations("departure")).to.have.length(expected);
     }
   });
+  it("binds dropout expiration to the affected incarnation after replacement and recovery", async () => {
+    const clock = sinon.useFakeTimers();
+    try {
+      const { monitor, feed, violations } = setup(); feed(0);
+      const fault = injectFault(monitor, { kind: "long-dropout", async apply() {}, async clear() {} }, ["b"], {
+        recoverMs: 60_000, expectedDepartures: [{ user: "b", afterMs: 10_000, untilMs: 90_000 }],
+      });
+      clock.tick(1); await fault.apply();
+      clock.tick(14_999);
+      feed(Date.now(), (t) => { t[0].left = [{ at: 15_000, participantId: "b-1" }]; });
+      expect(violations("departure")).to.deep.equal([]);
+      clock.tick(15_001); await fault.clear();
+      const replacement = (t: Tick[]) => {
+        t[1].participantId = "b-2";
+        t[1].identities = [{ at: 0, participantId: "b-1" }, { at: 31_000, participantId: "b-2" }];
+        for (const tick of t) {
+          tick.roster = tick.roster.map((id) => id === "b-1" ? "b-2" : id);
+          for (const pair of tick.pairs) if (pair.sender === "b-1") pair.sender = "b-2";
+        }
+      };
+      clock.tick(999); feed(Date.now(), replacement);
+      clock.tick(4_000); feed(Date.now(), replacement);
+      expect(monitor.result().metrics.recoveryMs["long-dropout"]).to.deep.equal([4_999]);
+      expect(monitor.result().violations).to.deep.equal([]);
+      clock.tick(5_000);
+      feed(Date.now(), (t) => {
+        replacement(t);
+        // Healthy counters/rosters cannot hide a transient departure of the new ID.
+        t[0].left = [{ at: 40_000, participantId: "b-2" }];
+        // Another receiver reports the original expiration late, after replacement.
+        t[2].left = [{ at: 15_000, participantId: "b-1" }];
+      });
+      expect(violations("departure")).to.have.length(1);
+      expect(violations("departure")[0]).to.include({ at: 40_000, user: "a" });
+      expect(violations("departure")[0].detail).to.contain("b-2");
+      expect(fault.window!.expectedDepartures![0]).to.include({ participantId: "b-1" });
+    } finally { clock.restore(); }
+  });
+  it("refuses a departure allowance without a sampled affected incarnation", async () => {
+    const { monitor } = setup();
+    let applied = false;
+    const fault = injectFault(monitor, { kind: "long-dropout", async apply() { applied = true; }, async clear() {} }, ["b"], {
+      expectedDepartures: [{ user: "b", afterMs: 10_000, untilMs: 90_000 }],
+    });
+    let error: unknown;
+    try { await fault.apply(); } catch (caught) { error = caught; }
+    expect(error).to.be.instanceOf(Error);
+    expect(String(error)).to.contain("b");
+    expect(applied).to.equal(false);
+    expect(monitor.faults).to.deep.equal([]);
+  });
   it("keeps short media dropouts strict without an explicit departure policy", () => {
     const { monitor, feed, violations } = setup(); feed(0);
     monitor.addFault({ id: "short-dropout", kind: "media-loss", users: ["b"], start: 1, end: 4_001 });
