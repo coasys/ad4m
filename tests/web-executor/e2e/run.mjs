@@ -126,8 +126,18 @@ async function openPage(context, label) {
 }
 
 const e = (page, fn, arg) => page.evaluate(fn, arg);
-const rpc = (page, type, params = {}) => e(page, ([t, p]) => globalThis.e2e.rpc(t, p), [type, params]);
-const call = (page, name, args) => e(page, ([n, a]) => globalThis.e2e.call(n, a), [name, args]);
+const RPC_TIMEOUT_MS = 15_000;    // per single RPC/call: guards against a lost reply hanging the run
+const CASE_DEADLINE_MS = 120_000; // per case: cap total case time so cleanup always runs
+const rejectAfter = (ms, label) => new Promise((_, reject) =>
+  setTimeout(() => reject(new Error(`${label} timed out after ${ms} ms`)), ms));
+const rpc = (page, type, params = {}) => Promise.race([
+  e(page, ([t, p]) => globalThis.e2e.rpc(t, p), [type, params]),
+  rejectAfter(RPC_TIMEOUT_MS, `rpc(${type})`),
+]);
+const call = (page, name, args) => Promise.race([
+  e(page, ([n, a]) => globalThis.e2e.call(n, a), [name, args]),
+  rejectAfter(RPC_TIMEOUT_MS, `call(${name})`),
+]);
 
 async function waitFor(what, check, ms = 30000, every = 200) {
   const end = Date.now() + ms;
@@ -199,6 +209,8 @@ const cases = [
       const seenByLeader = await rpc(tab1, 'perspective.queryLinks', { uuid, query: { source: 'test://a5/tabs' } });
       if (seenByLeader.length !== 3) fail(`leader sees ${seenByLeader.length} links`);
       await call(tab2, 'files.flush');
+      // Write after the explicit flush: this link must survive via the planned-stop flush on tab1.close.
+      await rpc(tab2, 'perspective.addLink', { uuid, link: link('tabs', 3) });
       // A planned close: pagehide → tab.close() → the Worker flushes and ends, the locks go.
       const closedAt = Date.now();
       await tab1.close({ runBeforeUnload: true });
@@ -214,9 +226,12 @@ const cases = [
       if (status.isUnlocked) fail('agent unlocked without a passphrase after the handover');
       await rpc(tab2, 'agent.unlock', { passphrase: PASS, holochain: false });
       const links = await rpc(tab2, 'perspective.queryLinks', { uuid, query: { source: 'test://a5/tabs' } });
-      if (links.length !== 3) fail(`${links.length} links after the handover`);
-      await rpc(tab2, 'perspective.addLink', { uuid, link: link('tabs', 3) });
-      return `follower wrote 3 links via leader; handover ${tookOver} ms; new leader backend ${storageText(s2)}; same DID, 3 links intact, writes again`;
+      if (links.length !== 4) fail(`${links.length} links after the handover (want 4, incl. post-flush write)`);
+      const got = targets(links);
+      const wantTargets = [0, 1, 2, 3].map((n) => `test://a5/tabs/${n}`).sort();
+      if (JSON.stringify(got) !== JSON.stringify(wantTargets))
+        fail(`link targets ${JSON.stringify(got)}, want ${JSON.stringify(wantTargets)}`);
+      return `follower wrote 3 links via leader; handover ${tookOver} ms; new leader backend ${storageText(s2)}; same DID, 4 links (incl. post-flush write) intact, targets verified`;
     } finally {
       await context.close();
     }
@@ -257,7 +272,12 @@ const cases = [
       ({ buildServerLinkBundle } = await import('../server-link-bundle.mjs'));
       ({ spawnLinkServer } = await import('../link-server-spawn.mjs'));
     } catch (err) {
-      throw new Skip(`server-link-language deps missing (${err.message.split('\n')[0]})`);
+      // Skip only on explicit prerequisite failure (missing package); a syntax/runtime error must not hide.
+      if (err.code === 'ERR_MODULE_NOT_FOUND' || err.code === 'MODULE_NOT_FOUND' ||
+          /Cannot find package/.test(err.message)) {
+        throw new Skip(`server-link-language deps missing (${err.message.split('\n')[0]})`);
+      }
+      throw err;
     }
     const linkServer = await spawnLinkServer();
     const ROOM = { language: 'ad4m-web-e2e-sll-room', roomId: 'e2e-room-1' };
@@ -266,9 +286,10 @@ const cases = [
     try {
       const built = await buildServerLinkBundle({ serverUrl: linkServer.url, roomId: ROOM.roomId, hostKey: ROOM.language, outDir: out })
         .catch((err) => {
-          // Its deps (@noble/*, the ad4m-ldk build) are not installed: not this test's failure.
-          if (/Could not resolve/.test(err.message)) {
-            throw new Skip(`server-link-language does not build here: ${err.message.split('\n').slice(1, 2).join('')}`);
+          // Skip only when the known prerequisites (@noble/*, ad4m-ldk) are absent; any other build
+          // error is a real failure and must not be silenced.
+          if (/Could not resolve "@noble\/|Could not resolve "ad4m-ldk/.test(err.message)) {
+            throw new Skip(`server-link-language does not build here (prerequisite missing): ${err.message.split('\n').slice(1, 2).join('')}`);
           }
           throw err;
         });
@@ -340,7 +361,7 @@ try {
     const t = Date.now();
     logs.length = 0;
     try {
-      const detail = await fn();
+      const detail = await Promise.race([fn(), rejectAfter(CASE_DEADLINE_MS, `case "${name}"`)]);
       console.log(`${name} (${Date.now() - t} ms): ${detail} ok`);
       passed++;
     } catch (err) {
