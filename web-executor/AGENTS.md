@@ -80,6 +80,9 @@ JS calls and sends the core's `log` records to the console.
   `language-install.test.mjs` (install by address, the trust refusals, pending-init and
   failed-init semantics, neighbourhood publish/join and link sync over the repo's
   link-server).
+- Real browser (headless Chromium, playwright-core): `bash scripts/web-executor/e2e.sh`
+  (`tests/web-executor/e2e/`: reload on OPFS, the two-tab leader change, two browser
+  contexts, a neighbourhood through the link-server). Not in CI: no job installs a browser.
 - In memory only: a reload starts with no agent and no perspectives. The page is the
   operator (no token, decision 6): every socket is the operator; any script on the page
   can call anything.

@@ -62,5 +62,6 @@ Web executor (wasm32, in a page's dedicated Worker):
 - [rust-executor/src/perspectives/link_rows.rs](../../../rust-executor/src/perspectives/link_rows.rs): the web executor's durable links (`mirror`, `resync`, `restore`).
 - [web-executor/js/multitab.ts](../../../web-executor/js/multitab.ts): the leader election and the follower relay (`startTab`); `startTabExecutor` in [browser.ts](../../../web-executor/js/browser.ts).
 - [rust-executor/src/web/db.rs](../../../rust-executor/src/web/db.rs): where the web executor's SQLite lives (`open_storage`, `open_database`, `flush`).
+- [tests/web-executor/e2e/run.mjs](../../../tests/web-executor/e2e/run.mjs) ([scripts/web-executor/e2e.sh](../../../scripts/web-executor/e2e.sh)): the browser build in headless Chromium. A reload keeps the agent and the links on OPFS; a follower tab writes through the leader and takes over with OPFS when the leader closes; a second browser context has its own executor.
 
 </details>
