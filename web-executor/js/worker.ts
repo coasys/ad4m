@@ -9,6 +9,7 @@
 // with that reason, and it answers any later `connect` the same way.
 
 import { closeReason, CLOSE_DEAD, type FromWorker, type ToWorker } from './protocol.ts'
+import { createLanguageHost, testLanguageFixture, TEST_FIXTURE_LANGUAGE } from './language-host.ts'
 
 /** The wasm-bindgen exports of the `web-executor` crate this file uses. */
 export interface WebExecutorCore {
@@ -16,6 +17,11 @@ export interface WebExecutorCore {
   connect(onFrame: (text: string) => void, onClosed: () => void): CoreConnection
   on_panic(callback: (message: string) => void): void
   panic_for_test(message: string): void
+  register_language_host(
+    call: (language: string, exportName: string, argsJson: string) => Promise<string>,
+  ): void
+  registerLanguage(address: string, exports: string[]): void
+  isLanguageRegistered(address: string): boolean
 }
 
 export interface CoreConnection {
@@ -101,6 +107,17 @@ export function serveCore(core: WebExecutorCore, port: Port): ServedCore {
       if (booted) return
       try {
         core.boot(message.config, message.logLevel)
+        // The language host channel: typed language/export/args calls served
+        // one at a time. The fixture language exists only when the boot asks
+        // for it (`testFixture`, the Node entry's test option): a production
+        // boot never registers it.
+        const languageHost = createLanguageHost(core)
+        core.register_language_host((language, exportName, argsJson) =>
+          languageHost.call(language, exportName, argsJson),
+        )
+        if (message.testFixture) {
+          languageHost.register(TEST_FIXTURE_LANGUAGE, testLanguageFixture(core))
+        }
       } catch (error) {
         if (!fatal(error)) die(`web executor did not boot: ${String((error as Error)?.message ?? error)}`)
         return

@@ -124,6 +124,33 @@ pub fn connect(
     Ok(Connection { socket })
 }
 
+/// Registers the page's language host: `call(language, export, argsJson)` must
+/// resolve to a JSON string with the export's result (`"null"` for none) or
+/// reject with the call's error. The core's language calls go through it from
+/// then on; the owner task serves them one at a time, in send order. Throws on
+/// a second registration.
+#[wasm_bindgen]
+pub fn register_language_host(call: js_sys::Function) -> Result<(), JsValue> {
+    rust_executor::language_host::register_language_host(call).map_err(|e| JsValue::from_str(&e))
+}
+
+/// Registers one language: `exports` are its flat export names
+/// (`expressionGet`, `perspectiveCommit`, ...); an unknown name throws. The
+/// synchronous host function a language callback may call mid-call; the JS
+/// host (`js/language-host.ts`) calls it from `register`.
+#[wasm_bindgen(js_name = registerLanguage)]
+pub fn register_language(address: &str, exports: Vec<String>) -> Result<(), JsValue> {
+    rust_executor::language_host::register_language_exports(address, exports)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Whether `address` is a registered language. Synchronous, so a language
+/// callback may re-enter it while its own call is in flight.
+#[wasm_bindgen(js_name = isLanguageRegistered)]
+pub fn is_language_registered(address: &str) -> bool {
+    rust_executor::language_host::is_registered(address)
+}
+
 thread_local! {
     static PANIC_LISTENER: std::cell::RefCell<Option<js_sys::Function>> =
         const { std::cell::RefCell::new(None) };

@@ -1,10 +1,15 @@
-//! `crate::languages` on wasm32: no language runtime (Deno) in the web executor.
+//! `crate::languages` on wasm32: the languages the page's host serves, through
+//! the host channel (`crate::language_host`).
 //!
 //! Real: `capability`, `error`, `literal` (pure Rust, the native files by path).
-//! Stubbed: `LanguageController` (every call is a [`LanguageError`] naming the web
-//! executor), `Language` (an empty capability set, so every call answers as native does for a
-//! language without that capability).
+//! Channel-backed: `LanguageController` (a registered language takes calls; an
+//! unregistered one, or no host at all, answers `NotAvailable`/`NotFound` as
+//! native does for a language that is not there), `Language` (the host-reported
+//! capability set: `has()` for what the language advertised, the native absent
+//! answer for the rest). Still absent: install-by-address, the system languages.
 
+#[path = "../../../languages/byte_array.rs"]
+pub mod byte_array;
 #[path = "../../../languages/capability.rs"]
 pub mod capability;
 #[path = "../../../languages/error.rs"]
@@ -50,7 +55,9 @@ pub struct SystemLanguageAddresses {
     pub perspective_language: Option<String>,
 }
 
-/// `LanguageController` without runtimes: it loads nothing and every call is an error.
+/// `LanguageController` over the host channel: registered languages take calls,
+/// everything else keeps the "not available" answers. The host itself is in
+/// `crate::language_host`; this holds no JS value.
 #[derive(Clone, Default)]
 pub struct LanguageController;
 
@@ -76,45 +83,102 @@ impl LanguageController {
         Ok(())
     }
 
-    /// No language is ever loaded.
-    pub async fn is_language_loaded(&self, _language_address: &str) -> bool {
-        false
+    /// Whether `language_address` is a language the host registered.
+    pub async fn is_language_loaded(&self, language_address: &str) -> bool {
+        crate::language_host::is_registered(language_address)
     }
 
+    /// A registered language, `NotFound` when the host serves none under the
+    /// address, `NotAvailable` when there is no host at all.
     pub async fn language_by_ref(&self, address: &str) -> Result<Language, LanguageError> {
-        Err(unavailable(address))
+        if crate::language_host::is_registered(address) {
+            Ok(Language::new(address.to_string()))
+        } else if crate::language_host::host_registered() {
+            Err(LanguageError::NotFound {
+                address: address.to_string(),
+            })
+        } else {
+            Err(unavailable(address))
+        }
     }
 
+    /// Install-by-address stays unavailable in this slice: the host registers
+    /// languages, nothing downloads them.
     pub async fn install_language(language: Address) -> Result<(), AnyError> {
         Err(unavailable(&language).into())
     }
 
+    /// `Some` for a registered language, `None` when the host serves none
+    /// under the address (native's answer for a language not loaded).
     pub async fn language_by_address(address: Address) -> Result<Option<Language>, AnyError> {
+        if crate::language_host::is_registered(&address) {
+            return Ok(Some(Language::new(address)));
+        }
+        if crate::language_host::host_registered() {
+            return Ok(None);
+        }
         Err(unavailable(&address).into())
     }
 
+    /// The parser of native `LanguageController::parse_expr_url`
+    /// (src/languages/mod.rs), unchanged: it is pure.
     pub fn parse_expr_url(url: &str) -> Result<(String, String), LanguageError> {
-        Err(unavailable(url))
+        if let Some(rest) = url.strip_prefix("literal://") {
+            return Ok(("literal".to_string(), rest.to_string()));
+        }
+        if let Some(rest) = url.strip_prefix("literal:") {
+            return Ok(("literal".to_string(), rest.to_string()));
+        }
+
+        // DID URLs: "did:key:z6Mk..." -> language alias "did", expression address is the full DID
+        if url.starts_with("did:") {
+            return Ok(("did".to_string(), url.to_string()));
+        }
+
+        match url.find("://") {
+            Some(idx) => {
+                let scheme = &url[..idx];
+                let path = &url[idx + 3..];
+                Ok((scheme.to_string(), path.to_string()))
+            }
+            None => Err(LanguageError::InvalidBundle {
+                message: format!("Invalid expression URL (missing ://): {}", url),
+            }),
+        }
     }
 
     pub async fn get_agent_language(&self) -> Result<Language, LanguageError> {
         Err(unavailable("agent language"))
     }
 
+    /// `expressionGet` on a registered language; `literal:` expressions decode
+    /// in place, as native does. An unregistered language stays unavailable.
     pub async fn get_expression(
         &self,
         lang_address: &str,
-        _expression_address: &str,
+        expression_address: &str,
     ) -> Result<Option<JsonValue>, LanguageError> {
-        Err(unavailable(lang_address))
+        if lang_address == "literal" {
+            return literal::literal_decode(expression_address).map(Some);
+        }
+        if !crate::language_host::is_registered(lang_address) {
+            return Err(unavailable(lang_address));
+        }
+        crate::language_host::language::expression_get(lang_address, expression_address).await
     }
 
+    /// `expressionCreate` on a registered language; an unregistered language
+    /// stays unavailable. `_agent_context` is the caller's context on native;
+    /// the typed request does not carry it yet in this slice.
     pub async fn expression_create(
         &self,
         lang_address: &str,
-        _content: JsonValue,
+        content: JsonValue,
         _agent_context: &AgentContext,
     ) -> Result<String, LanguageError> {
-        Err(unavailable(lang_address))
+        if !crate::language_host::is_registered(lang_address) {
+            return Err(unavailable(lang_address));
+        }
+        crate::language_host::language::expression_create(lang_address, content).await
     }
 }
