@@ -8,10 +8,8 @@
 //   docker_seed.json          — seed file for the executor
 //   languages/<hash>/bundle.js — pre-populated language bundles
 //
-// The hash algorithm matches the executor's legacy_content_hash()
-// (ad4m-legacy-hash-v0): SHA-256 → CIDv1 (codec 0x00) → multibase
-// base58btc → "Qm" prefix. Bootstrap languages keep their legacy
-// addresses; only newly published languages get CIDv1 (bafk…) addresses.
+// The hash algorithm matches the executor's legacy_content_hash() (ad4m-legacy-hash-v0):
+//   SHA-256 → CIDv1 (raw codec 0x00) → multibase base58btc → "Qm" prefix
 
 import { createHash } from "node:crypto";
 import { readFileSync, mkdirSync, writeFileSync, existsSync } from "node:fs";
