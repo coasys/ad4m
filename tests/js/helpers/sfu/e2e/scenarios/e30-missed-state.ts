@@ -127,11 +127,11 @@ export const e30MissedState = e2eScenario({
 
       await stateFault.clear();
       metric("state_events_eaten", suppressed());
-      await step("nobody left, and media flowed on every pair throughout", async () => {
-        const { violations } = call.monitor.result();
-        if (violations.length) throw new Error(violations.map((v) => v.detail).join("\n"));
-      });
       await step("no session reported an error", () => call.now(call.noErrors(), "errors"));
+      await step("Monitor completes: nobody left, rosters converged, and media flowed on every pair", async () => {
+        const { violations } = await call.monitor.stop();
+        if (violations.length) throw new Error(violations.map((v) => `${v.rule}: ${v.detail}`).join("\n"));
+      });
     } finally {
       await stateFault?.clear();
       proxy.close();

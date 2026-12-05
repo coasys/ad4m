@@ -41,7 +41,10 @@ describe("SFU Monitor", () => {
         if (missing === "roster") t[0].roster.push("ghost");
         else t[0].pairs = [];
       });
-      expect((await monitor.stop()).violations.some((v) => v.rule === missing)).to.equal(true);
+      const result = await monitor.stop();
+      expect(result.violations.some((v) => v.rule === missing)).to.equal(true);
+      // A named final step may stop first; the runner must retain its completeness verdict.
+      expect(await monitor.stop()).to.equal(result);
     }
   });
   it("stop rejects truth members without any probe evidence", async () => {
