@@ -554,8 +554,14 @@ async fn run_trusted(
 
     let template_params: serde_json::Map<String, JsonValue> = serde_json::from_str(&applied)
         .map_err(|e| format!("Failed to parse template params: {e}"))?;
-    let templated =
-        apply_template_on_source(language_language, &template_source, template_params).await?;
+    let template_bundle = fetch_source(language_language, &template_source).await?;
+    let templated = apply_template_on_source(
+        language_language,
+        &template_source,
+        &template_bundle,
+        template_params,
+    )
+    .await?;
 
     let source = fetch_source(language_language, address).await?;
     let hash = language_hash(&source);
@@ -698,7 +704,12 @@ pub async fn apply_template_and_publish(
              (`var happ = `); the web executor has no conductor to template it"
         ));
     }
-    let input = apply_template_on_source(&language_language, template_address, template_data).await?;
+    // The bytes the DNA check passed are the bytes templated: a second fetch
+    // could answer a different bundle (native's apply_template_local fetches
+    // once too).
+    let input =
+        apply_template_on_source(&language_language, template_address, &source, template_data)
+            .await?;
     let address = input.meta.address.clone();
     let name = input.meta.name.clone();
 
@@ -723,17 +734,17 @@ pub async fn apply_template_and_publish(
 }
 
 /// `language_apply_template_on_source` (languages/mod.rs) without the
-/// Holochain DNA step: fetch the template's meta and source through the
-/// store, substitute the applied params into it, and answer the input the
+/// Holochain DNA step: fetch the template's meta through the store, take
+/// the source the caller already fetched and checked, substitute the applied params into it, and answer the input the
 /// templated bundle claims — `meta.address` is the hash the caller's
 /// fetched source must produce.
 async fn apply_template_on_source(
     language_language: &str,
     template_address: &str,
+    source: &str,
     mut template_data: serde_json::Map<String, JsonValue>,
 ) -> Result<LanguageLanguageInput, String> {
     let expression = fetch_meta_expression(language_language, template_address).await?;
-    let source = fetch_source(language_language, template_address).await?;
     let mut source_lines: Vec<String> = source.split('\n').map(String::from).collect();
 
     // `orderObject`: the substitution must be deterministic, so the hash is.
