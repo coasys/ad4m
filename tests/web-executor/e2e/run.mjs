@@ -1,0 +1,384 @@
+// The web executor in a real browser (phase A5): headless Chromium through playwright-core,
+// the browser build served from a local static server. One line per case; exit 0 when all
+// pass (a skipped case does not fail the run).
+//
+//   bash scripts/web-executor/e2e.sh          # builds, installs the runner's deps, runs this
+//
+// Direct run (after `build.sh web`, `cd link-server && npm ci && npm run build`, and the
+// server-link-language deps): node tests/web-executor/e2e/run.mjs
+//   E2E_DEPS     dir with node_modules/playwright-core (default ~/.cache/ad4m-web-e2e)
+//   CHROMIUM     the browser binary (default: playwright's own, else chromium on the PATH)
+//   E2E_ONLY     a substring: run only the cases whose name has it
+//   E2E_HEADED=1 show the browser
+//   E2E_CORE_LOG the core's log level in the Worker (default error)
+//   E2E_VERBOSE=1 print every console message of the pages and their Workers
+//
+// Cases:
+//   1. reload: agent + links, flush, reload, unlock: same DID, the links, backend `opfs`.
+//   2. two tabs: tab 2 follows and writes through tab 1; tab 1 closes; tab 2 leads, its
+//      storage reopens on OPFS (not the "held" memory fallback) and the data is there.
+//   3. a second browser context (a second user): its own executor and agent.
+//   4. two contexts join one neighbourhood through a local link-server
+//      (server-link-language) and see each other's links. Today the join and sync run, then
+//      the case SKIPs: Chromium has no `CompressionStream('brotli')`, which the language's
+//      commit format needs (see the TODO in the case).
+
+import { createRequire } from 'node:module';
+import { createServer } from 'node:http';
+import { copyFile, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(here, '../../..');
+const fail = (msg) => { throw new Error(msg); };
+class Skip extends Error {}
+const PASS = 'e2e-passphrase';
+
+// esbuild ships with the link-server's install (as in server-link-bundle.mjs).
+const esbuild = createRequire(path.join(root, 'link-server/package.json'))('esbuild');
+const depsDir = process.env.E2E_DEPS || path.join(homedir(), '.cache/ad4m-web-e2e');
+const { chromium } = createRequire(path.join(depsDir, 'package.json'))('playwright-core');
+
+function chromiumPath() {
+  if (process.env.CHROMIUM) return process.env.CHROMIUM;
+  try {
+    const own = chromium.executablePath();
+    if (own && existsSync(own)) return undefined; // playwright's own build
+  } catch { /* not installed */ }
+  for (const name of ['chromium', 'chromium-browser', 'google-chrome']) {
+    try { return execFileSync('which', [name], { encoding: 'utf8' }).trim(); } catch { /* next */ }
+  }
+  fail('no Chromium: set CHROMIUM or run `npx playwright install chromium`');
+}
+
+// --- build + serve ------------------------------------------------------------------------
+
+const out = await mkdtemp(path.join(tmpdir(), 'ad4m-web-e2e-'));
+async function build() {
+  const glue = path.join(root, 'web-executor/pkg/web');
+  if (!existsSync(path.join(glue, 'web_executor_bg.wasm'))) {
+    fail('web-executor/pkg/web missing: bash scripts/web-executor/build.sh web');
+  }
+  const common = { bundle: true, format: 'esm', platform: 'browser', target: 'es2022', logLevel: 'warning' };
+  await esbuild.build({ ...common, entryPoints: [path.join(here, 'page.ts')], outfile: path.join(out, 'page.js') });
+  // The Worker: browser-worker.ts and the glue. The glue finds its Wasm at
+  // `new URL('web_executor_bg.wasm', import.meta.url)`: next to worker.js.
+  await esbuild.build({
+    ...common,
+    entryPoints: [path.join(root, 'web-executor/js/browser-worker.ts')],
+    outfile: path.join(out, 'worker.js'),
+  });
+  await copyFile(path.join(glue, 'web_executor_bg.wasm'), path.join(out, 'web_executor_bg.wasm'));
+  await copyFile(path.join(root, 'web-executor/js/ad4m-host-shim.mjs'), path.join(out, 'ad4m-host-shim.mjs'));
+  await writeFile(path.join(out, 'index.html'),
+    '<!doctype html><meta charset="utf-8"><title>loading</title><script type="module" src="./page.js"></script>\n');
+}
+
+const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.wasm': 'application/wasm' };
+function serve() {
+  const server = createServer(async (req, res) => {
+    const file = path.join(out, path.normalize(decodeURIComponent(new URL(req.url, 'http://x').pathname)));
+    if (!file.startsWith(out)) { res.writeHead(403).end(); return; }
+    try {
+      const target = (await stat(file)).isDirectory() ? path.join(file, 'index.html') : file;
+      const body = await readFile(target);
+      res.writeHead(200, { 'content-type': TYPES[path.extname(target)] ?? 'application/octet-stream', 'cache-control': 'no-store' });
+      res.end(body);
+    } catch {
+      res.writeHead(404).end();
+    }
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server)));
+}
+
+// --- browser helpers ----------------------------------------------------------------------
+
+let browser, server, origin;
+const userDirs = [];
+const launchOptions = () => ({ executablePath: chromiumPath(), headless: process.env.E2E_HEADED !== '1' });
+
+/** A context with a profile on disk, as a normal browser window (not incognito). */
+async function diskContext() {
+  const dir = await mkdtemp(path.join(tmpdir(), 'ad4m-web-e2e-profile-'));
+  userDirs.push(dir);
+  return chromium.launchPersistentContext(dir, launchOptions());
+}
+
+const logs = [];
+async function openPage(context, label) {
+  const page = await context.newPage();
+  page.on('console', (msg) => {
+    if (process.env.E2E_VERBOSE === '1') console.log(`  [${label}] ${msg.type()} ${msg.text()}`);
+    if (msg.type() === 'error') logs.push(`[${label}] ${msg.text()} ${msg.location()?.url ?? ''}`);
+  });
+  if (process.env.E2E_VERBOSE === '1') {
+    page.on('response', (r) => { if (r.status() >= 400) console.log(`  [${label}] HTTP ${r.status()} ${r.request().method()} ${r.url()}`); });
+    page.on('requestfailed', (r) => console.log(`  [${label}] request failed ${r.method()} ${r.url()} ${r.failure()?.errorText}`));
+  }
+  page.on('pageerror', (err) => logs.push(`[${label}] pageerror ${err.message}`));
+  await page.goto(`${origin}/?log=${process.env.E2E_CORE_LOG ?? 'error'}`);
+  await page.waitForFunction(() => document.title.endsWith('ready'));
+  return page;
+}
+
+const e = (page, fn, arg) => page.evaluate(fn, arg);
+const RPC_TIMEOUT_MS = 15_000;    // per single RPC/call: guards against a lost reply hanging the run
+const CASE_DEADLINE_MS = 120_000; // per case: cap total case time so cleanup always runs
+const rejectAfter = (ms, label) => new Promise((_, reject) =>
+  setTimeout(() => reject(new Error(`${label} timed out after ${ms} ms`)), ms));
+const rpc = (page, type, params = {}) => Promise.race([
+  e(page, ([t, p]) => globalThis.e2e.rpc(t, p), [type, params]),
+  rejectAfter(RPC_TIMEOUT_MS, `rpc(${type})`),
+]);
+const call = (page, name, args) => Promise.race([
+  e(page, ([n, a]) => globalThis.e2e.call(n, a), [name, args]),
+  rejectAfter(RPC_TIMEOUT_MS, `call(${name})`),
+]);
+
+async function waitFor(what, check, ms = 30000, every = 200) {
+  const end = Date.now() + ms;
+  let last;
+  while (Date.now() < end) {
+    try { const r = await check(); if (r) return r; } catch (err) { last = err; }
+    await new Promise((r) => setTimeout(r, every));
+  }
+  fail(`timed out (${ms} ms) waiting for ${what}${last ? `: ${last.message}` : ''}`);
+}
+
+const link = (tag, n) => ({ source: `test://a5/${tag}`, predicate: 'test://a5/p', target: `test://a5/${tag}/${n}` });
+const targets = (links) => links.map((l) => l.data.target).sort();
+const storageText = (s) => `${s.backend}${s.persistent ? '' : ' (not persistent)'}${s.skipped.length ? `, skipped ${JSON.stringify(s.skipped)}` : ''}`;
+
+// --- cases --------------------------------------------------------------------------------
+
+const cases = [
+  ['reload: same DID, links back, backend opfs', async () => {
+    const context = await diskContext();
+    try {
+      const page = await openPage(context, 'reload');
+      const first = await e(page, () => globalThis.e2e.single());
+      if (first.storage.backend !== 'opfs') fail(`first boot backend ${storageText(first.storage)}`);
+      const { did } = await rpc(page, 'agent.generate', { passphrase: PASS });
+      const { uuid } = await rpc(page, 'perspective.create', { name: 'a5-reload' });
+      for (let i = 0; i < 3; i++) await rpc(page, 'perspective.addLink', { uuid, link: link('reload', i) });
+      await call(page, 'files.flush');
+      const files = await e(page, () => globalThis.e2e.opfsEntries());
+      await page.reload();
+      await page.waitForFunction(() => document.title.endsWith('ready'));
+      const second = await e(page, () => globalThis.e2e.single());
+      if (second.storage.backend !== 'opfs') fail(`after reload backend ${storageText(second.storage)}`);
+      const locked = await rpc(page, 'agent.status');
+      if (!locked.isInitialized || locked.isUnlocked) fail(`after reload: ${JSON.stringify(locked)}`);
+      if (locked.did !== did) fail(`did ${locked.did}, want ${did}`);
+      const unlocked = await rpc(page, 'agent.unlock', { passphrase: PASS, holochain: false });
+      if (!unlocked.isUnlocked) fail(`unlock: ${JSON.stringify(unlocked)}`);
+      const all = await rpc(page, 'perspective.all');
+      if (!all.some((p) => p.uuid === uuid)) fail(`perspective gone: ${JSON.stringify(all.map((p) => p.uuid))}`);
+      const links = await rpc(page, 'perspective.queryLinks', { uuid, query: { source: 'test://a5/reload' } });
+      if (links.length !== 3) fail(`${links.length} links after reload`);
+      if (links.some((l) => l.author !== did)) fail('a link lost its author');
+      const persisted = await e(page, () => globalThis.e2e.persisted());
+      return `did ${did.slice(0, 22)}…, 3 links back, backend ${storageText(second.storage)}, ` +
+        `navigator.storage.persisted() ${persisted}, OPFS entries before reload: ${files.length} (${files.slice(0, 4).join(' ')}${files.length > 4 ? ' …' : ''})`;
+    } finally {
+      await context.close();
+    }
+  }],
+
+  ['two tabs: follower writes through leader, takes over on close', async () => {
+    const context = await diskContext();
+    try {
+      const tab1 = await openPage(context, 'tab1');
+      await e(tab1, () => globalThis.e2e.startTab());
+      if (await e(tab1, () => globalThis.e2e.leading()) !== 'leader') fail('tab 1 does not lead');
+      const s1 = await call(tab1, 'storage.status');
+      if (s1.backend !== 'opfs') fail(`leader backend ${storageText(s1)}`);
+      const tab2 = await openPage(context, 'tab2');
+      await e(tab2, () => globalThis.e2e.startTab());
+      await new Promise((r) => setTimeout(r, 300));
+      const role2 = await e(tab2, () => globalThis.e2e.role());
+      if (role2 !== 'follower') fail(`tab 2 is ${role2}`);
+      // Tab 2's calls run in tab 1's Worker.
+      const { did } = await rpc(tab2, 'agent.generate', { passphrase: PASS });
+      const { uuid } = await rpc(tab2, 'perspective.create', { name: 'a5-tabs' });
+      for (let i = 0; i < 3; i++) await rpc(tab2, 'perspective.addLink', { uuid, link: link('tabs', i) });
+      const seenByLeader = await rpc(tab1, 'perspective.queryLinks', { uuid, query: { source: 'test://a5/tabs' } });
+      if (seenByLeader.length !== 3) fail(`leader sees ${seenByLeader.length} links`);
+      await call(tab2, 'files.flush');
+      // Write after the explicit flush: this link must survive via the planned-stop flush on tab1.close.
+      await rpc(tab2, 'perspective.addLink', { uuid, link: link('tabs', 3) });
+      // A planned close: pagehide → tab.close() → the Worker flushes and ends, the locks go.
+      const closedAt = Date.now();
+      await tab1.close({ runBeforeUnload: true });
+      await waitFor('tab 2 leads', () => e(tab2, () => globalThis.e2e.role() === 'leader'), 30000);
+      await e(tab2, () => globalThis.e2e.leading());
+      const tookOver = Date.now() - closedAt;
+      const s2 = await call(tab2, 'storage.status');
+      if (s2.backend !== 'opfs') fail(`new leader backend ${storageText(s2)}`);
+      if (s2.skipped.some(([, reason]) => /held/.test(reason))) fail(`held fallback: ${storageText(s2)}`);
+      // The new Worker booted from storage: the agent is back locked.
+      const status = await waitFor('agent status on new leader', () => rpc(tab2, 'agent.status'), 10000);
+      if (status.did !== did) fail(`did ${status.did}, want ${did}`);
+      if (status.isUnlocked) fail('agent unlocked without a passphrase after the handover');
+      await rpc(tab2, 'agent.unlock', { passphrase: PASS, holochain: false });
+      const links = await rpc(tab2, 'perspective.queryLinks', { uuid, query: { source: 'test://a5/tabs' } });
+      if (links.length !== 4) fail(`${links.length} links after the handover (want 4, incl. post-flush write)`);
+      const got = targets(links);
+      const wantTargets = [0, 1, 2, 3].map((n) => `test://a5/tabs/${n}`).sort();
+      if (JSON.stringify(got) !== JSON.stringify(wantTargets))
+        fail(`link targets ${JSON.stringify(got)}, want ${JSON.stringify(wantTargets)}`);
+      return `follower wrote 3 links via leader; handover ${tookOver} ms; new leader backend ${storageText(s2)}; same DID, 4 links (incl. post-flush write) intact, targets verified`;
+    } finally {
+      await context.close();
+    }
+  }],
+
+  ['second browser context: its own executor', async () => {
+    const ctxA = await browser.newContext();
+    const ctxB = await browser.newContext();
+    try {
+      const a = await openPage(ctxA, 'userA');
+      const b = await openPage(ctxB, 'userB');
+      const [sa, sb] = await Promise.all([e(a, () => globalThis.e2e.single()), e(b, () => globalThis.e2e.single())]);
+      // Same origin, same database name, same lock names: only the context separates them.
+      if (sa.storage.backend !== 'opfs' || sb.storage.backend !== 'opfs') {
+        fail(`backends ${storageText(sa.storage)} / ${storageText(sb.storage)}`);
+      }
+      const didA = (await rpc(a, 'agent.generate', { passphrase: 'a' })).did;
+      const didB = (await rpc(b, 'agent.generate', { passphrase: 'b' })).did;
+      if (didA === didB) fail('one DID for two users');
+      const { uuid } = await rpc(a, 'perspective.create', { name: 'only-a' });
+      await rpc(a, 'perspective.addLink', { uuid, link: link('ctx', 0) });
+      const allB = await rpc(b, 'perspective.all');
+      if (allB.some((p) => p.uuid === uuid || p.name === 'only-a')) fail('B sees A\'s perspective');
+      return `two DIDs, B sees none of A's perspectives; incognito-style contexts: ${storageText(sa.storage)}, ` +
+        `persistent=${sa.persistent}`;
+    } finally {
+      await ctxA.close();
+      await ctxB.close();
+    }
+  }],
+
+  ['neighbourhood: two contexts sync through a local link-server', async () => {
+    if (!existsSync(path.join(root, 'link-server/dist/index.js'))) {
+      throw new Skip('link-server/dist missing (cd link-server && npm ci && npm run build)');
+    }
+    let buildServerLinkBundle, spawnLinkServer;
+    try {
+      ({ buildServerLinkBundle } = await import('../server-link-bundle.mjs'));
+      ({ spawnLinkServer } = await import('../link-server-spawn.mjs'));
+    } catch (err) {
+      // Skip only on explicit prerequisite failure (missing package); a syntax/runtime error must not hide.
+      if (err.code === 'ERR_MODULE_NOT_FOUND' || err.code === 'MODULE_NOT_FOUND' ||
+          /Cannot find package/.test(err.message)) {
+        throw new Skip(`server-link-language deps missing (${err.message.split('\n')[0]})`);
+      }
+      throw err;
+    }
+    const linkServer = await spawnLinkServer();
+    const ROOM = { language: 'ad4m-web-e2e-sll-room', roomId: 'e2e-room-1' };
+    const ctxA = await browser.newContext();
+    const ctxB = await browser.newContext();
+    try {
+      const built = await buildServerLinkBundle({ serverUrl: linkServer.url, roomId: ROOM.roomId, hostKey: ROOM.language, outDir: out })
+        .catch((err) => {
+          // Skip only when the known prerequisites (@noble/*, ad4m-ldk) are absent; any other build
+          // error is a real failure and must not be silenced.
+          if (/Could not resolve "@noble\/|Could not resolve "ad4m-ldk/.test(err.message)) {
+            throw new Skip(`server-link-language does not build here (prerequisite missing): ${err.message.split('\n').slice(1, 2).join('')}`);
+          }
+          throw err;
+        });
+      const bundleUrl = `${origin}/${path.basename(built.path)}`;
+      const a = await openPage(ctxA, 'nhA');
+      const b = await openPage(ctxB, 'nhB');
+      await e(a, () => globalThis.e2e.single(null));
+      await e(b, () => globalThis.e2e.single(null));
+      const didA = (await rpc(a, 'agent.generate', { passphrase: 'a' })).did;
+      await rpc(b, 'agent.generate', { passphrase: 'b' });
+      const synced = (page, uuid) => async () =>
+        (await rpc(page, 'perspective.all')).find((p) => p.uuid === uuid && p.state === 'SYNCED');
+
+      const pa = (await rpc(a, 'perspective.create', { name: 'nh-a' })).uuid;
+      await call(a, 'linkLanguage.attach', { perspectiveUuid: pa, languageAddress: ROOM.language, creator: true });
+      await call(a, 'localLanguage.load', { address: ROOM.language, bundleUrl });
+      await waitFor('A synced', synced(a, pa), 30000);
+
+      const pb = (await rpc(b, 'perspective.create', { name: 'nh-b' })).uuid;
+      await call(b, 'linkLanguage.attach', { perspectiveUuid: pb, languageAddress: ROOM.language, creator: false });
+      await call(b, 'localLanguage.load', { address: ROOM.language, bundleUrl });
+      await waitFor('B synced', synced(b, pb), 30000);
+
+      // server-link-language seals each commit batch as brotli, then AES-GCM
+      // (src/encryption.ts `sealBatch`): `new CompressionStream('brotli')`. Node has it;
+      // Chromium (158) does not, with or without flags, so every commit fails in the browser
+      // and stays a pending diff. The format is inside the encryption, so the server cannot
+      // help.
+      // TODO(web exec): a brotli fallback (e.g. a Wasm brotli) or a versioned codec in the
+      // sealed batch; then this branch goes and the case below runs in Chromium.
+      const brotli = await e(a, () => { try { new CompressionStream('brotli'); return null; } catch (err) { return err.message; } });
+      if (brotli) {
+        throw new Skip(`both contexts joined the room and reached SYNCED; the link exchange is blocked: ${brotli} ` +
+          '(server-link-language seals commits with brotli; TODO in run.mjs)');
+      }
+
+      const has = (page, uuid, target) => async () =>
+        (await rpc(page, 'perspective.queryLinks', { uuid, query: { source: 'test://a5/nh' } }))
+          .find((l) => l.data.target === target);
+      const t0 = Date.now();
+      await rpc(a, 'perspective.addLink', { uuid: pa, link: link('nh', 'from-a'), status: 'shared' });
+      const onB = await waitFor('A→B link', has(b, pb, 'test://a5/nh/from-a'), 60000);
+      if (onB.author !== didA) fail(`A's link on B has author ${onB.author}`);
+      const aToB = Date.now() - t0;
+      const t1 = Date.now();
+      await rpc(b, 'perspective.addLink', { uuid: pb, link: link('nh', 'from-b'), status: 'shared' });
+      await waitFor('B→A link', has(a, pa, 'test://a5/nh/from-b'), 30000);
+      return `A→B ${aToB} ms (includes key grant), B→A ${Date.now() - t1} ms, via ${linkServer.url}`;
+    } finally {
+      await ctxA.close();
+      await ctxB.close();
+      await linkServer.close();
+    }
+  }],
+];
+
+// --- run ----------------------------------------------------------------------------------
+
+let passed = 0, failed = 0, skipped = 0;
+try {
+  await build();
+  server = await serve();
+  origin = `http://127.0.0.1:${server.address().port}`;
+  browser = await chromium.launch(launchOptions());
+  console.log(`chromium ${browser.version()}, serving ${out} at ${origin}`);
+  const only = process.env.E2E_ONLY;
+  for (const [name, fn] of cases) {
+    if (only && !name.includes(only)) continue;
+    const t = Date.now();
+    logs.length = 0;
+    try {
+      const detail = await Promise.race([fn(), rejectAfter(CASE_DEADLINE_MS, `case "${name}"`)]);
+      console.log(`${name} (${Date.now() - t} ms): ${detail} ok`);
+      passed++;
+    } catch (err) {
+      if (err instanceof Skip) {
+        console.log(`${name}: SKIP ${err.message}`);
+        skipped++;
+      } else {
+        console.log(`${name} (${Date.now() - t} ms): FAIL ${err.message}`);
+        for (const line of logs.slice(-15)) console.log(`  ${line}`);
+        failed++;
+      }
+    }
+  }
+} finally {
+  await browser?.close();
+  server?.close();
+  for (const dir of [...userDirs, out]) await rm(dir, { recursive: true, force: true });
+}
+console.log(`${passed} passed, ${failed} failed, ${skipped} skipped`);
+process.exit(failed === 0 && passed > 0 ? 0 : 1);
