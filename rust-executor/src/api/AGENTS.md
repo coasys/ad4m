@@ -12,6 +12,10 @@ REST/WS shim. Split plan: spec item 6.
 | `GET /metrics` | `metrics.rs` | Prometheus text of `crate::metrics::snapshot()`. Operator only (the `Guard::Operator` rule through the `RequestContext` extractor): 403 to every other caller, 401 for a token that opens no session. Users and perspectives are labels, so the output is personal data |
 | `/v1/*`, `/api/v1/openai/v1/*` | `openai_compat/router.rs` | chat/completions, embeddings, audio (`audio/transcriptions` passes through to the model's endpoint), realtime WS (`input_audio_buffer.commit` = one utterance) |
 
+Every connection the API accepts, cleartext or TLS, has `TCP_NODELAY` set. The socket writes
+small frames back to back, and with Nagle's algorithm on, the second frame waits for the
+client's delayed ACK (about 40 ms on Linux). A new listener must set it too.
+
 ## Handler modules
 
 `*_ws.rs`, one per RPC namespace: `agent`, `ai`, `expressions`, `hosting`,
