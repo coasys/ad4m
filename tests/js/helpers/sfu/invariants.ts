@@ -226,7 +226,10 @@ export class Monitor {
           if (!w.users.includes(tick.user) && !w.users.includes(sender)) continue;
           if (judgedGrowth && from >= w.start && tick.at <= (w.end === null ? Infinity : w.end + (w.recoverMs ?? this.rules.recoverMs))) this.judged.add(w.id);
         }
-        state.previous = current; state.from = from; state.at = tick.at;
+        // A missing observation is not a new counter generation. Participant-id
+        // replacement gets its own pair state; absence keeps the last baseline.
+        if (current) state.previous = current;
+        state.from = from; state.at = tick.at;
         state.history = state.history.filter((b) => b.at >= tick.at - 20_000);
         if (current) state.history.push({ pair: current, from, at: tick.at });
       }

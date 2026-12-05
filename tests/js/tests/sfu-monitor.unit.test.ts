@@ -55,6 +55,14 @@ describe("SFU Monitor", () => {
     const { feed, violations } = setup(); feed(0); feed(50); feed(201, (t) => { t[0].pairs[0].videoFrames = 51; });
     expect(violations("media")).to.have.length(1);
   });
+  it("missing pairs cannot turn unchanged positive counters into fresh growth", () => {
+    const { feed, violations } = setup(); feed(0, () => {}, 100);
+    for (const at of [40, 80, 120, 160, 200]) feed(at, (t) => {
+      t[0].pairs = at % 80 ? [] : t[0].pairs.map((p) => ({ ...p, audioPkts: 100, videoPkts: 100, videoFrames: 100 }));
+    }, 100 + at);
+    expect(violations("media")).to.have.length(2);
+    expect(violations("asymmetric")).to.have.length(1);
+  });
   it("requires fresh media by the recovery deadline, including missing pairs", () => {
     const { feed, monitor, violations } = setup(); feed(0);
     monitor.addFault({ id: "f", kind: "loss", users: ["a"], start: 10, end: 100 });
