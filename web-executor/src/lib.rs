@@ -311,7 +311,8 @@ pub fn attach_link_language(uuid: String, link_language: String, creator: bool) 
     })
 }
 
-/// Clears `uuid`'s neighbourhood: a private perspective again.
+/// Refused: a link language, once attached in this Worker, stays until the
+/// perspective is torn down (reload the Worker to change it).
 #[wasm_bindgen]
 pub fn detach_link_language(uuid: String) -> js_sys::Promise {
     wasm_bindgen_futures::future_to_promise(async move {

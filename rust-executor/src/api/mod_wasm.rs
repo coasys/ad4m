@@ -44,6 +44,7 @@ no_handlers!(
     config_ws,
     expressions_ws,
     hosting_ws,
+    key_login_ws,
     runtime_ws,
     sfu_ws,
     users_ws,

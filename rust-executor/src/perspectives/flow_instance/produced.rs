@@ -112,14 +112,15 @@ use super::receipt::{
     is_canonical_receipt_uri, is_terminal_state, FlowReceipt, FLOW_GRANTED_BY_PREDICATE,
     FLOW_RECEIPT_CONTENT_PREDICATE, FLOW_RECEIPT_PREDICATE, MAX_RECEIPT_BYTES, RECEIPT_URI_PREFIX,
 };
-use super::verify::memo::{settle, SettledRun, VerdictMemo};
+use super::verify::memo::{settle, HeldAnswers, SettledRun, VerdictMemo};
 use super::verify::{verify_receipt, ReceiptVerdict};
 use super::FlowInstance;
 use crate::agent::AgentContext;
 use crate::perspectives::flow_context::{load_all_flow_instances, load_shacl_flows};
-use crate::perspectives::flow_evaluator::EvidenceItem;
+use crate::perspectives::flow_evaluator::{EvidenceItem, RequiresQueryable};
 use crate::perspectives::perspective_instance::PerspectiveInstance;
 use crate::perspectives::shacl_parser::SHACLFlow;
+use crate::perspectives::sparql_store::EvalStop;
 use crate::types::{Link, LinkQuery, LinkStatus};
 use ad4m_literal::{Literal, LiteralValue};
 use serde::Serialize;
@@ -163,17 +164,22 @@ pub struct ValidOutput {
 /// `memo`, when given, answers a receipt already verified under the same
 /// held definition from memory ([`VerdictMemo`]); the answer is the same
 /// without it.
+///
+/// A fired `stop` ends verification early; the list is then partial, and only
+/// a caller that checks the stop afterwards may use it.
 pub fn valid_outputs(
+    stop: &EvalStop,
     catalogue: &HashMap<String, SHACLFlow>,
     flow_uri: &str,
     state: Option<&str>,
     receipts: &[FlowReceipt],
     memo: Option<&VerdictMemo>,
 ) -> Vec<ValidOutput> {
-    let mut out: Vec<ValidOutput> = verified_outputs(catalogue, flow_uri, state, receipts, memo)
-        .into_iter()
-        .map(|(output, _)| output)
-        .collect();
+    let mut out: Vec<ValidOutput> =
+        verified_outputs(stop, catalogue, flow_uri, state, receipts, memo)
+            .into_iter()
+            .map(|(output, _)| output)
+            .collect();
     out.sort_by(|a, b| {
         (&a.output, &a.terminal_state, &a.content, &a.receipt_uri).cmp(&(
             &b.output,
@@ -193,7 +199,11 @@ pub fn valid_outputs(
 /// deduplicated. The one place the verdict is taken, so [`valid_outputs`],
 /// [`produced_by_flow`] and [`first_produced_at`] cannot disagree about
 /// which receipts count.
+///
+/// A fired `stop` ends verification early; the result is then partial, and
+/// only a caller that checks the stop may use it.
 fn verified_outputs(
+    stop: &EvalStop,
     catalogue: &HashMap<String, SHACLFlow>,
     flow_uri: &str,
     state: Option<&str>,
@@ -202,6 +212,9 @@ fn verified_outputs(
 ) -> Vec<(ValidOutput, String)> {
     let mut out = Vec::new();
     for receipt in receipts {
+        if stop.is_stopped() {
+            break;
+        }
         // Cheap pre-check, but also a correctness one: a receipt for another
         // flow may legitimately verify, and must still not answer a question
         // about this one.
@@ -259,7 +272,11 @@ fn verified_outputs(
 /// [`FlowReceipt::speaks_for`] does (#1108): the quorum committed to the
 /// node's content as read through one class, and the same node read
 /// through another is other content it never saw.
+///
+/// A fired `stop` ends verification early; the answer is then partial, and
+/// only a caller that checks the stop may use it.
 pub fn produced_by_flow(
+    stop: &EvalStop,
     catalogue: &HashMap<String, SHACLFlow>,
     output: &OutputRef,
     flow_uri: &str,
@@ -267,7 +284,7 @@ pub fn produced_by_flow(
     receipts: &[FlowReceipt],
     memo: Option<&VerdictMemo>,
 ) -> bool {
-    valid_outputs(catalogue, flow_uri, state, receipts, memo)
+    valid_outputs(stop, catalogue, flow_uri, state, receipts, memo)
         .iter()
         .any(|v| &v.output == output)
 }
@@ -290,7 +307,11 @@ pub fn produced_by_flow(
 /// Like [`valid_outputs`] it applies no live-content check: a grant dated
 /// from a quorum stays granted after the role instance gains links (module
 /// header, § *The live-content check*).
+///
+/// A fired `stop` ends verification early; the map is then partial, and only
+/// a caller that checks the stop may use it.
 pub(crate) fn first_produced_at(
+    stop: &EvalStop,
     catalogue: &HashMap<String, SHACLFlow>,
     flow_uri: &str,
     state: Option<&str>,
@@ -298,7 +319,7 @@ pub(crate) fn first_produced_at(
     memo: Option<&VerdictMemo>,
 ) -> BTreeMap<OutputRef, String> {
     let mut first: BTreeMap<OutputRef, String> = BTreeMap::new();
-    for (valid, settled_at) in verified_outputs(catalogue, flow_uri, state, receipts, memo) {
+    for (valid, settled_at) in verified_outputs(stop, catalogue, flow_uri, state, receipts, memo) {
         let earliest = match first.remove(&valid.output) {
             Some(seen) => earlier_of(seen, settled_at),
             None => settled_at,
@@ -338,15 +359,25 @@ fn earlier_of(a: String, b: String) -> String {
 /// read through another class is other content, and not what the quorum
 /// signed. So the `producedByFlow` filter admits an output only into queries
 /// for that class — matched against either spelling a flow's DNA may have
-/// used, the query-side class name or the shape's target class.
+/// used, the query-side class name or the shape's target class — or when the
+/// committed class resolves here (`resolved`: the target class the output's
+/// class name reads, a bare name the least IRI of that name) to the queried
+/// shape's target class, as an SDK query names its class by IRI.
 ///
 /// This is defense in depth on top of shape conformance (a node that is not
 /// an instance of the queried class never matches its SPARQL patterns), and
 /// it is the half conformance cannot do: one node can conform to two classes
 /// with different content, and a quorum that committed to it as one has said
 /// nothing about it as the other.
-pub fn output_matches_class(output: &OutputRef, queried_name: &str, target_class: &str) -> bool {
-    output.class_name == queried_name || output.class_name == target_class
+pub fn output_matches_class(
+    output: &OutputRef,
+    resolved: Option<&str>,
+    queried_name: &str,
+    target_class: &str,
+) -> bool {
+    output.class_name == queried_name
+        || output.class_name == target_class
+        || resolved == Some(target_class)
 }
 
 /// `flow --> receipt`: the per-flow index [`mint_flow_receipt`] writes, so a
@@ -393,16 +424,25 @@ pub const FLOW_RECEIPT_INDEX_PREDICATE: &str = "ad4m://flow/flow_receipt";
 /// Deterministic: entries and bodies are read in sorted order. Under one
 /// entry the first body that satisfies (2) to (4) is the receipt; any other
 /// body that satisfied them would be the same content.
+///
+/// The index and body reads run under `stop` (`get_links_stopped`), and the
+/// stop is checked before each entry's checks — an abandoned `producedByFlow`
+/// query ends here with the stop's error instead of scanning a receipt index
+/// nobody waits on. Callers with no eval bound pass [`EvalStop::none`].
 pub async fn load_flow_receipts(
+    stop: &EvalStop,
     perspective: &PerspectiveInstance,
     flow_uri: &str,
 ) -> anyhow::Result<Vec<FlowReceipt>> {
     let mut uris: Vec<String> = perspective
-        .get_links(&LinkQuery {
-            source: Some(flow_uri.to_string()),
-            predicate: Some(FLOW_RECEIPT_INDEX_PREDICATE.to_string()),
-            ..Default::default()
-        })
+        .get_links_stopped(
+            stop,
+            &LinkQuery {
+                source: Some(flow_uri.to_string()),
+                predicate: Some(FLOW_RECEIPT_INDEX_PREDICATE.to_string()),
+                ..Default::default()
+            },
+        )
         .await?
         .into_iter()
         .map(|l| l.data.target)
@@ -412,6 +452,9 @@ pub async fn load_flow_receipts(
 
     let mut receipts = Vec::new();
     for uri in uris {
+        if let Some(err) = stop.stopped_err("receipt scan") {
+            return Err(err);
+        }
         if !is_canonical_receipt_uri(&uri) {
             log::warn!(
                 "load_flow_receipts: `{uri}` is filed under flow `{flow_uri}` but is not a \
@@ -420,11 +463,14 @@ pub async fn load_flow_receipts(
             continue;
         }
         let mut bodies: Vec<String> = perspective
-            .get_links(&LinkQuery {
-                source: Some(uri.clone()),
-                predicate: Some(FLOW_RECEIPT_CONTENT_PREDICATE.to_string()),
-                ..Default::default()
-            })
+            .get_links_stopped(
+                stop,
+                &LinkQuery {
+                    source: Some(uri.clone()),
+                    predicate: Some(FLOW_RECEIPT_CONTENT_PREDICATE.to_string()),
+                    ..Default::default()
+                },
+            )
             .await?
             .into_iter()
             .map(|l| l.data.target)
@@ -523,24 +569,58 @@ pub async fn flow_valid_outputs(
     flow_uri: &str,
     state: Option<&str>,
 ) -> anyhow::Result<Vec<ValidOutput>> {
-    let catalogue = load_shacl_flows(perspective).await?;
+    flow_valid_outputs_reading(&EvalStop::none(), perspective, perspective, flow_uri, state).await
+}
+
+/// [`flow_valid_outputs`] reading each output's live content through
+/// `outputs` instead of the perspective's own scheduled `model_query`. A
+/// `producedByFlow` query calls this from inside its run, which already holds
+/// a run slot and a deadline: its reads must use both, not queue again, and
+/// the catalogue and receipt loads run under the run's own `stop`, so an
+/// abandoned run frees its slot instead of finishing their scans.
+pub(crate) async fn flow_valid_outputs_reading<Q: RequiresQueryable + ?Sized>(
+    stop: &EvalStop,
+    perspective: &PerspectiveInstance,
+    outputs: &Q,
+    flow_uri: &str,
+    state: Option<&str>,
+) -> anyhow::Result<Vec<ValidOutput>> {
+    let catalogue = load_shacl_flows(stop, perspective).await?;
     if !catalogue.contains_key(flow_uri) {
         anyhow::bail!(
             "flow_valid_outputs: flow `{flow_uri}` is not on this perspective — nothing about \
              its outputs can be decided here"
         );
     }
-    let receipts = load_flow_receipts(perspective, flow_uri).await?;
+    let receipts = load_flow_receipts(stop, perspective, flow_uri).await?;
+    // The signers the carried links resolve to must be the same on every
+    // replica that can read the logs, so refresh them before the fold
+    // re-judges them under the live window. A replica that cannot read a
+    // signer's log gets no verified answer — and no memoised refusal. One
+    // prepare for the whole read, so the discovery cap is per read.
+    // The answers the prepare skipped on stay held until the fold is done.
+    let held = prepare_receipt_signers(
+        stop,
+        &catalogue,
+        &receipts,
+        Some(&perspective.receipt_verdict_memo),
+    )
+    .await?;
     let candidates = valid_outputs(
+        stop,
         &catalogue,
         flow_uri,
         state,
         &receipts,
         Some(&perspective.receipt_verdict_memo),
     );
+    drop(held);
+    if let Some(err) = stop.stopped_err("receipt verification") {
+        return Err(err);
+    }
 
     let refs: Vec<OutputRef> = candidates.iter().map(|c| c.output.clone()).collect();
-    let live = super::accept::load_outputs(perspective, &refs).await?;
+    let live = super::accept::load_outputs(outputs, &refs).await?;
     Ok(candidates
         .into_iter()
         .filter(|c| match live.get(&c.output) {
@@ -576,8 +656,56 @@ pub async fn verify_flow_receipt(
     perspective: &PerspectiveInstance,
     receipt: &FlowReceipt,
 ) -> anyhow::Result<ReceiptVerdict> {
-    let catalogue = load_shacl_flows(perspective).await?;
+    let catalogue = load_shacl_flows(&EvalStop::none(), perspective).await?;
+    let _signers = receipt.read_set.prepare_carried_signers().await;
     Ok(verify_receipt(&catalogue, receipt))
+}
+
+/// Refreshes the carried signers of every receipt in `receipts` a read is
+/// about to re-judge, in **one** [`crate::identity::prepare_link_signers`]
+/// call: the resolver's [`DISCOVERY_PER_BATCH`](crate::identity::resolver::DISCOVERY_PER_BATCH)
+/// then caps the key-index lookups of the whole read, not of each receipt, so
+/// N receipts signed by fresh `did:key`s cost one batch per read. A receipt
+/// `memo` already answers is left out: its verdict is final under the memo key,
+/// so a refresh of its signers could change nothing the read returns.
+///
+/// The answers it skips on are held in the returned [`HeldAnswers`]: keep it
+/// until the read's fold is done. The fold `put`s every miss into the same
+/// bounded LRU, so without the hold an earlier miss (or a concurrent read)
+/// could evict a skipped receipt's answer, and the receipt would be
+/// re-verified with its signers not refreshed. The carried signers stay
+/// pending in the key map as long ([`crate::identity::cache::PendingHold`]).
+///
+/// The key-index and log reads race `stop`: a run that stopped (cancelled,
+/// deadline) drops them and its holds, and answers the stop's error, instead
+/// of keeping its query slot until a stalled store answers.
+#[must_use = "the held answers must outlive the read's fold"]
+pub(crate) async fn prepare_receipt_signers<'m>(
+    stop: &EvalStop,
+    catalogue: &HashMap<String, SHACLFlow>,
+    receipts: &[FlowReceipt],
+    memo: Option<&'m VerdictMemo>,
+) -> anyhow::Result<(Option<HeldAnswers<'m>>, crate::identity::cache::PendingHold)> {
+    let mut held = memo.map(VerdictMemo::hold_for_read);
+    let links: Vec<crate::types::LinkExpression> = receipts
+        .iter()
+        .filter(|receipt| {
+            !held
+                .as_mut()
+                .is_some_and(|held| held.hold(catalogue, receipt))
+        })
+        .flat_map(|receipt| receipt.read_set.carried_links())
+        .collect();
+    let signers = if links.is_empty() {
+        crate::identity::cache::PendingHold::none()
+    } else {
+        stop.race(
+            "receipt signer preparation",
+            crate::identity::prepare_link_signers(&links),
+        )
+        .await?
+    };
+    Ok((held, signers))
 }
 
 /// The verdict as the API reports it: the three-kind `outcome` a caller must
@@ -635,7 +763,7 @@ pub async fn mint_flow_receipt(
     use super::receipt::EvidencePreimage;
     use crate::perspectives::flow_evaluator::{recompute_evidence_seal, EvidenceSeal};
 
-    let catalogue = load_shacl_flows(perspective).await?;
+    let catalogue = load_shacl_flows(&EvalStop::none(), perspective).await?;
     let records = load_all_flow_instances(perspective).await?;
     let record = records
         .iter()
@@ -646,6 +774,12 @@ pub async fn mint_flow_receipt(
         .ok_or_else(|| anyhow::anyhow!("flow `{}` is not in the catalogue", record.flow_uri))?;
     let instance = FlowInstance::from_record(record, flow);
     let read_set = instance.read_set(perspective).await?;
+
+    // Before the fold re-judges the carried links under the live admission
+    // window: refresh their signers' key logs, so the person each vote
+    // resolves to is the same on every replica that can read the logs and a
+    // stale cached head cannot let a revoked key's vote count.
+    let _signers = read_set.prepare_carried_signers().await;
 
     // The outputs the run committed to, read off the counted atoms of the
     // final settled edge. `mint` re-derives the fold and re-checks the hash,
@@ -818,7 +952,14 @@ mod tests {
         let receipt = honest();
         let cat = catalogue(vec![flow_named("Delivery")]);
 
-        let outputs = valid_outputs(&cat, FLOW, None, std::slice::from_ref(&receipt), None);
+        let outputs = valid_outputs(
+            &EvalStop::none(),
+            &cat,
+            FLOW,
+            None,
+            std::slice::from_ref(&receipt),
+            None,
+        );
         assert_eq!(
             outputs,
             vec![ValidOutput {
@@ -829,6 +970,7 @@ mod tests {
             }]
         );
         assert!(produced_by_flow(
+            &EvalStop::none(),
             &cat,
             &out_ref(OUTPUT),
             FLOW,
@@ -837,6 +979,7 @@ mod tests {
             None
         ));
         assert!(produced_by_flow(
+            &EvalStop::none(),
             &cat,
             &out_ref(OUTPUT),
             FLOW,
@@ -847,6 +990,7 @@ mod tests {
         // The same node named through another class is not what the quorum
         // committed to (#1108): membership is by `(class, id)`, never by id.
         assert!(!produced_by_flow(
+            &EvalStop::none(),
             &cat,
             &OutputRef {
                 class_name: "coasys://Role".into(),
@@ -868,6 +1012,7 @@ mod tests {
         for not_an_output in [BASE, ATTACKER, INSTANCE] {
             assert!(
                 !produced_by_flow(
+                    &EvalStop::none(),
                     &cat,
                     &out_ref(not_an_output),
                     FLOW,
@@ -898,7 +1043,7 @@ mod tests {
         let cat = catalogue(vec![flow_named("Delivery")]);
 
         let receipts = [forged, honest];
-        let outputs = valid_outputs(&cat, FLOW, None, &receipts, None);
+        let outputs = valid_outputs(&EvalStop::none(), &cat, FLOW, None, &receipts, None);
         assert!(
             outputs.iter().all(|v| v.output.id != ATTACKER),
             "a forged receipt's outputs must not be listed: {outputs:?}"
@@ -908,6 +1053,7 @@ mod tests {
             "the honest receipt beside the forgery must still answer: {outputs:?}"
         );
         assert!(!produced_by_flow(
+            &EvalStop::none(),
             &cat,
             &out_ref(ATTACKER),
             FLOW,
@@ -929,7 +1075,15 @@ mod tests {
         let cat = catalogue(vec![flow_named("Delivery")]);
 
         assert!(
-            valid_outputs(&cat, FLOW, None, std::slice::from_ref(&edited), None).is_empty(),
+            valid_outputs(
+                &EvalStop::none(),
+                &cat,
+                FLOW,
+                None,
+                std::slice::from_ref(&edited),
+                None
+            )
+            .is_empty(),
             "content the quorum did not sign must not be listed"
         );
     }
@@ -948,6 +1102,7 @@ mod tests {
         // FlowUnknown: the reader holds no definition at all.
         assert!(
             valid_outputs(
+                &EvalStop::none(),
                 &catalogue(Vec::new()),
                 FLOW,
                 None,
@@ -966,6 +1121,7 @@ mod tests {
         );
         assert!(
             valid_outputs(
+                &EvalStop::none(),
                 &catalogue(vec![other_dna]),
                 FLOW,
                 None,
@@ -993,16 +1149,33 @@ mod tests {
         let cat = catalogue(vec![delivery, other]);
 
         assert!(
-            valid_outputs(&cat, FLOW, None, std::slice::from_ref(&foreign), None).is_empty(),
+            valid_outputs(
+                &EvalStop::none(),
+                &cat,
+                FLOW,
+                None,
+                std::slice::from_ref(&foreign),
+                None
+            )
+            .is_empty(),
             "completing Onboarding must not produce Delivery outputs"
         );
         assert_eq!(
-            valid_outputs(&cat, &other_uri, None, std::slice::from_ref(&foreign), None).len(),
+            valid_outputs(
+                &EvalStop::none(),
+                &cat,
+                &other_uri,
+                None,
+                std::slice::from_ref(&foreign),
+                None
+            )
+            .len(),
             1,
             "the same receipt answers for its own flow"
         );
         assert!(
             valid_outputs(
+                &EvalStop::none(),
                 &cat,
                 &other_uri,
                 Some("open"),
@@ -1017,13 +1190,14 @@ mod tests {
     // ---- the class dimension ----------------------------------------------
 
     /// The `producedByFlow` model-query filter admits an output only into
-    /// queries for the class it was committed as — by either spelling — and
-    /// a quorum that committed to a node as one class has said nothing about
-    /// it as another. Conformance cannot carry this alone: one node can
-    /// conform to two classes with different content.
+    /// queries for the class it was committed as — by either spelling, or by
+    /// the class its name resolves to — and a quorum that committed to a node
+    /// as one class has said nothing about it as another. Conformance cannot
+    /// carry this alone: one node can conform to two classes with different
+    /// content.
     ///
     /// Red if `output_matches_class` returns true for a foreign class, or
-    /// matches only one of the two spellings.
+    /// matches only one of the spellings.
     #[test]
     fn an_output_counts_only_for_the_class_it_was_committed_as() {
         let committed = OutputRef {
@@ -1032,20 +1206,45 @@ mod tests {
         };
         assert!(output_matches_class(
             &committed,
+            None,
             "coasys://Deliverable",
             "coasys://Deliverable"
         ));
         assert!(
-            output_matches_class(&committed, "Deliverable", "coasys://Deliverable"),
+            output_matches_class(&committed, None, "Deliverable", "coasys://Deliverable"),
             "the DNA may name the target class where the query names the shape"
         );
         assert!(
-            output_matches_class(&committed, "coasys://Deliverable", "we://deliverable"),
+            output_matches_class(&committed, None, "coasys://Deliverable", "we://deliverable"),
             "or the query-side name where the shape's target differs"
         );
         assert!(
-            !output_matches_class(&committed, "coasys://Task", "we://task"),
+            !output_matches_class(&committed, None, "coasys://Task", "we://task"),
             "a query for another class must not inherit the commitment"
+        );
+
+        // Committed by name, queried by IRI: the name's class decides.
+        let by_name = OutputRef {
+            class_name: "Deliverable".into(),
+            id: OUTPUT.into(),
+        };
+        assert!(
+            output_matches_class(
+                &by_name,
+                Some("a://Deliverable"),
+                "a://Deliverable",
+                "a://Deliverable"
+            ),
+            "a name committed is the class it reads"
+        );
+        assert!(
+            !output_matches_class(
+                &by_name,
+                Some("a://Deliverable"),
+                "b://Deliverable",
+                "b://Deliverable"
+            ),
+            "and not another class of that name"
         );
     }
 
@@ -1116,6 +1315,7 @@ mod tests {
         assert!(memo.settled(&same_dna, &receipt).is_some());
         assert_eq!(
             valid_outputs(
+                &EvalStop::none(),
                 &same_dna,
                 FLOW,
                 None,
@@ -1139,6 +1339,7 @@ mod tests {
         );
         assert!(
             valid_outputs(
+                &EvalStop::none(),
                 &other_dna,
                 FLOW,
                 None,
@@ -1153,10 +1354,51 @@ mod tests {
         assert!(memo.settled(&same_dna, &receipt).is_some());
     }
 
-    /// A second read of an unchanged set re-verifies nothing: three receipts
-    /// cost three verifications on the first enumeration and zero on the
-    /// next, whichever surface asks. A forgery beside them is memoised as
-    /// what it is — excluded on the first read and on every later one.
+    /// A held answer outlives its eviction from the LRU for exactly as long
+    /// as the read holds it. On a memo of capacity 1: `a` is memoised and
+    /// held, `b` evicts it, and `a` still answers without a verification;
+    /// once the hold is dropped and `a` is evicted again, it verifies afresh.
+    ///
+    /// Red if `settled` ignores the held copy (a third verification while
+    /// held), or if dropping the hold does not release it (no verification
+    /// after the drop).
+    #[test]
+    fn a_held_answer_survives_eviction_until_the_read_drops_it() {
+        let flow = flow_named("Delivery");
+        let cat = catalogue(vec![flow_named("Delivery")]);
+        let a = mint(&flow, &[OUTPUT]);
+        let b = mint(&flow, &["ad4m://deliverable/d2"]);
+        let memo = VerdictMemo::with_capacity(1);
+
+        assert!(memo.settled(&cat, &a).is_some());
+        let mut held = memo.hold_for_read();
+        assert!(held.hold(&cat, &a), "the memo answers `a`");
+        assert!(!held.hold(&cat, &b), "nor yet `b`");
+        assert!(memo.settled(&cat, &b).is_some(), "`b` evicts `a`");
+        assert_eq!(memo.verifications(), 2);
+        assert!(memo.settled(&cat, &a).is_some());
+        assert_eq!(
+            memo.verifications(),
+            2,
+            "while held, `a` answers from the held copy after its eviction"
+        );
+
+        drop(held);
+        assert!(memo.settled(&cat, &b).is_some(), "`b` evicts `a` again");
+        assert!(memo.settled(&cat, &a).is_some());
+        assert_eq!(
+            memo.verifications(),
+            4,
+            "released, `a` is a plain miss once more"
+        );
+    }
+
+    /// A second read of an unchanged set re-verifies the verified receipts
+    /// zero times: three receipts cost three verifications on the first
+    /// enumeration and none on the next, whichever surface asks. A forgery
+    /// beside them is excluded on the first read and on every later one —
+    /// its refusal is re-derived each time, never memoised, because a
+    /// fold-driven failure's cause can change under the same key.
     ///
     /// Red if the memo does not store, does not look up, or keys on
     /// something a repeat read does not reproduce.
@@ -1174,7 +1416,7 @@ mod tests {
         ];
         let memo = VerdictMemo::default();
 
-        let first = valid_outputs(&cat, FLOW, None, &receipts, Some(&memo));
+        let first = valid_outputs(&EvalStop::none(), &cat, FLOW, None, &receipts, Some(&memo));
         assert_eq!(first.len(), 3, "{first:?}");
         assert_eq!(
             memo.verifications(),
@@ -1182,9 +1424,10 @@ mod tests {
             "the first read verifies every candidate once, the forgery included"
         );
 
-        let second = valid_outputs(&cat, FLOW, None, &receipts, Some(&memo));
+        let second = valid_outputs(&EvalStop::none(), &cat, FLOW, None, &receipts, Some(&memo));
         assert_eq!(second, first, "the memo changes nothing about the answer");
         assert!(produced_by_flow(
+            &EvalStop::none(),
             &cat,
             &out_ref(OUTPUT),
             FLOW,
@@ -1193,13 +1436,14 @@ mod tests {
             Some(&memo)
         ));
         assert_eq!(
-            first_produced_at(&cat, FLOW, None, &receipts, Some(&memo)).len(),
+            first_produced_at(&EvalStop::none(), &cat, FLOW, None, &receipts, Some(&memo)).len(),
             3
         );
         assert_eq!(
             memo.verifications(),
-            4,
-            "an unchanged set is answered from the memo: zero re-verifies across three surfaces"
+            7,
+            "the three verified receipts are answered from the memo across three surfaces; \
+             the forgery's refusal is verified afresh each pass — never memoised"
         );
     }
 
@@ -1276,8 +1520,8 @@ mod tests {
         let receipts = [mint(&flow, &[OUTPUT]), forged, edited];
         let memo = VerdictMemo::default();
 
-        let plain = valid_outputs(&cat, FLOW, None, &receipts, None);
-        let plain_at = first_produced_at(&cat, FLOW, None, &receipts, None);
+        let plain = valid_outputs(&EvalStop::none(), &cat, FLOW, None, &receipts, None);
+        let plain_at = first_produced_at(&EvalStop::none(), &cat, FLOW, None, &receipts, None);
         assert_eq!(
             plain.len(),
             1,
@@ -1290,20 +1534,21 @@ mod tests {
         );
         for read in ["first read", "second read"] {
             assert_eq!(
-                valid_outputs(&cat, FLOW, None, &receipts, Some(&memo)),
+                valid_outputs(&EvalStop::none(), &cat, FLOW, None, &receipts, Some(&memo)),
                 plain,
                 "{read}"
             );
             assert_eq!(
-                first_produced_at(&cat, FLOW, None, &receipts, Some(&memo)),
+                first_produced_at(&EvalStop::none(), &cat, FLOW, None, &receipts, Some(&memo)),
                 plain_at,
                 "{read}"
             );
         }
         assert_eq!(
             memo.verifications(),
-            3,
-            "each receipt is verified once, then every surface answers from the memo"
+            9,
+            "the verified receipt is verified once and answered from the memo; the two \
+             rejections are fold-driven, so each of the four surface calls re-verifies them"
         );
 
         let keys: usize = receipts
@@ -1376,7 +1621,7 @@ mod tests {
         let twin_a = mint(&flow, &[OUTPUT, "ad4m://deliverable/d2"]);
         let twin_b = twin_a.clone();
 
-        let outputs = valid_outputs(&cat, FLOW, None, &[twin_a, twin_b], None);
+        let outputs = valid_outputs(&EvalStop::none(), &cat, FLOW, None, &[twin_a, twin_b], None);
         let ids: Vec<&str> = outputs.iter().map(|v| v.output.id.as_str()).collect();
         assert_eq!(ids, vec![OUTPUT, "ad4m://deliverable/d2"]);
     }

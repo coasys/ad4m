@@ -17,7 +17,7 @@ use futures::channel::mpsc as futures_mpsc;
 
 use crate::agent::capabilities::ListenerReach;
 use crate::api::events_ws::build_event_stream;
-use crate::api::rpc_session::{serve, Connection, EventStream};
+use crate::api::rpc_session::{serve, Connection, EventStream, PONG};
 use crate::types::RequestContext;
 
 /// The page's end of one connection: frames in with [`send`](Self::send), and
@@ -69,14 +69,25 @@ pub fn connect(
 
     let (input, incoming) = futures_mpsc::unbounded::<String>();
     let (tx, mut out) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let conn = Connection::new(handlers, ctx.clone(), tx);
+    // The writer's half of the connection stats, as native `ws_rpc` keeps it: every frame
+    // counts as sent, and a pong pops the ping the loop recorded for it, so the ping queue
+    // does not grow for as long as the tab stays connected.
+    let stats = conn.stats.clone();
+    let writer_ctx = ctx.clone();
     crate::rt::spawn(async move {
         while let Some(frame) = out.recv().await {
+            let len = frame.len();
+            let pong = frame == PONG;
             on_frame(frame);
+            if pong {
+                stats.pong_left(Some(&writer_ctx), out.len());
+            }
+            stats.sent(len);
         }
         on_closed();
     });
     crate::rt::spawn(async move {
-        let conn = Connection::new(handlers, ctx.clone(), tx);
         let events: EventStream = if ctx.session.is_authenticated() {
             build_event_stream(
                 ctx.session.clone(),

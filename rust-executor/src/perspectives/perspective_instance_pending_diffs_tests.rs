@@ -21,6 +21,10 @@ struct FakeLanguage {
     down: AtomicBool,
     /// Fail this many of the next commits, whatever they carry.
     fail_next: AtomicUsize,
+    /// Fail the commit attempt with this number (the first is 1); 0 fails none.
+    fail_attempt: AtomicUsize,
+    /// Serialized size of each accepted commit, in order.
+    bytes: std::sync::Mutex<Vec<usize>>,
     committed: std::sync::Mutex<Vec<String>>,
     /// Links per accepted commit, in order.
     batches: std::sync::Mutex<Vec<usize>>,
@@ -32,8 +36,9 @@ struct FakeLanguage {
 
 impl FakeLanguage {
     fn commit(&self, diff: PerspectiveDiff) -> Result<Option<String>, AnyError> {
-        self.attempts.fetch_add(1, Ordering::SeqCst);
+        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
         if self.down.load(Ordering::SeqCst)
+            || self.fail_attempt.load(Ordering::SeqCst) == attempt
             || self
                 .fail_next
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -48,6 +53,10 @@ impl FakeLanguage {
             .lock()
             .unwrap()
             .push(diff.additions.len() + diff.removals.len());
+        self.bytes
+            .lock()
+            .unwrap()
+            .push(serde_json::to_string(&diff).unwrap().len());
         let mut committed = self.committed.lock().unwrap();
         committed.extend(diff.additions.iter().map(|l| format!("+{}", l.data.target)));
         committed.extend(diff.removals.iter().map(|l| format!("-{}", l.data.target)));
@@ -165,6 +174,77 @@ fn rendering_language(fake: &Arc<FakeLanguage>, remote: Vec<LinkExpression>) -> 
             links: remote.clone(),
         }))
     }))
+}
+
+/// The remote a `missing_language` answers for.
+#[derive(Default)]
+struct MissingRemote {
+    /// The links the remote holds.
+    held: std::sync::Mutex<Vec<LinkExpression>>,
+    /// The targets of each batch `missing` was asked, in order.
+    asks: std::sync::Mutex<Vec<Vec<String>>>,
+    /// The ask (0-based) that answers null: the language does not know the remote.
+    null_at: Option<usize>,
+    /// After the ask with this index, the remote gains this link (another
+    /// member's commit lands between the scan and the fence).
+    gains: std::sync::Mutex<Option<(usize, LinkExpression)>>,
+}
+
+impl MissingRemote {
+    fn holding(held: Vec<LinkExpression>) -> Arc<Self> {
+        Arc::new(MissingRemote {
+            held: std::sync::Mutex::new(held),
+            ..Default::default()
+        })
+    }
+
+    fn missing(&self, links: &[LinkExpression]) -> Option<Vec<LinkExpression>> {
+        let mut asks = self.asks.lock().unwrap();
+        let ask = asks.len();
+        asks.push(links.iter().map(|l| l.data.target.clone()).collect());
+        if self.null_at == Some(ask) {
+            return None;
+        }
+        let mut held = self.held.lock().unwrap();
+        let answer = links
+            .iter()
+            .filter(|l| !held.iter().any(|h| link_identity(h) == link_identity(l)))
+            .cloned()
+            .collect();
+        let mut gains = self.gains.lock().unwrap();
+        if gains.as_ref().is_some_and(|(after, _)| *after == ask) {
+            held.push(gains.take().unwrap().1);
+        }
+        Some(answer)
+    }
+
+    fn ask_sizes(&self) -> Vec<usize> {
+        self.asks.lock().unwrap().iter().map(Vec::len).collect()
+    }
+
+    fn asked(&self, target: &str) -> bool {
+        self.asks
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|ask| ask.iter().any(|t| t == target))
+    }
+}
+
+/// `fake`'s commit, with `perspectiveSyncMissing` answered by `remote` and a
+/// `render` that fails the test: a language that answers `missing` is never
+/// asked for the whole room.
+fn missing_language(fake: &Arc<FakeLanguage>, remote: &Arc<MissingRemote>) -> Language {
+    let fake = fake.clone();
+    let remote = remote.clone();
+    Language::with_test_commit(
+        "fake-link-language".to_string(),
+        Arc::new(move |diff| fake.commit(diff)),
+    )
+    .with_test_render(Arc::new(|| {
+        panic!("render() called on a language that answers perspectiveSyncMissing")
+    }))
+    .with_test_missing(Arc::new(move |links| Ok(remote.missing(links))))
 }
 
 /// Diffs still waiting to be committed.
@@ -337,7 +417,7 @@ async fn a_restart_sends_the_diffs_the_language_did_not_accept() {
 
     // The restart: nothing of the old instance or its language survives
     // but the database.
-    let handle = perspective.persisted.lock().await.clone();
+    let handle = perspective.persisted.snapshot();
     drop(perspective);
     let after = Arc::new(FakeLanguage::default());
     let restarted = PerspectiveInstance::new(handle, None);
@@ -414,6 +494,275 @@ async fn a_refused_diff_does_not_block_the_diffs_behind_it() {
     assert_eq!(fake.committed(), vec!["+before", "+after", "+later"]);
     assert_eq!(pending(&perspective), 0);
     assert_eq!(parked_targets(&perspective), vec![REFUSED]);
+}
+
+/// Padding for a large test link: a thousandth of the cap, so a link is about
+/// `MAX_COMMIT_BYTES / 1_000` serialized and a few thousand of them make
+/// several commits at any cap.
+fn link_pad() -> String {
+    "p".repeat(MAX_COMMIT_BYTES / 1_000)
+}
+
+/// A diff that adds `first` and padding links named `prefix`-..., about `bytes`
+/// in all, serialized.
+fn padded(first: &str, prefix: &str, bytes: usize) -> PerspectiveDiff {
+    let pad = link_pad();
+    let mut additions = vec![link("did:key:alice", first)];
+    additions.extend(
+        targets(&format!("{}-{}-", prefix, pad), bytes / (pad.len() + 200))
+            .iter()
+            .map(|t| link("did:key:alice", t)),
+    );
+    PerspectiveDiff {
+        additions,
+        removals: vec![],
+    }
+}
+
+/// A refused diff that the size cap selects alone, because it is above the cap
+/// (it goes in batches) or does not fit with the next one, is parked like any
+/// refused diff: the diffs behind it still reach the language.
+#[tokio::test(start_paused = true)]
+async fn a_refused_diff_selected_alone_does_not_block_the_diffs_behind_it() {
+    for refused_bytes in [MAX_COMMIT_BYTES * 6 / 5, MAX_COMMIT_BYTES * 9 / 10] {
+        let fake = Arc::new(FakeLanguage::default());
+        let perspective = neighbourhood_perspective(&fake).await;
+        let refused = padded(REFUSED, "pad", refused_bytes);
+        let after = padded("after", "after-pad", MAX_COMMIT_BYTES / 5);
+        assert_eq!(
+            serde_json::to_string(&refused).unwrap().len() > MAX_COMMIT_BYTES,
+            refused_bytes > MAX_COMMIT_BYTES
+        );
+        enqueue(&perspective, &refused);
+        enqueue(&perspective, &after);
+        let (_, selected) = Ad4mDb::with_global_instance(|db| {
+            db.get_pending_diffs_by_size(&perspective.uuid, MAX_COMMIT_BYTES, None)
+        })
+        .unwrap();
+        assert_eq!(selected.len(), 1, "{} bytes: selected alone", refused_bytes);
+        let task = start_loop(&perspective);
+
+        let drained = run_until(Duration::from_secs(60), || pending(&perspective) == 0).await;
+        task.abort();
+
+        assert!(
+            drained.is_some(),
+            "{} bytes: {} diffs still pending after {} commit attempts",
+            refused_bytes,
+            pending(&perspective),
+            fake.attempts()
+        );
+        let sent: Vec<String> = after
+            .additions
+            .iter()
+            .map(|l| format!("+{}", l.data.target))
+            .collect();
+        assert_eq!(fake.committed(), sent, "{} bytes", refused_bytes);
+        let parked = parked_targets(&perspective);
+        assert_eq!(parked.first().map(String::as_str), Some(REFUSED));
+        assert_eq!(
+            parked.len(),
+            refused.additions.len(),
+            "the whole refused diff is kept"
+        );
+    }
+}
+
+/// A slice of a row above the cap that fails once is sent again before the next
+/// row: a transient failure parks nothing, and the row's links all arrive, in
+/// order, before the next row's.
+#[tokio::test(start_paused = true)]
+async fn a_slice_that_fails_once_is_sent_again_before_the_next_row() {
+    let fake = Arc::new(FakeLanguage::default());
+    // The second slice of the large row fails once.
+    fake.fail_attempt.store(2, Ordering::SeqCst);
+    let perspective = neighbourhood_perspective(&fake).await;
+    let large = padded("large", "pad", MAX_COMMIT_BYTES * 12 / 5);
+    enqueue(&perspective, &large);
+    enqueue(&perspective, &add("small"));
+    let task = start_loop(&perspective);
+
+    let drained = run_until(Duration::from_secs(60), || pending(&perspective) == 0).await;
+    task.abort();
+
+    assert!(drained.is_some(), "{} still pending", pending(&perspective));
+    assert_eq!(parked_targets(&perspective), Vec::<String>::new());
+    let expected: Vec<String> = large
+        .additions
+        .iter()
+        .map(|l| format!("+{}", l.data.target))
+        .chain(["+small".to_string()])
+        .collect();
+    assert_eq!(fake.committed(), expected);
+}
+
+/// A diff above the cap through `commit()`, with the queue empty, reaches the
+/// language only in commits of at most `MAX_COMMIT_BYTES` (a larger link
+/// alone), all its links in order, before a diff committed after it.
+#[tokio::test(start_paused = true)]
+async fn a_commit_above_the_cap_reaches_the_language_in_batches_within_it() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    let mut large = padded("large", "pad", MAX_COMMIT_BYTES * 12 / 5);
+    large.additions.insert(
+        1,
+        link("did:key:alice", &"x".repeat(MAX_COMMIT_BYTES * 3 / 2)),
+    );
+    assert!(serde_json::to_string(&large).unwrap().len() > MAX_COMMIT_BYTES);
+
+    perspective.commit(&large).await.unwrap();
+    perspective.commit(&add("after")).await.unwrap();
+    let task = start_loop(&perspective);
+    let drained = run_until(Duration::from_secs(60), || pending(&perspective) == 0).await;
+    task.abort();
+
+    assert!(drained.is_some(), "{} still pending", pending(&perspective));
+    let bytes = fake.bytes.lock().unwrap().clone();
+    let batches = fake.batches.lock().unwrap().clone();
+    assert!(batches.len() > 2, "split into commits: {:?}", batches);
+    for (size, links) in bytes.iter().zip(&batches) {
+        assert!(
+            *size <= MAX_COMMIT_BYTES || *links == 1,
+            "a commit of {} links has {} bytes",
+            links,
+            size
+        );
+    }
+    let expected: Vec<String> = large
+        .additions
+        .iter()
+        .map(|l| format!("+{}", l.data.target))
+        .chain(["+after".to_string()])
+        .collect();
+    assert_eq!(fake.committed(), expected);
+}
+
+/// A slice the language accepts is not taken for refused when the write that
+/// keeps the rest of its row fails: nothing is parked, and the row goes again
+/// before the next row.
+#[tokio::test(start_paused = true)]
+async fn a_failed_write_after_an_accepted_slice_parks_nothing() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    let large = padded("large", "pad", MAX_COMMIT_BYTES * 12 / 5);
+    enqueue(&perspective, &large);
+    enqueue(&perspective, &add("small"));
+    let sql = |sql: &str| Ad4mDb::with_global_instance(|db| db.execute_batch(sql)).unwrap();
+    sql(
+        "CREATE TEMP TRIGGER fail_write BEFORE UPDATE OF additions ON perspective_diff \
+         BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END;",
+    );
+
+    assert!(perspective.commit_pending_diffs().await.is_err());
+    sql("DROP TRIGGER temp.fail_write;");
+    while pending(&perspective) > 0 {
+        perspective.commit_pending_diffs().await.unwrap();
+    }
+
+    assert_eq!(parked_targets(&perspective), Vec::<String>::new());
+    assert_eq!(fake.committed().last().map(String::as_str), Some("+small"));
+    let mut expected: Vec<String> = large
+        .additions
+        .iter()
+        .map(|l| l.data.target.clone())
+        .chain(["small".to_string()])
+        .collect();
+    expected.sort();
+    assert_eq!(fake.held_targets(), expected);
+}
+
+/// A row selected alone that fails twice while the language accepts the next
+/// row is parked before the next row leaves the queue. When the park fails, the
+/// next row stays queued and goes again after the older row: the older row's
+/// removal of a link does not undo the next row's addition of it.
+#[tokio::test(start_paused = true)]
+async fn a_failed_park_keeps_the_accepted_next_row_queued() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    let older = PerspectiveDiff {
+        removals: vec![link("did:key:alice", "x")],
+        ..padded("old", "pad", MAX_COMMIT_BYTES * 9 / 10)
+    };
+    let next = padded("x", "next-pad", MAX_COMMIT_BYTES / 5);
+    enqueue(&perspective, &older);
+    enqueue(&perspective, &next);
+    let (_, ids) =
+        Ad4mDb::with_global_instance(|db| db.get_pending_diffs(&perspective.uuid, None)).unwrap();
+    // Both sends of the older row fail; the language accepts the next row.
+    fake.fail_next.store(2, Ordering::SeqCst);
+    let sql = |sql: &str| Ad4mDb::with_global_instance(|db| db.execute_batch(sql)).unwrap();
+    sql(
+        "CREATE TEMP TRIGGER fail_park BEFORE UPDATE OF is_pending ON perspective_diff \
+         BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END;",
+    );
+
+    assert!(perspective.commit_pending_diffs().await.is_err());
+    assert_eq!(fake.attempts(), 3);
+    let next_row =
+        Ad4mDb::with_global_instance(|db| db.get_pending_diffs_among(&perspective.uuid, &ids[1..]))
+            .unwrap();
+    assert_eq!(next_row, next, "the next row is still queued, unchanged");
+    sql("DROP TRIGGER temp.fail_park;");
+    while pending(&perspective) > 0 {
+        perspective.commit_pending_diffs().await.unwrap();
+    }
+
+    assert!(
+        fake.held_targets().contains(&"x".to_string()),
+        "the next row's addition stands"
+    );
+}
+
+/// One queued diff above `MAX_COMMIT_BYTES` (a share of thousands of links)
+/// goes in commits of at most the cap, removals first, then additions, each
+/// link once. A batch that fails is the only one sent again: the batches
+/// committed before it are not.
+#[tokio::test(start_paused = true)]
+async fn one_large_queued_diff_goes_in_bounded_batches_and_a_failure_resends_only_its_batch() {
+    let fake = Arc::new(FakeLanguage::default());
+    // The second batch fails once.
+    fake.fail_attempt.store(2, Ordering::SeqCst);
+    let perspective = neighbourhood_perspective(&fake).await;
+    let pad = link_pad();
+    let added = targets(&format!("add-{}-", pad), 2_500);
+    let removed = targets(&format!("rm-{}-", pad), 500);
+    let diff = PerspectiveDiff {
+        additions: added.iter().map(|t| link("did:key:alice", t)).collect(),
+        removals: removed.iter().map(|t| link("did:key:alice", t)).collect(),
+    };
+    assert!(serde_json::to_string(&diff).unwrap().len() > 3 * MAX_COMMIT_BYTES);
+    enqueue(&perspective, &diff);
+
+    let task = start_loop(&perspective);
+    let drained = run_until(Duration::from_secs(60), || pending(&perspective) == 0).await;
+    task.abort();
+
+    assert!(drained.is_some(), "{} still pending", pending(&perspective));
+    let bytes = fake.bytes.lock().unwrap().clone();
+    assert!(bytes.len() >= 4, "batches: {:?}", bytes);
+    assert!(
+        bytes.iter().all(|b| *b <= MAX_COMMIT_BYTES),
+        "a batch above the cap: {:?}",
+        bytes
+    );
+    assert_eq!(fake.attempts(), bytes.len() + 1, "one failed attempt");
+    let expected: Vec<String> = removed
+        .iter()
+        .map(|t| format!("-{}", t))
+        .chain(added.iter().map(|t| format!("+{}", t)))
+        .collect();
+    // The fake records each commit's additions, then its removals; a receiver
+    // applies a commit's removals first.
+    let committed = fake.committed();
+    let mut sent = Vec::new();
+    let mut at = 0;
+    for count in fake.batches.lock().unwrap().iter() {
+        let batch = &committed[at..at + count];
+        sent.extend(batch.iter().filter(|op| op.starts_with('-')).cloned());
+        sent.extend(batch.iter().filter(|op| op.starts_with('+')).cloned());
+        at += count;
+    }
+    assert_eq!(sent, expected, "every link once, removals first, in order");
 }
 
 /// Queue `diffs` as one burst, run the commit loop until the queue drains, and
@@ -1193,6 +1542,276 @@ async fn the_push_after_publish_sends_the_whole_shared_set() {
     assert_eq!(fake.committed().len(), 100);
 }
 
+/// A shared set above `MAX_COMMIT_BYTES` goes after a publish in commits of at
+/// most the cap, and when that push fails it is queued in rows of at most the
+/// cap: no commit and no queued row holds the whole set.
+#[tokio::test(start_paused = true)]
+async fn a_large_shared_set_goes_and_queues_in_batches_of_the_cap() {
+    let prefix = format!("{}-", link_pad());
+
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    store_many_shared(&perspective, &prefix, 3_000);
+    *perspective.link_language.write().await = Some(rendering_language(&fake, vec![]));
+    assert!(perspective.share_links_after_publish().await);
+    assert_eq!(fake.committed().len(), 3_000);
+    let bytes = fake.bytes.lock().unwrap().clone();
+    assert!(bytes.len() >= 3, "{bytes:?}");
+    assert!(bytes.iter().all(|b| *b <= MAX_COMMIT_BYTES), "{bytes:?}");
+
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    store_many_shared(&perspective, &prefix, 3_000);
+    fake.fail_next.store(1, Ordering::SeqCst);
+    *perspective.link_language.write().await = Some(rendering_language(&fake, vec![]));
+    assert!(perspective.share_links_after_publish().await);
+    assert!(fake.committed().is_empty());
+    let (_, ids) =
+        Ad4mDb::with_global_instance(|db| db.get_pending_diffs(&perspective.uuid, None)).unwrap();
+    assert!(ids.len() >= 3, "{ids:?}");
+    for id in &ids {
+        let row = Ad4mDb::with_global_instance(|db| {
+            db.get_pending_diffs_among(&perspective.uuid, &[*id])
+        })
+        .unwrap();
+        assert!(serde_json::to_string(&row).unwrap().len() <= MAX_COMMIT_BYTES);
+    }
+    assert_eq!(queued_targets(&perspective).len(), 3_000);
+}
+
+/// A push after publish whose second commit fails (a link server's rate
+/// limit) queues that batch and the ones after it, not the batch the room
+/// took: a large publish does not send its first commits twice.
+#[tokio::test(start_paused = true)]
+async fn a_push_after_publish_that_fails_midway_queues_only_the_batches_not_sent() {
+    let prefix = format!("{}-", link_pad());
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    store_many_shared(&perspective, &prefix, 3_000);
+    fake.fail_attempt.store(2, Ordering::SeqCst);
+    *perspective.link_language.write().await = Some(rendering_language(&fake, vec![]));
+
+    assert!(perspective.share_links_after_publish().await);
+    let committed: HashSet<String> = fake
+        .committed()
+        .iter()
+        .map(|c| c.trim_start_matches('+').to_string())
+        .collect();
+    let queued: HashSet<String> = queued_targets(&perspective).into_iter().collect();
+    assert!(
+        !committed.is_empty() && committed.len() < 3_000,
+        "{}",
+        committed.len()
+    );
+    assert!(
+        committed.is_disjoint(&queued),
+        "a committed link is queued again"
+    );
+    assert_eq!(committed.len() + queued.len(), 3_000);
+}
+
+/// A push after publish of 3,000 large links (several batches) whose first
+/// commit, while in flight, sees the user remove a link of a later batch: the
+/// store drops it and its removal is queued, as `remove_link` does. Returns
+/// the removed link.
+async fn push_after_publish_with_a_removal_during_the_first_batch(
+    fake: &Arc<FakeLanguage>,
+) -> (PerspectiveInstance, LinkExpression) {
+    let prefix = format!("{}-", link_pad());
+    let perspective = neighbourhood_perspective(fake).await;
+    let shared = store_many_shared(&perspective, &prefix, 3_000);
+    let removed = Arc::new(std::sync::Mutex::new(None::<LinkExpression>));
+    let store = perspective.sparql_store.clone();
+    let uuid = perspective.uuid.clone();
+    let fake_in = fake.clone();
+    let removed_in = removed.clone();
+    *perspective.link_language.write().await = Some(
+        Language::with_test_commit(
+            "fake-link-language".to_string(),
+            Arc::new(move |diff: PerspectiveDiff| {
+                let mut removed = removed_in.lock().unwrap();
+                if removed.is_none() {
+                    let in_first: HashSet<_> = diff.additions.iter().map(link_identity).collect();
+                    let later = shared
+                        .iter()
+                        .find(|l| !in_first.contains(&link_identity(l)))
+                        .expect("the push has more than one batch")
+                        .clone();
+                    store.remove_link(&later).unwrap();
+                    let removal = PerspectiveDiff {
+                        additions: vec![],
+                        removals: vec![later.clone()],
+                    };
+                    Ad4mDb::with_global_instance(|db| db.add_pending_diff(&uuid, &removal))
+                        .unwrap();
+                    *removed = Some(later);
+                }
+                fake_in.commit(diff)
+            }),
+        )
+        .with_test_render(Arc::new(|| Ok(Some(Perspective { links: vec![] })))),
+    );
+
+    assert!(perspective.share_links_after_publish().await);
+    let removed = removed.lock().unwrap().clone().expect("a link was removed");
+    (perspective, removed)
+}
+
+/// A link removed while an earlier batch of the push after publish is in
+/// flight is not sent by a later batch: the link server keeps no tombstone,
+/// so the addition after the removal would bring it back for every member.
+#[tokio::test(start_paused = true)]
+async fn a_link_removed_during_the_push_after_publish_is_not_sent_by_a_later_batch() {
+    let fake = Arc::new(FakeLanguage::default());
+    let (_perspective, removed) =
+        push_after_publish_with_a_removal_during_the_first_batch(&fake).await;
+
+    assert!(fake.attempts() >= 3, "{}", fake.attempts());
+    assert!(
+        !fake
+            .committed()
+            .contains(&format!("+{}", removed.data.target)),
+        "a later batch sent the removed link"
+    );
+    assert_eq!(fake.committed().len(), 2_999);
+}
+
+/// When a later batch fails, the batches queued in its place do not hold a
+/// link removed while an earlier batch was in flight: the queue would send
+/// its addition after its removal and bring it back for every member.
+#[tokio::test(start_paused = true)]
+async fn a_link_removed_during_the_push_after_publish_is_not_queued_after_a_failure() {
+    let fake = Arc::new(FakeLanguage::default());
+    fake.fail_attempt.store(2, Ordering::SeqCst);
+    let (perspective, removed) =
+        push_after_publish_with_a_removal_during_the_first_batch(&fake).await;
+
+    let unsent =
+        Ad4mDb::with_global_instance(|db| db.get_unsent_additions(&perspective.uuid)).unwrap();
+    assert!(
+        !unsent.is_empty(),
+        "the batches after the failure are queued"
+    );
+    assert!(
+        !unsent
+            .iter()
+            .any(|l| link_identity(l) == link_identity(&removed)),
+        "the removed link is queued after its removal"
+    );
+    assert_eq!(fake.committed().len() + unsent.len(), 2_999);
+}
+
+/// A link removed while a failed push after publish queues the rest stays
+/// removed. A removal (`remove_link`) writes the store under `persist_lock`,
+/// then queues its removal; when that lands between the push's store check and
+/// its queue write, the removal is queued before the addition, the queue keeps
+/// the newest operation, and the link comes back for every member. The step
+/// between the check and the write removes the link at once when it can, else
+/// as soon as it can.
+#[tokio::test(start_paused = true)]
+async fn a_link_removed_while_a_failed_push_queues_the_rest_stays_removed() {
+    fn remove(perspective: &PerspectiveInstance, link: &LinkExpression) {
+        perspective.sparql_store.remove_link(link).unwrap();
+        enqueue(
+            perspective,
+            &PerspectiveDiff::from_removals(vec![link.clone()]),
+        );
+    }
+
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    let shared = store_many_shared(&perspective, "shared-", 3);
+    fake.fail_next.store(1, Ordering::SeqCst);
+    *perspective.link_language.write().await = Some(rendering_language(&fake, vec![]));
+    let removing = Arc::new(std::sync::Mutex::new(None));
+    let (p, removed, removing_in) = (perspective.clone(), shared[1].clone(), removing.clone());
+    crate::perspectives::fallback_sync::test_hooks::between_check_and_queue(move || {
+        if let Ok(_persisting) = p.persist_lock.try_lock() {
+            remove(&p, &removed);
+        } else {
+            let p = p.clone();
+            *removing_in.lock().unwrap() = Some(std::thread::spawn(move || {
+                let _persisting = p.persist_lock.lock().unwrap();
+                remove(&p, &removed);
+            }));
+        }
+    });
+
+    assert!(perspective.share_links_after_publish().await);
+    if let Some(removal) = removing.lock().unwrap().take() {
+        removal.join().unwrap();
+    }
+
+    let mut queued = queued_targets(&perspective);
+    queued.sort();
+    assert_eq!(
+        queued,
+        vec![shared[0].data.target.clone(), shared[2].data.target.clone()],
+        "the removed link is queued to be sent again"
+    );
+}
+
+/// A push after publish whose second commit fails, and whose queue write of
+/// the rest fails after some of it is queued, loses no link: the push returns
+/// false, and `share_links_after_publish` queues every shared link no queued
+/// diff holds. The batch the room took is queued again; the link server takes
+/// each hash once. The first queue write fails on the last link (in the last
+/// batch) once; the fall-through's write of it goes through.
+#[tokio::test(start_paused = true)]
+async fn a_failed_queue_write_after_a_partial_push_loses_no_link() {
+    let prefix = format!("{}-", link_pad());
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    let shared = store_many_shared(&perspective, &prefix, 4_000);
+    fake.fail_attempt.store(2, Ordering::SeqCst);
+    *perspective.link_language.write().await = Some(rendering_language(&fake, vec![]));
+    let last = perspective
+        .sparql_store
+        .get_all_links(&EvalStop::none())
+        .unwrap()
+        .pop()
+        .map(|l| LinkExpression::from(l).data.target)
+        .unwrap();
+    // RAISE(FAIL) keeps the trigger's own insert: the trigger fails one write.
+    Ad4mDb::with_global_instance(|db| {
+        db.execute_batch(&format!(
+            "CREATE TEMP TABLE queue_failed (at INTEGER); \
+             CREATE TEMP TRIGGER fail_queue BEFORE INSERT ON perspective_diff \
+             WHEN instr(NEW.additions, '\"{last}\"') > 0 AND NOT EXISTS (SELECT 1 FROM queue_failed) \
+             BEGIN INSERT INTO queue_failed VALUES (1); SELECT RAISE(FAIL, 'disk full'); END;"
+        ))
+    })
+    .unwrap();
+
+    let shared_after_publish = perspective.share_links_after_publish().await;
+    Ad4mDb::with_global_instance(|db| {
+        db.execute_batch("DROP TRIGGER fail_queue; DROP TABLE queue_failed")
+    })
+    .unwrap();
+    assert!(shared_after_publish);
+    let committed: HashSet<String> = fake
+        .committed()
+        .iter()
+        .map(|c| c.trim_start_matches('+').to_string())
+        .collect();
+    let queued: HashSet<String> = queued_targets(&perspective).into_iter().collect();
+    assert!(!committed.is_empty(), "the first batch is sent");
+    assert!(
+        !committed.is_disjoint(&queued),
+        "the queue write of the rest failed, and the fall-through queued every unsent link, the sent batch too"
+    );
+    let lost: Vec<_> = shared
+        .iter()
+        .map(|l| &l.data.target)
+        .filter(|t| !committed.contains(*t) && !queued.contains(*t))
+        .collect();
+    assert!(
+        lost.is_empty(),
+        "{} links are neither sent nor queued",
+        lost.len()
+    );
+}
+
 /// The push after publish can fail: the language refuses the commit, or does
 /// not know the room yet (`render()` null while its first render is stored).
 /// The background fallback refuses a push of the whole set, so the creator's
@@ -1270,6 +1889,58 @@ async fn the_fallback_loop_never_pushes_from_an_old_languages_short_mirror() {
     );
 }
 
+/// While the queue holds diffs, the fallback loop does not ask the language
+/// what the room lacks: the queue sends those links, and a pass would hold
+/// `share_links_mutex`, which each commit of the queue needs. The first pass
+/// after the queue is empty sends the link no diff holds.
+#[tokio::test(start_paused = true)]
+async fn the_fallback_loop_waits_until_the_queue_is_empty() {
+    let fake = Arc::new(FakeLanguage::default());
+    fake.down.store(true, Ordering::SeqCst);
+    let perspective = neighbourhood_perspective(&fake).await;
+    store_shared(&perspective, "queued");
+    store_shared(&perspective, "missing");
+    enqueue(&perspective, &add("queued"));
+    let renders = Arc::new(AtomicUsize::new(0));
+    let (f, r, rendered) = (fake.clone(), renders.clone(), fake.clone());
+    *perspective.link_language.write().await = Some(
+        Language::with_test_commit(
+            "fake-link-language".to_string(),
+            Arc::new(move |diff| f.commit(diff)),
+        )
+        // The remote holds what the language accepted so far.
+        .with_test_render(Arc::new(move || {
+            r.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(Perspective {
+                links: rendered
+                    .committed()
+                    .iter()
+                    .filter_map(|c| c.strip_prefix('+'))
+                    .map(|target| link("did:key:alice", target))
+                    .collect(),
+            }))
+        })),
+    );
+
+    let looping = perspective.clone();
+    let fallback = tokio::spawn(async move { looping.fallback_sync_loop().await });
+    tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+    assert_eq!(renders.load(Ordering::SeqCst), 0, "no pass while queued");
+
+    fake.down.store(false, Ordering::SeqCst);
+    let queue = start_loop(&perspective);
+    run_until(Duration::from_secs(120), || {
+        fake.committed().contains(&"+missing".to_string())
+    })
+    .await
+    .expect("the first pass after the queue drains sends the missing link");
+    perspective.is_teardown.store(true, Ordering::Release);
+    queue.await.unwrap();
+    fallback.await.unwrap();
+
+    assert_eq!(fake.committed(), vec!["+queued", "+missing"]);
+}
+
 /// A failed push after publish queues the shared links no queued or parked
 /// diff holds: a link already waiting in the queue is not queued twice, so
 /// the queue sends it once.
@@ -1322,4 +1993,346 @@ async fn an_offline_backlog_larger_than_half_the_shared_set_goes_through_the_que
         .expect("the queue drains the backlog");
     task.abort();
     assert_eq!(fake.committed().len(), 80);
+}
+
+/// #1991: a language that answers `perspectiveSyncMissing` is asked which of
+/// the shared links it lacks, in batches of at most `MISSING_BATCH`, never for
+/// the whole room (`missing_language`'s `render` panics). The answers of all
+/// batches are combined, and a second ask of just the candidates (the fence)
+/// precedes the commit.
+#[tokio::test(start_paused = true)]
+async fn the_fallback_sync_asks_what_is_missing_in_batches() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    let shared = store_many_shared(&perspective, "l", 1_203);
+    let lacking = ["l7", "l600", "l1202"];
+    let remote = MissingRemote::holding(
+        shared
+            .iter()
+            .filter(|l| !lacking.contains(&l.data.target.as_str()))
+            .cloned()
+            .collect(),
+    );
+    *perspective.link_language.write().await = Some(missing_language(&fake, &remote));
+
+    assert!(perspective.ensure_public_links_are_shared().await);
+
+    assert_eq!(remote.ask_sizes(), vec![500, 500, 203, 3]);
+    let mut committed = fake.committed();
+    committed.sort();
+    assert_eq!(committed, vec!["+l1202", "+l600", "+l7"]);
+    assert_eq!(fake.attempts(), 1, "one commit");
+}
+
+/// A null answer to any ask, a batch of the scan or the fence, means the
+/// language does not know the remote: the pass commits nothing and fails.
+#[tokio::test(start_paused = true)]
+async fn a_null_missing_answer_commits_nothing() {
+    for null_at in 0..4 {
+        let fake = Arc::new(FakeLanguage::default());
+        let perspective = neighbourhood_perspective(&fake).await;
+        let shared = store_many_shared(&perspective, "l", 1_203);
+        let remote = Arc::new(MissingRemote {
+            held: std::sync::Mutex::new(shared[3..].to_vec()),
+            null_at: Some(null_at),
+            ..Default::default()
+        });
+        *perspective.link_language.write().await = Some(missing_language(&fake, &remote));
+
+        assert!(
+            !perspective.ensure_public_links_are_shared().await,
+            "null at ask {null_at}"
+        );
+        assert_eq!(
+            fake.attempts(),
+            0,
+            "null at ask {null_at}: nothing committed"
+        );
+        assert_eq!(
+            remote.ask_sizes().len(),
+            null_at + 1,
+            "no ask after the null"
+        );
+    }
+}
+
+/// The refusal counts the candidates of all batches together: 12,303 of
+/// 12,803 missing is refused, though no single batch of 500 is most of the
+/// shared set. A refused pass does not ask the fence either.
+#[tokio::test(start_paused = true)]
+async fn the_fallback_sync_refuses_most_of_the_shared_set_over_all_batches() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    let shared = store_many_shared(&perspective, "l", 12_803);
+    let remote = MissingRemote::holding(shared[..500].to_vec());
+    *perspective.link_language.write().await = Some(missing_language(&fake, &remote));
+
+    assert!(!perspective.ensure_public_links_are_shared().await);
+
+    assert_eq!(fake.attempts(), 0, "nothing is committed");
+    assert_eq!(remote.ask_sizes().len(), 26, "the scan only, no fence");
+}
+
+/// A minority of the shared set across batches still goes through.
+#[tokio::test(start_paused = true)]
+async fn the_fallback_sync_sends_a_minority_found_over_several_batches() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    let shared = store_many_shared(&perspective, "l", 1_100);
+    let remote = MissingRemote::holding(shared[..700].to_vec());
+    *perspective.link_language.write().await = Some(missing_language(&fake, &remote));
+
+    assert!(perspective.ensure_public_links_are_shared().await);
+
+    assert_eq!(remote.ask_sizes(), vec![500, 500, 100, 400]);
+    assert_eq!(fake.committed().len(), 400);
+}
+
+/// The fence: a candidate the remote gains between the scan and the second
+/// ask (another member's copy, or our own commit applied meanwhile) is not
+/// committed again.
+#[tokio::test(start_paused = true)]
+async fn a_link_the_remote_gains_before_the_fence_is_not_committed() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    let shared = store_many_shared(&perspective, "l", 10);
+    let remote = MissingRemote::holding(shared[3..].to_vec());
+    *remote.gains.lock().unwrap() = Some((0, shared[1].clone()));
+    *perspective.link_language.write().await = Some(missing_language(&fake, &remote));
+
+    assert!(perspective.ensure_public_links_are_shared().await);
+
+    assert_eq!(remote.ask_sizes(), vec![10, 3]);
+    let mut committed = fake.committed();
+    committed.sort();
+    assert_eq!(committed, vec!["+l0", "+l2"]);
+}
+
+/// A fence that finds nothing left commits nothing.
+#[tokio::test(start_paused = true)]
+async fn a_fence_that_finds_nothing_missing_commits_nothing() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    let shared = store_many_shared(&perspective, "l", 10);
+    let remote = MissingRemote::holding(shared[1..].to_vec());
+    *remote.gains.lock().unwrap() = Some((0, shared[0].clone()));
+    *perspective.link_language.write().await = Some(missing_language(&fake, &remote));
+
+    assert!(perspective.ensure_public_links_are_shared().await);
+
+    assert_eq!(remote.ask_sizes(), vec![10, 1]);
+    assert_eq!(fake.attempts(), 0);
+}
+
+/// The store and the queue can change while the language is asked, up to the
+/// last ask (the fence). A link removed meanwhile is not sent: the link server
+/// keeps no tombstone, so a commit would bring it back for every member. A
+/// link a commit queued meanwhile is left to the queue.
+#[tokio::test(start_paused = true)]
+async fn links_removed_or_queued_during_the_fence_are_not_committed() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    let shared = store_many_shared(&perspective, "l", 10);
+    let remote = MissingRemote::holding(shared[3..].to_vec());
+    let store = perspective.sparql_store.clone();
+    let uuid = perspective.uuid.clone();
+    let removed = shared[0].clone();
+    let fake_in = fake.clone();
+    let remote_in = remote.clone();
+    let asks = Arc::new(AtomicUsize::new(0));
+    *perspective.link_language.write().await = Some(
+        Language::with_test_commit(
+            "fake-link-language".to_string(),
+            Arc::new(move |diff| fake_in.commit(diff)),
+        )
+        .with_test_missing(Arc::new(move |links| {
+            // During the fence, the user removes l0 and a commit queues l1.
+            if asks.fetch_add(1, Ordering::SeqCst) == 1 {
+                store.remove_link(&removed).unwrap();
+                Ad4mDb::with_global_instance(|db| db.add_pending_diff(&uuid, &add("l1"))).unwrap();
+            }
+            Ok(remote_in.missing(links))
+        })),
+    );
+
+    assert!(perspective.ensure_public_links_are_shared().await);
+
+    assert_eq!(
+        remote.ask_sizes(),
+        vec![10, 3],
+        "l0 and l1 are still asked in the fence"
+    );
+    assert_eq!(fake.committed(), vec!["+l2"]);
+}
+
+/// Queued and parked links belong to the queue: they are never asked about
+/// and never sent by the fallback.
+#[tokio::test(start_paused = true)]
+async fn the_missing_ask_leaves_queued_and_parked_links_to_the_queue() {
+    let fake = Arc::new(FakeLanguage::default());
+    fake.fail_next.store(2, Ordering::SeqCst);
+    let perspective = neighbourhood_perspective(&fake).await;
+    enqueue(&perspective, &add("a"));
+    enqueue(&perspective, &add("b"));
+    let task = start_loop(&perspective);
+    run_until(Duration::from_secs(60), || pending(&perspective) == 0)
+        .await
+        .expect("the queue drains");
+    task.abort();
+    assert_eq!(parked_targets(&perspective), vec!["a"]);
+    enqueue(&perspective, &add("queued"));
+
+    for target in ["a", "b", "queued", "missing"] {
+        store_shared(&perspective, target);
+    }
+    let remote = MissingRemote::holding(vec![link("did:key:alice", "b")]);
+    *perspective.link_language.write().await = Some(missing_language(&fake, &remote));
+
+    assert!(perspective.ensure_public_links_are_shared().await);
+
+    assert!(!remote.asked("a"), "the parked link is not asked about");
+    assert!(
+        !remote.asked("queued"),
+        "the queued link is not asked about"
+    );
+    assert_eq!(fake.committed(), vec!["+b", "+missing"]);
+    assert_eq!(pending(&perspective), 1);
+}
+
+/// A queued diff that names a stored link with `""` for its predicate holds
+/// that link (the store reads it back as none), so it is not asked about.
+/// The stored link is asked as stored; a remote that holds it with `""`
+/// holds it.
+#[tokio::test(start_paused = true)]
+async fn the_missing_ask_matches_an_empty_predicate_to_none() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    let with_predicate = |target: &str, predicate: Option<&str>| LinkExpression {
+        data: Link {
+            predicate: predicate.map(str::to_string),
+            ..link("did:key:alice", target).data
+        },
+        ..link("did:key:alice", target)
+    };
+    for target in ["queued", "plain"] {
+        perspective
+            .sparql_store
+            .add_link(&LinkExpression {
+                status: Some(LinkStatus::Shared),
+                ..with_predicate(target, None)
+            })
+            .unwrap();
+    }
+    enqueue(
+        &perspective,
+        &PerspectiveDiff {
+            additions: vec![with_predicate("queued", Some(""))],
+            removals: vec![],
+        },
+    );
+    let remote = MissingRemote::holding(vec![with_predicate("plain", Some(""))]);
+    *perspective.link_language.write().await = Some(missing_language(&fake, &remote));
+
+    assert!(perspective.ensure_public_links_are_shared().await);
+
+    assert!(!remote.asked("queued"));
+    assert!(remote.asked("plain"));
+    assert_eq!(fake.attempts(), 0, "{:?}", fake.committed());
+}
+
+/// The links the fallback asks about are the store's copies, read back from
+/// SPARQL. server-link-language's `missing` keys a link by its exact strings
+/// (`hashLink`: source, predicate or null, target, author, timestamp), with no
+/// normalising. So the copies must keep those strings exactly, or a link the
+/// room holds reads as missing on every pass. The remote here keys links the
+/// same way and holds the links as they were written: a fractional-second
+/// timestamp with an offset, literal and unicode targets, and no predicate.
+#[tokio::test(start_paused = true)]
+async fn the_store_copy_of_a_link_matches_the_remote_s_exact_strings() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    let written: Vec<LinkExpression> = [
+        (
+            "2026-11-28T01:02:03.456789123+00:00",
+            "literal://string:caf%C3%A9%20%E2%98%95",
+            Some("ad4m://has"),
+        ),
+        ("2026-11-28T01:02:03Z", "literal://number:1.50", None),
+        (
+            "2026-11-28T01:02:03.4+10:00",
+            "ad4m://café ☕",
+            Some("flux://has_message"),
+        ),
+    ]
+    .into_iter()
+    .map(|(timestamp, target, predicate)| LinkExpression {
+        timestamp: timestamp.to_string(),
+        data: Link {
+            source: "ad4m://self".to_string(),
+            predicate: predicate.map(str::to_string),
+            target: target.to_string(),
+        },
+        ..link("did:key:alice", target)
+    })
+    .collect();
+    for link in &written {
+        perspective
+            .sparql_store
+            .add_link(&LinkExpression {
+                status: Some(LinkStatus::Shared),
+                ..link.clone()
+            })
+            .unwrap();
+    }
+    let key = |l: &LinkExpression| {
+        serde_json::json!({
+            "source": l.data.source,
+            "predicate": l.data.predicate,
+            "target": l.data.target,
+            "author": l.author,
+            "timestamp": l.timestamp,
+        })
+        .to_string()
+    };
+    let held: HashSet<String> = written.iter().map(key).collect();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let asked_in = asked.clone();
+    let fake_in = fake.clone();
+    *perspective.link_language.write().await = Some(
+        Language::with_test_commit(
+            "fake-link-language".to_string(),
+            Arc::new(move |diff| fake_in.commit(diff)),
+        )
+        .with_test_missing(Arc::new(move |links| {
+            asked_in.lock().unwrap().extend(links.iter().map(key));
+            Ok(Some(
+                links
+                    .iter()
+                    .filter(|l| !held.contains(&key(l)))
+                    .cloned()
+                    .collect(),
+            ))
+        })),
+    );
+
+    assert!(perspective.ensure_public_links_are_shared().await);
+
+    assert_eq!(asked.lock().unwrap().len(), 3, "every copy is asked about");
+    assert_eq!(fake.attempts(), 0, "{:?}", fake.committed());
+}
+
+/// The creator's push after publish takes the missing path too and sends the
+/// whole set: the refusal is for the background fallback only.
+#[tokio::test(start_paused = true)]
+async fn the_push_after_publish_asks_what_is_missing() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    store_many_shared(&perspective, "l", 600);
+    let remote = MissingRemote::holding(vec![]);
+    *perspective.link_language.write().await = Some(missing_language(&fake, &remote));
+
+    assert!(perspective.share_links_after_publish().await);
+
+    assert_eq!(remote.ask_sizes(), vec![500, 100, 500, 100]);
+    assert_eq!(fake.committed().len(), 600);
 }

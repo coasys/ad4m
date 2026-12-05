@@ -10,7 +10,7 @@ ring 2 compiles unchanged. `perspectives/mod.rs` declares `interpretation.rs` an
 | `languages/` | `capability`, `error`, `literal`, `byte_array` | `LanguageController` (a language the host registered takes calls through `crate::language_host`; `language_by_ref`, `install_language` and the system-language wait delegate to `language_host::install`'s records; the rest keeps `NotAvailable`/`NotFound`), `Language` (the host-reported capability set: `has()` as native, the native absent answer for the rest) |
 | `ai_service.rs` | — | `AIService` (never there), config AI keys as opaque JSON, `CreditGate`, `ProgressEvent`, `Backend`, three pure helpers |
 | `ai_sessions.rs` | `types` | `ai_session_store()` (a database lookup, as native) |
-| `identity.rs` | `types` | `service()` always 503, no `did:scid` |
+| `identity.rs` | `types`, `verdict`; `check_signed*` verify for real (see below) | `service()` always 503, no `did:scid`, no anchor, no key map |
 | `runtime_service.rs` | `notification_access` | `RuntimeService` without a seed |
 | `holochain_service.rs`, `email_service.rs` | — | errors |
 | `sfu.rs`, `config_rpc.rs` | `sfu/types.rs` | payload types only |
@@ -23,6 +23,24 @@ Rules:
 - Same signatures as native. A stub returns `NotAvailable` ("... is not available in the web
   executor") or the native "absent" answer; it never panics (no `unimplemented!`, `todo!`,
   `unwrap`).
+  Exception: `identity::check_signed*` do real work (they verify the signature) and so
+  return verdicts, not an "absent" answer.
+
+## Link verdicts on wasm32 (`identity.rs`)
+
+Every signer's log is `SignerLog::Unknown` (the tab holds no key map):
+
+| Link | Verdict |
+|---|---|
+| bad, empty or non-hex signature; author not a `did:key` | `invalid:badSignature` (as native) |
+| good signature, no anchor, signed by one of this executor's agents in the write call (`check_signed_own`) | `valid`, `person: None` |
+| good signature, no anchor, any other signer or path (`check_signed`, `_entered`, `_import`, an `addLinkExpression` or import of a link signed elsewhere) | `cantCheck`, as native import judges a signer whose log it does not hold |
+| good signature, with anchor | `cantCheck`, permanently |
+
+**Merge condition for the language work:** revocation is not enforced in the tab. A link
+from another signer never counts (`cantCheck`), anchored links never count, and a link the
+tab's own agent signs counts with no revocation check. Before a neighbourhood syncs into a web
+executor, fetch signer logs from the identity store, so that peers' links can count.
 - A copied helper says which native function it copies; keep the two the same.
 
 Check: `bash scripts/web-executor/check.sh` (from the repo root).

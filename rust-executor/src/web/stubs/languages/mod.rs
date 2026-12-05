@@ -21,6 +21,17 @@ pub mod language;
 #[path = "../../../languages/literal.rs"]
 pub mod literal;
 
+/// `crate::languages::language_runtime_handle` on wasm32. No language runs here, so there is
+/// no per-language queue: a host task is spawned on the tab's executor.
+pub mod language_runtime_handle {
+    use std::future::Future;
+
+    /// Spawns `task` on the tab's executor (`crate::rt::spawn`).
+    pub(crate) fn spawn_host_task(task: impl Future<Output = ()> + 'static) {
+        crate::rt::spawn(task);
+    }
+}
+
 use crate::agent::AgentContext;
 use anyhow::Error as AnyError;
 use error::LanguageError;
@@ -54,6 +65,11 @@ pub struct SystemLanguageAddresses {
 pub struct LanguageController;
 
 impl LanguageController {
+    /// No language runtime runs, so there are no call counters (`GET /metrics`).
+    pub async fn call_stats(&self) -> Vec<crate::metrics::LanguageRow> {
+        Vec::new()
+    }
+
     pub fn global_instance() -> LanguageController {
         LanguageController
     }

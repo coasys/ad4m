@@ -1,0 +1,71 @@
+# The skip list of integration-tests-sfu-e2e: a PR whose changed files all match
+# it does not run the suite. One entry per line; the syntax is in the header of
+# .circleci/scripts/paths-changed.sh. Only paths the job cannot read belong here.
+# .circleci/scripts/paths-changed.test.sh fails when an entry matches no tracked
+# file or a file that tests/js/tests/sfu-e2e.test.ts imports.
+#
+# Kept off on purpose: the executor and every crate it builds from, core/,
+# connect/ (tests/js links it), dapp/ and bootstrap-languages/ (in the binary or
+# the stash), ai-wind-tunnel/ (the executor embeds its JSON), tests/js/utils,
+# helpers, scripts, sdna and languages, the lockfiles, .cargo/,
+# rust-toolchain.toml and .circleci/.
+
+# Docs and other apps.
+docs/
+docs-src/
+ui/
+ad4m-hooks/
+test-runner/
+plugins/
+
+# Deployment and repo tooling.
+deploy/
+docker/
+Dockerfile
+docker-entrypoint.sh
+.github/
+.codegraph/
+.githooks/
+setVersion.js
+.npmignore
+.config/nextest.toml
+.config/timing-tests.txt
+
+# Top-level Markdown and licence files.
+*.md
+CHANGELOG
+LICENSE
+CNAME
+
+# The other test suites and their helpers.
+tests/js/tests/
+!tests/js/tests/sfu-e2e.test.ts
+tests/js/helpers/ai-models.ts
+tests/js/helpers/ai-upstream.ts
+tests/js/helpers/ai-wind-tunnel/
+tests/js/helpers/identity.ts
+tests/js/demo-multi-user.js
+tests/js/demo-working.js
+tests/js/email-verification-test-with-setup.sh
+tests/js/test-multi-user-with-setup.sh
+tests/binaries.bats
+tests/integration.bats
+tests/test_helper/
+tests/potluck.pl
+tests/rust-languages/
+tests/transcription_test.m4a
+tests/transcription_test.wav
+
+# The nightly's scripts.
+scripts/coasys-spaces.sh
+scripts/coasys-spaces.test.sh
+scripts/run-llm-e2e.sh
+scripts/we-agent-tools-cache.test.sh
+scripts/ci-fix-workdir.test.sh
+scripts/install-hc-toolchain.test.sh
+
+# Workspace and crate manifests run it wherever they are: pnpm install and cargo
+# resolve the whole workspace.
+!*/package.json
+!*/Cargo.toml
+!*/build.rs

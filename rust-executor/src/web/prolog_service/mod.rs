@@ -102,6 +102,11 @@ impl PrologService {
         Err(not_available())
     }
 
+    /// There are no pools: nothing to remove.
+    pub async fn _remove_perspective_pool(&self, _perspective_id: String) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// There are no pools.
     pub async fn has_perspective_pool(&self, _perspective_id: String) -> bool {
         false

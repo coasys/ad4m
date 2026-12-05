@@ -7,7 +7,9 @@
 //! then works as a private one.
 
 use super::capability::{get_capabilities, Capability};
-use crate::types::{OnlineAgent, Perspective, PerspectiveDiff, PerspectiveExpression};
+use crate::types::{
+    LinkExpression, OnlineAgent, Perspective, PerspectiveDiff, PerspectiveExpression,
+};
 use anyhow::Error as AnyError;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -70,6 +72,14 @@ impl Language {
             return Ok(());
         }
         crate::language_host::language::set_local_agents(&self.address, agents).await
+    }
+
+    /// `None`: without `Capability::PerspectiveMissing` no remote is known.
+    pub async fn missing(
+        &mut self,
+        _links: &[LinkExpression],
+    ) -> Result<Option<Vec<LinkExpression>>, AnyError> {
+        Ok(None)
     }
 
     pub async fn others(&mut self) -> Result<Vec<String>, AnyError> {
