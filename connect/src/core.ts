@@ -807,6 +807,8 @@ export default class Ad4mConnect extends EventTarget {
   }
 
   async isMultiUser(): Promise<boolean> {
+    // The in-tab executor has one agent, and the page is its operator.
+    if (this.browserTab) return false;
     try {
       return await this.withTempClient(this.url, async (client) => await client.runtime.multiUserEnabled());
     } catch (error) {

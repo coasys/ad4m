@@ -135,6 +135,15 @@ describe('Run ADAM in this browser', () => {
     expect(core.browserTab).toBeUndefined();
   });
 
+  it('isMultiUser answers false without a network round trip', async () => {
+    agent.status.mockResolvedValue(status({ isInitialized: true, isUnlocked: true }));
+    const core = new Ad4mConnect(options());
+    await core.connectInBrowser();
+    vi.mocked(Ad4mClient).mockClear();
+    expect(await core.isMultiUser()).toBe(false);
+    expect(vi.mocked(Ad4mClient)).not.toHaveBeenCalled();
+  });
+
   it('webExecutor: false disables the option', async () => {
     const core = new Ad4mConnect({ ...options(), webExecutor: false });
     await expect(core.connectInBrowser()).rejects.toThrow('disabled');

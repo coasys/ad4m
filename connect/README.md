@@ -104,6 +104,51 @@ ui.connect().then((client) => {
 });
 ```
 
+### Run ADAM in this browser
+
+The options include **"Run ADAM in this browser"**: the web executor runs in a Worker of the
+app's tab (one leader tab per origin, the other tabs share it). The user creates an agent with a
+passphrase; after a reload Connect starts the executor again and asks only for the passphrase.
+The settings view shows the storage backend (`opfs`, `file-store` or `memory`) and whether the
+browser marked the storage persistent. The client Connect hands out is an operator connection:
+there is no token.
+
+The Worker fetches its files at runtime. Serve these four files in one directory of the app:
+
+| File | What |
+|---|---|
+| `worker.js` | the Worker (executor glue, file store, brotli shim) |
+| `web_executor_bg.wasm` | the executor (~15 MB raw) |
+| `brotli_wasm_bg.wasm` | brotli for link-language commits (Chromium has no brotli stream) |
+| `ad4m-host-shim.mjs` | what local language bundles import as `ad4m:host` |
+
+Build them from the ad4m repo, then copy the directory into the app's public dir:
+
+```bash
+bash scripts/web-executor/build.sh web     # web-executor/pkg/web
+(cd web-executor/js && npm ci)             # brotli-wasm
+cd connect && pnpm run build:web-executor  # -> dist/ad4m-web-executor/
+cp -r dist/ad4m-web-executor <app>/public/
+```
+
+By default Connect loads them from `ad4m-web-executor/` relative to the page. Another place
+(a CDN, a sub-path):
+
+```js
+getAd4mConnect({
+  ...,
+  webExecutor: {
+    assetBaseUrl: "https://cdn.example.org/adam/", // where the four files are
+    name: "my-app",   // Web Lock + BroadcastChannel name (default ad4m-web-executor)
+    files: "ad4m-web", // IndexedDB name of the agent's files
+  },
+});
+```
+
+`webExecutor: false` hides the option. Content-Security-Policy: the page needs `worker-src 'self'`
+(or the asset origin) and `script-src 'wasm-unsafe-eval'`. The executor's database (settings, API
+keys, perspectives) is not encrypted at rest; see `web-executor/js/browser.ts` (`StorageStatus`).
+
 ### In Node.js / Electron
 
 ```js

@@ -22,6 +22,11 @@
 //      (server-link-language) and see each other's links. Chromium has no
 //      `CompressionStream('brotli')`, which the language's commit format needs: the Worker's
 //      Wasm brotli shim (web-executor/js/brotli-shim.ts) provides it.
+//   5. ADAM Connect, "Run ADAM in this browser": a minimal Connect app (connect-page.ts); the
+//      user picks the option, creates the agent, reloads, unlocks: same DID, through the client
+//      Connect hands out. Needs connect/'s deps (`pnpm install` at the root); else SKIP.
+//      E2E_SCREENSHOTS=<dir> saves screenshots of the option, the create and unlock views and
+//      the settings view there.
 
 import { createRequire } from 'node:module';
 import { createServer } from 'node:http';
@@ -77,6 +82,24 @@ async function build() {
   await copyFile(path.join(root, 'web-executor/js/node_modules/brotli-wasm/pkg.web/brotli_wasm_bg.wasm'),
     path.join(out, 'brotli_wasm_bg.wasm'));
   await copyFile(path.join(root, 'web-executor/js/ad4m-host-shim.mjs'), path.join(out, 'ad4m-host-shim.mjs'));
+  // The Connect app (case 5), when connect/'s deps are installed. `@coasys/ad4m-executor/browser`
+  // is the web executor's page side (connect/scripts/webExecutorPlugin.js does the same).
+  if (existsSync(path.join(root, 'connect/node_modules/lit'))) {
+    await esbuild.build({
+      ...common,
+      entryPoints: [path.join(here, 'connect-page.ts')],
+      outfile: path.join(out, 'connect.js'),
+      tsconfig: path.join(root, 'connect/tsconfig.json'),
+      plugins: [{
+        name: 'ad4m-executor-browser',
+        setup(b) {
+          b.onResolve({ filter: /^@coasys\/ad4m-executor\/browser$/ }, () => ({ path: path.join(root, 'web-executor/js/browser.ts') }));
+        },
+      }],
+    });
+    await writeFile(path.join(out, 'connect.html'),
+      '<!doctype html><meta charset="utf-8"><title>loading</title><body style="background:#0b0d24;min-height:100vh"><script type="module" src="./connect.js"></script></body>\n');
+  }
   await writeFile(path.join(out, 'index.html'),
     '<!doctype html><meta charset="utf-8"><title>loading</title><script type="module" src="./page.js"></script>\n');
 }
@@ -338,6 +361,80 @@ const cases = [
       await ctxA.close();
       await ctxB.close();
       await linkServer.close();
+    }
+  }],
+
+  ['connect: run ADAM in this browser, reload, unlock, same DID', async () => {
+    if (!existsSync(path.join(out, 'connect.js'))) {
+      throw new Skip("connect/ deps missing (pnpm install at the root): Connect's page was not built");
+    }
+    const shots = process.env.E2E_SCREENSHOTS;
+    const shot = async (page, name) => {
+      if (!shots) return;
+      await page.waitForTimeout(300); // the modal's fonts and layout settle
+      await page.screenshot({ path: path.join(shots, `connect-${name}.png`) });
+    };
+    const context = await diskContext();
+    try {
+      const page = await context.newPage();
+      await page.setViewportSize({ width: 900, height: 1000 });
+      page.on('pageerror', (err) => logs.push(`[connect] pageerror ${err.message}`));
+      page.on('console', (msg) => { if (msg.type() === 'error') logs.push(`[connect] ${msg.text()}`); });
+      const open = async () => {
+        await page.goto(`${origin}/connect.html?log=${process.env.E2E_CORE_LOG ?? 'error'}`);
+        await page.waitForFunction(() => document.title.endsWith('ready'));
+      };
+      const c = (fn) => page.evaluate(fn);
+      await open();
+      // Connect's options: playwright's CSS locators pierce the open shadow roots.
+      const option = page.locator('[data-testid=run-in-browser]');
+      await option.waitFor({ timeout: 20000 });
+      await shot(page, 'options');
+      await option.click();
+
+      await page.locator('browser-agent input[name=repeat]').waitFor({ timeout: 60000 });
+      await page.locator('browser-agent input[name=passphrase]').fill(PASS);
+      await page.locator('browser-agent input[name=repeat]').fill(PASS);
+      await shot(page, 'create');
+      await page.locator('browser-agent button[type=submit]').click();
+      await waitFor('authenticated after create', () => c(() => globalThis.connectE2E.authState() === 'authenticated'), 60000);
+      await waitFor('client promise', () => c(() => globalThis.connectE2E.ready()));
+      const did = await c(() => globalThis.connectE2E.did());
+      if (!did?.startsWith('did:')) fail(`no DID after create: ${did}`);
+      if (await c(() => globalThis.connectE2E.mode()) !== 'browser') fail('the choice was not stored');
+
+      // Settings: the storage status.
+      await page.locator('[aria-label="Open settings"]').click();
+      const backend = page.locator('[data-testid=storage-backend]');
+      await waitFor('storage status in settings', async () => !['', '…'].includes((await backend.textContent())?.trim() ?? ''));
+      const shown = (await backend.textContent()).trim();
+      const persistent = (await page.locator('[data-testid=storage-persistent]').textContent()).trim();
+      const storage = await c(() => globalThis.connectE2E.storage());
+      if (shown !== storage.backend) fail(`settings show ${shown}, executor says ${storage.backend}`);
+      if (shown !== 'opfs') fail(`backend ${shown}, want opfs`);
+      await shot(page, 'settings');
+
+      // Reload: straight to unlock (no option to pick, no create).
+      await open();
+      const pass = page.locator('browser-agent input[name=passphrase]');
+      await pass.waitFor({ timeout: 60000 });
+      if (await page.locator('browser-agent input[name=repeat]').count()) fail('reload asks to create again');
+      if (await page.locator('[data-testid=run-in-browser]').count()) fail('reload shows the options');
+      if (await c(() => globalThis.connectE2E.authState()) !== 'locked') fail('not locked after reload');
+      await shot(page, 'unlock');
+      await pass.fill('wrong-passphrase');
+      await page.locator('browser-agent button[type=submit]').click();
+      await waitFor('wrong passphrase refused', async () => (await page.locator('browser-agent .state.danger').count()) > 0);
+      if (await c(() => globalThis.connectE2E.authState()) !== 'locked') fail('a wrong passphrase unlocked');
+      await pass.fill(PASS);
+      await page.locator('browser-agent button[type=submit]').click();
+      await waitFor('authenticated after unlock', () => c(() => globalThis.connectE2E.authState() === 'authenticated'), 60000);
+      await waitFor('client promise after reload', () => c(() => globalThis.connectE2E.ready()));
+      const again = await c(() => globalThis.connectE2E.did());
+      if (again !== did) fail(`did ${again} after reload, want ${did}`);
+      return `did ${did.slice(0, 22)}… back after reload + unlock (a wrong passphrase refused), settings: ${shown}, persistent ${persistent}`;
+    } finally {
+      await context.close();
     }
   }],
 ];
