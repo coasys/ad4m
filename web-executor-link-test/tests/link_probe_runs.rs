@@ -18,9 +18,10 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
     let map = build_handler_map();
     let methods: Vec<&str> = map.guards().into_iter().map(|(name, _)| name).collect();
     // agent_ws, perspectives_ws and perspective_instances_ws register ring 2;
-    // languages_ws registers `language.get` and neighbourhoods_ws the
-    // `neighbourhood.*` handlers (S13 install-by-address and join); every
-    // other handler module registers nothing on wasm32 (api/mod_wasm.rs).
+    // languages_ws registers `language.get`, neighbourhoods_ws the
+    // `neighbourhood.*` handlers (S13 install-by-address and join) and
+    // runtime_ws_wasm `runtime.linkLanguageTemplates`; every other handler
+    // module registers nothing on wasm32 (api/mod_wasm.rs).
     let outside: Vec<&&str> = methods
         .iter()
         .filter(|m| {
@@ -28,6 +29,7 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
                 && !m.starts_with("perspective.")
                 && !m.starts_with("language.")
                 && !m.starts_with("neighbourhood.")
+                && **m != "runtime.linkLanguageTemplates"
         })
         .collect();
     assert!(
@@ -52,6 +54,7 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
         "language.get",
         "neighbourhood.publish",
         "neighbourhood.join",
+        "runtime.linkLanguageTemplates",
     ] {
         assert!(methods.contains(&method), "{method} is not registered");
     }
