@@ -35,7 +35,7 @@ function setup() {
 }
 
 describe("SFU Monitor", () => {
-  it("stop rejects unresolved roster and initial media before their deadlines", async () => {
+  it("stop rejects unresolved roster and initial media when no sampler is running", async () => {
     for (const missing of ["roster", "media"] as const) {
       const { monitor, feed } = setup();
       feed(0, (t) => {
@@ -56,6 +56,112 @@ describe("SFU Monitor", () => {
   it("stop returns immediately when membership and media evidence is complete", async () => {
     const { monitor, feed } = setup(); feed(0); feed(50);
     expect((await monitor.stop()).violations).to.deep.equal([]);
+  });
+  for (const missing of ["media", "roster"] as const) for (const resolves of [true, false]) {
+    it(`stop samples a late rejoin's ${missing} until ${resolves ? "it resolves within grace" : "its original deadline"}`, async () => {
+      const clock = sinon.useFakeTimers();
+      const truth = new Set(["a", "b"]);
+      let rejoined = false;
+      const samples: number[] = [];
+      const bounds = { ...rules, recoverMs: 1_000, deadPairMs: 1_000, rosterConvergeMs: 750 };
+      const monitor = new Monitor(["a", "b"].map((name) => ({ name, tick: async () => {
+        const at = Date.now(); samples.push(at);
+        const tick = ticks(at, at + 1, [...truth]).find((t) => t.user === name)!;
+        if (rejoined) {
+          if (name === "b") tick.participantId = "b-2";
+          tick.roster = tick.roster.map((id) => id === "b-1" ? "b-2" : id);
+          for (const pair of tick.pairs) if (pair.sender === "b-1") pair.sender = "b-2";
+        }
+        if (name === "a" && rejoined && (!resolves || at < 1_600)) {
+          if (missing === "roster") tick.roster = [];
+          else {
+            if (at < 1_600) tick.pairs[0].audioPkts = 0;
+            tick.pairs[0].videoPkts = tick.pairs[0].videoFrames = 0;
+          }
+        }
+        return tick;
+      } })), bounds, () => truth, { evidence: false });
+      try {
+        monitor.start(250);
+        await clock.tickAsync(999);
+        truth.delete("b"); monitor.truthChanged();
+        truth.add("b"); monitor.truthChanged(); rejoined = true;
+        await clock.tickAsync(401); // The new pair was first sampled 400 ms before stop.
+        let done = false;
+        const ending = monitor.stop().then((result) => { done = true; return result; });
+        await clock.tickAsync(0);
+        expect(done).to.equal(false);
+        expect(monitor.result().violations).to.deep.equal([]);
+        const deadline = 1_000 + (missing === "media" ? bounds.recoverMs : bounds.rosterConvergeMs);
+        const finishAt = resolves ? 1_650 : deadline;
+        await clock.tickAsync(finishAt - Date.now() - 1);
+        expect(done).to.equal(false);
+        expect(monitor.result().violations).to.deep.equal([]);
+        await clock.tickAsync(1);
+        expect(done).to.equal(true);
+        const result = await ending;
+        if (resolves) expect(result.violations).to.deep.equal([]);
+        else {
+          expect(result.violations.length).to.be.greaterThan(0);
+          expect(result.violations.every((v) => v.rule === missing && v.at === deadline)).to.equal(true);
+        }
+        expect(samples).to.include(1_650);
+        expect(await monitor.stop()).to.equal(result);
+        const collected = samples.length;
+        await clock.tickAsync(1_000);
+        expect(samples).to.have.length(collected);
+      } finally { await monitor.abort(); clock.restore(); }
+    });
+  }
+  for (const overdue of [false, true]) it(`running stop returns immediately with ${overdue ? "an overdue roster" : "complete evidence"}`, async () => {
+    const clock = sinon.useFakeTimers();
+    const monitor = new Monitor(names.map((name) => ({ name, tick: async () => {
+      const tick = ticks(Date.now()).find((t) => t.user === name)!;
+      if (overdue && name === "a") tick.roster = [];
+      return tick;
+    } })), rules, () => new Set(names), { evidence: false });
+    try {
+      monitor.start(50);
+      await clock.tickAsync(150);
+      let done = false;
+      const ending = monitor.stop().then((result) => { done = true; return result; });
+      await clock.tickAsync(0);
+      expect(done).to.equal(true);
+      const result = await ending;
+      if (overdue) expect(result.violations.some((v) => v.rule === "roster")).to.equal(true);
+      else expect(result.violations).to.deep.equal([]);
+    } finally { await monitor.abort(); clock.restore(); }
+  });
+  for (const change of ["replacement", "hung probe"] as const) it(`stop's remaining bound survives a ${change}`, async () => {
+    const clock = sinon.useFakeTimers();
+    const users = ["a", "b"];
+    const monitor = new Monitor(users.map((name) => ({ name, tick: async () => {
+      const at = Date.now();
+      if (change === "hung probe" && name === "a" && at >= 180) return new Promise<Tick>(() => {});
+      const tick = ticks(at, at + 1, users).find((t) => t.user === name)!;
+      if (name === "a") tick.pairs[0].videoPkts = tick.pairs[0].videoFrames = 0;
+      if (change === "replacement" && at >= 130) {
+        const id = `b-${at}`;
+        if (name === "b") tick.participantId = id;
+        tick.roster = tick.roster.map((p) => p === "b-1" ? id : p);
+        for (const pair of tick.pairs) if (pair.sender === "b-1") pair.sender = id;
+      }
+      return tick;
+    } })), rules, () => new Set(users), { evidence: false });
+    try {
+      monitor.start(50);
+      await clock.tickAsync(80);
+      let done = false;
+      const ending = monitor.stop().then((result) => { done = true; return result; });
+      await clock.tickAsync(119);
+      expect(done).to.equal(false);
+      expect(monitor.result().violations).to.deep.equal([]);
+      await clock.tickAsync(1);
+      expect(done).to.equal(true);
+      const result = await ending;
+      expect(result.violations.some((v) => v.rule === "media" && v.at === 200)).to.equal(true);
+      if (change === "hung probe") expect(result.violations.some((v) => v.rule === "probe" && v.at === 200)).to.equal(true);
+    } finally { await monitor.abort(); clock.restore(); }
   });
   it("passes all six rules on a healthy call", () => {
     const { feed, monitor } = setup(); feed(0); feed(50); feed(250); feed(300);

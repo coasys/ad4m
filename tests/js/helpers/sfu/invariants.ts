@@ -388,13 +388,13 @@ export class Monitor {
     };
     next();
   }
-  private async sample(): Promise<void> {
+  private async sample(deadline = Infinity): Promise<void> {
     const from = Date.now();
     this.truthChanged(from);
     const results = await Promise.all(this.probes.filter((probe) => this.truth().has(probe.name)).map(async (probe) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        return await Promise.race([probe.tick(), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("probe timed out")), this.rules.rpcMaxMs); })]);
+        return await Promise.race([probe.tick(), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("probe timed out")), Math.max(0, Math.min(this.rules.rpcMaxMs, deadline - Date.now()))); })]);
       } catch (error) {
         if (this.truth().has(probe.name)) this.fail("probe", Date.now(), `${probe.name}:${this.sequence++}`, `${probe.name}: ${String(error)}`, probe.name);
         return null;
@@ -408,14 +408,37 @@ export class Monitor {
   }
   stop(): Promise<{ violations: Violation[]; metrics: Metrics }> { return this.stopping ??= this.finish(); }
   private async finish(): Promise<{ violations: Violation[]; metrics: Metrics }> {
-    if (this.running) {
+    const sampling = this.running;
+    if (sampling) {
       while (this.faults.some((w) => w.end !== null && !this.recovered.has(w.id) && Date.now() < w.end + (w.recoverMs ?? this.rules.recoverMs))) await new Promise((r) => setTimeout(r, Math.min(100, this.sampleMs)));
       this.running = false; clearTimeout(this.timer); await this.inflight; await this.sample();
+      let pending = this.checkCompletion(Date.now(), true);
+      // Identity/intent changes while draining cannot extend the stop bound.
+      const deadline = Math.min(Date.now() + Math.max(this.rules.rosterConvergeMs, this.rules.recoverMs), Math.max(Date.now(), ...pending));
+      while (pending.length && Date.now() < deadline) {
+        const nextDeadline = Math.min(deadline, ...pending);
+        await new Promise((r) => setTimeout(r, Math.min(this.sampleMs, nextDeadline - Date.now())));
+        if (Date.now() < nextDeadline) await this.sample(nextDeadline);
+        pending = this.checkCompletion(Date.now(), true);
+      }
     }
-    // Ending before a convergence deadline is incomplete evidence, not success.
-    // Scenarios can wait for readiness; stop never adds a fixed roster hold.
+    const at = sampling ? Date.now() : Math.max(0, ...[...this.latest.values()].map((t) => t.at));
+    this.checkCompletion(at);
+    for (const w of this.faults) {
+      if (w.end === null) this.fail("recovery", Date.now(), w.id, `${w.kind}: injector never cleared its fault`);
+      else if (!this.recovered.has(w.id)) this.fail("recovery", Date.now(), w.id, `${w.kind}: run ended without evidence of recovery`);
+      if (w.uninterrupted && !this.hasJudged(w)) this.fail("media", Date.now(), `unjudged:${w.id}`, `no sample inside ${w.kind} could judge media: no evidence it flowed`);
+    }
+    return this.result();
+  }
+  /** Report incomplete evidence, allowing a running sampler only the remaining grace. */
+  private checkCompletion(at: number, wait = false): number[] {
+    const pending: number[] = [];
+    const withinGrace = (deadline: number) => {
+      if (!wait || at >= deadline) return false;
+      pending.push(deadline); return true;
+    };
     const truth = this.truth();
-    const at = Math.max(0, ...[...this.latest.values()].map((t) => t.at));
     for (const user of truth) {
       const tick = this.latest.get(user);
       if (!tick) {
@@ -425,22 +448,20 @@ export class Monitor {
       const others = [...truth].filter((n) => n !== user);
       const expected = others.map((n) => this.latest.get(n)?.participantId ?? `pending:${n}`);
       if (!tick.joined || !tick.participantId || !same(tick.roster, expected) || tick.participantIds && !same(tick.participantIds, expected)) {
-        this.fail("roster", at, `unfinished:${user}`, `${user}: run ended before roster convergence`, user);
+        const state = this.roster.get(user);
+        const deadline = state ? (state.badSince ?? state.since) + this.rules.rosterConvergeMs : at;
+        if (!withinGrace(deadline)) this.fail("roster", at, `unfinished:${user}`, `${user}: run ended before roster convergence`, user);
       }
       for (const sender of others) {
         const source = this.latest.get(sender);
         const pair = this.pairs.get(pairKey(tick, sender, source?.participantId));
         if ((!source || source.intent.audio === "send" || source.intent.video === "send") && (!pair || [pair.audio, pair.video].some((t) => t.intent === "send" && !t.ready))) {
-          this.fail("media", at, `unfinished:${user}/${sender}`, `${user}: run ended without initial media from ${sender}`, user);
+          const deadlines = pair ? [pair.audio, pair.video].filter((t) => t.intent === "send" && !t.ready).map((t) => t.at + this.rules.recoverMs) : [at];
+          for (const deadline of deadlines) if (!withinGrace(deadline)) this.fail("media", at, `unfinished:${user}/${sender}`, `${user}: run ended without initial media from ${sender}`, user);
         }
       }
     }
-    for (const w of this.faults) {
-      if (w.end === null) this.fail("recovery", Date.now(), w.id, `${w.kind}: injector never cleared its fault`);
-      else if (!this.recovered.has(w.id)) this.fail("recovery", Date.now(), w.id, `${w.kind}: run ended without evidence of recovery`);
-      if (w.uninterrupted && !this.hasJudged(w)) this.fail("media", Date.now(), `unjudged:${w.id}`, `no sample inside ${w.kind} could judge media: no evidence it flowed`);
-    }
-    return this.result();
+    return pending;
   }
   async abort(): Promise<void> { this.running = false; clearTimeout(this.timer); await this.inflight; }
 }

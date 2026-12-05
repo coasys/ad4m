@@ -168,8 +168,10 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   seed/schedule, injector windows, scenario truth, the previous 20 s of ticks,
   a replay command, and browser console errors when available. Probes that
   fail or time out are missing evidence and fail the run. `stop()` also rejects
-  unsampled truth members, unresolved rosters and absent initial media even
-  before their deadlines; it adds no fixed roster hold.
+  unsampled truth members. A running Monitor keeps sampling unresolved rosters
+  and initial media through their remaining grace, bounded by the largest
+  pending deadline; expired obligations fail immediately. Complete evidence
+  adds no wait, and stopping without a running sampler rejects incomplete evidence.
 - **Rows (`e2e/scenario.ts`).** `ScenarioRow` adds topology, client kinds,
   rules and a fault-step factory to `E2eDefinition {world, run}`. `faultSteps`
   runs the same step recorder and injector lifecycle, then waits for recovery.
