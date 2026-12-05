@@ -96,10 +96,13 @@ JS calls and sends the core's `log` records to the console.
   can call anything.
 - Brotli fallback (`js/brotli-shim.ts`): where the Worker has no brotli in
   `CompressionStream` (Chromium), `browser-worker.ts` gives the languages a Wasm one
-  (brotli-wasm 3.0.1, Apache-2.0, `js/package.json`: `cd web-executor/js && npm ci`). Its
+  (brotli-wasm 3.0.1, Apache-2.0: the Rust `brotli` crate compiled to Wasm, not Google's C
+  library; `js/package.json`: `cd web-executor/js && npm ci`). Decompression streams in
+  64 KiB steps and errors past 32 MiB (`maxDecompressedBytes`): input comes from other room
+  members, so a brotli bomb must not fill the Worker. Its
   `brotli_wasm_bg.wasm` (1.06 MB, 0.50 MB gzip) must be served next to the Worker's script; it
   is fetched on the first brotli stream only. Do not change a language bundle to avoid
   brotli: the bundle hash is the language address. Test: `node --test
-  tests/web-executor/brotli-shim.test.mjs` (shim ↔ Node zlib, both ways).
+  tests/web-executor/brotli-shim.test.mjs` (shim ↔ Node zlib, both ways; a 211 B → 256 MiB bomb).
 - Native: `#![cfg(target_arch = "wasm32")]` and wasm32-only dependencies, so an empty lib.
 - Do not put JS types into `rust-executor`: they stay here and in `src/web/`.
