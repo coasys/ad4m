@@ -15,6 +15,7 @@ export interface PairView {
   videoFrames: number;
 }
 export interface Rebuild { at: number; incarnation: string; reason: string; connection?: string }
+export interface Connection { incarnation: string; at: number; ice: string; session: number; peers: string[] }
 export interface Failure { at: number; kind: "ice" | "sdp"; reason: string }
 export interface RpcPending { id: string; method: string; start: number }
 export interface RpcLatency extends RpcPending { at: number; ms: number }
@@ -26,7 +27,7 @@ export interface Tick {
   /** Identity binding times let delayed departures refer to the correct incarnation. */
   identities?: { at: number; participantId: string }[];
   incarnation: string;
-  connections?: { incarnation: string; at: number; ice: string }[];
+  connections?: Connection[];
   roster: string[];
   /** Optional independent SDK participant list, checked alongside event-derived roster. */
   participantIds?: string[];
@@ -118,6 +119,7 @@ export class Monitor {
   private roster = new Map<string, { expected: string[]; since: number; matched: boolean; badSince?: number }>();
   private membership: { at: number; users: Set<string>; ids: Map<string, string> }[] = [];
   private seen = new Set<string>();
+  private connections = new Map<string, Connection>();
   private recovered = new Set<string>();
   private judged = new Set<string>();
   private rpc: (RpcLatency & { user: string })[] = [];
@@ -257,6 +259,25 @@ export class Monitor {
 
   private checkRebuilds(tick: Tick, old?: Tick): void {
     const events = [...tick.rebuildEvents];
+    for (const connection of tick.connections ?? []) for (const peer of connection.peers) {
+      const key = `${tick.user}/${connection.session}/${peer}`;
+      const observed = `connection:${key}:${connection.incarnation}`;
+      if (this.seen.has(observed)) continue;
+      this.seen.add(observed);
+      const previous = this.connections.get(key);
+      if (previous?.incarnation === connection.incarnation || previous && previous.at > connection.at) continue;
+      this.connections.set(key, connection);
+      if (!previous) continue; // A new mesh peer's first receiving connection.
+      const remote = [...this.membership].reverse().flatMap((m) => [...m.ids]).find(([, id]) => id === peer)?.[0];
+      const users = [tick.user, ...(remote ? [remote] : [])];
+      const rejoined = this.membership.some((m) => m.at >= previous.at && m.at <= connection.at && users.some((u) => !m.users.has(u)));
+      const failure = [...(old?.failures ?? []), ...tick.failures].some((f) => f.at <= connection.at && connection.at - f.at <= this.rules.recoverMs);
+      if (!rejoined && !events.some((e) => e.connection === connection.incarnation)) {
+        this.metrics.rebuilds++;
+        if (!this.covered(users, connection.at).length && !failure) this.fail("rebuild", connection.at, `physical:${key}:${connection.incarnation}`,
+          `${tick.user} replaced physical connection to ${peer} (${previous.incarnation} -> ${connection.incarnation}) without a rebuild record`, tick.user);
+      }
+    }
     // A user-directed leave/rejoin starts another call; it is not an autonomous rebuild.
     if (old && this.membership.some((m) => m.at >= old!.at && m.at <= tick.at && !m.users.has(tick.user))) old = undefined;
     if (old && tick.incarnation !== old.incarnation && events.every((e) => e.incarnation !== tick.incarnation)) events.push({ at: tick.at, incarnation: tick.incarnation, reason: "incarnation changed without a rebuild record" });

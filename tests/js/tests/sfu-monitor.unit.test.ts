@@ -325,6 +325,43 @@ describe("SFU Monitor replacement and recovery boundaries", () => {
 });
 
 describe("SFU probe telemetry", () => {
+  it("judges physical mesh replacement without a recovery event and permits new peers", () => {
+    const clock = sinon.useFakeTimers();
+    try {
+      const { monitor, feed, violations, truth } = setup();
+      const telemetry = createTelemetry({});
+      const session = { participants: [] as any[], on() {} };
+      telemetry.beginJoin("a-1", true, true); telemetry.attach(session);
+      const connect = (peer: string) => {
+        const track = { id: `${peer}-${Date.now()}` };
+        const pc = { iceConnectionState: "connected", connectionState: "connected",
+          getReceivers: () => [{ track }], addEventListener() {}, close() {},
+          createOffer() {}, createAnswer() {}, setLocalDescription() {}, setRemoteDescription() {},
+        } as unknown as RTCPeerConnection;
+        session.participants = session.participants.filter((p) => p.participantId !== peer);
+        session.participants.push({ participantId: peer, stream: { getTracks: () => [track] } });
+        telemetry.connection(pc); return pc;
+      };
+      const sample = () => feed(Date.now(), (t) => Object.assign(t[0], telemetry.read()));
+      const first = connect("b-1"); sample();
+      clock.tick(10); connect("c-1"); sample();
+      expect(violations("rebuild")).to.deep.equal([]);
+      clock.tick(10); first.close(); connect("b-1"); sample();
+      expect(telemetry.read().rebuildEvents).to.deep.equal([]);
+      expect(violations("rebuild")).to.have.length(1);
+      clock.tick(10);
+      monitor.addFault({ id: "f", kind: "peer-loss", users: ["b"], start: 30, end: 40 });
+      connect("b-1"); sample();
+      expect(violations("rebuild")).to.have.length(1);
+      clock.tick(250); truth.delete("b"); monitor.truthChanged();
+      clock.tick(1); truth.add("b"); monitor.truthChanged(); connect("b-1"); sample();
+      expect(violations("rebuild")).to.have.length(1);
+      clock.tick(1); truth.delete("a"); monitor.truthChanged();
+      clock.tick(1); truth.add("a"); monitor.truthChanged();
+      telemetry.beginJoin("a-2", true, true); connect("b-1"); sample();
+      expect(violations("rebuild")).to.have.length(1);
+    } finally { clock.restore(); }
+  });
   it("keeps pending RPCs visible and records their eventual duration without changing results", async () => {
     const clock = sinon.useFakeTimers();
     try {

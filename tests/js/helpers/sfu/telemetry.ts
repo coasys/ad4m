@@ -1,5 +1,5 @@
 /** Read-only test instrumentation. Self-contained so Playwright can serialize this factory. */
-import type { Failure, Rebuild, RpcLatency, RpcPending, Tick } from "./invariants.js";
+import type { Connection, Failure, Rebuild, RpcLatency, RpcPending, Tick } from "./invariants.js";
 export type Telemetry = ReturnType<typeof createTelemetry>;
 export function createTelemetry(api: any) {
   let next = 0;
@@ -10,7 +10,10 @@ export function createTelemetry(api: any) {
   const identify = (id: string | null) => { participantId = id; if (id) identities.push({ at: Date.now(), participantId: id }); };
   let explicitJoin = true;
   let connectionId = 0;
-  const connections = new Map<RTCPeerConnection, { incarnation: string; at: number }>();
+  let sessionId = 0;
+  let sfu = false;
+  const connections = new Map<RTCPeerConnection, Connection>();
+  const connectionHistory: Connection[] = [];
   const pending = new Map<string, RpcPending>();
   const completed: RpcLatency[] = [];
   const rebuildEvents: Rebuild[] = [];
@@ -18,6 +21,20 @@ export function createTelemetry(api: any) {
   const left: Tick["left"] = [];
   const roster = new Set<string>();
   let observedSession: any;
+  // Match physical receivers to public participant streams, independently of
+  // peer-recovery events. Initial mesh negotiation may reseat an unused PC.
+  const bindConnections = () => {
+    for (const [pc, c] of connections) {
+      if (c.session !== sessionId) continue;
+      c.ice = pc.iceConnectionState;
+      if (sfu) { c.peers = ["sfu"]; continue; }
+      const tracks = new Set(pc.getReceivers().map((r) => r.track.id));
+      for (const p of observedSession?.participants ?? []) {
+        const peer = p.participantId ?? p.did ?? p.agentDid;
+        if (p.stream?.getTracks().some((t: MediaStreamTrack) => tracks.has(t.id)) && !c.peers.includes(peer)) c.peers.push(peer);
+      }
+    }
+  };
   const intent: Tick["intent"] = { audio: "receive-only", video: "receive-only" };
   const ice = new Map<object, string>();
   const methods: Record<string, string> = {
@@ -40,6 +57,7 @@ export function createTelemetry(api: any) {
       const start = Date.now(), id = `${rpcEpoch}:${++next}`;
       pending.set(id, { id, method, start });
       if (name === "sfuCallJoin") {
+        sfu = true; bindConnections();
         if (!explicitJoin) rebuild("SFU requested another join for the active call");
         explicitJoin = false;
       }
@@ -56,6 +74,7 @@ export function createTelemetry(api: any) {
   return {
     intent,
     beginJoin(id: string | null, audio: boolean, video: boolean) {
+      sessionId++; sfu = false;
       explicitJoin = true; identify(id);
       intent.audio = audio ? "send" : "receive-only"; intent.video = video ? "send" : "removed";
     },
@@ -64,13 +83,18 @@ export function createTelemetry(api: any) {
       const key = (p: any) => p.participantId ?? p.did ?? p.agentDid;
       session.on("participant-joined", (p: any) => roster.add(key(p)));
       session.on("participant-left", (p: any) => { roster.delete(key(p)); left.push({ at: Date.now(), participantId: key(p) }); });
+      for (const event of ["participant-joined", "participant-updated", "stream-added"]) session.on(event, bindConnections);
       session.on("peer-recovery", (peer: string, attempt: { rung: string }) => {
         if (attempt?.rung === "rebuild") rebuild(`mesh rebuild of ${peer}`);
       });
     },
     connection(pc: RTCPeerConnection) {
-      connections.set(pc, { incarnation: String(++connectionId), at: Date.now() });
+      const record: Connection = { incarnation: String(++connectionId), at: Date.now(), session: sessionId, peers: [], ice: pc.iceConnectionState };
+      connections.set(pc, record); connectionHistory.push(record);
+      const close = pc.close.bind(pc);
+      pc.close = () => { bindConnections(); record.ice = "closed"; connections.delete(pc); ice.delete(pc); close(); };
       const changed = () => {
+        bindConnections();
         ice.set(pc, pc.iceConnectionState);
         if (pc.iceConnectionState === "failed") failures.push({ at: Date.now(), kind: "ice", reason: "ICE failed" });
         if (pc.iceConnectionState === "closed") { ice.delete(pc); connections.delete(pc); }
@@ -86,10 +110,11 @@ export function createTelemetry(api: any) {
       }
     },
     read(): Pick<Tick, "participantId" | "identities" | "incarnation" | "connections" | "rebuilds" | "rebuildEvents" | "failures" | "left" | "roster" | "participantIds" | "ice" | "rpcLatencyMs" | "rpcInFlight" | "intent"> {
+      bindConnections();
       // Events are cumulative within this evidence horizon; repeated reads never consume them.
       const cutoff = Date.now() - 20_000;
       for (const list of [completed, failures, left] as { at: number }[][]) while (list.length && list[0].at < cutoff) list.shift();
-      return { identities: [...identities], connections: [...connections].filter(([pc]) => pc.connectionState !== "closed").map(([pc, c]) => ({ ...c, ice: pc.iceConnectionState })), participantId, incarnation: String(incarnation), rebuilds: incarnation, rebuildEvents: [...rebuildEvents], failures: [...failures],
+      return { identities: [...identities], connections: connectionHistory.map((c) => ({ ...c, peers: [...c.peers] })), participantId, incarnation: String(incarnation), rebuilds: incarnation, rebuildEvents: [...rebuildEvents], failures: [...failures],
         left: [...left], roster: [...roster], participantIds: (observedSession?.participants ?? []).map((p: any) => p.participantId ?? p.did ?? p.agentDid), ice: [...ice.values()], rpcLatencyMs: [...completed], rpcInFlight: [...pending.values()], intent: { ...intent } };
     },
   };
