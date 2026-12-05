@@ -691,9 +691,6 @@ jobs:
       - name: Install deps
         run: pnpm install --no-frozen-lockfile
 
-      - name: Build modules
-        run: pnpm run build-npm-packages
-
       # @coasys/ad4m-executor is the web executor's Wasm — a Rust build, so `build-npm-packages`
       # does not make it. It is what a released connect fetches for "Run ADAM in this browser".
       # rust-toolchain.toml brings the wasm32 target; the wasm-bindgen CLI must be the
@@ -708,6 +705,14 @@ jobs:
             cargo install wasm-bindgen-cli --version "$WASM_BINDGEN" --locked
           fi
           bash web-executor/npm/build.sh
+
+      # Connect bakes the sha512 of each executor file (webExecutorPlugin.js) and refuses a
+      # fetched file that does not match, so the executor is built first, in this job.
+      - name: Export the web executor digests
+        run: echo "AD4M_EXECUTOR_DIGESTS=$(jq -c . web-executor/npm/dist/digests.json)" >> "$GITHUB_ENV"
+
+      - name: Build modules
+        run: pnpm run build-npm-packages
 
       - name: Change Package Visibility to Public
         run: |

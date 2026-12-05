@@ -1,6 +1,7 @@
 {
   "$schema": "https://turborepo.org/schema.json",
-  "globalPassThroughEnv": ["CARGO_PROFILE_RELEASE_STRIP", "AD4M_GIT_COMMIT", "AD4M_EXECUTOR_SNAPSHOT", "GITHUB_SHA", "CIRCLE_SHA1"],
+  "globalEnv": ["AD4M_EXECUTOR_SNAPSHOT", "AD4M_EXECUTOR_DIGESTS"],
+  "globalPassThroughEnv": ["CARGO_PROFILE_RELEASE_STRIP", "AD4M_GIT_COMMIT", "GITHUB_SHA", "CIRCLE_SHA1"],
   "tasks": {
     "build": {
       "dependsOn": ["^build"],
