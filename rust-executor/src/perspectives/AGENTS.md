@@ -55,9 +55,11 @@ or writes the graph. Split plan: spec items 3, 7, 8.
 - An action link (`ad4m://constructor` and `ad4m://destructor` on the shape, `ad4m://setter`,
   `ad4m://adder` and `ad4m://remover` on a property shape) targets a literal that holds a JSON
   array of `Command` (`perspective_instance.rs`, read by `parse_actions_from_literal`):
-  `action` (`addLink`, `removeLink`, `setSingleTarget`, `collectionSetter`), `source`,
+  `action` (`addLink`, `removeLink`, `setSingleTarget`, `collectionSetter`, `call`), `source`,
   `predicate`, `target`, optional `local`. `execute_commands` puts the instance address in
   place of `this` and each parameter's value in place of its name (`value`).
+  `call` actions run through `call_actions.rs` as the writer, with `expression:update`;
+  constructor calls return the new instance URL. Caller-owned batches refuse calls.
 - `register_shapes` compares the own links a shape gives with the own links stored, as
   triples. Equal sets write nothing (`unchanged`); otherwise one Shared diff adds what is
   missing and removes every copy of each stale own link. Copies of an expected triple stay

@@ -4561,10 +4561,7 @@ describe("Model writes: one mutate op per write", () => {
 });
 
 describe("call writers on the SDK save path", () => {
-  // A class that declares call writers emits them into its shape, where the
-  // executor runs them. A `mutate` update of such a field would write it as
-  // links and bypass the language the shape says owns it, so the SDK refuses
-  // it (`refuseCallWriter`) before it sends anything.
+  // Shape actions own the dispatch of call-backed fields.
   @Model({ name: "CallBackedPost" })
   class CallBackedPost extends Ad4mModel {
     @Optional({ through: "cb://title", setter: { interaction: "set_title" } })
@@ -4582,36 +4579,27 @@ describe("call writers on the SDK save path", () => {
       uuid: "test-perspective-uuid",
     }) as any;
 
-  it("a property with a call setter cannot be written by save()", async () => {
+  it("a property with a call setter is sent through mutate", async () => {
     const perspective = makePerspective();
     const card = new CallBackedPost(perspective, "cb://post/1") as any;
     card.takeSnapshot(); // as fetched — save() takes the update path
     card.title = "new title";
 
-    await expect(card.save("batch-1")).rejects.toThrow(/call setter/);
-    expect(perspective.mutate).not.toHaveBeenCalled();
+    await card.save("batch-1");
+    expect(perspective.mutate).toHaveBeenCalledWith([expect.objectContaining({ op: "update", set: { title: "new title" } })], { batch: "batch-1" });
   });
 
-  it("a relation with a call adder refuses every write kind", async () => {
+  it("relation helpers send call-backed collections through mutate", async () => {
     const perspective = makePerspective();
     const card = new CallBackedPost(perspective, "cb://post/1") as any;
-
-    // The generated helpers write the relation directly; each refuses.
-    await expect(card.addMembers("cb://m/1")).rejects.toThrow(/call adder/);
-    await expect(card.removeMembers("cb://m/1")).rejects.toThrow(/call adder/);
-    await expect(card.setMembers(["cb://m/1"])).rejects.toThrow(/call adder/);
-
-    // The action envelopes and a whole-list set go through save()'s update.
-    card.members = ["cb://m/1"];
-    card.takeSnapshot();
-    card.members = { action: "adder", value: ["cb://m/2"] };
-    await expect(card.save("batch-1")).rejects.toThrow(/call adder/);
-    card.members = { action: "remover", value: ["cb://m/1"] };
-    await expect(card.save("batch-1")).rejects.toThrow(/call adder/);
-    card.members = ["cb://m/2"];
-    await expect(card.save("batch-1")).rejects.toThrow(/call adder/);
-
-    expect(perspective.mutate).not.toHaveBeenCalled();
+    await card.addMembers("cb://m/1");
+    await card.removeMembers("cb://m/1");
+    await card.setMembers(["cb://m/1"]);
+    expect(perspective.mutate.mock.calls.map(([ops]) => ops[0])).toEqual([
+      expect.objectContaining({ add: { members: ["cb://m/1"] } }),
+      expect.objectContaining({ remove: { members: ["cb://m/1"] } }),
+      expect.objectContaining({ set: { members: ["cb://m/1"] } }),
+    ]);
   });
 
   it("create() still hands a call-setter property to the executor, which runs the shape's call", async () => {

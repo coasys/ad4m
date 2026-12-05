@@ -6,8 +6,10 @@ The validated instance writes: the one implementation behind the MCP `instance_*
 
 | File | Role |
 |---|---|
-| `write.rs` | `create`, `update`, `remove`, `add_to_collection`, `remove_from_collection`; their params (`Instance*`, camelCase, also the RPC bodies) and results |
-| `mutate.rs` | `mutate`: an ordered list of `MutateOp` (create, update with `set` / `add` / `remove`, delete) run as one all-or-nothing call over the `write.rs` functions; `ParentRef`, `Returns`, `PerspectiveMutateResult`, `MutateError` (the failing op's index and its `InstanceError`) |
+| `calls.rs` | Validates collection call actions and groups their complete member payloads before invoking the language |
+| `single.rs` | `create`, `update`, `remove`, `add_to_collection`, `remove_from_collection`: one-op adapters through `mutate`, retaining the tools' typed results |
+| `write.rs` | Staged writers used by mutate; single-write params (`Instance*`, camelCase) and results |
+| `mutate.rs` | `mutate`: an ordered list of `MutateOp` (create, update with `set` / `add` / `remove`, delete) run with atomic graph writes over the `write.rs` functions; `ParentRef`, `Returns`, `PerspectiveMutateResult`, `MutateError` (the failing op's index and its `InstanceError`) |
 | `validate.rs` | `validate_properties` / `coerce_scalar`: types, cardinality, required, `sh:in`; `ValidationError` (typed: `ValidationProblem`, `Cardinality`, `allowedValues`) |
 | `error.rs` | `InstanceError` (tagged by `kind`, the RPC error's `data`), `WriteStep`, `CascadeStep` |
 | `mod.rs` | `PropView` over a `ModelShape`, class resolution, instance ids, `fetch_instance`, `check_setters`, `property_target`, the remove cascade, `Pending` |
@@ -16,17 +18,14 @@ Entry points take `(&mut PerspectiveInstance, &AgentContext, params)`; the agent
 caller's `acts_as()`.
 
 Invariants:
-- Validate before writing: a refused call writes and stages no link (validation runs first).
-  A failure that is not a refusal — a store error mid-write — can leave part of the write
-  staged in the caller's batch; the core never discards a batch it does not own, so the
-  caller must (`perspective.discardBatch`), not commit it to keep earlier calls.
+- Validate before writing. Every public write goes through `mutate`; the single-write
+  adapters and the MCP/harness tools use one op. On failure it discards its private graph
+  work, including a failed store write; a caller's batch keeps its earlier work.
 - No text here. Errors and results are data; MCP (`mcp/tools/instances/validate.rs`,
   `*_error` in each tool file) and the RPC (`instance_error`) word them. A new
   `ValidationProblem` or `WriteStep` needs its text in both.
-- Without `batch_id`: create/update commit their own batch (discarded on failure); collection
-  writes and the remove cascade write directly. With `batch_id`: checked open
-  (`BatchNotFound`) before writing, everything goes into it, nothing is committed, and the
-  caller's batch is never discarded here.
+- Without `batch_id`, every write commits its own private batch on success. With a caller's
+  batch, mutate checks it open, forks it and merges on success; it never commits it.
 - In a caller's batch, the reads a write does of the links it manages — collection
   membership, the remove cascade — see the batch's effective graph
   (`get_links_effective` in `perspective_instance/batch_view.rs`: committed + staged
@@ -42,7 +41,7 @@ Invariants:
   applied, and `parent_class`, abstract `set`/`add`/`remove`/`delete`
   (`update_subject_staged`, `remove_subject_staged`) and a delete's own bookkeeping in
   `run_ops` (an abstract delete marks each class it reached as removed) use it. `Pending` lives for one call: an instance an earlier call staged into the caller's batch is not found, and
-  the single writes (`create`, `update`, ...) called alone pass none.
+  each single-write adapter starts its own one-op pending view.
 - With no caller's batch, `mutate` commits its own batch with `commit_batch_if`, expecting
   (`expected_by_batch`) what the batch's replacing commands read — a single-valued setter, a
   collection setter, a clear: each records the `(source, predicate)` links it read, an empty
@@ -58,9 +57,17 @@ Invariants:
   commit and empty it) — plus, for removals by id that no such read covers (`remove`), what the store
   holds now, a removal no longer held failing at once.
   Links are compared in full (author, timestamp, target). Another writer that changed them
-  meanwhile makes the call fail with `ConcurrentWrite` (409, retryable): two calls that set one
+  meanwhile makes a call with no language effects fail with `ConcurrentWrite` (409, retryable): two calls that set one
   single-valued property or relation cannot both commit, whether it had a value or not.
-- `mutate` applies all ops or none. Its own batch is discarded on failure. With a caller's
+- `mutate` applies all staged links or none. Shape call actions run as the writer outside graph staging;
+  their language effects cannot be rolled back. Only a batch owned by the write core permits
+  them (`with_owned_call_batch`); caller-owned batches refuse them. Each op defers calls whose
+  answers are not needed until its graph work validates and stages. A call constructor receives
+  all initial values and returns the minted URL; later targets, parents and reference-typed
+  values use it. A failure after an interaction attempt is `PartialEffects`, with known minted
+  ids and the underlying cause (including validation values and language-error text): it is not safe to repeat. Required call-backed removals check
+  intended final membership; an absent or potentially stale mirror without a set is refused.
+  Its own batch is discarded on failure. With a caller's
   batch it works in a private fork of it (`fork_batch`: a copy, so its reads see the caller's
   work plus its own) and, when every op succeeded, merges what the fork changed into the
   caller's batch in one step under the batch store's write lock (`merge_batch`); on failure
@@ -70,7 +77,9 @@ Invariants:
   (`BatchConflict`, 409, retryable: the caller reads again and repeats the call). Either way
   the call publishes nothing and nothing the other writer staged is lost or half-undone. The failing op's index travels
   with the error (`MutateError`) and the RPC puts it in the message and in `data.opIndex`.
-  A call cancelled by `request.cancel` or the end of its session drops the handler's future:
+  Before a language interaction is attempted, `request.cancel` or the end of its session
+  drops the handler's future; after that attempt the WebSocket dispatcher lets the mutation
+  finish so its result or partial-effects error can report its minted ids. On a drop,
   `DropDiscard` discards the fork (or the call's own batch) on a task, and stays armed
   until the awaited merge, discard or commit has returned, so a cancel that lands while that
   step waits for the batch store's lock still cleans up. A closed socket does not cancel the
@@ -78,7 +87,7 @@ Invariants:
   caller cannot know whether the call merged or committed.
 
 Write rules (one set, for the MCP tools and `perspective.mutate`, whose handlers call these
-functions):
+adapters):
 - Create: a property must be declared by the class (`unknownProperty` otherwise). `null` or
   `""` writes nothing. An array on a relation writes one link per member, and for an
   ordered relation the ordering entries its strategy needs (`PerspectiveInstance::order_appended`,

@@ -41,7 +41,8 @@ use super::ws_handler::{HandlerMap, WsRpcError};
 /// `{"id": "<some-cancel-id>", "type": "request.cancel",
 ///   "params": {"targetId": "<original-request-id>"}}`.
 /// The dispatcher cancels the matching tokens: `.0` drops the call's
-/// future, `.1` is its `ctx.cancel_token`, which stops its eval.
+/// future unless a mutation has attempted a language interaction; `.1` is
+/// its `ctx.cancel_token`, which stops its eval.
 type InflightRegistry = Arc<Mutex<HashMap<String, (CancellationToken, CancellationToken)>>>;
 
 // ── Auth query param ────────────────────────────────────────────────────────
@@ -837,10 +838,12 @@ impl Connection {
         // Allocate the request's CancellationTokens and stash them in
         // the registry under the request id.  If the client sends
         // `request.cancel`, the drop token's race fires immediately and we
-        // reply with an `AbortError` (code 499).
+        // reply with an `AbortError` (code 499), unless language effects require
+        // the mutation to finish and report its result.
         let opens_live_query = self.handler_map.opens(&msg_type);
         // Two tokens, two jobs:
-        // - `drop_token` drops the call's future in the select below, on
+        // - `drop_token` drops the call's future unless language effects have
+        //   started, on
         //   `request.cancel` or the session ending — and, for a call that
         //   opens a live query, on the connection closing too (#1595: its
         //   first result has nobody left to receive it). So is a key login: its
@@ -912,7 +915,9 @@ impl Connection {
             let handler_started = std::sync::OnceLock::new();
 
             // Race the handler against a `request.cancel` or the session
-            // ending.  On cancel, we drop the handler future — its eval
+            // ending. After a mutation attempts a language interaction it finishes
+            // to return its minted ids or partial-effects error. Otherwise we
+            // drop the handler future on cancel — its eval
             // gate's drop stops the work it was doing (e.g. a
             // `spawn_blocking` SPARQL eval inside Oxigraph) — the network
             // reply is skipped and the first select arm fires first.
@@ -920,18 +925,7 @@ impl Connection {
             // `ctx_token` still stops the call's eval, and the call ends
             // with it.
             let ((response, model_fields), phases) = crate::call_diag::timed(crate::call_diag::model::collect(async {
-                tokio::select! {
-                biased;
-                _ = drop_token.cancelled() => {
-                    if session_over.is_cancelled() {
-                        json!({"id": id, "error": {"code": 401, "message": token_ended_frame().reason.as_str()}})
-                    } else {
-                        // 499 mirrors nginx's "Client Closed Request" status —
-                        // the OpenAPI SDKs and most HTTP clients recognise it.
-                        json!({"id": id, "error": {"code": 499, "message": "Request cancelled by client"}})
-                    }
-                }
-                result = async {
+                let result = crate::perspectives::perspective_instance::complete_started_call_actions(async {
                     // Waits for a turn, cancellably: `request.cancel` drops the
                     // wait with the call's future; the connection closing ends
                     // it on `ctx_token` — a queued live query has nobody left
@@ -962,12 +956,19 @@ impl Connection {
                             .and(Err(e)),
                         None => handler_map.dispatch(&msg_type, params, req_ctx).await,
                     }
-                } => {
-                    match result {
-                        Ok(val) => json!({"id": id, "result": val}),
-                        Err(e) => json!({"id": id, "error": e.to_wire()}),
+                }, drop_token.cancelled()).await;
+                match result {
+                    Some(Ok(val)) => json!({"id": id, "result": val}),
+                    Some(Err(e)) => json!({"id": id, "error": e.to_wire()}),
+                    None => {
+                        if session_over.is_cancelled() {
+                            json!({"id": id, "error": {"code": 401, "message": token_ended_frame().reason.as_str()}})
+                        } else {
+                            // 499 mirrors nginx's "Client Closed Request" status —
+                            // the OpenAPI SDKs and most HTTP clients recognise it.
+                            json!({"id": id, "error": {"code": 499, "message": "Request cancelled by client"}})
+                        }
                     }
-                }
                 }
             })).await;
             // Clean up the registry entry BEFORE sending the response —
