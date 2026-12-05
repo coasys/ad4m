@@ -645,10 +645,9 @@ pub fn host_agent_create_signed_expression(data_json: String) -> Result<String, 
     serde_json::to_string(&expression).map_err(|e| e.to_string())
 }
 
-/// `hash`: CIDv1 of `data` (sha2-256 multihash over the bytes, codec 0,
-/// base58btc, `Qm` prefix) — the algorithm `utils_extension::hash` computes
-/// (js_core/utils_extension.rs), which `calculate_language_hash`
-/// (languages/mod.rs) duplicates for language addresses.
+/// `hash`: the shared content address (`crate::content_hash::content_hash`),
+/// the same function native's `utils_extension::hash` and
+/// `calculate_language_hash` call, so a bundle has one address everywhere.
 pub fn host_hash(data: String) -> String {
     language_hash(&data)
 }
@@ -656,14 +655,7 @@ pub fn host_hash(data: String) -> String {
 /// The same hash over borrowed data: the address of a bundle whose source is
 /// `data`, checked by install-by-address before any bundle is evaluated.
 pub(crate) fn language_hash(data: &str) -> String {
-    use cid::Cid;
-    use multibase::Base;
-    use multihash_codetable::{Code, MultihashDigest};
-
-    let multihash = Code::Sha2_256.digest(data.as_bytes());
-    let cid = Cid::new_v1(0x00, multihash);
-    let encoded = multibase::encode(Base::Base58Btc, cid.to_bytes());
-    format!("Qm{encoded}")
+    crate::content_hash::content_hash(data)
 }
 
 // ── The language's callbacks into the core (fire-and-forget) ──
