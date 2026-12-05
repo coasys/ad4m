@@ -16001,6 +16001,8 @@ async fn a_create_whose_custody_epoch_cannot_be_read_reports_it_on_the_record() 
         created.record
     );
     assert_eq!(a.events(&created.did).await.unwrap().len(), 1);
+    assert!(resume(&a, &vault).await.unwrap().is_none());
+    assert_eq!(vault.0.master_index(&created.scid).unwrap(), Some(0));
 }
 
 #[tokio::test]
@@ -16117,7 +16119,17 @@ async fn a_revoke_is_not_asked_through_an_executor_of_another_identity() {
     let other = custody(&store, 4);
     let did = create(&a, &MemoryVault::new(), 117).await;
     create(&other, &MemoryVault::new(), 118).await;
+    let posts = || {
+        other
+            .fake()
+            .methods()
+            .iter()
+            .filter(|method| method.as_str() == "identity.postRequest")
+            .count()
+    };
+    let before = posts();
     let refused = ask_confirm_revoke(&other, &did, &["d1".to_string()], false, None).await;
+    assert_eq!(posts(), before, "nothing posted");
     assert!(
         matches!(&refused, Err(ClientError::Protocol(m)) if m.contains("no device of")),
         "{refused:?}"
@@ -16656,4 +16668,132 @@ async fn a_refresh_whose_send_master_post_fails_keeps_the_stale_key_and_asks_aga
         .unwrap();
     assert!(matches!(refreshed, Refreshed::Asked(_)), "{refreshed:?}");
     assert_eq!(phone_vault.master_index(&scid).unwrap(), None);
+}
+
+/// A `revoke_and_rotate` whose log goes down once its rotation is committed answers
+/// `RotatedNotRevoked` with the revoke it still owes: the rotation is in the log, the revoke is
+/// not.
+#[tokio::test]
+async fn a_log_outage_after_a_rotation_keeps_the_pending_revoke() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 160).await;
+    let d2 = link_app(
+        &a,
+        &vault,
+        &did,
+        &desk,
+        entry("Desk", DeviceKind::DesktopApp),
+        false,
+    )
+    .await;
+    let words = words::from_entropy(&[160; 16]);
+    // The log answers nothing readable after the rotation's record write.
+    let written = Cell::new(false);
+    let down = ViaExecutor::new(Meanwhile {
+        inner: a.rpc(),
+        before: Box::new(|_| {}),
+        after: Box::new(|method, answer| {
+            if method == "identity.recordPut" {
+                written.set(true);
+            }
+            if method == "identity.log" && written.get() {
+                *answer = json!(null);
+            }
+        }),
+    });
+    let failed = revoke_and_rotate(
+        &down,
+        &vault,
+        &did,
+        std::slice::from_ref(&d2),
+        None,
+        &words,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await;
+    let Err(ClientError::RotatedNotRevoked { pending, .. }) = failed else {
+        panic!("expected RotatedNotRevoked, got {failed:?}");
+    };
+    assert_eq!((pending.index, pending.key_ids), (1, vec![d2]));
+    let events = desk.events(&did).await.unwrap();
+    assert!(events
+        .iter()
+        .any(|event| matches!(event.op, Op::Rotate { .. })));
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event.op, Op::Revoke { .. })));
+}
+
+/// A write that puts a holder fact older than the vault's mark back, into a record that
+/// omitted it, is refused and stores nothing.
+#[tokio::test]
+async fn a_write_refuses_to_seal_an_older_holder_fact() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let desk_vault = MemoryVault::new();
+    let did = create(&a, &vault, 161).await;
+    let (d2, held) = a_desk_that_gave_the_master_up(&a, &vault, &did, &desk, &desk_vault).await;
+    put_edited(&a, &did, |record| {
+        record.devices.get_mut(&d2).unwrap().holder_fact = None;
+    })
+    .await;
+    record::read(&a, &vault, &did).await.unwrap().unwrap();
+
+    let fresh = MemoryVault::new();
+    let mut entry = record::read(&a, &fresh, &did)
+        .await
+        .unwrap()
+        .unwrap()
+        .record
+        .devices[&d2]
+        .clone();
+    entry.holds_master = HoldsMaster::Yes;
+    entry.master_index = Some(0);
+    entry.holder_fact = Some(held);
+    let puts = a.fake().record_puts.get();
+    let written = record::write(
+        &a,
+        &vault,
+        &did,
+        &[Change::Device {
+            key_id: d2.clone(),
+            entry,
+        }],
+        &OsRandom,
+    )
+    .await;
+    assert!(is_stale_fact(&written, &d2), "{written:?}");
+    assert_eq!(a.fake().record_puts.get(), puts);
+}
+
+/// A "not sent" mark leaves a take of that master as it is; one of a later master clears it.
+#[tokio::test]
+async fn a_not_sent_mark_clears_only_an_older_take() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 162).await;
+    let not_sent = |index| Change::NotSent {
+        key_id: "d1".into(),
+        index,
+    };
+    record::write(&a, &vault, &did, &[not_sent(0)], &OsRandom)
+        .await
+        .unwrap();
+    let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
+    assert_eq!(opened.record.devices["d1"].holds_master, HoldsMaster::Yes);
+    assert_eq!(opened.record.devices["d1"].master_index, Some(0));
+
+    record::write(&a, &vault, &did, &[not_sent(1)], &OsRandom)
+        .await
+        .unwrap();
+    let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
+    assert_eq!(opened.record.devices["d1"].holds_master, HoldsMaster::No);
+    assert_eq!(opened.record.devices["d1"].master_index, None);
 }

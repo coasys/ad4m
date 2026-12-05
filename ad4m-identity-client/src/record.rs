@@ -54,7 +54,9 @@
 //! [`RecordError::StaleAttestation`] or [`RecordError::StaleHolderFact`] record is
 //! [`ClientError::Record`], like any record that does not hold, and a [`write`] does not go over
 //! it, also when its writer is distrusted (a distrusted writer's facts are not read, so only the
-//! envelope's marks count there). The marks rise to a record's version, receipt seq,
+//! envelope's marks count there). A write also refuses to seal a merged record that carries a
+//! holder fact older than the mark ([`Seen::check_facts`]), so a stored record that omitted
+//! the fact cannot put it back. The marks rise to a record's version, receipt seq,
 //! attestation `n` ([`Seen::of`]) and holder facts ([`Seen::of_facts`]) when it opens, and to a
 //! write's once its answer proves it.
 //!
@@ -148,7 +150,8 @@ pub enum Change {
     Offered { key_id: KeyId, index: u32 },
     /// Master `index` could not be put into a listed device's inbox: `holdsMaster: false`,
     /// unless the entry says the device holds `index` or a later master (another holder's push
-    /// reached it), which stands.
+    /// reached it), which stands. A removal's [`Change::HoldsMaster`] of `false` is
+    /// unconditional and is not this.
     NotSent { key_id: KeyId, index: u32 },
     /// The executor's device says, about its own listed entry, that its vault keeps master
     /// `kept` (`None`: none).
@@ -813,12 +816,12 @@ pub(crate) async fn write_checked<R: ExecutorRpc>(
         };
         merge(&mut record, &chain, changes);
         sign_facts(executor, vault, &chain, &mut record, changes).await?;
-        // The marks may have risen since the read (another flow on this vault): a write never
-        // puts back a holder fact older than one seen.
+        // The marks may have risen since the read (another flow on this vault), and the stored
+        // record may omit a fact: a write never seals a holder fact older than one seen.
         vault
             .record_seen(chain.id())?
             .check_facts(&record, &chain)
-            .map_err(ClientError::from)?;
+            .map_err(refused)?;
         // A `holdsMaster` (or a master held or offered) for a device the record does not list
         // would be a silent no-op that its caller reports as done: refuse it instead.
         if let Some(missing) = changes.iter().find_map(|change| match change {

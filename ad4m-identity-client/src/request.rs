@@ -82,8 +82,13 @@ fn holds_named_key(vault: &dyn Vault, kept: &Event, chain: &KelChain) -> Result<
     if !matches!(kept.op, Op::Rotate { .. }) {
         return Ok(true);
     }
-    let named = u32::try_from(chain.state().masters.len()).ok();
-    Ok(vault.staged_index(chain.id())? == named || vault.master_index(chain.id())? == named)
+    // The generation the kept rotate names, not a later one the vault happens to hold.
+    let Some(named) = u32::try_from(chain.state().masters.len()).ok() else {
+        return Ok(false);
+    };
+    let staged = vault.staged_index(chain.id())?;
+    let kept_index = vault.master_index(chain.id())?;
+    Ok(staged == Some(named) || kept_index == Some(named))
 }
 
 /// What a flow is about to publish, which decides the kept event it may replace.

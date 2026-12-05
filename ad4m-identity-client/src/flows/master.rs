@@ -1018,12 +1018,11 @@ pub async fn refresh_master<R: ExecutorRpc>(
     }
     match kept {
         Some(index) if index < current || !live => {
-            // `kept` was read before the take. Another app sharing the vault may have
-            // installed a key since (its take, or its promote), the same index included: the
-            // forget holds only while the custody epoch read with `kept` is unchanged, so it
-            // never takes a key installed after the check.
             // Asked before the forget: a post that fails leaves the stale key, so the next
-            // refresh asks again.
+            // refresh asks again. `kept` was read before the take and the post, and another app
+            // sharing the vault may have installed a key since (its take, or its promote), the
+            // same index included: the forget holds only while the custody epoch read with
+            // `kept` is unchanged, so it never takes a key installed after the check.
             let id = executor
                 .post_request(&ad4m_ldk::identity::DeviceRequestBody::SendMaster {}, None)
                 .await?;

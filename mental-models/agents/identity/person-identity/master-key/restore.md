@@ -14,7 +14,7 @@ read the log and the record ──► the person picks the devices to lock out
 rotate ──► revoke the picked keys ──► link this computer ──► write the record
 ```
 
-1. `RestoreFlow::start` derives master #0 and asks `identity.keyOwner` which log lists it. The executor answers from the store's key index, so the flow checks the log: it lists that key as master #0, and the words derive its current master key. Else the answer is `NotTheseWords`.
+1. `RestoreFlow::start` derives master #0 and asks `identity.keyOwner` which log lists it. The executor answers from the store's key index, so the flow checks the log: it lists that key as master #0, and the words derive its current master key. Else the answer is `NotTheseWords`. The log read is the master-key read, so the vault's used-head mark rises before the record GET.
 2. The flow reads the [Private record](../store-data/private-record.md) with the recovery key. When it cannot, it shows the devices by key id (`record_error`).
 3. The list holds the device keys that are valid at the head, without the executor's own. Each shows what the log says (key id, the seq that added it, whether it may keep the master key) beside the record's name and kind. Every one starts ticked for the lock-out, because any linked device can write the record.
 4. `finish` refuses an executor that speaks for another identity (`HasIdentity`) before it publishes anything. Then it publishes a [Rotation](rotation.md) that unlinks the picked keys. Like each rotation, it refuses a log that ends before a master key that the key index lists (`LogBehind`). Then it publishes their `revoke`, signed by the new master key, with the person's `since`. A `since` later than now is refused before the rotation.

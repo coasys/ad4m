@@ -234,13 +234,13 @@ pub async fn answer<R: ExecutorRpc>(
 /// log shows them ended there), then the listed keys are revoked with master
 /// *n*+1 ([`super::revoke::revoke_and_rotate`]; this device keeps *n*+1 and sends it to the apps
 /// that kept the master key, never to the keys being revoked), and the request is deleted with
-/// master *n*+1. `since` is the person's answer to when the listed keys stopped being theirs,
-/// as [`super::revoke::revoke_and_rotate`] takes it; the request names none. A rotation that
-/// landed with a revoke that failed is `RotatedNotRevoked`, and [`finish_answer`] publishes
-/// only the revoke (answering again would rotate again). The request
-/// stays until then, except when the rotation unlinked its poster: the store has then deleted
-/// it, and the delete's `404` counts as done. A request of another kind is answered as
-/// [`answer`] does.
+/// master *n*+1. `since` is the person's answer to when the listed keys stopped being theirs
+/// (ms; `None` is the revoke's own append time), as [`super::revoke::revoke_and_rotate`] takes
+/// it; the request names none. A rotation that landed with a revoke that failed is
+/// `RotatedNotRevoked`, and [`finish_answer`] publishes only the revoke (answering again would
+/// rotate again). The request stays until then, except when the rotation unlinked its poster:
+/// the store has then deleted it, and the delete's `404` counts as done. A request of another
+/// kind is answered as [`answer`] does.
 #[allow(clippy::too_many_arguments)]
 pub async fn answer_with_words<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
@@ -331,9 +331,9 @@ pub async fn ask_for_master<R: ExecutorRpc>(
 
 /// The device's side: asks a holder to revoke `key_ids` of `did`, its executor's identity,
 /// and with `rotate` to replace the master key too ("Also replace my master key": a
-/// `rotate` event, then the revoke; the holder needs the 12 words for it). Refused before the post when no key is named
-/// or a named key is not valid at the head, or the executor speaks for another identity. Answers
-/// the request's id.
+/// `rotate` event, then the revoke; the holder needs the 12 words for it). Refused before the
+/// post when no key is named, a named key is not valid at the head, or `did` is not the identity
+/// this executor speaks for (the post is signed for that identity). Answers the request's id.
 pub async fn ask_confirm_revoke<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     did: &str,
@@ -344,6 +344,8 @@ pub async fn ask_confirm_revoke<R: ExecutorRpc>(
     if key_ids.is_empty() {
         return Err(ClientError::Protocol("a revocation names a key".into()));
     }
+    // The request goes into the inbox of the executor's identity: only one about its own keys.
+    device_key_id(executor, did).await?;
     let chain = chain_of(executor, did).await?;
     let state = chain.state();
     if let Some(id) = key_ids
@@ -354,8 +356,6 @@ pub async fn ask_confirm_revoke<R: ExecutorRpc>(
             "{id} is no device key valid at the head"
         )));
     }
-    // The request goes into the inbox of the executor's identity: only one about its own keys.
-    device_key_id(executor, did).await?;
     let body = DeviceRequestBody::ConfirmRevoke {
         key_ids: key_ids.to_vec(),
         rotate,

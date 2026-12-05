@@ -36,7 +36,7 @@ impl PerspectiveInstance {
     pub(crate) async fn import_links_file(&self, path: &Path) -> Result<LinkImportStats, Error> {
         let this = self.clone();
         let path = path.to_path_buf();
-        tokio::spawn(async move { this.import_and_refresh(&path).await })
+        crate::rt::spawn(async move { this.import_and_refresh(&path).await })
             .await
             .map_err(|e| deno_core::anyhow::anyhow!("import task join: {}", e))?
     }
@@ -44,7 +44,7 @@ impl PerspectiveInstance {
     async fn import_and_refresh(&self, path: &Path) -> Result<LinkImportStats, Error> {
         let this = self.clone();
         let path = path.to_path_buf();
-        let stats = tokio::task::spawn_blocking(move || {
+        let stats = crate::rt::spawn_blocking(move || {
             // `persist_lock` first, as `persist_link_diff` takes it: a diff's tombstone
             // effects and `commit_batch_if`'s expectations are read and written under it,
             // and the load must land before or after them, never between.
