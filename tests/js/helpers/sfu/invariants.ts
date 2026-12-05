@@ -23,6 +23,8 @@ export interface Tick {
   user: string;
   joined: boolean;
   participantId: string | null;
+  /** Identity binding times let delayed departures refer to the correct incarnation. */
+  identities?: { at: number; participantId: string }[];
   incarnation: string;
   connections?: { incarnation: string; at: number; ice: string }[];
   roster: string[];
@@ -262,7 +264,11 @@ export class Monitor {
       if (this.seen.has(key)) continue;
       this.seen.add(key);
       const truth = [...this.membership].reverse().find((m) => m.at <= event.at);
-      if (truth && truth.users.has(tick.user) && [...truth.users].some((name) => (truth.ids.get(name) ?? this.latest.get(name)?.participantId) === event.participantId)) this.fail("departure", event.at, key, `${tick.user} reported participant-left for still-joined ${event.participantId}`, tick.user);
+      const identityAt = (name: string) => {
+        const source = this.latest.get(name);
+        return source?.identities?.filter((id) => id.at <= event.at).slice(-1)[0]?.participantId ?? truth?.ids.get(name) ?? source?.participantId;
+      };
+      if (truth && truth.users.has(tick.user) && [...truth.users].some((name) => identityAt(name) === event.participantId)) this.fail("departure", event.at, key, `${tick.user} reported participant-left for still-joined ${event.participantId}`, tick.user);
     }
   }
   private checkRoster(tick: Tick, expected: string[], from: number): void {

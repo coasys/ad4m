@@ -343,3 +343,17 @@ describe("SFU Monitor healthy signalling and mixed intent", () => {
     expect(violations("media")).to.have.length(1);
   });
 });
+
+describe("SFU Monitor timestamped identity replacements", () => {
+  for (const [leftAt, count] of [[75, 0], [25, 1]]) {
+    it(`judges a departure at ${leftAt} against the identity held then, not when the batch returned`, () => {
+      const { feed, violations } = setup(); feed(0);
+      feed(100, (t) => {
+        t[1].participantId = "b-2";
+        t[1].identities = [{ at: 0, participantId: "b-1" }, { at: 50, participantId: "b-2" }];
+        t[0].left = [{ at: leftAt, participantId: "b-1" }];
+      });
+      expect(violations("departure")).to.have.length(count);
+    });
+  }
+});

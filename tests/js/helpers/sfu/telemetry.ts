@@ -6,6 +6,8 @@ export function createTelemetry(api: any) {
   const rpcEpoch = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   let incarnation = 0;
   let participantId: string | null = null;
+  const identities: { at: number; participantId: string }[] = [];
+  const identify = (id: string | null) => { participantId = id; if (id) identities.push({ at: Date.now(), participantId: id }); };
   let explicitJoin = true;
   let connectionId = 0;
   const connections = new Map<RTCPeerConnection, { incarnation: string; at: number }>();
@@ -43,7 +45,7 @@ export function createTelemetry(api: any) {
       }
       try {
         const result = await original(...args);
-        if (name === "sfuCallJoin") participantId = result.participantId;
+        if (name === "sfuCallJoin") identify(result.participantId);
         return result;
       } finally {
         pending.delete(id);
@@ -54,7 +56,7 @@ export function createTelemetry(api: any) {
   return {
     intent,
     beginJoin(id: string | null, audio: boolean, video: boolean) {
-      explicitJoin = true; participantId = id;
+      explicitJoin = true; identify(id);
       intent.audio = audio ? "send" : "receive-only"; intent.video = video ? "send" : "removed";
     },
     attach(session: any) {
@@ -83,11 +85,11 @@ export function createTelemetry(api: any) {
         };
       }
     },
-    read(): Pick<Tick, "participantId" | "incarnation" | "connections" | "rebuilds" | "rebuildEvents" | "failures" | "left" | "roster" | "participantIds" | "ice" | "rpcLatencyMs" | "rpcInFlight" | "intent"> {
+    read(): Pick<Tick, "participantId" | "identities" | "incarnation" | "connections" | "rebuilds" | "rebuildEvents" | "failures" | "left" | "roster" | "participantIds" | "ice" | "rpcLatencyMs" | "rpcInFlight" | "intent"> {
       // Events are cumulative within this evidence horizon; repeated reads never consume them.
       const cutoff = Date.now() - 20_000;
       for (const list of [completed, failures, left] as { at: number }[][]) while (list.length && list[0].at < cutoff) list.shift();
-      return { connections: [...connections].filter(([pc]) => pc.connectionState !== "closed").map(([pc, c]) => ({ ...c, ice: pc.iceConnectionState })), participantId, incarnation: String(incarnation), rebuilds: incarnation, rebuildEvents: [...rebuildEvents], failures: [...failures],
+      return { identities: [...identities], connections: [...connections].filter(([pc]) => pc.connectionState !== "closed").map(([pc, c]) => ({ ...c, ice: pc.iceConnectionState })), participantId, incarnation: String(incarnation), rebuilds: incarnation, rebuildEvents: [...rebuildEvents], failures: [...failures],
         left: [...left], roster: [...roster], participantIds: (observedSession?.participants ?? []).map((p: any) => p.participantId ?? p.did ?? p.agentDid), ice: [...ice.values()], rpcLatencyMs: [...completed], rpcInFlight: [...pending.values()], intent: { ...intent } };
     },
   };
