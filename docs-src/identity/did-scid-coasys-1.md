@@ -1077,7 +1077,8 @@ ends the read. A claim held for accept (below) does not end it.
   expired unlock) keeps it on the list. The app retries what is left at each start and unlock.
   A key goes only to a device the record lists: before each send the app makes sure of that,
   and sends nothing when it cannot. The holder marks the device `holdsMaster: "offered"`; the
-  device marks itself `true` once its vault keeps the key. An `"offered"` never replaces
+  device marks itself `true` once its vault keeps the key, and acknowledges the message only
+  after the record says so, so a failed write is made on a later take. An `"offered"` never replaces
   `true`: the holder writes it only on a version where the device's entry is not `true`, and
   checks again on every newer version it reads after a stale one, so a device that took the
   key before the holder's write landed stays `true`. At a first link the device's entry
@@ -1086,7 +1087,8 @@ ends the read. A claim held for accept (below) does not end it.
 - *Delivers at least once.* A push whose answer was lost stays on the retry list and is put
   again, so a device may find the same master key in two messages; a request answered whose
   delete failed stays in the box and may be answered again. Both sides act idempotently: a
-  device keeps a master key it already keeps without change and acknowledges each message,
+  device keeps a master key it already keeps without change, writes no record that says
+  `true` already, and acknowledges each message,
   and the holder refuses a `confirm-revoke` naming a key no longer valid at the head before
   it signs anything.
 - *Writes the record* by reading the newest version, applying its own changes (a device's

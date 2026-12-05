@@ -22,8 +22,9 @@
 //!
 //! The device's side ([`take_master`]): its custody service opens the key with its own enc key
 //! (`identity.takeMaster`, answered by [`crate::WithEncKey`] from the sealed inbox; the executor
-//! opens nothing), checks it against its own fold of the log, keeps it in the vault,
-//! acknowledges the message, and marks itself `holdsMaster: true` in the record.
+//! opens nothing), checks it against its own fold of the log, keeps it in the vault, marks
+//! itself `holdsMaster: true` in the record, and only then acknowledges the message: until the
+//! record says so, the message is what brings the next take back to write it.
 
 use ad4m_identity_core::build::Signer;
 use ad4m_identity_core::inbox::{InboxAddress, InboxError, MASTER_TTL_S};
@@ -62,14 +63,19 @@ pub struct Retried {
     pub record: Option<Result<u64, ClientError>>,
 }
 
-/// The master key a device took.
+/// The master key a device took: the vault keeps it, whatever the two fields below say.
 #[derive(Debug)]
 pub struct Taken {
     pub did: String,
     pub index: u32,
-    /// The record write that marks this device `holdsMaster: true`. The vault keeps the key
-    /// either way.
+    /// The record write that marks this device `holdsMaster: true`, or the version that says so
+    /// already. On an error the message stays in the inbox, and the next [`take_master`] takes
+    /// it again.
     pub record: Result<u64, ClientError>,
+    /// The acknowledgement of the message, sent only once the record says `true`: `None` when
+    /// `record` is an error. On an error here the message may stay, and the next
+    /// [`take_master`] only acknowledges it.
+    pub ack: Option<Result<(), ClientError>>,
 }
 
 /// The device key `key_id` of `chain` that may be sent the master key: valid at the head,
@@ -364,9 +370,11 @@ pub async fn retry_pushes<R: ExecutorRpc>(
 
 /// The device's side, after its own unlock: takes the master key sealed to its enc key
 /// (`identity.takeMaster`, which only [`crate::WithEncKey`] answers), checks that it is the current master of the
-/// log as this app folds it, keeps it in `vault`, acknowledges the message, and marks this
-/// device `holdsMaster: true` in the record. `None` when no master key waits. A key that does
-/// not check, or a vault that refuses it, leaves the message for the next try.
+/// log as this app folds it, keeps it in `vault`, marks this device `holdsMaster: true` in the
+/// record, and then acknowledges the message. `None` when no master key waits. A key that does
+/// not check, a vault that refuses it, or a record write that fails ([`Taken::record`]) leaves
+/// the message for the next try. A repeat of a take whose record write landed writes nothing
+/// and only acknowledges.
 pub async fn take_master<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -389,21 +397,39 @@ pub async fn take_master<R: ExecutorRpc>(
             ClientError::Protocol("the executor's device key is in no log".into())
         })?;
     vault.store_master(&scid, taken.index, taken.secret)?;
-    executor.inbox_ack(&taken.message_id).await?;
-    let record = record::write(
-        executor,
-        vault,
-        &taken.did,
-        &[Change::HoldsMaster {
-            key_id,
-            holds: HoldsMaster::Yes,
-        }],
-        random,
-    )
-    .await;
+    // Read first: an earlier take whose write landed and whose acknowledgement did not has
+    // nothing left to write. A record that does not read is written over, as any other write.
+    let record = match record::read(executor, vault, &taken.did).await {
+        Ok(Some(opened))
+            if opened
+                .record
+                .devices
+                .get(&key_id)
+                .is_some_and(|entry| entry.holds_master == HoldsMaster::Yes) =>
+        {
+            Ok(opened.version)
+        }
+        _ => {
+            let holds = Change::HoldsMaster {
+                key_id,
+                holds: HoldsMaster::Yes,
+            };
+            record::write(executor, vault, &taken.did, &[holds], random).await
+        }
+    };
+    let ack = match record {
+        Ok(_) => Some(
+            executor
+                .inbox_ack(&taken.message_id)
+                .await
+                .map_err(ClientError::from),
+        ),
+        Err(_) => None,
+    };
     Ok(Some(Taken {
         did: taken.did,
         index: taken.index,
         record,
+        ack,
     }))
 }

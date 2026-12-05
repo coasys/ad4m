@@ -110,7 +110,7 @@ pub(crate) async fn revoke_with<R: ExecutorRpc>(
     random: &dyn Random,
 ) -> Result<Revoked, ClientError> {
     let event = revoke_event(chain, signer, key_ids, since)?;
-    let head = publish_by_master(executor, vault, &event, replaces).await?;
+    let head = publish_by_master(executor, vault, chain, &event, replaces).await?;
     let record = record::write(executor, vault, did, &[], random).await;
     Ok(Revoked { head, record })
 }

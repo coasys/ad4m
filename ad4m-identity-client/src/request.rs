@@ -208,8 +208,12 @@ pub(crate) async fn master_log_ending<R: ExecutorRpc>(
         let mut refused = false;
         let place = place_of(&kept)?;
         if chain.head().seq < kept.seq {
-            refused = unless_narrowing(vault.publish_refused(chain.id(), &place), narrows)?;
-            if !refused {
+            // `None`: a revoke or unlink whose vault does not answer. The event is then
+            // neither sent, as it may be a refused one, nor counted as refused.
+            let flag =
+                unless_narrowing(vault.publish_refused(chain.id(), &place).map(Some), narrows)?;
+            refused = flag == Some(true);
+            if flag == Some(false) {
                 let sent = publish_marking_refusal(executor, vault, &kept, &place).await;
                 refused = matches!(&sent, Err(e) if (400..500).contains(&e.code) && e.code != 429);
                 (events, chain) = log_of(executor, did).await?;
@@ -233,13 +237,14 @@ pub(crate) async fn master_log_ending<R: ExecutorRpc>(
         Err(ClientError::Vault(_)) if narrows => false,
         other => other.map(|()| true)?,
     };
-    let marked = vault.mark_head_used(chain.id(), &chain.head());
+    let marked = vault.mark_head_used(chain.id(), &chain.head(), &|mark| shows(&chain, mark));
     let noted = marked.is_ok();
-    // Another flow marked another head at this seq since the check above. That is the vault's
-    // answer, not its failure, so it stops a `revoke` or `unlink` too.
+    // Another flow marked a head this log does not hold since the check above. That is the
+    // vault's answer, not its failure, so it stops a `revoke` or `unlink` too.
     if matches!(marked, Ok(false)) {
+        let mark = vault.head_used(chain.id()).ok().flatten();
         return Err(ClientError::ForkedLog {
-            seq: chain.head().seq,
+            seq: mark.map_or(chain.head().seq, |mark| mark.seq),
         });
     }
     unless_narrowing(marked, narrows)?;
@@ -281,12 +286,14 @@ async fn publish_marking_refusal<R: ExecutorRpc>(
 /// Publishes `event`, which the master key signed: kept in the vault first
 /// ([`Vault::keep_publish`], with `replaces` from the flow's [`MasterLog`]), so the mark stands
 /// whatever the executor answers. When another flow signed first, nothing is published
-/// ([`ClientError::SignedMeanwhile`]). Once the
-/// executor takes it, the head mark holds it instead. A `revoke` or `unlink` is published also
-/// when the vault cannot keep it ([`unless_narrowing`]); an `add` is not.
+/// ([`ClientError::SignedMeanwhile`]). `chain` is the log `event` was built on. Once the
+/// executor takes it and the head mark is this event, the mark holds it instead; a mark that is
+/// another head leaves it kept. A `revoke` or `unlink` is published also when the vault cannot
+/// keep it ([`unless_narrowing`]); an `add` is not.
 pub(crate) async fn publish_by_master<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
+    chain: &KelChain,
     event: &Event,
     replaces: Option<&Head>,
 ) -> Result<SignedHead, ClientError> {
@@ -299,9 +306,12 @@ pub(crate) async fn publish_by_master<R: ExecutorRpc>(
         Err(e) => return Err(e.into()),
     }
     let head = publish_marking_refusal(executor, vault, event, &place).await?;
-    // The event is published: a vault that fails now, or whose mark holds another head at this
-    // seq, keeps it, which holds the mark as well.
-    if matches!(vault.mark_head_used(&event.scid, &place), Ok(true)) {
+    // The event is published: a vault that fails now, or whose mark is another head (on
+    // another branch, or higher), keeps it, which holds the mark as well.
+    let marked = vault.mark_head_used(&event.scid, &place, &|mark| shows(chain, mark));
+    if matches!(marked, Ok(true))
+        && matches!(vault.head_used(&event.scid), Ok(Some(mark)) if mark == place)
+    {
         // Names this event: another flow may have kept a newer one while the answer was out.
         let _ = vault.publish_done(&event.scid, &place);
     }

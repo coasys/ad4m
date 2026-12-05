@@ -189,6 +189,10 @@ struct TestExecutor {
     refuse_inbox_put: Cell<bool>,
     /// The next `identity.recordPut` fails before it reaches the store.
     refuse_record_put: Cell<bool>,
+    /// The next `identity.inboxAck` fails before it reaches the store.
+    refuse_inbox_ack: Cell<bool>,
+    /// The next `identity.inboxAck` deletes the message, then its answer is lost.
+    lose_inbox_ack_answer: Cell<bool>,
     /// The next `identity.deleteRequest` fails before it reaches the store.
     refuse_request_delete: Cell<bool>,
     /// The next so many `identity.recordPut` calls fail before they reach the store (an
@@ -226,6 +230,8 @@ impl TestExecutor {
             refuse_inbox_put: Cell::new(false),
             refuse_record_put: Cell::new(false),
             refuse_request_delete: Cell::new(false),
+            refuse_inbox_ack: Cell::new(false),
+            lose_inbox_ack_answer: Cell::new(false),
             refuse_record_puts: Cell::new(0),
             serve_record: RefCell::new(None),
             stale_record_put: Cell::new(false),
@@ -789,10 +795,20 @@ impl TestExecutor {
                 ))
             }
             "identity.inboxAck" => {
+                let down = || RpcError {
+                    code: 503,
+                    message: "unavailable: the store is down".into(),
+                };
+                if self.refuse_inbox_ack.replace(false) {
+                    return Err(down());
+                }
                 let (scid, key_id, _, _) = self.position().await?;
                 let id = p["id"].as_str().unwrap();
                 self.as_device("DELETE", &format!("/v1/inbox/{scid}/{key_id}/{id}"), None)
                     .await?;
+                if self.lose_inbox_ack_answer.replace(false) {
+                    return Err(down());
+                }
                 Ok(json!(true))
             }
             "identity.record" => {
@@ -1196,18 +1212,29 @@ impl Vault for RefusingVault {
         &self,
         scid: &str,
         head: &Head,
+        holds: &dyn Fn(&Head) -> bool,
     ) -> Result<bool, ad4m_identity_client::VaultError> {
         self.allows("mark_head_used")?;
-        // Another flow of the vault, after this flow's check: it marks another branch's head
-        // at this seq first.
-        if self.1.contains(&"rival_mark") {
-            let other = Head {
-                seq: head.seq,
-                hash: hash_bytes(b"another branch"),
-            };
-            self.0.mark_head_used(scid, &other)?;
+        // Another flow of the vault, after this flow's check, marks another branch's head
+        // first: at this seq (`rival_mark`), one below it (`rival_below`), or, once this flow
+        // published the event at this head, one above it (`rival_past_publish`).
+        let published = self
+            .0
+            .pending_publish(scid)?
+            .is_some_and(|kept| ad4m_identity_core::event_hash(&kept).unwrap() == head.hash);
+        let rival = [
+            ("rival_mark", Some(head.seq)),
+            ("rival_below", head.seq.checked_sub(1)),
+            ("rival_past_publish", published.then_some(head.seq + 1)),
+        ];
+        for (call, seq) in rival {
+            if let (true, Some(seq)) = (self.1.contains(&call), seq) {
+                let hash = hash_bytes(b"another branch");
+                self.0
+                    .mark_head_used(scid, &Head { seq, hash }, &|_| true)?;
+            }
         }
-        self.0.mark_head_used(scid, head)
+        self.0.mark_head_used(scid, head, holds)
     }
 
     fn keep_publish(
@@ -2263,6 +2290,40 @@ async fn a_corrected_since_is_not_overtaken_by_the_refused_one() {
         "{:?}",
         events.last().unwrap().op
     );
+}
+
+/// A kept `revoke` the vault marked refused, while the vault cannot answer that flag: a later
+/// `unlink` does not send it again, though the store would take it by now, and it stays kept.
+#[tokio::test]
+async fn a_kept_revoke_is_not_sent_again_while_its_refusal_cannot_be_read() {
+    let (a, _b, _c, vault, did) = three_executors().await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    let since = Some(a.fake().store.hold_clock() * 1000 + 20_000);
+    let seqs = a.events(&did).await.unwrap().len();
+    revoke(
+        &a,
+        &vault,
+        &did,
+        &["d2".to_string()],
+        since,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .expect_err("the since is ahead of the store's clock");
+    let kept = vault.pending_publish(&scid).unwrap().expect("kept");
+    let vault = RefusingVault(vault, &["publish_refused"]);
+
+    a.fake().store.run_clock_ahead(30);
+    let publishes = a.fake().publishes.get();
+    let shut = unlink_key(&a, &vault, &did, &"d3".to_string(), &SystemClock, &OsRandom).await;
+    assert_eq!(a.fake().publishes.get(), publishes, "{shut:?}");
+    assert!(
+        matches!(shut, Err(ClientError::ServedLog { .. })),
+        "{shut:?}"
+    );
+    assert_eq!(a.events(&did).await.unwrap().len(), seqs);
+    assert_eq!(vault.pending_publish(&scid).unwrap(), Some(kept));
 }
 
 /// A refused `revoke` stays kept, so it still shuts the master key on a log without it, but no
@@ -5493,7 +5554,7 @@ async fn a_done_revoke_is_kept_until_the_mark_holds_its_log() {
                 seq: kept.seq + 1,
                 hash: ad4m_identity_core::event_hash(&kept).unwrap(),
             };
-            vault.mark_head_used(scid, &ahead).unwrap();
+            vault.mark_head_used(scid, &ahead, &|_| true).unwrap();
             let refused = send_master(&a, &vault, &did, &d2, &SystemClock, &OsRandom).await;
             assert!(
                 matches!(refused, Err(ClientError::ServedLog { .. })),
@@ -5798,7 +5859,9 @@ impl ExecutorRpc for MarkDuringPush<'_> {
                 seq: 99,
                 hash: hash_bytes(b"a later head"),
             };
-            self.vault.mark_head_used(&self.scid, &later).unwrap();
+            self.vault
+                .mark_head_used(&self.scid, &later, &|_| true)
+                .unwrap();
         }
         self.a.rpc().call(method, params).await
     }
@@ -6764,7 +6827,7 @@ async fn a_record_write_puts_nothing_when_the_vault_moves_on_while_it_waits() {
             if method == "identity.log" {
                 reads.set(reads.get() + 1);
                 if reads.get() == 2 {
-                    vault.mark_head_used(&scid, &ahead).unwrap();
+                    vault.mark_head_used(scid, &ahead, &|_| true).unwrap();
                 }
             }
         }),
@@ -7101,7 +7164,7 @@ async fn a_flow_that_signed_after_another_of_its_vault_publishes_nothing() {
             hash: ad4m_identity_core::event_hash(&rival).unwrap(),
         };
         let clock = Rival(RefCell::new(Some(Box::new(|| match rival_published {
-            true => assert!(vault.mark_head_used(scid, &place).unwrap()),
+            true => assert!(vault.mark_head_used(scid, &place, &|_| true).unwrap()),
             false => assert!(vault.keep_publish(&rival, None).unwrap()),
         }))));
         let publishes = a.fake().publishes.get();
@@ -7165,6 +7228,168 @@ async fn a_head_another_flow_marked_first_at_the_same_seq_stops_the_flow() {
         "{refused:?}"
     );
     assert_eq!(a.fake().publishes.get(), publishes);
+}
+
+/// Two flows of one vault, on a runtime that runs them side by side: this one passed its check
+/// on a longer branch of the log, and the other marks the honest head, one below, before this
+/// one marks. This flow stops, and the honest mark stands.
+#[tokio::test]
+async fn a_longer_branch_does_not_replace_the_mark_another_flow_raised() {
+    let (a, _b, _c, memory, did) = three_executors().await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    // The log grows by two events no use of the master key has seen.
+    let _ = unlink_self(
+        &a,
+        &did,
+        &"d2".to_string(),
+        &SigningKey::from_bytes(&[2; 32]),
+    )
+    .await
+    .unwrap();
+    let longer = unlink_self(
+        &a,
+        &did,
+        &"d3".to_string(),
+        &SigningKey::from_bytes(&[3; 32]),
+    )
+    .await
+    .unwrap();
+    let honest = Head {
+        seq: longer.head.seq - 1,
+        hash: hash_bytes(b"another branch"),
+    };
+    assert!(memory.head_used(&scid).unwrap().unwrap().seq < honest.seq);
+    let vault = RefusingVault(memory, &["rival_below"]);
+
+    let refused = LinkFlow::open(
+        &a,
+        &vault,
+        &did,
+        OfferKind::Node,
+        None,
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .map(drop);
+    assert!(
+        matches!(refused, Err(ClientError::ForkedLog { seq }) if seq == honest.seq),
+        "{refused:?}"
+    );
+    assert_eq!(vault.head_used(&scid).unwrap(), Some(honest));
+}
+
+/// Another flow marks a higher head of another branch while this one publishes: the vault keeps
+/// the published event, which the mark does not hold.
+#[tokio::test]
+async fn a_published_event_the_mark_does_not_hold_stays_kept() {
+    let (a, _b, _c, memory, did) = three_executors().await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    let vault = RefusingVault(memory, &["rival_past_publish"]);
+
+    let revoked = revoke(
+        &a,
+        &vault,
+        &did,
+        &["d2".to_string()],
+        None,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    let kept = vault.pending_publish(&scid).unwrap().expect("kept");
+    assert_eq!(kept.seq, revoked.head.seq);
+    assert_eq!(
+        vault.head_used(&scid).unwrap().unwrap().seq,
+        revoked.head.seq + 1
+    );
+}
+
+/// The record write fails: the message is not acknowledged, so the next `take_master` takes
+/// the same key again and records it.
+#[tokio::test]
+async fn a_take_whose_record_write_failed_keeps_the_message() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let (did, d2, _) = with_a_keeper(&a, &desk, &vault, 81).await;
+    send_master(&a, &vault, &did, &d2, &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    let desk_vault = MemoryVault::new();
+
+    desk.fake().refuse_record_put.set(true);
+    let first = take_master(&desk, &desk_vault, &OsRandom)
+        .await
+        .unwrap()
+        .expect("a master key waits");
+    assert!(first.record.is_err(), "{:?}", first.record);
+    let again = take_master(&desk, &desk_vault, &OsRandom)
+        .await
+        .unwrap()
+        .expect("the message stayed");
+    assert!(first.ack.is_none(), "{:?}", first.ack);
+    assert!(matches!(again.ack, Some(Ok(()))), "{:?}", again.ack);
+    let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
+    assert_eq!(opened.version, again.record.unwrap());
+    assert_eq!(opened.record.devices[&d2].holds_master, HoldsMaster::Yes);
+    assert!(take_master(&desk, &desk_vault, &OsRandom)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+/// The acknowledgement fails after the record write: the key and the write are answered, with
+/// the error beside them. A message the store still holds (also what a crash between the write
+/// and the acknowledgement leaves) is only acknowledged by the next take, with no second write;
+/// one the store deleted before its answer was lost is gone.
+#[tokio::test]
+async fn a_take_whose_acknowledgement_failed_has_recorded_the_key() {
+    for deleted in [false, true] {
+        let store = TestStore::new();
+        let a = custody(&store, 1);
+        let desk = custody(&store, 2);
+        let vault = MemoryVault::new();
+        let (did, d2, _) = with_a_keeper(&a, &desk, &vault, 82).await;
+        send_master(&a, &vault, &did, &d2, &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+        let desk_vault = MemoryVault::new();
+
+        match deleted {
+            true => desk.fake().lose_inbox_ack_answer.set(true),
+            false => desk.fake().refuse_inbox_ack.set(true),
+        }
+        let first = take_master(&desk, &desk_vault, &OsRandom).await;
+        let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
+        assert_eq!(
+            opened.record.devices[&d2].holds_master,
+            HoldsMaster::Yes,
+            "deleted: {deleted}: {first:?}"
+        );
+        let first = first.unwrap().expect("a master key waits");
+        assert_eq!(first.record.unwrap(), opened.version);
+        assert!(matches!(first.ack, Some(Err(_))), "{:?}", first.ack);
+
+        let writes = desk.fake().record_puts.get();
+        let again = take_master(&desk, &desk_vault, &OsRandom).await.unwrap();
+        assert_eq!(desk.fake().record_puts.get(), writes);
+        match deleted {
+            true => assert!(again.is_none(), "{again:?}"),
+            false => {
+                let again = again.expect("the message stayed");
+                assert_eq!(again.record.unwrap(), opened.version);
+                assert!(matches!(again.ack, Some(Ok(()))), "{:?}", again.ack);
+                assert!(take_master(&desk, &desk_vault, &OsRandom)
+                    .await
+                    .unwrap()
+                    .is_none());
+            }
+        }
+    }
 }
 
 /// The answer's action stands when the deletion of its request fails: the caller gets what was
