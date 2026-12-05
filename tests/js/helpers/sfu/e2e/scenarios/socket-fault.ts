@@ -44,9 +44,9 @@ export function socketFaultRow(row: SocketFaultRow): ReturnType<typeof e2eScenar
           await call.holds(all(call.hearsEveryone(), call.seesEveryone()),
             reconnected(proxy, call.who("carol"), faulted, row.reconnectMs), "media inside the socket fault");
         },
-        async recovered() {
+        async recovered(fault) {
           await call.holds(all(call.hearsEveryone(), call.seesEveryone()), SETTLE_MS, "media on the new socket");
-          await call.monitor.untilJudged(call.monitor.faults[call.monitor.faults.length - 1]);
+          await call.monitor.untilJudged(fault.window!);
         },
       }];
     },

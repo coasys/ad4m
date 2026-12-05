@@ -167,6 +167,8 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
 - **Rows (`e2e/scenario.ts`).** `ScenarioRow` adds topology, client kinds,
   rules and a fault-step factory to `E2eDefinition {world, run}`. `faultSteps`
   runs the same step recorder and injector lifecycle, then waits for recovery.
+  The `recovered` callback receives its `InjectedFault` after clear, so window
+  checks use that handle even when another fault was registered during the step.
   Topology and client kinds are descriptive metadata; `world` and `run`
   configure the actual resources.
   E15 (4 s/30 s dropout) retains its original sudo-tc gate and joins the timing

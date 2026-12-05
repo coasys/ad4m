@@ -11,7 +11,7 @@ import { toneFor } from "../helpers/sfu/e2e/media.js";
 import type { Snapshot } from "../helpers/sfu/e2e/protocol.js";
 import type { World } from "../helpers/sfu/e2e/world.js";
 import { e16Row } from "../helpers/sfu/e2e/scenarios/e16-switch-topology.js";
-import type { E2eContext } from "../helpers/sfu/e2e/scenario.js";
+import { faultSteps, type E2eContext } from "../helpers/sfu/e2e/scenario.js";
 
 const rules: Rules = { recoverMs: 200, deadPairMs: 100, rosterConvergeMs: 100, rpcP95Ms: 50, rpcMaxMs: 100 };
 const names = ["a", "b", "c"];
@@ -287,7 +287,7 @@ describe("SFU Monitor", () => {
       await clock.tickAsync(500); await fault.clear(); expect(applied).to.equal(false);
       feed(501); feed(550);
       expect(monitor.result().violations).to.deep.equal([]);
-      expect(monitor.faults[0].end).to.equal(500);
+      expect(fault.window!.end).to.equal(500);
     } finally { clock.restore(); }
   });
   it("writes bounded evidence and replay metadata", async () => {
@@ -307,6 +307,33 @@ describe("SFU Monitor", () => {
 });
 
 describe("SFU Monitor sampling and fault continuity", () => {
+  it("faultSteps passes its cleared handle to recovered even when during registers another fault", async () => {
+    const { monitor } = setup();
+    const registered = sinon.spy(monitor, "addFault");
+    const recovered = sinon.stub(monitor, "untilRecovered").resolves();
+    const cleared = sinon.spy(async () => {});
+    const ctx = { step: async (_name: string, fn: () => Promise<void>) => fn() } as E2eContext;
+    const call = { monitor } as Call;
+    const nested = injectFault(monitor, { kind: "nested", async apply() {}, async clear() {} }, ["b"]);
+    let checked = false;
+    await faultSteps(ctx, call, [{
+      at: "outer fault", users: ["a"], hold: 0, recoverMs: rules.recoverMs,
+      fault: { kind: "outer", async apply() {}, clear: cleared },
+      async during() { await nested.apply(); await nested.clear(); },
+      async recovered(fault) {
+        expect(fault.kind).to.equal("outer");
+        expect(fault.window).to.equal(registered.firstCall.args[0]);
+        expect(fault.window).not.to.equal(nested.window);
+        expect(fault.window!.end).not.to.equal(null);
+        expect(cleared.calledOnce).to.equal(true);
+        await fault.clear();
+        expect(cleared.calledOnce).to.equal(true);
+        checked = true;
+      },
+    }]);
+    expect(checked).to.equal(true);
+    expect(recovered.calledOnceWithExactly(registered.firstCall.args[0])).to.equal(true);
+  });
   it("E16 transition metrics include switch application and stagger time", async () => {
     const clock = sinon.useFakeTimers();
     try {
@@ -317,9 +344,12 @@ describe("SFU Monitor sampling and fault continuity", () => {
         hearsEveryone: () => () => [], seesEveryone: () => () => [],
         eventually: () => new Promise<number>((resolve) => setTimeout(() => resolve(100), 100)),
       } as unknown as Call;
+      const { monitor } = setup();
       for (const step of await e16Row.steps(ctx, call)) {
-        const apply = step.fault.apply(); await clock.tickAsync(2_000); await apply;
-        const recovered = step.recovered!(); await clock.tickAsync(100); await recovered;
+        const fault = injectFault(monitor, step.fault, step.users, step);
+        const apply = fault.apply(); await clock.tickAsync(2_000); await apply;
+        await fault.clear();
+        const recovered = step.recovered!(fault); await clock.tickAsync(100); await recovered;
       }
       expect(metrics).to.deep.equal({ to_mesh_ms: 2_100, to_sfu_ms: 2_100 });
     } finally { clock.restore(); }

@@ -8,7 +8,7 @@
  */
 
 import type { FaultWindow, Rules } from "../invariants.js";
-import type { Fault } from "../faults/inject.js";
+import type { Fault, InjectedFault } from "../faults/inject.js";
 import { injectFault } from "../faults/inject.js";
 import { Scenario, ScenarioContext, ScenarioResult } from "../scenario.js";
 import { Call } from "./call.js";
@@ -55,7 +55,7 @@ export interface FaultStep {
   uninterrupted?: boolean;
   expectedDepartures?: FaultWindow["expectedDepartures"];
   during?(): Promise<void>;
-  recovered?(): Promise<void>;
+  recovered?(fault: InjectedFault): Promise<void>;
 }
 export interface ScenarioRow extends E2eDefinition {
   /** Descriptive metadata; world/run configure the resources. */
@@ -73,7 +73,7 @@ export async function faultSteps(ctx: E2eContext, call: Call, steps: FaultStep[]
       await row.during?.();
       if (row.hold) await call.holds(() => [], row.hold, row.at);
     } finally { await fault.clear(); }
-    await row.recovered?.();
+    await row.recovered?.(fault);
     await call.monitor.untilRecovered(fault.window!);
   });
 }
