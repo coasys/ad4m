@@ -14,7 +14,6 @@ pub use types::*;
 use crate::agent::AgentContext;
 use crate::perspectives::model_query::types::{ModelShape, Scope};
 use crate::perspectives::perspective_instance::PerspectiveInstance;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 const WHAT: &str = "AI interpretation";
@@ -55,12 +54,6 @@ pub struct InterpretationRunCursor {
     pub sources: Vec<String>,
 }
 
-pub(crate) struct SliceScopeLink<'a> {
-    pub mint_scope: &'a Scope,
-    pub pre_existing: &'a HashSet<String>,
-    pub processor_id: &'a str,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterpretationDebug {
     pub prompt: String,
@@ -90,7 +83,7 @@ pub async fn existing_instance_context(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_interpretation_observed_linked(
+pub async fn run_interpretation_observed(
     _perspective: &mut PerspectiveInstance,
     _shapes: &[ModelShape],
     _transcript: &[TranscriptTurn],
@@ -98,7 +91,7 @@ pub(crate) async fn run_interpretation_observed_linked(
     _context: &AgentContext,
     _scope: Option<&Scope>,
     _emit_ctx: Option<&crate::perspectives::auto_processor::events::InterpretationEmitContext>,
-    _slice_link: Option<&SliceScopeLink<'_>>,
+    _mint_scopes: &[Scope],
 ) -> anyhow::Result<Vec<String>> {
     Err(unavailable())
 }
@@ -117,7 +110,7 @@ pub(crate) async fn run_interpretation_with_strategy_and_model_linked(
     _emit_debug_events: bool,
     _emit_ctx: Option<&crate::perspectives::auto_processor::events::InterpretationEmitContext>,
     _flow_filter: Option<&[String]>,
-    _slice_link: Option<&SliceScopeLink<'_>>,
+    _mint_scopes: &[Scope],
 ) -> anyhow::Result<InterpretationOutcome> {
     Err(unavailable())
 }
@@ -138,14 +131,62 @@ pub async fn run_interpretation_with_harness_and_model(
     _dedup_on_drain: bool,
     _credit_gate: Option<Arc<dyn crate::ai_service::harness::CreditGate>>,
     _flow_filter: Option<&[String]>,
+    _mint_scopes: &[Scope],
 ) -> anyhow::Result<InterpretationOutcome> {
     Err(unavailable())
+}
+
+/// Copy of native `overlay::mint_scope_parents` (a pure check of the request); keep them the
+/// same.
+pub(crate) fn mint_scope_parents(scopes: &[Scope]) -> anyhow::Result<Vec<(String, String)>> {
+    let mut parents = scopes
+        .iter()
+        .enumerate()
+        .map(|(index, scope)| match scope {
+            Scope::Raw { id, predicate } => Ok((id.clone(), predicate.clone())),
+            Scope::Model { .. } => Err(anyhow::anyhow!(
+                "mintScopes[{index}] must be a `Raw` scope (id + predicate); \
+                 `Model` scopes carry no linking predicate"
+            )),
+            Scope::Traverse { .. } => Err(anyhow::anyhow!(
+                "mintScopes[{index}] must be a `Raw` scope (id + predicate); \
+                 `Traverse` scopes describe a read and name no single parent"
+            )),
+            Scope::Contained(_) => Err(anyhow::anyhow!(
+                "mintScopes[{index}] must be a `Raw` scope (id + predicate); \
+                 a containment scope `{{ id }}` names no predicate to write"
+            )),
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut seen = std::collections::HashSet::new();
+    parents.retain(|parent| seen.insert(parent.clone()));
+    Ok(parents)
 }
 
 pub mod overlay {
     use super::unavailable;
     use crate::agent::AgentContext;
+    use crate::perspectives::hardwired_class::HardwiredClass;
+    use crate::perspectives::model_query::types::Scope;
     use crate::perspectives::perspective_instance::PerspectiveInstance;
+
+    // The hard-wired classes, as native `overlay/classes.rs` declares them (same SDNA files),
+    // so the hard-wired class list is the same in the web executor.
+    const INTERP_RUN_SDNA: &str =
+        include_str!("../../perspectives/hardwired_sdna/interpretation_run.json");
+    const INTERP_OVERLAY_SDNA: &str =
+        include_str!("../../perspectives/hardwired_sdna/interpretation_overlay.json");
+
+    /// The hard-wired `InterpretationOverlay` class.
+    pub(crate) const INTERPRETATION_OVERLAY: HardwiredClass =
+        HardwiredClass::new(INTERP_OVERLAY_SDNA);
+
+    /// The hard-wired `InterpretationRun` class.
+    pub(crate) const INTERPRETATION_RUN: HardwiredClass = HardwiredClass {
+        sdna: INTERP_RUN_SDNA,
+        newest_path: Some("ad4m://interp/debug_response"),
+        removed_path: None,
+    };
 
     /// Same shape as native `overlay::OverlayView` (the RPC contract names it).
     #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, ts_rs::TS)]
@@ -158,6 +199,7 @@ pub mod overlay {
 
     pub(crate) async fn list_overlays(
         _perspective: &PerspectiveInstance,
+        _scope: Option<&Scope>,
     ) -> anyhow::Result<Vec<OverlayView>> {
         Err(unavailable())
     }

@@ -441,6 +441,46 @@ interface interactions {
     list-for: func(addr: address) -> list<interaction>;
 }
 
+/// Mount capability — a Language that can be mounted into a perspective
+/// exposes the SHACL shapes to install and the records to show in it.
+/// Optional. Export both or neither. JS languages export `mountShapes` /
+/// `mountSnapshot`.
+interface mount {
+    use types.{address};
+
+    record mount-shape {
+        /// Class name the shape installs under.
+        name: string,
+        /// The SHACL shape as `ShapeJson`, the JSON `perspective.registerShapes` takes.
+        shape-json: string,
+    }
+
+    /// What `mountShapes()` returns: a format version (re-installs when it
+    /// changes) plus one named shape per mounted class.
+    record mount-shapes {
+        version: string,
+        shapes: list<mount-shape>,
+    }
+
+    /// One record the mounted perspective shows.
+    record mount-entry {
+        /// Name of the class this record mounts as.
+        class: string,
+        /// Expression address without the `<lang>://` prefix.
+        address: address,
+        /// The record's data as a JSON object.
+        data-json: string,
+    }
+
+    /// What `mountSnapshot()` returns: the records, in an `entries` field.
+    record mount-snapshot {
+        entries: list<mount-entry>,
+    }
+
+    shapes: func() -> mount-shapes;
+    snapshot: func() -> mount-snapshot;
+}
+
 // ────────────────────────────────────────────────────────────────────────────
 //  Asynchronous event handler exports
 // ────────────────────────────────────────────────────────────────────────────
@@ -509,14 +549,13 @@ interface language-context {
 /// Language instance by the host, so two Language instances cannot read
 /// each other's entries even if they pick the same key.
 ///
-/// **Durability is best-effort.** A runtime that has no persistent
-/// backend MAY implement this as in-memory-only; writes are visible to
-/// subsequent reads within the same Language instance but may not
-/// survive restarts. Languages MUST NOT rely on cross-instance
-/// durability semantics beyond "writes are visible to subsequent reads
-/// from the same Language instance." Languages that genuinely need
-/// filesystem-like semantics (shared paths, custom layouts, large
-/// blobs) import the optional `storage-fs-ext` extension (see below).
+/// **Durable.** A `put` or `delete` that returns `ok` survives a restart
+/// of the runtime; one that cannot be stored returns `error`, and the
+/// runtime does not keep it in memory instead. Reads go to the store per
+/// key. `list-keys` returns every key with the prefix, in key order.
+/// Languages that genuinely need filesystem-like semantics (shared paths,
+/// custom layouts) import the optional `storage-fs-ext` extension (see
+/// below).
 interface storage {
     use types.{error};
 
@@ -587,7 +626,6 @@ interface runtime-utils {
 /// per-Language data. This extension exists for the cases core storage cannot
 /// express:
 ///   * Custom storage layouts (one file per expression, nested directories)
-///   * Large blobs where the KV's full-rewrite-on-put semantics are wasteful
 ///   * Paths OUTSIDE the per-Language storage scope, e.g. shared directories
 ///     that survive when per-agent data is wiped (test fixtures storing
 ///     Language bundles in a harness-shared path)
@@ -732,6 +770,7 @@ world ad4m-language {
     export language-source;
     export ui;
     export interactions;
+    export mount;
     export event-handlers;
 }
 

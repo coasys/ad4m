@@ -1,5 +1,5 @@
 import { ChildProcess, exec, ExecException, execSync, spawn } from "node:child_process";
-import { mkdirSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "path";
@@ -220,6 +220,29 @@ export function executorDataPath(dataPath: string): string {
     );
 }
 
+/** The local language-language bundle `prepare-test-local` injects. */
+const LOCAL_LANGUAGE_LANGUAGE = path.resolve(__dirname, "..", "..", "..", "bootstrap-languages", "local", "language-language.js");
+
+/** Whether the seed at `seedPath` carries a language-language bundle. The
+ *  committed seed has an empty one; `prepare-test` injects it. */
+export function seedHasLanguageLanguage(seedPath: string): boolean {
+    if (!seedPath) return false;
+    return Boolean(JSON.parse(readFileSync(seedPath, "utf8")).languageLanguageBundle);
+}
+
+/** `seedPath`, or, when its language-language bundle is empty (a suite run
+ *  without prepare-test, on the committed seed), a copy at `copyPath` with the
+ *  local bundle in. An empty bundle fails the executor's system-language load,
+ *  and an executor whose load failed has no key index to answer, so its own
+ *  links would stay unchecked. */
+function withLanguageLanguage(seedPath: string, copyPath: string): string {
+    if (!seedPath || seedHasLanguageLanguage(seedPath)) return seedPath;
+    const seed = JSON.parse(readFileSync(seedPath, "utf8"));
+    seed.languageLanguageBundle = readFileSync(LOCAL_LANGUAGE_LANGUAGE, "utf8");
+    writeFileSync(copyPath, JSON.stringify(seed));
+    return copyPath;
+}
+
 export async function startExecutor(dataPath: string,
     bootstrapSeedPath: string,
     apiPort: number,
@@ -248,6 +271,8 @@ export async function startExecutor(dataPath: string,
     env: Record<string, string> = {},
     // Added to `ad4m-executor init`, e.g. `--operator <did:scid>`.
     initArgs: string[] = [],
+    // The first line of the executor's stdin: the custody credential of `--custody-channel`.
+    stdinFirstLine?: string,
 ): Promise<ChildProcess> {
     if (runHolochain && (!proxyUrl || !bootstrapUrl)) {
         const services = await ensureSharedLocalServices();
@@ -268,6 +293,7 @@ export async function startExecutor(dataPath: string,
     }
     rmSync(dataPath, { recursive: true, force: true })
     rmSync(effectiveDataPath, { recursive: true, force: true })
+    bootstrapSeedPath = withLanguageLanguage(bootstrapSeedPath, `${effectiveDataPath}.seed.json`);
     execSync(`"${command}" init --data-path "${effectiveDataPath}" --network-bootstrap-seed "${bootstrapSeedPath}" ${initArgs.join(' ')}`, {cwd: process.cwd()})
 
     // Shared mode for the local language-language and neighbourhood store,
@@ -325,7 +351,7 @@ export async function startExecutor(dataPath: string,
     if (adminCredential) { args.push('--admin-credential', adminCredential); }
     else { args.push('--insecure-no-admin-credential'); }
 
-    return spawnExecutor(args, apiPort, { enableMcp, env });
+    return spawnExecutor(args, apiPort, { enableMcp, env, stdinFirstLine });
 }
 
 /** The `ad4m-executor` binary the suites run: `EXECUTOR_PATH` if set (as in
@@ -348,17 +374,26 @@ export async function spawnExecutor(
         env?: Record<string, string>;
         /** Receives every chunk of stdout and stderr from the start. */
         onOutput?: (text: string) => void;
+        /**
+         * Written to the executor's stdin as its first line, then stdin is closed: the custody
+         * credential of `--custody-channel`, which the executor reads only from there (never
+         * from its environment or command line, which other processes can read).
+         */
+        stdinFirstLine?: string;
     } = {},
 ): Promise<ChildProcess> {
-    const { enableMcp = false, env = {}, onOutput } = opts;
+    const { enableMcp = false, env = {}, onOutput, stdinFirstLine } = opts;
     const executorProcess = spawn(executorBinary(), args, {
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: [stdinFirstLine === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
         // AD4M_EXIT_WITH_PARENT: the executor ends with this process, however it ends. A
         // SIGKILLed or cancelled job, or mocha --exit past a test that never stopped its
         // executor, otherwise leaves it running on the runner. An executor too old to know the
         // variable ignores it.
         env: { ...process.env, AD4M_EXIT_WITH_PARENT: 'true', ...env },
     });
+    if (stdinFirstLine !== undefined) {
+        executorProcess.stdin!.end(`${stdinFirstLine}\n`);
+    }
     // Decode as a stream, so a multibyte character split across two chunks
     // survives in the startup-failure tail. Every data handler below gets strings.
     executorProcess.stdout!.setEncoding('utf8');
@@ -455,6 +490,21 @@ export function sleep(ms: number) {
 }
 
 /**
+ * Register a signal handler and wait until the executor applied its
+ * subscription. `addSignalHandler` returns at once: the watch goes out ahead
+ * of the next call on the same client, and the executor applies it before it
+ * reads that call's frame, so the reply to a cheap call (`otherAgents`) proves
+ * a signal another agent sends from here on reaches the handler.
+ */
+export async function listenForSignals(
+    proxy: import("@coasys/ad4m").NeighbourhoodProxy,
+    handler: (signal: any) => void,
+): Promise<void> {
+    proxy.addSignalHandler(handler);
+    await proxy.otherAgents();
+}
+
+/**
  * Poll a predicate until it returns true, or throw with `label` after
  * `timeoutMs`.
  *
@@ -542,21 +592,20 @@ export async function assertStaysFalse(
 }
 
 /**
- * Clears all links in a perspective in a single removeLinks() batch call.
+ * Clears all links in a perspective, invalid ones included. Removes each link
+ * independently so one failing remove (an already-gone link, or an invalid
+ * Shared monotonic link the executor refuses) cannot reject the whole wipe.
  * Import from here or from helpers/assertions to get a clean slate before each test.
  */
 export async function wipePerspective(
   perspective: import("@coasys/ad4m").PerspectiveProxy,
 ): Promise<void> {
   const { LinkQuery } = await import("@coasys/ad4m");
-  const links = await perspective.get(new LinkQuery({}));
+  // `includeUnverified`: a plain read leaves out invalid (e.g. forged) links,
+  // which would then survive the wipe.
+  const links = await perspective.get(new LinkQuery({ includeUnverified: true }));
   if (links.length > 0) {
-    await perspective.removeLinks(links);
-  }
-  // Clear the per-instance SHACL registration cache so that
-  // subsequent register() calls re-add SHACL definitions.
-  if (typeof perspective.clearEnsuredSubjectClasses === 'function') {
-    perspective.clearEnsuredSubjectClasses();
+    await Promise.allSettled(links.map((link) => perspective.remove(link)));
   }
 }
 
@@ -566,10 +615,12 @@ export async function wipePerspective(
  * Use this in after() hooks as a safety net.
  */
 export function killByPorts(ports: number[]): void {
+    // Only the process that listens on a port: `lsof -ti:<port>` also lists every process with a
+    // connection to it, and a test that still holds a client connection would kill itself.
     for (const port of ports) {
         try {
             // First try SIGTERM for graceful shutdown
-            execSync(`lsof -ti:${port} | xargs -r kill -TERM`, { stdio: 'ignore' });
+            execSync(`lsof -ti TCP:${port} -s TCP:LISTEN | xargs -r kill -TERM`, { stdio: 'ignore' });
         } catch (e) {
             // Port not in use — fine
         }
@@ -579,7 +630,7 @@ export function killByPorts(ports: number[]): void {
     for (const port of ports) {
         try {
             // SIGKILL anything still lingering
-            execSync(`lsof -ti:${port} | xargs -r kill -9`, { stdio: 'ignore' });
+            execSync(`lsof -ti TCP:${port} -s TCP:LISTEN | xargs -r kill -9`, { stdio: 'ignore' });
         } catch (e) {
             // Port not in use — fine
         }

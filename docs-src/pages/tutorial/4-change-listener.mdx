@@ -23,5 +23,6 @@ myPerspective.on("link-removed", ({ link }) => {
 });
 ```
 
-`on()` returns a function that removes that listener. `dispose()` removes every listener this proxy registered.
+`on()` returns a function that removes that listener. `dispose()` removes every listener this proxy registered,
+and the client shares one proxy per perspective, so remove your own listeners with the function `on()` returned.
 To listen on the client instead, pass the perspective: `ad4m.on("link-added", handler, { perspective: uuid })`.

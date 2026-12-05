@@ -122,51 +122,79 @@ async fn assert_updated(p: &PerspectiveInstance, ids: &[String], query: &str) {
     }
 }
 
+/// A query that no other subscription of a test shares: a pass runs
+/// identical queries once, so side-by-side runs need distinct ones.
+fn distinct_query(i: usize) -> String {
+    FAST_QUERY.replace("?o", &format!("?o{i}"))
+}
+
 /// On dev the pass ran the store queries on the task itself: the sibling
-/// stood still for the whole pass (every query, one after another).
+/// stood still for the whole pass (every query, one after another). A
+/// re-check is held where it starts, on its own thread; the sibling must
+/// tick while it is held.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_recheck_pass_leaves_its_task_free_while_the_store_works() {
     let (p, _, _) = setup_perspective_no_llm(&[]).await;
-    let (n, one) = grow_until_slow(&p, Duration::from_millis(80));
-    let ids = subscribe(&p, SLOW_QUERY, 2).await;
-    add_links(&p, SLOW_PREDICATE, n..n + 1);
+    add_links(&p, "ns://title", 0..1);
+    let ids = subscribe(&p, FAST_QUERY, 1).await;
+    add_links(&p, "ns://title", 1..2);
 
-    let (elapsed, longest) = pass_with_sibling(&p).await;
+    let gate = subscriptions::evaluations::Gate::install(&p.uuid);
+    const TICKS: usize = 3;
+    let pass = p.check_subscribed_queries(ChangedPredicates::CheckAll);
+    // On the pass's task, as the perspective's other loops are. It opens the
+    // gate once it has run TICKS times while the re-check is held.
+    let sibling = async {
+        gate.arrivals(1).await;
+        for _ in 0..TICKS {
+            sleep(Duration::from_millis(2)).await;
+        }
+        gate.open();
+    };
+    tokio::join!(pass, sibling);
 
     assert!(
-        longest < one / 2,
-        "the sibling went {longest:?} without running during a {elapsed:?} pass \
-         (one query: {one:?}, {n} links)"
+        !gate.gave_up(),
+        "the re-check was held for the whole limit: the sibling did not run while it waited"
     );
-    assert_updated(&p, &ids, SLOW_QUERY).await;
+    assert_updated(&p, &ids, FAST_QUERY).await;
 }
 
-/// On dev a pass took the sum of its queries' times.
+/// On dev a pass took the sum of its queries' times. Each re-check is held
+/// where it starts until all of them have started: they are in progress at
+/// the same time, or the gate never fills.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn independent_rechecks_run_side_by_side() {
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    if cores < 4 {
-        eprintln!("skipped: {cores} cores, the test needs 4");
-        return;
-    }
+    let width = subscriptions::recheck_concurrency().min(4);
     let (p, _, _) = setup_perspective_no_llm(&[]).await;
-    let (n, one) = grow_until_slow(&p, Duration::from_millis(80));
-    const SUBSCRIPTIONS: u32 = 4;
-    let ids = subscribe(&p, SLOW_QUERY, SUBSCRIPTIONS as usize).await;
-    add_links(&p, SLOW_PREDICATE, n..n + 1);
+    add_links(&p, "ns://title", 0..1);
+    let mut ids = Vec::new();
+    let mut queries = Vec::new();
+    for i in 0..width {
+        let query = distinct_query(i);
+        ids.extend(subscribe(&p, &query, 1).await);
+        queries.push(query);
+    }
+    add_links(&p, "ns://title", 1..2);
 
-    let started = Instant::now();
-    p.check_subscribed_queries(ChangedPredicates::CheckAll)
-        .await;
-    let elapsed = started.elapsed();
+    let gate = subscriptions::evaluations::Gate::install(&p.uuid);
+    let pass = p.check_subscribed_queries(ChangedPredicates::CheckAll);
+    let opener = async {
+        gate.arrivals(width).await;
+        gate.open();
+    };
+    tokio::join!(pass, opener);
 
-    let sequential = one * SUBSCRIPTIONS;
     assert!(
-        elapsed < sequential * 6 / 10,
-        "{SUBSCRIPTIONS} re-checks took {elapsed:?}; one after another is {sequential:?} \
-         (one query: {one:?}, {n} links)"
+        !gate.gave_up(),
+        "{width} re-checks did not all run at the same time"
     );
-    assert_updated(&p, &ids, SLOW_QUERY).await;
+    for (id, query) in ids.iter().zip(&queries) {
+        let expected = p.sparql_query(query.clone()).expect("query");
+        let subscribed = p.subscribed_queries.lock().await;
+        assert_eq!(subscribed[id].last_result, expected, "subscription {id}");
+        assert_eq!(subscribed[id].revision, 1, "subscription {id}");
+    }
 }
 
 /// Re-checks finish in any order; each result still lands on its own

@@ -11,7 +11,8 @@
 # 3. The size of that Wasm, raw and gzip (-9), as cargo writes it: no wasm-bindgen and no
 #    wasm-opt pass.
 # 4. The link test crate's wasm-bindgen tests under Node (web-executor-link-test/tests/),
-#    when wasm-bindgen-test-runner is on the PATH; skipped otherwise.
+#    when wasm-bindgen-test-runner is on the PATH; skipped otherwise, except under CI
+#    (CI set), where a missing runner fails the check.
 #
 # Exit 0 only when the check, the link and the tests (if run) pass. Uses CARGO_TARGET_DIR
 # when it is set. The compiler output of a failing step is in $LOG_DIR (default: a temporary
@@ -71,6 +72,9 @@ if command -v wasm-bindgen-test-runner >/dev/null 2>&1; then
         echo "  log: $LOG_DIR/test.log"
         STATUS=1
     fi
+elif [ -n "${CI:-}" ]; then
+    echo "wasm32 tests: failed (no wasm-bindgen-test-runner, and CI is set)"
+    STATUS=1
 else
     echo "wasm32 tests: skipped (no wasm-bindgen-test-runner)"
 fi

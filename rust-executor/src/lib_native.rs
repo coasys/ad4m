@@ -16,6 +16,7 @@ pub mod holochain_service;
 pub mod identity;
 pub mod js_core;
 pub mod mcp;
+pub mod metrics;
 pub mod perspective_snapshot;
 pub mod perspectives;
 pub mod presence;
@@ -33,6 +34,7 @@ pub mod agent;
 pub mod ai_service;
 pub mod ai_sessions;
 pub mod billing;
+pub mod call_diag;
 mod dapp_server;
 pub mod db;
 pub mod db_backend;
@@ -40,6 +42,7 @@ mod events;
 pub mod init;
 pub mod languages;
 pub mod log_files;
+pub mod log_filter;
 pub mod logging;
 mod neighbourhoods;
 mod pubsub;
@@ -150,7 +153,13 @@ async fn holochain_signal_receiver() {
                             continue;
                         }
 
-                        let maybe_lang_address: Option<String> = {
+                        // A managed user's own cell (#1775): its signal goes to the language
+                        // as that user, so what the language does with it acts for that user.
+                        let user_route = holochain_service::user_cells::UserCells::global()
+                            .route_for_cell(&cell_id_key);
+                        let maybe_lang_address: Option<String> = if let Some(route) = &user_route {
+                            Some(route.language.clone())
+                        } else {
                             let handlers = js_core::languages_extension::HOLOCHAIN_SIGNAL_HANDLERS
                                 .read()
                                 .unwrap_or_else(|p| p.into_inner());
@@ -174,10 +183,18 @@ async fn holochain_signal_receiver() {
                                 args_json
                             );
                             let lang_addr = lang_address.clone();
+                            let signal_agent = match &user_route {
+                                Some(route) => agent::AgentContext::managed(route.did.clone()),
+                                None => agent::AgentContext::main_agent(),
+                            };
                             tokio::spawn(async move {
                                 let controller = languages::LanguageController::global_instance();
                                 if let Err(e) = controller
-                                    .execute_on_language(&lang_addr, &signal_script)
+                                    .execute_on_language_with_context(
+                                        &lang_addr,
+                                        &signal_script,
+                                        &signal_agent,
+                                    )
                                     .await
                                 {
                                     log::warn!(
@@ -454,6 +471,9 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
 
     // A supervisor's pipe: when it closes, the supervisor is gone and the executor stops.
     // After the PID file, so the stop that removes it never comes before it is written.
+    // `std::io::stdin()` is the process's one buffered reader: with `--custody-channel` the CLI
+    // took the credential line from it (`config::read_custody_credential`), and the watcher
+    // reads on from what is left in the same buffer.
     if config.watch_stdin == Some(true) {
         exit::stop_when_closed(std::io::stdin(), || {
             info!("stdin closed (--watch-stdin): stopping");
@@ -614,6 +634,14 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
             .into_owned(),
     );
 
+    // Grants are the allowlist of tokens: load them before the identity module starts its
+    // watchers, so a verdict change they answer acts on the loaded grants (a revoked row is
+    // cancelled here before any replay reaches it).
+    if let Err(e) = agent::grants::load_at_start() {
+        // Without its grants the API would refuse every token: it does not start.
+        return failed_start(format!("Could not load the grants: {e}"));
+    }
+
     // The key-log cache lives in the same database file.
     {
         let db_path = std::path::Path::new(
@@ -633,6 +661,8 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
         if let Err(e) = crate::identity::init(&db_path, &settings) {
             return failed_start(format!("Could not open the key-log cache: {e}"));
         }
+        // Before any agent signs: a link's anchor is read from the key map with no I/O.
+        crate::identity::load_local_identities().await;
     }
 
     // Set multi-user mode before starting services to avoid race condition
@@ -648,14 +678,27 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     // may also be on in the database, from `user.setMultiUserEnabled` on an earlier run.
     let multi_user_on = crate::user_management::is_multi_user_enabled();
     if let Err(reason) =
-        crate::config::refuse_multi_user_from_db(&config.admin_credential, multi_user_on).and_then(
-            |()| {
+        crate::config::refuse_multi_user_from_db(&config.admin_credential, multi_user_on)
+            .and_then(|()| {
                 crate::config::refuse_custody_channel_with_multi_user(
                     config.custody_channel == Some(true),
                     multi_user_on,
                 )
-            },
-        )
+            })
+            .and_then(|()| {
+                crate::config::refuse_custody_channel_without_its_credential(
+                    config.custody_channel == Some(true),
+                    &config.custody_credential,
+                    &config.admin_credential,
+                )
+            })
+            .and_then(|()| {
+                crate::config::refuse_custody_channel_without_loopback_listener(
+                    config.custody_channel == Some(true),
+                    config.localhost,
+                    &config.tls,
+                )
+            })
     {
         return refused_start(
             exit::StartRefused::new(exit::ExitReason::ConfigRefused, reason).into(),
@@ -675,16 +718,10 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     info!("Initializing Agent service...");
     AgentService::init_global_instance(config.app_data_path.clone().unwrap());
 
-    // Load agent data from disk (wallet cipher, DID, etc.) if previously initialized.
-    // On the old JS-based executor this was done by the JS AgentService calling AGENT.load().
-    AgentService::with_mutable_global_instance(|agent_service| {
-        if agent_service.is_initialized() {
-            agent_service.load();
-            info!("Agent loaded from disk");
-        } else {
-            info!("Agent not yet initialized (first run)");
-        }
-    });
+    // Load agent data from disk (wallet cipher, DID, etc.) if previously initialized, then
+    // end the key-bound grants the persisted verdicts refuse — a grant's `agent_speaks`
+    // reads the main agent's DID, so the load comes first; the API serves no session yet.
+    load_agent_and_end_revoked_key_grants(crate::identity::service().ok().as_deref()).await;
     // After the agent loads: health events go to the sessions acting as the main agent.
     ai_service::endpoints::spawn_health_loop();
     // The installed local AI runtimes, in the background.
@@ -709,12 +746,6 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
         }
     });
 
-    // Grants are the allowlist of tokens: load them before the API serves.
-    if let Err(e) = agent::grants::load_at_start() {
-        // Without its grants the API would refuse every token: it does not start.
-        return failed_start(format!("Could not load the grants: {e}"));
-    }
-
     if config.admin_credential.is_none() {
         // Only reachable with insecure_no_admin_credential (checked above).
         warn!("╔══════════════════════════════════════════════════════════════╗");
@@ -737,7 +768,6 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
         let gossip: std::sync::Arc<dyn crate::sfu::CascadeGossip> = build_sfu_gossip(&config).await;
         let (bind_addr, public_ip) = crate::sfu::server::sfu_media_addrs(
             config.sfu_bind_addr.as_deref(),
-            config.localhost.unwrap_or(true),
             config.sfu_udp_port,
             config.sfu_public_addr.as_deref(),
         )
@@ -751,6 +781,7 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
             stun_server: config.sfu_stun_server.clone(),
             public_ip,
             preferred_node: config.sfu_preferred_node.clone(),
+            ice_servers: config.sfu_ice_servers.clone().unwrap_or_default(),
             cascade_peer_dids: config
                 .sfu_cascade_peers
                 .as_deref()
@@ -809,6 +840,8 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     // Start periodic memory diagnostics (logs RSS, jemalloc stats,
     // per-perspective data structure sizes every 30s).
     perspectives::memory_diagnostics::start_memory_diagnostics();
+    // Every 30 s, the languages with calls waiting (`[call-diag] event=language.queue`).
+    crate::languages::queue_report::start_queue_report();
 
     let app_dir = config
         .app_data_path
@@ -1003,6 +1036,33 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
         }
         result
     })
+}
+
+/// `run`'s order for the start-up pass over the key-bound grants: the persisted agent is
+/// read in first (as the old JS executor's `AGENT.load()` did), then the cached verdicts
+/// end the grants they refuse. `agent_speaks` asks a grant's agent's DID — before
+/// `AgentService::init_global_instance` that read panics ("AgentService not initialized",
+/// inside the singleton's lock, so it poisons too), and before `load` reads the file in it
+/// finds no agent and ends a grant it should keep. The API has not started serving, so the
+/// pass still precedes every session it acts on.
+pub(crate) async fn load_agent_and_end_revoked_key_grants(
+    service: Option<&crate::identity::service::IdentityService>,
+) {
+    AgentService::with_mutable_global_instance(|agent_service| {
+        if agent_service.is_initialized() {
+            agent_service.load();
+            info!("Agent loaded from disk");
+        } else {
+            info!("Agent not yet initialized (first run)");
+        }
+    });
+    if let Some(service) = service {
+        crate::identity::key_login::end_key_grants_revoked_in_cache(
+            service,
+            crate::agent::grants::Grants::global(),
+        )
+        .await;
+    }
 }
 
 /// What the executor's graceful shutdown (`SHUTDOWN_TX`, which a signal fires) cleans up before

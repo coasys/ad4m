@@ -10,16 +10,20 @@
 use std::time::Duration;
 
 use ad4m_ldk::identity::{
-    AgentRecord, AppendRequest, Claim, ClaimReceipt, ForbiddenReason, IdentityErrorCode,
-    KeyIndexEntry, LogPage, OfferListing, OfferOpened, OfferProgress, RateLimitScope, SignedHead,
-    SignedOffer, SignedRequest,
+    AgentRecord, AppendRequest, Claim, ClaimReceipt, DeviceRequest, ForbiddenReason,
+    IdentityErrorCode, InboxAddress, InboxAuth, InboxMessage, InboxStored, InboxWrite,
+    KeyIndexEntry, LogPage, OfferListing, OfferOpened, OfferProgress, PostedRequest,
+    RateLimitScope, RecordStored, RequestPosted, SealedRecord, SignedHead, SignedOffer,
+    SignedRequest, StoredRecord,
 };
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::agent::AgentContext;
 use crate::languages::capability::Capability;
+use crate::languages::language_runtime::CallKind;
 use crate::languages::LanguageController;
 
 /// How long one call may take before it counts as `Unavailable` (a read should answer within
@@ -46,6 +50,11 @@ pub enum IdentityError {
     },
     #[error("the identity store is unavailable: {0}")]
     Unavailable(String),
+    /// The loaded agent language does not serve the call (a language without the identity
+    /// interface, such as a local test language): no store answers through it, now or after a
+    /// retry. Not [`IdentityError::Unavailable`], which a later call may get past.
+    #[error("the agent language does not serve {0}")]
+    NotServed(String),
     /// A head that no key of `identity.storeKeys` signed.
     #[error("the store's head is not signed by a key of identity.storeKeys")]
     BadHeadSignature,
@@ -125,6 +134,61 @@ pub trait IdentityBackend: Send + Sync {
         key: &str,
         wait_s: u8,
     ) -> Result<OfferProgress, IdentityError>;
+    /// Writes a sealed message to an inbox, with the master-signed request of the write.
+    async fn inbox_put(
+        &self,
+        address: &InboxAddress,
+        write: &InboxWrite,
+        req: &SignedRequest,
+    ) -> Result<InboxStored, IdentityError>;
+    /// One page of an inbox: the messages with `seq` above `after` (0: from the first), oldest
+    /// first, as many as the store sends in one answer; empty once none is left. Waits up to
+    /// `wait_s` (0–8) for one.
+    async fn inbox_list(
+        &self,
+        address: &InboxAddress,
+        auth: &InboxAuth,
+        wait_s: u8,
+        after: u64,
+    ) -> Result<Vec<InboxMessage>, IdentityError>;
+    /// Deletes message `id` of an inbox.
+    async fn inbox_ack(
+        &self,
+        address: &InboxAddress,
+        id: &str,
+        auth: &InboxAuth,
+    ) -> Result<(), IdentityError>;
+    /// The identity's sealed private record with the store's receipt for it; `None` before
+    /// the first write.
+    async fn get_record(
+        &self,
+        did: &str,
+        req: &SignedRequest,
+    ) -> Result<Option<StoredRecord>, IdentityError>;
+    async fn put_record(
+        &self,
+        did: &str,
+        record: &SealedRecord,
+        req: &SignedRequest,
+    ) -> Result<RecordStored, IdentityError>;
+    async fn post_request(
+        &self,
+        did: &str,
+        post: &PostedRequest,
+        req: &SignedRequest,
+    ) -> Result<RequestPosted, IdentityError>;
+    async fn list_requests(
+        &self,
+        did: &str,
+        since: u64,
+        req: &SignedRequest,
+    ) -> Result<Vec<DeviceRequest>, IdentityError>;
+    async fn delete_request(
+        &self,
+        did: &str,
+        id: &str,
+        req: &SignedRequest,
+    ) -> Result<(), IdentityError>;
 }
 
 /// The script that calls `export` with `args` (JSON literals) on the language and answers
@@ -199,6 +263,16 @@ pub(crate) fn read_answer<T: DeserializeOwned>(
         .map_err(|e| IdentityError::Invalid(format!("the agent language answered {e}")))
 }
 
+/// What an `undefined` answer of `cap` means: success for the exports that answer nothing.
+fn undefined_of(cap: Capability) -> Undefined {
+    match cap {
+        Capability::IdentityPutAgent
+        | Capability::IdentityInboxAck
+        | Capability::IdentityDeleteRequest => Undefined::Null,
+        _ => Undefined::Refused,
+    }
+}
+
 /// The `version` of the agent record a profile came in (`proof.record.version`, which the agent
 /// language adds to a `did:scid` profile); `None` without one.
 pub(crate) fn record_version(profile: &Value) -> Option<u64> {
@@ -217,36 +291,49 @@ impl AgentLanguageBackend {
         &self,
         cap: Capability,
         args: &[Value],
+        kind: CallKind,
     ) -> Result<T, IdentityError> {
-        let undefined = match cap {
-            Capability::IdentityPutAgent => Undefined::Null,
-            _ => Undefined::Refused,
-        };
-        self.call_export(cap, cap.export_name(), args, undefined)
+        self.call_export(cap, cap.export_name(), args, undefined_of(cap), kind)
             .await
     }
 
-    /// `export` on the agent language that serves `cap`.
+    /// `export` on the agent language that serves `cap`, scheduled as `kind`
+    /// (`Ordered` for a call that writes or whose order is observable,
+    /// `Concurrent` for a read — a wait's answer may lag a write sent first).
     async fn call_export<T: DeserializeOwned>(
         &self,
         cap: Capability,
         export: &str,
         args: &[Value],
         undefined: Undefined,
+        kind: CallKind,
     ) -> Result<T, IdentityError> {
         let controller = LanguageController::global_instance();
+        let settled = controller.system_addresses.lock().await.settled;
         let language = controller
             .agent_language_for(cap)
             .await
-            .map_err(|e| IdentityError::Unavailable(e.to_string()))?;
+            .map_err(|e| no_agent_language(cap, e, settled))?;
         if !language.has(cap) {
-            return Err(IdentityError::Unavailable(format!(
-                "the agent language does not serve {}",
-                cap.wire_name()
-            )));
+            // A language whose capabilities are not registered yet may still load them.
+            return Err(
+                if crate::languages::capability::capabilities_registered(language.address()) {
+                    IdentityError::NotServed(cap.wire_name().to_string())
+                } else {
+                    IdentityError::Unavailable(format!(
+                        "the agent language has not loaded {}",
+                        cap.wire_name()
+                    ))
+                },
+            );
         }
         let script = call_script(export, args);
-        let run = controller.execute_on_language(language.address(), &script);
+        let run = controller.call_language(
+            language.address(),
+            &script,
+            AgentContext::main_agent(),
+            kind,
+        );
         let text = tokio::time::timeout(CALL_TIMEOUT, run)
             .await
             .map_err(|_| IdentityError::Unavailable(format!("{export} timed out")))?
@@ -262,8 +349,12 @@ fn json<T: serde::Serialize>(value: &T) -> Result<Value, IdentityError> {
 #[async_trait]
 impl IdentityBackend for AgentLanguageBackend {
     async fn log(&self, did: &str, from: u64) -> Result<Option<LogPage>, IdentityError> {
-        self.call(Capability::IdentityLog, &[did.into(), from.into()])
-            .await
+        self.call(
+            Capability::IdentityLog,
+            &[did.into(), from.into()],
+            CallKind::Concurrent,
+        )
+        .await
     }
 
     async fn key_owner(
@@ -274,13 +365,18 @@ impl IdentityBackend for AgentLanguageBackend {
         self.call(
             Capability::IdentityKeyOwner,
             &[multikey.into(), wait_s.into()],
+            CallKind::Concurrent,
         )
         .await
     }
 
     async fn append(&self, did: &str, req: &AppendRequest) -> Result<SignedHead, IdentityError> {
-        self.call(Capability::IdentityAppend, &[did.into(), json(req)?])
-            .await
+        self.call(
+            Capability::IdentityAppend,
+            &[did.into(), json(req)?],
+            CallKind::Ordered,
+        )
+        .await
     }
 
     async fn put_agent(
@@ -289,8 +385,19 @@ impl IdentityBackend for AgentLanguageBackend {
         req: Option<&SignedRequest>,
     ) -> Result<(), IdentityError> {
         let req = req.map(json).transpose()?.unwrap_or(Value::Null);
-        self.call(Capability::IdentityPutAgent, &[json(record)?, req])
-            .await
+        let put = self
+            .call(
+                Capability::IdentityPutAgent,
+                &[json(record)?, req],
+                CallKind::Ordered,
+            )
+            .await;
+        // The record is the profile `expressionGet` answers: a reader must not get the one
+        // cached before (even a put that reported failure may have been applied).
+        LanguageController::global_instance()
+            .forget_agent_profile(&record.did)
+            .await;
+        put
     }
 
     async fn agent_version(&self, did: &str) -> Result<Option<u64>, IdentityError> {
@@ -301,14 +408,19 @@ impl IdentityBackend for AgentLanguageBackend {
                 "expressionGet",
                 &[did.into()],
                 Undefined::Null,
+                CallKind::Concurrent,
             )
             .await?;
         Ok(profile.as_ref().and_then(record_version))
     }
 
     async fn open_offer(&self, offer: &SignedOffer) -> Result<OfferOpened, IdentityError> {
-        self.call(Capability::IdentityOpenOffer, &[json(offer)?])
-            .await
+        self.call(
+            Capability::IdentityOpenOffer,
+            &[json(offer)?],
+            CallKind::Ordered,
+        )
+        .await
     }
 
     async fn list_offers(
@@ -320,6 +432,7 @@ impl IdentityBackend for AgentLanguageBackend {
         self.call(
             Capability::IdentityListOffers,
             &[did.into(), json(req)?, wait_s.into()],
+            CallKind::Concurrent,
         )
         .await
     }
@@ -333,6 +446,7 @@ impl IdentityBackend for AgentLanguageBackend {
         self.call(
             Capability::IdentityClaimOffer,
             &[did.into(), offer_id.into(), json(claim)?],
+            CallKind::Ordered,
         )
         .await
     }
@@ -347,8 +461,138 @@ impl IdentityBackend for AgentLanguageBackend {
         self.call(
             Capability::IdentityOfferState,
             &[did.into(), offer_id.into(), key.into(), wait_s.into()],
+            CallKind::Concurrent,
         )
         .await
+    }
+
+    async fn inbox_put(
+        &self,
+        address: &InboxAddress,
+        write: &InboxWrite,
+        req: &SignedRequest,
+    ) -> Result<InboxStored, IdentityError> {
+        self.call(
+            Capability::IdentityInboxPut,
+            &[json(address)?, json(write)?, json(req)?],
+            CallKind::Ordered,
+        )
+        .await
+    }
+
+    async fn inbox_list(
+        &self,
+        address: &InboxAddress,
+        auth: &InboxAuth,
+        wait_s: u8,
+        after: u64,
+    ) -> Result<Vec<InboxMessage>, IdentityError> {
+        self.call(
+            Capability::IdentityInboxList,
+            &[json(address)?, json(auth)?, wait_s.into(), after.into()],
+            CallKind::Concurrent,
+        )
+        .await
+    }
+
+    async fn inbox_ack(
+        &self,
+        address: &InboxAddress,
+        id: &str,
+        auth: &InboxAuth,
+    ) -> Result<(), IdentityError> {
+        self.call(
+            Capability::IdentityInboxAck,
+            &[json(address)?, id.into(), json(auth)?],
+            CallKind::Ordered,
+        )
+        .await
+    }
+
+    async fn get_record(
+        &self,
+        did: &str,
+        req: &SignedRequest,
+    ) -> Result<Option<StoredRecord>, IdentityError> {
+        self.call(
+            Capability::IdentityGetRecord,
+            &[did.into(), json(req)?],
+            CallKind::Concurrent,
+        )
+        .await
+    }
+
+    async fn put_record(
+        &self,
+        did: &str,
+        record: &SealedRecord,
+        req: &SignedRequest,
+    ) -> Result<RecordStored, IdentityError> {
+        self.call(
+            Capability::IdentityPutRecord,
+            &[did.into(), json(record)?, json(req)?],
+            CallKind::Ordered,
+        )
+        .await
+    }
+
+    async fn post_request(
+        &self,
+        did: &str,
+        post: &PostedRequest,
+        req: &SignedRequest,
+    ) -> Result<RequestPosted, IdentityError> {
+        self.call(
+            Capability::IdentityPostRequest,
+            &[did.into(), json(post)?, json(req)?],
+            CallKind::Ordered,
+        )
+        .await
+    }
+
+    async fn list_requests(
+        &self,
+        did: &str,
+        since: u64,
+        req: &SignedRequest,
+    ) -> Result<Vec<DeviceRequest>, IdentityError> {
+        self.call(
+            Capability::IdentityListRequests,
+            &[did.into(), since.into(), json(req)?],
+            CallKind::Concurrent,
+        )
+        .await
+    }
+
+    async fn delete_request(
+        &self,
+        did: &str,
+        id: &str,
+        req: &SignedRequest,
+    ) -> Result<(), IdentityError> {
+        self.call(
+            Capability::IdentityDeleteRequest,
+            &[did.into(), id.into(), json(req)?],
+            CallKind::Ordered,
+        )
+        .await
+    }
+}
+
+/// The error of a call that found no agent language. Once the system languages have `settled`
+/// (loaded, or failed to, or the executor runs language-language only) a missing one stays
+/// missing, so no store answers: [`IdentityError::NotServed`]. Before that the agent language
+/// may still come: [`IdentityError::Unavailable`].
+fn no_agent_language(
+    cap: Capability,
+    error: crate::languages::error::LanguageError,
+    settled: bool,
+) -> IdentityError {
+    match error {
+        crate::languages::error::LanguageError::NotFound { .. } if settled => {
+            IdentityError::NotServed(cap.wire_name().to_string())
+        }
+        e => IdentityError::Unavailable(e.to_string()),
     }
 }
 
@@ -356,6 +600,25 @@ impl IdentityBackend for AgentLanguageBackend {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// An executor whose system languages settled without an agent language (language-language
+    /// only, or a failed load) has no key index for good: it answers "not served" (no log), not
+    /// "try later". While the system languages are still to come, a missing agent language is a
+    /// transient failure.
+    #[test]
+    fn a_settled_executor_without_an_agent_language_has_no_key_index() {
+        let missing = || crate::languages::error::LanguageError::NotFound {
+            address: "agent_language".into(),
+        };
+        assert!(matches!(
+            no_agent_language(Capability::IdentityKeyOwner, missing(), true),
+            IdentityError::NotServed(_)
+        ));
+        assert!(matches!(
+            no_agent_language(Capability::IdentityKeyOwner, missing(), false),
+            IdentityError::Unavailable(_)
+        ));
+    }
 
     #[test]
     fn the_script_calls_the_export_with_json_arguments() {
@@ -385,6 +648,19 @@ mod tests {
             read_answer::<Option<LogPage>>(r#"{"ok": null}"#, Undefined::Refused).unwrap(),
             None
         );
+    }
+
+    /// An export the language declares `Promise<void>` answers `undefined` when it worked.
+    #[test]
+    fn the_void_exports_may_answer_undefined() {
+        for cap in [
+            Capability::IdentityPutAgent,
+            Capability::IdentityInboxAck,
+            Capability::IdentityDeleteRequest,
+        ] {
+            read_answer::<()>(r#"{"undefined": true}"#, undefined_of(cap))
+                .unwrap_or_else(|e| panic!("{}: {e:?}", cap.export_name()));
+        }
     }
 
     #[test]

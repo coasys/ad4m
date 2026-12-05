@@ -369,7 +369,7 @@ from a STUN server at startup.
    ~/.local/share/ad4m-staging/current/ad4m-executor run --help | grep -q -- --sfu-udp-port && echo ready
    ```
 
-   Expected: `ready`. Before a rollback to an older build, take the four
+   Expected: `ready`. Before a rollback to an older build, take the
    `sfu_*` keys out of the config again.
 
 3. **Config.** Add to `~/.config/ad4m-staging/executor-config.json`:
@@ -381,7 +381,19 @@ from a STUN server at startup.
    ```
 
    Add `"sfu_public_addr": "<public IP>"` only if step 6 shows the wrong
-   public address. Check the file:
+   public address.
+
+   Optional, next to `sfu_stun_server`: `"sfu_ice_servers": [{"urls":
+   ["turns:<host>:443?transport=tcp"], "secret": "<coturn
+   static-auth-secret>"}]` is the relay callers use when UDP to the SFU fails
+   (it replaces their public STUN; the build's `run --help` must list
+   `--sfu-ice-servers`). The relay's own setup is under `sfu_ice_servers` in
+   `docs-src/pages/developer-guides/executor-config.mdx`. Staging configures
+   none today. Each credential's username holds the member's DID, so the
+   relay's operator sees which members use it: use a third-party TURN service
+   only if that is acceptable.
+
+   Check the file:
 
    ```bash
    jq '{sfu_bind_addr, sfu_udp_port, sfu_stun_server, sfu_public_addr}' ~/.config/ad4m-staging/executor-config.json
