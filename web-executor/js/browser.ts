@@ -11,13 +11,20 @@ import { WorkerHost } from './WorkerSocket.ts'
 import { requestPersistentStorage } from './file-store.ts'
 import { startTab, type Tab } from './multitab.ts'
 import { plannedStop } from './stop.ts'
+import { executorNames, resolveExecutorName } from './identity.ts'
 
 export interface WebExecutorOptions {
   config?: object
   logLevel?: string
   /**
-   * The IndexedDB database the core's files (agent file, profiles) persist in (default
-   * `ad4m-web`); `null` keeps them in memory, so a reload starts with no agent.
+   * The executor's one name on this origin (default `ad4m-web`, `identity.ts`): its Web Lock,
+   * its IndexedDB file store and its OPFS database are all derived from it. Two names, two
+   * separate executors; the same name, the same storage.
+   */
+  name?: string
+  /**
+   * `null` keeps the core's files and database in memory, so a reload starts with no agent.
+   * A string is the older spelling of `name` (it must equal `name` when both are given).
    */
   files?: string | null
   /** Where the Worker script is, if not next to this file. */
@@ -62,9 +69,9 @@ export interface WebExecutor {
 
 export async function startWebExecutor(options: WebExecutorOptions = {}): Promise<WebExecutor> {
   const url = options.workerUrl ?? new URL('./browser-worker.ts', import.meta.url)
-  const files = options.files === undefined ? 'ad4m-web' : options.files
-  const worker = new Worker(url, { type: 'module', name: JSON.stringify({ files }) })
-  const persistent = files === null ? Promise.resolve(false) : requestPersistentStorage()
+  const { name, persist } = resolveExecutorName(options)
+  const worker = new Worker(url, { type: 'module', name: JSON.stringify({ name, persist }) })
+  const persistent = persist ? requestPersistentStorage() : Promise.resolve(false)
   const host = new WorkerHost((message) => worker.postMessage(message))
   worker.addEventListener('message', (event) => host.receive(event.data))
   // A script that does not load (404, CSP, cross-origin) fires `error` with no message.
@@ -91,10 +98,8 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
   }
 }
 
-export interface TabExecutorOptions extends WebExecutorOptions {
-  /** The Web Lock and BroadcastChannel name (default `ad4m-web-executor`): one leader per name. */
-  name?: string
-}
+/** `name` also names the Web Lock and BroadcastChannel: one leader per name. */
+export type TabExecutorOptions = WebExecutorOptions
 
 /**
  * The web executor shared by every tab of this origin (phase A4): the tab that holds the Web
@@ -108,12 +113,13 @@ export interface TabExecutorOptions extends WebExecutorOptions {
  * the same ones.
  */
 export function startTabExecutor(options: TabExecutorOptions = {}): Tab {
-  const name = options.name ?? 'ad4m-web-executor'
+  const { name } = resolveExecutorName(options)
+  const names = executorNames(name)
   const tab = startTab({
-    lockName: name,
-    channelName: name,
+    lockName: names.lock,
+    channelName: names.channel,
     startLeader: async () => {
-      const executor = await startWebExecutor(options)
+      const executor = await startWebExecutor({ ...options, name })
       return { host: executor.host, stop: () => executor.terminate() }
     },
   })
