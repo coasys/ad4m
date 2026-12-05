@@ -51,6 +51,8 @@ export interface FaultWindow {
   recoverMs?: number;
   /** Socket-only faults must not interrupt established media pairs. */
   uninterrupted?: boolean;
+  /** Scenario-owned expiration allowance for a media outage, offsets from start. */
+  expectedDepartures?: { user: string; afterMs: number; untilMs: number }[];
 }
 export interface Rules { recoverMs: number; deadPairMs: number; rosterConvergeMs: number; rpcP95Ms: number; rpcMaxMs: number }
 export const DEFAULT_RULES: Rules = {
@@ -268,7 +270,10 @@ export class Monitor {
         const source = this.latest.get(name);
         return source?.identities?.filter((id) => id.at <= event.at).slice(-1)[0]?.participantId ?? truth?.ids.get(name) ?? source?.participantId;
       };
-      if (truth && truth.users.has(tick.user) && [...truth.users].some((name) => identityAt(name) === event.participantId)) this.fail("departure", event.at, key, `${tick.user} reported participant-left for still-joined ${event.participantId}`, tick.user);
+      const subject = truth && [...truth.users].find((name) => identityAt(name) === event.participantId);
+      const expected = subject && this.covered([subject], event.at).some((w) => !w.uninterrupted && w.expectedDepartures?.some((p) =>
+        p.user === subject && Number.isFinite(p.untilMs) && p.afterMs >= 0 && event.at >= w.start + p.afterMs && event.at <= w.start + p.untilMs));
+      if (subject && truth?.users.has(tick.user) && !expected) this.fail("departure", event.at, key, `${tick.user} reported participant-left for still-joined ${event.participantId}`, tick.user);
     }
   }
   private checkRoster(tick: Tick, expected: string[], from: number): void {

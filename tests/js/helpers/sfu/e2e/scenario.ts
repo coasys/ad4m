@@ -7,7 +7,7 @@
  * in a fresh world; an assertion failure never does.
  */
 
-import type { Rules } from "../invariants.js";
+import type { FaultWindow, Rules } from "../invariants.js";
 import type { Fault } from "../faults/inject.js";
 import { injectFault } from "../faults/inject.js";
 import { Scenario, ScenarioContext, ScenarioResult } from "../scenario.js";
@@ -53,6 +53,7 @@ export interface FaultStep {
   recoverMs: number;
   users: string[];
   uninterrupted?: boolean;
+  expectedDepartures?: FaultWindow["expectedDepartures"];
   during?(): Promise<void>;
   recovered?(): Promise<void>;
 }

@@ -135,6 +135,25 @@ describe("SFU Monitor", () => {
     const { feed, violations } = setup(); feed(0); feed(50, (t) => { t[0].left = [{ at: 25, participantId: "b-1" }]; });
     expect(violations("departure")).to.have.length(1);
   });
+  it("allows only the long media dropout's bounded expected expiration before rejoin", () => {
+    for (const [at, uninterrupted, subject, expected] of [
+      [15_000, false, "b", 0], [4_000, false, "b", 1],
+      [15_000, true, "b", 1], [15_000, false, "c", 1], [90_002, false, "b", 1],
+    ] as const) {
+      const { monitor, feed, violations } = setup(); feed(0);
+      monitor.addFault({ id: "long-dropout", kind: "media-loss", users: ["b"], start: 1, end: 30_001,
+        recoverMs: 60_000, uninterrupted,
+        expectedDepartures: [{ user: "b", afterMs: 10_000, untilMs: 90_000 }] });
+      feed(at, (t) => { t[0].left = [{ at, participantId: `${subject}-1` }]; });
+      expect(violations("departure")).to.have.length(expected);
+    }
+  });
+  it("keeps short media dropouts strict without an explicit departure policy", () => {
+    const { monitor, feed, violations } = setup(); feed(0);
+    monitor.addFault({ id: "short-dropout", kind: "media-loss", users: ["b"], start: 1, end: 4_001 });
+    feed(4_000, (t) => { t[0].left = [{ at: 4_000, participantId: "b-1" }]; });
+    expect(violations("departure")).to.have.length(1);
+  });
   it("flags completed RPC maximum and p95", () => {
     for (const ms of [75, 101]) {
       const { feed, violations } = setup(); feed(0); feed(150, (t) => { t[0].rpcLatencyMs = [{ id: "r", method: "sfu.callResume", start: 1, at: 1 + ms, ms }]; });
