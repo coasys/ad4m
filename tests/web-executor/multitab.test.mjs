@@ -179,6 +179,122 @@ test("a closed follower's connections end on the leader", async () => {
   a.close();
 });
 
+/** A probe tab: whether it got the lock (its fake Worker booted) by now. */
+const probe = (n) => {
+  let led = false;
+  const tab = startTab({ ...n, startLeader: async () => { led = true; return echoLeader(); } });
+  return { tab, get led() { return led; } };
+};
+
+test('a close during boot keeps the lock until the booting Worker stopped', async () => {
+  const n = names();
+  let booted;
+  const boot = new Promise((resolve) => { booted = resolve; });
+  let stopDone;
+  const stopping = new Promise((resolve) => { stopDone = resolve; });
+  let stopCalled = false;
+  const a = startTab({ ...n, startLeader: async () => {
+    await boot;
+    const leader = await echoLeader();
+    return { host: leader.host, stop: () => { stopCalled = true; return stopping; } };
+  } });
+  await tick(20);
+  a.close(); // while startLeader is pending
+  a.leading.catch(() => {});
+  booted();
+  const c = probe(n);
+  await tick(50);
+  if (!stopCalled) fail('the booted Worker was not stopped');
+  if (c.led) fail('another tab led while the closed tab\'s Worker was still stopping');
+  stopDone();
+  await within(2000, c.tab.leading, 'probe leading after the stop');
+  c.tab.close();
+});
+
+test('close() inside onRoleChange releases the lock', async () => {
+  const n = names();
+  const a = startTab({ ...n, startLeader: echoLeader });
+  a.onRoleChange = (role) => { if (role === 'leader') a.close(); };
+  a.leading.catch(() => {});
+  await tick(50);
+  if (a.role !== 'closed') fail(`A is ${a.role}`);
+  const c = probe(n);
+  await within(2000, c.tab.leading, 'probe leading after A closed in onRoleChange');
+  c.tab.close();
+});
+
+test('a throw in onRoleChange does not release the lock around a live Worker', async () => {
+  const n = names();
+  const reported = [];
+  const savedReport = globalThis.reportError;
+  globalThis.reportError = (e) => reported.push(e);
+  try {
+    const a = startTab({ ...n, startLeader: echoLeader });
+    a.onRoleChange = () => { throw new Error('listener bug'); };
+    await within(2000, a.leading, 'A leading');
+    await tick(50);
+    const c = probe(n);
+    await tick(50);
+    if (a.role !== 'leader') fail(`A is ${a.role}`);
+    if (c.led) fail('a second tab led while A\'s Worker runs');
+    if (!reported.some((e) => e?.message === 'listener bug')) fail('the listener error was not reported');
+    a.onRoleChange = null;
+    a.close();
+    await within(2000, c.tab.leading, 'probe leading after A closed');
+    c.tab.close();
+  } finally {
+    globalThis.reportError = savedReport;
+  }
+});
+
+// The browser entry's stop (browser.ts), on a fake `Worker` global: a planned stop flushes the
+// database and the files, waits for the Worker's closed ack, and only then terminates.
+test('browser stop: flush, closed ack, then terminate; a flush error surfaces', async () => {
+  const log = [];
+  let flushFails = false;
+  let ackClose;
+  const saved = globalThis.Worker;
+  globalThis.Worker = class {
+    #listeners = [];
+    addEventListener(type, fn) { if (type === 'message') this.#listeners.push(fn); }
+    #send(data) { queueMicrotask(() => { for (const fn of this.#listeners) fn({ data }); }); }
+    postMessage(m) {
+      if (m.op === 'boot') return this.#send({ op: 'ready' });
+      if (m.op !== 'call') return;
+      log.push(m.call);
+      if (m.call === 'storage.status') return this.#send({ op: 'reply', id: m.id, ok: true, result: { backend: 'memory', persistent: false, skipped: [] } });
+      if (m.call === 'files.flush') return this.#send(flushFails
+        ? { op: 'reply', id: m.id, ok: false, error: 'disk full' }
+        : { op: 'reply', id: m.id, ok: true });
+      if (m.call === 'worker.close') { ackClose = () => this.#send({ op: 'reply', id: m.id, ok: true, result: { closed: true } }); }
+    }
+    terminate() { log.push('terminate'); }
+  };
+  try {
+    const { startWebExecutor } = await import(path.join(root, 'web-executor/js/browser.ts'));
+    const exec = await startWebExecutor({ files: null });
+    log.length = 0;
+    const stopped = exec.terminate();
+    await tick(30);
+    if (log.join(',') !== 'files.flush,worker.close') fail(`before the ack: ${log.join(',')}`);
+    ackClose();
+    await within(2000, stopped, 'stop');
+    if (log.join(',') !== 'files.flush,worker.close,terminate') fail(`order ${log.join(',')}`);
+
+    flushFails = true;
+    const second = await startWebExecutor({ files: null });
+    log.length = 0;
+    const outcome = second.terminate().then(() => 'ok', (e) => e.message);
+    await tick(30);
+    ackClose();
+    const result = await within(2000, outcome, 'failing stop');
+    if (!/disk full/.test(result)) fail(`flush error not surfaced: ${result}`);
+    if (!log.includes('terminate')) fail('the Worker was not terminated after a failed flush');
+  } finally {
+    globalThis.Worker = saved;
+  }
+});
+
 // Part 2: the real core behind the leader.
 const built = existsSync(path.join(root, 'web-executor/pkg/node')) && existsSync(path.join(root, 'core/lib/index.js'));
 if (built) {
@@ -198,7 +314,7 @@ if (built) {
       const ad4m = new Ad4mClient('http://web-executor.invalid', '', { webSocketImpl: b.WorkerSocket });
       const status = await within(30000, ad4m.agent.generate('a4-passphrase'), 'agent.generate');
       if (!status.did) fail('no DID');
-      await within(10000, b.call('files.flush'), 'flush through the leader');
+      // No explicit flush: the leader's planned stop must flush the files and the database.
       a.close();
       await within(60000, b.leading, 'B leading');
       // The same client redials (backoff) and lands on B's own Worker, which rebuilt from storage.

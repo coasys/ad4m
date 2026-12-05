@@ -17,6 +17,17 @@
 //   query subscriptions are per connection in the core: whoever holds one must subscribe
 //   again on `onReconnect` (the same rule as a native socket drop).
 //
+// Limits:
+// - A leader kept in the bfcache (`pagehide` with `persisted`) or frozen keeps the lock and the
+//   role: the followers' sockets and calls wait until it resumes or the browser evicts it. The
+//   lock is not stolen from it (stealing would run two Workers on one store).
+// - `tab.call` and socket frames have no timeout of their own (see `call`).
+// - The stop at a planned close is complete (flush, closed ack, terminate); at `pagehide` it is
+//   best effort, and a crash has none.
+// - BroadcastChannel messages are not authenticated: any same-origin script can act as an
+//   operator connection (as it could reach the Worker before A4). Two apps on one origin pass
+//   different `name`s.
+//
 // Channel messages (every tab sees every message; `to` / `from` address them):
 //   follower -> leader: {t:'hello', tab}                     who leads? (sent at start)
 //                       {t:'connect'|'close', tab, cid}      open / end connection `cid`
@@ -73,7 +84,11 @@ export interface Tab {
   readonly role: TabRole
   /** Resolves once this tab leads and its Worker booted; rejects if that boot failed. */
   leading: Promise<void>
-  /** A worker op (`files.flush`, `storage.status`), here or relayed to the leader. */
+  /**
+   * A worker op (`files.flush`, `storage.status`), here or relayed to the leader. No timeout:
+   * it settles with the reply, a leader change, or `close()`. A frozen leader (below) leaves it
+   * pending; race it with a timer if that matters.
+   */
   call(name: string, args?: unknown): Promise<unknown>
   /** In the leader: the number of connections it serves for followers. */
   readonly served: number
@@ -358,7 +373,7 @@ export function startTab(options: TabOptions): Tab {
       const release = releaseLock
       if (stopping) void Promise.resolve().then(() => stopping.stop()).catch(() => {}).finally(() => release?.())
       else release?.()
-      tab.onRoleChange?.(role)
+      notify()
     },
   }
 
@@ -366,6 +381,17 @@ export function startTab(options: TabOptions): Tab {
     if (role === 'closed') return
     if (server) server.receive(event.data)
     else remote.receive(event.data)
+  }
+
+  // A listener bug must not decide the lock: its error is reported, as `WorkerSocket` does.
+  const notify = () => {
+    try {
+      tab.onRoleChange?.(role)
+    } catch (error) {
+      const report = (globalThis as { reportError?: (error: unknown) => void }).reportError
+      if (typeof report === 'function') report(error)
+      else queueMicrotask(() => { throw error })
+    }
   }
 
   const becomeLeader = async (): Promise<void> => {
@@ -379,9 +405,13 @@ export function startTab(options: TabOptions): Tab {
       return
     }
     if (role !== 'follower') {
-      void Promise.resolve(started.stop()).catch(() => {})
+      // Closed while booting: the lock goes only once this Worker stopped (one store owner).
+      await Promise.resolve().then(() => started.stop()).catch(() => {})
       return
     }
+    // The release promise exists before anything outside runs: a `close()` from a listener
+    // then finds `releaseLock` set and lets the lock go after the stop.
+    const held = new Promise<void>((resolve) => { releaseLock = resolve })
     leader = started
     // Our follower sockets talked to the old leader (or waited for one): close them so the
     // clients redial, now on this tab's own Worker.
@@ -391,8 +421,8 @@ export function startTab(options: TabOptions): Tab {
     role = 'leader'
     server.announce()
     leadingHooks.resolve()
-    tab.onRoleChange?.(role)
-    await new Promise<void>((resolve) => { releaseLock = resolve })
+    notify()
+    await held
   }
 
   locks.request(lockName, { mode: 'exclusive', signal: abort.signal }, becomeLeader).catch(() => {})

@@ -7,6 +7,7 @@
 
 import { Worker } from 'node:worker_threads'
 import { WorkerHost } from './WorkerSocket.ts'
+import { plannedStop } from './stop.ts'
 
 export interface WebExecutorOptions {
   /** The core's boot config: `{}` or `{ languageLanguageOnly }`. */
@@ -70,16 +71,8 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
     dead: host.dead,
     call: (name, args) => host.call(name, args),
     panicForTest: (message) => host._post({ op: 'panic-for-test', message }),
-    terminate: async () => {
-      // A planned stop keeps what was written. The Worker stops either way; a failed write
-      // is reported. A dead Worker (the call rejects with its death reason) has nothing to flush.
-      let flushError: unknown = null
-      await host.call('files.flush').catch((error) => { flushError = error })
-      const dead = host.deadReason !== null
-      host.shutDown()
-      await worker.terminate()
-      if (flushError !== null && !dead) throw flushError
-    },
+    // A planned stop keeps what was written (stop.ts).
+    terminate: () => plannedStop(host, () => worker.terminate()),
     worker,
   }
 }

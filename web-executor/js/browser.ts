@@ -10,6 +10,7 @@
 import { WorkerHost } from './WorkerSocket.ts'
 import { requestPersistentStorage } from './file-store.ts'
 import { startTab, type Tab } from './multitab.ts'
+import { plannedStop } from './stop.ts'
 
 export interface WebExecutorOptions {
   config?: object
@@ -48,7 +49,12 @@ export interface WebExecutor {
   storage: StorageStatus
   /** Waits for the core's file and database writes to reach their store. */
   flush(): Promise<void>
-  terminate(): void
+  /**
+   * A planned stop: flushes the database and the files, waits for the Worker's closed ack,
+   * then terminates it. Rejects, after stopping it, when a write failed (that write is lost).
+   * `pagehide` runs it best effort: the page may be gone before the flush lands.
+   */
+  terminate(): Promise<void>
   worker: Worker
   /** The Worker's host: the backend a multi-tab leader serves followers from (`multitab.ts`). */
   host: WorkerHost
@@ -76,10 +82,7 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
     persistent: await persistent,
     storage: await host.call('storage.status') as StorageStatus,
     flush: async () => { await host.call('files.flush') },
-    terminate: () => {
-      host.shutDown()
-      worker.terminate()
-    },
+    terminate: () => plannedStop(host, () => worker.terminate()),
     worker,
     host,
   }
@@ -111,8 +114,10 @@ export function startTabExecutor(options: TabExecutorOptions = {}): Tab {
       return { host: executor.host, stop: () => executor.terminate() }
     },
   })
-  // A tab that goes away lets go of the lock at once; `pagehide` also tells the followers
-  // (a crash does not: they learn it from the next leader's announcement).
+  // A tab that goes away stops its Worker (flush, closed ack), then lets go of the lock;
+  // `pagehide` also tells the followers (a crash does not: they learn it from the next
+  // leader's announcement). At `pagehide` this is best effort: the browser may end the page
+  // before the flush lands. A tab kept in the bfcache (`persisted`) keeps the role and the lock.
   globalThis.addEventListener?.('pagehide', (event: Event) => {
     if (!(event as PageTransitionEvent).persisted) tab.close()
   })
