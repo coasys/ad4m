@@ -160,7 +160,10 @@ export class IdentityClient {
      * this executor's operator): the next `joinStatus` that reads `spent` joins. Before or
      * after the holder confirms; again is a no-op. 404 when no claim on `offerId` awaits
      * accept, 409 `cancelled` once cancelled. Accepting ends the device string's read and
-     * cancels the other claims it holds for accept. The operator on this machine only.
+     * cancels the other claims it holds for accept. One claim is accepted at a time: 409
+     * `another-accepted` (the message names its offer) until that offer ends at the store or
+     * `cancelJoin` cancels the claim; a claim whose offer ended at the store is cancelled then.
+     * The operator on this machine only.
      */
     async acceptJoin(offerId: string): Promise<JoinAccepted> {
         return this.#apiClient.call("identity.acceptJoin", { offerId });
@@ -268,7 +271,10 @@ export class IdentityClient {
         return this.#apiClient.call("identity.record", { request });
     }
 
-    /** Writes the next version of the sealed record: the version and the store's receipt for it. */
+    /**
+     * Writes the next version of the sealed record: the version, the stored envelope's `sig`
+     * (the executor signs an envelope sent with an empty one) and the store's receipt for it.
+     */
     async recordPut(record: SealedRecord, request?: SignedRequest): Promise<RecordStored> {
         return this.#apiClient.call("identity.recordPut", { record, request });
     }
