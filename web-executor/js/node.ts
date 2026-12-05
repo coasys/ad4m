@@ -37,7 +37,10 @@ export interface WebExecutor {
   call(name: string, args?: unknown): Promise<unknown>
   /** Panics in the core (worker-death test only). */
   panicForTest(message: string): void
-  /** Waits for the core's file writes to reach the store, then stops the Worker. */
+  /**
+   * Waits for the core's file writes to reach the store, then stops the Worker. Rejects, after
+   * stopping it, when a write failed: that file is lost. A dead Worker has nothing to flush.
+   */
   terminate(): Promise<void>
   worker: Worker
 }
@@ -65,10 +68,14 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
     call: (name, args) => host.call(name, args),
     panicForTest: (message) => host._post({ op: 'panic-for-test', message }),
     terminate: async () => {
-      // A planned stop keeps what was written: best effort, a dead Worker has nothing to flush.
-      await host.call('files.flush').catch(() => {})
+      // A planned stop keeps what was written. The Worker stops either way; a failed write
+      // is reported. A dead Worker (the call rejects with its death reason) has nothing to flush.
+      let flushError: unknown = null
+      await host.call('files.flush').catch((error) => { flushError = error })
+      const dead = host.deadReason !== null
       host.shutDown()
       await worker.terminate()
+      if (flushError !== null && !dead) throw flushError
     },
     worker,
   }

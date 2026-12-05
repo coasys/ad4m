@@ -34,13 +34,13 @@ Web executor (wasm32, in a page's dedicated Worker):
 
 | Data | Where | Survives a reload |
 |---|---|---|
-| agent file, profiles (`rt::fs`) | an in-memory map, written through to the page's file store: IndexedDB database `ad4m-web` in a browser, a directory on Node | yes, when a store is given |
+| agent file, profiles (`rt::fs`) | an in-memory map, written through to the page's file store: IndexedDB database `ad4m-web` in a browser, a directory on Node | yes, when a store is given and after `await flush()`: a write not yet flushed can be lost |
 | SQLite (`Ad4mDb`: settings, API keys, KelCache, perspective records, pending diffs) | the first that works: OPFS SAHPool, IndexedDB (`relaxed-idb`), a snapshot file in the file store (Node), `:memory:` | yes, except `memory` |
 | perspective link stores | in-memory Oxigraph | no (A3) |
 
 1. Before `boot`, the Worker calls `restore_files(store)`: every stored file goes into `rt::fs`'s map, and the store is attached.
 2. `boot` reads a restored agent file in (`AgentService::load`). The agent is locked: its keystore opens only with `agent.unlock(passphrase)`.
-3. Each `rt::fs::write` updates the map and starts the store's `put` at once, so the store sees writes in call order. Reads use only the map. `files.flush` (a worker op) waits for the puts and reports a failed one.
+3. Each `rt::fs::write` updates the map and starts the store's `put` at once, so the store sees writes in call order. Reads use only the map. `files.flush` (a worker op) waits until no put is unsettled and reports the first failed one. Only after `await flush()` resolves do the files survive a reload. On Node the directory is 0700 and its files 0600, as native.
 4. The page asks `navigator.storage.persist()`; `startWebExecutor` returns the answer as `persistent`.
 5. After the files and before `boot`, the Worker calls `open_storage(persist)` (`web::db`). It installs the chosen VFS as SQLite's default, so `Ad4mDb`'s own `Connection::open` uses it. OPFS commits are synchronous (~2 ms each: batch hot writes in one transaction). IndexedDB commits are asynchronous: a tab killed ~100 ms after a write can lose it. The file-store snapshot is written a second after a change and on `files.flush`.
 6. One Worker owns the OPFS database. When OPFS exists but the pool does not install (another tab holds it), the choice is `memory`, never a second copy in IndexedDB. Multi-tab is A4.
