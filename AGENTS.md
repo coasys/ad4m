@@ -119,6 +119,14 @@ There is no `executor/` package any more: ignore references to it in older docs.
 - A change the TS client can see needs integration tests under `tests/js` and
   docs, not only Rust tests.
 - Zero unresolved CodeRabbit threads before the PR goes to a human reviewer.
+- **Run the nightly suites of the area you change before the merge.** The PR
+  pipeline does not run the nightly jobs, so a regression in them shows only
+  the night after the merge. A PR that changes code a nightly job covers runs
+  that job's suite on its head, updates the suite when the change alters what
+  it measures, and puts the result in the PR's test plan: pass or fail, and
+  the job's perf numbers next to the last nightly values. The map from code
+  to job and the commands are in `.circleci/AGENTS.md` ("Nightly suites
+  before a merge").
 - Bot commits and PRs carry no `Co-Authored-By: Claude` trailer and no
   "Generated with" line.
 

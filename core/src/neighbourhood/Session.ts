@@ -93,8 +93,9 @@ export interface SessionCreateOptions {
      *  runs through the SFU, `mesh` stays peer-to-peer. Passing one is the app's statement that
      *  every member reaches the same SFU.
      *
-     *  Its `iceServers` (the executor's `sfu_ice_servers`, as `sfuConfig()` reads them) are the
-     *  call's ICE servers, mesh or SFU. Without a config, or with none in it, public STUN. */
+     *  Its `iceServers` (the executor's `sfu_ice_servers`, as `sfuConfig()` reads them) are a
+     *  mesh call's ICE servers. An SFU call reads the executor's again for each new connection,
+     *  and uses these only while no read has answered. With none, public STUN. */
     sfuConfig?: SfuConfig
     /**
      * The device this session calls from: a join from the same device replaces this agent's
