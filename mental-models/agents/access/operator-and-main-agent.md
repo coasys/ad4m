@@ -24,7 +24,7 @@ Who may make which calls:
 | calls that change the executor itself (lock, unlock, trusted agents, languages): `Guard::Executor` | the operator, or an app grant on the main agent |
 | calls that act for the caller's own agent, closed to apps on the main agent (`identity.cosignIncept`, `identity.publish`, `identity.record`, `identity.recordPut`, `identity.requests`, `identity.postRequest`, `identity.deleteRequest`): `Guard::UserOrOperator` | the operator, or a session on a managed agent |
 | multi-user mode, free access, credits, host rates, notification grants, data import, config, logs, restarts, local AI, opening links, Unyt, joining or resetting an identity, `sfu.ensureMembership`: `Guard::Operator` | the operator alone |
-| `.local_only()` methods: `agent.unlock`, `runtime.quit`, `runtime.restart`, `identity.rekey`, `identity.acceptJoin`, `identity.cancelJoin`, `identity.prepareDevice`, `identity.endPrepared`, `identity.inbox`, `identity.inboxAck`, `agent.signSessionStatement` | the operator on a loopback listener only, never from a key login |
+| `.local_only()` methods: `agent.unlock`, `runtime.quit`, `runtime.restart`, `identity.rekey`, `identity.acceptJoin`, `identity.cancelJoin`, `identity.prepareDevice`, `identity.endPrepared`, `identity.inbox`, `identity.inboxAck`, `identity.unwrapRecordKey`, `agent.signSessionStatement` | the operator on a loopback listener only, never from a key login |
 
 The custody service is not the operator. It reaches only the methods on its own list, in place of their guard and the local-only check. `identity.custodyStatus` and `identity.inboxSealed` admit only it, and on a `--custody-channel` executor so does `identity.inboxAck` ([Custody channel](../identity/person-identity/custody-channel.md)).
 
