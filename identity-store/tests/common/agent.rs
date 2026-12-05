@@ -587,6 +587,7 @@ impl Person {
                 runs_executor: true,
                 holds_master: HoldsMaster::Yes,
                 master_index: None,
+                vault: None,
                 operator: None,
                 holder_fact: None,
             },

@@ -7,7 +7,9 @@
 //! `ad4m-client`'s WebSocket client serves it natively (feature `ws`).
 
 use ad4m_identity_core::inbox::InboxAddress;
-use ad4m_identity_core::record::{HolderFact, RecordReceipt, SealedRecord, RECORD_KEY_LEN};
+use ad4m_identity_core::record::{
+    HolderFact, RecordReceipt, SealedRecord, VaultId, RECORD_KEY_LEN,
+};
 use ad4m_identity_core::Event;
 use ad4m_ldk::identity::{
     DeviceRequest, DeviceRequestBody, InboxStored, InboxWrite, OfferListing, OfferOpened,
@@ -33,6 +35,41 @@ pub struct RpcError {
 #[async_trait(?Send)]
 pub trait ExecutorRpc {
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError>;
+
+    /// The calls on this transport whose answer is a secret key. Required, so a transport
+    /// that wraps another says where they go.
+    fn keys(&self) -> &dyn KeyCalls;
+}
+
+/// The calls that answer a secret key. They answer it typed, in a [`Secret`] that wipes it,
+/// and a key the app's own enc key opens is never a `String` in a JSON value, which nothing
+/// wipes. The one key that does cross as JSON is the record key the executor's wallet opens
+/// (the default [`KeyCalls::unwrap_record_key`]): it is decoded and that string is wiped.
+/// The defaults are those of a plain executor connection.
+#[async_trait(?Send)]
+pub trait KeyCalls: ExecutorRpc {
+    /// The oldest current master key sealed to this device; `None` when none waits. No
+    /// executor answers it: [`crate::WithEncKey`] and the phone's `ViaStore` do.
+    async fn take_master(&self) -> Result<Option<TakenMaster>, RpcError> {
+        Err(RpcError {
+            code: 404,
+            message:
+                "not-found: an executor takes no master key; the adapter with the enc key does"
+                    .into(),
+        })
+    }
+
+    /// The record key that `wrapped` seals to this device's enc key. The default is the
+    /// executor's `identity.unwrapRecordKey`, which answers it as JSON over its transport;
+    /// the string of the parsed answer is decoded and wiped, the transport's buffers are not.
+    async fn unwrap_record_key(
+        &self,
+        wrapped: &str,
+    ) -> Result<Secret<[u8; RECORD_KEY_LEN]>, RpcError> {
+        const METHOD: &str = "identity.unwrapRecordKey";
+        let mut value = self.call(METHOD, json!({ "wrapped": wrapped })).await?;
+        take_secret(&mut value, METHOD, "key")
+    }
 }
 
 /// `identity.status`.
@@ -103,8 +140,9 @@ pub struct OfferClaimed {
     pub offer_id: String,
     pub match_code: String,
     pub expires: u64,
-    /// A desktop executor's first claim is held until the person at this computer accepts it
-    /// ([`ViaExecutor::accept_join`]); until then the `add` binds nothing.
+    /// A desktop executor's first claim, and every claim of a phone (`ViaStore`), is held
+    /// until the person on that device accepts it ([`ViaExecutor::accept_join`]); until then
+    /// the `add` binds nothing.
     #[serde(default)]
     pub needs_accept: bool,
 }
@@ -138,8 +176,8 @@ pub struct RecordStored {
     pub receipt: RecordReceipt,
 }
 
-/// `identity.takeMaster`: a master key sealed to this device's enc key, opened by
-/// [`crate::WithEncKey`] with that key, never by the executor. The secret is wiped when this
+/// A master key sealed to this device's enc key, opened by [`crate::WithEncKey`] (or the
+/// phone's `ViaStore`) with that key, never by the executor. The secret is wiped when this
 /// drops.
 pub struct TakenMaster {
     /// Acknowledge it (`identity.inboxAck`) once the vault keeps the key and the record says this
@@ -299,39 +337,17 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
         self.call("identity.inboxPut", params).await
     }
 
-    /// The oldest current master key sealed to this device; `None` when none waits. Only
-    /// [`crate::WithEncKey`] answers it: it reads the sealed inbox (`identity.inboxSealed`, the
-    /// custody channel's call) and opens it with the device's enc key. The executor does not.
+    /// The oldest current master key sealed to this device; `None` when none waits
+    /// ([`KeyCalls::take_master`]). Only [`crate::WithEncKey`] and the phone's `ViaStore`
+    /// answer it: they open the sealed inbox with the device's enc key. The executor does not.
     pub async fn take_master(&self) -> Result<Option<TakenMaster>, RpcError> {
-        const METHOD: &str = "identity.takeMaster";
-        let mut value = self.rpc.call(METHOD, json!({})).await?;
-        if value.is_null() {
-            return Ok(None);
-        }
-        let secret = take_secret(&mut value, METHOD, "secret")?;
-        let field = |name: &str| {
-            value[name].as_str().map(str::to_string).ok_or(RpcError {
-                code: 502,
-                message: format!("{METHOD} answered no {name}"),
-            })
-        };
-        Ok(Some(TakenMaster {
-            message_id: field("messageId")?,
-            did: field("did")?,
-            index: value["index"]
-                .as_u64()
-                .and_then(|i| u32::try_from(i).ok())
-                .ok_or(RpcError {
-                    code: 502,
-                    message: format!("{METHOD} answered no index"),
-                })?,
-            secret,
-        }))
+        self.rpc.keys().take_master().await
     }
 
-    /// The ids of the master-key messages in this device's inbox. Only [`crate::WithEncKey`]
-    /// names a message's kind (`identity.inbox`, each message opened with the device's enc
-    /// key). A plain executor's answer names none: no app takes a master key through it.
+    /// The ids of the master-key messages in this device's inbox. Only an adapter with the
+    /// device's enc key names a message's kind (`identity.inbox`, each message opened with it):
+    /// [`crate::WithEncKey`] and a phone's `ViaStore`. A plain executor's answer names none: no
+    /// app takes a master key through it.
     pub async fn waiting_masters(&self) -> Result<Vec<String>, RpcError> {
         let messages: Vec<Value> = self.call("identity.inbox", json!({})).await?;
         Ok(messages
@@ -406,12 +422,20 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
         self.call("identity.claimOffer", params).await
     }
 
-    /// Accepts the held first claim `offer_id` of a desktop executor, the person at this
-    /// computer's call: the `add` that spends it then binds the main agent and records the
-    /// operator.
+    /// Accepts the held claim `offer_id`, the call of the person on the claiming device (a
+    /// desktop's first claim, any claim of a phone): the `add` that spends it then binds the
+    /// device (a desktop binds its main agent and records the operator).
     pub async fn accept_join(&self, offer_id: &str) -> Result<(), RpcError> {
         let _: Value = self
             .call("identity.acceptJoin", json!({ "offerId": offer_id }))
+            .await?;
+        Ok(())
+    }
+
+    /// Forgets the held claim `offer_id`, so it never binds.
+    pub async fn cancel_join(&self, offer_id: &str) -> Result<(), RpcError> {
+        let _: Value = self
+            .call("identity.cancelJoin", json!({ "offerId": offer_id }))
             .await?;
         Ok(())
     }
@@ -423,25 +447,28 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
         &self,
         wrapped: &str,
     ) -> Result<Secret<[u8; RECORD_KEY_LEN]>, RpcError> {
-        const METHOD: &str = "identity.unwrapRecordKey";
-        let mut value = self.rpc.call(METHOD, json!({ "wrapped": wrapped })).await?;
-        take_secret(&mut value, METHOD, "key")
+        self.rpc.keys().unwrap_record_key(wrapped).await
     }
 
     /// The executor's device key signs its own holder fact for its record entry: it keeps
-    /// master `kept`, or none, as its fact number `n`. The executor takes the identity and the key id from the device,
+    /// the master of index `kept.0` in the vault `kept.1`, or none, as its fact number `n`.
+    /// The executor takes the identity and the key id from the device,
     /// and signs for the custody service only: `None` when it answers 403 (this caller is not
     /// custody), so the entry carries no fact, which gets the device no master key and counts
     /// as no copy.
     pub async fn sign_holder_fact(
         &self,
-        kept: Option<u32>,
+        kept: Option<(u32, VaultId)>,
         n: u64,
     ) -> Result<Option<HolderFact>, RpcError> {
         match self
             .call(
                 "identity.signHolderFact",
-                json!({ "masterIndex": kept, "n": n }),
+                json!({
+                    "masterIndex": kept.map(|(index, _)| index),
+                    "vault": kept.map(|(_, vault)| vault),
+                    "n": n,
+                }),
             )
             .await
         {
@@ -508,11 +535,18 @@ mod ws {
     }
 
     #[async_trait(?Send)]
+    impl KeyCalls for ad4m_client::ws_rpc::WsRpcClient {}
+
+    #[async_trait(?Send)]
     impl ExecutorRpc for ad4m_client::ws_rpc::WsRpcClient {
         async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
             ad4m_client::ws_rpc::WsRpcClient::call::<Value>(self, method, params)
                 .await
                 .map_err(|e| rpc_error(e.to_string()))
+        }
+
+        fn keys(&self) -> &dyn KeyCalls {
+            self
         }
     }
 

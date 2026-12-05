@@ -15,6 +15,10 @@ keyId: string, holdsMaster: boolean,
  */
 masterIndex?: number, 
 /**
+ * The id of the vault that keeps that key; absent when `holdsMaster` is false.
+ */
+vault?: string, 
+/**
  * The counter of this device's facts, as the caller passed it.
  */
 n: number, 

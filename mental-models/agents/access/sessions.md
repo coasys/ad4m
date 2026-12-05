@@ -10,7 +10,7 @@ A **session** (`Session`) is one connection's identity. `Session::open(token, ad
 
 `Session::open`:
 
-1. On a loopback listener, the token is the custody credential of a `--custody-channel` executor → `Custody`, no capability. A network listener does not compare it, so there it is answered as any wrong token ([Custody channel](../identity/person-identity/custody-channel.md)).
+1. On a loopback listener, the token is the custody credential of a `--custody-channel` executor → `Custody`, no capability. A network listener does not compare it, so there it is answered as any wrong token ([Custody channel](../identity/person-identity/client-flows/custody-channel.md)).
 2. `is_admin_credential_token_on` is true → `Operator`, `ALL_CAPABILITY`. The token equals the admin credential, or it is empty under the no-credential condition owned by [Operator and main agent](operator-and-main-agent.md) (no credential, so `--insecure-no-admin-credential`; loopback listener; no forwarding header).
 3. Empty token → `Anonymous`, `anonymous_capabilities()`.
 4. Wallet locked → `AuthError::Locked`.

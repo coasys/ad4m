@@ -894,28 +894,84 @@ writer attests it, and the writer follows that version only with a master-signed
 brings the recovery key from the words.
 
 A device entry's `holdsMaster` is `false`, `"offered"` or `true`; with `true` it carries
-`masterIndex`, the index *n* of the master key the device's vault keeps, written by the device
-(or the flow that put the key there). An entry without `masterIndex` (written before it existed)
-is read as an unknown index.
+`masterIndex`, the index *n* of the master key the device's
+vault keeps, written by the device (or the flow that put the key there), and `vault`, the id of
+the physical vault that keeps the key. A vault id is 16 random bytes in base58btc. The vault
+draws it the first time an identity asks and keeps it, one per identity, for every device key,
+app and process that uses that vault. A forget of the master key keeps the id; it goes only
+with the vault. Two apps on one shared vault are two device keys and one copy: their entries
+name the same vault id. An entry with `false` or `"offered"` carries no `vault`. When a device
+marks index *n* on vault V, every other `true` entry that names V with a lower index or no
+index moves to *n*, because V keeps one master key. The vault keeps a
+custody note per identity and device key. The note is a stack of layers: each operation puts
+one layer on top and keeps the note below it (`restores`). Each layer carries a random 16-byte
+token. An operation changes or removes only its own layer, found by its token, with a
+compare-and-swap on the whole note. It never puts back or removes a layer that another
+operation wrote, even one with the same index and epoch. There are three kinds of layer:
 
-Every writer of the record can rewrite every entry, so these two members are what writers say,
+- `MarkOwed {index, epoch, token, acquired: false}` is an intent. The device reads the vault's
+  custody epoch, writes the intent, and only then stores or promotes the key. An intent proves
+  nothing: the store can fail, or another app on the same vault can install the key.
+- `MarkOwed {…, acquired: true}` is a receipt. The operation writes it only when its own store
+  or promote answered that it installed the key. Then it acknowledges the inbox and writes
+  the mark. It clears the receipt, and the layers below it, once a mark has met it.
+- `Released {epoch, token}` is written before a removal forgets the key and publishes `false`.
+  The removal reads the custody epoch again after the release. When the epoch moved, a store
+  came between: it removes the release and starts again. It writes `false` only while its
+  release is still the top layer. A removal that fails removes only its own release. A
+  removal that finished retires the releases below its own: every operation that can remove
+  its release either removes them too or puts a receipt above them that supersedes them, so
+  no reader sees them again. Thus a repeated removal keeps one release, not one per removal.
+  It keeps the intents and receipts below it.
+
+The standing of the note comes from the top layer down: open intents are passed over, and the
+first release or receipt decides. A receipt defeats a release below it, and a release above it
+whose epoch is not later than the receipt's intent: the store moved the custody epoch past such
+a release, so its forget cannot take the new key. A device writes `holdsMaster: true` only
+from a receipt for the index its vault keeps, and only while no removal of the vault is
+pending (no release on the vault's own note holds the current custody epoch; see the removal
+below). It writes `false` when the note stands released
+or the vault keeps no key. Otherwise it leaves its holding as the record says: a key in a
+shared vault without a receipt of this device can be another device's. A device repairs its
+own entry only from its note: when the note is a `MarkOwed`, a later check of its custody
+first takes a master key still waiting in its inbox; else, when the note stands on a receipt
+for the index the vault keeps, it writes the mark (re-attesting a stale recovery pair with the
+master first). A note with open intents only (a crash before the receipt) it clears, and it
+writes nothing. When the note stands released it never writes `true`; with no note it repairs
+nothing, apart from a device the record already lists as holding the key on this vault (its
+entry names this vault's id), which re-attests a stale pair and keeps its mark. A device the record does not list, or one whose note stands
+released, is never asked to unlock its master for a repair. Every write of the device's
+`holdsMaster`, a rotation's hand-over included, reads the custody epoch, then the note and the
+vault's note, and re-reads them inside the record's version check. The record's versions order the writes: a
+removal that wrote `Released` before that check makes the write fail and retry with `false`,
+and one that wrote it after publishes its own `false` on a later version; a `false` never
+turns back to `true` without a new receipt. An entry without
+`masterIndex` (written before it existed) is read as an unknown index. A `true` entry without
+`vault` (written before it existed) names no vault and proves no copy; the device's next mark
+writes it.
+
+Every writer of the record can rewrite every entry, so these members are what writers say,
 not proof. A device's own word is its entry's `holderFact`: `{scid, keyId, holdsMaster,
-masterIndex, n, sig}`, where `sig` (base58btc multibase) is device key `keyId` over
-`signing_bytes("coasys:holder-fact", {scid, keyId, holdsMaster, masterIndex, n})`, and
-`holdsMaster` is a boolean with `masterIndex` left out when it is `false`. A fact counts for the
+masterIndex, vault, n, sig}`, where `sig` (base58btc multibase) is device key `keyId` over
+`signing_bytes("coasys:holder-fact", {scid, keyId, holdsMaster, masterIndex, vault, n})`, and
+`holdsMaster` is a boolean with `masterIndex` and `vault` (the vault id of the copy) left out when
+it is `false`. A fact counts for the
 entry of `keyId` only when `scid` is this identity, the signature verifies against that device
 key, the key is valid at the head and has no bot mark, `holdsMaster` is `true`, and
 `masterIndex` names a master the log lists. A device signs it when it marks what it keeps: at
-creation, when it takes or promotes a master key, in a rotation it makes, and when it removes
-the key. A refresh that only forgets a replaced key signs nothing. Other writers copy the fact
-unchanged. So a device can lie only about itself. An executor signs the fact
+creation, when it takes or promotes a master key, in a rotation it makes, in a repair of its
+own mark, and when it removes the key. A write that leaves the device's holding as the record
+says signs nothing, and so does a refresh that only forgets a replaced key. Other writers copy
+the fact unchanged. So a device can lie only about itself. An executor signs the fact
 (`identity.signHolderFact`) for its custody channel only: the custody service keeps the master
 key, so only it says whether this device holds it. The admin credential, an app, a user and an
 operator without a credential get 403. A caller that gets 403 writes the entry without a fact
-and goes on with its flow, so the device is sent no master key and counts as no copy.
+and goes on with its flow, so the device is sent no master key and counts as no copy. A phone
+has no executor: it signs its own fact with its device key.
 
 `n` orders the facts of one device, so that a writer cannot put an older one back unseen. The
-caller names it in `identity.signHolderFact`: one above the higher of the `n` of the verified fact
+caller of `identity.signHolderFact` names it, with `masterIndex` and `vault` when the device
+keeps the key (both or neither, else 400): one above the higher of the `n` of the verified fact
 in the device's entry of the record version the write builds on and the writer's own mark for that
 device. The executor signs it in. A reader that saw a fact refuses a record with an older one of
 the same device. A reader with no mark for a device has only the fact it reads. Two facts with the
@@ -924,9 +980,9 @@ raises no mark. `n` is at most 2^53 − 1 (section 2): a fact with a larger one 
 bytes, so it does not count and raises no mark. A writer whose next `n` would pass that bound
 asks for no signature and writes nothing.
 
-A pending revocation's `reason` is `left-host` or
-`account-deleted`. A device entry's `operator` is absent, `null` or a bare `did:scid`, never a
-DID URL: a writer seals no record with another value, and a reader refuses to open one.
+A pending revocation's `reason` is `left-host` or `account-deleted`. A device
+entry's `operator` is absent, `null` or a bare `did:scid`, never a DID URL: a writer seals no
+record with another value, and a reader refuses to open one.
 
 **The request box.** A device key without the bot mark posts `{body, expires}` with `body`
 `{kind: "send-master"}` or `{kind: "confirm-revoke", keyIds, rotate}`; `expires` lies at most 7
@@ -1150,31 +1206,53 @@ current master key:
   names the index the vault keeps, and once it lands the epoch is read again — moved, a
   removal won and the entry is written to `false` (or to the index the vault keeps then).
   A take acknowledges the message only after the record says the device holds the key, so a
-  failed write is made on a later take. A take whose mark is refused while the recovery pair
-  waits on the new master is owed the mark still: the key is stored, the message stays in the
-  inbox until the mark lands, and the caller completes it — there is no persistent repair queue, and a later refresh that finds the
-  current key kept repairs nothing on its own. An
+  failed write is made on a later take. The vault's custody note keeps the mark owed: a later
+  refresh takes the waiting message again or, when none waits, makes the mark from the note. A
+  take whose mark is refused while the recovery pair waits on the new master is owed the mark
+  still: the key is stored, the message stays in the inbox until the mark lands, and the caller
+  completes it. An
   `"offered"` never replaces `true`: the holder writes it only on a version where the device's
   entry is not `true`, and checks again on every newer version it reads after a stale one, so
   a device that took the key before the holder's write landed stays `true`. At a first link
   the device's entry (`false`) is written before the push, so a device that takes the key at
   once finds its entry to mark; that write too never replaces an entry that says `true`.
 - *Removes the master key from a device* only while another copy of the current master key
-  remains: another device valid at the head that the log lets keep it, listed `holdsMaster:
-  true` with `masterIndex` equal to the index of the log's current master, and its own
-  `holderFact` saying the same. An entry offered, without an index or with a replaced index,
-  without such a fact, and the 12 words, are no copy. The app checks this on the record version
-  its write (this device `holdsMaster: false`, with its `holderFact` saying it keeps none)
-  builds on, again on each
+  remains in another vault: another device valid at the head that the log lets keep it, listed
+  `holdsMaster: true` with `masterIndex` equal to the index of the log's current master and a
+  `vault` that is not this device's vault, and its own `holderFact` saying the same, that `vault`
+  included. An entry
+  offered, without an index, with a replaced index, without a vault id or without such a fact,
+  an entry of another device key on this vault, and the 12 words, are no copy. The app checks
+  this on the record version its write (this device `holdsMaster: false`, with its
+  `holderFact` saying it keeps none) builds on, again on each
   re-read after a stale version. After the write, the app acknowledges each master-key message
   that waits in this device's inbox, so that a message whose take did not finish cannot bring
   the removed key back. The vault forgets the key only after the write and these
-  acknowledgements; when one fails, the app keeps the key and reports the error, and the
+  acknowledgements; when one fails, the app keeps the key and reports the error, marks again
+  from the vault the entries that its write marked `false`, as after a failed forget, and the
   person removes it again. A master key sent after the removal is a new delivery. Of two
   devices removing it at once, the second write builds on the first's version and is refused.
+  The write marks this device `holdsMaster: false` and, while the custody epoch has not moved
+  since the release, every other entry that names this vault: the forget takes the vault's one
+  copy from all of them. When the epoch moved (a store came between), it marks this device
+  only. Before that write, the removal puts the same release on the vault's own note (the note
+  kept under the reserved key `vault`, not a device key id). Every holder mark through any
+  device key on the vault reads that note. While a release on it holds the current custody
+  epoch, a mark writes no `true` on the vault, whatever its own note says: so no entry of
+  another device key on the vault counts as a copy for another removal while this removal can
+  still forget the key. A store, a promote or a forget on the vault moves the epoch past the
+  release, and it no longer holds. The removal takes it out after the forget, and on every
+  failure. A removal cut off before that leaves it: marks on the vault under-claim until the
+  epoch moves, or until the same device's next removal retires it. After the forget, while the
+  vault keeps no key, the app writes `false` on the entries that still name this vault. When
+  the forget keeps a key installed after the release, the removal released nothing: the
+  entries of the other device keys on the vault that its write marked `false` are marked
+  `true` again with the index the vault keeps, unless the device's own note stands released,
+  or a removal of the vault is pending, or the entry is no longer listed or says `true`
+  already.
 - *Lists itself at creation.* The record's first version, written right after the `incept`
-  lands, lists the creating device as `d1` with `holdsMaster: true`, `masterIndex` 0 and its
-  `holderFact`, so it
+  lands, lists the creating device as `d1` with `holdsMaster: true`, `masterIndex` 0, the
+  `vault` id of the vault that keeps master #0 and its `holderFact`, so it
   counts as a copy and a rotation on another device sends it the new master key.
 - *Chooses who gets a rotated master by its own word, on a log read last.* After a rotation the
   app writes the record, then reads the log again and sends master *n*+1 only to the devices
