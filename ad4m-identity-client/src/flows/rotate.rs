@@ -601,7 +601,8 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
         .await;
         // Offered, unless the device took it and wrote so before the marking write lands:
         // that write builds on the newest version, and `Change::Offered` keeps a take of
-        // `index` (or a later master) as it is. Any other failure: not held.
+        // `index` (or a later master) as it is. Any other failure: not held, unless that
+        // take is already recorded (`Change::NotDelivered`).
         marks.push(match &sent {
             // An unanswered push is on the retry list and may already be in the inbox. Of the
             // others, one that failed before the put stays on the list too (unless the vault
@@ -614,9 +615,9 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
                 key_id: key_id.clone(),
                 index,
             },
-            Err(_) => Change::HoldsMaster {
+            Err(_) => Change::NotDelivered {
                 key_id: key_id.clone(),
-                holds: HoldsMaster::No,
+                index,
             },
         });
         pushes.push((key_id, sent));
@@ -727,16 +728,29 @@ pub(crate) async fn rotate_excluding<R: ExecutorRpc>(
     .await?;
     let index = published.signer.index();
     // The rotation is public from here: what fails after it is reported, not returned.
+    // A failed epoch read is that record's outcome: the caller still gets the committed
+    // rotation, and no push.
+    let epoch = match vault.custody_epoch(&scid) {
+        Ok(epoch) => epoch,
+        Err(e) => {
+            return Ok(Rotated {
+                head: published.head,
+                index,
+                unlinked: published.unlinked,
+                tries: published.tries,
+                pushes: Vec::new(),
+                record: Err(ClientError::from(e.clone())),
+                kept: Err(ClientError::from(e)),
+            });
+        }
+    };
     // The vault keeps the new master ([`acquire`]); `kept` names the index it keeps. The
     // intent before the promote or store, with the epoch read before it: a crash right
     // after them leaves the note that says this device owes its mark, and a release of this
     // device's copy written after it wins over it ([`master::note_owed`]). A vault that
     // refuses the note acquires nothing.
-    let owed = vault
-        .custody_epoch(&scid)
-        .map_err(ClientError::from)
-        .map(|epoch| CustodyNote::owed(index, epoch, random))
-        .and_then(|owed| master::note_owed(vault, &scid, &own, &owed).map(|_| owed));
+    let owed_note = CustodyNote::owed(index, epoch, random);
+    let owed = master::note_owed(vault, &scid, &own, &owed_note).map(|_| owed_note);
     // Settled right after: a receipt only for this rotation's own promote or store. A promote
     // that another app made first, a newer key kept, or a failed acquisition take the intent
     // out, so nothing here says this device holds a key it did not install.

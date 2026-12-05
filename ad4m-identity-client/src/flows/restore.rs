@@ -57,7 +57,7 @@ use crate::flows::rotate::{
     acquire, current_index, hand_over, master_of, publish_rotation, recovery_key_of, ThisDevice,
 };
 use crate::record::{self, Reader};
-use crate::request::{chain_of, log_of, scid_of, Ending};
+use crate::request::{chain_of, master_log_of, scid_of, Ending};
 use crate::vault::{CustodyNote, MasterSigner, Vault};
 use crate::{ClientError, Clock, Random};
 
@@ -194,7 +194,9 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
                     "no identity has the master key they derive; check each word".into(),
                 )
             })?;
-        let (events, mut chain) = log_of(executor, &owner.did).await?;
+        // The recovery read signs a store request with the master key, so this is the log
+        // read every such use makes: the vault's mark of the head rises before the GET.
+        let (events, mut chain) = master_log_of(executor, vault, &owner.did).await?;
         if chain.state().masters.first().map(|m| &m.sign) != Some(&m0) {
             return Err(ClientError::NotTheseWords(
                 "the log does not list their master key as master #0".into(),
@@ -281,6 +283,13 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             )));
         }
         check_since(since, self.clock)?;
+        // Before anything is published: this computer already speaks for another identity,
+        // and enrolment would refuse it after the rotation and the revoke had landed.
+        if let Some(other) = self.executor.status().await?.did {
+            if other != self.did {
+                return Err(ClientError::HasIdentity(other));
+            }
+        }
         let scid = scid_of(&self.did)?;
         // The rotation unlinks the lock-out (those still valid at the head), so the log shows
         // them ended at the rotation and never sent the new master; the revoke follows.

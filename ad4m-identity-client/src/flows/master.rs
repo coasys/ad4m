@@ -1497,13 +1497,14 @@ pub async fn refresh_master<R: ExecutorRpc>(
             // installed a key since (its take, or its promote), the same index included: the
             // forget holds only while the custody epoch read with `kept` is unchanged, so it
             // never takes a key installed after the check.
+            // Posted before the forget: a post that fails leaves the key, and the next
+            // refresh asks again. The forget still holds only while the epoch read with
+            // `kept` is unchanged, so a key installed during the post survives.
+            let id = executor
+                .post_request(&ad4m_ldk::identity::DeviceRequestBody::SendMaster {}, None)
+                .await?;
             match vault.forget_master_at(&scid, epoch)? {
-                Forgot::Forgot => {
-                    let id = executor
-                        .post_request(&ad4m_ldk::identity::DeviceRequestBody::SendMaster {}, None)
-                        .await?;
-                    Ok(Refreshed::Asked(id))
-                }
+                Forgot::Forgot => Ok(Refreshed::Asked(id)),
                 Forgot::Kept(kept) if live && kept == current => {
                     Ok(repair_mark(executor, vault, did, &chain, current, clock, random).await)
                 }

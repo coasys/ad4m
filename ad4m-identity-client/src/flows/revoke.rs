@@ -221,8 +221,26 @@ pub(crate) async fn publish_pending<R: ExecutorRpc>(
     clock: &dyn Clock,
 ) -> Result<SignedHead, ClientError> {
     check_since(since, clock)?;
-    let chain = chain_of(executor, did).await?;
-    let current = super::rotate::current_index(&chain, seed)?;
+    // The rotation that left `pending` is already public. A log read that fails here must
+    // not drop `pending`: the caller retries with it.
+    let chain = chain_of(executor, did)
+        .await
+        .map_err(|e| ClientError::RotatedNotRevoked {
+            pending: pending.clone(),
+            cause: e.to_string(),
+        })?;
+    // Wrong words are the caller's, refused before a publish. A log that cannot be
+    // read for the current master keeps `pending`.
+    let current = match super::rotate::current_index(&chain, seed) {
+        Err(e @ ClientError::NotTheseWords(_)) => return Err(e),
+        Err(e) => {
+            return Err(ClientError::RotatedNotRevoked {
+                pending: pending.clone(),
+                cause: e.to_string(),
+            })
+        }
+        Ok(current) => current,
+    };
     if current != pending.index {
         return Err(ClientError::Protocol(format!(
             "master #{current} is current, not #{} that the rotation made; the log moved on: \
