@@ -52,6 +52,18 @@ pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {
     String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// The file at `path` as bytes; `NotFound` when there is none.
+pub fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
+    FILES
+        .with(|files| files.borrow().get(path.as_ref()).cloned())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{}: no such file", path.as_ref().display()),
+            )
+        })
+}
+
 /// Stores `contents` at `path`, replacing what was there. One step: no reader sees half a file.
 /// With a store attached, also starts its `put`; a failed put is reported by [`flush`] (and
 /// logged), not here: the map already has the file.
