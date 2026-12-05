@@ -313,7 +313,7 @@ setup_global_space() {
 
         # Extract link language hash from the Docker seed
         local link_lang
-        link_lang=$(grep -A1 'knownLinkLanguages' /opt/ad4m/docker_seed.json | grep -oE 'Qm[A-Za-z0-9]+' | head -1 || true)
+        link_lang=$(grep -A1 'knownLinkLanguages' /opt/ad4m/docker_seed.json | grep -oE '(Qm|bafk)[A-Za-z0-9]+' | head -1 || true)
 
         if [ -z "${link_lang}" ]; then
             echo "WARNING: could not extract link language from docker_seed.json" >&2

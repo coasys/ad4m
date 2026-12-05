@@ -755,13 +755,19 @@ Small utility surface every runtime provides.
 
 | Import | Parameters | Returns | Description |
 |---|---|---|---|
-| `hash(data)` | `string` | `string` | Canonical AD4M content-address hash (`ad4m-legacy-hash-v0`): SHA-256 → CIDv1 (codec `0x00`) → base58btc multibase, prefixed with `"Qm"` — addresses start with `Qmz`. |
+| `hash(data)` | `string` | `string` | Canonical AD4M content-address hash: SHA-256 multihash in a CIDv1 with the raw codec (`0x55`), base32-lower multibase — a `bafk…` string. |
 
 `hash()` is the function every content-addressed Language uses to
 compute deterministic Expression addresses. Two runtimes MUST produce
 identical output for identical input or Expression URLs stop being
 portable across runtimes.
 
+Addresses computed before the CIDv1 switch use
+**`ad4m-legacy-hash-v0`**: `"Qm"` followed by the base58btc multibase of
+a CIDv1 with codec `0x00` over the same SHA-256 multihash (the string
+starts `Qmz`; it is not an IPFS CIDv0). Runtimes MUST keep verifying
+legacy addresses — existing languages and expressions carry them — but
+`hash()` and every newly computed address use the CIDv1 format.
 
 In the Deno reference implementation the underlying op is also
 exposed as `globalThis.UTILS.hash` for backwards compatibility with

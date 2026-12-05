@@ -2,16 +2,15 @@ use cid::Cid;
 use multibase::Base;
 use multihash_codetable::{Code, MultihashDigest};
 
-/// The canonical AD4M content-address hash (`ad4m-legacy-hash-v0`): `"Qm"`
-/// followed by the base58btc multibase of a CIDv1 with codec `0x00` over the
-/// SHA-256 multihash. Addresses start with `Qmz`.
+/// The canonical AD4M content-address hash: SHA-256 multihash in a CIDv1
+/// with the raw codec (`0x55`), base32-lower multibase-encoded. Addresses
+/// start with `bafkrei`.
 ///
-/// This format is frozen: all existing language and expression addresses carry
-/// it. The vectors in `ad4m-ldk/js/test/hash-vectors.json` pin it. Every new
-/// publish uses this function until the CIDv1 switch lands as a decided
-/// protocol change.
+/// This format is the new default. Existing addresses (`ad4m-legacy-hash-v0`,
+/// `Qmz` prefix) remain verifiable via `verify_content_address`.
+/// The vectors in `ad4m-ldk/js/test/hash-vectors.json` pin both formats.
 pub fn content_hash(data: &str) -> String {
-    legacy_content_hash(data)
+    cidv1_content_hash(data)
 }
 
 /// The legacy content-address format (`ad4m-legacy-hash-v0`): `"Qm"` followed
@@ -81,8 +80,8 @@ mod tests {
     /// current legacy (`ad4m-legacy-hash-v0`) format and the future CIDv1
     /// format; the same JSON is shared with JS-side tests.
     ///
-    /// `content_hash` is pinned to the legacy format; `cidv1_content_hash`
-    /// covers the future format kept ready for the web/cidv1-switch branch.
+    /// `content_hash` now produces CIDv1 addresses; it matches the cidv1
+    /// vectors. `legacy_content_hash` matches legacy vectors.
     #[test]
     fn hash_vectors_match_pinned_json() {
         let path = concat!(
@@ -96,12 +95,6 @@ mod tests {
         assert!(!sets.cidv1.is_empty(), "no cidv1 vectors in {path}");
         for v in &sets.legacy {
             assert_eq!(
-                content_hash(&v.input),
-                v.output,
-                "content_hash (legacy) vector {:?} failed",
-                v.name
-            );
-            assert_eq!(
                 legacy_content_hash(&v.input),
                 v.output,
                 "legacy hash vector {:?} failed",
@@ -109,6 +102,12 @@ mod tests {
             );
         }
         for v in &sets.cidv1 {
+            assert_eq!(
+                content_hash(&v.input),
+                v.output,
+                "content_hash (cidv1) vector {:?} failed",
+                v.name
+            );
             assert_eq!(
                 cidv1_content_hash(&v.input),
                 v.output,

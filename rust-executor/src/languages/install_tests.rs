@@ -6,7 +6,7 @@ use super::language_runtime::{LanguageOperation, LanguageRuntimeRequest};
 use super::language_runtime_handle::LanguageRuntimeHandle;
 use super::mount_tests::MOUNT_TEST_SOURCE;
 use super::*;
-use crate::content_hash::{cidv1_content_hash, legacy_content_hash};
+use crate::content_hash::{cidv1_content_hash, content_hash, legacy_content_hash};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -163,7 +163,7 @@ async fn a_cidv1_addressed_language_installs() {
     let controller = LanguageController::global_instance();
 
     let bundle = install_test_bundle("cidv1-install");
-    let address = cidv1_content_hash(&bundle);
+    let address = content_hash(&bundle);
     assert!(address.starts_with("bafk"), "{address}");
 
     let (ll, previous) =
@@ -190,7 +190,7 @@ async fn a_bundle_on_disk_that_does_not_hash_to_its_address_is_refused() {
 
     let bundle = install_test_bundle("on-disk");
     let tampered = install_test_bundle("on-disk-tampered");
-    for address in [legacy_content_hash(&bundle), cidv1_content_hash(&bundle)] {
+    for address in [legacy_content_hash(&bundle), content_hash(&bundle)] {
         let dir = languages.join(&address);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("bundle.js"), &tampered).unwrap();
@@ -224,7 +224,7 @@ async fn a_source_served_under_a_mismatched_address_is_refused() {
     let tampered = install_test_bundle("served-tampered");
     for address in [
         legacy_content_hash(&install_test_bundle("served-legacy")),
-        cidv1_content_hash(&install_test_bundle("served-cidv1")),
+        content_hash(&install_test_bundle("served-cidv1")),
     ] {
         let (ll, previous) = install_serving_language_language(
             &controller,
