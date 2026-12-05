@@ -455,7 +455,7 @@ tests name them by these names.
 | `IDENTITY_STORE_KEY` | `store-key` | the head key file (32-byte secret, base58btc); `serve` makes one when missing |
 | `IDENTITY_STORE_LISTEN` | `0.0.0.0:8080` | port 0 picks a free port |
 | `POW_BITS` | `22` | what `GET /v1/pow` publishes and a sent proof must meet |
-| `CORS_ORIGINS` | none | comma-separated browser origins (all routes but the public host profile's, which allow any origin) |
+| `CORS_ORIGINS` | none | comma-separated browser origins, or `*` for any (all routes but the public host profile's, which allow any origin) |
 | `FEED_TOKEN` | none | the mirror token; without one the feed answers `401` |
 | `IDENTITY_BURST` | `10` | writes per identity at once (the identity bucket), 0 counts as 1; each writing key gets 6/10 of it, at least 1 |
 | `IDENTITY_REFILL_S` | `60` | seconds per write the identity bucket refills, 0 counts as 1; a key's bucket takes twice as long |

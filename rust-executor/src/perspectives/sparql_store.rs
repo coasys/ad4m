@@ -15,7 +15,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 /// `StopInfo::kind`: how the evaluation carrying the stop ended, for the error
 /// it reports. `0` while it may still run; written once, first writer wins.
@@ -350,8 +351,7 @@ pub(crate) fn one_line(text: &str) -> String {
 /// not: `RUST_LOG=query_timing=debug`, or `log_config: {"query_timing": "debug"}`. The text is
 /// formatted only when the log is on. Every SPARQL evaluation of the store goes through it.
 fn timed<T>(text: &str, run: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
-    let started =
-        log::log_enabled!(target: "query_timing", log::Level::Debug).then(std::time::Instant::now);
+    let started = log::log_enabled!(target: "query_timing", log::Level::Debug).then(Instant::now);
     let result = run();
     if let Some(started) = started {
         crate::call_diag::emit(
@@ -3657,7 +3657,7 @@ impl SparqlStore {
         let query = query_string.to_string();
         // The phase is recorded here, on the awaiting side: the blocking pool's thread is not
         // in the call's task, so `call_diag::phase` would find no call there.
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let result = tokio::task::spawn_blocking(move || store.query(&stop, &query))
             .await
             .map_err(|e| anyhow!("spawn_blocking join error: {}", e))?;
