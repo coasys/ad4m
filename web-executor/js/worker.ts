@@ -19,6 +19,9 @@ export interface WebExecutorCore {
   restore_files(store: FileStore): Promise<number>
   flush_files(): Promise<void>
   files_persistent(): boolean
+  open_storage(persist: boolean): Promise<string>
+  storage_status(): string
+  flush_database(): Promise<void>
   connect(onFrame: (text: string) => void, onClosed: () => void): CoreConnection
   on_panic(callback: (message: string) => void): void
   panic_for_test(message: string): void
@@ -171,6 +174,11 @@ export function serveCore(
     try {
       const store = files ? await files() : null
       if (store) await core.restore_files(store)
+      // Phase A2: where the database lives (OPFS, IndexedDB, a snapshot in the file store,
+      // else memory), chosen after the files are back (the snapshot is one) and before boot.
+      // No file store means the page asked for memory: the database stays there too (the
+      // core's default, so the boot stays synchronous).
+      if (store) await core.open_storage(true)
     } catch (error) {
       die(`web executor files did not load: ${String((error as Error)?.message ?? error)}`)
       return
@@ -197,8 +205,11 @@ export function serveCore(
         ...localLanguageCalls(core, languageHost),
         // Phase A1: wait for the file writes to reach the store (before a planned stop), and
         // whether there is one.
-        'files.flush': () => core.flush_files(),
+        // `files.flush` also writes the database's pending snapshot (phase A2).
+        'files.flush': () => core.flush_database(),
         'files.status': async () => ({ persistent: core.files_persistent() }),
+        // Phase A2: the database's backend, `{ backend, persistent, skipped }`.
+        'storage.status': async () => JSON.parse(core.storage_status()),
       }
       if (message.testFixture) {
         languageHost.register(TEST_FIXTURE_LANGUAGE, testLanguageFixture(core))

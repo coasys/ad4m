@@ -256,7 +256,26 @@ impl Ad4mDb {
     }
 
     pub(crate) fn new(db_path: &str) -> Ad4mDbResult<Self> {
-        let conn = Connection::open(db_path)?;
+        Self::with_connection(Connection::open(db_path)?)
+    }
+
+    /// The web executor's database: the global instance on a connection `web::db` opened
+    /// (an in-memory one restored from a snapshot, phase A2).
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn init_global_instance_with(conn: Connection) -> Ad4mDbResult<()> {
+        let db = Ad4mDb::with_connection(conn)?;
+        *AD4M_DB_INSTANCE.lock().unwrap() = Some(db);
+        Ok(())
+    }
+
+    /// The connection, for the web executor's snapshot (`web::db`) and its tests.
+    #[cfg(target_arch = "wasm32")]
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Creates or migrates the schema on `conn`.
+    fn with_connection(conn: Connection) -> Ad4mDbResult<Self> {
         Self::refuse_data_from_before_did_keys(&conn)?;
 
         // Create tables if they don't exist
@@ -1711,8 +1730,12 @@ impl Ad4mDb {
         links: Vec<LinkExpression>,
         status: &LinkStatus,
     ) -> Ad4mDbResult<()> {
+        // One transaction: one commit for the batch. On OPFS (the web executor) each commit
+        // is a synchronous write, ~2 ms; per-link autocommits would cost that per link.
+        let tx = self.conn.unchecked_transaction()?;
+        let status = serde_json::to_string(&status)?;
         for link in links.iter() {
-            self.conn.execute(
+            tx.execute(
                 "INSERT OR IGNORE INTO link (perspective, source, predicate, target, author, timestamp, signature, key, status)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
@@ -1724,10 +1747,11 @@ impl Ad4mDb {
                     link.timestamp,
                     link.proof.signature,
                     link.proof.key,
-                    serde_json::to_string(&status)?,
+                    status,
                 ],
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 
