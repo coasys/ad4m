@@ -182,7 +182,10 @@ pub trait Vault: Send + Sync {
     /// | below `head.seq`, not `holds(mark)` | `false` | unchanged |
     ///
     /// `false` means another flow of this vault used the master key on another branch since this
-    /// flow's check, and the flow then stops.
+    /// flow's check, and the flow then stops. A mark above `head.seq` answers `true`: a flow on
+    /// that older log is refused by the check before it (`ServedLog`); when the mark rose after
+    /// that check, the flow can still sign, but [`Vault::keep_publish`] keeps its event from
+    /// being published.
     fn mark_head_used(
         &self,
         scid: &str,

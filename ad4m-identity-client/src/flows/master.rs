@@ -373,8 +373,8 @@ pub async fn retry_pushes<R: ExecutorRpc>(
 /// log as this app folds it, keeps it in `vault`, marks this device `holdsMaster: true` in the
 /// record, and then acknowledges the message. `None` when no master key waits. A key that does
 /// not check, a vault that refuses it, or a record write that fails ([`Taken::record`]) leaves
-/// the message for the next try. A repeat of a take whose record write landed writes nothing
-/// and only acknowledges.
+/// the message for the next try. A repeat of a take whose record write landed stores the
+/// checked key again (the same key), skips the record write and acknowledges.
 pub async fn take_master<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,

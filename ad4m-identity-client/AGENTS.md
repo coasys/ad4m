@@ -154,7 +154,7 @@ master key for the person.
 - **The record before the acknowledgement** (`take_master`). The store deletes an acknowledged
   message, and only a take writes `holdsMaster: true`. So the take writes it first and
   acknowledges only a record that says so: after a failed write the next take writes it, and
-  after a failed acknowledgement or a crash the next take only acknowledges.
+  after a failed acknowledgement or a crash the next take stores the same key again, skips the record write and acknowledges.
 - The match code (30 bits) is for the person to compare two screens, not an authentication:
   a claimer could grind device keys to a code. The offer secret, the single claim and a bound
   offer keep strangers out; never treat a matching code as proof of the key.
