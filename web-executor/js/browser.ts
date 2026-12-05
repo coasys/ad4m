@@ -24,10 +24,10 @@ export interface WebExecutorOptions {
   workerUrl?: string | URL
   /**
    * The real URL of each file the Worker resolves beside its own script, for when `workerUrl`
-   * is a blob: URL — `new URL(<file>, import.meta.url)` then yields a blob: name nothing
-   * serves. A cross-origin asset host is loaded that way (a Worker script cannot come from
+   * is a blob: URL — a blob: URL is no base, so `new URL(<file>, import.meta.url)` throws there.
+   * A package or cross-origin worker.js is loaded that way (a Worker script cannot come from
    * another origin): map each file's name (`web_executor_bg.wasm`, `brotli_wasm_bg.wasm`,
-   * `ad4m-host-shim.mjs`) to its URL and the Worker fetches there (`worker-assets.ts`).
+   * `ad4m-host-shim.mjs`) to its URL; the Worker passes each to its loader (`worker-assets.ts`).
    */
   assets?: Record<string, string>
 }

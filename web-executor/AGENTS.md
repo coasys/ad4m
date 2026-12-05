@@ -29,7 +29,7 @@ JS calls and sends the core's `log` records to the console.
   at), `ad4m-host-shim.mjs` (the module a fetched bundle's bare `ad4m:host` specifier is
   rewritten to; `?key=<address>` keys the host lookup and gives each address its own cached
   shim), `worker-assets.ts` (the real URL of each file the Worker resolves beside its script,
-  for when the script is a blob: URL — how Connect loads a cross-origin worker.js; the names
+  for when the script is a blob: URL — how Connect loads a package or cross-origin worker.js, passed explicitly since a blob: URL is no base; the names
   come in `browser.ts`'s `assets` Worker option; `tests/web-executor/worker-assets.test.mjs`).
   `new Ad4mClient(url, '', { webSocketImpl: host.WorkerSocket })`.
 - The boot seed (`config.seed`, `BootSeed` in `rust-executor/src/web/boot.rs`): the same

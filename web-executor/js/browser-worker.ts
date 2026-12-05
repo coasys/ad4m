@@ -3,20 +3,15 @@
 // The Worker's `name` is the JSON browser.ts gives it: `{"files": "<IndexedDB name>"}` restores
 // the core's files from that database and writes them through to it; `{"files": null}` keeps
 // them in memory. `"assets"` is the real URL of each file this script sits next to, for when
-// the script itself is a blob: URL (a cross-origin worker.js is loaded through one):
-// `import.meta.url` then names no directory, and the Wasm and `ad4m:host` shim the bundles
-// resolve beside it come out dead without the redirect worker-assets.ts installs.
+// the script itself is a blob: URL (a package or cross-origin worker.js runs from one): a blob:
+// URL is no base, so each Wasm URL goes to its init explicitly and the `ad4m:host` shim is made
+// per language (worker-assets.ts).
 
 import init, * as glue from '../pkg/web/web_executor.js'
 import { serveCore, type WebExecutorCore } from './worker.ts'
 import { indexedDbFileStore } from './file-store.ts'
 import { installBrotliShim } from './brotli-shim.ts'
-import { installWorkerAssets } from './worker-assets.ts'
-
-// The languages run in this Worker's global scope. Without native brotli in CompressionStream
-// (Chromium), they get the Wasm one (brotli-shim.ts). brotli-wasm's web glue fetches
-// `brotli_wasm_bg.wasm` next to this Worker's script, on the first brotli stream only.
-installBrotliShim(globalThis as never, async () => (await import('brotli-wasm')).default)
+import { BROTLI_WASM_FILE, EXECUTOR_WASM_FILE, setWorkerAssets } from './worker-assets.ts'
 
 const scope = self as unknown as {
   name: string
@@ -27,12 +22,21 @@ const scope = self as unknown as {
   close(): void
 }
 
-// The name browser.ts gave the Worker (defaults when it is not ours). Parsed here, before
-// the Wasm init below, because its fetch is the first request the redirect must catch.
+// The name browser.ts gave the Worker (defaults when it is not ours).
 const workerName: { files?: string | null; assets?: Record<string, string> } = (() => {
   try { return JSON.parse(scope.name || '{}') } catch { return {} }
 })()
-if (workerName.assets !== undefined) installWorkerAssets(scope, workerName.assets)
+const assets = setWorkerAssets(workerName.assets)
+
+// The languages run in this Worker's global scope. Without native brotli in CompressionStream
+// (Chromium), they get the Wasm one (brotli-shim.ts), loaded on the first brotli stream only.
+// brotli-wasm's web glue (not its index, whose init() resolves the Wasm against
+// import.meta.url) gets the Wasm URL explicitly.
+installBrotliShim(globalThis as never, async () => {
+  const brotli = await import('./node_modules/brotli-wasm/pkg.web/brotli_wasm.js')
+  await brotli.default(assets.url(BROTLI_WASM_FILE, () => new URL(BROTLI_WASM_FILE, import.meta.url)))
+  return brotli as never
+})
 
 /**
  * One Worker at a time opens a store (OPFS SAHPool: one owner). The Worker holds this lock
@@ -58,7 +62,7 @@ const queue = (event: MessageEvent) => queued.push(event)
 scope.addEventListener('message', queue)
 
 try {
-  await init()
+  await init({ module_or_path: assets.url(EXECUTOR_WASM_FILE, () => new URL(EXECUTOR_WASM_FILE, import.meta.url)) })
 } catch (error) {
   scope.postMessage({ op: 'dead', reason: `web executor did not load: ${String((error as Error)?.message ?? error)}`.slice(0, 120) })
   throw error

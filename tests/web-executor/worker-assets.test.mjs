@@ -1,76 +1,74 @@
-// worker-assets.ts: the real URL of each file the Worker's script resolves beside itself, for
-// when the script is a blob: URL — Connect's way of running a cross-origin worker.js (a Worker
-// script cannot come from another origin). The fetch redirect turns a request that resolved to
-// `blob:…/<file name>` into the URL the page passed, leaves every other fetch alone — including
-// blob: names it does not know, like a language bundle's own import — and points the language
-// host shim at the real ad4m-host-shim.mjs.
+// worker-assets.ts: the real URL of each file the Worker's script would resolve beside itself,
+// for when the script is a blob: URL — Connect's way of running a package or cross-origin
+// worker.js. A blob: URL cannot be a base (`new URL(name, 'blob:…')` throws), so nothing may
+// resolve against `import.meta.url` there: the Wasm URLs go to their init calls explicitly and
+// the host shim is made per language key, with the key in the module source.
 //
 //   node --test tests/web-executor/worker-assets.test.mjs
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { installWorkerAssets, hostShimUrl } from '../../web-executor/js/worker-assets.ts';
+import { resolveObjectURL } from 'node:buffer';
+import { workerAssets, HOST_SHIM_FILE } from '../../web-executor/js/worker-assets.ts';
 
-const ASSETS = {
-  'web_executor_bg.wasm': 'https://cdn.example/adam/web_executor_bg.wasm',
-  'brotli_wasm_bg.wasm': 'blob:https://app.example/brotli-blob',
-  'ad4m-host-shim.mjs': 'blob:https://app.example/shim-blob',
-};
+const BLOB_SCRIPT = 'blob:https://app.example/7b0c1e9a-0000-4000-8000-000000000000';
 
-const scopeOf = () => {
-  const seen = [];
-  return {
-    seen,
-    fetch: async (input, init) => {
-      seen.push({ url: typeof input === 'string' ? input : input.url, method: typeof input === 'string' ? 'GET' : input.method });
-      return 'RESPONSE';
-    },
-  };
-};
-
-test('a fetch of a blob: name the assets know goes to its real URL', async () => {
-  const scope = scopeOf();
-  installWorkerAssets(scope, ASSETS);
-  // What `new URL('web_executor_bg.wasm', 'blob:https://app.example/<worker id>')` yields.
-  assert.equal(await scope.fetch('blob:https://app.example/worker-id/web_executor_bg.wasm'), 'RESPONSE');
-  assert.deepEqual(scope.seen, [{ url: 'https://cdn.example/adam/web_executor_bg.wasm', method: 'GET' }]);
+test('a blob: URL is no base: resolving a file against the Worker script throws', () => {
+  // What the glue's default `new URL('web_executor_bg.wasm', import.meta.url)` does in a blob Worker.
+  assert.throws(() => new URL('web_executor_bg.wasm', BLOB_SCRIPT), TypeError);
 });
 
-test('a Request input keeps its method on the real URL', async () => {
-  const scope = scopeOf();
-  installWorkerAssets(scope, ASSETS);
-  const request = new Request('blob:https://app.example/id/web_executor_bg.wasm', { method: 'POST' });
-  await scope.fetch(request);
-  assert.deepEqual(scope.seen, [{ url: 'https://cdn.example/adam/web_executor_bg.wasm', method: 'POST' }]);
+test('with assets, a file URL is the asset, and the base is never resolved', () => {
+  const assets = workerAssets({ 'web_executor_bg.wasm': 'blob:https://app.example/wasm-blob' });
+  const url = assets.url('web_executor_bg.wasm', () => new URL('web_executor_bg.wasm', BLOB_SCRIPT));
+  assert.equal(url.href, 'blob:https://app.example/wasm-blob');
 });
 
-test('every other fetch — another scheme, another blob: name — is untouched', async () => {
-  const scope = scopeOf();
-  installWorkerAssets(scope, ASSETS);
-  await scope.fetch('https://remote.example/lang.js');
-  await scope.fetch('blob:https://app.example/a-language-bundle.js');
-  assert.deepEqual(scope.seen.map((c) => c.url), ['https://remote.example/lang.js', 'blob:https://app.example/a-language-bundle.js']);
+test('without assets, a file URL is resolved beside the script', () => {
+  const assets = workerAssets(undefined);
+  const url = assets.url('web_executor_bg.wasm', () => new URL('web_executor_bg.wasm', 'https://app.example/adam/worker.js'));
+  assert.equal(url.href, 'https://app.example/adam/web_executor_bg.wasm');
 });
 
-test('hostShimUrl answers the real shim URL after install, else the base', async () => {
-  const base = new URL('./ad4m-host-shim.mjs', 'https://app.example/static/adam/');
-  try {
-    delete globalThis.__ad4mHostShimUrl;
-    assert.equal(hostShimUrl(base).href, base.href);
-    installWorkerAssets(scopeOf(), ASSETS);
-    assert.equal(hostShimUrl(base).href, 'blob:https://app.example/shim-blob');
-  } finally {
-    delete globalThis.__ad4mHostShimUrl;
-  }
+test('a file the assets do not name is an error, not a blob-relative guess', () => {
+  const assets = workerAssets({ 'ad4m-host-shim.mjs': 'blob:https://app.example/shim' });
+  assert.throws(() => assets.url('web_executor_bg.wasm', () => new URL('web_executor_bg.wasm', BLOB_SCRIPT)), /web_executor_bg\.wasm/);
 });
 
-test('a shim URL from the assets may be plain https: too', async () => {
-  const base = new URL('./ad4m-host-shim.mjs', 'https://app.example/');
-  try {
-    delete globalThis.__ad4mHostShimUrl;
-    installWorkerAssets(scopeOf(), { 'ad4m-host-shim.mjs': 'https://cdn.example/adam/ad4m-host-shim.mjs' });
-    assert.equal(hostShimUrl(base).href, 'https://cdn.example/adam/ad4m-host-shim.mjs');
-  } finally {
-    delete globalThis.__ad4mHostShimUrl;
-  }
+const SHIM_SOURCE = `const HOST_KEY = typeof __AD4M_HOST_KEY__ !== 'undefined' ? __AD4M_HOST_KEY__ : new URL(import.meta.url).searchParams.get('key')\nexport const key = () => HOST_KEY\n`;
+
+test('with assets, each language key gets its own JS blob of the shim, key in the source, no query', async () => {
+  const shimBlob = URL.createObjectURL(new Blob([SHIM_SOURCE], { type: 'text/javascript' }));
+  let fetched = 0;
+  const fetchImpl = async (url) => { fetched++; assert.equal(String(url), shimBlob); return new Response(SHIM_SOURCE); };
+  const assets = workerAssets({ [HOST_SHIM_FILE]: shimBlob }, fetchImpl);
+  const base = () => { throw new Error('the base must not be resolved') };
+
+  const a = await assets.hostShimUrl('QmA"b', base);
+  const b = await assets.hostShimUrl('QmB', base);
+  assert.match(a, /^blob:/);
+  assert.notEqual(a, b);
+  assert.equal(new URL(a).search, '');
+  const blob = resolveObjectURL(a);
+  assert.equal(blob.type, 'text/javascript');
+  const text = await blob.text();
+  assert.ok(text.startsWith(`const __AD4M_HOST_KEY__ = ${JSON.stringify('QmA"b')};\n`));
+  assert.ok(text.endsWith(SHIM_SOURCE));
+  assert.equal(fetched, 1, 'the shim source is fetched once');
+});
+
+test('the per-key shim module answers its own key', async () => {
+  // The source made for a key, run as a module (a data: URL here; a blob: in the browser).
+  const shimBlob = URL.createObjectURL(new Blob([SHIM_SOURCE], { type: 'text/javascript' }));
+  const assets = workerAssets({ [HOST_SHIM_FILE]: shimBlob }, async () => new Response(SHIM_SOURCE));
+  const url = await assets.hostShimUrl('QmKey', () => fail());
+  const text = await resolveObjectURL(url).text();
+  const mod = await import(`data:text/javascript,${encodeURIComponent(text)}`);
+  assert.equal(mod.key(), 'QmKey');
+});
+
+test('without assets, the shim is the file beside the script, keyed by ?key=', async () => {
+  const assets = workerAssets(undefined);
+  const url = await assets.hostShimUrl('QmA', () => new URL('./ad4m-host-shim.mjs', 'https://app.example/adam/worker.js'));
+  assert.equal(url, 'https://app.example/adam/ad4m-host-shim.mjs?key=QmA');
 });
