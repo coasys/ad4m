@@ -316,8 +316,11 @@ mockito = "1"
 tokio-tungstenite = "0.29"
 
 # The web executor's tests run under Node with wasm-bindgen-test (src/web/AGENTS.md).
+# `tokio-test-util` is wasmtimer's paused clock. The tests in src/web/time.rs
+# advance it. Cargo turns the feature on for those tests only.
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"
+wasmtimer = { version = "0.4", features = ["tokio-test-util"] }
 
 [build-dependencies]
 fs_extra = "1.3.0"

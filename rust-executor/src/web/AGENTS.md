@@ -17,3 +17,4 @@ Invariants:
 
 Tests: `wasm-bindgen-test` under Node, as CI runs `ad4m-hash-chain` on wasm32:
 `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner cargo test -p ad4m-executor --lib --target wasm32-unknown-unknown`.
+The timer tests pause wasmtimer's clock (`tokio-test-util` on the wasm32 dev-dependency) and advance it.
