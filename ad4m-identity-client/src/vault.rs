@@ -68,6 +68,8 @@ pub enum VaultError {
     Expired,
     #[error("the vault's item was tampered with")]
     Tampered,
+    #[error("a key is already staged at master #{staged}, a later one")]
+    StagedNewer { staged: u32 },
 }
 
 /// What [`Vault::store_master`] and [`Vault::promote_master`] did with the kept key.
@@ -213,9 +215,11 @@ pub trait Vault: Send + Sync {
     fn master_index(&self, scid: &str) -> Result<Option<u32>, VaultError>;
     /// Stages master `index` of `scid` before the rotation that makes it current is published,
     /// with `owner`, the staging flow's token, kept beside it (not secret; authenticated like the
-    /// index). Replaces a staged key of `scid` (any index, any owner); leaves the kept key as it
-    /// is. A staged key signs nothing and is not what [`Vault::unlock`] gives. Must be durable
-    /// when it answers `Ok`: the rotation is published only after.
+    /// index). Replaces a staged key of `scid` at `index` or an earlier one (any owner); refused
+    /// ([`VaultError::StagedNewer`]) over a later one, which a rotation that landed may still
+    /// need: the stage is checked and written in one step. Leaves the kept key as it is. A staged
+    /// key signs nothing and is not what [`Vault::unlock`] gives. Must be durable when it
+    /// answers `Ok`: the rotation is published only after.
     fn stage_master(
         &self,
         scid: &str,
@@ -578,6 +582,9 @@ mod memory {
             owner: &StageToken,
         ) -> Result<(), VaultError> {
             let mut staged = self.staged.lock().map_err(poisoned)?;
+            if let Some(&(later, _, _)) = staged.get(scid).filter(|(held, _, _)| *held > index) {
+                return Err(VaultError::StagedNewer { staged: later });
+            }
             staged.insert(scid.to_string(), (index, secret, *owner));
             Ok(())
         }
@@ -764,6 +771,21 @@ mod memory {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_late_stage_does_not_replace_a_key_staged_at_a_later_master() {
+            let vault = MemoryVault::new();
+            let owner = StageToken([7; 16]);
+            vault
+                .stage_master("Qm", 2, Secret::new([2; 32]), &owner)
+                .unwrap();
+            let late = vault.stage_master("Qm", 1, Secret::new([1; 32]), &owner);
+            assert!(
+                matches!(late, Err(VaultError::StagedNewer { staged: 2 })),
+                "{late:?}"
+            );
+            assert_eq!(vault.staged_index("Qm").unwrap(), Some(2));
+        }
 
         #[test]
         fn an_unlock_serves_one_flow_until_it_expires() {

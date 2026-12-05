@@ -35,8 +35,9 @@
 //! names the device's record entry (`kind` defaults to `server` for an `open` offer and to
 //! `desktop-app` for a scan) and with `keepMaster` puts the master key into its inbox; its
 //! `master` answers that message's id, `{"error"}`, or null when no key was to be sent.
-//! `sendMaster` answers the secret too, from the words this holder made it with (null for an
-//! identity another holder made), so a test can compare what the device takes. Every `record`
+//! `sendMaster` answers the secret too: the master the vault keeps, derived from the words
+//! this holder made the identity with (null for an identity another holder made), so a test
+//! can compare what the device takes. Every `record`
 //! field answers a record write's version, or `{"error"}`; the `record` command's `record`
 //! is the opened record itself. `answer` of a `confirm-revoke` answers the `revoke`'s `seq`
 //! in place of `id`. `deleted` answers `true`, or `{"error"}` when the request is still in the box.
@@ -71,7 +72,7 @@ use ad4m_identity_client::flows::revoke::revoke;
 use ad4m_identity_client::flows::rotate::rotate;
 use ad4m_identity_client::record::{self, Change};
 use ad4m_identity_client::{
-    ClientError, MemoryVault, OsRandom, Random, Secret, SoftEncKey, SystemClock, ViaExecutor,
+    ClientError, MemoryVault, OsRandom, Random, SoftEncKey, SystemClock, Vault, ViaExecutor,
     WithEncKey,
 };
 use ad4m_identity_core::link::{DeviceString, OfferKind};
@@ -150,12 +151,7 @@ fn done(step: &Result<(), ClientError>) -> Value {
     }
 }
 
-/// The master #0 secret of each identity this holder made, from the words: what
-/// `sendMaster` answers, base58btc, so a test can compare what the device takes. The flows
-/// never see it.
-type Masters = HashMap<String, Secret<[u8; 32]>>;
-
-/// The words of each identity this holder made, for `rotate`.
+/// The words of each identity this holder made, for `rotate` and `sendMaster`.
 type Phrases = HashMap<String, String>;
 
 /// The words this holder made `did` with.
@@ -164,6 +160,37 @@ fn words_of(phrases: &Phrases, did: &str) -> Result<words::Words, String> {
         .get(did)
         .ok_or_else(|| format!("this holder did not make {did}"))?;
     words::parse(phrase).map_err(|e| e.to_string())
+}
+
+/// The secret of the master `vault` keeps for `did`, base58btc, derived from the words this
+/// holder made `did` with; `None` for an identity another holder made.
+fn kept_secret(
+    phrases: &Phrases,
+    vault: &MemoryVault,
+    did: &str,
+) -> Result<Option<String>, String> {
+    if !phrases.contains_key(did) {
+        return Ok(None);
+    }
+    let seed = words::seed(&words_of(phrases, did)?);
+    let scid = ad4m_identity_core::scid_of(did).ok_or_else(|| format!("{did} is no did:scid"))?;
+    let index = vault
+        .master_index(scid)
+        .map_err(|e| e.to_string())?
+        .ok_or("the vault keeps no master key")?;
+    let key = words::master_key(&seed, index).map_err(|e| e.to_string())?;
+    Ok(Some(bs58::encode(key.to_bytes()).into_string()))
+}
+
+/// The `since` (ms) of a command, `None` when it has none.
+fn since(command: &Value) -> Result<Option<u64>, String> {
+    match command.get("since") {
+        None => Ok(None),
+        Some(since) => since
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| "`since` is a number of milliseconds".into()),
+    }
 }
 
 /// The master-key pushes of a rotation as JSON: the message id, or `{"error"}`, by key id.
@@ -184,7 +211,6 @@ fn pushes(pushes: &[(String, Result<String, ClientError>)]) -> Value {
 async fn create(
     executor: &ViaExecutor<Rpc>,
     vault: &MemoryVault,
-    masters: &mut Masters,
     phrases: &mut Phrases,
     this: DeviceEntry,
 ) -> Result<Value, String> {
@@ -192,8 +218,6 @@ async fn create(
     let CreateScreen::ShowWords(words) = screen else {
         return Err("the flow did not show the words".into());
     };
-    let parsed = words::parse(&words.expose().join(" ")).map_err(|e| e.to_string())?;
-    let master = words::master_key(&words::seed(&parsed), 0).map_err(|e| e.to_string())?;
     let CreateScreen::ConfirmWords { positions } =
         flow.words_written(&RANDOM).map_err(|e| e.to_string())?
     else {
@@ -206,7 +230,6 @@ async fn create(
         .finish(executor, vault, this, &SystemClock, &OsRandom)
         .await
         .map_err(|e| e.to_string())?;
-    masters.insert(created.did.clone(), Secret::new(master.to_bytes()));
     let phrase = words.join(" ");
     phrases.insert(created.did.clone(), phrase.clone());
     Ok(json!({
@@ -268,7 +291,6 @@ async fn main() {
     let executor = executor.expect("connected above");
     let mut link: Option<(LinkFlow<'_, Rpc>, DeviceKind)> = None;
     let mut claimed: Option<Claimed> = None;
-    let mut masters = Masters::new();
     let mut phrases = Phrases::new();
 
     for line in lines {
@@ -283,7 +305,7 @@ async fn main() {
         let answer: Result<Value, String> = match command["cmd"].as_str() {
             Some("create") => {
                 match device_entry(&command, Some("This computer"), DeviceKind::DesktopApp) {
-                    Ok(this) => create(&executor, &vault, &mut masters, &mut phrases, this).await,
+                    Ok(this) => create(&executor, &vault, &mut phrases, this).await,
                     Err(e) => Err(e),
                 }
             }
@@ -376,7 +398,7 @@ async fn main() {
                             .collect(),
                     };
                     let restored = flow
-                        .finish(&lock_out, command["since"].as_u64(), this)
+                        .finish(&lock_out, since(&command)?, this)
                         .await
                         .map_err(|e| e.to_string())?;
                     let mut answer = json!({
@@ -497,7 +519,7 @@ async fn main() {
                     let did = field(&command, "did")?;
                     let ids: Vec<String> = serde_json::from_value(command["keyIds"].clone())
                         .map_err(|e| format!("keyIds: {e}"))?;
-                    let since = command["since"].as_u64();
+                    let since = since(&command)?;
                     let revoked = revoke(&executor, &vault, did, &ids, since, &CLOCK, &RANDOM)
                         .await
                         .map_err(|e| e.to_string())?;
@@ -514,9 +536,7 @@ async fn main() {
                         .map_err(|e| e.to_string())?;
                     Ok(json!({
                         "id": sent.message_id,
-                        "secret": masters
-                            .get(did)
-                            .map(|secret| bs58::encode(secret.expose()).into_string()),
+                        "secret": kept_secret(&phrases, &vault, did)?,
                         "record": written(&sent.record),
                     }))
                 }

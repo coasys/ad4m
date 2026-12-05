@@ -58,10 +58,10 @@
 //! attestation `n` ([`Seen::of`]) and holder facts ([`Seen::of_facts`]) when it opens, and to a
 //! write's once its answer proves it.
 //!
-//! A restore reads and writes the record before its device can: as [`Reader::Recovery`], the
-//! words' recovery key opens the record's `"recovery"` entry, and the current master key signs
-//! the envelope and the store requests (the store lets the current master key read and write
-//! the record). A master-signed write is also what a rotation's record rewrite is, since it
+//! A restore reads the record before its device is in the log, and writes it before the record
+//! has an entry for its device: as [`Reader::Recovery`], the words' recovery key opens the
+//! record's `"recovery"` entry, and the current master key signs the envelope and the store
+//! requests (the store lets the current master key read and write the record). A master-signed write is also what a rotation's record rewrite is, since it
 //! re-attests the recovery key with the new master.
 
 use ad4m_identity_core::record::{
@@ -74,11 +74,12 @@ use ad4m_identity_core::{KelChain, KeyId, Multikey, X25519Secret};
 use ad4m_ldk::identity::SignedRequest;
 
 use crate::executor::{ExecutorRpc, RecordStored, RpcError, ViaExecutor};
+use crate::flows::master::Sealer;
 use crate::request::{
     body_bytes, chain_of, check_used, check_used_for_seal, master_at_head, master_log_of,
     master_request, store_of, MasterPosition,
 };
-use crate::vault::{MasterSigner, Vault};
+use crate::vault::{MasterSigner, Unlocked, Vault};
 use crate::{ClientError, Clock, Random, RandomRng};
 
 /// Who opens and writes the record.
@@ -86,14 +87,14 @@ pub enum Reader<'a> {
     /// The executor's device: its own entry, unwrapped in its wallet; its device key signs the
     /// envelope and the store requests.
     Executor,
-    /// The device as the current master key's holder: opens the record through the executor's
-    /// own entry, as [`Reader::Executor`], but `master` signs the envelope and the store
-    /// requests. Only a master-signed write installs, replaces or drops the recovery key, so
-    /// this write re-attests the stored record's recovery key when its attestation is stale —
-    /// by a master a rotation replaced — which is what a device write is refused for
-    /// ([`ClientError::RecoveryNeedsReattest`]) until a holder signs again.
+    /// The device as the current master key's holder: reads as [`Reader::Executor`] (the device
+    /// key signs the read), but `master` signs the envelope and the write request, each only
+    /// while the unlock lasts. Only a master-signed write installs, replaces or drops the
+    /// recovery key, so this write re-attests the stored record's recovery key when its
+    /// attestation is stale — by a master a rotation replaced — which is what a device write is
+    /// refused for ([`ClientError::RecoveryNeedsReattest`]) until a holder signs again.
     Master {
-        master: &'a dyn MasterSigner,
+        master: &'a Unlocked,
         clock: &'a dyn Clock,
     },
     /// A restore or a rotation's re-attestation: the words' recovery key opens the `"recovery"`
@@ -105,6 +106,18 @@ pub enum Reader<'a> {
         master: &'a dyn MasterSigner,
         clock: &'a dyn Clock,
     },
+}
+
+impl<'a> Reader<'a> {
+    /// The master key a master-signed reader signs with, and the clock it signs by; `None`
+    /// for the executor's device.
+    fn sealer(&self) -> Option<(Sealer<'a>, &'a dyn Clock)> {
+        match *self {
+            Reader::Executor => None,
+            Reader::Master { master, clock } => Some((Sealer::Unlocked(master), clock)),
+            Reader::Recovery { master, clock, .. } => Some((Sealer::Words(master), clock)),
+        }
+    }
 }
 
 /// Writes tried before [`ClientError::RecordBusy`].
@@ -133,6 +146,10 @@ pub enum Change {
     /// by the device when it took it), which stands. So a hand-over's write, built on whatever
     /// version is newest, never puts `"offered"` over a take that landed first.
     Offered { key_id: KeyId, index: u32 },
+    /// Master `index` could not be put into a listed device's inbox: `holdsMaster: false`,
+    /// unless the entry says the device holds `index` or a later master (another holder's push
+    /// reached it), which stands.
+    NotSent { key_id: KeyId, index: u32 },
     /// The executor's device says, about its own listed entry, that its vault keeps master
     /// `kept` (`None`: none). Its device key signs the fact in the write, on the version the
     /// write builds on ([`crate::ViaExecutor::sign_holder_fact`]), with an `n` above the entry's
@@ -242,12 +259,15 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
                     }
                 }
             }
-            Change::Offered { key_id, index } => {
+            Change::Offered { key_id, index } | Change::NotSent { key_id, index } => {
                 if let Some(entry) = record.devices.get_mut(key_id) {
                     let took_it = entry.holds_master == HoldsMaster::Yes
                         && entry.master_index.is_some_and(|held| held >= *index);
                     if !took_it {
-                        entry.holds_master = HoldsMaster::Offered;
+                        entry.holds_master = match change {
+                            Change::Offered { .. } => HoldsMaster::Offered,
+                            _ => HoldsMaster::No,
+                        };
                         entry.master_index = None;
                     }
                 }
@@ -454,13 +474,15 @@ async fn master_record_request<R: ExecutorRpc>(
     vault: &dyn Vault,
     did: &str,
     chain: &KelChain,
-    master: &dyn MasterSigner,
+    sealer: Sealer<'_>,
     method: &str,
     body: &[u8],
     clock: &dyn Clock,
     random: &dyn Random,
 ) -> Result<SignedRequest, ClientError> {
     let store = store_of(executor, did).await?;
+    // After the last await: an unlock may have expired while the executor answered.
+    let master = sealer.signer(clock.now())?;
     let by = master_at_head(chain, master)?;
     let at = MasterPosition {
         did,
@@ -478,7 +500,8 @@ async fn master_record_request<R: ExecutorRpc>(
 /// As [`Reader::Recovery`] the read itself is a store request `master` signs
 /// (`identity.record` with `request`), and the `"recovery"` entry opens it — a device the log
 /// does not list yet reads the record all the same. A newest version of a distrusted writer is
-/// [`RecordError::Distrusted`].
+/// [`RecordError::Distrusted`]. A `chain` that is not `did`'s log is refused: the marks are
+/// kept by the log's identity.
 pub async fn read_as<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -487,6 +510,12 @@ pub async fn read_as<R: ExecutorRpc>(
     reader: &Reader<'_>,
     random: &dyn Random,
 ) -> Result<Option<Opened>, ClientError> {
+    if chain.state().did != did {
+        return Err(ClientError::Protocol(format!(
+            "the log passed is of {}, not {did}",
+            chain.state().did
+        )));
+    }
     newest(executor, vault, did, chain, reader, random)
         .await?
         .readable()
@@ -501,17 +530,12 @@ async fn newest<R: ExecutorRpc>(
     reader: &Reader<'_>,
     random: &dyn Random,
 ) -> Result<Newest, ClientError> {
-    let Reader::Recovery {
-        secret,
-        master,
-        clock,
-    } = reader
-    else {
+    let (Reader::Recovery { secret, .. }, Some((sealer, clock))) = (reader, reader.sealer()) else {
         return read_at(executor, vault, did, chain).await;
     };
     // The read is a store request the master key signs.
     let request = master_record_request(
-        executor, vault, did, chain, *master, "GET", b"", *clock, random,
+        executor, vault, did, chain, sealer, "GET", b"", clock, random,
     )
     .await?;
     // Read before the fetch, as in `read_at`.
@@ -633,8 +657,8 @@ pub async fn write<R: ExecutorRpc>(
 
 /// [`write`] as `reader`; with `recovery_key` (the words' recovery key, as
 /// `x25519_multikey_of`) a master-signed write ([`Reader::Recovery`], or [`Reader::Master`]
-/// with the key the stored record names) gives a record without
-/// one the key, attested by `reader`'s master ([`attest_recovery_key`]): only a master-signed
+/// with the key the stored record names) installs that key, attested by `reader`'s master
+/// ([`attest_recovery_key`]), in a record that has none or another one: only a master-signed
 /// write installs or replaces it, so a rotation's rewrite re-attests it with the new master.
 /// A device write copies the record's own recovery key and its attestation unchanged, or
 /// carries none when it has none — and is refused [`ClientError::RecoveryNeedsReattest`]
@@ -747,12 +771,19 @@ async fn write_checked<R: ExecutorRpc>(
         };
         merge(&mut record, &chain, changes);
         sign_facts(executor, vault, &chain, &mut record, changes).await?;
+        // The marks may have risen since the read (another flow on this vault): a write never
+        // puts back a holder fact older than one seen.
+        vault
+            .record_seen(chain.id())?
+            .check_facts(&record, &chain)
+            .map_err(ClientError::from)?;
         // A `holdsMaster` (or a master held or offered) for a device the record does not list
         // would be a silent no-op that its caller reports as done: refuse it instead.
         if let Some(missing) = changes.iter().find_map(|change| match change {
             Change::HoldsMaster { key_id, .. }
             | Change::Holds { key_id, .. }
             | Change::Offered { key_id, .. }
+            | Change::NotSent { key_id, .. }
                 if !record.devices.contains_key(key_id) =>
             {
                 Some(key_id.clone())
@@ -763,8 +794,8 @@ async fn write_checked<R: ExecutorRpc>(
         }
         // Read before the put: a failure here writes nothing.
         let stores = trusted_stores(store_of(executor, did).await?);
-        let put = match reader {
-            Reader::Executor => {
+        let put = match reader.sealer() {
+            None => {
                 // The stored record's recovery pair went stale with a rotation (its
                 // attestation is not the current master's, so `carried` is `None`): a device
                 // write would seal the record without the recovery key and the store would
@@ -796,7 +827,7 @@ async fn write_checked<R: ExecutorRpc>(
                     .await
                     .map(|stored| (stored, sealed))
             }
-            Reader::Master { master, clock } | Reader::Recovery { master, clock, .. } => {
+            Some((sealer, clock)) => {
                 // The master signs the envelope itself, so the write may install the
                 // recovery key: kept unchanged when it still counts, else `recovery_key` —
                 // or the stale key the stored record names — attested by `master` (a
@@ -804,14 +835,16 @@ async fn write_checked<R: ExecutorRpc>(
                 // Another flow may have used the master key at a later head while the record
                 // was read: checked before the master signs, and again right before the put.
                 check_used(vault, chain.id(), &chain, None)?;
+                // After the reads: an unlock that expired during them signs nothing.
+                let master = sealer.signer(clock.now())?;
                 let recovery = match carried {
-                    Some(kept) => Some(kept),
-                    None => recovery_key
+                    Some(kept) if recovery_key.is_none_or(|key| *key == kept.key) => Some(kept),
+                    _ => recovery_key
                         .or(stored_key.as_ref())
                         .map(|key| {
                             // One more than the highest counter this client has seen.
                             let seen = vault.record_seen(chain.id())?;
-                            attest_recovery_key(&chain, key.clone(), &seen, *master)
+                            attest_recovery_key(&chain, key.clone(), &seen, master)
                                 .map_err(ClientError::from)
                         })
                         .transpose()?,
@@ -821,7 +854,7 @@ async fn write_checked<R: ExecutorRpc>(
                     version,
                     &record,
                     recovery,
-                    *master,
+                    master,
                     &mut RandomRng(random),
                 )?;
                 let request = master_record_request(
@@ -829,10 +862,10 @@ async fn write_checked<R: ExecutorRpc>(
                     vault,
                     did,
                     &chain,
-                    *master,
+                    sealer,
                     "PUT",
                     &body_bytes(&sealed)?,
-                    *clock,
+                    clock,
                     random,
                 )
                 .await?;

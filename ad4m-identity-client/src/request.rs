@@ -83,10 +83,7 @@ fn holds_named_key(vault: &dyn Vault, kept: &Event, chain: &KelChain) -> Result<
         return Ok(true);
     }
     let named = u32::try_from(chain.state().masters.len()).ok();
-    let held = vault
-        .staged_index(chain.id())?
-        .max(vault.master_index(chain.id())?);
-    Ok(held >= named)
+    Ok(vault.staged_index(chain.id())? == named || vault.master_index(chain.id())? == named)
 }
 
 /// What a flow is about to publish, which decides the kept event it may replace.

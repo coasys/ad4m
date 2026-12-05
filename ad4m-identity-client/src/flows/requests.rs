@@ -32,6 +32,7 @@ use crate::executor::{ExecutorRpc, ViaExecutor};
 use crate::flows::master::{self, Sent};
 use crate::flows::revoke::{finish_revoke, revoke_and_rotate, revoke_with, PendingRevoke, Revoked};
 use crate::flows::rotate::{master_of, Rotated};
+use crate::record::device_key_id;
 use crate::request::{
     body_bytes, chain_of, check_used, master_at_head, master_log_ending, master_log_of,
     master_request, scid_of, store_of, Ending, MasterLog, MasterPosition,
@@ -233,9 +234,11 @@ pub async fn answer<R: ExecutorRpc>(
 /// log shows them ended there), then the listed keys are revoked with master
 /// *n*+1 ([`super::revoke::revoke_and_rotate`]; this device keeps *n*+1 and sends it to the apps
 /// that kept the master key, never to the keys being revoked), and the request is deleted with
-/// master *n*+1. A rotation that landed with a revoke that failed is `RotatedNotRevoked`, the
-/// request stays, and [`finish_answer`] publishes only the revoke (answering again would rotate
-/// again). A request of another kind is answered as [`answer`] does.
+/// master *n*+1. A rotation that landed with a revoke that failed is `RotatedNotRevoked`, and
+/// [`finish_answer`] publishes only the revoke (answering again would rotate again). The request
+/// stays until then, except when the rotation unlinked its poster: the store has then deleted
+/// it, and the delete's `404` counts as done. A request of another kind is answered as
+/// [`answer`] does.
 pub async fn answer_with_words<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -325,7 +328,8 @@ pub async fn ask_for_master<R: ExecutorRpc>(
 /// The device's side: asks a holder to revoke `key_ids` of `did`, its executor's identity,
 /// and with `rotate` to replace the master key too ("Also replace my master key": a
 /// `rotate` event, then the revoke; the holder needs the 12 words for it). Refused before the post when no key is named
-/// or a named key is not valid at the head. Answers the request's id.
+/// or a named key is not valid at the head, or the executor speaks for another identity. Answers
+/// the request's id.
 pub async fn ask_confirm_revoke<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     did: &str,
@@ -346,6 +350,8 @@ pub async fn ask_confirm_revoke<R: ExecutorRpc>(
             "{id} is no device key valid at the head"
         )));
     }
+    // The request goes into the inbox of the executor's identity: only one about its own keys.
+    device_key_id(executor, did).await?;
     let body = DeviceRequestBody::ConfirmRevoke {
         key_ids: key_ids.to_vec(),
         rotate,

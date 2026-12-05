@@ -153,18 +153,20 @@ pub(crate) fn unanswered(e: &ClientError) -> bool {
         )
 }
 
-/// Who seals a push.
+/// A master key that signs (a push's seal, a master-signed record write), asked for at each
+/// use.
 #[derive(Clone, Copy)]
 pub(crate) enum Sealer<'a> {
     /// The vault's master key, for as long as its unlock lasts.
     Unlocked(&'a Unlocked),
-    /// The master key the 12 words derive: a rotation's hand-over, which opens no unlock.
-    Words(&'a KeySigner),
+    /// A master key that needs no unlock: derived from the 12 words by a rotation, a create or
+    /// a restore.
+    Words(&'a dyn MasterSigner),
 }
 
 impl<'a> Sealer<'a> {
     /// The signer at `now`.
-    fn signer(self, now: u64) -> Result<&'a dyn MasterSigner, VaultError> {
+    pub(crate) fn signer(self, now: u64) -> Result<&'a dyn MasterSigner, VaultError> {
         match self {
             Sealer::Unlocked(unlocked) => unlocked.signer(now),
             Sealer::Words(signer) => Ok(signer),
@@ -348,7 +350,8 @@ pub(crate) async fn send_with<R: ExecutorRpc>(
         random,
     )
     .await?;
-    let record = mark_offered(executor, vault, did, vec![key_id.to_string()], random).await;
+    let offered = vec![key_id.to_string()];
+    let record = mark_offered(executor, vault, did, chain, offered, random).await;
     Ok(Sent { message_id, record })
 }
 
@@ -361,25 +364,21 @@ pub(crate) async fn send_with<R: ExecutorRpc>(
 /// record does not list is left out the same way ([`ClientError::NotListed`]), so one cannot
 /// block the rest.
 ///
-/// `true` counts only for the master pushed (the log's current one) or a later one: a device
+/// `true` counts only for the master pushed (the current one of `chain`, the log it was pushed
+/// on) or a later one: a device
 /// whose entry says `true` with the index of a replaced master holds a stale key and is
 /// offered the current one like any other ([`Change::Offered`]).
 pub(crate) async fn mark_offered<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
     did: &str,
+    chain: &KelChain,
     mut key_ids: Vec<KeyId>,
     random: &dyn Random,
 ) -> Result<u64, ClientError> {
-    // The master pushed is the log's current one; a rotation landing between this read and the
-    // write leaves a take of the newer master standing all the same (`Change::Offered`).
-    let current = chain_of(executor, did)
-        .await?
-        .state()
-        .masters
-        .len()
-        .saturating_sub(1);
-    let current = u32::try_from(current)
+    // The master pushed is the current one of the log [`push`] sealed it on, not of a log
+    // read now: a rotation since then was not sent.
+    let current = u32::try_from(chain.state().masters.len().saturating_sub(1))
         .map_err(|_| ClientError::Protocol("the log lists too many masters".into()))?;
     loop {
         let changes: Vec<Change> = key_ids
@@ -487,7 +486,7 @@ pub async fn retry_pushes<R: ExecutorRpc>(
         retried.pushes.push((key_id, sent));
     }
     if !offered.is_empty() {
-        retried.record = Some(mark_offered(executor, vault, did, offered, random).await);
+        retried.record = Some(mark_offered(executor, vault, did, &chain, offered, random).await);
     }
     Ok(retried)
 }
@@ -655,13 +654,12 @@ pub async fn reattest_recovery<R: ExecutorRpc>(
     let scid = scid_of(did)?;
     master_log_of(executor, vault, did).await?;
     let unlocked = vault.unlock(&scid, MasterUse::Record, clock.now())?;
-    let signer = unlocked.signer(clock.now())?;
     record::write_as(
         executor,
         vault,
         did,
         &Reader::Master {
-            master: signer,
+            master: &unlocked,
             clock,
         },
         &[],
@@ -694,7 +692,6 @@ pub async fn complete_pending_mark<R: ExecutorRpc>(
         })?;
     master_log_of(executor, vault, did).await?;
     let unlocked = vault.unlock(&scid, MasterUse::Record, clock.now())?;
-    let signer = unlocked.signer(clock.now())?;
     hold_mark_as(
         executor,
         vault,
@@ -702,7 +699,7 @@ pub async fn complete_pending_mark<R: ExecutorRpc>(
         &scid,
         &key_id,
         &Reader::Master {
-            master: signer,
+            master: &unlocked,
             clock,
         },
         random,
@@ -760,12 +757,12 @@ pub enum Refreshed {
 ///    a take whose record write was refused [`ClientError::RecoveryNeedsReattest`] is
 ///    completed by [`complete_pending_mark`] with the master just taken.
 /// 4. The vault's key is **known** to be replaced ([`Vault::master_index`], authenticated,
-///    names an index behind the log's current master, or the identity has ended): the vault
-///    forgets it — [`Vault::forget_master_at`] the custody epoch read with `kept`, so a key
-///    another app sharing the vault installed since, the same one included, is never removed
-///    — and a `send-master` request asks a holder for
-///    the current one ([`Refreshed::Asked`]). An unknown index (`None`) never forgets a key:
-///    [`Refreshed::Unknown`].
+///    names an index behind the log's current master, or the identity has ended): a
+///    `send-master` request asks a holder for the current one, and then the vault forgets
+///    the old key ([`Refreshed::Asked`]), so a post that fails leaves it for the next
+///    refresh. The forget is [`Vault::forget_master_at`] the custody epoch read with `kept`,
+///    so a key another app sharing the vault installed since, the same one included, is
+///    never removed. An unknown index (`None`) never forgets a key: [`Refreshed::Unknown`].
 pub async fn refresh_master<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -845,13 +842,13 @@ pub async fn refresh_master<R: ExecutorRpc>(
             // installed a key since (its take, or its promote), the same index included: the
             // forget holds only while the custody epoch read with `kept` is unchanged, so it
             // never takes a key installed after the check.
+            // Asked before the forget: a post that fails leaves the stale key, so the next
+            // refresh asks again.
+            let id = executor
+                .post_request(&ad4m_ldk::identity::DeviceRequestBody::SendMaster {}, None)
+                .await?;
             match vault.forget_master_at(&scid, epoch)? {
-                Forgot::Forgot => {
-                    let id = executor
-                        .post_request(&ad4m_ldk::identity::DeviceRequestBody::SendMaster {}, None)
-                        .await?;
-                    Ok(Refreshed::Asked(id))
-                }
+                Forgot::Forgot => Ok(Refreshed::Asked(id)),
                 Forgot::Kept(kept) => Ok(if live && kept == current {
                     Refreshed::Current
                 } else {

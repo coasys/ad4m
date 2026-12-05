@@ -12,7 +12,9 @@
 //!    itself a server. Beside the record's name and kind, each device is shown with what the
 //!    log says of it: its key id, the seq that added it, and whether it may keep the master
 //!    key.
-//! 3. [`RestoreFlow::finish`]: one `rotate` to a fresh master *n*+1 that unlinks the ticked
+//! 3. [`RestoreFlow::finish`]: an executor that speaks for another identity is refused
+//!    ([`ClientError::HasIdentity`]) before anything is published. Then one `rotate` to a
+//!    fresh master *n*+1 that unlinks the ticked
 //!    devices still valid at the head (a device already unlinked ended earlier), so the log
 //!    itself shows them ended at the rotation and never sent *n*+1
 //!    ([`super::rotate`], with its rebuild after a `409`); the vault stages *n*+1 before the
@@ -26,7 +28,8 @@
 //!    with an old anchor, which only a revoke flags. The devices are reported locked out
 //!    ([`Restored::revoked`]) only once the revoke is published. Then this
 //!    device is enrolled ([`RestoreFlow::enrol`]): linked as a device: an offer bound to this executor's device key,
-//!    claimed by this executor and spent by an `add` signed by master *n*+1. A device whose key
+//!    claimed by this executor and spent by an `add` signed by master *n*+1 from the words (the
+//!    vault is not unlocked). A device whose key
 //!    the log already lists is not linked again.
 //! 4. Master *n*+1 goes to every app that kept the master key and was not locked out (the
 //!    revoked devices are no devices of the log then), and the record is written with the
@@ -53,12 +56,11 @@ use crate::executor::{ExecutorRpc, ViaExecutor};
 use crate::flows::link::LinkFlow;
 use crate::flows::revoke::{chain_head, check_since, publish_pending, PendingRevoke};
 use crate::flows::rotate::{
-    current_index, hand_over, master_of, promote, publish_rotation, recovery_key_of, ThisDevice,
+    current_index, hand_over, keep, master_of, publish_rotation, recovery_key_of, ThisDevice,
 };
 use crate::record::{self, Reader};
-use crate::request::{chain_of, log_of, scid_of, Ending};
-use crate::secret::Secret;
-use crate::vault::{MasterSigner, Stored, Vault, VaultError};
+use crate::request::{chain_of, master_log_of, scid_of, Ending};
+use crate::vault::{KeySigner, MasterSigner, Vault};
 use crate::{ClientError, Clock, Random};
 
 /// A device key of the log, as the lock-out screen shows it.
@@ -190,7 +192,9 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
                     "no identity has the master key they derive; check each word".into(),
                 )
             })?;
-        let (events, mut chain) = log_of(executor, &owner.did).await?;
+        // The recovery read below signs with the master key: the log is checked against the
+        // vault's mark and noted there first.
+        let (events, mut chain) = master_log_of(executor, vault, &owner.did).await?;
         if chain.state().masters.first().map(|m| &m.sign) != Some(&m0) {
             return Err(ClientError::NotTheseWords(
                 "the log does not list their master key as master #0".into(),
@@ -249,7 +253,8 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
     /// vault keeps the staged key for `refresh_master`), except
     /// [`ClientError::RotatedNotRevoked`]: the rotation is published and the revoke is not
     /// ([`RestoreFlow::revoke_locked_out`] retries it). `since` later than now is refused
-    /// before the rotation. Once the rotation and the revoke are published it answers
+    /// before the rotation, and so is an executor of another identity
+    /// ([`ClientError::HasIdentity`]). Once the rotation and the revoke are published it answers
     /// [`Restored`], whose `enrolled` says whether the enrolment worked. Refused after a
     /// rotation of this flow was published: retry the enrolment with [`RestoreFlow::enrol`],
     /// or, while its revoke is pending, with [`RestoreFlow::revoke_locked_out`].
@@ -276,6 +281,12 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             )));
         }
         check_since(since, self.clock)?;
+        // The store takes this identity's rotation from any executor: one that speaks for
+        // another identity could not enrol afterwards, so nothing is published through it.
+        let bound = self.executor.status().await?.did;
+        if let Some(other) = bound.filter(|did| *did != self.did) {
+            return Err(ClientError::HasIdentity(other));
+        }
         let scid = scid_of(&self.did)?;
         // The rotation unlinks the lock-out (those still valid at the head), so the log shows
         // them ended at the rotation and never sent the new master; the revoke follows.
@@ -399,28 +410,15 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
                 "master #{index} of this restore was replaced; restore again with the words"
             )));
         }
-        // Promoted here or by another app's refresh first ([`promote`]); nothing staged at
-        // `index` and the vault keeping no master at or past it: current in the log, stored
-        // under the vault's never-go-back rule as a key taken from the inbox would be. `kept`
-        // names the index the vault keeps.
-        let kept = match promote(self.vault, &scid, index) {
-            Ok(kept) => kept,
-            Err(VaultError::NotFound) => {
-                let key = words::master_key(&self.seed, index)?;
-                match self
-                    .vault
-                    .store_master(&scid, index, Secret::new(key.to_bytes()))?
-                {
-                    Stored::Stored => index,
-                    Stored::AlreadyNewer { kept } => kept,
-                }
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let key_id = self.link_this(&this_device).await?;
-        // The mark the hand-over makes is fenced by the custody epoch the promote or store
-        // just produced.
+        // The new master is current in the log: the vault keeps it, or a later one ([`keep`]).
+        keep(self.vault, &scid, &self.seed, index)?;
+        let key_id = self
+            .link_this(&this_device, master_of(&self.seed, index)?)
+            .await?;
+        // What the hand-over records is read after the link, the custody epoch that fences it
+        // first, so a change to the kept key after either read is seen.
         let fence_epoch = self.vault.custody_epoch(&scid)?;
+        let kept = self.vault.master_index(&scid)?;
         let signer = master_of(&self.seed, index)?;
         let secret = words::recovery_secret(&self.seed);
         let reader = Reader::Recovery {
@@ -437,7 +435,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             Some(ThisDevice {
                 key_id: key_id.clone(),
                 entry: Some(this_device),
-                kept: Some(kept),
+                kept,
             }),
             Some(fence_epoch),
             &recovery_key_of(&self.seed),
@@ -454,9 +452,13 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
     }
 
     /// This executor's device key in the log: its id when the log lists it, else a link of
-    /// it, with an offer bound to it that this executor claims and the vault's new master
-    /// spends.
-    async fn link_this(&self, this_device: &DeviceEntry) -> Result<KeyId, ClientError> {
+    /// it, with an offer bound to it that this executor claims and `master` (the new master,
+    /// from the words: the vault is not unlocked) signs.
+    async fn link_this(
+        &self,
+        this_device: &DeviceEntry,
+        master: KeySigner,
+    ) -> Result<KeyId, ClientError> {
         let status = self.executor.status().await?;
         let chain = chain_of(self.executor, &self.did).await?;
         let state = chain.state();
@@ -484,6 +486,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             Some(&status.device_key),
             None,
             None,
+            Some(master),
             &store_url,
             self.clock,
             self.random,

@@ -40,7 +40,7 @@ use crate::request::{
     master_request, publish_by_master, scid_of, store_of, Ending, MasterLog, MasterPosition,
 };
 use crate::secret::Secret;
-use crate::vault::{MasterUse, Unlocked, Vault};
+use crate::vault::{KeySigner, MasterUse, Unlocked, Vault};
 use crate::{ClientError, Clock, Random, RandomRng};
 
 /// Why a confirm pushed no master key: the device's record entry was not written.
@@ -126,6 +126,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
             device.map(|device| device.sign.as_str()),
             device.map(|device| device.r.as_str()),
             device.map(|device| device.exp),
+            None,
             store_url,
             clock,
             random,
@@ -136,7 +137,8 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
     /// [`LinkFlow::open`] with the bound signing key, the match code's `r` and the `exp` of the
     /// device string apart: a flow that knows the device's key without a scanned string (a
     /// restore links the executor it runs against) binds the offer to `device_key` and has no
-    /// `r` and no `expires`.
+    /// `r` and no `expires`. With `words` (the current master key, derived from the 12 words)
+    /// the flow signs with it and the vault is not unlocked.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn open_bound(
         executor: &'a ViaExecutor<R>,
@@ -146,6 +148,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
         device_key: Option<&str>,
         r: Option<&str>,
         expires: Option<u64>,
+        words: Option<KeySigner>,
         store_url: &str,
         clock: &'a dyn Clock,
         random: &'a dyn Random,
@@ -156,7 +159,10 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
         // The unlock and the offer start at the same time, so the unlock lasts exactly to the
         // end of the store's confirm grace ([`MasterUse::ttl_s`]).
         let now = clock.now();
-        let unlocked = vault.unlock(&scid, MasterUse::Link, now)?;
+        let unlocked = match words {
+            Some(signer) => Unlocked::new(Box::new(signer), MasterUse::Link, now),
+            None => vault.unlock(&scid, MasterUse::Link, now)?,
+        };
         let mut s = zeroize::Zeroizing::new([0u8; link::SECRET_LEN]);
         random.fill(&mut s[..]);
         let secret = Secret::new(*s);
@@ -566,6 +572,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
                     self.executor,
                     self.vault,
                     &self.did,
+                    &chain,
                     vec![key_id.clone()],
                     self.random,
                 )
