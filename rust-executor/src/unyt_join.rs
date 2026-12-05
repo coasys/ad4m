@@ -35,22 +35,42 @@ pub const TEST_BOOTSTRAP_URL_ENV: &str = "AD4M_UNYT_BOOTSTRAP_URL";
 pub const TEST_RELAY_URL_ENV: &str = "AD4M_UNYT_RELAY_URL";
 pub const TEST_AUTH_URL_ENV: &str = "AD4M_UNYT_AUTH_URL";
 
+/// Operator override for one pinned MainNet URL. Unset, or blank, keeps the pinned value.
+/// `GET /v1/info` publishes the seed and the keys, not `network_config`. The provision
+/// route that does publish the URLs requires the partner key.
+pub const MAINNET_BOOTSTRAP_URL_ENV: &str = "AD4M_UNYT_MAINNET_BOOTSTRAP_URL";
+pub const MAINNET_RELAY_URL_ENV: &str = "AD4M_UNYT_MAINNET_RELAY_URL";
+pub const MAINNET_AUTH_URL_ENV: &str = "AD4M_UNYT_MAINNET_AUTH_URL";
+
+fn nonempty_env(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// MainNet bootstrap, relay and auth URLs: an operator override, or the pinned fallback.
+pub fn mainnet_network_urls() -> (String, String, String) {
+    let pinned = JoiningConfig::mainnet();
+    (
+        nonempty_env(MAINNET_BOOTSTRAP_URL_ENV).unwrap_or(pinned.bootstrap_url),
+        nonempty_env(MAINNET_RELAY_URL_ENV).unwrap_or(pinned.relay_url),
+        nonempty_env(MAINNET_AUTH_URL_ENV).unwrap_or(pinned.auth_server_url),
+    )
+}
+
 /// The network URLs this executor uses with proofs of `signer`: MainNet's pinned URLs for the
-/// MainNet signer, the operator's for a test signer. `None` when a test signer has no URLs set.
+/// MainNet signer (each one replaced when the matching `AD4M_UNYT_MAINNET_*` variable is set),
+/// the operator's for a test signer. `None` when a test signer has no URLs set.
 pub fn network_urls_for_signer(signer: &str) -> Option<(String, String, String)> {
     let mainnet = JoiningConfig::mainnet();
     if signer == mainnet.joining_server_signer {
-        return Some((
-            mainnet.bootstrap_url,
-            mainnet.relay_url,
-            mainnet.auth_server_url,
-        ));
+        return Some(mainnet_network_urls());
     }
-    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
     Some((
-        var(TEST_BOOTSTRAP_URL_ENV)?,
-        var(TEST_RELAY_URL_ENV)?,
-        var(TEST_AUTH_URL_ENV)?,
+        nonempty_env(TEST_BOOTSTRAP_URL_ENV)?,
+        nonempty_env(TEST_RELAY_URL_ENV)?,
+        nonempty_env(TEST_AUTH_URL_ENV)?,
     ))
 }
 
@@ -570,13 +590,50 @@ mod tests {
     /// MainNet's signer gets MainNet's pinned URLs; a test signer only the operator's.
     #[test]
     fn mainnet_urls_are_pinned_and_a_test_signer_needs_operator_urls() {
+        for key in [
+            MAINNET_BOOTSTRAP_URL_ENV,
+            MAINNET_RELAY_URL_ENV,
+            MAINNET_AUTH_URL_ENV,
+        ] {
+            std::env::remove_var(key);
+        }
         let m = JoiningConfig::mainnet();
         assert_eq!(
             network_urls_for_signer(&m.joining_server_signer),
-            Some((m.bootstrap_url, m.relay_url, m.auth_server_url))
+            Some((m.bootstrap_url.clone(), m.relay_url, m.auth_server_url))
         );
         std::env::remove_var(TEST_BOOTSTRAP_URL_ENV);
         assert_eq!(network_urls_for_signer("uhCAkSomeTestSigner"), None);
+    }
+
+    /// Each MainNet URL can be replaced. A blank value keeps the pinned one.
+    #[test]
+    fn mainnet_urls_follow_operator_overrides_and_fall_back_when_unset() {
+        for key in [
+            MAINNET_BOOTSTRAP_URL_ENV,
+            MAINNET_RELAY_URL_ENV,
+            MAINNET_AUTH_URL_ENV,
+        ] {
+            std::env::remove_var(key);
+        }
+        let pinned = JoiningConfig::mainnet();
+        std::env::set_var(MAINNET_RELAY_URL_ENV, "  https://relay.override  ");
+        std::env::set_var(MAINNET_AUTH_URL_ENV, "   ");
+        let urls = mainnet_network_urls();
+        assert_eq!(urls.0, pinned.bootstrap_url);
+        assert_eq!(urls.1, "https://relay.override");
+        assert_eq!(urls.2, pinned.auth_server_url);
+        assert_eq!(
+            network_urls_for_signer(&pinned.joining_server_signer),
+            Some(urls)
+        );
+        for key in [
+            MAINNET_BOOTSTRAP_URL_ENV,
+            MAINNET_RELAY_URL_ENV,
+            MAINNET_AUTH_URL_ENV,
+        ] {
+            std::env::remove_var(key);
+        }
     }
 
     #[tokio::test]
