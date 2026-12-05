@@ -49,6 +49,14 @@ export type WebExecutorOptions = {
   logLevel?: string;
   /** Executor config passed to the core at boot. */
   config?: object;
+  /**
+   * URL of the mainnet bootstrap seed JSON to fetch and merge into `config.seed` at boot.
+   * Relative URLs resolve against `assetBaseUrl`. Default: `mainnet_seed.json` next to
+   * `worker.js` (served by the same build step). Pass `null` to boot without a seed
+   * (no language-language, no system languages — `neighbourhood.joinFromUrl` will fail).
+   * If the URL is cross-origin the server must send `Access-Control-Allow-Origin: *`.
+   */
+  seedUrl?: string | URL | null;
   /** Override the module load (tests, or an app that bundles the executor itself). */
   load?: () => Promise<import('./browserExecutor').WebExecutorModule>;
 };

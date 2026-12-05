@@ -126,17 +126,41 @@ export function assetBase(options: WebExecutorOptions = {}): URL {
   return url;
 }
 
+/**
+ * The seed URL to fetch: `options.seedUrl` when set (a string/URL), the default
+ * `mainnet_seed.json` next to `worker.js` when omitted, or `null` to skip the fetch.
+ */
+export function resolveSeedUrl(options: WebExecutorOptions = {}): URL | null {
+  if (options.seedUrl === null) return null;
+  const base = assetBase(options);
+  if (options.seedUrl != null) return new URL(String(options.seedUrl), document.baseURI);
+  return new URL('mainnet_seed.json', base);
+}
+
 /** Loads the web executor's page side and starts (or joins) this origin's executor. */
 export async function startBrowserTab(options: WebExecutorOptions = {}): Promise<BrowserTab> {
   const workerUrl = new URL('worker.js', assetBase(options));
   const mod: WebExecutorModule = options.load
     ? await options.load()
     : await import('@coasys/ad4m-executor/browser');
+
+  // Fetch the bootstrap seed and pass it to the core unless the caller opts out.
+  let config: object = options.config ?? {};
+  const seedUrl = resolveSeedUrl(options);
+  if (seedUrl !== null) {
+    const response = await fetch(seedUrl);
+    if (!response.ok) {
+      throw new Error(`web executor seed fetch failed: ${response.status} ${response.statusText} (${seedUrl})`);
+    }
+    const seed = await response.json() as object;
+    config = { ...config, seed };
+  }
+
   return mod.startTabExecutor({
     name: options.name,
     files: options.files,
     logLevel: options.logLevel,
-    config: options.config,
+    config,
     workerUrl,
   });
 }

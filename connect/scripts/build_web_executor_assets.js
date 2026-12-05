@@ -1,5 +1,6 @@
 // The files "Run ADAM in this browser" fetches at runtime, into dist/ad4m-web-executor/:
-//   worker.js, web_executor_bg.wasm, brotli_wasm_bg.wasm, ad4m-host-shim.mjs
+//   worker.js, web_executor_bg.wasm, brotli_wasm_bg.wasm, ad4m-host-shim.mjs,
+//   mainnet_seed.json
 // The app serves that directory (copy it into its public dir) at `webExecutor.assetBaseUrl`
 // (default `ad4m-web-executor/` relative to the page). Needs, from the repo root:
 //   bash scripts/web-executor/build.sh web        (web-executor/pkg/web)
@@ -13,6 +14,7 @@ const root = path.resolve(__dirname, "../..");
 const out = path.resolve(process.argv[2] || path.join(__dirname, "../dist/ad4m-web-executor"));
 const glue = path.join(root, "web-executor/pkg/web");
 const brotli = path.join(root, "web-executor/js/node_modules/brotli-wasm/pkg.web/brotli_wasm_bg.wasm");
+const mainnetSeed = path.join(root, "rust-executor/src/mainnet_seed.json");
 
 for (const [file, hint] of [
   [path.join(glue, "web_executor_bg.wasm"), "bash scripts/web-executor/build.sh web"],
@@ -41,6 +43,9 @@ esbuild
     fs.copyFileSync(path.join(glue, "web_executor_bg.wasm"), path.join(out, "web_executor_bg.wasm"));
     fs.copyFileSync(brotli, path.join(out, "brotli_wasm_bg.wasm"));
     fs.copyFileSync(path.join(root, "web-executor/js/ad4m-host-shim.mjs"), path.join(out, "ad4m-host-shim.mjs"));
+    // The mainnet bootstrap seed: Connect fetches it at boot from mainnet_seed.json
+    // next to worker.js and passes it to the core as `config.seed`.
+    fs.copyFileSync(mainnetSeed, path.join(out, "mainnet_seed.json"));
     console.log(`web executor assets in ${path.relative(process.cwd(), out)}`);
   })
   .catch((e) => { console.error(e); process.exit(1); });

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { AgentStatus } from '@coasys/ad4m';
 
 vi.mock('../../package.json', () => ({ version: '0.10.2-staging.3' }));
@@ -36,7 +36,7 @@ vi.mock('./utils', async (importOriginal) => ({
 
 import Ad4mConnect from './core';
 import { Ad4mClient } from '@coasys/ad4m';
-import { assetBase } from './browserExecutor';
+import { assetBase, resolveSeedUrl, startBrowserTab } from './browserExecutor';
 import { getLocal } from './utils';
 
 const options = (webExecutor: object = {}) => ({
@@ -80,7 +80,14 @@ describe('Run ADAM in this browser', () => {
     tab.onRoleChange = null;
     tab.call.mockImplementation(async (name: string) =>
       name === 'storage.status' ? { backend: 'opfs', persistent: false, skipped: [] } : undefined);
+    // Default seed fetch: return a minimal OK seed so startBrowserTab succeeds.
+    // Individual tests that check fetch behaviour override this in their own beforeEach.
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve({
+      ok: true,
+      json: () => Promise.resolve({ languageLanguageBundle: 'test-bundle' }),
+    })));
   });
+  afterEach(() => vi.unstubAllGlobals());
 
   it('starts the tab executor with the worker under the asset base and hands its socket to Ad4mClient', async () => {
     agent.status.mockResolvedValue(status({ isInitialized: false, isUnlocked: false }));
@@ -252,5 +259,82 @@ describe('Run ADAM in this browser', () => {
     await core.connectInBrowser();
     core.leaveBrowser();
     expect(new Ad4mConnect(options()).mode).toBe('node');
+  });
+
+  // ── Mainnet seed (W0) ──────────────────────────────────────────────────────────
+  //
+  // `startBrowserTab` fetches the bootstrap seed before calling `startTabExecutor`
+  // so the core boots with the language-language, neighbourhood language and agent
+  // language from the mainnet network. Without a seed the tab has no system
+  // languages and `neighbourhood.joinFromUrl` fails.
+
+  describe('mainnet seed', () => {
+    const SEED = { languageLanguageBundle: 'fake-bundle', neighbourhoodLanguage: 'Qm123' };
+    let fetchMock: ReturnType<typeof vi.fn>;
+
+    beforeEach(() => {
+      fetchMock = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => SEED,
+      } as Response);
+      vi.stubGlobal('fetch', fetchMock);
+    });
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it('resolveSeedUrl defaults to mainnet_seed.json beside worker.js', () => {
+      const url = resolveSeedUrl();
+      expect(url?.href).toBe(new URL('ad4m-web-executor/mainnet_seed.json', document.baseURI).href);
+    });
+
+    it('resolveSeedUrl uses a custom seedUrl resolved against the page base', () => {
+      const url = resolveSeedUrl({ seedUrl: '/static/my-seed.json' });
+      expect(url?.href).toBe(new URL('/static/my-seed.json', document.baseURI).href);
+    });
+
+    it('resolveSeedUrl returns null when seedUrl is null (opt-out)', () => {
+      expect(resolveSeedUrl({ seedUrl: null })).toBeNull();
+    });
+
+    it('connectInBrowser fetches the seed and passes it as config.seed to startTabExecutor', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: false, isUnlocked: false }));
+      const core = new Ad4mConnect(options());
+      await core.connectInBrowser();
+      // The seed was fetched from the default URL
+      expect(fetchMock).toHaveBeenCalledOnce();
+      const fetchedUrl = String(fetchMock.mock.calls[0][0]);
+      expect(fetchedUrl).toContain('mainnet_seed.json');
+      // startTabExecutor received config.seed
+      const [opts] = startTabExecutor.mock.calls[0] as any[];
+      expect(opts.config).toMatchObject({ seed: SEED });
+    });
+
+    it('connectInBrowser uses the custom seedUrl when provided', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: false, isUnlocked: false }));
+      const core = new Ad4mConnect(options({ seedUrl: '/custom/seed.json' }));
+      await core.connectInBrowser();
+      const fetchedUrl = String(fetchMock.mock.calls[0][0]);
+      expect(fetchedUrl).toContain('/custom/seed.json');
+      const [opts] = startTabExecutor.mock.calls[0] as any[];
+      expect(opts.config).toMatchObject({ seed: SEED });
+    });
+
+    it('connectInBrowser skips the seed fetch when seedUrl is null', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: false, isUnlocked: false }));
+      const core = new Ad4mConnect(options({ seedUrl: null }));
+      await core.connectInBrowser();
+      expect(fetchMock).not.toHaveBeenCalled();
+      const [opts] = startTabExecutor.mock.calls[0] as any[];
+      expect(opts.config).not.toHaveProperty('seed');
+    });
+
+    it('a failed seed fetch rejects connectInBrowser with a clear error', async () => {
+      fetchMock.mockResolvedValue({ ok: false, status: 404, statusText: 'Not Found' } as Response);
+      const core = new Ad4mConnect(options());
+      await expect(core.connectInBrowser()).rejects.toThrow(/seed fetch failed.*404/);
+      expect(startTabExecutor).not.toHaveBeenCalled();
+    });
   });
 });
