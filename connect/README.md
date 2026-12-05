@@ -123,7 +123,9 @@ The executor's page-side code is bundled into Connect's build (no code splitting
 lazy is starting the Worker and fetching the ~15 MB Wasm, not the JS. `@coasys/ad4m-executor/browser`
 is a build alias inside this repo, not a published package export.
 
-The Worker fetches its files at runtime. Serve these four files in one directory of the app:
+Connect fetches the files the Worker needs itself, from the `@coasys/ad4m-executor` package
+matching its build — the pkg.pr.new snapshot a snapshot build was made of, else the npm
+tarball of its version:
 
 | File | What |
 |---|---|
@@ -131,8 +133,17 @@ The Worker fetches its files at runtime. Serve these four files in one directory
 | `web_executor_bg.wasm` | the executor (~15 MB raw) |
 | `brotli_wasm_bg.wasm` | brotli for link-language commits (Chromium has no brotli stream) |
 | `ad4m-host-shim.mjs` | what local language bundles import as `ad4m:host` |
+| `mainnet_seed.json` | the bootstrap seed Connect reads into `config.seed` |
 
-Build them from the ad4m repo, then copy the directory into the app's public dir:
+A Worker script cannot come from another origin, so the fetched files run from `blob:` URLs;
+nothing is served from the app's origin. Content-Security-Policy: the page needs
+`script-src 'self' blob: 'wasm-unsafe-eval'` and `worker-src 'self' blob:`, and `connect-src`
+reaching the package host (pkg.pr.new or registry.npmjs.org).
+
+`webExecutor.assetBaseUrl` overrides the source with a directory of the same files, for an app
+that serves them itself or wants a CDN. On the page's origin the files are served straight;
+cross-origin works the same blob way, and the Wasm is fetched from that origin, which must
+then send `Access-Control-Allow-Origin` for the page. The files come from the ad4m repo:
 
 ```bash
 bash scripts/web-executor/build.sh web     # web-executor/pkg/web
@@ -141,25 +152,18 @@ cd connect && pnpm run build:web-executor  # -> dist/ad4m-web-executor/
 cp -r dist/ad4m-web-executor <app>/public/
 ```
 
-By default Connect loads them from `ad4m-web-executor/` relative to the page. Another path works,
-but it must be on the page's **same origin**: `worker.js` becomes a module Worker, and the browser
-only runs a Worker script from the page's own origin (CORS headers and `worker-src` do not change
-that). A CDN URL is refused with an error at start. To serve the large Wasm from a CDN, put a
-same-origin reverse proxy (or rewrite) in front of it.
-
 ```js
 getAd4mConnect({
   ...,
   webExecutor: {
-    assetBaseUrl: "/static/adam/", // where the four files are; same origin as the page
+    assetBaseUrl: "/static/adam/", // optional; where the four files are
     name: "my-app",   // Web Lock + BroadcastChannel name (default ad4m-web-executor)
     files: "ad4m-web", // IndexedDB name of the agent's files
   },
 });
 ```
 
-`webExecutor: false` hides the option. Content-Security-Policy: the page needs `worker-src 'self'`
-and `script-src 'wasm-unsafe-eval'`. The executor's database (settings, API
+`webExecutor: false` hides the option. The executor's database (settings, API
 keys, perspectives) is not encrypted at rest; see `web-executor/js/browser.ts` (`StorageStatus`).
 
 #### Security model / limits (pending a decision)
@@ -167,7 +171,8 @@ keys, perspectives) is not encrypted at rest; see `web-executor/js/browser.ts` (
 - The executor runs on the **app's origin**. Every Worker socket is an operator session without a
   token, so the app and **every script on its page** have full operator rights: all perspectives,
   and the agent's signing once it is unlocked.
-- There is no capability request or grant step, unlike a native node; `capabilities` are ignored.
+- There is no capability request or grant step, unlike a native node; `core.capabilities`
+  answers the operator's grant (all capabilities) and `core.operator` is true.
 - The passphrase form's event is `composed`, so the page can read the passphrase.
 
 This fits an app that *is* the agent's home (a trusted operator app). It does not fit a

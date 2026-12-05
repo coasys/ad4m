@@ -1,8 +1,9 @@
 // The files "Run ADAM in this browser" fetches at runtime, into dist/ad4m-web-executor/:
 //   worker.js, web_executor_bg.wasm, brotli_wasm_bg.wasm, ad4m-host-shim.mjs,
 //   mainnet_seed.json
-// The app serves that directory (copy it into its public dir) at `webExecutor.assetBaseUrl`
-// (default `ad4m-web-executor/` relative to the page). Needs, from the repo root:
+// By default Connect resolves them itself from the @coasys/ad4m-executor package of its own
+// commit or version (web-executor/npm's build runs this script); an app that serves a copy of
+// the directory itself points `webExecutor.assetBaseUrl` at it. Needs, from the repo root:
 //   bash scripts/web-executor/build.sh web        (web-executor/pkg/web)
 //   (cd web-executor/js && npm ci)                (brotli-wasm)
 // Usage: node scripts/build_web_executor_assets.js [outDir]
