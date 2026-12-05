@@ -400,10 +400,22 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   signed is judged as a peer's is — `addLinkExpression`, `import_perspective`, the
   rusqlite migration and the boot rebuild, a link language's diff, a re-check — whichever
   key signed it: the same key, copied and revoked, may have signed it elsewhere. The bulk
-  import (`runtime.importData`) is offline and prepares no signers, so it judges with
-  `check_signed_import`: an unanchored link from a signer the key map has not been asked
-  about is `cantCheck`, not `valid`, and the 60 s re-check (`Recheck::CantCheck`) fetches
-  the log and judges it. A restart confirms nothing until each log is read again. `ADMIT_FRESHNESS` is
+  import (`runtime.importData`) reads its file's signers before the load, under no lock
+  (`import_file_signers`: each `(did:key, anchor)` whose signature holds;
+  `Resolver::read_import_signers`: `prepare` in batches of `DISCOVERY_PER_BATCH`, so every
+  signer is asked about — one key index call per unknown signer, not per link), and judges
+  with `check_signed_import` by those answers (`ImportSigners`). A load outlasts
+  `ADMIT_FRESHNESS`, so a head confirmed since the reading began admits a key until the last
+  link, and a "no log" answer holds as long: the exposure after a revocation is the length
+  of that import, unless the revocation reaches the key map meanwhile, and a link counted
+  in that window stays counted as below (`flagged` by the re-check only if the `revoke`
+  names a `since` at or before its receipt, or its bot scope expired). `ImportSigners`
+  holds the file's signing keys (`KeyMap::hold`) for the load, so a file with more signers
+  than `KEY_MAP_BOUND` keeps every log and "no log" answer it read: until the import ends
+  the map takes up to `KEY_MAP_BOUND` of each plus one per signer of the file. An unanchored link
+  from a signer with no answer (key index down) is `cantCheck`, not `valid`, and the 60 s
+  re-check (`Recheck::CantCheck`) reads the log and judges it. A restart confirms nothing
+  until each log is read again. `ADMIT_FRESHNESS` is
   the exposure after a revocation: for up to 60 s after the store holds a `revoke`, this
   executor may still count new links by the revoked key. A link admitted in that window
   stays counted (stored `valid`, so the re-check keeps it): without the store's append
@@ -422,7 +434,8 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   refcounted, outside the bound) naming every signer it prepared, and each caller keeps it
   until the batch's links are judged. A held key with no answer at judgment is pending
   whatever the marks did meanwhile (a prune past `PENDING_TTL`, a lapsed full window), since
-  nothing bounds how long a prepare's serial refreshes take.
+  nothing bounds how long a prepare's serial refreshes take. A log that lists a held key
+  also stays in the map past `KEY_MAP_BOUND`.
 - **The person** is derived, never on the wire: the `did:scid` of the signer's log (a bot
   key: its owner), only for a `valid` link. The link store keeps it beside the verdict
   (`ad4m://ontology/person`, `ad4m://ontology/linkVerdict`) for SPARQL; `proofValid` is `true`
@@ -438,7 +451,10 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   (`verdict::replaces`): the stored `valid` is the order the executor knows, and a log that
   is out of the key map for a while (before `load_held`, an eviction, `identity.resetLog`)
   must not cost it. `invalid` and `flagged` need no such guard: they are judged again from
-  the log alone once it is back. Before judging, a re-check reads back from the cache the
+  the log alone once it is back. A re-check of a key's or a log's links first waits for
+  `persist_lock` once: a write that judged by the map as it was before the change (a long
+  bulk import) commits under that lock, and a page read before the commit would miss its
+  links for good. Before judging, a re-check reads back from the cache the
   log each stored person names when the map does not hold it (`identity::read_logs_of`, no
   store or index call). A log the cache cannot read then leaves the re-check incomplete:
   its links keep their stored verdict for now, and the scope answers failure, so
