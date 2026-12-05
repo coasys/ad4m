@@ -110,9 +110,12 @@ There is no `executor/` package any more: ignore references to it in older docs.
 - **Commit only the change.** No review-reply notes, scratch files, logs or
   local planning files. Design docs go to `planning/` (rule above).
 - `connect/` tests (vitest + happy-dom) fail under Node 26; use Node 24.
-- Run `cargo fmt --all` (and push) from the worktree's own top level. In the
-  main checkout it exits 0 and changes nothing in a linked worktree, so CI
-  fails `fmt --check`.
+- Run `scripts/fmt.sh` (and push) from the worktree's own top level, and
+  `scripts/fmt.sh --check` before a push. Not `cargo fmt --all` alone:
+  `rust-executor/src/lib.rs` pulls its crate roots in with `include!`, which
+  rustfmt does not follow, so `cargo fmt` skips every executor module and
+  still exits 0. In the main checkout the script changes nothing in a linked
+  worktree, so CI fails `fmt --check`.
 
 ## PR rules
 
