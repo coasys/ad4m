@@ -152,8 +152,7 @@ getAd4mConnect({
   ...,
   webExecutor: {
     assetBaseUrl: "/static/adam/", // where the four files are; same origin as the page
-    name: "my-app",   // Web Lock + BroadcastChannel name (default ad4m-web-executor)
-    files: "ad4m-web", // IndexedDB name of the agent's files
+    name: "my-app",   // one name for all resources: lock, channel, IndexedDB, OPFS (default ad4m-web)
   },
 });
 ```
