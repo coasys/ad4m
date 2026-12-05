@@ -402,12 +402,16 @@ describe("SFU Monitor replacement and recovery boundaries", () => {
 });
 
 describe("SFU probe telemetry", () => {
-  it("judges physical mesh replacement without a recovery event and permits new peers", () => {
+  for (const reported of [false, true]) it(`scopes mesh rebuild permission to both endpoints (${reported ? "SDK event and physical" : "physical only"})`, () => {
     const clock = sinon.useFakeTimers();
     try {
       const { monitor, feed, violations, truth } = setup();
       const telemetry = createTelemetry({});
-      const session = { participants: [] as any[], on() {} };
+      const listeners = new Map<string, Function[]>();
+      const session = { participants: [] as any[], on(event: string, fn: Function) {
+        listeners.set(event, [...(listeners.get(event) ?? []), fn]);
+      } };
+      const emit = (event: string, ...args: any[]) => listeners.get(event)?.forEach((fn) => fn(...args));
       telemetry.beginJoin("a-1", true, true); telemetry.attach(session);
       const connect = (peer: string, observer = telemetry) => {
         const track = { id: `${peer}-${Date.now()}` };
@@ -417,7 +421,9 @@ describe("SFU probe telemetry", () => {
         } as unknown as RTCPeerConnection;
         session.participants = session.participants.filter((p) => p.participantId !== peer);
         session.participants.push({ participantId: peer, stream: { getTracks: () => [track] } });
-        observer.connection(pc); return pc;
+        observer.connection(pc);
+        emit("participant-updated", session.participants.find((p) => p.participantId === peer));
+        return pc;
       };
       const sample = (observer = telemetry) => feed(Date.now(), (t) => Object.assign(t[0], observer.read()));
       const first = connect("b-1"); sample();
@@ -428,22 +434,33 @@ describe("SFU probe telemetry", () => {
       expect(violations("rebuild")).to.have.length(1);
       clock.tick(10);
       monitor.addFault({ id: "f", kind: "peer-loss", users: ["b"], start: 30, end: 40 });
-      connect("b-1"); sample();
+      connect("b-1");
+      if (reported) emit("peer-recovery", "b-1", { rung: "rebuild" });
+      sample();
       expect(violations("rebuild")).to.have.length(1);
+      if (reported) expect(telemetry.read().rebuildEvents[0]).to.include({ peer: "b-1" });
+      // A fault of b permits a->b, never the unrelated a->c replacement.
+      clock.tick(1); connect("c-1");
+      if (reported) emit("peer-recovery", "c-1", { rung: "rebuild" });
+      sample();
+      expect(violations("rebuild")).to.have.length(2);
+      expect(violations("rebuild")[1].detail).to.contain("c-1");
+      sample(); // Cumulative SDK/physical evidence must not be counted again.
+      expect(violations("rebuild")).to.have.length(2);
       clock.tick(250); truth.delete("b"); monitor.truthChanged();
       clock.tick(1); truth.add("b"); monitor.truthChanged(); connect("b-1"); sample();
-      expect(violations("rebuild")).to.have.length(1);
+      expect(violations("rebuild")).to.have.length(2);
       clock.tick(1); truth.delete("a"); monitor.truthChanged();
       clock.tick(1); truth.add("a"); monitor.truthChanged();
       telemetry.beginJoin("a-2", true, true); connect("b-1"); sample();
-      expect(violations("rebuild")).to.have.length(1);
+      expect(violations("rebuild")).to.have.length(2);
       clock.tick(1); truth.delete("a"); monitor.truthChanged();
       clock.tick(1); truth.add("a"); monitor.truthChanged();
       const restarted = createTelemetry({}); restarted.beginJoin("a-2", true, true); restarted.attach(session);
       const afterRestart = connect("b-1", restarted); sample(restarted);
-      expect(violations("rebuild")).to.have.length(1);
-      clock.tick(1); afterRestart.close(); connect("b-1", restarted); sample(restarted);
       expect(violations("rebuild")).to.have.length(2);
+      clock.tick(1); afterRestart.close(); connect("b-1", restarted); sample(restarted);
+      expect(violations("rebuild")).to.have.length(3);
     } finally { clock.restore(); }
   });
   it("keeps pending RPCs visible and records their eventual duration without changing results", async () => {
