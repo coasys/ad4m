@@ -743,7 +743,7 @@ pub fn joining_config() -> JoiningConfig {
         .and_then(|json| serde_json::from_str::<JoiningConfig>(&json).ok())
         .unwrap_or_else(|| {
             let (bootstrap_url, relay_url, auth_server_url) =
-                crate::unyt_join::mainnet_network_urls();
+                crate::unyt_join::mainnet_network_urls(|k| std::env::var(k).ok());
             let mut config = JoiningConfig::mainnet();
             config.bootstrap_url = bootstrap_url;
             config.relay_url = relay_url;
