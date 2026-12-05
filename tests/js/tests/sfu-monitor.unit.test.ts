@@ -6,6 +6,10 @@ import sinon from "sinon";
 import { Monitor, type Tick, type Rules } from "../helpers/sfu/invariants.js";
 import { createTelemetry } from "../helpers/sfu/telemetry.js";
 import { injectFault } from "../helpers/sfu/faults/inject.js";
+import { Call, all } from "../helpers/sfu/e2e/call.js";
+import { toneFor } from "../helpers/sfu/e2e/media.js";
+import type { Snapshot } from "../helpers/sfu/e2e/protocol.js";
+import type { World } from "../helpers/sfu/e2e/world.js";
 
 const rules: Rules = { recoverMs: 200, deadPairMs: 100, rosterConvergeMs: 100, rpcP95Ms: 50, rpcMaxMs: 100 };
 const names = ["a", "b", "c"];
@@ -227,6 +231,29 @@ describe("SFU Monitor", () => {
 });
 
 describe("SFU Monitor sampling and fault continuity", () => {
+  it("checks tone and video throughout a socket recovery even when timed holds are skipped", async () => {
+    const clock = sinon.useFakeTimers();
+    try {
+      for (const bad of ["tone", "video"]) {
+        const call = new Call({ users: { a: { did: "a" }, b: { did: "b" } } } as unknown as World, "space", "unit", undefined, undefined, [], () => false);
+        call.present.add("a"); call.present.add("b");
+        let corrupted = false;
+        call.snapshots = async () => new Map(["a", "b"].map((user) => {
+          const other = user === "a" ? "b" : "a";
+          const media = { agentDid: other, audioRecent: 100, videoRecent: corrupted && bad === "video" ? 0 : 100,
+            audioFrames: Date.now() + 1, videoFrames: Date.now() + 1,
+            tone: corrupted && bad === "tone" ? null : toneFor(other === "a" ? 0 : 1) };
+          return [user, { sessions: [media], remotes: { [other]: media } } as unknown as Snapshot];
+        }));
+        let reconnected!: () => void;
+        const recovery = new Promise<void>((resolve) => { reconnected = resolve; });
+        const result = call.holds(all(call.hearsEveryone(), call.seesEveryone()), recovery, "inside socket fault").then(() => "passed", (e: Error) => e.message);
+        await clock.tickAsync(0); corrupted = true;
+        await clock.tickAsync(100); reconnected();
+        expect(await result).to.contain(bad === "tone" ? "silence" : "sees nothing");
+      }
+    } finally { clock.restore(); }
+  });
   it("keeps independent pairs accountable during another user's fault", () => {
     const { feed, monitor, violations } = setup(); feed(0); feed(50);
     monitor.addFault({ id: "f", kind: "cut", users: ["a"], start: 60, end: null });

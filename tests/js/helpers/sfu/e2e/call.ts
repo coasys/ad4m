@@ -221,22 +221,28 @@ export class Call {
   }
 
   /**
-   * `check` stays true for all of `durationMs`: the first problem fails it.
-   * Where holds do not run (the PR set), `check` must hold once, now.
+   * `check` stays true for a duration or until an operation settles.
+   * The PR set skips timed holds, but checks throughout an active operation.
    */
-  async holds(check: Check, durationMs: number, label: string): Promise<void> {
-    if (!this.runsHolds()) {
+  async holds(check: Check, durationMs: number | Promise<unknown>, label: string): Promise<void> {
+    if (typeof durationMs === "number" && !this.runsHolds()) {
       const problems = check(await this.snapshots(), true);
       if (problems.length) throw new Error(`${label}: broke — ${problems.slice(0, 12).join("; ")}`);
       console.log(`[${this.room}] hold of ${durationMs} ms skipped (${label}): checked once; the timing set runs it`);
       return;
     }
-    const until = Date.now() + durationMs;
-    while (Date.now() < until) {
+    let done = false;
+    let failure: { error: unknown } | undefined;
+    const operation = typeof durationMs === "number" ? undefined : durationMs.then(
+      () => { done = true; }, (error) => { done = true; failure = { error }; },
+    );
+    const until = typeof durationMs === "number" ? Date.now() + durationMs : Infinity;
+    while (!done && Date.now() < until) {
       const problems = check(await this.snapshots(), true);
       if (problems.length) throw new Error(`${label}: broke — ${problems.slice(0, 12).join("; ")}`);
-      await new Promise((r) => setTimeout(r, POLL_MS));
+      await Promise.race([sleep(POLL_MS), ...(operation ? [operation] : [])]);
     }
+    if (failure) throw failure.error;
   }
 
   private did(name: string): string {
