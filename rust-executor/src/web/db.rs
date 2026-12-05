@@ -79,7 +79,9 @@ impl Backend {
 /// two databases. Before [`open_storage`]; afterwards it would name a pool nobody opens.
 pub fn set_directory(directory: String) -> Result<(), String> {
     if directory.is_empty() || directory.contains(['/', '\\']) {
-        return Err(format!("database directory {directory:?}: empty or has a path separator"));
+        return Err(format!(
+            "database directory {directory:?}: empty or has a path separator"
+        ));
     }
     if opened().is_some() {
         return Err("database directory: storage is already open".to_string());
@@ -90,7 +92,9 @@ pub fn set_directory(directory: String) -> Result<(), String> {
 
 /// The OPFS directory [`install_opfs`] opens.
 pub fn directory() -> String {
-    DIRECTORY.with(|slot| slot.borrow().clone()).unwrap_or_else(|| DEFAULT_DIRECTORY.to_string())
+    DIRECTORY
+        .with(|slot| slot.borrow().clone())
+        .unwrap_or_else(|| DEFAULT_DIRECTORY.to_string())
 }
 
 /// What [`open_storage`] chose, and why it passed over each backend before it.
