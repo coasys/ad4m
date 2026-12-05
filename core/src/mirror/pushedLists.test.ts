@@ -125,6 +125,25 @@ describe('perspective.all, a pushed entry', () => {
         expect(asks('perspective.all')).toBe(1)
     })
 
+    it('the reply of a join does not overwrite a newer perspective-updated event that arrived before it', async () => {
+        await names(ad4m)
+        const joined = (state: string) => ({ ...handle('n'), sharedUrl: 'neighbourhood://n', state })
+        const before = Sock.handle
+        let release!: () => void
+        Sock.handle = (msg, sock) => msg.type === 'neighbourhood.join'
+            ? new Promise((resolve) => { release = () => resolve(joined('NEIGHBOURHOOD_CREATION_INITIATED')) })
+            : before(msg, sock)
+        const join = ad4m.neighbourhood.joinFromUrl('neighbourhood://n')
+        await settle()
+        emit({ type: 'perspective-added', perspectiveUuid: 'n', perspective: joined('NEIGHBOURHOOD_CREATION_INITIATED') })
+        emit({ type: 'perspective-updated', perspectiveUuid: 'n', perspective: joined('LINK_LANGUAGE_INSTALLED_BUT_NOT_SYNCED') })
+        release()
+        await join
+        const state = (await ad4m.perspective.all()).find((p) => p.uuid === 'n')?.state
+        expect(state).toBe('LINK_LANGUAGE_INSTALLED_BUT_NOT_SYNCED')
+        expect(asks('perspective.all')).toBe(1)
+    })
+
     it('the reply of an own update, sent while the list was not fresh, does not bring back a perspective removed meanwhile', async () => {
         const before = Sock.handle
         let release!: () => void
