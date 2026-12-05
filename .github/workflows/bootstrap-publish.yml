@@ -8,26 +8,16 @@
 # release merge; their release workflows refuse a seed whose languages are not
 # in the store (.github/actions/check-seed-published).
 #
-#   languages ───────────────┐               (no secrets)
-#   prebuilt ─┬──────────────┼─▶ publish ─▶ commit
-#             └─▶ executor ──┘   (environment: bootstrap-publish)
+#   languages ─┐                       (no secrets, Actions cache)
+#   executor ──┴─▶ publish ─▶ commit    (environment: bootstrap-publish)
 #
 # - languages, executor: build with no secrets, so nothing `pnpm install` or a
-#   build script runs can read the key. languages takes hc,
-#   kitsune2-bootstrap-srv and wasm-bindgen from the Actions cache when the
-#   versions they are built from did not change.
-# - prebuilt: takes the executor of the newest staging release (drafts too)
-#   when its tag is on staging and no path in GUARD_PATHS differs between
-#   that tag and this commit (version bumps and Markdown aside). GUARD_PATHS
-#   holds the code that `dev generate-bootstrap` runs to compute the
-#   addresses, sign the metas and write the seed. publish_staging.yml builds
-#   that binary from staging in the same image; the job takes it only when
-#   that workflow's run for the tag uploaded it, and checks the digest GitHub
-#   recorded at upload. Draft releases are listed only with push access, so
-#   this job has `contents: write`; it runs only git, gh and sha256sum,
-#   nothing from the repo or the release. Otherwise, or with the
-#   `build_executor` input, executor builds the binary.
-# - publish: the key, the built bundles and the executor, nothing else.
+#   build script runs can read the key. They take what earlier runs built from
+#   the Actions cache: languages the hc toolchain and wasm-bindgen, executor
+#   the compiled dependency crates. Every key holds the CI image, so a new
+#   image builds them again. A run on dev reads only entries that runs on dev
+#   wrote; entries from PR runs stay in the PR's scope.
+# - publish: the key, the built bundles and the built executor, nothing else.
 #   Publishing a language that is already in the store is a no-op, so a run
 #   whose bundles did not move writes the same seed and commits nothing.
 # - commit: pushes the new seed straight to dev with the GitHub App token, or,
@@ -63,14 +53,12 @@ on:
       - .github/workflows/bootstrap-publish.yml
       - .github/actions/check-seed-published/**
   workflow_dispatch:
-    inputs:
-      build_executor:
-        description: Build the executor even when a staging release's executor would do
-        type: boolean
-        default: false
 
 permissions:
   contents: read
+
+env:
+  CI_IMAGE: &ci-image coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
 
 # One run at a time, and a started run always finishes: cancelling would not
 # undo a publish.
@@ -89,7 +77,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     container:
-      image: coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
+      image: *ci-image
     env:
       WASM_BINDGEN_VERSION: 0.2.118
     steps:
@@ -118,18 +106,9 @@ jobs:
         with:
           deno-version: v2.x
 
-      - name: The Cargo.lock entries the hc toolchain is built from
-        id: hc-pins
-        # install-hc-toolchain.sh builds hc at the git rev of
-        # holochain_cli_bundle and installs kitsune2_bootstrap_srv at its
-        # crates.io version.
-        run: |
-          pins=$(awk -v RS= '/(^|\n)name = "(holochain_cli_bundle|kitsune2_bootstrap_srv)"(\n|$)/' Cargo.lock)
-          [ -n "$pins" ] || { echo "::error::Cargo.lock has no holochain_cli_bundle or kitsune2_bootstrap_srv"; exit 1; }
-          echo "hash=$(sha256sum <<< "$pins" | cut -c1-64)" >> "$GITHUB_OUTPUT"
-
-      # The binaries and the script's stamps: on a hit the script finds both
-      # stamps equal to Cargo.lock and builds nothing. Cargo.toml: the script
+      # The binaries and the script's stamps. The script compares the stamps
+      # with Cargo.lock and builds only a tool whose pin changed, so the entry
+      # of an older Cargo.lock is a correct start. Cargo.toml: the script
       # builds hc with the workspace's [patch.crates-io].
       - uses: actions/cache@v4
         with:
@@ -137,7 +116,8 @@ jobs:
             .hc-toolchain/bin
             .hc-toolchain/.installed_rev
             .hc-toolchain/.installed_kitsune_version
-          key: hc-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ steps.hc-pins.outputs.hash }}-${{ hashFiles('scripts/install-hc-toolchain.sh', 'Cargo.toml') }}
+          key: hc-toolchain-${{ env.CI_IMAGE }}-${{ runner.arch }}-${{ hashFiles('scripts/install-hc-toolchain.sh', 'Cargo.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: hc-toolchain-${{ env.CI_IMAGE }}-${{ runner.arch }}-${{ hashFiles('scripts/install-hc-toolchain.sh', 'Cargo.toml') }}-
 
       - name: Install the pinned hc (DNAs must be packed with the Cargo.lock version)
         run: |
@@ -148,7 +128,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: .wasm-bindgen
-          key: wasm-bindgen-cli-${{ env.WASM_BINDGEN_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+          key: wasm-bindgen-cli-${{ env.WASM_BINDGEN_VERSION }}-${{ env.CI_IMAGE }}-${{ runner.arch }}
 
       - name: wasm-bindgen for the agent-language build
         # The image has another version on PATH; this one goes in front of it.
@@ -178,153 +158,12 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  prebuilt:
-    if: ${{ github.ref == 'refs/heads/dev' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      # Draft releases and their assets are listed only with push access.
-      contents: write
-      # The publish_staging.yml runs that uploaded the executor.
-      actions: read
-    outputs:
-      found: ${{ steps.select.outputs.found }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          # The tags and origin/staging.
-          fetch-depth: 0
-
-      - name: The executor of the newest staging release, if this commit would build the same
-        id: select
-        env:
-          GH_TOKEN: ${{ github.token }}
-          FORCE_BUILD: ${{ inputs.build_executor }}
-          # What `ad4m-executor dev generate-bootstrap` runs to compute the
-          # language addresses, sign the metas it publishes and write the seed.
-          # A change in any of them between the release and this commit means
-          # a build. Startup code outside this list can only make the old
-          # binary fail, never write another seed; then run the workflow with
-          # `build_executor`. The seed holds the proto's trusted agents and
-          # identity store, the language-language bundle and the addresses,
-          # nothing of the executor's version or compiled-in seed: the publish
-          # starts from an empty data folder and a seed file of its own.
-          GUARD_PATHS: |
-            cli/src/ad4m_executor.rs               # the binary's entry and arguments
-            cli/src/dev.rs                         # generate-bootstrap: data folder, temporary seed, executor start
-            cli/src/bootstrap_publish.rs           # proto parsing, the publish calls, the seed text
-            cli/Cargo.toml                         # the CLI crate's dependencies and features
-            rust-client                            # agent.unlock and language.publish over the WS RPC
-            rust-executor/Cargo.toml               # the executor crate's dependencies and features
-            rust-executor/src/api/languages_ws.rs  # language.publish: address, meta, language-language call
-            rust-executor/src/api/agent_ws.rs      # agent.unlock: the publishing agent
-            rust-executor/src/api/types.rs         # the publish and unlock request types
-            rust-executor/src/languages            # address hash, bundle store, the runtime that runs the language-language
-            rust-executor/src/js_core              # host functions (hash, agentCreateSignedExpression, fetch) and the snapshot
-            rust-executor/src/runtime_service      # BootstrapSeed: the seed's fields and serialisation
-            rust-executor/src/types                # LanguageMeta, Expression, proof: what is signed and stored
-            rust-executor/src/agent                # unlock, DID, signing
-            rust-executor/src/wallet.rs            # the agent's keys
-            rust-executor/src/identity             # key map and anchored signatures next to the signing
-            rust-executor/src/init.rs              # writes the temporary seed the executor starts with
-            rust-executor/src/utils.rs             # the languages directory the published bundles go to
-            ad4m-ldk/rust                          # language interface types compiled into the executor
-            ad4m-hash-chain                        # hashing and key encoding for the identity code
-            ad4m-identity-core                     # identity and signing primitives
-            Cargo.toml                             # workspace patches
-            Cargo.lock                             # cid, multihash, serde_json, deno, did-key and every other crate version
-            .cargo/config.toml                     # build environment
-            rust-toolchain.toml                    # the compiler
-          # Each release bumps the workspace crates' versions, and the version
-          # reaches only the data folder, so a hunk of these lines alone is no
-          # change. A third-party crate's new version also changes its
-          # checksum line, which stays a change.
-          VERSION_LINES: '^(version = "[^"]*"|ad4m-[a-z-]+ = \{ path = "[^"]*", version ?= ?"[^"]*" \})$'
-        run: |
-          set -euo pipefail
-          build() {
-            echo "found=false" >> "$GITHUB_OUTPUT"
-            printf '### Executor: built from source\n\n%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
-            echo "The executor job builds the executor: $1"
-            exit 0
-          }
-
-          [ "$FORCE_BUILD" != true ] || build "The run asked for a build (input build_executor)."
-
-          paths=()
-          while read -r path _; do
-            [ -n "$path" ] || continue
-            # A path that moved would drop out of the guard unseen.
-            git cat-file -e "HEAD:$path" 2>/dev/null || build "GUARD_PATHS names $path, which this commit does not have."
-            paths+=("$path")
-          done <<< "$GUARD_PATHS"
-
-          # "<tag> <asset id> <sha256> <upload time>" for every staging release
-          # with a linux executor that a workflow uploaded.
-          # shellcheck disable=SC2016 # jq's own $tag
-          releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[]
-            | .tag_name as $tag
-            | select($tag | test("^v[0-9]+\\.[0-9]+\\.[0-9]+-staging\\.[0-9]+$"))
-            | .assets[]
-            | select(.name == "ad4m-cli-executor-linux-\($tag | ltrimstr("v"))-x64"
-                and .state == "uploaded"
-                and .uploader.login == "github-actions[bot]"
-                and ((.digest // "") | startswith("sha256:")))
-            | "\($tag) \(.id) \(.digest | ltrimstr("sha256:")) \(.created_at)"') \
-            || build "Could not list the releases."
-
-          # The newest one whose tag is on staging, and whose executor
-          # publish_staging.yml uploaded while it ran for that tag's commit:
-          # an asset replaced later is not taken.
-          tag=""
-          while read -r t id sha uploaded; do
-            commit=$(git rev-parse -q --verify "refs/tags/$t^{commit}") || continue
-            git merge-base --is-ancestor "$commit" origin/staging || continue
-            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/publish_staging.yml/runs?head_sha=$commit&event=push" \
-              --jq "[.workflow_runs[] | select(.head_branch == \"staging\"
-                and .created_at <= \"$uploaded\" and \"$uploaded\" <= .updated_at)] | length") || continue
-            [ "$runs" -gt 0 ] || continue
-            tag=$t asset_id=$id asset_sha=$sha
-            break
-          done < <(sort -k1,1rV <<< "$releases")
-          [ -n "$tag" ] || build "No staging release on origin/staging has a linux executor that its publish_staging.yml run uploaded."
-
-          changed=$(git diff --no-renames --name-only -I "$VERSION_LINES" "$commit" HEAD -- \
-            "${paths[@]}" ':(exclude,glob)**/*.md') \
-            || build "git diff $tag HEAD failed."
-          if [ -n "$changed" ]; then
-            # shellcheck disable=SC2016 # a Markdown code fence
-            build "$(printf 'GUARD_PATHS changed between %s and %s:\n\n```\n%s\n```' \
-              "$tag" "${GITHUB_SHA::9}" "$(head -n 40 <<< "$changed")")"
-          fi
-
-          mkdir -p target/release
-          gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" \
-            > target/release/ad4m-executor || build "Could not download the executor of $tag."
-          sha256sum -c --quiet <<< "$asset_sha  target/release/ad4m-executor" \
-            || build "The executor of $tag does not match the digest GitHub recorded."
-
-          echo "found=true" >> "$GITHUB_OUTPUT"
-          printf '### Executor: from %s\n\nNo path in GUARD_PATHS changed between %s (%s) and %s.\n' \
-            "$tag" "$tag" "${commit::9}" "${GITHUB_SHA::9}" >> "$GITHUB_STEP_SUMMARY"
-
-      - uses: actions/upload-artifact@v4
-        if: ${{ steps.select.outputs.found == 'true' }}
-        with:
-          name: executor
-          path: target/release/ad4m-executor
-          if-no-files-found: error
-          retention-days: 3
-
   executor:
-    needs: prebuilt
-    # Also when prebuilt failed before it took a release's executor.
-    if: ${{ !cancelled() && github.ref == 'refs/heads/dev' && needs.prebuilt.outputs.found != 'true' }}
+    if: ${{ github.ref == 'refs/heads/dev' }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
     container:
-      image: coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
+      image: *ci-image
     steps:
       - uses: actions/checkout@v4
         with:
@@ -333,6 +172,14 @@ jobs:
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
+
+      # target/ without the workspace crates, and ~/.cargo. The key also holds
+      # the rustc version, Cargo.lock and the manifests; after a lock change
+      # the entry of the previous lock comes back and cargo rebuilds only
+      # what changed.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ env.CI_IMAGE }}
 
       - run: pnpm install --no-frozen-lockfile
 
@@ -350,16 +197,11 @@ jobs:
           retention-days: 3
 
   publish:
-    needs: [languages, prebuilt, executor]
-    # The executor comes from prebuilt or from executor; the other is skipped.
-    if: >-
-      ${{ !cancelled() && needs.languages.result == 'success'
-      && ((needs.prebuilt.result == 'success' && needs.prebuilt.outputs.found == 'true')
-      || needs.executor.result == 'success') }}
+    needs: [languages, executor]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     container:
-      image: coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
+      image: *ci-image
     # Holds AD4M_BOOTSTRAP_AGENT_JSON and AD4M_BOOTSTRAP_PASSPHRASE. Its
     # deployment branches are dev, staging and main.
     environment: bootstrap-publish
@@ -437,8 +279,7 @@ jobs:
 
   commit:
     needs: publish
-    # No implicit success(): a skipped executor job upstream could skip this one.
-    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.publish.outputs.changed == 'true' }}
+    if: ${{ needs.publish.outputs.changed == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # Holds AD4M_SEED_APP_ID and AD4M_SEED_APP_PRIVATE_KEY: the GitHub App on
