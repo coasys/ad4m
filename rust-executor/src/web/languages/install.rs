@@ -57,7 +57,7 @@ struct InstallRecord {
 }
 
 /// Which of native's two install paths an attempt runs.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Pipeline {
     /// `fetch_language` + load: the source's hash must be the requested
     /// address. Nothing else is checked — a join asks for a language its
@@ -67,6 +67,10 @@ enum Pipeline {
     /// source) first; the fetched source checked against the meta's own
     /// address; then the load.
     Trusted,
+    /// `language.applyTemplate`: a bundle this executor templated and
+    /// published itself. Its source is already here and hashes to the
+    /// address by construction; it only goes to the loader.
+    Local { source: String, meta: LanguageMeta },
 }
 
 /// The seed's system languages, once their installs finished
@@ -434,6 +438,14 @@ async fn run_pipeline(address: &str, pipeline: Pipeline) -> Result<Option<Langua
             .await
             .map(|_| None),
         Pipeline::Trusted => run_trusted(address, &language_language, &seed).await,
+        Pipeline::Local { source, meta } => {
+            require_requested_hash(address, &source)?;
+            load_bundle(address, &source).await?;
+            if !meta.name.is_empty() {
+                set_language_name(address, &meta.name);
+            }
+            Ok(Some(meta))
+        }
     }
 }
 
@@ -653,6 +665,62 @@ async fn load_bundle(address: &str, source: &str) -> Result<(), String> {
 }
 
 // ── Templated languages ──
+
+/// Where `language.applyTemplate` keeps a templated bundle in the web file
+/// store: native's `languages/<hash>/bundle.js` under the web root.
+pub fn bundle_path(address: &str) -> String {
+    format!("/ad4m-web/languages/{address}/bundle.js")
+}
+
+/// `language.applyTemplate` (api/languages_ws.rs `apply_template`) on the
+/// web executor. Template `template_address` from the store's source (no
+/// Holochain DNA step: a source with a `var happ = ` line is refused), save
+/// the bundle in the web file store, publish `{ bundle, meta }` through the
+/// language language's `expressionCreate` (the host channel), then hand the
+/// bundle to the page's loader under its hash. Answers the address and name.
+pub async fn apply_template_and_publish(
+    template_address: &str,
+    template_data: serde_json::Map<String, JsonValue>,
+) -> Result<(String, String), String> {
+    let seed = boot::seed()
+        .ok_or_else(|| "language.applyTemplate needs a seed: boot got none".to_string())?;
+    let language_language = language_language_address(&seed);
+    wait_ready(&ensure_install(&language_language, Pipeline::HashOnly))
+        .await
+        .map_err(|error| {
+            format!("Language language not loaded - cannot apply template and publish: {error}")
+        })?;
+
+    let source = fetch_source(&language_language, template_address).await?;
+    if source.split('\n').any(|line| line.contains("var happ = ")) {
+        return Err(format!(
+            "language.applyTemplate: template {template_address} carries a Holochain DNA \
+             (`var happ = `); the web executor has no conductor to template it"
+        ));
+    }
+    let input = apply_template_on_source(&language_language, template_address, template_data).await?;
+    let address = input.meta.address.clone();
+    let name = input.meta.name.clone();
+
+    crate::web::fs::write(bundle_path(&address), &input.bundle)
+        .map_err(|e| format!("Failed to save templated language bundle: {e}"))?;
+
+    let content = serde_json::to_value(&input)
+        .map_err(|e| format!("Failed to serialize language input: {e}"))?;
+    language::expression_create(&language_language, content)
+        .await
+        .map_err(|e| format!("Failed to publish language: {e}"))?;
+
+    let record = ensure_install(
+        &address,
+        Pipeline::Local {
+            source: input.bundle,
+            meta: input.meta,
+        },
+    );
+    wait_ready(&record).await?;
+    Ok((address, name))
+}
 
 /// `language_apply_template_on_source` (languages/mod.rs) without the
 /// Holochain DNA step: fetch the template's meta and source through the
