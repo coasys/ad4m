@@ -17,7 +17,7 @@
 # In Chromium its commits go through the Worker's Wasm brotli (web-executor/js/brotli-shim.ts).
 #
 # Env passed through to run.mjs: E2E_ONLY, E2E_HEADED, E2E_VERBOSE, E2E_CORE_LOG, CHROMIUM.
-# Not in CI: no CI job installs a browser yet.
+# Not run by CI: no CI job provisions a Chromium browser; run this script locally.
 
 set -euo pipefail
 

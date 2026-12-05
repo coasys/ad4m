@@ -82,7 +82,10 @@ JS calls and sends the core's `log` records to the console.
   link-server).
 - Real browser (headless Chromium, playwright-core): `bash scripts/web-executor/e2e.sh`
   (`tests/web-executor/e2e/`: reload on OPFS, the two-tab leader change, two browser
-  contexts, a neighbourhood through the link-server). Not in CI: no job installs a browser.
+  contexts, a neighbourhood through the link-server). Not run by CI: no CI job provisions a
+  Chromium browser; run locally. Expected result: 4 pass, 0 skipped — the brotli shim
+  (`js/brotli-shim.ts`) supplies Wasm brotli where `CompressionStream('brotli')` is
+  unavailable, so the neighbourhood test no longer skips.
 - Persistence: in a browser the agent file and profiles are written through to IndexedDB
   (`file-store.ts`), and the database (perspectives, links) lives in OPFS SAHPool, else an
   IndexedDB snapshot (`rust-executor/src/web/db.rs`). A reload keeps the agent (locked
