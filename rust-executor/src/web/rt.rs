@@ -1,13 +1,15 @@
 //! Tasks on the JS event loop: the wasm32 half of `crate::rt`.
 //!
-//! The names and methods are tokio's (`tokio::task::{spawn, spawn_blocking, JoinHandle,
-//! AbortHandle, JoinError, JoinSet}`), so code written against `crate::rt` builds on both targets.
+//! The names match tokio's (`spawn`, `spawn_blocking`, `JoinHandle`, `AbortHandle`,
+//! `JoinError`, `JoinSet`). A call site that stays on the methods below builds on both targets.
 //! What differs, because there is one thread:
 //! - `spawn` takes a future that need not be `Send`; it runs on
 //!   `wasm_bindgen_futures::spawn_local`.
 //! - `spawn_blocking` runs the closure at once, on the caller's stack, and returns a handle
 //!   that is already finished.
-//! - A task cannot panic into its handle: a panic on wasm32 aborts the module.
+//! - `JoinError` has `is_cancelled` and `is_panic` only. There is no panic payload
+//!   (`try_into_panic`, `into_panic`, `id` are native only). `is_panic` is always
+//!   false: a panic on wasm32 aborts the module.
 
 use futures::channel::oneshot;
 use futures::future::{AbortHandle as FutAbortHandle, Abortable};
@@ -19,7 +21,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 /// Why awaiting a [`JoinHandle`] gave no value: the task was aborted, or it was dropped
-/// without finishing.
+/// without finishing. Methods on both targets: [`is_cancelled`](Self::is_cancelled) and
+/// [`is_panic`](Self::is_panic). This type has no panic payload.
 #[derive(Debug)]
 pub struct JoinError {
     _private: (),
