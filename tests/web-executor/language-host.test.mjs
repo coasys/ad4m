@@ -174,6 +174,41 @@ export async function teardown() {}`, 'null');
       rmSync(escaped, { force: true });
     }
   }],
+  ['a bundle that needs the Node and DOM globals loads', async () => {
+    // Real bundles carry code that touches these at module scope: Svelte icon
+    // components leave SvelteElement undefined when HTMLElement is no function
+    // ("Class extends value undefined"), holochain bundles Buffer.from their
+    // embedded DNA. language-globals.ts installs both before any bundle runs.
+    const { loadFetchedLanguage } = await import(path.join(root, 'web-executor/js/local-language.ts'));
+    const languageHost = { register() {}, unregister() {} };
+    const core = fakeCore();
+    await loadFetchedLanguage(core, languageHost, 'QmGlobalsProbe',
+      `var SvelteElement;
+if (typeof HTMLElement === "function") {
+  SvelteElement = class extends HTMLElement {
+    constructor() { super(); this.attachShadow(); }
+  };
+}
+var Icon = class extends SvelteElement {};
+var dna = Buffer.from("aGk=", "base64");
+export const name = "globals-probe";
+export async function init() {
+  globalThis.__globalsProbe = {
+    icon: typeof Icon,
+    dna: String.fromCharCode(...dna),
+    isBuffer: Buffer.isBuffer(dna),
+    dom: typeof document.createElement === "function" &&
+      typeof customElements.define === "function" && window === globalThis,
+  };
+}
+export async function teardown() {}`, '{}');
+    const g = globalThis.__globalsProbe;
+    if (g?.icon !== 'function') throw new Error(`Icon did not build: ${JSON.stringify(g)}`);
+    if (g.dna !== 'hi') throw new Error(`Buffer.from base64: ${g.dna}`);
+    if (g.isBuffer !== true) throw new Error('Buffer.isBuffer missing');
+    if (g.dom !== true) throw new Error('the DOM stubs are incomplete');
+    return 'HTMLElement-extending and Buffer-using bundle loaded';
+  }],
 ];
 
 let passed = 0;

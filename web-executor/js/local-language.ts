@@ -13,6 +13,9 @@
 import type { WebExecutorCore } from './worker.ts'
 import type { LanguageHost, HostedLanguage } from './language-host.ts'
 import { currentWorkerAssets } from './worker-assets.ts'
+// Before any bundle evaluates: the globals its module-level code expects
+// (Buffer, the DOM stubs) — language-globals.ts.
+import './language-globals.ts'
 
 /** What the page is given to load one local language. */
 export interface LocalLanguageSpec {
