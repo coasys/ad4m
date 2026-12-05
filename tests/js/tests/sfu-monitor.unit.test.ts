@@ -320,3 +320,26 @@ describe("SFU Monitor departed pairs", () => {
     expect(violations("recovery")).to.deep.equal([]);
   });
 });
+
+describe("SFU Monitor healthy signalling and mixed intent", () => {
+  it("accepts fast completed and still-pending signalling calls", () => {
+    const { feed, monitor } = setup(); feed(0);
+    feed(50, (t) => {
+      t[0].rpcLatencyMs = [{ id: "done", method: "sfu.callResume", start: 10, at: 35, ms: 25 }];
+      t[1].rpcInFlight = [{ id: "pending", method: "neighbourhood.sendBroadcast", start: 25 }];
+    });
+    expect(monitor.result().violations).to.deep.equal([]);
+    expect(monitor.result().metrics.rpc.p95).to.equal(25);
+  });
+  it("still requires audio while a sender's video is muted", () => {
+    const { feed, monitor, violations } = setup();
+    const videoMuted = (t: Tick[]) => {
+      t[1].intent.video = "muted";
+      for (const tick of t) for (const pair of tick.pairs) if (pair.sender === "b-1") pair.videoPkts = pair.videoFrames = 0;
+    };
+    feed(0, videoMuted); feed(50, videoMuted); feed(250, videoMuted);
+    expect(monitor.result().violations).to.deep.equal([]);
+    feed(500, (t) => { videoMuted(t); t[0].pairs.find((p) => p.sender === "b-1")!.audioPkts = 251; });
+    expect(violations("media")).to.have.length(1);
+  });
+});

@@ -48,6 +48,7 @@ Two checks decide who controls calls:
 - [rust-executor/src/sfu/config_store.rs](../../../../rust-executor/src/sfu/config_store.rs): `CallPolicy` as a link.
 - [rust-executor/src/sfu/cascade.rs](../../../../rust-executor/src/sfu/cascade.rs), [gossip/](../../../../rust-executor/src/sfu/gossip), [relay.rs](../../../../rust-executor/src/sfu/relay.rs), [reachability.rs](../../../../rust-executor/src/sfu/reachability.rs).
 - [rust-executor/src/api/sfu_ws.rs](../../../../rust-executor/src/api/sfu_ws.rs): `sfu.*` RPC, `member_did`, `require_owner`.
+- [tests/js/helpers/sfu/invariants.ts](../../../../tests/js/helpers/sfu/invariants.ts): the wind tunnel’s shared Monitor checks media, rebuilds, rosters, signalling latency, departures and asymmetric reception against scenario-owned membership and injector-owned fault windows; wrtc and browser probes report observations.
 - [rust-executor/src/sfu/types.rs](../../../../rust-executor/src/sfu/types.rs): `SfuConfig` and wire types.
 
 </details>
