@@ -535,6 +535,7 @@ async fn main() {
                     "did": taken.did,
                     "index": taken.index,
                     "record": written(&taken.record),
+                    "acked": matches!(taken.ack, Some(Ok(()))),
                 })),
                 Ok(None) => Ok(Value::Null),
                 Err(e) => Err(e.to_string()),

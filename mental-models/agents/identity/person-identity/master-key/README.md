@@ -24,7 +24,7 @@ vault:  kept key (signs)      staged key (signs nothing until promoted)
 4. `refresh_master` brings a vault to the current master key, in this order:
    - A staged key at the current index is promoted. One ahead of the log stays, because its `rotate` can still land. One behind the log, or of an ended identity, is discarded.
    - A kept key at the current index needs nothing.
-   - A current key that waits in the device inbox is taken (`take_master`).
+   - A current key that waits in the device inbox is taken (`take_master`). Its message is acknowledged only after the record says that this device holds the key.
    - A kept key that the vault knows to be replaced is forgotten, and a `send-master` request asks a holder for the current one ([Request box](../store-data/request-box.md)). When the vault cannot tell the index of its key, it keeps the key.
 5. `remove_master` removes the key from this device. It is refused (`OnlyCopy`) unless another device holds a copy: its key is valid at the head, the log lets it keep the master key, the record lists it as `holdsMaster: true` with the current index, and its own holder fact says the same ([Private record](../store-data/private-record.md)). The check runs on the record version that the write builds on, so two removals at once cannot take both of the last two copies.
 6. It writes `holdsMaster: false`, with this device's holder fact that it keeps none, before the vault forgets the key, and after that it marks this device again from what the vault keeps. A vault that cannot tell the index of its key keeps it. The removal also discards a staged key that is not ahead of the log, and empties the retry list of the identity.
