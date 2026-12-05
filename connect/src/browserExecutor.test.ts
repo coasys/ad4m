@@ -36,7 +36,7 @@ vi.mock('./utils', async (importOriginal) => ({
 
 import Ad4mConnect from './core';
 import { Ad4mClient } from '@coasys/ad4m';
-import { assetBase, resolveSeedUrl, startBrowserTab } from './browserExecutor';
+import { assetBase, resolveSeedUrl, startBrowserTab, hasStoredBrowserSession } from './browserExecutor';
 import { getLocal } from './utils';
 
 const options = (webExecutor: object = {}) => ({
@@ -347,5 +347,15 @@ describe('Run ADAM in this browser', () => {
       await expect(core.connectInBrowser()).rejects.toThrow(/seed fetch failed.*404/);
       expect(startTabExecutor).not.toHaveBeenCalled();
     });
+  });
+
+  it('hasStoredBrowserSession reads the stored choice', async () => {
+    expect(hasStoredBrowserSession()).toBe(false);
+    agent.status.mockResolvedValue(status({ isInitialized: true, isUnlocked: true }));
+    const core = new Ad4mConnect(options());
+    await core.connectInBrowser();
+    expect(hasStoredBrowserSession()).toBe(true);
+    core.leaveBrowser();
+    expect(hasStoredBrowserSession()).toBe(false);
   });
 });

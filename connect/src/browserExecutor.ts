@@ -107,6 +107,15 @@ export function clearMode(): void {
   });
 }
 
+/**
+ * Whether this browser holds a stored "Run ADAM in this browser" choice — an agent in this
+ * origin's IndexedDB that a reload reconnects to. This is the app's read of the stored
+ * session; no key of it is part of the API.
+ */
+export function hasStoredBrowserSession(): boolean {
+  return readMode() === BROWSER_MODE;
+}
+
 export const DEFAULT_ASSET_DIR = 'ad4m-web-executor/';
 
 /**

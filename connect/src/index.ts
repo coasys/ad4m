@@ -71,3 +71,7 @@ export async function getAd4mClient(options: Ad4mConnectOptions): Promise<Ad4mCl
 
 // Re-export isEmbedded utility
 export { isEmbedded };
+
+// The stored "Run ADAM in this browser" choice: the app's read of the session without
+// scanning localStorage itself.
+export { hasStoredBrowserSession } from './browserExecutor';
