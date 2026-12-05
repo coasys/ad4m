@@ -30,7 +30,8 @@ export function executorNames(name: string = DEFAULT_EXECUTOR_NAME): ExecutorNam
     channel: name,
     storageLock: `ad4m-web-storage:${name}`,
     files: name,
-    database: `ad4m-executor-db-${name}`,
+    // The default name keeps the original directory so existing users do not lose their data.
+    database: name === DEFAULT_EXECUTOR_NAME ? 'ad4m-executor-db' : `ad4m-executor-db-${name}`,
   }
 }
 
