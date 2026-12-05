@@ -326,6 +326,44 @@ const cases = [
     }
   }],
 
+  ['two executor names on one origin: two databases; one name: one', async () => {
+    // P2-2: the executor's name derives its Web Lock, IndexedDB and OPFS pool. Before, every
+    // name shared the fixed pool ad4m-executor-db, so the second executor fell back to memory.
+    const context = await diskContext();
+    try {
+      const a = await openPage(context, 'name-a');
+      const b = await openPage(context, 'name-b');
+      const sa = await e(a, () => globalThis.e2e.single('e2e-name-a'));
+      const sb = await e(b, () => globalThis.e2e.single('e2e-name-b'));
+      if (sa.storage.backend !== 'opfs' || sb.storage.backend !== 'opfs') {
+        fail(`backends ${storageText(sa.storage)} / ${storageText(sb.storage)}`);
+      }
+      const didA = (await rpc(a, 'agent.generate', { passphrase: PASS })).did;
+      const statusB = await rpc(b, 'agent.status');
+      if (statusB.isInitialized) fail(`name b sees an agent: ${JSON.stringify(statusB)}`);
+      const { uuid } = await rpc(a, 'perspective.create', { name: 'only-name-a' });
+      await rpc(a, 'perspective.addLink', { uuid, link: link('names', 0) });
+      if ((await rpc(b, 'perspective.all')).some((p) => p.uuid === uuid)) fail('name b sees a\'s perspective');
+      await call(a, 'files.flush');
+      const entries = await e(a, () => globalThis.e2e.opfsEntries());
+      const pools = ['ad4m-executor-db-e2e-name-a/', 'ad4m-executor-db-e2e-name-b/'];
+      if (!pools.every((d) => entries.includes(d))) fail(`OPFS pools: ${JSON.stringify(entries)}`);
+      // The same name in a fresh page, once a's page is gone: a's database.
+      await a.close({ runBeforeUnload: true });
+      const a2 = await openPage(context, 'name-a-again');
+      // The new Worker waits on a's storage lock until a's Worker is gone.
+      const sa2 = await e(a2, () => globalThis.e2e.single('e2e-name-a'));
+      if (sa2.storage.backend !== 'opfs') fail(`name a again: ${storageText(sa2.storage)}`);
+      const again = await rpc(a2, 'agent.status');
+      if (again.did !== didA) fail(`same name, did ${again.did}, want ${didA}`);
+      await rpc(a2, 'agent.unlock', { passphrase: PASS, holochain: false });
+      if (!(await rpc(a2, 'perspective.all')).some((p) => p.uuid === uuid)) fail('same name lost the perspective');
+      return `a and b both opfs (${pools.join(', ')}), b has no agent; a reopened: same DID, perspective back (${storageText(sa2.storage)})`;
+    } finally {
+      await context.close();
+    }
+  }],
+
   ['neighbourhood: two contexts sync through a local link-server', async () => {
     if (!existsSync(path.join(root, 'link-server/dist/index.js'))) {
       throw new Skip('link-server/dist missing (cd link-server && npm ci && npm run build)');

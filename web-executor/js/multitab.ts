@@ -41,6 +41,7 @@
 //                       {t:'reply', from, to, id, ok, result|error}
 
 import { makeWorkerSocket, type SocketBackend, type SocketEnd, type WorkerHost } from './WorkerSocket.ts'
+import { executorNames } from './identity.ts'
 
 /** The close code of a follower's socket at a leader change (RFC 6455 "service restart"). */
 export const CLOSE_LEADER_CHANGED = 1012
@@ -66,9 +67,9 @@ export interface LocksLike {
 export interface TabOptions {
   /** Boots this tab's Worker once the tab leads (`startWebExecutor`'s host). */
   startLeader: () => Promise<Leader>
-  /** The Web Lock name (default `ad4m-web-executor`): one leader per name. */
+  /** The Web Lock name (default `ad4m-web`, `identity.ts`): one leader per name. */
   lockName?: string
-  /** The BroadcastChannel name (default `ad4m-web-executor`). */
+  /** The BroadcastChannel name (default `ad4m-web`, `identity.ts`). */
   channelName?: string
   /** Injected for tests; default `navigator.locks`. */
   locks?: LocksLike
@@ -304,11 +305,11 @@ class FollowerServer {
 
 /** Joins this tab to the origin's web executor: as follower now, as leader once it holds the lock. */
 export function startTab(options: TabOptions): Tab {
-  const lockName = options.lockName ?? 'ad4m-web-executor'
+  const lockName = options.lockName ?? executorNames().lock
   const locks = options.locks ?? (globalThis.navigator as unknown as { locks: LocksLike }).locks
   const makeChannel = options.makeChannel ?? ((name: string) => new BroadcastChannel(name) as unknown as ChannelLike)
   const id = newId()
-  const channel = makeChannel(options.channelName ?? 'ad4m-web-executor')
+  const channel = makeChannel(options.channelName ?? executorNames().channel)
   const post = (message: object) => { if (role !== 'closed') channel.postMessage(message) }
 
   let role: TabRole = 'follower'

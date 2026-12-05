@@ -12,6 +12,7 @@ pub mod billing;
 pub mod call_diag;
 pub mod config;
 pub mod config_file;
+pub mod content_hash;
 pub mod db;
 pub mod db_backend;
 mod events;
