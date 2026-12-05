@@ -2,12 +2,16 @@
 // It loads the browser glue from web-executor/pkg/web (`bash scripts/web-executor/build.sh web`).
 // The Worker's `name` is the JSON browser.ts gives it: `{"files": "<IndexedDB name>"}` restores
 // the core's files from that database and writes them through to it; `{"files": null}` keeps
-// them in memory.
+// them in memory. `"assets"` is the real URL of each file this script sits next to, for when
+// the script itself is a blob: URL (a cross-origin worker.js is loaded through one):
+// `import.meta.url` then names no directory, and the Wasm and `ad4m:host` shim the bundles
+// resolve beside it come out dead without the redirect worker-assets.ts installs.
 
 import init, * as glue from '../pkg/web/web_executor.js'
 import { serveCore, type WebExecutorCore } from './worker.ts'
 import { indexedDbFileStore } from './file-store.ts'
 import { installBrotliShim } from './brotli-shim.ts'
+import { installWorkerAssets } from './worker-assets.ts'
 
 // The languages run in this Worker's global scope. Without native brotli in CompressionStream
 // (Chromium), they get the Wasm one (brotli-shim.ts). brotli-wasm's web glue fetches
@@ -16,11 +20,19 @@ installBrotliShim(globalThis as never, async () => (await import('brotli-wasm'))
 
 const scope = self as unknown as {
   name: string
+  fetch: typeof fetch
   postMessage(message: unknown): void
   addEventListener(type: string, listener: (event: any) => void): void
   removeEventListener(type: string, listener: (event: any) => void): void
   close(): void
 }
+
+// The name browser.ts gave the Worker (defaults when it is not ours). Parsed here, before
+// the Wasm init below, because its fetch is the first request the redirect must catch.
+const workerName: { files?: string | null; assets?: Record<string, string> } = (() => {
+  try { return JSON.parse(scope.name || '{}') } catch { return {} }
+})()
+if (workerName.assets !== undefined) installWorkerAssets(scope, workerName.assets)
 
 /**
  * One Worker at a time opens a store (OPFS SAHPool: one owner). The Worker holds this lock
@@ -59,11 +71,7 @@ const served = serveCore(glue as unknown as WebExecutorCore, {
     for (const event of queued.splice(0)) handler(event.data)
   },
 }, async () => {
-  let files: string | null = 'ad4m-web'
-  try {
-    const named = JSON.parse(scope.name || '{}') as { files?: string | null }
-    if (named.files !== undefined) files = named.files
-  } catch { /* not ours: the default */ }
+  const files = workerName.files === undefined ? 'ad4m-web' : workerName.files
   if (files === null || typeof indexedDB === 'undefined') return null
   await holdStorageLock(files)
   return indexedDbFileStore(files)

@@ -28,7 +28,10 @@ JS calls and sends the core's `log` records to the console.
   `loadLocalLanguage`/`loadFetchedLanguage` — the loader `register_language_loader` points
   at), `ad4m-host-shim.mjs` (the module a fetched bundle's bare `ad4m:host` specifier is
   rewritten to; `?key=<address>` keys the host lookup and gives each address its own cached
-  shim). `new Ad4mClient(url, '', { webSocketImpl: host.WorkerSocket })`.
+  shim), `worker-assets.ts` (the real URL of each file the Worker resolves beside its script,
+  for when the script is a blob: URL — how Connect loads a cross-origin worker.js; the names
+  come in `browser.ts`'s `assets` Worker option; `tests/web-executor/worker-assets.test.mjs`).
+  `new Ad4mClient(url, '', { webSocketImpl: host.WorkerSocket })`.
 - The boot seed (`config.seed`, `BootSeed` in `rust-executor/src/web/boot.rs`): the same
   keys as the native `BootstrapSeed` plus `languageSettings` (per-language settings by
   address, what the `languageSettings()` host call answers — `{"storagePath": "<dir>"}`
@@ -100,7 +103,8 @@ JS calls and sends the core's `log` records to the console.
   library; `js/package.json`: `cd web-executor/js && npm ci`). Decompression streams in
   64 KiB steps and errors past 32 MiB (`maxDecompressedBytes`): input comes from other room
   members, so a brotli bomb must not fill the Worker. Its
-  `brotli_wasm_bg.wasm` (1.06 MB, 0.50 MB gzip) must be served next to the Worker's script; it
+  `brotli_wasm_bg.wasm` (1.06 MB, 0.50 MB gzip) must be served next to the Worker's script —
+  or through the `assets` redirect (`worker-assets.ts`) when the script is a blob: URL; it
   is fetched on the first brotli stream only. Do not change a language bundle to avoid
   brotli: the bundle hash is the language address. Test: `node --test
   tests/web-executor/brotli-shim.test.mjs` (shim ↔ Node zlib, both ways; a 211 B → 256 MiB bomb).

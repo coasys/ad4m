@@ -12,6 +12,7 @@
 
 import type { WebExecutorCore } from './worker.ts'
 import type { LanguageHost, HostedLanguage } from './language-host.ts'
+import { hostShimUrl } from './worker-assets.ts'
 
 /** What the page is given to load one local language. */
 export interface LocalLanguageSpec {
@@ -281,7 +282,7 @@ export async function loadFetchedLanguage(
                 `a reload would reuse its cached module — reload the Worker instead`,
         )
     }
-    const shimUrl = new URL('./ad4m-host-shim.mjs', import.meta.url)
+    const shimUrl = hostShimUrl(new URL('./ad4m-host-shim.mjs', import.meta.url))
     shimUrl.searchParams.set('key', address)
     const attempt = (fetchedAttempts.get(address) ?? 0) + 1
     fetchedAttempts.set(address, attempt)

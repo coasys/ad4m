@@ -22,6 +22,14 @@ export interface WebExecutorOptions {
   files?: string | null
   /** Where the Worker script is, if not next to this file. */
   workerUrl?: string | URL
+  /**
+   * The real URL of each file the Worker resolves beside its own script, for when `workerUrl`
+   * is a blob: URL — `new URL(<file>, import.meta.url)` then yields a blob: name nothing
+   * serves. A cross-origin asset host is loaded that way (a Worker script cannot come from
+   * another origin): map each file's name (`web_executor_bg.wasm`, `brotli_wasm_bg.wasm`,
+   * `ad4m-host-shim.mjs`) to its URL and the Worker fetches there (`worker-assets.ts`).
+   */
+  assets?: Record<string, string>
 }
 
 export interface StorageStatus {
@@ -63,7 +71,7 @@ export interface WebExecutor {
 export async function startWebExecutor(options: WebExecutorOptions = {}): Promise<WebExecutor> {
   const url = options.workerUrl ?? new URL('./browser-worker.ts', import.meta.url)
   const files = options.files === undefined ? 'ad4m-web' : options.files
-  const worker = new Worker(url, { type: 'module', name: JSON.stringify({ files }) })
+  const worker = new Worker(url, { type: 'module', name: JSON.stringify({ files, assets: options.assets }) })
   const persistent = files === null ? Promise.resolve(false) : requestPersistentStorage()
   const host = new WorkerHost((message) => worker.postMessage(message))
   worker.addEventListener('message', (event) => host.receive(event.data))
