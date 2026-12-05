@@ -18,6 +18,10 @@ cargo test --release -- --test-threads=1 <name>   # one test
 cd .. && pnpm run test-main                        # JS integration suites against built binary; pkill -9 ad4m-executor first
 ```
 
+**Formatting:** run `scripts/fmt.sh` from the repo root (`--check` before a push), not
+`cargo fmt` alone. `src/lib.rs` pulls `lib_native.rs` and `lib_wasm.rs` in with `include!`,
+which rustfmt does not follow, so `cargo fmt` skips every module of this crate and exits 0.
+
 `--release` and `--test-threads=1` are required: the tests share global singletons, and some
 are time-sensitive and expect a release build.
 
