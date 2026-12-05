@@ -53,8 +53,9 @@
 //! same, and that the log lets keep it ([`may_keep_master`], never the record's kind; a key
 //! only offered, an entry without an index or with a replaced one, a mark another key wrote,
 //! or the 12 words, do not count). Otherwise the record marks this device `holdsMaster:
-//! false`, with its own fact saying so, first, then the vault forgets the key and its retry list
-//! for the identity. The check runs on the version the record write builds on, again after
+//! false`, with its own fact saying so, first; then every master-key message waiting in this
+//! device's inbox is acknowledged, so a later take cannot bring the removed key back; then the
+//! vault forgets the key and its retry list for the identity. The check runs on the version the record write builds on, again after
 //! each stale version, so two holders removing it at once leave one copy.
 
 use ad4m_identity_core::build::Signer;
@@ -873,7 +874,15 @@ pub async fn refresh_master<R: ExecutorRpc>(
 /// `holdsMaster: false`) before the vault forgets the key, so a failed write leaves the key
 /// where it was; from the custody service, the same write carries this device's holder fact
 /// that it keeps none, so a later writer that lists it as a holder again gets it no master
-/// key. The forget is [`Vault::forget_master_at`] the custody epoch read before the
+/// key.
+///
+/// Between the write and the forget it acknowledges every master-key message waiting in this
+/// device's inbox ([`ViaExecutor::waiting_masters`]): a take whose record write failed leaves
+/// its message there, and a later take would store the removed key again. A failed read or
+/// acknowledgement is the answer, with the key still in the vault, so the caller calls again.
+/// A key a holder sends after the removal is a new delivery.
+///
+/// The forget is [`Vault::forget_master_at`] the custody epoch read before the
 /// check, so a key another app sharing the vault installed in between, the same one
 /// included, is never removed. Answers the
 /// record version written.
@@ -908,6 +917,11 @@ pub async fn remove_master<R: ExecutorRpc>(
         Change::HolderFact { kept: None },
     ];
     let version = record::write_if(executor, vault, did, &changes, &check, random).await?;
+    // After the only-copy check, which the write carries, and before the forget: a stop here
+    // leaves the key in the vault, never a removed key waiting to be taken again.
+    for id in executor.waiting_masters().await? {
+        executor.inbox_ack(&id).await?;
+    }
     // Compare-and-delete on the custody epoch read before the only-copy check: a key another
     // app sharing the vault installed since (a duplicate delivery of the same master taken, a
     // promote) is never removed, whatever its index, since the check did not see it; an
