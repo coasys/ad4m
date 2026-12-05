@@ -38,7 +38,7 @@ vi.mock('./utils', async (importOriginal) => ({
 
 import Ad4mConnect from './core';
 import { Ad4mClient } from '@coasys/ad4m';
-import { assetSource, resolveSeedUrl, hasStoredBrowserSession, untarGz, paxRecords } from './browserExecutor';
+import { assetSource, resolveSeedUrl, hasStoredBrowserSession, untarGz, paxRecords, MAX_PACKAGE_COMPRESSED_BYTES, MAX_DIR_FILE_BYTES } from './browserExecutor';
 import { getLocal } from './utils';
 
 const options = (webExecutor: object = {}) => ({
@@ -367,6 +367,52 @@ describe('Run ADAM in this browser', () => {
     });
   });
 
+  it('P2.1: an oversize per-file response from a cross-origin dir is refused before fully buffered', async () => {
+    const FILES2 = {
+      'worker.js': 'WORKER JS',
+      'web_executor_bg.wasm': new Uint8Array([0, 97, 115, 109]),
+      'brotli_wasm_bg.wasm': new Uint8Array([0, 97, 115, 109, 1]),
+      'ad4m-host-shim.mjs': 'SHIM',
+      'mainnet_seed.json': JSON.stringify({ seed: 1 }),
+    };
+    vi.stubGlobal('AD4M_EXECUTOR_DIGESTS', digestsOf(FILES2));
+    let streamCancelled = false;
+    let chunksDelivered = 0;
+    const CHUNK_SIZE = 512 * 1024; // 512 KiB
+    const TOTAL_CHUNKS = Math.ceil(MAX_DIR_FILE_BYTES / CHUNK_SIZE) + 5; // well over the limit
+
+    vi.stubGlobal('fetch', vi.fn(async (url: any) => {
+      const name = String(url).slice('https://cdn.example/adam/'.length);
+      if (name === 'worker.js') {
+        // Return an oversized stream for the first file fetched
+        streamCancelled = false;
+        chunksDelivered = 0;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (chunksDelivered < TOTAL_CHUNKS) {
+              controller.enqueue(new Uint8Array(CHUNK_SIZE));
+              chunksDelivered++;
+            } else {
+              controller.close();
+            }
+          },
+          cancel() { streamCancelled = true; },
+        });
+        return { ok: true, headers: new Headers(), body: stream,
+          arrayBuffer: () => Promise.reject(new Error('arrayBuffer should not be called')) } as any;
+      }
+      const body = FILES2[name as keyof typeof FILES2];
+      if (!body) throw new Error(`unexpected fetch ${url}`);
+      const bytes = typeof body === 'string' ? new TextEncoder().encode(body) : body;
+      return { ok: true, headers: new Headers(), body: null, arrayBuffer: async () => bytes.slice().buffer } as any;
+    }));
+
+    const core = new Ad4mConnect(options({ assetBaseUrl: 'https://cdn.example/adam' }));
+    await expect(core.connectInBrowser()).rejects.toThrow(new RegExp(`${MAX_DIR_FILE_BYTES}`));
+    expect(streamCancelled).toBe(true);
+    expect(chunksDelivered).toBeLessThan(TOTAL_CHUNKS);
+  });
+
   it('a cross-origin dir the page cannot read fails with the CORS words', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Failed to fetch'); }));
     const core = new Ad4mConnect(options({ assetBaseUrl: 'https://cdn.example/adam', integrity: Object.fromEntries(
@@ -647,6 +693,87 @@ describe('Run ADAM in this browser', () => {
       const core = new Ad4mConnect(packageOptions());
       await expect(core.connectInBrowser()).rejects.toThrow(/brotli_wasm_bg\.wasm/);
       expect(startTabExecutor).not.toHaveBeenCalled();
+    });
+
+    // ── P2.2: seed required unless opted out ───────────────────────────────────
+
+    it('P2.2: a package without mainnet_seed.json is refused with a clear error (no silent no-seed boot)', async () => {
+      const noSeedDist = { ...DIST } as Record<string, string | Uint8Array>;
+      delete (noSeedDist as any)['mainnet_seed.json'];
+      vi.stubGlobal('AD4M_EXECUTOR_DIGESTS', digestsOf(noSeedDist));
+      tarball = await packageOf(noSeedDist);
+      fetchMock.mockResolvedValue({ ok: true, arrayBuffer: async () => tarball } as Response);
+      const core = new Ad4mConnect(packageOptions());
+      await expect(core.connectInBrowser()).rejects.toThrow(/mainnet_seed\.json/);
+      expect(startTabExecutor).not.toHaveBeenCalled();
+    });
+
+    it('P2.2: a package without mainnet_seed.json succeeds when seedUrl: null opts out', async () => {
+      const noSeedDist = { ...DIST } as Record<string, string | Uint8Array>;
+      delete (noSeedDist as any)['mainnet_seed.json'];
+      vi.stubGlobal('AD4M_EXECUTOR_DIGESTS', digestsOf(noSeedDist));
+      tarball = await packageOf(noSeedDist);
+      fetchMock.mockResolvedValue({ ok: true, arrayBuffer: async () => tarball } as Response);
+      const o = packageOptions();
+      (o.webExecutor as any).seedUrl = null;
+      const core = new Ad4mConnect(o);
+      await core.connectInBrowser();
+      expect(startTabExecutor).toHaveBeenCalledOnce();
+      const [opts] = startTabExecutor.mock.calls[0] as any[];
+      expect(opts.config).not.toHaveProperty('seed');
+    });
+
+    it('P2.2: a package without mainnet_seed.json succeeds when config.seed is already set', async () => {
+      const noSeedDist = { ...DIST } as Record<string, string | Uint8Array>;
+      delete (noSeedDist as any)['mainnet_seed.json'];
+      vi.stubGlobal('AD4M_EXECUTOR_DIGESTS', digestsOf(noSeedDist));
+      tarball = await packageOf(noSeedDist);
+      fetchMock.mockResolvedValue({ ok: true, arrayBuffer: async () => tarball } as Response);
+      const existingSeed = { languageLanguageBundle: 'pre-set' };
+      // Supply config.seed directly
+      const o = packageOptions();
+      (o.webExecutor as any).config = { seed: existingSeed };
+      const core2 = new Ad4mConnect(o);
+      await core2.connectInBrowser();
+      expect(startTabExecutor).toHaveBeenCalledOnce();
+      const [opts] = startTabExecutor.mock.calls[0] as any[];
+      expect(opts.config.seed).toBe(existingSeed);
+    });
+
+    // ── P2.1: oversize compressed body refused before full buffer ──────────────
+
+    it('P2.1: an oversize package response is cancelled before the whole body is buffered', async () => {
+      let streamCancelled = false;
+      let chunksDelivered = 0;
+      const CHUNK_SIZE = 1024 * 1024; // 1 MiB per chunk
+      // 70 MiB total: well over the 64 MiB limit; stream must be cancelled before all 70 delivered
+      const TOTAL_CHUNKS = 70;
+
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (chunksDelivered < TOTAL_CHUNKS) {
+            controller.enqueue(new Uint8Array(CHUNK_SIZE));
+            chunksDelivered++;
+          } else {
+            controller.close();
+          }
+        },
+        cancel() { streamCancelled = true; },
+      });
+
+      fetchMock.mockResolvedValue({
+        ok: true,
+        headers: new Headers(),
+        body: stream,
+        // arrayBuffer must NOT be called: the stream path must handle it
+        arrayBuffer: () => Promise.reject(new Error('arrayBuffer should not be called — use the stream')),
+      } as any as Response);
+
+      const core = new Ad4mConnect(packageOptions());
+      await expect(core.connectInBrowser()).rejects.toThrow(new RegExp(`${MAX_PACKAGE_COMPRESSED_BYTES}`));
+      expect(streamCancelled).toBe(true);
+      // Stream was cancelled early: fewer than all 70 chunks were delivered
+      expect(chunksDelivered).toBeLessThan(TOTAL_CHUNKS);
     });
   });
 

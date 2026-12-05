@@ -146,15 +146,31 @@ digests (a local dev build) refuses the package source; use a same-origin `asset
 A Worker script cannot come from another origin, so the fetched files run from `blob:` URLs;
 nothing is served from the app's origin.
 
-**Content-Security-Policy.** The package source (and a cross-origin `assetBaseUrl`) needs
-`script-src 'self' blob: 'wasm-unsafe-eval'`, `worker-src 'self' blob:`, and `connect-src`
-reaching the package host (pkg.pr.new or registry.npmjs.org) or the asset origin. Know what
-that grants: `blob:` in `script-src` allows blob scripts in the *whole document*, not only in
-Connect's Worker, and the package host becomes a party that delivers code with agent authority
-(bounded by the digest check above, so it can withhold the files but not change them). The
-narrower option is to serve the files yourself from the page's origin (`assetBaseUrl` on the
-same origin, below): then `script-src 'self' 'wasm-unsafe-eval'` and `worker-src 'self'` are
-enough, no `blob:` is needed, and your own deploy decides what runs.
+**Content-Security-Policy — two scopes to consider.**
+
+*Page CSP* (what the browser enforces for the tab that loads Connect):
+
+- **Package source or cross-origin `assetBaseUrl`**: add `script-src 'self' blob:
+  'wasm-unsafe-eval'`, `worker-src 'self' blob:`, and `connect-src` reaching the package host
+  (pkg.pr.new or registry.npmjs.org) or the asset origin. Know what that grants: `blob:` in
+  `script-src` allows blob scripts *document-wide*, not only in Connect's Worker, and the
+  package host becomes a party that delivers code with agent authority (bounded by the digest
+  check above: it can withhold the files but not alter them).
+- **Same-origin `assetBaseUrl`** (the narrower option): `script-src 'self'
+  'wasm-unsafe-eval'` and `worker-src 'self'` are enough to start the Worker. No `blob:` is
+  needed in the *page* CSP. Your own deploy decides what runs.
+
+*Worker CSP* (what the browser enforces inside the Worker context — a separate policy):
+
+The Worker's language loader imports language bundles as `blob:` URLs regardless of how the
+Worker script itself was loaded. Even on a same-origin deploy, the Worker therefore needs
+`script-src 'self' blob: 'wasm-unsafe-eval'` in the policy that governs the Worker context.
+For a `blob:` Worker the Worker context inherits the page CSP (so the page's `blob:` already
+covers it). For a same-origin Worker the Worker context is governed by the CSP header the
+server sends with `worker.js`; that header must include `blob:`. Concretely: set a
+`Content-Security-Policy` response header on `worker.js` that includes `script-src 'self'
+blob: 'wasm-unsafe-eval'`, or serve it under the same CSP route as the page if your server
+sends the same headers for all same-origin resources.
 
 `webExecutor.assetBaseUrl` overrides the source with a directory of the same files, for an app
 that serves them itself or wants a CDN. On the page's origin the files are served straight and

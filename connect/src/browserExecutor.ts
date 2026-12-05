@@ -232,7 +232,10 @@ function digestsFor(options: WebExecutorOptions, where: URL): Record<string, str
       `the web executor at ${where} is on another host and this Connect build carries no digests to check it against: ` +
       'build it with web-executor/npm built first (AD4M_EXECUTOR_DIGESTS), pass webExecutor.integrity, or serve the files from this origin (assetBaseUrl)');
   }
-  for (const name of EXECUTOR_FILES) {
+  // The seed is optional (may be absent in a package when the caller opts out); only the
+  // Worker and its resolved files are required upfront. `verifiedExecutor` checks the seed
+  // digest when it actually verifies the seed bytes.
+  for (const name of EXECUTOR_FILES.filter((n) => n !== SEED_FILE)) {
     if (typeof digests[name] !== 'string') throw new Error(`the web executor digest manifest has no digest for ${name}`);
   }
   return digests;
@@ -323,9 +326,11 @@ async function remoteDir(base: URL, options: WebExecutorOptions): Promise<Prepar
   const withSeed = options.seedUrl === undefined && !(options.config && 'seed' in options.config);
   const names = withSeed ? EXECUTOR_FILES : EXECUTOR_FILES.filter((name) => name !== SEED_FILE);
   const files = new Map<string, Uint8Array>();
+  // Fetch each file with a per-file ceiling: do not buffer an oversize response.
   await Promise.all(names.map(async (name) => {
     const response = await fetchOk(new URL(name, base), name);
-    files.set(name, new Uint8Array(await response.arrayBuffer()));
+    const buf = await streamBounded(response, MAX_DIR_FILE_BYTES, name, new URL(name, base));
+    files.set(name, new Uint8Array(buf));
   }));
   return verifiedExecutor(files, digests, base, withSeed);
 }
@@ -334,21 +339,72 @@ async function remoteDir(base: URL, options: WebExecutorOptions): Promise<Prepar
 async function remotePackage(url: URL, options: WebExecutorOptions): Promise<PreparedExecutor> {
   const digests = digestsFor(options, url);
   const response = await fetchOk(url, 'package');
+  // Stream the body: cancel before the ceiling, do not buffer the whole oversize response.
+  const compressed = await streamBounded(response, MAX_PACKAGE_COMPRESSED_BYTES, 'package', url);
   const keep = EXECUTOR_FILES.map((name) => `package/dist/${name}`);
-  const files = await untarGz(await response.arrayBuffer(), { keep });
+  const files = await untarGz(compressed, { keep });
   const dist = new Map<string, Uint8Array>();
   for (const [path, bytes] of files) dist.set(path.slice('package/dist/'.length), bytes);
   for (const name of [WORKER_SCRIPT, ...RESOLVED_FILES]) {
     if (!dist.has(name)) throw new Error(`the web executor package (${url}) holds no dist/${name}`);
   }
-  return verifiedExecutor(dist, digests, url, dist.has(SEED_FILE));
+  // Require the seed unless the caller explicitly opts out (seedUrl: null) or supplied one
+  // in config.seed. A package without a seed that the caller did not opt out of would boot
+  // with no language-language and no system languages — neighbourhood.joinFromUrl would fail.
+  const seedOptedOut = options.seedUrl === null || (options.config != null && 'seed' in options.config);
+  if (!dist.has(SEED_FILE) && !seedOptedOut) {
+    throw new Error(
+      `the web executor package (${url}) carries no mainnet_seed.json; ` +
+      'pass webExecutor.seedUrl: null to boot without a seed (neighbourhood.joinFromUrl will fail)');
+  }
+  return verifiedExecutor(dist, digests, url, dist.has(SEED_FILE) && !seedOptedOut);
 }
 
 const UTF8 = new TextDecoder();
 
+/**
+ * Reads a `Response` body as a stream, cancelling it once more than `maxBytes` arrive.
+ * Unlike `response.arrayBuffer()` this refuses an oversize body before it is fully buffered.
+ */
+async function streamBounded(response: Response, maxBytes: number, what: string, url: URL): Promise<ArrayBuffer> {
+  const cl = response.headers?.get('content-length') ?? null;
+  if (cl !== null) {
+    const length = parseInt(cl, 10);
+    if (Number.isFinite(length) && length > maxBytes) {
+      await response.body?.cancel();
+      throw new Error(
+        `the web executor's ${what} (${url}) reports ${length} bytes, larger than the ${maxBytes}-byte limit`);
+    }
+  }
+  if (!response.body) {
+    // Fallback for environments (tests) where body is null but arrayBuffer is provided.
+    return response.arrayBuffer();
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw new Error(
+        `the web executor's ${what} (${url}) exceeds the ${maxBytes}-byte limit`);
+    }
+    chunks.push(value);
+  }
+  const result = new Uint8Array(total);
+  let at = 0;
+  for (const chunk of chunks) { result.set(chunk, at); at += chunk.length; }
+  return result.buffer as ArrayBuffer;
+}
+
 /** Ceilings of `untarGz`: the executor package is ~6 MB gzipped, ~20 MB inflated. */
 export const MAX_PACKAGE_COMPRESSED_BYTES = 64 * 1024 * 1024;
 export const MAX_PACKAGE_INFLATED_BYTES = 256 * 1024 * 1024;
+/** Per-file ceiling for `remoteDir`: the executor Wasm is ~15 MB, 32 MB gives headroom. */
+export const MAX_DIR_FILE_BYTES = 32 * 1024 * 1024;
 
 export type UntarOptions = {
   /** The paths to keep; every other entry is skipped, not copied. */
