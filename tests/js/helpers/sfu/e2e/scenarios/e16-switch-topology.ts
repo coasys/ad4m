@@ -12,22 +12,27 @@ export const e16Row: ScenarioRow = {
     neighbourhoods: [{ name: "space", owner: "u1", members: EVERYONE, call: { mode: "designated" } }],
   },
   steps(ctx, call) {
-    return (["mesh", "sfu"] as const).map((topology) => ({
-      at: `everyone switches to ${topology}`, hold: 0, recoverMs: 60_000, users: EVERYONE,
-      fault: {
-        kind: `switch-to-${topology}`,
-        async apply() {
-          // These timers are the experiment's stagger, not a readiness wait.
-          await Promise.all(EVERYONE.map((name, i) => new Promise<void>((resolve, reject) => {
-            setTimeout(() => { call.switchTo(name, topology).then(resolve, reject); }, STAGGER_MS[i]);
-          })));
+    return (["mesh", "sfu"] as const).map((topology) => {
+      let started = 0;
+      return {
+        at: `everyone switches to ${topology}`, hold: 0, recoverMs: 60_000, users: EVERYONE,
+        fault: {
+          kind: `switch-to-${topology}`,
+          async apply() {
+            started = Date.now();
+            // These timers are the experiment's stagger, not a readiness wait.
+            await Promise.all(EVERYONE.map((name, i) => new Promise<void>((resolve, reject) => {
+              setTimeout(() => { call.switchTo(name, topology).then(resolve, reject); }, STAGGER_MS[i]);
+            })));
+          },
+          async clear() {},
         },
-        async clear() {},
-      },
-      async recovered() {
-        ctx.metric(`to_${topology}_ms`, await call.eventually(all(call.topologyIs(topology), call.rosterIsEveryone(), call.hearsEveryone(), call.seesEveryone()), 60_000, `media on ${topology}`));
-      },
-    }));
+        async recovered() {
+          await call.eventually(all(call.topologyIs(topology), call.rosterIsEveryone(), call.hearsEveryone(), call.seesEveryone()), 60_000, `media on ${topology}`);
+          ctx.metric(`to_${topology}_ms`, Date.now() - started);
+        },
+      };
+    });
   },
   async run(ctx) {
     const call = ctx.call("space", "e16");

@@ -10,6 +10,8 @@ import { Call, all } from "../helpers/sfu/e2e/call.js";
 import { toneFor } from "../helpers/sfu/e2e/media.js";
 import type { Snapshot } from "../helpers/sfu/e2e/protocol.js";
 import type { World } from "../helpers/sfu/e2e/world.js";
+import { e16Row } from "../helpers/sfu/e2e/scenarios/e16-switch-topology.js";
+import type { E2eContext } from "../helpers/sfu/e2e/scenario.js";
 
 const rules: Rules = { recoverMs: 200, deadPairMs: 100, rosterConvergeMs: 100, rpcP95Ms: 50, rpcMaxMs: 100 };
 const names = ["a", "b", "c"];
@@ -241,6 +243,23 @@ describe("SFU Monitor", () => {
 });
 
 describe("SFU Monitor sampling and fault continuity", () => {
+  it("E16 transition metrics include switch application and stagger time", async () => {
+    const clock = sinon.useFakeTimers();
+    try {
+      const metrics: Record<string, unknown> = {};
+      const ctx = { metric: (name: string, value: unknown) => { metrics[name] = value; } } as E2eContext;
+      const call = {
+        switchTo: async () => {}, topologyIs: () => () => [], rosterIsEveryone: () => () => [],
+        hearsEveryone: () => () => [], seesEveryone: () => () => [],
+        eventually: () => new Promise<number>((resolve) => setTimeout(() => resolve(100), 100)),
+      } as unknown as Call;
+      for (const step of await e16Row.steps(ctx, call)) {
+        const apply = step.fault.apply(); await clock.tickAsync(2_000); await apply;
+        const recovered = step.recovered!(); await clock.tickAsync(100); await recovered;
+      }
+      expect(metrics).to.deep.equal({ to_mesh_ms: 2_100, to_sfu_ms: 2_100 });
+    } finally { clock.restore(); }
+  });
   it("checks tone and video throughout a socket recovery even when timed holds are skipped", async () => {
     const clock = sinon.useFakeTimers();
     try {
