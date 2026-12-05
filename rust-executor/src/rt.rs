@@ -3,7 +3,10 @@
 //! Native: tokio's own items, re-exported as they are, so `crate::rt::spawn` is
 //! `tokio::spawn` and a `crate::rt::JoinHandle` is a `tokio::task::JoinHandle`.
 //! wasm32 (the web executor): the JS event loop of the page or Worker, in
-//! `crate::web::rt`, with the same names and methods.
+//! `crate::web::rt`. The names match. `JoinError` on both targets has
+//! `is_cancelled` and `is_panic`. Native also has `try_into_panic`, `into_panic`
+//! and `id`. A wasm join has none of those: it does not return a panic payload,
+//! and `is_panic` is always false, because a panic aborts the module.
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use tokio::task::{spawn, spawn_blocking, AbortHandle, JoinError, JoinHandle};
