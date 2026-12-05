@@ -1,12 +1,14 @@
 // The web executor's dedicated Worker in a browser (started by browser.ts as a module Worker).
 // It loads the browser glue from web-executor/pkg/web (`bash scripts/web-executor/build.sh web`).
-// The Worker's `name` is the JSON browser.ts gives it: `{"files": "<IndexedDB name>"}` restores
-// the core's files from that database and writes them through to it; `{"files": null}` keeps
-// them in memory.
+// The Worker's `name` is the JSON browser.ts gives it: `{"name": "<executor name>", "persist":
+// true}` restores the core's files from the IndexedDB database of that name, writes them through
+// to it and opens the OPFS database of that name (`identity.ts`); `"persist": false` keeps both
+// in memory.
 
 import init, * as glue from '../pkg/web/web_executor.js'
 import { serveCore, type WebExecutorCore } from './worker.ts'
 import { indexedDbFileStore } from './file-store.ts'
+import { DEFAULT_EXECUTOR_NAME, executorNames } from './identity.ts'
 
 const scope = self as unknown as {
   name: string
@@ -22,11 +24,11 @@ const scope = self as unknown as {
  * handles. The next leader's Worker waits for it here, so it never opens the pool while the
  * previous Worker still holds it, whatever the tab lock did.
  */
-async function holdStorageLock(files: string): Promise<void> {
+async function holdStorageLock(lockName: string): Promise<void> {
   const locks = (globalThis as { navigator?: { locks?: { request: Function } } }).navigator?.locks
   if (!locks) return
   await new Promise<void>((granted) => {
-    void locks.request(`ad4m-web-storage:${files}`, { mode: 'exclusive' }, () => {
+    void locks.request(lockName, { mode: 'exclusive' }, () => {
       granted()
       return new Promise<never>(() => {})
     })
@@ -53,14 +55,19 @@ const served = serveCore(glue as unknown as WebExecutorCore, {
     for (const event of queued.splice(0)) handler(event.data)
   },
 }, async () => {
-  let files: string | null = 'ad4m-web'
+  let name = DEFAULT_EXECUTOR_NAME
+  let persist = true
   try {
-    const named = JSON.parse(scope.name || '{}') as { files?: string | null }
-    if (named.files !== undefined) files = named.files
+    const named = JSON.parse(scope.name || '{}') as { name?: string; persist?: boolean }
+    if (typeof named.name === 'string') name = named.name
+    if (named.persist === false) persist = false
   } catch { /* not ours: the default */ }
-  if (files === null || typeof indexedDB === 'undefined') return null
-  await holdStorageLock(files)
-  return indexedDbFileStore(files)
+  if (!persist || typeof indexedDB === 'undefined') return null
+  const names = executorNames(name)
+  await holdStorageLock(names.storageLock)
+  // Before `open_storage`: the OPFS pool this executor's database lives in.
+  glue.set_database_directory(names.database)
+  return indexedDbFileStore(names.files)
 }, () => scope.close())
 
 // A trap in a task of the core surfaces as an uncaught error or rejection of the Worker.

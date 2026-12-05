@@ -95,6 +95,14 @@ pub fn flush_files() -> js_sys::Promise {
     })
 }
 
+/// Names the OPFS directory this executor's database lives in (`identity.ts` derives it from
+/// the executor's name, as it derives the Web Lock and the IndexedDB file store). Call before
+/// `open_storage`; without it the directory is `ad4m-executor-db`.
+#[wasm_bindgen]
+pub fn set_database_directory(directory: String) -> Result<(), JsValue> {
+    rust_executor::web::db::set_directory(directory).map_err(|e| JsValue::from_str(&e))
+}
+
 /// Chooses where the database lives (phase A2: OPFS, a snapshot in the file store,
 /// memory, or the backend recorded by an earlier boot; `rust_executor::web::db`) and installs it. Call once, after `restore_files`
 /// (when there is a store) and before `boot`. Resolves to the choice as JSON (see
