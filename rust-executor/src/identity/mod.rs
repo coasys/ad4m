@@ -548,14 +548,20 @@ pub fn check_signed_entered<T: serde::Serialize>(
     )
 }
 
-/// [`check_signed_entered`] for the bulk import ([`resolver::check_signed_import_with`]): the
-/// import fetches no log, so a signer the key map does not know leaves its unanchored link
-/// `cantCheck` for the periodic re-check, not `valid`.
+/// [`check_signed_entered`] for the bulk import ([`resolver::check_signed_import_with`]):
+/// `signers` is what the import read about its file's signers before this judgement.
 pub fn check_signed_import<T: serde::Serialize>(
     expr: &Expression<T>,
+    signers: &resolver::ImportSigners,
     received_at: Option<u64>,
 ) -> CheckedLink {
-    resolver::check_signed_import_with(expr, &cache::global_key_map(), received_at, service::now())
+    resolver::check_signed_import_with(
+        expr,
+        &cache::global_key_map(),
+        signers,
+        received_at,
+        service::now(),
+    )
 }
 
 /// [`check_signed_entered`] for a link this executor signs during the call that writes it —
@@ -605,14 +611,10 @@ pub async fn read_logs_of(people: &[&str]) -> Result<(), String> {
     if people.is_empty() {
         return Ok(());
     }
-    #[cfg(test)]
-    if let Ok(resolver) = TEST_RESOLVER.try_with(Arc::clone) {
-        return resolver.read_logs(people).await;
+    match current_resolver() {
+        Some(resolver) => resolver.read_logs(people).await,
+        None => Ok(()),
     }
-    let Some(service) = SERVICE.get() else {
-        return Ok(());
-    };
-    service.resolver.read_logs(people).await
 }
 
 /// Fills the key map for the signers of `links` before they are checked and stored: the key
@@ -625,27 +627,32 @@ pub async fn read_logs_of(people: &[&str]) -> Result<(), String> {
 /// answer for is pending ([`cache::KeyMap::hold`]), so its link is `CantCheck`, however long
 /// the prepare took.
 pub async fn prepare_link_signers(links: &[LinkExpression]) -> cache::PendingHold {
+    match current_resolver() {
+        Some(resolver) => resolver.prepare(&signers_to_prepare(links)).await,
+        None => cache::PendingHold::none(),
+    }
+}
+
+/// The resolver that reads signers' logs: the started module's, `None` before [`init`].
+pub(crate) fn current_resolver() -> Option<Arc<Resolver>> {
     #[cfg(test)]
     if let Ok(resolver) = TEST_RESOLVER.try_with(Arc::clone) {
-        return resolver.prepare(&signers_to_prepare(links)).await;
+        return Some(resolver);
     }
-    let Some(service) = SERVICE.get() else {
-        return cache::PendingHold::none();
-    };
-    service.resolver.prepare(&signers_to_prepare(links)).await
+    SERVICE.get().map(|service| service.resolver.clone())
 }
 
 #[cfg(test)]
 tokio::task_local! {
-    /// Test-only: the resolver [`prepare_link_signers`] uses inside [`with_test_resolver`],
+    /// Test-only: the resolver [`current_resolver`] answers inside [`with_test_resolver`],
     /// in place of the one [`init`] puts in [`SERVICE`]. Scoped to one test's task, so a test
     /// can drive an entry point through the prepare step on a fake store without setting the
     /// process-wide `SERVICE` (a `OnceLock`) under every other test in the binary.
     static TEST_RESOLVER: Arc<Resolver>;
 }
 
-/// Test-only: runs `fut` with `resolver` standing in for the started module's resolver in
-/// [`prepare_link_signers`].
+/// Test-only: runs `fut` with `resolver` standing in for the started module's resolver
+/// ([`current_resolver`]).
 #[cfg(test)]
 pub(crate) async fn with_test_resolver<F: std::future::Future>(
     resolver: Arc<Resolver>,

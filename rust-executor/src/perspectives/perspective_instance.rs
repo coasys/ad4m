@@ -104,6 +104,8 @@ mod import;
 mod language_broadcasts;
 // Committing one queued pending-diff row, a batch at a time.
 mod commit_pending_row;
+// A link re-check's wait for the write in progress.
+mod write_barrier;
 
 #[cfg(test)]
 #[path = "perspective_instance_subscription_tests.rs"]
@@ -4456,6 +4458,7 @@ impl PerspectiveInstance {
                     super::Recheck::Signers(signers) => signers.iter().cloned().collect(),
                     _ => Vec::new(),
                 };
+                self.wait_for_write_in_progress().await?;
                 let mut after: Option<String> = None;
                 loop {
                     let stored = match scope {
