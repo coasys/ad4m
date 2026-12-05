@@ -2,7 +2,7 @@
 
 The executor spawns tasks and reads clocks through `crate::rt`. On native the names are tokio's and `std`'s. On the [web executor](web/README.md) the same names run on the JS event loop.
 
-**Why:** One call site compiles for both targets. The timer clock is separate from `Instant`, so a test that pauses tokio's clock pauses only the timers.
+**Why:** A call site that uses the methods below compiles for both targets. The timer clock is separate from `Instant`, so a test that pauses tokio's clock pauses only the timers.
 
 **Parent:** [Executor](README.md)
 
@@ -12,7 +12,7 @@ The executor spawns tasks and reads clocks through `crate::rt`. On native the na
 |---|---|---|
 | `spawn` | `tokio::spawn`. The future is `Send`. | `wasm_bindgen_futures::spawn_local`. The future need not be `Send`. |
 | `spawn_blocking` | `tokio::task::spawn_blocking` | Runs the closure at once, on the caller's stack. The handle is already finished. |
-| `JoinHandle` | tokio's | Drop detaches the task: it runs on. `abort` stops it at its next await. `JoinError::is_panic` is always false: a panic aborts the Wasm module. |
+| `JoinHandle` | tokio's | Drop detaches the task: it runs on. `abort` stops it at its next await. `JoinError` has `is_cancelled` and `is_panic`. There is no panic payload, and `is_panic` is always false: a panic aborts the Wasm module. |
 | `Instant`, `SystemTime`, `UNIX_EPOCH` | `std::time` | `web_time`: `performance.now()` and `Date.now()`. |
 | `TimerInstant`, `sleep`, `sleep_until`, `timeout`, `interval` | `tokio::time` | `wasmtimer`, on `setTimeout`. `sleep_until` takes `TimerInstant`. |
 
