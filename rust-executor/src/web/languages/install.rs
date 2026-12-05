@@ -465,10 +465,9 @@ async fn run_hash_only(address: &str, language_language: &str) -> Result<(), Str
 /// about the meta — and that bundle registers under an address that does
 /// not name it.
 fn require_requested_hash(address: &str, source: &str) -> Result<(), String> {
-    let hash = language_hash(source);
-    if hash != address {
+    if !crate::content_hash::verify_content_address(address, source) {
         return Err(format!(
-            "install_language: hash mismatch for {address} (computed {hash}). \
+            "install_language: hash mismatch for {address}. \
              The language language returned source that does not match \
              the requested content address; refusing to install."
         ));
@@ -564,11 +563,12 @@ async fn run_trusted(
     .await?;
 
     let source = fetch_source(language_language, address).await?;
-    let hash = language_hash(&source);
-    if templated.meta.address != hash {
+    // `templated.meta.address` is what `content_hash` gives the re-templated
+    // bundle; the fetched source must hash to it in whatever format it uses.
+    if !crate::content_hash::verify_content_address(&templated.meta.address, &source) {
         return Err(format!(
-            "Templating of original source language did not result in the same \
-             language hash. Expected: {hash}. Got: {}",
+            "Templating of original source language did not result in the language \
+             at {address}. Re-templated address: {}",
             templated.meta.address
         ));
     }
