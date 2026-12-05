@@ -34,8 +34,9 @@ interface types {
     /// A Decentralized Identifier in any DID method, e.g. "did:key:z6Mk…".
     type did = string;
 
-    /// A Language-scoped address, e.g. "QmAbc123". Combined with a Language
-    /// hash this forms the global Expression URI `<lang-hash>://<address>`.
+    /// A Language-scoped address, e.g. "bafkreiAbc123". Combined with a
+    /// Language hash this forms the global Expression URI
+    /// `<lang-hash>://<address>`.
     type address = string;
 
     /// Cryptographic hash identifying a Language by its compiled bytecode.
@@ -601,8 +602,10 @@ interface runtime-utils {
     /// as a string for the v1.0 JSON-boundary; a future revision with the
     /// Component Model will take `list<u8>`). Output is the deterministic
     /// address string derived from those bytes via the AD4M hash
-    /// algorithm: SHA-256 → CIDv1 (DAG-Protobuf) → base58btc, prefixed
-    /// with "Qm". Every content-addressed Language uses this to compute
+    /// algorithm: SHA-256 multihash → CIDv1 (raw codec 0x55) → base32-lower
+    /// multibase ("bafk…"). Addresses computed before the CIDv1 switch are
+    /// `ad4m-legacy-hash-v0` ("Qmz…") and stay verifiable. Every
+    /// content-addressed Language uses this to compute
     /// Expression addresses; runtimes MUST implement it identically so
     /// two runtimes produce the same address for the same content.
     hash: func(data: string) -> string;

@@ -211,7 +211,7 @@ Expression addresses.
 
 | Method | Mode | Signature | Description |
 |--------|------|-----------|-------------|
-| `hash(data)` | SYNC | `(string) => string` | Canonical AD4M content-address hash. Computes **SHA-256 multihash → CIDv1 with codec `0x00` → base58btc multibase** (which starts with `z`), then prefixes the result with `"Qm"`, so addresses start with `Qmz`. The comment in `utils_extension.rs` says DAG-Protobuf, but DAG-Protobuf is codec `0x70`; the code uses `0x00`. Runtimes MUST implement this identically — two runtimes must produce the same address for the same content, or Expression URLs become non-portable. |
+| `hash(data)` | SYNC | `(string) => string` | Canonical AD4M content-address hash. Computes **SHA-256 multihash → CIDv1 with the raw codec `0x55` → base32-lower multibase**, so addresses start with `bafk`. Runtimes MUST implement this identically — two runtimes must produce the same address for the same content, or Expression URLs become non-portable. |
 
 Legacy log helpers (`consoleLog`, `consoleDebug`, `consoleError`,
 `consoleWarn`) also live on `UTILS` in the reference implementation
@@ -226,8 +226,12 @@ but are not part of the public contract; new Languages should use
 - `hash()` is SYNC, so a browser runtime needs a synchronous SHA-256 —
   a JS/Wasm implementation plus a CIDv1 encoder; Web Crypto's `digest`
   returns a Promise and cannot back it. Node.js runtimes use `crypto` +
-  `multiformats`. The output format (base58btc CIDv1 Qm-prefixed) is
+  `multiformats`. The output format (base32-lower CIDv1 `bafk…`) is
   the contract, not the library.
+- Addresses computed before the CIDv1 switch are
+  **`ad4m-legacy-hash-v0`**: `"Qm"` + base58btc multibase of a CIDv1
+  with codec `0x00` over the same SHA-256 multihash (they start `Qmz`).
+  Verification keeps accepting them; new addresses come from `hash()`.
 
 # Core functions implemented inside `ad4m:host`
 
@@ -502,11 +506,11 @@ globalThis.LANGUAGE_CONTROLLER = {
 };
 
 // 3. Install UTILS (canonical content-address hash)
-//    Output must be the AD4M-canonical format: SHA-256 -> CIDv1 -> base58btc,
-//    prefixed with "Qm". hash() is SYNC, so this needs a synchronous
-//    SHA-256 (JS or Wasm) — Web Crypto's digest is async.
+//    Output must be the AD4M-canonical format: SHA-256 -> CIDv1 (raw codec)
+//    -> base32-lower multibase ("bafk..."). hash() is SYNC, so this needs a
+//    synchronous SHA-256 (JS or Wasm) — Web Crypto's digest is async.
 globalThis.UTILS = {
-    hash: (data) => canonicalAd4mHash(data),  // SHA-256 -> CIDv1 -> "Qm..."
+    hash: (data) => canonicalAd4mHash(data),  // SHA-256 -> CIDv1 -> "bafk..."
 };
 
 // 4. Register the ad4m:host module (bundler alias, custom module
