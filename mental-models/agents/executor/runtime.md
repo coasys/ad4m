@@ -12,7 +12,7 @@ The executor spawns tasks and reads clocks through `crate::rt`. On native the na
 |---|---|---|
 | `spawn` | `tokio::spawn`. The future is `Send`. | `wasm_bindgen_futures::spawn_local`. The future need not be `Send`. |
 | `spawn_blocking` | `tokio::task::spawn_blocking` | Runs the closure at once, on the caller's stack. The handle is already finished. |
-| `JoinHandle` | tokio's | Drop detaches the task: it runs on. `abort` stops it at its next await. `JoinError::is_panic` is always false: a panic aborts the Wasm module. |
+| `JoinHandle` | tokio's | Drop detaches the task: it runs on. `abort` stops it at its next await. `JoinError` has `is_cancelled` and `is_panic`. There is no panic payload, and `is_panic` is always false: a panic aborts the Wasm module. |
 | `JoinSet` | `tokio::task::JoinSet` | A `FuturesUnordered` of `JoinHandle`s over `spawn`. `try_join_next` returns a finished task and does not wait. `join_next` waits, and returns `None` when the set is empty. `abort_all` aborts every task that is still running. A task that already finished keeps its `Ok` result. A task that was still running comes back from `join_next` cancelled. Drop aborts the tasks. |
 | `Instant`, `SystemTime`, `UNIX_EPOCH` | `std::time` | `web_time`: `performance.now()` and `Date.now()`. |
 | `TimerInstant`, `sleep`, `sleep_until`, `timeout`, `interval` | `tokio::time` | One `setTimeout` per pending sleep, cleared when the sleep is dropped. `sleep_until` takes `TimerInstant`. `interval` ticks at once, then every period. |
