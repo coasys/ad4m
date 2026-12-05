@@ -880,7 +880,9 @@ pub async fn refresh_master<R: ExecutorRpc>(
 /// device's inbox ([`ViaExecutor::waiting_masters`]): a take whose record write failed leaves
 /// its message there, and a later take would store the removed key again. A failed read or
 /// acknowledgement is the answer, with the key still in the vault, so the caller calls again.
-/// A key a holder sends after the removal is a new delivery.
+/// A key a holder sends after the removal is a new delivery. Only [`crate::WithEncKey`] names a
+/// message's kind, so through a plain executor connection the removal acknowledges nothing: no
+/// app takes a master key through one.
 ///
 /// The forget is [`Vault::forget_master_at`] the custody epoch read before the
 /// check, so a key another app sharing the vault installed in between, the same one
