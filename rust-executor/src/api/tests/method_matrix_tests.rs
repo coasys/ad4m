@@ -1699,6 +1699,98 @@ async fn perspective_get_answers_null_and_query_links_404_for_another_users_pers
     world.remove().await;
 }
 
+/// `perspective.status` answers the perspective's owner and the operator, and another user
+/// as if the perspective were missing.
+#[tokio::test]
+async fn perspective_status_answers_its_owner_and_the_operator_and_404_to_another_user() {
+    let world = World::new().await;
+    let map = build_handler_map();
+    let query = perspective_query_capability(vec!["*".into()]);
+    let caller = |who: Caller| Arc::new(context(who, Some(query.clone())));
+    let mine = world.users_own.clone();
+
+    let status = map
+        .dispatch(
+            "perspective.status",
+            json!({ "uuid": mine }),
+            caller(Caller::User),
+        )
+        .await
+        .expect("its owner reads its status");
+    assert_eq!(status["uuid"], json!(mine));
+    assert_eq!(status["state"], json!("PRIVATE"));
+    assert_eq!(status["sharedWith"], json!(1));
+    assert_eq!(status["outbound"]["queuedDiffs"], json!(0));
+    assert_eq!(status["store"]["links"], json!(0));
+    assert!(
+        status.get("language").is_none(),
+        "a private perspective has no link language: {status}"
+    );
+
+    let operator = map
+        .dispatch(
+            "perspective.status",
+            json!({ "uuid": mine }),
+            caller(Caller::Operator),
+        )
+        .await
+        .expect("the operator reads any perspective's status");
+    assert_eq!(operator["uuid"], json!(mine));
+
+    let err = map
+        .dispatch(
+            "perspective.status",
+            json!({ "uuid": mine }),
+            caller(Caller::OtherUser),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.code, err.message),
+        (404, format!("Perspective {mine} not found")),
+        "another user's perspective answers as a missing one"
+    );
+    world.remove().await;
+}
+
+/// `perspective.languageLog` has the access of `perspective.status`: its owner and the
+/// operator get past the access check (to the answer for a perspective with no link
+/// language), another user gets a 404.
+#[tokio::test]
+async fn perspective_language_log_answers_its_owner_and_the_operator_and_404_to_another_user() {
+    let world = World::new().await;
+    let map = build_handler_map();
+    let query = perspective_query_capability(vec!["*".into()]);
+    let caller = |who: Caller| Arc::new(context(who, Some(query.clone())));
+    let mine = world.users_own.clone();
+    let params = json!({ "uuid": mine, "after": 0, "minLevel": "warn" });
+
+    for who in [Caller::User, Caller::Operator] {
+        let err = map
+            .dispatch("perspective.languageLog", params.clone(), caller(who))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code, err.message),
+            (
+                400,
+                format!("Perspective {mine} is not a neighbourhood: it has no link language")
+            ),
+        );
+    }
+
+    let err = map
+        .dispatch("perspective.languageLog", params, caller(Caller::OtherUser))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.code, err.message),
+        (404, format!("Perspective {mine} not found")),
+        "another user's perspective answers as a missing one"
+    );
+    world.remove().await;
+}
+
 /// `perspective.all` is `Guard::CapAnyPointer`: perspective READ on one pointer admits a
 /// caller (an AI session scoped to one perspective; the handler narrows its answer to the
 /// pointers it may read), `*` admits as before, and a caller with no perspective READ at

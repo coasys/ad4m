@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-248 methods: Cap 85, CapAnyPointer 1, Executor 43, Open 9, Operator 38, Owns 64, UserLoginOrOperator 1, UserOrOperator 7. Local only (the operator on this machine): 13.
+250 methods: Cap 85, CapAnyPointer 1, Executor 43, Open 9, Operator 38, Owns 66, UserLoginOrOperator 1, UserOrOperator 7. Local only (the operator on this machine): 13.
 
 | Method | Guard |
 |---|---|
@@ -353,6 +353,7 @@ the guard checked:
 | `perspective.get` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
 | `perspective.getSubjectData` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.interpretationOverlays` | `Owns(Perspective uuid, perspective:READ)` |
+| `perspective.languageLog` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.linkMutations` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.mintFlowReceipt` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.modelQuery` | `Owns(Perspective uuid, perspective:READ)` |
@@ -375,6 +376,7 @@ the guard checked:
 | `perspective.runInterpretationWithHarness` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.shapes` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.snapshot` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
+| `perspective.status` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.subjectClassesOf` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.subscribe` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.update` | `Owns(Perspective uuid, perspective:UPDATE)` |

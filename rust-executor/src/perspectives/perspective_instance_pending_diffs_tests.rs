@@ -438,6 +438,68 @@ async fn a_restart_sends_the_diffs_the_language_did_not_accept() {
     );
 }
 
+/// The status's outbound figures follow the queue: a failed commit queues its diff and
+/// records the error; the drain empties the queue, parks the refused diff and records the
+/// accepted commit in place of the error.
+#[tokio::test(start_paused = true)]
+async fn the_status_counts_follow_commits_and_refusals() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    perspective.set_immediate_commits(10).await;
+    let empty = perspective
+        .status(&crate::perspectives::sparql_store::EvalStop::none())
+        .await
+        .unwrap()
+        .outbound;
+    assert_eq!(empty, status::OutboundStatus::default());
+
+    fake.down.store(true, Ordering::SeqCst);
+    perspective.commit(&add("first")).await.unwrap();
+    perspective.commit(&add(REFUSED)).await.unwrap();
+    let failing = perspective
+        .status(&crate::perspectives::sparql_store::EvalStop::none())
+        .await
+        .unwrap()
+        .outbound;
+    assert_eq!((failing.queued_diffs, failing.parked_diffs), (2, 0));
+    assert!(failing.queued_bytes > 0);
+    assert_eq!(failing.last_commit_at, None);
+    assert!(
+        failing
+            .last_commit_error
+            .as_deref()
+            .is_some_and(|e| e.contains("link server unreachable")),
+        "{failing:?}"
+    );
+
+    enqueue(&perspective, &add("after"));
+    fake.down.store(false, Ordering::SeqCst);
+    let task = start_loop(&perspective);
+    let drained = run_until(Duration::from_secs(60), || pending(&perspective) == 0).await;
+    task.abort();
+    assert!(drained.is_some(), "{} still pending", pending(&perspective));
+
+    let drained = perspective
+        .status(&crate::perspectives::sparql_store::EvalStop::none())
+        .await
+        .unwrap()
+        .outbound;
+    assert_eq!(
+        (
+            drained.queued_diffs,
+            drained.queued_bytes,
+            drained.parked_diffs
+        ),
+        (0, 0, 1),
+        "the refused diff is parked, the others went"
+    );
+    assert!(drained.last_commit_at.is_some());
+    assert_eq!(
+        drained.last_commit_error, None,
+        "an accepted commit clears the error"
+    );
+}
+
 /// A success resets the backoff: a second outage starts again from 100 ms
 /// instead of the 30 s the first one reached.
 #[tokio::test(start_paused = true)]

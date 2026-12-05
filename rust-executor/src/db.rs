@@ -126,6 +126,17 @@ pub struct ComputeLogEntry {
     pub credits_after: f64,
 }
 
+/// The `perspective_diff` rows of one perspective, counted without parsing a row.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PendingDiffCounts {
+    /// Rows the commit loop still sends.
+    pub queued: u64,
+    /// The stored length of the queued rows' additions and removals.
+    pub queued_bytes: u64,
+    /// Rows taken out of the queue after a refusal, never sent again.
+    pub parked: u64,
+}
+
 /// One `flow_replica_state` row. `current_state` is `None` for a row seeded
 /// at mint and not derived yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2186,6 +2197,29 @@ impl Ad4mDb {
             params![perspective_uuid],
         )?;
         Ok(())
+    }
+
+    /// How many rows of the perspective are queued, their stored bytes, and how many are
+    /// parked. One aggregate over the perspective's rows; none is parsed.
+    pub fn pending_diff_counts(&self, perspective_uuid: &str) -> Ad4mDbResult<PendingDiffCounts> {
+        let counts = self.conn.query_row(
+            "SELECT
+                COALESCE(SUM(is_pending = 1), 0),
+                COALESCE(SUM(CASE WHEN is_pending = 1
+                    THEN length(CAST(additions AS BLOB)) + length(CAST(removals AS BLOB))
+                    ELSE 0 END), 0),
+                COALESCE(SUM(is_pending = 0), 0)
+             FROM perspective_diff WHERE perspective = ?1",
+            params![perspective_uuid],
+            |row| {
+                Ok(PendingDiffCounts {
+                    queued: row.get(0)?,
+                    queued_bytes: row.get(1)?,
+                    parked: row.get(2)?,
+                })
+            },
+        )?;
+        Ok(counts)
     }
 
     /// Take diffs out of the pending queue without deleting them: the commit

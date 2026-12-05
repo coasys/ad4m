@@ -290,19 +290,28 @@ pub(crate) fn query_deadline() -> Duration {
     )
 }
 
-/// The gate one WS query call runs under: the configured deadline, the
-/// request's cancel (`request.cancel` + the connection closing), and one of
-/// the connection's running-query slots. Waiting for the slot is part of the
-/// call, so a `request.cancel` drops it here like anywhere else. The deadline
-/// starts once the slot is held: time spent queued behind other evals is not
-/// the query's own. Drop the gate to stop the eval.
-///
-/// The call counts as one query of `perspective` and of the caller's agent
-/// (`GET /metrics`) from the slot on, until its evals have ended.
+/// The gate one WS query call runs under: [`read_gate`], and the call counts as one query of
+/// `perspective` and of the caller's agent (`GET /metrics`) from the slot on, until its evals
+/// have ended.
 pub(crate) async fn query_gate(
     ctx: &crate::types::domain::RequestContext,
     perspective: &crate::perspectives::perspective_instance::PerspectiveInstance,
 ) -> EvalGate {
+    let mut gate = read_gate(ctx).await;
+    gate.time_query(crate::metrics::QueryTimer::start(
+        perspective.metrics.clone(),
+        ctx.session.acts_as_did().as_deref(),
+    ));
+    gate
+}
+
+/// The gate one WS read of the store runs under: the configured deadline, the request's
+/// cancel (`request.cancel` + the connection closing), and one of the connection's
+/// running-query slots. Waiting for the slot is part of the call, so a `request.cancel` drops
+/// it here like anywhere else. The deadline starts once the slot is held: time spent queued
+/// behind other evals is not the read's own. Drop the gate to stop the eval. Not a client
+/// query: [`query_gate`] adds that.
+pub(crate) async fn read_gate(ctx: &crate::types::domain::RequestContext) -> EvalGate {
     let mut permit = None;
     if let Some(slots) = ctx.query_slots.clone() {
         let cancelled = ctx.cancel_token.clone();
@@ -325,10 +334,6 @@ pub(crate) async fn query_gate(
     if let Some(permit) = permit {
         gate.hold_slot(permit);
     }
-    gate.time_query(crate::metrics::QueryTimer::start(
-        perspective.metrics.clone(),
-        ctx.session.acts_as_did().as_deref(),
-    ));
     gate
 }
 
@@ -1014,16 +1019,7 @@ fn added_delta(tx: &Transaction<'_>, links: &[LinkExpression]) -> Result<WriteDe
     let mut reifiers = std::collections::HashSet::new();
     for link in links {
         let reifier = make_reifier_iri(link);
-        let stored = tx
-            .quads_for_pattern(
-                Some(reifier.as_ref().into()),
-                None,
-                None,
-                Some(GraphNameRef::DefaultGraph),
-            )
-            .next()
-            .is_some();
-        if stored || !reifiers.insert(reifier.clone()) {
+        if holds_reifier(tx, &reifier) || !reifiers.insert(reifier.clone()) {
             return Ok(WriteDelta::Other);
         }
         let (source, predicate, target) = make_direct_triple(link);
@@ -1035,6 +1031,20 @@ fn added_delta(tx: &Transaction<'_>, links: &[LinkExpression]) -> Result<WriteDe
         });
     }
     Ok(WriteDelta::Added(added))
+}
+
+/// Whether `tx` holds a link with `reifier`, its own writes included.
+fn holds_reifier(tx: &Transaction<'_>, reifier: &NamedNode) -> bool {
+    // Only the reifier's own `rdf:reifies` annotation: another link may use this IRI as
+    // its source, and that triple does not mean this link is stored.
+    tx.quads_for_pattern(
+        Some(reifier.as_ref().into()),
+        Some(NamedNodeRef::new_unchecked(RDF_REIFIES)),
+        None,
+        Some(GraphNameRef::DefaultGraph),
+    )
+    .next()
+    .is_some()
 }
 
 /// Which proof annotations an insert may write on `reifier` (#1146), as `tx`
@@ -1134,10 +1144,24 @@ fn is_stored_local(tx: &Transaction<'_>, link: &LinkExpression) -> Result<bool, 
         .any(|s| s == local))
 }
 
+/// What a link language's write did to the store
+/// ([`SparqlStore::add_remote_link`], [`SparqlStore::remove_remote_link`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteWrite {
+    /// The store holds the link as `Local`: left alone (#1146).
+    Local,
+    /// Applied, but the store held the link before an addition, or did not
+    /// hold it before a removal: the links it holds are the same.
+    Unchanged,
+    /// The link was added or removed.
+    Changed,
+}
+
 /// Remove all quads of `link` in `tx`: its reifier with its annotations,
 /// and the direct triple unless another reifier still references it. The
 /// transaction reads its own removals, so this reifier no longer counts.
-fn remove_link_quads(tx: &mut Transaction<'_>, link: &LinkExpression) -> Result<(), Error> {
+/// Returns whether `tx` held the reifier.
+fn remove_link_quads(tx: &mut Transaction<'_>, link: &LinkExpression) -> Result<bool, Error> {
     let reifier_iri = make_reifier_iri(link);
 
     // 1. Remove all quads where reifier is subject (metadata + rdf:reifies)
@@ -1174,7 +1198,7 @@ fn remove_link_quads(tx: &mut Transaction<'_>, link: &LinkExpression) -> Result<
             Term::NamedNode(n) => TermRef::NamedNode(n.as_ref()),
             Term::Literal(l) => TermRef::Literal(l.as_ref()),
             Term::BlankNode(b) => TermRef::BlankNode(b.as_ref()),
-            Term::Triple(_) => return Ok(()),
+            Term::Triple(_) => return Ok(!quads.is_empty()),
         };
         tx.remove(QuadRef::new(
             source.as_ref(),
@@ -1183,7 +1207,7 @@ fn remove_link_quads(tx: &mut Transaction<'_>, link: &LinkExpression) -> Result<
             GraphNameRef::DefaultGraph,
         ));
     }
-    Ok(())
+    Ok(!quads.is_empty())
 }
 
 /// The storage footprint of a link write: the quads it stores, and the
@@ -1569,6 +1593,10 @@ pub const SPARQL_STORE_MAX_OPEN_FILES: u32 = 266;
 /// (#1462) raises it.
 pub const SPARQL_STORE_FD_BUDGET: usize = 274;
 
+/// The write generation a [`SparqlStore::link_counts`] result was counted at, and the result
+/// `(held, shared)`.
+type CountedLinks = (u64, (u64, u64));
+
 /// Oxigraph-backed SPARQL store for AD4M link data.
 /// Uses RDF 1.2 reifiers: direct triples in default graph with metadata
 /// attached via `rdf:reifies` triple terms.
@@ -1605,6 +1633,9 @@ pub struct SparqlStore {
     /// that kept a result can read only what was added since
     /// ([`Self::additions_since`]).
     write_log: Arc<Mutex<WriteLog>>,
+    /// The last [`Self::link_counts`] and the write generation it was counted at. Its lock
+    /// lets one count run at a time; the callers that wait for it take its result.
+    link_counts: Arc<tokio::sync::Mutex<Option<CountedLinks>>>,
     /// Test-only: every read query's text, in order, shared across clones, so a test can
     /// assert which store queries a pipeline ran (see [`SparqlStore::queries_run`]).
     #[cfg(test)]
@@ -1612,9 +1643,9 @@ pub struct SparqlStore {
     /// Test-only: each SELECT's text with the number of rows it returned.
     #[cfg(test)]
     query_rows: Arc<Mutex<Vec<(String, usize)>>>,
-    /// Test-only: how many index scans `query_links` and
-    /// `query_links_top_n_by_timestamp` ran, shared across clones. They do not
-    /// go through the query log.
+    /// Test-only: how many index scans `query_links`,
+    /// `query_links_top_n_by_timestamp` and `link_counts` ran, shared across
+    /// clones. They do not go through the query log.
     #[cfg(test)]
     link_scans: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -2414,6 +2445,7 @@ impl SparqlStore {
             _open: Arc::new(crate::metrics::OpenStore::open()),
             writes: Arc::new(tokio::sync::watch::Sender::new(0)),
             write_log: Arc::new(Mutex::new(WriteLog::default())),
+            link_counts: Arc::new(tokio::sync::Mutex::new(None)),
             #[cfg(test)]
             query_log: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
@@ -2489,7 +2521,7 @@ impl SparqlStore {
     }
 
     /// [`Self::insert_link_triples`]; with `skip_local`, a link this store
-    /// holds as `Local` is left alone and `false` returned (#1146). The
+    /// holds as `Local` is left alone (#1146). The
     /// check and the write are one transaction under the writer lock, so no
     /// other write lands between them.
     fn write_link(
@@ -2497,7 +2529,7 @@ impl SparqlStore {
         link: &LinkExpression,
         skip_local: bool,
         own: bool,
-    ) -> Result<bool, Error> {
+    ) -> Result<RemoteWrite, Error> {
         // Status must be decided by the caller, not defaulted here. A silent
         // `None => Shared` fallback would let any write path that forgot to
         // set it mislabel a local link as shared — the kind of quiet
@@ -2520,13 +2552,17 @@ impl SparqlStore {
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
         let mut tx = self.store.start_transaction()?;
         if skip_local && is_stored_local(&tx, link)? {
-            return Ok(false);
+            return Ok(RemoteWrite::Local);
         }
         let delta = added_delta(&tx, std::slice::from_ref(link))?;
+        let write = match delta {
+            WriteDelta::Added(_) => RemoteWrite::Changed,
+            WriteDelta::Other => RemoteWrite::Unchanged,
+        };
         write_link_quads(&mut tx, link, status, own)?;
         tx.commit()?;
         self.note_write(delta);
-        Ok(true)
+        Ok(write)
     }
 
     /// Insert triples for a link into the store, as this executor's own write:
@@ -2548,8 +2584,9 @@ impl SparqlStore {
     }
 
     /// A link language's addition: insert `link` unless this store holds it
-    /// as `Local` (#1146). Returns whether it was inserted.
-    pub(crate) fn add_remote_link(&self, link: &LinkExpression) -> Result<bool, Error> {
+    /// as `Local` (#1146). A link the store held already is written again: its
+    /// proof may be judged anew.
+    pub(crate) fn add_remote_link(&self, link: &LinkExpression) -> Result<RemoteWrite, Error> {
         self.write_link(link, true, false)
     }
 
@@ -2584,8 +2621,8 @@ impl SparqlStore {
     }
 
     /// A link language's removal: remove `link` unless this store holds it
-    /// as `Local` (#1146). Returns whether it was applied.
-    pub(crate) fn remove_remote_link(&self, link: &LinkExpression) -> Result<bool, Error> {
+    /// as `Local` (#1146).
+    pub(crate) fn remove_remote_link(&self, link: &LinkExpression) -> Result<RemoteWrite, Error> {
         self.delete_link(link, true)
     }
 
@@ -2632,15 +2669,16 @@ impl SparqlStore {
         Ok(())
     }
 
-    /// Remove all triples for a link from the store.
-    pub fn remove_link(&self, link: &LinkExpression) -> Result<(), Error> {
-        self.delete_link(link, false).map(|_| ())
+    /// Remove all triples for a link from the store. `true` when the store held it.
+    pub fn remove_link(&self, link: &LinkExpression) -> Result<bool, Error> {
+        self.delete_link(link, false)
+            .map(|write| write == RemoteWrite::Changed)
     }
 
     /// [`Self::remove_link`]; with `skip_local`, a link this store holds as
-    /// `Local` is left alone and `false` returned (#1146), checked in the
-    /// same transaction as the removal.
-    fn delete_link(&self, link: &LinkExpression, skip_local: bool) -> Result<bool, Error> {
+    /// `Local` is left alone (#1146), checked in the same transaction as the
+    /// removal.
+    fn delete_link(&self, link: &LinkExpression, skip_local: bool) -> Result<RemoteWrite, Error> {
         // No link in the metadata vocabulary was stored, and removing one
         // would delete the annotation it names on another link's reifier.
         refuse_link_metadata(link)?;
@@ -2652,12 +2690,16 @@ impl SparqlStore {
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
         let mut tx = self.store.start_transaction()?;
         if skip_local && is_stored_local(&tx, link)? {
-            return Ok(false);
+            return Ok(RemoteWrite::Local);
         }
-        remove_link_quads(&mut tx, link)?;
+        let held = remove_link_quads(&mut tx, link)?;
         tx.commit()?;
         self.note_write(WriteDelta::Other);
-        Ok(true)
+        Ok(if held {
+            RemoteWrite::Changed
+        } else {
+            RemoteWrite::Unchanged
+        })
     }
 
     /// Apply a diff in one transaction, removals before additions. Removal
@@ -2668,12 +2710,14 @@ impl SparqlStore {
     /// vocabulary fails the whole diff, as `add_link` and `remove_link` refuse it.
     /// `own`: as [`write_link_quads`] takes it — true only for proofs this executor
     /// created during the call that writes the diff (`add_link` vs `add_link_supplied`).
+    /// Returns the links it changed, `(added, removed)`: a removal the store held, an
+    /// addition it did not hold.
     pub fn apply_diff(
         &self,
         removals: &[LinkExpression],
         additions: &[LinkExpression],
         own: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<(usize, usize), Error> {
         for link in removals.iter().chain(additions) {
             refuse_link_metadata(link)?;
         }
@@ -2692,9 +2736,11 @@ impl SparqlStore {
         } else {
             WriteDelta::Other
         };
+        let mut removed = 0;
         for link in removals {
-            remove_link_quads(&mut tx, link)?;
+            removed += usize::from(remove_link_quads(&mut tx, link)?);
         }
+        let mut added = 0;
         for link in additions {
             let Some(status) = link.status.as_ref() else {
                 log::warn!(
@@ -2705,11 +2751,12 @@ impl SparqlStore {
                 );
                 continue;
             };
+            added += usize::from(!holds_reifier(&tx, &make_reifier_iri(link)));
             write_link_quads(&mut tx, link, status, own)?;
         }
         tx.commit()?;
         self.note_write(delta);
-        Ok(())
+        Ok((added, removed))
     }
 
     /// Return all links in the store using a SPARQL 1.2 reifier query.
@@ -3349,6 +3396,76 @@ impl SparqlStore {
             literal(status_str(&LinkStatus::Shared)).as_ref(),
             GraphNameRef::DefaultGraph,
         ))?)
+    }
+
+    /// `(links, shared)`: how many links the store holds, and how many of them are Shared,
+    /// as of the call or later. A count made after the last write is reused; otherwise one
+    /// count runs on a blocking thread, one at a time per store, and the callers that waited
+    /// for it take its result. The count ends when `stop` fires, and holds `stop`'s slot
+    /// until it has ended.
+    pub(crate) async fn link_counts(&self, stop: &EvalStop) -> Result<(u64, u64), Error> {
+        let arrived = self.write_generation();
+        let mut last = stop
+            .race("link count", self.link_counts.clone().lock_owned())
+            .await?;
+        if let Some((counted_at, counts)) = *last {
+            // Counted at `arrived` or later: every write before this call is in it.
+            if counted_at >= arrived {
+                return Ok(counts);
+            }
+        }
+        let store = self.clone();
+        let stop = stop.clone();
+        tokio::task::spawn_blocking(move || {
+            let generation = store.write_generation();
+            let counts = store.count_links(&stop)?;
+            *last = Some((generation, counts));
+            Ok(counts)
+        })
+        .await?
+    }
+
+    /// The scan behind [`Self::link_counts`]: index scans over the status annotations,
+    /// without a query. A link stated both Local and Shared counts as Shared, as a read
+    /// takes it.
+    fn count_links(&self, stop: &EvalStop) -> Result<(u64, u64), Error> {
+        #[cfg(test)]
+        self.count_link_scan();
+        let status = NamedNodeRef::new_unchecked(ONT_STATUS);
+        let shared_status = literal(status_str(&LinkStatus::Shared));
+        let local_status = literal(status_str(&LinkStatus::Local));
+        // One atomic load per row.
+        let stopped = || stop.stopped_err("link count").map_or(Ok(()), Err);
+        let mut shared = 0;
+        for quad in self.store.quads_for_pattern(
+            None,
+            Some(status),
+            Some(shared_status.as_ref().into()),
+            Some(GraphNameRef::DefaultGraph),
+        ) {
+            quad?;
+            shared += 1;
+            stopped()?;
+        }
+        let mut local_only = 0;
+        for quad in self.store.quads_for_pattern(
+            None,
+            Some(status),
+            Some(local_status.as_ref().into()),
+            Some(GraphNameRef::DefaultGraph),
+        ) {
+            let quad = quad?;
+            stopped()?;
+            if !self.store.contains(QuadRef::new(
+                quad.subject.as_ref(),
+                status,
+                shared_status.as_ref(),
+                GraphNameRef::DefaultGraph,
+            ))? {
+                local_only += 1;
+            }
+        }
+        Ok((shared + local_only, shared))
     }
 
     /// `(predicate, other end)` of every link triple with `node` at either
@@ -4192,6 +4309,23 @@ mod tests {
         SparqlStore::new(None).unwrap()
     }
 
+    #[test]
+    fn apply_diff_counts_a_link_whose_reifier_another_link_names_as_its_source() {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        let b = make_link(&signer, "ad4m://b", "ad4m://p", "ad4m://c");
+        // A link about B, held before B: its direct triple has B's reifier as subject.
+        let about_b = make_link(
+            &signer,
+            make_reifier_iri(&b).as_str(),
+            "ad4m://note",
+            "ad4m://x",
+        );
+        assert_eq!(svc.apply_diff(&[], &[about_b], false).unwrap(), (1, 0));
+        assert_eq!(svc.apply_diff(&[], &[b.clone()], false).unwrap(), (1, 0));
+        assert_eq!(svc.apply_diff(&[], &[b], false).unwrap(), (0, 0));
+    }
+
     /// `apply_diff` removes before it adds, so a link removed and re-added
     /// unchanged in the same diff (same reifier) stays, a re-add of its triple
     /// with a new timestamp stays beside it, a replaced value is swapped, and
@@ -4233,12 +4367,29 @@ mod tests {
         );
         let mut no_status = make_link(&signer, "ad4m://n", "ad4m://other", "ad4m://x");
         no_status.status = None;
-        svc.apply_diff(
-            &[kept.clone(), old],
-            &[kept_again, new, kept.clone(), no_status],
-            false,
-        )
-        .unwrap();
+        let (added, removed) = svc
+            .apply_diff(
+                &[kept.clone(), old],
+                &[
+                    kept_again,
+                    new.clone(),
+                    kept.clone(),
+                    no_status,
+                    new.clone(),
+                ],
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            (added, removed),
+            (3, 2),
+            "the second `new` and the status-less link change nothing"
+        );
+        assert_eq!(
+            svc.apply_diff(&[], &[new], false).unwrap(),
+            (0, 0),
+            "a link held already"
+        );
 
         let mut targets: Vec<(String, String)> = svc
             .get_links_by_source(&EvalStop::none(), "ad4m://n")
@@ -5216,8 +5367,8 @@ mod tests {
             let since = now_ms();
             pause();
             if remote {
-                assert!(svc.remove_remote_link(&link).unwrap());
-                assert!(svc.add_remote_link(&link).unwrap());
+                assert_eq!(svc.remove_remote_link(&link).unwrap(), RemoteWrite::Changed);
+                assert_eq!(svc.add_remote_link(&link).unwrap(), RemoteWrite::Changed);
             } else {
                 let one = std::slice::from_ref(&link);
                 svc.apply_diff(one, one, false).unwrap();
@@ -5821,7 +5972,7 @@ mod tests {
             )
         };
         let counted = (Some(LinkVerdict::Valid), Some(true), Some(person.clone()));
-        assert!(svc.add_remote_link(&link).unwrap());
+        assert_eq!(svc.add_remote_link(&link).unwrap(), RemoteWrite::Changed);
         assert_eq!(judged(&svc), counted);
 
         // The log leaves the key map: the link alone would judge `cantCheck` now.
@@ -5830,7 +5981,7 @@ mod tests {
             link.check_entered(None, None).verdict,
             LinkVerdict::CantCheck
         );
-        assert!(svc.add_remote_link(&link).unwrap());
+        assert_eq!(svc.add_remote_link(&link).unwrap(), RemoteWrite::Unchanged);
         assert_eq!(judged(&svc), counted, "the stored valid stays");
         svc.rejudge_link(&link).unwrap();
         assert_eq!(judged(&svc), counted, "a re-check write keeps it too");
@@ -5838,7 +5989,7 @@ mod tests {
         // The log comes back with the device revoked at seq 1, after the anchor.
         log.revoke_d1();
         publish(&log, 1);
-        assert!(svc.add_remote_link(&link).unwrap());
+        assert_eq!(svc.add_remote_link(&link).unwrap(), RemoteWrite::Unchanged);
         assert_eq!(judged(&svc), counted, "counted before the revocation");
         map.forget(&log.scid());
     }
@@ -5883,7 +6034,7 @@ mod tests {
             status: Some(LinkStatus::Shared),
         };
         let svc = new_service();
-        assert!(svc.add_remote_link(&link).unwrap());
+        assert_eq!(svc.add_remote_link(&link).unwrap(), RemoteWrite::Changed);
         let links = svc.get_all_links(&EvalStop::none()).unwrap();
         assert_eq!(links[0].verdict, Some(LinkVerdict::Flagged));
         assert_eq!(links[0].person, None);
@@ -8407,6 +8558,70 @@ mod tests {
         assert!(store.holds_shared(&read_back).unwrap());
         assert!(!store.holds_shared(&local).unwrap());
         assert!(!store.holds_shared(&removed).unwrap());
+    }
+
+    /// `link_counts` counts each held link once, Shared ones apart, and not a removed one.
+    #[tokio::test]
+    async fn link_counts_count_held_links_and_the_shared_ones() {
+        let signer = TestSigner::generate();
+        let store = new_service();
+        let none = EvalStop::none();
+        assert_eq!(store.link_counts(&none).await.unwrap(), (0, 0));
+        let shared = make_link(&signer, "ad4m://s", "test://pred", "test://shared");
+        let local = LinkExpression {
+            status: Some(LinkStatus::Local),
+            ..make_link(&signer, "ad4m://s", "test://pred", "test://local")
+        };
+        let removed = make_link(&signer, "ad4m://s", "test://pred", "test://removed");
+        for link in [&shared, &local, &removed] {
+            store.add_link(link).unwrap();
+        }
+        assert_eq!(store.link_counts(&none).await.unwrap(), (3, 2));
+        store.remove_link(&removed).unwrap();
+        assert_eq!(store.link_counts(&none).await.unwrap(), (2, 1));
+    }
+
+    /// A count made after the last write is reused, and callers that arrive together share
+    /// one count; a write makes the next call count again.
+    #[tokio::test]
+    async fn link_counts_scan_once_per_write_and_share_the_scan() {
+        let signer = TestSigner::generate();
+        let store = new_service();
+        let none = EvalStop::none();
+        store
+            .add_link(&make_link(&signer, "ad4m://s", "test://p", "test://a"))
+            .unwrap();
+        let scans = store.link_scans_run();
+        let together = futures::future::join_all((0..8).map(|_| store.link_counts(&none))).await;
+        assert!(together
+            .iter()
+            .all(|counts| counts.as_ref().unwrap() == &(1, 1)));
+        assert_eq!(store.link_scans_run(), scans + 1, "eight callers, one scan");
+        assert_eq!(store.link_counts(&none).await.unwrap(), (1, 1));
+        assert_eq!(store.link_scans_run(), scans + 1, "no write, no scan");
+
+        store
+            .add_link(&make_link(&signer, "ad4m://s", "test://p", "test://b"))
+            .unwrap();
+        assert_eq!(store.link_counts(&none).await.unwrap(), (2, 2));
+        assert_eq!(store.link_scans_run(), scans + 2, "a write, a new scan");
+    }
+
+    /// A fired stop ends the count with the stop's error, and the next call counts.
+    #[tokio::test]
+    async fn a_stopped_link_count_ends_and_keeps_nothing() {
+        let signer = TestSigner::generate();
+        let store = new_service();
+        store
+            .add_link(&make_link(&signer, "ad4m://s", "test://p", "test://a"))
+            .unwrap();
+        let stopped = EvalStop::cancelled();
+        let err = store.count_links(&stopped).unwrap_err();
+        assert!(is_stop_error(&err), "{err:#}");
+        assert!(is_stop_error(
+            &store.link_counts(&stopped).await.unwrap_err()
+        ));
+        assert_eq!(store.link_counts(&EvalStop::none()).await.unwrap(), (1, 1));
     }
 
     #[tokio::test]

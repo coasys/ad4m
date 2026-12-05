@@ -141,6 +141,7 @@ Beside agents, languages and perspectives, the executor holds AI, SFU, Holochain
     - [Neighbourhoods](perspectives/neighbourhoods/README.md)
       - [Publishing and joining](perspectives/neighbourhoods/publishing-and-joining.md)
       - [Neighbourhood sync](perspectives/neighbourhoods/sync.md)
+      - [Neighbourhood status](perspectives/neighbourhoods/status.md)
       - [Presence and signals](perspectives/neighbourhoods/presence-and-signals.md)
       - [Neighbourhood calls](perspectives/neighbourhoods/calls.md)
 - [Glossary](GLOSSARY.md)

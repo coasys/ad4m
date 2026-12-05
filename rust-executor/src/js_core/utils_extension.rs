@@ -33,6 +33,8 @@ fn console_line(level: Level, data: &str) {
         .unwrap()
         .push((level, data.to_string()));
     log!(level, "[JSCORE]: {}", data);
+    // On a language's thread, the line also goes to that language's ring.
+    crate::languages::language_log::push_on_thread(level, data);
 }
 
 #[op2]
