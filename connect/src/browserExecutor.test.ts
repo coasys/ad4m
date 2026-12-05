@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { gzipSync } from 'node:zlib';
+import { createHash } from 'node:crypto';
 import { AgentStatus } from '@coasys/ad4m';
 
 vi.mock('../../package.json', () => ({ version: '0.10.2-staging.3' }));
@@ -37,7 +38,7 @@ vi.mock('./utils', async (importOriginal) => ({
 
 import Ad4mConnect from './core';
 import { Ad4mClient } from '@coasys/ad4m';
-import { assetSource, resolveSeedUrl, hasStoredBrowserSession } from './browserExecutor';
+import { assetSource, resolveSeedUrl, hasStoredBrowserSession, untarGz, paxRecords } from './browserExecutor';
 import { getLocal } from './utils';
 
 const options = (webExecutor: object = {}) => ({
@@ -82,6 +83,50 @@ async function tarGz(files: Record<string, string | Uint8Array>): Promise<ArrayB
   return gz.buffer.slice(gz.byteOffset, gz.byteOffset + gz.byteLength) as ArrayBuffer;
 }
 
+/** The `sha512-<base64>` digest of each file, as the build bakes them (`AD4M_EXECUTOR_DIGESTS`). */
+function digestsOf(files: Record<string, string | Uint8Array>): Record<string, string> {
+  return Object.fromEntries(Object.entries(files).map(([name, content]) =>
+    [name, `sha512-${createHash('sha512').update(content).digest('base64')}`]));
+}
+
+/** The bytes behind a blob: URL the code under test made. */
+async function blobOf(url: string): Promise<Blob> {
+  const blob = (createdBlobs as Map<string, Blob>).get(url);
+  if (!blob) throw new Error(`no blob made for ${url}`);
+  return blob;
+}
+const createdBlobs = new Map<string, Blob>();
+let objectUrlSpy: { mockRestore(): void } | undefined;
+
+/** One raw tar entry: a header with `size` written as given (may be invalid) and `data`. */
+function tarEntry(name: string, data: Uint8Array, opts: { size?: string; type?: string } = {}): number[] {
+  const enc = new TextEncoder();
+  const header = new Array(512).fill(0);
+  const field = (s: string, offset: number, len: number) => {
+    const b = enc.encode(s);
+    for (let i = 0; i < Math.min(len, b.length); i++) header[offset + i] = b[i];
+  };
+  field(name, 0, 100);
+  field('0000644', 100, 8);
+  field(opts.size ?? data.length.toString(8).padStart(11, '0'), 124, 12);
+  header[156] = (opts.type ?? '0').charCodeAt(0);
+  field('ustar', 257, 6);
+  return [...header, ...data, ...new Array((512 - (data.length % 512)) % 512).fill(0)];
+}
+
+function gz(bytes: number[]): ArrayBuffer {
+  const out = gzipSync(new Uint8Array([...bytes, ...new Array(1024).fill(0)]));
+  return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
+}
+
+/** A pax `<length> key=value\n` record, its length counting itself. */
+function paxRecord(key: string, value: string): string {
+  const body = ` ${key}=${value}\n`;
+  let n = body.length + 1;
+  while (String(n).length + body.length !== n) n = String(n).length + body.length;
+  return `${n}${body}`;
+}
+
 const status = (obj: object) => new AgentStatus(obj);
 
 /**
@@ -117,6 +162,13 @@ describe('Run ADAM in this browser', () => {
     tab.onRoleChange = null;
     tab.call.mockImplementation(async (name: string) =>
       name === 'storage.status' ? { backend: 'opfs', persistent: false, skipped: [] } : undefined);
+    createdBlobs.clear();
+    const create = URL.createObjectURL.bind(URL);
+    objectUrlSpy = vi.spyOn(URL, 'createObjectURL').mockImplementation((blob: Blob) => {
+      const url = create(blob);
+      createdBlobs.set(url, blob);
+      return url;
+    });
     // Default seed fetch: return a minimal OK seed so startBrowserTab succeeds.
     // Individual tests that check fetch behaviour override this in their own beforeEach.
     vi.stubGlobal('fetch', vi.fn(() => Promise.resolve({
@@ -124,7 +176,7 @@ describe('Run ADAM in this browser', () => {
       json: () => Promise.resolve({ languageLanguageBundle: 'test-bundle' }),
     })));
   });
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => { vi.unstubAllGlobals(); objectUrlSpy?.mockRestore(); });
 
   it('starts the tab executor with the worker under the asset base and hands its socket to Ad4mClient', async () => {
     agent.status.mockResolvedValue(status({ isInitialized: false, isUnlocked: false }));
@@ -245,37 +297,80 @@ describe('Run ADAM in this browser', () => {
     });
   });
 
-  it('a cross-origin assetBaseUrl loads the worker from a blob: with the real file URLs as assets', async () => {
-    // A Worker script cannot come from another origin: worker.js and the host shim are fetched
-    // and run from blob: URLs; the Wasm files stay where they are (the Worker fetches them
-    // itself, once the probe shows the origin answers this page).
-    agent.status.mockResolvedValue(status({ isInitialized: false, isUnlocked: false }));
+  describe('a cross-origin directory', () => {
+    const FILES: Record<string, string | Uint8Array> = {
+      'worker.js': 'WORKER JS',
+      'web_executor_bg.wasm': new Uint8Array([0, 97, 115, 109]),
+      'brotli_wasm_bg.wasm': new Uint8Array([0, 97, 115, 109, 1]),
+      'ad4m-host-shim.mjs': 'SHIM',
+      'mainnet_seed.json': JSON.stringify({ seed: 1 }),
+    };
+    let served: Record<string, string | Uint8Array>;
     const calls: string[] = [];
-    vi.stubGlobal('fetch', vi.fn(async (url: any) => {
-      const u = String(url);
-      calls.push(u);
-      if (u === 'https://cdn.example/adam/worker.js') return { ok: true, text: async () => 'WORKER JS' } as Response;
-      if (u === 'https://cdn.example/adam/ad4m-host-shim.mjs') return { ok: true, text: async () => 'SHIM' } as Response;
-      if (u.endsWith('.wasm')) return { ok: true } as Response;
-      if (u.endsWith('/mainnet_seed.json')) return { ok: true, json: async () => ({ seed: 1 }) } as Response;
-      throw new Error(`unexpected fetch ${u}`);
-    }));
-    const core = new Ad4mConnect(options({ assetBaseUrl: 'https://cdn.example/adam' }));
-    await core.connectInBrowser();
 
-    const [opts] = startTabExecutor.mock.calls[0] as any[];
-    expect(String(opts.workerUrl)).toMatch(/^blob:/);
-    expect(opts.assets['web_executor_bg.wasm']).toBe('https://cdn.example/adam/web_executor_bg.wasm');
-    expect(opts.assets['brotli_wasm_bg.wasm']).toBe('https://cdn.example/adam/brotli_wasm_bg.wasm');
-    expect(String(opts.assets['ad4m-host-shim.mjs'])).toMatch(/^blob:/);
-    expect(opts.config).toMatchObject({ seed: { seed: 1 } });
-    // The Wasm probes, not downloads: the page fetched them only to check CORS.
-    expect(calls.filter((u) => u.endsWith('web_executor_bg.wasm'))).toHaveLength(1);
+    beforeEach(() => {
+      served = { ...FILES };
+      calls.length = 0;
+      agent.status.mockResolvedValue(status({ isInitialized: false, isUnlocked: false }));
+      vi.stubGlobal('fetch', vi.fn(async (url: any) => {
+        const u = String(url);
+        calls.push(u);
+        const name = u.startsWith('https://cdn.example/adam/') ? u.slice('https://cdn.example/adam/'.length) : '';
+        const body = served[name];
+        if (body === undefined) throw new Error(`unexpected fetch ${u}`);
+        const bytes = typeof body === 'string' ? new TextEncoder().encode(body) : body;
+        return {
+          ok: true,
+          arrayBuffer: async () => bytes.slice().buffer,
+          text: async () => new TextDecoder().decode(bytes),
+          json: async () => JSON.parse(new TextDecoder().decode(bytes)),
+        } as Response;
+      }));
+    });
+
+    it('verifies every file against the baked digests and hands them over as typed blob: URLs', async () => {
+      vi.stubGlobal('AD4M_EXECUTOR_DIGESTS', digestsOf(FILES));
+      const core = new Ad4mConnect(options({ assetBaseUrl: 'https://cdn.example/adam' }));
+      await core.connectInBrowser();
+
+      const [opts] = startTabExecutor.mock.calls[0] as any[];
+      expect(String(opts.workerUrl)).toMatch(/^blob:/);
+      expect((await blobOf(String(opts.workerUrl))).type).toBe('text/javascript');
+      for (const name of ['web_executor_bg.wasm', 'brotli_wasm_bg.wasm']) {
+        expect(opts.assets[name]).toMatch(/^blob:/);
+        expect((await blobOf(opts.assets[name])).type).toBe('application/wasm');
+      }
+      expect((await blobOf(opts.assets['ad4m-host-shim.mjs'])).type).toBe('text/javascript');
+      expect(opts.config).toMatchObject({ seed: { seed: 1 } });
+    });
+
+    it('an app-supplied integrity manifest is used for a cross-origin directory', async () => {
+      const core = new Ad4mConnect(options({ assetBaseUrl: 'https://cdn.example/adam', integrity: digestsOf(FILES) }));
+      await core.connectInBrowser();
+      expect(startTabExecutor).toHaveBeenCalledOnce();
+    });
+
+    for (const name of Object.keys(FILES)) {
+      it(`a tampered ${name} is refused before anything starts`, async () => {
+        vi.stubGlobal('AD4M_EXECUTOR_DIGESTS', digestsOf(FILES));
+        served[name] = typeof FILES[name] === 'string' ? `${FILES[name]} ` : new Uint8Array([9, 9]);
+        const core = new Ad4mConnect(options({ assetBaseUrl: 'https://cdn.example/adam' }));
+        await expect(core.connectInBrowser()).rejects.toThrow(new RegExp(`${name.replace(/\./g, '\\.')}.*digest`));
+        expect(startTabExecutor).not.toHaveBeenCalled();
+      });
+    }
+
+    it('with no digests to check against, a cross-origin directory is refused', async () => {
+      const core = new Ad4mConnect(options({ assetBaseUrl: 'https://cdn.example/adam' }));
+      await expect(core.connectInBrowser()).rejects.toThrow(/digest/);
+      expect(startTabExecutor).not.toHaveBeenCalled();
+    });
   });
 
   it('a cross-origin dir the page cannot read fails with the CORS words', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Failed to fetch'); }));
-    const core = new Ad4mConnect(options({ assetBaseUrl: 'https://cdn.example/adam' }));
+    const core = new Ad4mConnect(options({ assetBaseUrl: 'https://cdn.example/adam', integrity: Object.fromEntries(
+      ['worker.js', 'web_executor_bg.wasm', 'brotli_wasm_bg.wasm', 'ad4m-host-shim.mjs', 'mainnet_seed.json'].map((n) => [n, 'sha512-x'])) }));
     await expect(core.connectInBrowser()).rejects.toThrow(/Access-Control-Allow-Origin/);
     expect(startTabExecutor).not.toHaveBeenCalled();
   });
@@ -448,15 +543,21 @@ describe('Run ADAM in this browser', () => {
     let fetchMock: ReturnType<typeof vi.fn>;
     let tarball: ArrayBuffer;
 
+    const DIST: Record<string, string | Uint8Array> = {
+      'worker.js': 'WORKER JS',
+      'web_executor_bg.wasm': new Uint8Array([1, 2, 3]),
+      'brotli_wasm_bg.wasm': new Uint8Array([4]),
+      'ad4m-host-shim.mjs': 'SHIM',
+      'mainnet_seed.json': JSON.stringify(SEED),
+    };
+    const packageOf = (dist: Record<string, string | Uint8Array>) => tarGz({
+      'package/package.json': '{"name": "@coasys/ad4m-executor"}',
+      ...Object.fromEntries(Object.entries(dist).map(([name, bytes]) => [`package/dist/${name}`, bytes])),
+    });
+
     beforeEach(async () => {
-      tarball = await tarGz({
-        'package/package.json': '{"name": "@coasys/ad4m-executor"}',
-        'package/dist/worker.js': 'WORKER JS',
-        'package/dist/web_executor_bg.wasm': new Uint8Array([1, 2, 3]),
-        'package/dist/brotli_wasm_bg.wasm': new Uint8Array([4]),
-        'package/dist/ad4m-host-shim.mjs': 'SHIM',
-        'package/dist/mainnet_seed.json': JSON.stringify(SEED),
-      });
+      vi.stubGlobal('AD4M_EXECUTOR_DIGESTS', digestsOf(DIST));
+      tarball = await packageOf(DIST);
       fetchMock = vi.fn().mockResolvedValue({ ok: true, arrayBuffer: async () => tarball } as Response);
       vi.stubGlobal('fetch', fetchMock);
       agent.status.mockResolvedValue(status({ isInitialized: false, isUnlocked: false }));
@@ -472,10 +573,44 @@ describe('Run ADAM in this browser', () => {
       expect(String(opts.workerUrl)).toMatch(/^blob:/);
       for (const name of ['web_executor_bg.wasm', 'brotli_wasm_bg.wasm', 'ad4m-host-shim.mjs']) {
         expect(String(opts.assets[name])).toMatch(/^blob:/);
+        // A blob: URL takes no query: the Worker keys the shim itself.
+        expect(new URL(opts.assets[name]).search).toBe('');
       }
+      expect((await blobOf(String(opts.workerUrl))).type).toBe('text/javascript');
+      expect((await blobOf(opts.assets['ad4m-host-shim.mjs'])).type).toBe('text/javascript');
+      expect((await blobOf(opts.assets['web_executor_bg.wasm'])).type).toBe('application/wasm');
       expect(opts.config).toMatchObject({ seed: SEED });
       // The tarball carried the seed: no second fetch.
       expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    for (const name of Object.keys(DIST)) {
+      it(`a package whose ${name} does not match the baked digest is refused`, async () => {
+        tarball = await packageOf({ ...DIST, [name]: typeof DIST[name] === 'string' ? `${DIST[name]}//` : new Uint8Array([7]) });
+        fetchMock.mockResolvedValue({ ok: true, arrayBuffer: async () => tarball } as Response);
+        const core = new Ad4mConnect(packageOptions());
+        await expect(core.connectInBrowser()).rejects.toThrow(new RegExp(`${name.replace(/\./g, '\\.')}.*digest`));
+        expect(startTabExecutor).not.toHaveBeenCalled();
+        expect(URL.createObjectURL).not.toHaveBeenCalled();
+      });
+    }
+
+    it('a build with no baked digests refuses the package', async () => {
+      vi.stubGlobal('AD4M_EXECUTOR_DIGESTS', undefined);
+      const core = new Ad4mConnect(packageOptions());
+      await expect(core.connectInBrowser()).rejects.toThrow(/digest/);
+      expect(startTabExecutor).not.toHaveBeenCalled();
+    });
+
+    it('a duplicate entry of a required file is refused', async () => {
+      const bytes = [
+        ...tarEntry('package/dist/worker.js', new TextEncoder().encode('WORKER JS')),
+        ...tarEntry('package/dist/worker.js', new TextEncoder().encode('EVIL')),
+      ];
+      fetchMock.mockResolvedValue({ ok: true, arrayBuffer: async () => gz(bytes) } as Response);
+      const core = new Ad4mConnect(packageOptions());
+      await expect(core.connectInBrowser()).rejects.toThrow(/twice/);
+      expect(startTabExecutor).not.toHaveBeenCalled();
     });
 
     it('an explicit seedUrl is still fetched and wins over the packaged one', async () => {
@@ -506,11 +641,8 @@ describe('Run ADAM in this browser', () => {
     });
 
     it('a package without a file the Worker needs rejects with its name', async () => {
-      tarball = await tarGz({
-        'package/dist/worker.js': 'WORKER JS',
-        'package/dist/web_executor_bg.wasm': new Uint8Array([1]),
-        'package/dist/ad4m-host-shim.mjs': 'SHIM',
-      });
+      const { 'brotli_wasm_bg.wasm': _, ...rest } = DIST;
+      tarball = await packageOf(rest);
       fetchMock.mockResolvedValue({ ok: true, arrayBuffer: async () => tarball } as Response);
       const core = new Ad4mConnect(packageOptions());
       await expect(core.connectInBrowser()).rejects.toThrow(/brotli_wasm_bg\.wasm/);
@@ -537,5 +669,58 @@ describe('Run ADAM in this browser', () => {
     expect(hasStoredBrowserSession()).toBe(true);
     core.leaveBrowser();
     expect(hasStoredBrowserSession()).toBe(false);
+  });
+
+  describe('untarGz', () => {
+    const enc = new TextEncoder();
+    const WANTED = ['package/dist/worker.js', 'package/dist/mainnet_seed.json'];
+
+    it('a negative size is refused, not looped on', async () => {
+      const bytes = tarEntry('package/dist/worker.js', enc.encode('x'), { size: '-0000000001' });
+      await expect(untarGz(gz(bytes), { keep: WANTED })).rejects.toThrow(/size/);
+    });
+
+    it('a size past the end of the archive is refused', async () => {
+      const bytes = tarEntry('package/dist/worker.js', enc.encode('x'), { size: '77777777777' });
+      await expect(untarGz(gz(bytes), { keep: WANTED })).rejects.toThrow(/size|end/);
+    });
+
+    it('an archive that inflates past the ceiling is refused while streaming', async () => {
+      const big = tarEntry('package/dist/worker.js', new Uint8Array(4 * 1024 * 1024));
+      await expect(untarGz(gz(big), { keep: WANTED, maxInflatedBytes: 1024 * 1024 })).rejects.toThrow(/inflate|larger/);
+    });
+
+    it('a compressed body past its ceiling is refused', async () => {
+      const bytes = tarEntry('package/dist/worker.js', crypto.getRandomValues(new Uint8Array(64 * 1024)));
+      await expect(untarGz(gz(bytes), { keep: WANTED, maxCompressedBytes: 1024 })).rejects.toThrow(/compressed|larger/);
+    });
+
+    it('keeps only the wanted files', async () => {
+      const bytes = [
+        ...tarEntry('package/dist/worker.js', enc.encode('W')),
+        ...tarEntry('package/dist/other.bin', enc.encode('O')),
+      ];
+      const files = await untarGz(gz(bytes), { keep: WANTED });
+      expect([...files.keys()]).toEqual(['package/dist/worker.js']);
+    });
+
+    it('a pax path is read by its record length: a newline in a value does not start a record', async () => {
+      // A comment value that holds what looks like a path record on its own line.
+      const pax = paxRecord('comment', 'x\n30 path=package/dist/mainnet_seed.json') + paxRecord('path', 'package/dist/notes.txt');
+      const bytes = [
+        ...tarEntry('PaxHeader', enc.encode(pax), { type: 'x' }),
+        ...tarEntry('package/dist/whatever', enc.encode('{"evil":true}')),
+      ];
+      const files = await untarGz(gz(bytes), { keep: [...WANTED, 'package/dist/notes.txt'] });
+      expect([...files.keys()]).toEqual(['package/dist/notes.txt']);
+    });
+
+    it('paxRecords parses by length and rejects a malformed record', () => {
+      const value = 'a\nb=c';
+      expect(paxRecords(enc.encode(paxRecord('path', value) + paxRecord('size', '3'))))
+        .toEqual(new Map([['path', value], ['size', '3']]));
+      expect(() => paxRecords(enc.encode('99 path=x\n'))).toThrow(/pax/);
+      expect(() => paxRecords(enc.encode('-5 path=x\n'))).toThrow(/pax/);
+    });
   });
 });

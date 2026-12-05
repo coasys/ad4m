@@ -39,11 +39,19 @@ export type WebExecutorOptions = {
    * Where worker.js, web_executor_bg.wasm, brotli_wasm_bg.wasm and ad4m-host-shim.mjs are
    * served, as a directory of them. Unset, Connect resolves them itself from the
    * `@coasys/ad4m-executor` package matching its build. Relative URLs resolve against
-   * `document.baseURI`. Cross-origin works too: the Worker is run from a blob: URL and the
-   * Wasm files fetched from the origin, which must send `Access-Control-Allow-Origin` for
-   * this page.
+   * `document.baseURI`. Same-origin files load as they are: the app's own deploy decides
+   * what runs. Cross-origin works too: the page fetches every file (the origin must send
+   * `Access-Control-Allow-Origin` for this page), checks each against `integrity` or this
+   * build's baked digests, and runs them from blob: URLs.
    */
   assetBaseUrl?: string | URL;
+  /**
+   * The `sha512-<base64>` digest of each file of a cross-origin `assetBaseUrl` (worker.js,
+   * web_executor_bg.wasm, brotli_wasm_bg.wasm, ad4m-host-shim.mjs, mainnet_seed.json), as
+   * `digests.json` beside them lists. Unset, the digests baked into this Connect build are
+   * used; a build without them refuses a cross-origin or package source.
+   */
+  integrity?: Record<string, string>;
   /** Web Lock / BroadcastChannel name: one executor per name and origin (default `ad4m-web-executor`). */
   name?: string;
   /** IndexedDB database of the core's files (default `ad4m-web`). */

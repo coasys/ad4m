@@ -7,12 +7,13 @@
 //
 // The files (`assetSource`): the `@coasys/ad4m-executor` package of this build's own commit —
 // the pkg.pr.new snapshot a snapshot build is baked with (`AD4M_EXECUTOR_SNAPSHOT`, an esbuild
-// define), else the npm tarball of its version. Either is fetched as one tar+gzip, and the
-// Worker and the files it resolves beside its script are handed over as blob: URLs
-// (`worker-assets.ts` answers them): a Worker script cannot come from another origin, so a
-// blob: it is, and an app's CSP needs `script-src 'self' blob: 'wasm-unsafe-eval'` and
-// `worker-src 'self' blob:`, plus `connect-src` to the package host. Nothing is served from
-// the app's own origin.
+// define), else the npm tarball of its version. Either is fetched as one tar+gzip, each file
+// is checked against the sha512 digests baked into this build (`AD4M_EXECUTOR_DIGESTS`; the
+// publish job builds the executor first), and only then are the Worker and its files handed
+// over as blob: URLs. A Worker script cannot come from another origin, so a blob: it is. A
+// blob: URL is no base, so the Worker gets each file's URL explicitly (`assets`;
+// web-executor/js/worker-assets.ts). CSP: see the README (`blob:` in script-src is then allowed
+// document-wide; same-origin self-hosting needs no `blob:`).
 //   worker.js              the Worker (browser-worker.ts and the wasm-bindgen glue, bundled)
 //   web_executor_bg.wasm   the executor
 //   brotli_wasm_bg.wasm    the Worker's brotli fallback (Chromium has no brotli stream)
@@ -20,11 +21,11 @@
 //   mainnet_seed.json      the bootstrap seed (`config.seed`); not a file the Worker resolves
 //
 // `assetBaseUrl` overrides the source with a directory of those files. Same-origin serves
-// them straight (the Worker may be same-origin only). Cross-origin works the blob way:
-// worker.js and the shim are fetched and run from blob: URLs; the Wasm files are fetched
-// where they are, once a probe shows the origin answers this page — a cross-origin fetch
-// without `Access-Control-Allow-Origin` fails. `pnpm run build:web-executor` in connect/
-// writes the four files to `dist/ad4m-web-executor/` for an app that serves them itself.
+// them straight (the Worker may be same-origin only) and unchecked: the app's own deploy.
+// Cross-origin works the blob way: the page fetches every file, checks it against
+// `options.integrity` or the baked digests, and runs it from a blob: URL. `pnpm run
+// build:web-executor` in connect/ writes the files and their digests.json to
+// `dist/ad4m-web-executor/` for an app that serves them itself.
 
 //@ts-ignore
 import { version } from '../../package.json';
@@ -191,15 +192,91 @@ export function hasStoredBrowserSession(): boolean {
   return readMode() === BROWSER_MODE;
 }
 
-// The package's files and what they are. The Worker resolves the last three beside its own
+// The package's files and what they are. The Worker resolves the middle three beside its own
 // script (`assets` when the script is a blob:); worker.js IS the script, and the seed is not
 // a file the Worker resolves — Connect reads it for `config.seed`.
-const [WORKER_SCRIPT, EXECUTOR_WASM, BROTLI_WASM, HOST_SHIM] =
-  ['worker.js', 'web_executor_bg.wasm', 'brotli_wasm_bg.wasm', 'ad4m-host-shim.mjs'];
+const [WORKER_SCRIPT, EXECUTOR_WASM, BROTLI_WASM, HOST_SHIM, SEED_FILE] =
+  ['worker.js', 'web_executor_bg.wasm', 'brotli_wasm_bg.wasm', 'ad4m-host-shim.mjs', 'mainnet_seed.json'];
 const RESOLVED_FILES = [EXECUTOR_WASM, BROTLI_WASM, HOST_SHIM];
+/** The files the digest manifest covers: everything Connect loads from a package or a cross-origin dir. */
+export const EXECUTOR_FILES = [WORKER_SCRIPT, ...RESOLVED_FILES, SEED_FILE];
+const MIME: Record<string, string> = {
+  [WORKER_SCRIPT]: 'text/javascript',
+  [EXECUTOR_WASM]: 'application/wasm',
+  [BROTLI_WASM]: 'application/wasm',
+  [HOST_SHIM]: 'text/javascript',
+};
 
-/** A `blob:` URL the page hands the Worker, so the Worker's same URL is what it fetches. */
-function blobUrl(contents: BlobPart, type = 'application/octet-stream'): URL {
+// The `sha512-<base64>` digest of each of `EXECUTOR_FILES`, baked into this build by the same
+// job that built the executor package (`webExecutorPlugin.js` reads
+// web-executor/npm/dist/digests.json). This is what binds the files fetched at runtime to this
+// Connect build: the package host serves them, but only bytes this build was made with run.
+declare const AD4M_EXECUTOR_DIGESTS: Record<string, string> | undefined;
+
+/** The baked digests, or undefined in a build made without the executor package (dev). */
+function bakedDigests(): Record<string, string> | undefined {
+  return typeof AD4M_EXECUTOR_DIGESTS === 'object' && AD4M_EXECUTOR_DIGESTS !== null
+    ? AD4M_EXECUTOR_DIGESTS
+    : undefined;
+}
+
+/**
+ * The digests to check a remote source against: the app's `integrity` when it gave one (a
+ * cross-origin directory it serves itself), else this build's. None is an error: code with
+ * agent authority is not run unchecked from another host.
+ */
+function digestsFor(options: WebExecutorOptions, where: URL): Record<string, string> {
+  const digests = options.integrity ?? bakedDigests();
+  if (digests === undefined) {
+    throw new Error(
+      `the web executor at ${where} is on another host and this Connect build carries no digests to check it against: ` +
+      'build it with web-executor/npm built first (AD4M_EXECUTOR_DIGESTS), pass webExecutor.integrity, or serve the files from this origin (assetBaseUrl)');
+  }
+  for (const name of EXECUTOR_FILES) {
+    if (typeof digests[name] !== 'string') throw new Error(`the web executor digest manifest has no digest for ${name}`);
+  }
+  return digests;
+}
+
+function base64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(binary);
+}
+
+/** Throws unless `bytes` hash to `expected` (`sha512-<base64>`, the SRI form). */
+async function verifyDigest(name: string, bytes: Uint8Array, expected: string, from: URL): Promise<void> {
+  const actual = `sha512-${base64(new Uint8Array(await crypto.subtle.digest('SHA-512', bytes)))}`;
+  if (actual !== expected) {
+    throw new Error(`the web executor's ${name} from ${from} does not match this build's digest (expected ${expected}, got ${actual}); refusing to start it`);
+  }
+}
+
+/**
+ * Checks every file against `digests`, and only then makes the blob: URLs: nothing is handed to
+ * the Worker, and the seed is not parsed, before all of them matched.
+ */
+async function verifiedExecutor(
+  files: Map<string, Uint8Array>,
+  digests: Record<string, string>,
+  from: URL,
+  withSeed: boolean,
+): Promise<PreparedExecutor> {
+  const names = withSeed ? EXECUTOR_FILES : EXECUTOR_FILES.filter((name) => name !== SEED_FILE);
+  for (const name of names) {
+    const bytes = files.get(name);
+    if (bytes === undefined) throw new Error(`the web executor at ${from} holds no ${name}`);
+    await verifyDigest(name, bytes, digests[name], from);
+  }
+  const assets: Record<string, string> = {};
+  for (const name of RESOLVED_FILES) assets[name] = blobUrl(files.get(name)!, MIME[name]).href;
+  const seedBytes = withSeed ? files.get(SEED_FILE) : undefined;
+  const seed = seedBytes === undefined ? undefined : JSON.parse(UTF8.decode(seedBytes)) as object;
+  return { workerUrl: blobUrl(files.get(WORKER_SCRIPT)!, MIME[WORKER_SCRIPT]), assets, seed };
+}
+
+/** A `blob:` URL the page hands the Worker. A blob: URL takes no query or relative path. */
+function blobUrl(contents: Uint8Array, type: string): URL {
   return new URL(URL.createObjectURL(new Blob([contents], { type })));
 }
 
@@ -229,63 +306,79 @@ async function fetchOk(url: URL, what: string, init?: RequestInit): Promise<Resp
 /** What the Worker and the seed are loaded as, for `startTabExecutor`. */
 type PreparedExecutor = {
   workerUrl: URL;
-  /** The real URL of each file the Worker resolves beside its script; unset when it is same-origin. */
+  /** The URL of each file the Worker resolves beside its script; unset when it is same-origin. */
   assets?: Record<string, string>;
-  /** The seed when the source carried it (a package); else fetched separately. */
+  /** The seed when the source carried it (a package, a cross-origin dir's default seed). */
   seed?: object;
 };
 
 /**
- * The files of a cross-origin directory. worker.js is fetched and run from a blob: URL (the
- * Worker cannot come from another origin), and the Worker is told the real URL of each file
- * it resolves beside its script — `assets`. The Wasm files stay where they are: they are the
- * ~15 MB, so the Worker fetches them itself once a probe shows the origin answers this page.
+ * The files of a cross-origin directory. All of them are fetched by the page, checked against
+ * the digests, and handed over as blob: URLs (a Worker script cannot come from another origin,
+ * and a file the Worker fetched itself would be unchecked). The default seed is fetched and
+ * checked the same way; an explicit `seedUrl` is the app's own choice and is fetched as before.
  */
-async function remoteDir(base: URL): Promise<PreparedExecutor> {
-  const [workerJs, shim] = await Promise.all([
-    fetchOk(new URL(WORKER_SCRIPT, base), 'Worker script').then((r) => r.text()),
-    fetchOk(new URL(HOST_SHIM, base), 'language host shim').then((r) => r.text()),
-  ]);
-  const assets: Record<string, string> = { [HOST_SHIM]: blobUrl(shim, 'text/javascript').href };
-  for (const name of [EXECUTOR_WASM, BROTLI_WASM]) {
-    const url = new URL(name, base);
-    const probe = await fetchOk(url, name, { headers: { Range: 'bytes=0-0' } });
-    await probe.body?.cancel(); // a host that ignores Range would answer the whole Wasm
-    assets[name] = url.href;
-  }
-  return { workerUrl: blobUrl(workerJs, 'text/javascript'), assets };
+async function remoteDir(base: URL, options: WebExecutorOptions): Promise<PreparedExecutor> {
+  const digests = digestsFor(options, base);
+  const withSeed = options.seedUrl === undefined && !(options.config && 'seed' in options.config);
+  const names = withSeed ? EXECUTOR_FILES : EXECUTOR_FILES.filter((name) => name !== SEED_FILE);
+  const files = new Map<string, Uint8Array>();
+  await Promise.all(names.map(async (name) => {
+    const response = await fetchOk(new URL(name, base), name);
+    files.set(name, new Uint8Array(await response.arrayBuffer()));
+  }));
+  return verifiedExecutor(files, digests, base, withSeed);
 }
 
 /** The `dist/` files of the package's tar+gzip (pkg.pr.new and the npm registry serve one). */
-async function remotePackage(url: URL): Promise<PreparedExecutor> {
+async function remotePackage(url: URL, options: WebExecutorOptions): Promise<PreparedExecutor> {
+  const digests = digestsFor(options, url);
   const response = await fetchOk(url, 'package');
-  const files = await untarGz(await response.arrayBuffer());
+  const keep = EXECUTOR_FILES.map((name) => `package/dist/${name}`);
+  const files = await untarGz(await response.arrayBuffer(), { keep });
   const dist = new Map<string, Uint8Array>();
-  for (const [path, bytes] of files) {
-    const name = path.startsWith('package/') ? path.slice('package/'.length) : path;
-    if (name.startsWith('dist/')) dist.set(name.slice('dist/'.length), bytes);
+  for (const [path, bytes] of files) dist.set(path.slice('package/dist/'.length), bytes);
+  for (const name of [WORKER_SCRIPT, ...RESOLVED_FILES]) {
+    if (!dist.has(name)) throw new Error(`the web executor package (${url}) holds no dist/${name}`);
   }
-  const workerJs = dist.get(WORKER_SCRIPT);
-  if (workerJs === undefined) throw new Error(`the web executor package (${url}) holds no dist/${WORKER_SCRIPT}`);
-  const assets: Record<string, string> = {};
-  for (const name of RESOLVED_FILES) {
-    const bytes = dist.get(name);
-    if (bytes === undefined) throw new Error(`the web executor package (${url}) holds no dist/${name}`);
-    assets[name] = blobUrl(bytes).href;
-  }
-  const seedBytes = dist.get('mainnet_seed.json');
-  const seed = seedBytes === undefined ? undefined : JSON.parse(new TextDecoder().decode(seedBytes)) as object;
-  return { workerUrl: blobUrl(workerJs, 'text/javascript'), assets, seed };
+  return verifiedExecutor(dist, digests, url, dist.has(SEED_FILE));
 }
 
 const UTF8 = new TextDecoder();
 
+/** Ceilings of `untarGz`: the executor package is ~6 MB gzipped, ~20 MB inflated. */
+export const MAX_PACKAGE_COMPRESSED_BYTES = 64 * 1024 * 1024;
+export const MAX_PACKAGE_INFLATED_BYTES = 256 * 1024 * 1024;
+
+export type UntarOptions = {
+  /** The paths to keep; every other entry is skipped, not copied. */
+  keep: string[];
+  maxCompressedBytes?: number;
+  maxInflatedBytes?: number;
+};
+
+/** A ustar numeric field: octal digits, padded by NULs or spaces. Anything else is refused. */
+function octal(field: Uint8Array, what: string): number {
+  const text = UTF8.decode(field).replace(/[\0 ]+$/, '').replace(/^[\0 ]+/, '');
+  if (!/^[0-7]*$/.test(text)) throw new Error(`the web executor package has a malformed tar ${what} (${JSON.stringify(text)})`);
+  const value = text === '' ? 0 : parseInt(text, 8);
+  if (!Number.isSafeInteger(value) || value < 0) throw new Error(`the web executor package has a tar ${what} out of range`);
+  return value;
+}
+
 /**
- * The files of a gzipped tar (what `npm pack` and pkg.pr.new both serve), by path. Reads what
- * those write: ustar name/prefix, the pax `path` record, and a GNU longname entry. The 512-byte
- * header blocks end at the first all-zero block.
+ * The wanted files of a gzipped tar (what `npm pack` and pkg.pr.new both serve), by path.
+ * Reads what those write: ustar name/prefix, the pax `path` record, and a GNU longname entry.
+ * The 512-byte header blocks end at the first all-zero block. Bounded: the compressed and the
+ * inflated size have ceilings (checked while streaming), every size must be a valid octal
+ * number inside the archive, and a wanted path that appears twice is refused.
  */
-async function untarGz(compressed: ArrayBuffer): Promise<Map<string, Uint8Array>> {
+export async function untarGz(compressed: ArrayBuffer, options: UntarOptions): Promise<Map<string, Uint8Array>> {
+  const maxCompressed = options.maxCompressedBytes ?? MAX_PACKAGE_COMPRESSED_BYTES;
+  const maxInflated = options.maxInflatedBytes ?? MAX_PACKAGE_INFLATED_BYTES;
+  if (compressed.byteLength > maxCompressed) {
+    throw new Error(`the web executor package is larger than ${maxCompressed} compressed bytes`);
+  }
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
       controller.enqueue(new Uint8Array(compressed));
@@ -298,44 +391,71 @@ async function untarGz(compressed: ArrayBuffer): Promise<Map<string, Uint8Array>
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
-    chunks.push(value);
     length += value.length;
+    if (length > maxInflated) {
+      await reader.cancel();
+      throw new Error(`the web executor package inflates to more than ${maxInflated} bytes`);
+    }
+    chunks.push(value);
   }
   const bytes = new Uint8Array(length);
   let at = 0;
   for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.length; }
+  chunks.length = 0;
+
+  const keep = new Set(options.keep);
   const files = new Map<string, Uint8Array>();
   let paxName: string | null = null;
   let longName: string | null = null;
   for (let offset = 0; offset + 512 <= bytes.length;) {
     const header = bytes.subarray(offset, offset + 512);
     if (header.every((b) => b === 0)) break;
-    const size = parseInt(UTF8.decode(header.subarray(124, 136)).trim() || '0', 8);
+    const size = octal(header.subarray(124, 136), 'entry size');
+    const start = offset + 512;
+    const end = start + size;
+    if (end > bytes.length) throw new Error('the web executor package has a tar entry size past the end of the archive');
     const type = String.fromCharCode(header[156]);
     const name = UTF8.decode(header.subarray(0, 100)).replace(/\0[\s\S]*$/, '');
     const prefix = UTF8.decode(header.subarray(345, 500)).replace(/\0[\s\S]*$/, '');
-    const data = bytes.subarray(offset + 512, offset + 512 + size);
-    offset += 512 + Math.ceil(size / 512) * 512;
-    if (type === 'x') { paxName = paxPath(data) ?? paxName; continue; }
+    const data = bytes.subarray(start, end);
+    offset = start + Math.ceil(size / 512) * 512;
+    if (type === 'x') { paxName = paxRecords(data).get('path') ?? paxName; continue; }
     if (type === 'L') { longName = UTF8.decode(data).replace(/\0[\s\S]*$/, ''); continue; }
     if (type === 'g' || type === 'K' || type === '5') continue; // global header, long link name, dir
     const path = paxName ?? longName ?? (prefix ? `${prefix}/${name}` : name);
     paxName = null;
     longName = null;
-    if (path !== '') files.set(path, data.slice());
+    if (!keep.has(path)) continue;
+    if (files.has(path)) throw new Error(`the web executor package holds ${path} twice`);
+    files.set(path, data.slice());
   }
   return files;
 }
 
-/** The `path` of a pax extended header's `<length> key=value\n` records. */
-function paxPath(data: Uint8Array): string | null {
-  const text = UTF8.decode(data);
-  for (const record of text.split('\n')) {
-    const eq = record.indexOf(' ');
-    const entry = record.slice(eq + 1);
-    if (entry.startsWith('path=')) return entry.slice('path='.length);
+/**
+ * The records of a pax extended header: `<length> <key>=<value>\n`, where `<length>` is the
+ * decimal byte length of the whole record, itself included. Parsed by that length, so a value
+ * may hold newlines. A record whose length does not fit is refused.
+ */
+export function paxRecords(data: Uint8Array): Map<string, string> {
+  const records = new Map<string, string>();
+  let at = 0;
+  while (at < data.length) {
+    if (data[at] === 0) break; // NUL padding after the last record
+    let space = at;
+    while (space < data.length && space - at < 20 && data[space] >= 0x30 && data[space] <= 0x39) space++;
+    const length = Number(UTF8.decode(data.subarray(at, space)));
+    if (space === at || data[space] !== 0x20 || !Number.isSafeInteger(length) || length <= space - at + 1
+      || at + length > data.length || data[at + length - 1] !== 0x0a) {
+      throw new Error('the web executor package has a malformed pax record');
+    }
+    const record = UTF8.decode(data.subarray(space + 1, at + length - 1));
+    const eq = record.indexOf('=');
+    if (eq <= 0) throw new Error('the web executor package has a malformed pax record');
+    records.set(record.slice(0, eq), record.slice(eq + 1));
+    at += length;
   }
-  return null;
+  return records;
 }
 
 /** Loads the web executor's page side and starts (or joins) this origin's executor. */
@@ -345,15 +465,15 @@ export async function startBrowserTab(options: WebExecutorOptions = {}): Promise
     : await import('@coasys/ad4m-executor/browser');
   const source = assetSource(options);
   let prepared: PreparedExecutor;
-  if (source.kind === 'package') prepared = await remotePackage(source.url);
-  else if (sameOrigin(source.url)) prepared = { workerUrl: new URL('worker.js', source.url) };
-  else prepared = await remoteDir(source.url);
+  if (source.kind === 'package') prepared = await remotePackage(source.url, options);
+  else if (sameOrigin(source.url)) prepared = { workerUrl: new URL(WORKER_SCRIPT, source.url) };
+  else prepared = await remoteDir(source.url, options);
 
-  // The bootstrap seed into `config.seed`, unless the caller set it or opted out: fetched from
-  // `resolveSeedUrl` when the source does not carry it inside (a package does).
+  // The bootstrap seed into `config.seed`, unless the caller set it or opted out: the checked
+  // one the source carried (a package, a cross-origin dir), else fetched from `resolveSeedUrl`.
   let config: object = options.config ?? {};
   if (!('seed' in config) && options.seedUrl !== null) {
-    const seedUrl = resolveSeedUrl(options, source);
+    const seedUrl = prepared.seed !== undefined && options.seedUrl === undefined ? null : resolveSeedUrl(options, source);
     const seed = seedUrl !== null
       ? await fetchOk(seedUrl, 'seed').then((r) => r.json() as Promise<object>)
       : prepared.seed;
