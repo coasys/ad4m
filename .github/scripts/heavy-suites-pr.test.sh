@@ -113,12 +113,16 @@ pipes() {
   printf '{"items":[%s]}' "${items[*]}"
 }
 wf() { printf '{"items":[{"id":"wf-n","name":"nightly-llm-e2e","status":"success"},{"id":"%s","name":"build-and-test","status":"%s"}]}' "$1" "$2"; }
-# jobs <name>:<number|null>:<status> ...
+# jobs <name>:<number|null>:<status>[:<seconds>] ... — with <seconds>, the item
+# carries started_at/stopped_at that far apart, as a finished job does.
+iso() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
 jobs() {
-  local j items=()
+  local j items=() times
   for j in "$@"; do
-    IFS=: read -r name n st <<<"$j"
-    items+=("{\"name\":\"$name\",\"job_number\":$n,\"status\":\"$st\"}")
+    IFS=: read -r name n st dur <<<"$j"
+    times=""
+    [ -n "${dur:-}" ] && times=",\"started_at\":\"$(iso 1765000000)\",\"stopped_at\":\"$(iso $(( 1765000000 + dur )))\""
+    items+=("{\"name\":\"$name\",\"job_number\":$n,\"status\":\"$st\"$times}")
   done
   local IFS=,
   printf '{"items":[%s]}' "${items[*]}"
@@ -484,6 +488,80 @@ new_pipeline "$NEW_RAN" running
 check "a heavy job unreadable, then read as halted: new pipeline" 0 'success: .*pipeline 4242' \
   FAKE_PULLS="[$(pr 30 false dev)]" "${CCI[@]}"
 logged "$RUN_URL" "no new pipeline after the unread job turned out halted"
+
+# v1.1 gives this project's jobs no usable steps at times (seen: "Build not
+# found", and answers whose steps list is empty). An empty steps list is
+# unread, never a light job, and a finished job's v2 duration stands in:
+# seconds is a gate halt, minutes a run. Pipeline 13757 ran green end to end
+# with every steps list empty: the run polled, then posted "stopped before the
+# heavy suites". The durations say ran: success.
+fx_reset
+event synchronize false dev
+fx pipelines "$(pipes p1:8:$SHA)"; fx wf_p1 "$(wf wf1 success)"
+fx jobs_wf1 "$(jobs build:10:success:394 fmt:14:success:16 clippy:13:success:444 \
+  integration-tests-js:12:success:221 rust-client-tests:15:success:51 rust-tests:11:success:454)"
+for n in 10 11 12 13 14 15; do fx job_$n '{"lifecycle":"finished","steps":[]}'; done
+check "green run, every steps list empty: the durations say ran" 0 'success: Heavy suites running in CircleCI pipeline 8' \
+  FAKE_PULLS="[$(pr 30 false dev)]" "${CCI[@]}"
+statuses pending success
+not_logged "$RUN_URL" "started a pipeline over a fully run workflow"
+# rust-client-tests (51 s) guesses halted on duration alone; the longer jobs
+# prove the gate passed, and a guess never outranks a proven ran.
+fx_reset
+event synchronize false dev
+fx pipelines "$(pipes p1:8:$SHA)"; fx wf_p1 "$(wf wf1 success)"
+fx jobs_wf1 "$(jobs build:10:success:394 fmt:14:success:16 rust-tests:11:success:454)"
+check "green run, v1.1 fails outright: the durations say ran" 0 '^success: .*pipeline 8' \
+  FAKE_PULLS="[$(pr 30 false dev)]" "${CCI[@]}"
+statuses pending success
+# The reverse: the light jobs ran while every heavy job ended seconds in — a
+# gate halt reads the same without steps, and a new pipeline starts.
+fx_reset
+event ready_for_review false dev
+fx pipelines "$(pipes p1:8:$SHA)"; fx wf_p1 "$(wf wf1 success)"
+fx jobs_wf1 "$(jobs build:10:success:498 fmt:14:success:12 rust-tests:11:success:9 integration-tests-js:12:success:8)"
+new_pipeline "$NEW_RAN" running
+check "heavy jobs ended in seconds, steps unread: halted, new pipeline" 0 'success: .*pipeline 4242' \
+  FAKE_PULLS="[$(pr 30 false dev)]" "${CCI[@]}"
+logged "$RUN_URL" "no pipeline for heavy jobs that ended seconds in"
+statuses pending pending success
+# An empty steps list is not a cached verdict either: a job still running reads
+# unread, and its real steps decide once they can be read.
+fx_reset
+event synchronize false dev
+fx pipelines "$(pipes p1:8:$SHA)"; fx wf_p1 "$(wf wf1 running)"
+fx jobs_wf1.1 "$(jobs build:10:running rust-tests:11:running)"
+fx jobs_wf1 "$(jobs build:10:success:394 rust-tests:11:success:454)"
+fx job_10.1 "$(step_light running)"; fx job_10 "$(step_light)"
+fx job_11.1 '{"lifecycle":"running","steps":[]}'; fx job_11 "$(step_ran finished)"
+check "empty steps while running, real steps once finished: success" 0 '^success: .*pipeline 8' \
+  FAKE_PULLS="[$(pr 30 false dev)]" "${CCI[@]}"
+# A green workflow with no started heavy job is not "stopped" — stopped is a
+# failed, errored or canceled workflow. This one waits out the poll.
+fx_reset
+event synchronize false dev
+fx pipelines "$(pipes p1:8:$SHA)"; fx wf_p1 "$(wf wf1 success)"
+fx jobs_wf1 "$(jobs build:10:success rust-tests:null:blocked)"; fx job_10 "$(step_light)"
+check "success, the heavy jobs never started: waits, never stopped" 0 'did not reach the heavy suites in 10 min' \
+  FAKE_PULLS="[$(pr 30 false dev)]" "${CCI[@]}"
+statuses pending pending pending
+# The light question reads the same duration: build ended seconds in with its
+# steps unread halted at the Draft gate — a new pipeline starts; ran for
+# minutes, it ran and nothing starts.
+fx_reset
+event ready_for_review false feat/base
+fx pipelines "$(pipes p1:8:$SHA)"; fx wf_p1 "$(wf wf1 success)"
+fx jobs_wf1 "$(jobs build:10:success:9 rust-tests:11:success:8)"
+check "ready stacked, build's steps unread, ended in seconds: new pipeline" 0 'started CircleCI pipeline 4242' \
+  FAKE_PULLS="[$(pr 30 false feat/base)]" "${CCI[@]}"
+logged "$RUN_URL" "unread build that ended in seconds started no pipeline"
+fx_reset
+event ready_for_review false feat/base
+fx pipelines "$(pipes p1:8:$SHA)"; fx wf_p1 "$(wf wf1 success)"
+fx jobs_wf1 "$(jobs build:10:success:400 rust-tests:11:success:8)"
+check "ready stacked, build's steps unread, ran minutes: no pipeline" 0 'build ran' \
+  FAKE_PULLS="[$(pr 30 false feat/base)]" "${CCI[@]}"
+not_logged "$RUN_URL" "unread build that ran minutes started a pipeline"
 
 # Lal's review r2, 3: a cancel or the job's timeout can end the run after any
 # status. The first status comes before the CircleCI reads, and the one left
