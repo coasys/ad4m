@@ -35,22 +35,46 @@ pub const TEST_BOOTSTRAP_URL_ENV: &str = "AD4M_UNYT_BOOTSTRAP_URL";
 pub const TEST_RELAY_URL_ENV: &str = "AD4M_UNYT_RELAY_URL";
 pub const TEST_AUTH_URL_ENV: &str = "AD4M_UNYT_AUTH_URL";
 
+/// Operator override for one pinned MainNet URL. Unset, or blank, keeps the pinned value.
+/// `GET /v1/info` publishes the seed and the keys, not `network_config`. The provision
+/// route that does publish the URLs requires the partner key.
+pub const MAINNET_BOOTSTRAP_URL_ENV: &str = "AD4M_UNYT_MAINNET_BOOTSTRAP_URL";
+pub const MAINNET_RELAY_URL_ENV: &str = "AD4M_UNYT_MAINNET_RELAY_URL";
+pub const MAINNET_AUTH_URL_ENV: &str = "AD4M_UNYT_MAINNET_AUTH_URL";
+
+fn nonempty(value: Option<String>) -> Option<String> {
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn nonempty_env(key: &str) -> Option<String> {
+    nonempty(std::env::var(key).ok())
+}
+
+/// MainNet bootstrap, relay and auth URLs. `lookup` reads one variable; production
+/// passes `|k| std::env::var(k).ok()`. A missing or blank value keeps the pinned URL.
+pub fn mainnet_network_urls(lookup: impl Fn(&str) -> Option<String>) -> (String, String, String) {
+    let pinned = JoiningConfig::mainnet();
+    (
+        nonempty(lookup(MAINNET_BOOTSTRAP_URL_ENV)).unwrap_or(pinned.bootstrap_url),
+        nonempty(lookup(MAINNET_RELAY_URL_ENV)).unwrap_or(pinned.relay_url),
+        nonempty(lookup(MAINNET_AUTH_URL_ENV)).unwrap_or(pinned.auth_server_url),
+    )
+}
+
 /// The network URLs this executor uses with proofs of `signer`: MainNet's pinned URLs for the
-/// MainNet signer, the operator's for a test signer. `None` when a test signer has no URLs set.
+/// MainNet signer (each one replaced when the matching `AD4M_UNYT_MAINNET_*` variable is set),
+/// the operator's for a test signer. `None` when a test signer has no URLs set.
 pub fn network_urls_for_signer(signer: &str) -> Option<(String, String, String)> {
     let mainnet = JoiningConfig::mainnet();
     if signer == mainnet.joining_server_signer {
-        return Some((
-            mainnet.bootstrap_url,
-            mainnet.relay_url,
-            mainnet.auth_server_url,
-        ));
+        return Some(mainnet_network_urls(|k| std::env::var(k).ok()));
     }
-    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
     Some((
-        var(TEST_BOOTSTRAP_URL_ENV)?,
-        var(TEST_RELAY_URL_ENV)?,
-        var(TEST_AUTH_URL_ENV)?,
+        nonempty_env(TEST_BOOTSTRAP_URL_ENV)?,
+        nonempty_env(TEST_RELAY_URL_ENV)?,
+        nonempty_env(TEST_AUTH_URL_ENV)?,
     ))
 }
 
@@ -573,10 +597,24 @@ mod tests {
         let m = JoiningConfig::mainnet();
         assert_eq!(
             network_urls_for_signer(&m.joining_server_signer),
-            Some((m.bootstrap_url, m.relay_url, m.auth_server_url))
+            Some((m.bootstrap_url.clone(), m.relay_url, m.auth_server_url))
         );
-        std::env::remove_var(TEST_BOOTSTRAP_URL_ENV);
         assert_eq!(network_urls_for_signer("uhCAkSomeTestSigner"), None);
+    }
+
+    /// Each MainNet URL can be replaced. A blank value keeps the pinned one.
+    /// The lookup stands in for the environment, so this test does not mutate it.
+    #[test]
+    fn mainnet_urls_follow_operator_overrides_and_fall_back_when_unset() {
+        let pinned = JoiningConfig::mainnet();
+        let urls = mainnet_network_urls(|key| match key {
+            MAINNET_RELAY_URL_ENV => Some("  https://relay.override  ".to_string()),
+            MAINNET_AUTH_URL_ENV => Some("   ".to_string()),
+            _ => None,
+        });
+        assert_eq!(urls.0, pinned.bootstrap_url);
+        assert_eq!(urls.1, "https://relay.override");
+        assert_eq!(urls.2, pinned.auth_server_url);
     }
 
     #[tokio::test]
