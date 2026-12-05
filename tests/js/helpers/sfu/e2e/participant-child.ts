@@ -15,7 +15,9 @@ import { Hearing, PauseWatch, SCREEN, Source, toneSource, videoSource, wrtc } fr
 import type { Command, JoinOptions, Snapshot } from "./protocol.js";
 import { failNextOffer, installWebRtc, selectedRemoteAddresses, sentMedia } from "./webrtc.js";
 
-installWebRtc();
+import { createTelemetry, type Telemetry } from "../telemetry.js";
+let telemetry: Telemetry | null = null;
+installWebRtc((pc) => telemetry?.connection(pc));
 
 // A browser's global object is an EventTarget that fires `online` when a
 // network comes up; Node's is not. Give it that much, so the SDK hears a
@@ -76,8 +78,13 @@ async function snapshot(): Promise<Snapshot> {
   const participants = session?.participants ?? [];
   const remotes = state.hearing.remotes(participants, options?.tones ?? []);
   const bySession = state.hearing.remotes(participants, options?.tones ?? [], keyOf);
-  const sessions = participants.map((p: any) => ({ ...bySession[keyOf(p)], agentDid: p.agentDid }));
+  const sessions = participants.map((p: any) => ({ ...bySession[keyOf(p)], agentDid: p.agentDid, participantId: keyOf(p) }));
   return {
+    monitor: {
+      ...telemetry!.read(), at: Date.now(), user: process.env.E2E_WHO!, joined: session?.getState() === "active",
+      pairs: sessions.map((s) => ({ receiver: process.env.E2E_WHO!, sender: s.participantId, audioPkts: 0, audioFrames: s.audioFrames ?? 0, videoPkts: 0, videoFrames: s.videoFrames ?? 0 })),
+      errors: [...state.errors],
+    },
     joined: session?.getState() === "active",
     state: session?.getState() ?? "none",
     topology: state.topology,
@@ -101,7 +108,10 @@ async function snapshot(): Promise<Snapshot> {
 /** The user's session for the space, created as an app creates it, not joined. */
 async function open(opts: JoinOptions): Promise<Session> {
   options = opts;
-  client ??= new Ad4mClient(`http://127.0.0.1:${opts.port}`, opts.token);
+  if (!client) {
+    client = new Ad4mClient(`http://127.0.0.1:${opts.port}`, opts.token);
+    telemetry = createTelemetry(client.neighbourhood);
+  }
   const perspective = (await client.perspective.all()).find((p) => p.sharedUrl === opts.neighbourhoodUrl);
   if (!perspective) throw new Error(`no perspective for ${opts.neighbourhoodUrl}`);
   const proxy = perspective.getNeighbourhoodProxy();
@@ -113,10 +123,11 @@ async function open(opts: JoinOptions): Promise<Session> {
     const sfuConfig = await proxy.sfuConfig(opts.neighbourhoodUrl);
     session = await proxy.createSession(opts.room, {
       neighbourhoodUrl: opts.neighbourhoodUrl,
-      topology: sfuConfig.mode === "mesh" ? "mesh" : "auto",
+      topology: opts.topology ?? (sfuConfig.mode === "mesh" ? "mesh" : "auto"),
       sfuConfig,
       ...(opts.deviceId ? { deviceId: opts.deviceId } : {}),
     });
+    telemetry!.attach(session);
     session.on("topology-changed", (topology: string) => { state.topology = topology; });
     session.on("participant-joined", (p: any) => { state.roster.set(keyOf(p), didOf(p)); state.left.delete(didOf(p)); receiveAll(); });
     session.on("participant-updated", () => receiveAll());
@@ -152,6 +163,7 @@ async function join(opts: JoinOptions): Promise<void> {
   tone ??= toneSource(opts.tone);
   if (opts.video) camera ??= videoSource(opts.video.width, opts.video.height);
   const tracks = [tone.track, ...(camera ? [camera.track] : [])];
+  telemetry!.beginJoin(`${opts.did}#${opts.deviceId}`, true, !!camera);
   await session.join(new wrtc.MediaStream(tracks));
 }
 
@@ -164,18 +176,27 @@ async function run(command: Command): Promise<unknown> {
       return;
     case "rejoin":
       return join(options!);
+    case "switchTo":
+      await session?.destroy();
+      session = null;
+      state.roster.clear();
+      return join({ ...options!, topology: command.topology });
     case "leave":
       await session?.leave();
       state.roster.clear();
       return;
     case "mute":
+      telemetry!.intent[command.media] = "muted";
       return session!.replaceTrack(command.media, null);
     case "unmute":
+      telemetry!.intent[command.media] = "send";
       return session!.replaceTrack(command.media, command.media === "audio" ? tone!.track : camera!.track);
     case "shareScreen":
+      telemetry!.intent.video = "send";
       screen ??= videoSource(SCREEN.width, SCREEN.height);
       return session!.replaceTrack("video", screen.track);
     case "stopScreen":
+      telemetry!.intent.video = camera ? "send" : "removed";
       return session!.replaceTrack("video", camera?.track ?? null);
     case "quality":
       return session!.setQualityPreference(command.preference);

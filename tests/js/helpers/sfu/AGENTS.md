@@ -4,7 +4,7 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
 
 | Suite | Languages | CI |
 |---|---|---|
-| `test-sfu-e2e`: single executor, end to end (about 4 min) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-e2e` does both) | `SFU_E2E_SET=pr\|timing\|all` (unset: `all`) picks the scenarios and whether their holds run (`e2e/sets.ts`): `pr` runs every scenario but the timed-throughout `TIMED_SCENARIOS` (E6: outages past the disconnect grace; E24: a rate over a 20 s window), and a hold (`call.holds`) there checks its condition once and logs the skip; `timing` runs, in full, `TIMED_SCENARIOS` and `HOLD_SCENARIOS` (E19, E20, E21, E23, E25–E29: timed only in their holds, E23's one past the 90 s stale bound, E27–E29's past the 30 s RPC timeout or offer resend). Nightly, `integration-tests-sfu-e2e-timing` runs the `timing` set. `integration-tests-sfu-e2e` runs the `pr` set: on every PR that passes `heavy_gate` (a draft PR, or one not targeting dev, halts there first), except one whose changed files are all on `.circleci/sfu-e2e-skip-paths` (docs, other apps, other suites; syntax in the header of `.circleci/scripts/paths-changed.sh`; the path gate runs only after `heavy_gate`), and on every dev push. The `full-ci` label or `[full-ci]` forces it through the path gate (`CI_FULL_CI`, written to `$BASH_ENV` by `heavy_gate`). A red run of either job on dev opens the GitHub issue `dev red: <job>` (`.circleci/AGENTS.md`) |
+| `test-sfu-e2e`: single executor, end to end (about 4 min) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-e2e` does both) | `SFU_E2E_SET=pr\|timing\|all` (unset: `all`) picks the scenarios and whether their holds run (`e2e/sets.ts`): `pr` runs every scenario but the timed-throughout `TIMED_SCENARIOS` (E6/E15: outages past the disconnect grace; E24: a rate over a 20 s window), and a hold (`call.holds`) there checks its condition once and logs the skip; `timing` runs, in full, `TIMED_SCENARIOS` and `HOLD_SCENARIOS` (E19, E20, E21, E23, E25–E29: timed only in their holds, E23's one past the 90 s stale bound, E27–E29's past the 30 s RPC timeout or offer resend). Nightly, `integration-tests-sfu-e2e-timing` runs the `timing` set. `integration-tests-sfu-e2e` runs the `pr` set: on every PR that passes `heavy_gate` (a draft PR, or one not targeting dev, halts there first), except one whose changed files are all on `.circleci/sfu-e2e-skip-paths` (docs, other apps, other suites; syntax in the header of `.circleci/scripts/paths-changed.sh`; the path gate runs only after `heavy_gate`), and on every dev push. The `full-ci` label or `[full-ci]` forces it through the path gate (`CI_FULL_CI`, written to `$BASH_ENV` by `heavy_gate`). A red run of either job on dev opens the GitHub issue `dev red: <job>` (`.circleci/AGENTS.md`) |
 | `test-sfu-browsers`: SFU and mesh calls in real Chromium, Firefox and WebKit, mixed (about 1 min past the world's start) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-browsers` does both) | nightly, `integration-tests-sfu-browsers` |
 | `test-sfu-capacity`: the executor's CPU, datagrams sent and media-loop passes per second for calls of 3, 8 and 16 participants in Chromium (under 2 min after the prepare step) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-capacity` does both) | nightly, `integration-tests-sfu-capacity` |
 | `test-sfu`: `sfu-cascade`, `sfu-session` (T20, T21), `sfu-mesh` (network baselines) | Holochain: `pnpm run prepare-test` | nightly, `integration-tests-sfu` |
@@ -120,16 +120,76 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   participants still call only through the SDK. They settle at full size
   first; after the fault they accept video on any layer, as E17 does after its
   switch: they test the signalling's recovery, not the bandwidth estimate
-  (E9 and E24 cover the layer choice). `RunChecks`
-  (`faults/checks.ts`) samples media through each fault window and fails on a
-  departure or a media stall; it is the seed of the shared Monitor of #1891
-  slice 2b. An `uninterrupted` window with no sample that could judge media
-  fails too, so every row (E25-E30) waits for one (`untilJudged`) before it
-  ends its window: the PR set skips the holds, and a quick recovery would end
-  the window before a sample could judge media. Every bound
-  is in `faults/timing.ts`, with its source named. Unit tests of the frame
-  parser, the whole-message drop and `RunChecks`:
-  `tests/sfu-faults.unit.test.ts` (`test-perf-unit`).
+  (E9 and E24 cover the layer choice).
+- **Shared Monitor (`invariants.ts`).** The e2e runner starts it before joins
+  and stops it after the last step. Browser and capacity runs use the same
+  checker through `browser/probe.ts`. Probes report observations only; joined
+  truth comes from scenario actions, with a participant id per device/session.
+  Departures use membership and identity bindings strictly before the event;
+  a same-millisecond change belongs after it, including an immediate rejoin.
+  The six rules cover media growth and bounded recovery, justified rebuilds,
+  bounded roster convergence, signalling RPC p95/max (pending ages included),
+  no departure of a joined participant, and a receiver dead for every sender
+  while other receivers still get them. E15's long media outage explicitly
+  allows expiration only of u2's participant ID observed when the fault is registered,
+  from 10 s after apply until the recovery deadline, capped at 90 s after apply.
+  A replacement ID, its short outage and all socket-only faults stay strict.
+  E7's host restart allows every user's pre-fault ID to depart from apply
+  through 90 s after apply, within the fault's recovery window.
+  Registering a departure allowance without a sampled ID fails before fault apply.
+  Muted, removed and receive-only tracks owe no media. Audio and video keep
+  independent readiness and stall clocks. Missing observations retain their
+  counter baselines; only explicit identity/connection replacement resets them.
+  `telemetry.ts` records SDK rebuild peer/reason/time and physical connections.
+  Both evidence sources use one authorization decision covering either endpoint
+  of a mesh connection, bounded fault recovery, ICE/SDP failure and explicit rejoin.
+  Receiver tracks bind mesh connections to public participant streams; closed
+  connection records survive sampling gaps. A replacement of a bound connection
+  is judged even without a recovery event; a new peer's first receiving
+  connection and initial negotiation before a receiver binding are not rebuilds.
+  Node probes count decoded sink frames; browser probes count
+  RTP packets and decoded video frames. Tone, dimensions, audibility, luminance
+  and payload-type assertions remain scenario-specific. E25/E26 check tone and
+  video throughout the active socket fault, including in the PR set.
+- `faults/inject.ts` owns each window: register before applying, close after
+  clearing. Recovery permits rebuilds only until `end + recoverMs`; ICE/SDP
+  failure evidence expires after the same bound. Windows name affected users,
+  so an unrelated pair remains accountable. An `uninterrupted` socket fault
+  keeps established pairs accountable inside the window and its recovery;
+  each new pair becomes accountable when it first carries media. A quick
+  one-shot drop may get its first growth sample in recovery, but cannot pass
+  without one. Growth baselines span whole snapshot collections. The default
+  sample period is 500 ms, growth span 1 s, dead-pair bound 3 s, recovery 20 s,
+  roster convergence 100 s (includes mesh stale-device expiry), RPC p95 5 s
+  and max 30 s; rows can tighten/extend the bounds with `rules` or `recoverMs`.
+- Violations default to `$TEST_ARTIFACTS/sfu-evidence/<run>/<violation>/evidence.json`
+  when `TEST_ARTIFACTS` is set, otherwise `evidence/<run>/<violation>/evidence.json`;
+  an explicit Monitor `directory` overrides both. Evidence contains the optional
+  seed/schedule, injector windows, scenario truth, the previous 20 s of ticks,
+  a replay command, and browser console errors when available. Probes that
+  fail or time out are missing evidence and fail the run. `stop()` also rejects
+  unsampled truth members. A running Monitor keeps sampling unresolved rosters
+  and initial media through their remaining grace, bounded by the largest
+  pending deadline; expired obligations fail immediately. Complete evidence
+  adds no wait, and stopping without a running sampler rejects incomplete evidence.
+- **Rows (`e2e/scenario.ts`).** `ScenarioRow` adds topology, client kinds,
+  rules and a fault-step factory to `E2eDefinition {world, run}`. `faultSteps`
+  runs the same step recorder and injector lifecycle, then waits for recovery.
+  The `recovered` callback receives its `InjectedFault` after clear, so window
+  checks use that handle even when another fault was registered during the step.
+  Topology and client kinds are descriptive metadata; `world` and `run`
+  configure the actual resources.
+  E15 (4 s/30 s dropout) retains its original sudo-tc gate and joins the timing
+  set. E16 replaces sessions in a staggered SFU/mesh/SFU switch; its transition
+  metrics include applying the switch and its stagger. E25/E26 are
+  socket data rows. E27-E30 keep their packet-specific sequencing and use the
+  Monitor throughout. All other e2e rows use it too, except the existing kernel
+  rows E6/E14/E17/E18/E24, which retain their own assertions. No second checker
+  lives in `faults/` or the page script.
+- Unit tests: `pnpm run test-sfu-monitor-unit` runs
+  `tests/sfu-monitor.unit.test.ts` (synthetic ticks and fake clocks) and
+  `tests/sfu-faults.unit.test.ts` (wire parsing, whole-message drops, bounded
+  readiness and decoded counters). Both are also in `test-perf-unit`.
 - `@roamhq/wrtc` fires `iceconnectionstatechange` when libwebrtc's legacy
   ICE state changes, but `iceConnectionState` returns the standardized
   state, which libwebrtc changes just after. On a loaded host a listener

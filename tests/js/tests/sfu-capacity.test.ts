@@ -1,3 +1,4 @@
+import { BrowserMonitor } from "../helpers/sfu/browser/probe.js";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import type { Server } from "node:http";
@@ -162,6 +163,7 @@ describe("SFU capacity: the executor's cost of calls of growing size", function 
   for (const size of SIZES) {
     it(`${size} participants, camera ${VIDEO_W}x${VIDEO_H}`, async function () {
       const users: BrowserUser[] = [];
+      const monitor = new BrowserMonitor(`capacity-${size}-${Date.now()}`);
       try {
         for (let i = 0; i < size; i++) {
           const { browser } = await browserFor(Math.floor(i / TABS_PER_BROWSER));
@@ -176,6 +178,7 @@ describe("SFU capacity: the executor's cost of calls of growing size", function 
             executorUrl: `http://127.0.0.1:${w.port}`, token: w.token, neighbourhoodUrl: world!.url("sfu"),
             room, name: user.name, video: { width: VIDEO_W, height: VIDEO_H },
           }), JOIN_TIMEOUT_MS, `${user.name}'s join`);
+          monitor.join(user);
         }
 
         // Until every tab receives every other, from fresh packets and frames.
@@ -212,6 +215,7 @@ describe("SFU capacity: the executor's cost of calls of growing size", function 
         const lost = problemsOf(users, reportsStart, reportsEnd);
         if (lost.length > 0) throw new Error(`a tab stopped receiving another in the window:\n  ${lost.slice(0, 10).join("\n  ")}`);
 
+        await monitor.stop();
         const cpuSeconds = (ticksEnd - ticksStart) / CLK_TCK;
         const datagrams = countersEnd.datagramsSent - countersStart.datagramsSent;
         const iterations = countersEnd.loopIterations - countersStart.loopIterations;
@@ -230,6 +234,7 @@ describe("SFU capacity: the executor's cost of calls of growing size", function 
             `${m.loopIterationsPerS.toFixed(0)} loop passes/s, ${m.cpuMsPerKDatagram.toFixed(2)} CPU ms per 1000 datagrams (window ${windowS.toFixed(1)} s)`,
         );
       } finally {
+        await monitor.monitor.abort();
         for (const user of users) {
           // Hang up as an app does: a tab closed mid-call keeps its SFU slot until the server notices.
           await Promise.race([

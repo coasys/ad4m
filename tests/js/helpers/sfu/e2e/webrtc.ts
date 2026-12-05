@@ -220,11 +220,13 @@ function trace(pc: any): void {
 }
 
 /** Give this process the WebRTC globals the SDK expects of a browser. */
-export function installWebRtc(): void {
+export function installWebRtc(observe?: (pc: RTCPeerConnection) => void): void {
   const g = globalThis as any;
   // A function returning an object works with `new`, which is how the SDK calls it.
   g.RTCPeerConnection = function RTCPeerConnection(configuration?: RTCConfiguration) {
-    return specPeerConnection(configuration);
+    const pc = specPeerConnection(configuration);
+    observe?.(pc);
+    return pc;
   };
   g.RTCSessionDescription = wrtc.RTCSessionDescription;
   g.RTCIceCandidate = wrtc.RTCIceCandidate;

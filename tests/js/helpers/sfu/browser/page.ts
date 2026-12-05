@@ -9,6 +9,9 @@
  * `report` and `leave`.
  */
 
+import type { Tick } from "../invariants.js";
+import type { Telemetry } from "../telemetry.js";
+
 /** What the page is told to join. */
 export interface JoinArgs {
   executorUrl: string;
@@ -16,6 +19,7 @@ export interface JoinArgs {
   neighbourhoodUrl: string;
   room: string;
   name: string;
+  did?: string;
   /** The fake camera's size; 320x240 when not given. */
   video?: { width: number; height: number };
 }
@@ -51,6 +55,7 @@ export interface SdpPayloadTypes {
 }
 
 export interface PageReport {
+  monitor: Tick;
   state: string;
   topology: string | null;
   /** The remote participants' DIDs, as the session lists them. */
@@ -70,10 +75,13 @@ export function installCallHarness(): void {
   const w = window as any;
   const Native = w.RTCPeerConnection;
   const connections: RTCPeerConnection[] = [];
+  let telemetry: Telemetry | null = null;
+  let user = "unjoined";
   w.RTCPeerConnection = class extends Native {
     constructor(...args: any[]) {
       super(...args);
       connections.push(this as unknown as RTCPeerConnection);
+      telemetry?.connection(this as unknown as RTCPeerConnection);
     }
   };
 
@@ -169,8 +177,10 @@ export function installCallHarness(): void {
   async function join(args: JoinArgs): Promise<void> {
     joinError = null;
     document.title = args.name;
+    user = args.name;
     try {
       const client = new w.ad4m.Ad4mClient(args.executorUrl, args.token);
+      telemetry = w.__sfuTelemetryFactory(client.neighbourhood);
       const perspective = (await client.perspective.all()).find((p: any) => p.sharedUrl === args.neighbourhoodUrl);
       if (!perspective) throw new Error(`no perspective for ${args.neighbourhoodUrl}`);
       const proxy = perspective.getNeighbourhoodProxy();
@@ -181,11 +191,14 @@ export function installCallHarness(): void {
         topology: sfuConfig.mode === "mesh" ? "mesh" : "auto",
         sfuConfig,
       });
+      telemetry!.attach(session);
       session.on("topology-changed", (t: string) => { topology = t; });
       session.on("error", (error: any) => { sessionErrors.push(String(error?.message ?? error)); });
       for (const event of ["participant-joined", "stream-added", "participant-updated"]) session.on(event, render);
       setInterval(render, 500);
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: args.video ?? { width: 320, height: 240 } });
+      const did = args.did ?? (await client.agent.me()).did;
+      telemetry!.beginJoin(`${did}#${localStorage.getItem("v1/ad4m-sfu-device-id")}`, true, true);
       // Not awaited: a join that never completes shows in the reports, within the test's bound.
       session.join(stream).catch((error: any) => { joinError = String(error?.message ?? error); });
     } catch (error: any) {
@@ -196,6 +209,7 @@ export function installCallHarness(): void {
   async function report(): Promise<PageReport> {
     const live = connections.filter((pc) => pc.connectionState !== "closed");
     const inbound: Record<string, Inbound> = {};
+    const pairs: Tick["pairs"] = [];
     const now = performance.now();
     for (const participant of session?.participants ?? []) {
       const tracks = new Set(participant.stream.getTracks().map((t: MediaStreamTrack) => t.id));
@@ -235,6 +249,7 @@ export function installCallHarness(): void {
         counts.audioMeter = "rtp-stats";
       }
       inbound[participant.agentDid] = counts;
+      pairs.push({ receiver: user, sender: participant.participantId, audioPkts: counts.audioPackets, videoPkts: counts.videoPackets, videoFrames: counts.framesDecoded });
     }
     const outbound = { audioPt: null as number | null, videoPt: null as number | null };
     for (const pc of live) {
@@ -265,7 +280,9 @@ export function installCallHarness(): void {
       });
       connectionReports.push({ connection: pc.connectionState, ice: pc.iceConnectionState, signaling: pc.signalingState, local, remote, pair });
     }
+    if (!telemetry) throw new Error("call telemetry has not been installed");
     return {
+      monitor: { ...telemetry.read(), at: Date.now(), user, joined: session?.getState() === "active", pairs, errors: [...sessionErrors] },
       state: session?.getState() ?? "none",
       topology,
       participants: (session?.participants ?? []).map((p: any) => p.agentDid),

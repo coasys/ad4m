@@ -30,6 +30,7 @@ export const e17NetworkSwitch = e2eScenario({
   id: "e17",
   name: "One participant switches networks",
   description: "Every socket one participant holds goes dark for good while new ones work: its call comes back with no user action",
+  monitor: false,
   world: {
     users: EVERYONE.map((name) => ({ name })),
     neighbourhoods: [{ name: "space", owner: "u1", members: EVERYONE, call: { mode: "designated" } }],

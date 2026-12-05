@@ -31,6 +31,7 @@ export const e14AdvertisedAddress = e2eScenario({
   id: "e14",
   name: "SFU reached through its advertised address",
   description: "With the bind address unreachable, callers connect through the advertised public address on the fixed port",
+  monitor: false,
   world: {
     users: EVERYONE.map((name) => ({ name })),
     neighbourhoods: [{ name: "space", owner: "ann", members: EVERYONE, call: { mode: "designated" } }],
