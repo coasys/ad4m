@@ -1,0 +1,32 @@
+# Web executor
+
+The **web executor** is the wasm32 build of the executor crate (`ad4m-executor`, lib `rust_executor`). On that target [lib.rs](../../../../rust-executor/src/lib.rs) includes [lib_wasm.rs](../../../../rust-executor/src/lib_wasm.rs). On every other target it includes [lib_native.rs](../../../../rust-executor/src/lib_native.rs). The wasm crate root compiles the agent, the perspectives, the database, the wallet and the `agent` and `perspective` RPC handlers from their native source. The other modules are [stubs](stubs.md).
+
+**Why:** Deno, Holochain, RocksDB and the other native-only crates do not build for wasm32. A second crate root keeps them off this build. Stubs keep the native module names, so call sites compile unchanged. Tasks and clocks go through the [executor runtime](../runtime.md).
+
+**Parent:** [Executor](../README.md)
+
+## Parts
+- [Web executor stubs](stubs.md): languages, identity, Prolog, AI, Holochain, the SFU and the other modules this build does not run.
+
+<details><summary>How it works</summary>
+
+1. [rust-executor/Cargo.toml](../../../../rust-executor/Cargo.toml) splits dependencies by target. The wasm32 table has no `deno_core`, Holochain, the SFU, scryer-prolog or RocksDB. Oxigraph uses the `js` feature. Randomness comes from the JS host (`getrandom` with a JS feature). SQLite uses `rusqlite` with `fallible_uint`.
+2. [build.rs](../../../../rust-executor/build.rs) returns at once on wasm32. It embeds no Deno snapshot, no dapp and no Holochain DNA.
+3. `lib_wasm.rs` declares the native modules it compiles, `rt`, `web`, and one stub per module it does not run. `crate::api` is [api/mod_wasm.rs](../../../../rust-executor/src/api/mod_wasm.rs): no HTTP server. The `agent` and `perspective` handlers are the native ones. Every other namespace registers no methods, so a call there answers 404.
+4. The crate takes the name `scryer_prolog` and re-exports `Term` and `LeafAnswer` from `web/scryer_types.rs`. No engine builds these values. `prolog_service` is the stub. A perspective read while Prolog is disabled returns empty matches and does not call the service.
+5. On wasm32, `SparqlStore::new(Some(path))` returns an error and `new(None)` opens an in-memory store. `flush` and `backup` are native-only. `SharedDb` and `SharedWallet` are native-only. `find_port` is native-only. jemalloc stats are zeros.
+6. [scripts/web-executor/check.sh](../../../../scripts/web-executor/check.sh) type-checks the crate for wasm32, links [web-executor-link-test](../../../../web-executor-link-test) as a cdylib, and prints the Wasm size. The export `ad4m_web_link_probe` opens an in-memory database and an in-memory store and builds the handler map. When `wasm-bindgen-test-runner` is on the path, the script runs that crate's tests under Node.
+
+</details>
+
+<details><summary>Where in the code</summary>
+
+- [rust-executor/src/lib.rs](../../../../rust-executor/src/lib.rs): the `include!` of the two crate roots.
+- [rust-executor/src/lib_wasm.rs](../../../../rust-executor/src/lib_wasm.rs): the wasm32 crate root.
+- [rust-executor/src/web/](../../../../rust-executor/src/web): `rt.rs`, `time.rs`, `scryer_types.rs`, `prolog_service/`, `stubs/`. Its [AGENTS.md](../../../../rust-executor/src/web/AGENTS.md) lists the files.
+- [web-executor-link-test/src/lib.rs](../../../../web-executor-link-test/src/lib.rs): `ad4m_web_link_probe`. Empty on native.
+- [scripts/web-executor/census.py](../../../../scripts/web-executor/census.py): counts direct uses of `tokio::spawn`, std clocks and threads. A call through `crate::rt` is not counted.
+- [scripts/web-executor/check-prolog-stub.py](../../../../scripts/web-executor/check-prolog-stub.py): checks that every `prolog_service::` path and every `scryer_prolog::` path the shared source uses is in the stand-ins.
+
+</details>
