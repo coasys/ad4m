@@ -201,7 +201,7 @@ pub async fn attach_link_language(
         // handle is the attach loop's truth, so check it before
         // overwriting.
         if let Some(perspective) = crate::perspectives::get_perspective(uuid) {
-            if let Some(neighbourhood) = &perspective.persisted.lock().await.neighbourhood {
+            if let Some(neighbourhood) = &perspective.persisted.load().neighbourhood {
                 return if neighbourhood.data.link_language == link_language {
                     Ok(())
                 } else {
@@ -229,6 +229,7 @@ pub async fn attach_link_language(
                 signature: expression.proof.signature,
                 valid: None,
                 invalid: None,
+                anchor: expression.proof.anchor,
             },
         };
         let shared_url = format!("neighbourhood://{}", neighbourhood.data.link_language);
