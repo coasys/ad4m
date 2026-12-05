@@ -158,10 +158,21 @@ async fn serve_fixture(language: &str, export: &str, args_json: &str) -> Result<
     }
 }
 
-/// Registers the host (once per binary) and the two fixture languages.
+/// Registers the host (once per binary) and the two fixture languages. The
+/// test agent is for the host functions that sign (`host_agent_sign`).
 fn boot_host() {
     if !host::host_registered() {
         host::register_language_host(fixture_host()).expect("the host registers once");
+        // `unprepared`, not `default`: `Ad4mConfig::default` runs `prepare`,
+        // which fills `app_data_path` from `home_dir` — absent under wasm.
+        // The key paths a test agent reads live under the languages dir
+        // (same fallback), so name it first.
+        rust_executor::config::set_global_config(rust_executor::config::Ad4mConfig {
+            app_data_path: Some("test-host".to_string()),
+            ..rust_executor::config::Ad4mConfig::unprepared()
+        });
+        rust_executor::utils::set_languages_directory("test-host");
+        rust_executor::agent::AgentService::init_global_test_instance();
     }
     host::register_language(FIXTURE, HashSet::from([Capability::ExpressionGet]));
     host::register_language(EMPTY, HashSet::new());
@@ -540,4 +551,22 @@ async fn an_unregister_fails_queued_calls_and_stops_the_old_owner() {
         !served.iter().any(|s| s.contains("reload://queued")),
         "the old owner served a queued call after unregister: {served:?}"
     );
+}
+
+/// `ad4m:host`'s `agentSign` on the web executor: the raw-payload signature
+/// the `agent_sign` op answers on native — the agent languages sign their
+/// expression proofs through it. The test agent signs as the main agent, the
+/// only agent the web executor holds.
+#[wasm_bindgen_test]
+fn agent_sign_signs_the_raw_payload_as_the_main_agent() {
+    boot_host();
+    let signature =
+        host::host_agent_sign(b"the raw payload").expect("the main agent signs the payload");
+    assert_eq!(signature.len(), 64, "an ed25519 signature is 64 bytes");
+    // Deterministic: the same payload re-signs to the same bytes.
+    let again = host::host_agent_sign(b"the raw payload").expect("the same payload re-signs");
+    assert_eq!(signature, again);
+    // And a different payload signs differently.
+    let other = host::host_agent_sign(b"another payload").expect("another payload signs");
+    assert_ne!(signature, other);
 }

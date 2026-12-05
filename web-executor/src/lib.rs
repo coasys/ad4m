@@ -323,6 +323,13 @@ pub fn host_agent_sign_string_hex(payload: String) -> Result<String, JsValue> {
         .map_err(|e| JsValue::from_str(&e))
 }
 
+/// `ad4m:host`'s `agentSign`: a raw ed25519 signature over the payload
+/// bytes, as the `agent_sign` op answers it on native.
+#[wasm_bindgen]
+pub fn host_agent_sign(payload: Vec<u8>) -> Result<Vec<u8>, JsValue> {
+    rust_executor::language_host::host_agent_sign(&payload).map_err(|e| JsValue::from_str(&e))
+}
+
 /// `ad4m:host`'s `agentOpenSealed`: `sealed_json` is the serialized
 /// `SealedBox`; the answer is the opened bytes as hex.
 #[wasm_bindgen]

@@ -134,6 +134,7 @@ function makeHost(core: WebExecutorCore, address: string, settingsJson = '{}') {
         agentDid: () => core.host_agent_did(),
         agentSigningKeyId: () => core.host_agent_signing_key_id(),
         agentSignStringHex: (payload: string) => core.host_agent_sign_string_hex(payload),
+        agentSign: (payload: Uint8Array) => core.host_agent_sign(payload),
         agentCreateSignedExpression: (data: unknown) =>
             JSON.parse(core.host_agent_create_signed_expression(JSON.stringify(data))),
         agentOpenSealed: (sealed: unknown) =>

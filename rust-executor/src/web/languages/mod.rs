@@ -616,6 +616,16 @@ pub fn host_agent_sign_string_hex(payload: String) -> Result<String, String> {
     crate::agent::sign_string_hex(payload).map_err(|e| e.to_string())
 }
 
+/// `agentSign`: a raw ed25519 signature over `payload` exactly as the
+/// `agent_sign` op answers it (js_core/agent_extension.rs) — no message
+/// hashing, that is the caller's. The agent languages sign their
+/// expression proofs through it; as the other `host_agent_*` fns it acts
+/// as the main agent, the only agent the web executor holds.
+pub fn host_agent_sign(payload: &[u8]) -> Result<Vec<u8>, String> {
+    crate::agent::sign_for_context(payload, &crate::agent::AgentContext::main_agent())
+        .map_err(|e| e.to_string())
+}
+
 /// `agentOpenSealed`: opens a `SealedBox` (agent/sealed_box.rs: x25519 +
 /// hkdf "ad4m:sealed-box:v1" + aes-gcm) sealed to the main agent's DID; the
 /// opened bytes as hex, the shape `agent_open_sealed` in

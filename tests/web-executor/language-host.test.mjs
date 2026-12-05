@@ -33,6 +33,7 @@ const fakeCore = () => {
     register_language_loader() {},
     registerLanguage(address, exports) { registered.set(address, exports); },
     isLanguageRegistered(address) { return registered.has(address); },
+    host_agent_sign(payload) { return new Uint8Array([7, 7, 7, payload.length]); },
   };
 };
 
@@ -223,12 +224,33 @@ export async function teardown() {}`, '{}');
     if (g.dom !== true) throw new Error('the DOM stubs are incomplete');
     return 'HTMLElement-extending and Buffer-using bundle loaded';
   }],
+  ['agentSign reaches the core through the shipped host', async () => {
+    // The agent languages sign their expression proofs with agentSign — a
+    // raw-payload signature, `agent_sign` on native. The shim delegates it to
+    // the host, the host to the core's host_agent_sign.
+    const { loadFetchedLanguage } = await import(path.join(root, 'web-executor/js/local-language.ts'));
+    const languageHost = { register() {}, unregister() {} };
+    const core = fakeCore();
+    await loadFetchedLanguage(core, languageHost, 'QmAgentSignProbe',
+      `import { agentSign } from "ad4m:host";
+export const name = "agent-sign-probe";
+export async function init() {
+  const sig = agentSign(new Uint8Array([1, 2, 3]));
+  globalThis.__agentSignProbe = { isBytes: sig instanceof Uint8Array, bytes: [...sig] };
+}
+export async function teardown() {}`, '{}');
+    const g = globalThis.__agentSignProbe;
+    if (g?.isBytes !== true || g.bytes.join(',') !== '7,7,7,3') {
+      throw new Error(`agentSign answer: ${JSON.stringify(g)}`);
+    }
+    return "a bundle calling agentSign got the core's signature";
+  }],
 ];
 
 let passed = 0;
 for (const [name, run] of cases) {
   try { console.log(`${name}: ${await run()} ok`); passed++; }
-  catch (e) { console.log(`${name}: FAIL ${e.message.split('\n')[0]}`); }
+  catch (e) { console.log(`${name}: FAIL ${String(e?.message ?? e).split('\n')[0]}`); }
 }
 console.log(passed === cases.length ? `${passed} passed` : `${passed} passed, ${cases.length - passed} failed`);
 process.exit(passed === cases.length ? 0 : 1);

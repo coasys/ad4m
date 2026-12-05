@@ -37,6 +37,7 @@ export interface WebExecutorCore {
   host_agent_did(): string
   host_agent_signing_key_id(): string
   host_agent_sign_string_hex(payload: string): string
+  host_agent_sign(payload: Uint8Array): Uint8Array
   host_agent_create_signed_expression(dataJson: string): string
   host_agent_open_sealed(sealedJson: string): string
   host_hash(data: string): string
