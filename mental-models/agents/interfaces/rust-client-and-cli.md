@@ -2,7 +2,7 @@
 
 `ad4m-client` (directory `rust-client/`) is the Rust client of the [RPC API](rpc-api.md). Its `Ad4mClient` has sub-clients (`agent`, `perspectives`, `neighbourhoods`, `languages`, `expressions`, `runtime`; no AI sub-client) over one `WsRpcClient`. The `cli/` crate builds two binaries on it: `ad4m`, the operator's command-line client, and `ad4m-executor`, which runs the executor itself (`init`, `run`, `config print`, `log`, `dev`, `claim`, `link-code`, `rekey`, `local-ai install`).
 
-**Why:** Operators of headless executors need a shell tool. The executor itself reuses the client's types, for example `ad4m_client::literal::Literal` in MCP and the perspective code. The executor binary lives in the CLI crate, so one release ships both.
+**Why:** Operators of headless executors need a shell tool. Literal URLs live in `ad4m-literal`, which this client re-exports as `literal` ([Literal expressions](../../languages/expressions/literals.md)). The executor binary lives in the CLI crate, so one release ships both.
 
 **Parent:** [Executor interfaces](README.md)
 
@@ -31,7 +31,7 @@
 
 <details><summary>Where in the code</summary>
 
-- [rust-client/src/lib.rs](../../../rust-client/src/lib.rs): `Ad4mClient`.
+- [rust-client/src/lib.rs](../../../rust-client/src/lib.rs): `Ad4mClient`, and `pub use ad4m_literal as literal`.
 - [rust-client/src/ws_rpc.rs](../../../rust-client/src/ws_rpc.rs): `WsRpcClient` (tokio-tungstenite, `{ id, type, params }`).
 - [rust-client/src/agent.rs](../../../rust-client/src/agent.rs): `request_capability`, `retrieve_capability` (RPC `agent.generateJwt`) and the agent calls.
 - [cli/src/ad4m.rs](../../../cli/src/ad4m.rs): the `ad4m` binary.
