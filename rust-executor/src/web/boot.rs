@@ -15,6 +15,7 @@
 //! No JS type is named here: the `web-executor` crate turns these into wasm-bindgen exports.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -126,4 +127,142 @@ pub async fn dispatch(frame_json: String) -> String {
 
 fn error_frame(id: &Value, code: u16, message: &str) -> String {
     json!({ "id": id, "error": { "code": code, "message": message } }).to_string()
+}
+
+// ── Attaching a link language ──
+//
+// `neighbourhood.publish` and `neighbourhood.join` have no wasm handlers
+// (api/mod_wasm.rs): the page gives a perspective its link language directly,
+// by writing the neighbourhood expression `update_perspective_with` wakes the
+// `ensure_link_language` loop with (perspective_instance.rs). The loop
+// attaches the language the host channel registered under that address —
+// registering a bundle under the neighbourhood's `linkLanguage` address is
+// the attach; there is no install-by-address in the web executor.
+//
+// `update_perspective_with` also caches the link-language → perspective route
+// the emit functions deliver on, so an attach made before the bundle's `init`
+// runs is what lets a diff the init emits reach the perspective.
+
+thread_local! {
+    /// The link language this Worker attached to each perspective uuid.
+    /// `attach_link_language` admits one address per uuid, ever: the record
+    /// outlives the handle's `neighbourhood` and even the perspective, so a
+    /// uuid re-used after teardown keeps the address it had — a fresh
+    /// perspective takes a fresh uuid.
+    static ATTACHED_LINK_LANGUAGES: RefCell<HashMap<String, String>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Gives `uuid` a neighbourhood whose link language is `link_language`
+/// (a language address the page registered with the language host) — once.
+/// `creator` is the publish path's state
+/// (`NeighbourhoodCreationInitiated`): the perspective pushes its whole
+/// shared link set once the language attaches — `share_links_after_publish` —
+/// the only path that sends links made before the neighbourhood existed
+/// (perspectives/AGENTS.md); `!creator` is the join path's
+/// (`NeighbourhoodJoinInitiated`).
+///
+/// The neighbourhood expression is signed as the main agent, as a native
+/// publish signs it; fails before `agent.generate` writes the DID.
+///
+/// A perspective never moves rooms in one Worker: re-attaching the same
+/// address is a no-op and a different one is refused, whether the
+/// perspective still has that address or only ever had it (the record
+/// above outlives the handle). The admission lands before the first await,
+/// so two attaches racing one uuid see the first one's address; a failure
+/// below takes the admission back — a refused or failed attach is "ever
+/// had" only once it landed.
+pub async fn attach_link_language(
+    uuid: &str,
+    link_language: &str,
+    creator: bool,
+) -> Result<(), String> {
+    let fresh = ATTACHED_LINK_LANGUAGES.with(|attached| {
+        let existing = attached.borrow().get(uuid).cloned();
+        match existing {
+            Some(attached) if attached == link_language => Ok(false),
+            Some(attached) => Err(format!(
+                "perspective {uuid} is attached to link language {attached} in this Worker; reload the Worker to change it"
+            )),
+            None => {
+                attached
+                    .borrow_mut()
+                    .insert(uuid.to_string(), link_language.to_string());
+                Ok(true)
+            }
+        }
+    })?;
+    if !fresh {
+        return Ok(());
+    }
+    let result = async {
+        // A neighbourhood this Worker did not record binds its address
+        // anyway: nothing on the wasm handler map writes one, but the
+        // handle is the attach loop's truth, so check it before
+        // overwriting.
+        if let Some(perspective) = crate::perspectives::get_perspective(uuid) {
+            if let Some(neighbourhood) = &perspective.persisted.load().neighbourhood {
+                return if neighbourhood.data.link_language == link_language {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "perspective {uuid} already has link language {}; reload the Worker to change it",
+                        neighbourhood.data.link_language
+                    ))
+                };
+            }
+        }
+        let expression = crate::agent::create_signed_expression(
+            crate::types::domain::Neighbourhood {
+                link_language: link_language.to_string(),
+                meta: crate::types::domain::Perspective { links: vec![] },
+            },
+            &crate::agent::AgentContext::main_agent(),
+        )
+        .map_err(|e| format!("the neighbourhood expression needs an agent first: {e}"))?;
+        let neighbourhood = crate::types::DecoratedNeighbourhoodExpression {
+            author: expression.author,
+            timestamp: expression.timestamp,
+            data: expression.data,
+            proof: crate::types::DecoratedExpressionProof {
+                key: expression.proof.key,
+                signature: expression.proof.signature,
+                valid: None,
+                invalid: None,
+                anchor: expression.proof.anchor,
+            },
+        };
+        let shared_url = format!("neighbourhood://{}", neighbourhood.data.link_language);
+        crate::perspectives::update_perspective_with(uuid, |handle| {
+            handle.neighbourhood = Some(neighbourhood);
+            handle.shared_url = Some(shared_url);
+            handle.state = if creator {
+                crate::types::PerspectiveState::NeighbourhoodCreationInitiated
+            } else {
+                crate::types::PerspectiveState::NeighbourhoodJoinInitiated
+            };
+        })
+        .await?;
+        Ok(())
+    }
+    .await;
+    if result.is_err() {
+        ATTACHED_LINK_LANGUAGES.with(|attached| {
+            let still_mine = attached
+                .borrow()
+                .get(uuid)
+                .is_some_and(|a| a == link_language);
+            if still_mine {
+                attached.borrow_mut().remove(uuid);
+            }
+        });
+    }
+    result
+}
+
+/// Refused: the web executor has no link-language transition, so a link
+/// language ends only with its perspective — tear the perspective down to
+/// end it.
+pub async fn detach_link_language(_uuid: &str) -> Result<(), String> {
+    Err("detach_link_language is not supported in the web executor: the only way to end a link language is to tear the perspective down".to_string())
 }

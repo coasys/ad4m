@@ -1315,11 +1315,23 @@ impl PerspectiveInstance {
         let mut retry = LINK_LANGUAGE_RETRY_MIN;
         // One immediate check after an install that worked, rather than a wait.
         let mut just_installed = false;
+        // Whether this perspective was just published here, so the attach
+        // owes the room the creator's links. This records what this loop
+        // iteration observes: a Synced callback from the language can arrive
+        // before the first read and overwrite the state, so the flag is not
+        // a guaranteed pre-empt. The flag is memory-only and is lost if the
+        // executor restarts between publish and attach. A failed install
+        // below, or the language's own early `Synced` emit, overwrites
+        // `NeighbourhoodCreationInitiated`; the flag accumulates across
+        // retries so attach does not read the state directly.
+        let mut owes_publish_push = false;
         while !self.is_teardown.load(Ordering::Acquire) {
             let Some(nh) = self.persisted.load().neighbourhood.clone() else {
                 self.wakes.link_language.notified().await;
                 continue;
             };
+            owes_publish_push |=
+                self.persisted.load().state == PerspectiveState::NeighbourhoodCreationInitiated;
             log::debug!(
                 "ensure_link_language: checking language {} for perspective",
                 nh.data.link_language
@@ -1327,7 +1339,8 @@ impl PerspectiveInstance {
 
             match LanguageController::language_by_address(nh.data.link_language.clone()).await {
                 Ok(Some(language)) => {
-                    self.attach_link_language(&nh, language).await;
+                    self.attach_link_language(&nh, language, owes_publish_push)
+                        .await;
                     return;
                 }
                 Ok(None) if !just_installed => {
@@ -1380,11 +1393,15 @@ impl PerspectiveInstance {
     }
 
     /// Make `language` this perspective's link language, then let the sync
-    /// loop run its first sync at once.
+    /// loop run its first sync at once. `owes_publish_push`: this executor
+    /// published the neighbourhood, so push the links made before the attach
+    /// (`share_links_after_publish`). The caller decides it, as the state may
+    /// no longer say `NeighbourhoodCreationInitiated` by now.
     async fn attach_link_language(
         &self,
         nh: &crate::types::DecoratedNeighbourhoodExpression,
         mut language: Language,
+        owes_publish_push: bool,
     ) {
         let registered = self.register_local_agents(&mut language, None).await;
 
@@ -1404,7 +1421,7 @@ impl PerspectiveInstance {
                 );
             })
             .await;
-        if self.persisted.load().state == PerspectiveState::NeighbourhoodCreationInitiated {
+        if owes_publish_push {
             self.share_links_after_publish().await;
         }
         self.update_perspective_state_log_error(
@@ -1970,7 +1987,7 @@ impl PerspectiveInstance {
         // neighbourhoods catching up at once hold no runtime worker. The
         // signer hold goes with it and ends when the store has judged the links.
         let this = self.clone();
-        let (applied, effects) = tokio::task::spawn_blocking(move || {
+        let (applied, effects) = crate::rt::spawn_blocking(move || {
             let persisted = this.persist_remote_diff(store_diff);
             drop(signers);
             persisted
@@ -7693,6 +7710,100 @@ mod tests {
 
         instance.teardown_background_tasks().await;
         task.await.unwrap();
+        crate::perspectives::unregister_perspective(&instance.uuid);
+    }
+
+    /// S13 (#2090): links the creator wrote before the link language
+    /// attached must still be pushed when the install failed first. The
+    /// failed install overwrites `NeighbourhoodCreationInitiated` with
+    /// `LinkLanguageFailedToInstall` (the language's own early "Synced" state
+    /// does the same), so attach cannot read the debt off the state; the push
+    /// was skipped and the links only left by a much later fallback sync.
+    #[tokio::test(start_paused = true)]
+    async fn the_publish_push_survives_a_failed_first_install() {
+        let mut instance = private_perspective();
+        let link = instance
+            .add_link(
+                create_link(),
+                LinkStatus::Shared,
+                None,
+                &AgentContext::main_agent(),
+            )
+            .await
+            .unwrap();
+        let looping = instance.clone();
+        let task = tokio::spawn(async move { looping.ensure_link_language().await });
+        publish(&instance).await;
+        let address = instance
+            .persisted
+            .load()
+            .neighbourhood
+            .clone()
+            .unwrap()
+            .data
+            .link_language;
+
+        // The first install fails: nothing serves the language yet.
+        tokio::time::timeout(Duration::from_millis(200), async {
+            while state_of(&instance).await != PerspectiveState::LinkLanguageFailedToInstall {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the first install did not fail");
+
+        // The commit of the link, with no link language yet, queued it.
+        // Clear that, simulating S13's observation (queue empty, link
+        // unsent). In production the pending-diffs loop normally delivers
+        // the link before or alongside the publish push (a commit that
+        // finds no language queues the link immediately). Clearing it here
+        // skips the production publish-push path and isolates
+        // share_links_after_publish as the sole recovery, which shows it
+        // works alone. This also changes the #2090 diagnosis: in production
+        // the pending queue may already deliver the link;
+        // share_links_after_publish is belt-and-suspenders, not the sole fix.
+        let db = crate::db_backend::db_backend();
+        let (_, ids) = db.get_pending_diffs(&instance.uuid, None).unwrap();
+        db.clear_pending_diffs(&instance.uuid, ids).unwrap();
+
+        // Now the language is up; the retry attaches it. A language without
+        // capabilities cannot render, so the push lands in the pending-diff
+        // queue, where the commit loop sends it.
+        let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        LanguageController::global_instance()
+            .set_runtime_for_test(
+                &address,
+                Some(
+                    crate::languages::language_runtime_handle::LanguageRuntimeHandle::from_channel(
+                        address.clone(),
+                        tx,
+                    ),
+                ),
+            )
+            .await;
+        let answering = tokio::spawn(async move {
+            while let Some(request) = requests.recv().await {
+                let _ = request.response_tx.send(Ok("null".to_string()));
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the link language did not attach")
+            .unwrap();
+
+        let (queued, _) = crate::db_backend::db_backend()
+            .get_pending_diffs(&instance.uuid, None)
+            .unwrap();
+        assert!(
+            queued.additions.iter().any(|l| l.data == link.data),
+            "the creator's pre-attach link was not pushed"
+        );
+
+        LanguageController::global_instance()
+            .set_runtime_for_test(&address, None)
+            .await;
+        answering.abort();
+        instance.teardown_background_tasks().await;
         crate::perspectives::unregister_perspective(&instance.uuid);
     }
 

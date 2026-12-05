@@ -59,6 +59,14 @@ thread_local! {
     /// The requests that reached the host, `language:export:argsJson` each: a
     /// request the owner task skipped never lands here.
     static SERVED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// The `hold` export's controls, set by the deadline test: the moment the
+    /// call began serving — the running call's actual start — and the held
+    /// promise the test resolves to release it.
+    static HOLD_STARTED: Cell<Option<rt::time::Instant>> = const { Cell::new(None) };
+    static HOLD_WAIT: RefCell<Option<futures::channel::oneshot::Receiver<()>>> =
+        const { RefCell::new(None) };
+    static HOLD_RELEASE: RefCell<Option<futures::channel::oneshot::Sender<()>>> =
+        const { RefCell::new(None) };
 }
 
 fn calls() -> usize {
@@ -118,6 +126,17 @@ async fn serve_fixture(language: &str, export: &str, args_json: &str) -> Result<
         "sleep" => {
             let ms = args.first().and_then(JsonValue::as_u64).unwrap_or_default();
             rt::time::sleep(Duration::from_millis(ms)).await;
+            Ok("null".to_string())
+        }
+        "hold" => {
+            // A call the test ends explicitly: it parks on the held promise
+            // until released, so a test measures the queue's deadline
+            // against the running call's actual start instead of racing a
+            // timer.
+            HOLD_STARTED.with(|s| s.set(Some(rt::time::Instant::now())));
+            if let Some(wait) = HOLD_WAIT.with(|h| h.borrow_mut().take()) {
+                let _ = wait.await;
+            }
             Ok("null".to_string())
         }
         "expressionGet" => {
@@ -307,7 +326,11 @@ async fn registration_refuses_exports_the_host_does_not_dispatch() {
 
 /// `LANGUAGE_CALL_DEADLINE`: once the running call has run for the deadline a
 /// queued caller gets the busy error, a new call fails at once instead of
-/// being queued, and a request whose caller gave up is never started.
+/// being queued, and a request whose caller gave up is never started. The
+/// running call is the fixture's `hold`: it parks until the test releases it,
+/// so nothing here is timed but the queue's own deadline — the busy error
+/// reports the elapsed on the queue's clock, and every assertion runs while
+/// the call is still parked.
 #[wasm_bindgen_test]
 async fn a_queued_call_errors_after_the_deadline_and_never_runs() {
     boot_host();
@@ -316,39 +339,76 @@ async fn a_queued_call_errors_after_the_deadline_and_never_runs() {
         HashSet::from([Capability::ExpressionGet]),
         Duration::from_millis(100),
     );
-    // The running call: a 300 ms sleep, started detached as the hung one.
-    let started = rt::time::Instant::now();
-    rt::spawn(async move {
-        let _ = host::call(TIMED, "sleep", vec![json!(300)]).await;
+    HOLD_STARTED.with(|s| s.set(None));
+    let (release, wait) = futures::channel::oneshot::channel();
+    HOLD_WAIT.with(|h| *h.borrow_mut() = Some(wait));
+    HOLD_RELEASE.with(|h| *h.borrow_mut() = Some(release));
+    let running = rt::spawn(async move {
+        let _ = host::call(TIMED, "hold", vec![]).await;
     });
-    rt::time::sleep(Duration::from_millis(50)).await;
-    // Queued behind it: the caller gives up once it passes the deadline.
-    let waited = rt::time::Instant::now();
-    let error = host::call(TIMED, "expressionGet", vec![json!("timed://queued")])
-        .await
-        .expect_err("the queued caller gets the deadline error");
-    assert!(error.to_string().contains("busy"), "{error}");
-    // Measured from the running call's start, as the deadline is: the 50 ms
-    // sleep above may overshoot, so the queued caller's own wait can be shorter.
+    // The running call's actual start — the fixture records it on entry —
+    // not a guess off the caller's clock.
+    rt::time::timeout(Duration::from_secs(5), async {
+        while HOLD_STARTED.with(|s| s.get()).is_none() {
+            rt::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the running call never reached the host");
+
+    // Queued behind the held call — and confirmed queued: the request is on
+    // the queue before the deadline passes, proved by the queue's admission
+    // counter, not presumed. (A late poll would fail `call()`'s pre-enqueue
+    // busy check — never counted — and still answer the same busy error, so
+    // "not in SERVED" alone does not prove admission.)
+    let admitted = host::enqueued_calls(TIMED);
+    let queued = rt::spawn(async move {
+        host::call(TIMED, "expressionGet", vec![json!("timed://queued")]).await
+    });
+    rt::time::timeout(Duration::from_secs(5), async {
+        while host::enqueued_calls(TIMED) == admitted {
+            rt::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the queued call was never admitted: its busy error is the pre-enqueue check's, not the deadline's");
     assert!(
-        started.elapsed() >= Duration::from_millis(100),
-        "the caller gave up before the deadline: {:?}",
-        started.elapsed()
+        !served().iter().any(|s| s.contains("timed://queued")),
+        "the queued request was served while the call held"
     );
-    // A new call while the running call is past the deadline fails at once.
-    let waited = rt::time::Instant::now();
+
+    // The caller gives up once the running call has run the deadline — while
+    // `hold` is still parked, so the give-up is the deadline's, not the
+    // call's end. The error carries the queue's own measure of the running
+    // call's age: it exists only once that passes the configured deadline.
+    let error = rt::time::timeout(Duration::from_secs(5), queued)
+        .await
+        .expect("the queued caller never answered")
+        .expect("the queued task did not panic")
+        .expect_err("the queued caller gets the deadline error");
+    let message = error.to_string();
+    assert!(
+        message.contains("is busy") && message.contains("past the call deadline of 100ms"),
+        "{message}"
+    );
+
+    // The running call is past the deadline, so a new call fails at once
+    // instead of being queued.
     let error = host::call(TIMED, "expressionGet", vec![json!("timed://fail-fast")])
         .await
-        .expect_err("a call behind a hung call fails fast");
+        .expect_err("a call behind a call past the deadline fails fast");
     assert!(error.to_string().contains("busy"), "{error}");
-    assert!(
-        waited.elapsed() < Duration::from_millis(90),
-        "the call waited instead of failing fast: {:?}",
-        waited.elapsed()
-    );
-    // The running call ends: the owner task skips the queued request (its
+
+    // Only now is the hold released: the asserts above all ran with the
+    // running call parked. The owner task skips the queued request (its
     // caller is gone) and serves the next one.
-    rt::time::sleep(Duration::from_millis(250)).await;
+    if let Some(release) = HOLD_RELEASE.with(|h| h.borrow_mut().take()) {
+        let _ = release.send(());
+    }
+    rt::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("the released call never ended")
+        .expect("the running task did not panic");
     let answer = host::call(TIMED, "expressionGet", vec![json!("timed://after")])
         .await
         .expect("the queue serves the next call");
@@ -364,4 +424,118 @@ async fn a_queued_call_errors_after_the_deadline_and_never_runs() {
             "a call whose caller gave up was served: {served:?}"
         );
     }
+}
+
+/// A language whose `sleep` holds the queue while a diff emit lands.
+const EMITS: &str = "QmWebEmittingLanguage";
+
+/// The emit functions are fire-and-forget (S13b): `language_emit_perspective_diff`
+/// hands its event to the perspectives registry and answers — it never waits
+/// on the language's call queue, so a diff the language emits mid-commit does
+/// not block on, or deadlock, its own call. The fuller case — a non-empty,
+/// routed diff emitted from inside the JS `perspectiveCommit`, observed
+/// ingested — lives in tests/web-executor/language-sync.test.mjs ("signing
+/// inside a held commit"), where a real executor attaches the perspective.
+#[wasm_bindgen_test]
+async fn a_diff_emit_during_a_call_does_not_wait_for_the_call() {
+    boot_host();
+    host::register_language(EMITS, HashSet::from([Capability::PerspectiveCommit]));
+    // A 300 ms call holds this language's queue, as a slow commit would.
+    rt::spawn(async move {
+        let _ = host::call(EMITS, "sleep", vec![json!(300)]).await;
+    });
+    rt::time::timeout(Duration::from_secs(5), async {
+        while !served()
+            .iter()
+            .any(|s| s.starts_with(&format!("{EMITS}:sleep:")))
+        {
+            rt::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the running call never reached the host");
+    // The emit answers at once: queued behind the running call it would wait
+    // out the 300 ms sleep.
+    let waited = rt::time::Instant::now();
+    host::language_emit_perspective_diff(
+        EMITS.to_string(),
+        json!({ "additions": [], "removals": [] }).to_string(),
+    )
+    .expect("the emit answers");
+    assert!(
+        waited.elapsed() < Duration::from_millis(100),
+        "the emit waited on the running call: {:?}",
+        waited.elapsed()
+    );
+    // And a sync-state emit takes the same path.
+    host::language_emit_sync_state(EMITS.to_string(), "Synced".to_string())
+        .expect("the sync-state emit answers");
+}
+
+/// A language that gets unregistered and re-registered, as a reload does.
+const RELOAD: &str = "QmWebReloadLanguage";
+
+/// Unregistering a language must not let the old owner task drain the
+/// requests queued behind its running call into the next registration (two
+/// owners for one address): the queued caller gets the unregistered error at
+/// once, the request never reaches the host, and the new registration's
+/// calls are served by the new owner.
+#[wasm_bindgen_test]
+async fn an_unregister_fails_queued_calls_and_stops_the_old_owner() {
+    boot_host();
+    host::register_language_with_deadline(
+        RELOAD,
+        HashSet::from([Capability::ExpressionGet]),
+        Duration::from_secs(60),
+    );
+    // A slow call holds the queue, as a running commit would.
+    rt::spawn(async move {
+        let _ = host::call(RELOAD, "sleep", vec![json!(300)]).await;
+    });
+    rt::time::timeout(Duration::from_secs(5), async {
+        while !served()
+            .iter()
+            .any(|s| s.starts_with(&format!("{RELOAD}:sleep:")))
+        {
+            rt::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the running call never reached the host");
+    // Queued behind it.
+    let queued = rt::spawn(async move {
+        host::call(RELOAD, "expressionGet", vec![json!("reload://queued")]).await
+    });
+    rt::time::sleep(Duration::from_millis(50)).await;
+
+    // The reload: unregister, then register the address again.
+    host::unregister_language(RELOAD);
+    host::register_language(RELOAD, HashSet::from([Capability::ExpressionGet]));
+
+    // The queued caller fails at once — it does not wait out the 300 ms
+    // running call — with the unregistered error.
+    let waited = rt::time::Instant::now();
+    let error = rt::time::timeout(Duration::from_secs(5), queued)
+        .await
+        .expect("the queued caller never answered")
+        .expect("the queued task did not panic")
+        .expect_err("a queued call fails when its language unregisters");
+    assert!(error.to_string().contains("unregistered"), "{error}");
+    assert!(
+        waited.elapsed() < Duration::from_millis(200),
+        "the queued caller waited for the running call: {:?}",
+        waited.elapsed()
+    );
+    // The new registration's owner serves its calls.
+    let answer = host::call(RELOAD, "expressionGet", vec![json!("reload://after")])
+        .await
+        .expect("the re-registered language answers");
+    assert_eq!(answer["data"]["url"], "reload://after");
+    // The queued request never reached the host: the old owner did not
+    // drain it into the new registration.
+    let served = served();
+    assert!(
+        !served.iter().any(|s| s.contains("reload://queued")),
+        "the old owner served a queued call after unregister: {served:?}"
+    );
 }
