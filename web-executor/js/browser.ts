@@ -22,6 +22,12 @@ export interface WebExecutorOptions {
   workerUrl?: string | URL
 }
 
+export interface StorageStatus {
+  backend: 'opfs' | 'indexeddb' | 'file-store' | 'memory'
+  persistent: boolean
+  skipped: { backend: string; reason: string }[]
+}
+
 export interface WebExecutor {
   WorkerSocket: WorkerHost['WorkerSocket']
   dead: Promise<string>
@@ -30,7 +36,14 @@ export interface WebExecutor {
    * `false`: incognito, a refusal, or `files: null`; the agent may not survive.
    */
   persistent: boolean
-  /** Waits for the core's file writes to reach IndexedDB. */
+  /**
+   * Where the database (settings, API keys, perspectives' records) lives (phase A2):
+   * `opfs`, `indexeddb` (a tab killed right after a write can lose it), or `memory`
+   * (`files: null`, or the OPFS database is held by another tab). `skipped` says why each
+   * earlier choice was passed over.
+   */
+  storage: StorageStatus
+  /** Waits for the core's file and database writes to reach their store. */
   flush(): Promise<void>
   terminate(): void
   worker: Worker
@@ -56,6 +69,7 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
     WorkerSocket: host.WorkerSocket,
     dead: host.dead,
     persistent: await persistent,
+    storage: await host.call('storage.status') as StorageStatus,
     flush: async () => { await host.call('files.flush') },
     terminate: () => {
       host.shutDown()

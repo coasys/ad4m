@@ -108,8 +108,7 @@ pub async fn open_storage(persist: bool) -> Opened {
                     // (tab) holds it. Never open a second, IndexedDB copy beside it.
                     skipped.push((
                         Backend::IndexedDb,
-                        "skipped: the OPFS database exists but is held (another tab?)"
-                            .to_string(),
+                        "skipped: the OPFS database exists but is held (another tab?)".to_string(),
                     ));
                     skipped.push((
                         Backend::FileStore,
@@ -235,7 +234,9 @@ fn read_file(path: &str) -> Result<Vec<u8>, String> {
 /// Writes the snapshot when the database changed since the last one.
 fn snapshot() -> Result<(), String> {
     let db = crate::db::Ad4mDb::global_instance();
-    let db = db.lock().map_err(|_| "the database lock is poisoned".to_string())?;
+    let db = db
+        .lock()
+        .map_err(|_| "the database lock is poisoned".to_string())?;
     let Some(db) = db.as_ref() else {
         return Ok(());
     };

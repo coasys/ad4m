@@ -16,7 +16,12 @@ async fn without_opfs_indexeddb_or_a_file_store_the_database_is_in_memory() {
     assert!(!opened.backend.persistent());
     // Every rung that was tried says why it was passed over, in order.
     let tried: Vec<&str> = opened.skipped.iter().map(|(b, _)| b.name()).collect();
-    assert_eq!(tried, ["opfs", "indexeddb", "file-store"], "{:?}", opened.skipped);
+    assert_eq!(
+        tried,
+        ["opfs", "indexeddb", "file-store"],
+        "{:?}",
+        opened.skipped
+    );
     // A second call keeps the first choice.
     assert_eq!(db::open_storage(true).await.backend, db::Backend::Memory);
     assert_eq!(db::backend(), Some(db::Backend::Memory));

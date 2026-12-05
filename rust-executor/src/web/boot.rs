@@ -149,6 +149,11 @@ pub fn boot(config_json: &str) -> Result<(), String> {
         }
     });
 
+    // The perspectives the database kept (phase A2), as native `run()` opens them. Their
+    // links come from the database's `link` rows where any are left (the SPARQL migration);
+    // the Oxigraph stores themselves are in memory until A3.
+    crate::perspectives::open_at_start();
+
     let operator = RequestContext::open("", &None, ListenerReach::Loopback)
         .map_err(|e| format!("operator session: {e}"))?;
     debug_assert!(operator.is_operator());

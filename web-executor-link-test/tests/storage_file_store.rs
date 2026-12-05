@@ -50,14 +50,20 @@ async fn the_database_snapshot_round_trips_through_the_file_store() {
     fs::restore(fake_store()).await.unwrap();
 
     let opened = db::open_storage(true).await;
-    assert_eq!(opened.backend, db::Backend::FileStore, "{:?}", opened.skipped);
+    assert_eq!(
+        opened.backend,
+        db::Backend::FileStore,
+        "{:?}",
+        opened.skipped
+    );
     assert!(opened.backend.persistent());
     let tried: Vec<&str> = opened.skipped.iter().map(|(b, _)| b.name()).collect();
     assert_eq!(tried, ["opfs", "indexeddb"]);
 
     boot::boot("{}").expect("boot on the restored database");
     // The earlier run's row is there, beside the executor's own schema.
-    let marker: String = with_db(|c| c.query_row("SELECT v FROM marker", [], |r| r.get(0))).unwrap();
+    let marker: String =
+        with_db(|c| c.query_row("SELECT v FROM marker", [], |r| r.get(0))).unwrap();
     assert_eq!(marker, "from before");
 
     // A change reaches the store on flush, as a whole SQLite file.
