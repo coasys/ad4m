@@ -55,6 +55,8 @@ export type WebExecutorOptions = {
    * `worker.js` (served by the same build step). Pass `null` to boot without a seed
    * (no language-language, no system languages — `neighbourhood.joinFromUrl` will fail).
    * If the URL is cross-origin the server must send `Access-Control-Allow-Origin: *`.
+   * The seed is a trust root (trustedAgents, knownLinkLanguages): a cross-origin seedUrl
+   * hands that trust to another host.
    */
   seedUrl?: string | URL | null;
   /** Override the module load (tests, or an app that bundles the executor itself). */

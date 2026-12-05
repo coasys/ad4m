@@ -133,7 +133,7 @@ export function assetBase(options: WebExecutorOptions = {}): URL {
 export function resolveSeedUrl(options: WebExecutorOptions = {}): URL | null {
   if (options.seedUrl === null) return null;
   const base = assetBase(options);
-  if (options.seedUrl != null) return new URL(String(options.seedUrl), document.baseURI);
+  if (options.seedUrl != null) return new URL(String(options.seedUrl), base);
   return new URL('mainnet_seed.json', base);
 }
 
@@ -147,7 +147,7 @@ export async function startBrowserTab(options: WebExecutorOptions = {}): Promise
   // Fetch the bootstrap seed and pass it to the core unless the caller opts out.
   let config: object = options.config ?? {};
   const seedUrl = resolveSeedUrl(options);
-  if (seedUrl !== null) {
+  if (seedUrl !== null && !('seed' in config)) {
     const response = await fetch(seedUrl);
     if (!response.ok) {
       throw new Error(`web executor seed fetch failed: ${response.status} ${response.statusText} (${seedUrl})`);

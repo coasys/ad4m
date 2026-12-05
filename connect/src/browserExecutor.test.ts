@@ -289,9 +289,10 @@ describe('Run ADAM in this browser', () => {
       expect(url?.href).toBe(new URL('ad4m-web-executor/mainnet_seed.json', document.baseURI).href);
     });
 
-    it('resolveSeedUrl uses a custom seedUrl resolved against the page base', () => {
-      const url = resolveSeedUrl({ seedUrl: '/static/my-seed.json' });
-      expect(url?.href).toBe(new URL('/static/my-seed.json', document.baseURI).href);
+    it('resolveSeedUrl uses a custom seedUrl resolved against assetBaseUrl', () => {
+      // A relative seedUrl must resolve against assetBaseUrl, not the page base.
+      const url = resolveSeedUrl({ seedUrl: 'my-seed.json', assetBaseUrl: '/static/adam' });
+      expect(url?.href).toBe(new URL('/static/adam/my-seed.json', document.baseURI).href);
     });
 
     it('resolveSeedUrl returns null when seedUrl is null (opt-out)', () => {
@@ -328,6 +329,16 @@ describe('Run ADAM in this browser', () => {
       expect(fetchMock).not.toHaveBeenCalled();
       const [opts] = startTabExecutor.mock.calls[0] as any[];
       expect(opts.config).not.toHaveProperty('seed');
+    });
+
+    it('connectInBrowser skips the seed fetch when config.seed is already set', async () => {
+      agent.status.mockResolvedValue(status({ isInitialized: false, isUnlocked: false }));
+      const existingSeed = { languageLanguageBundle: 'pre-set' };
+      const core = new Ad4mConnect(options({ config: { seed: existingSeed } }));
+      await core.connectInBrowser();
+      expect(fetchMock).not.toHaveBeenCalled();
+      const [opts] = startTabExecutor.mock.calls[0] as any[];
+      expect(opts.config.seed).toBe(existingSeed);
     });
 
     it('a failed seed fetch rejects connectInBrowser with a clear error', async () => {
