@@ -8,6 +8,8 @@
 
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -28,6 +30,7 @@ const fakeCore = () => {
     on_panic() {},
     panic_for_test() {},
     register_language_host() {},
+    register_language_loader() {},
     registerLanguage(address, exports) { registered.set(address, exports); },
     isLanguageRegistered(address) { return registered.has(address); },
   };
@@ -115,6 +118,61 @@ const cases = [
       throw new Error(`an in-Worker reload was not refused: ${second}`);
     }
     return 'the second load refused with a clear error';
+  }],
+  ["storage file IO is scoped to the language's own directory", async () => {
+    // A fetched bundle must not reach host files outside its own storage
+    // directory — the `storagePath` its settings name. Native scopes it
+    // through Deno permissions; the web host must refuse escapes itself.
+    const { loadFetchedLanguage } = await import(path.join(root, 'web-executor/js/local-language.ts'));
+    const languageHost = { register() {}, unregister() {} };
+    const core = fakeCore();
+    const dir = mkdtempSync(path.join(tmpdir(), 'ad4m-storage-'));
+    const outside = `${dir}-outside.txt`;
+    const escaped = `${dir}-escaped.txt`;
+    writeFileSync(path.join(dir, 'inside.txt'), 'inside-bytes');
+    writeFileSync(outside, 'outside-bytes');
+    try {
+      await loadFetchedLanguage(core, languageHost, 'QmStorageProbe',
+        `import { readStorageFile, writeStorageFile } from "ad4m:host";
+export const name = "storage-probe";
+export async function init() {
+  const g = globalThis.__storageProbe = {};
+  const probe = (what, fn) => { try { g[what] = 'ok:' + String(fn()); } catch (e) { g[what] = 'err:' + e.message; } };
+  probe('inside', () => readStorageFile(${JSON.stringify(path.join(dir, 'inside.txt'))}));
+  probe('escape', () => readStorageFile(${JSON.stringify(dir + '/../' + path.basename(dir) + '-outside.txt')}));
+  probe('absolute', () => readStorageFile(${JSON.stringify(outside)}));
+  probe('writeInside', () => { writeStorageFile(${JSON.stringify(path.join(dir, 'written.txt'))}, 'wrote'); return 'done'; });
+  probe('writeEscape', () => { writeStorageFile(${JSON.stringify(escaped)}, 'wrote'); return 'done'; });
+}
+export async function teardown() {}`,
+        JSON.stringify({ storagePath: dir }));
+      const g = globalThis.__storageProbe;
+      if (g.inside !== 'ok:inside-bytes') throw new Error(`inside read: ${g.inside}`);
+      if (!/^err:/.test(g.escape)) throw new Error(`escape read was not refused: ${g.escape}`);
+      if (!/^err:/.test(g.absolute)) throw new Error(`absolute read was not refused: ${g.absolute}`);
+      if (g.writeInside !== 'ok:done') throw new Error(`inside write: ${g.writeInside}`);
+      if (!/^err:/.test(g.writeEscape)) throw new Error(`escape write was not refused: ${g.writeEscape}`);
+      if (existsSync(escaped)) throw new Error('the refused escape write still created a file');
+      if (readFileSync(path.join(dir, 'written.txt'), 'utf8') !== 'wrote') {
+        throw new Error('the inside write did not land');
+      }
+      // A language whose settings name no storagePath gets no file IO.
+      await loadFetchedLanguage(core, languageHost, 'QmNoScope',
+        `import { readStorageFile } from "ad4m:host";
+export async function init() {
+  try { readStorageFile(${JSON.stringify(path.join(dir, 'inside.txt'))}); globalThis.__noScope = 'read'; }
+  catch (e) { globalThis.__noScope = 'err:' + e.message; }
+}
+export async function teardown() {}`, 'null');
+      if (!/^err:.*not available/.test(globalThis.__noScope)) {
+        throw new Error(`a language without storagePath read a file: ${globalThis.__noScope}`);
+      }
+      return 'inside reads and writes, escapes and no-storagePath refused';
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(outside, { force: true });
+      rmSync(escaped, { force: true });
+    }
   }],
 ];
 

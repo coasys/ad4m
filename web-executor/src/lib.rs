@@ -134,13 +134,29 @@ pub fn register_language_host(call: js_sys::Function) -> Result<(), JsValue> {
     rust_executor::language_host::register_language_host(call).map_err(|e| JsValue::from_str(&e))
 }
 
+/// Registers the page's language loader: `load(address, source, settingsJson)`
+/// must import `source`, register the module's exports under `address`, run
+/// `init` and resolve, or reject with the load's error. Install-by-address
+/// calls it only for a bundle that already verified — the address's hash
+/// and, for a user-named address, the meta's proof and author. Throws on a
+/// second registration.
+#[wasm_bindgen]
+pub fn register_language_loader(call: js_sys::Function) -> Result<(), JsValue> {
+    rust_executor::language_host::register_language_loader(call).map_err(|e| JsValue::from_str(&e))
+}
+
 /// Registers one language: `exports` are its flat export names
 /// (`expressionGet`, `perspectiveCommit`, ...); an unknown name throws. The
 /// synchronous host function a language callback may call mid-call; the JS
-/// host (`js/language-host.ts`) calls it from `register`.
+/// host (`js/language-host.ts`) calls it from `register`, passing the
+/// module's own `name` when it declares one.
 #[wasm_bindgen(js_name = registerLanguage)]
-pub fn register_language(address: &str, exports: Vec<String>) -> Result<(), JsValue> {
-    rust_executor::language_host::register_language_exports(address, exports)
+pub fn register_language(
+    address: &str,
+    exports: Vec<String>,
+    name: Option<String>,
+) -> Result<(), JsValue> {
+    rust_executor::language_host::register_language_exports_named(address, exports, name)
         .map_err(|e| JsValue::from_str(&e))
 }
 
@@ -224,6 +240,16 @@ pub fn host_agent_sign_string_hex(payload: String) -> Result<String, JsValue> {
 #[wasm_bindgen]
 pub fn host_agent_open_sealed(sealed_json: String) -> Result<String, JsValue> {
     rust_executor::language_host::host_agent_open_sealed(sealed_json)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// `ad4m:host`'s `agentCreateSignedExpression`: `data_json` is the
+/// expression's data as JSON; the answer is the `Expression` the main agent
+/// signed, serialized — the store languages sign their metas and
+/// neighbourhoods through it.
+#[wasm_bindgen]
+pub fn host_agent_create_signed_expression(data_json: String) -> Result<String, JsValue> {
+    rust_executor::language_host::host_agent_create_signed_expression(data_json)
         .map_err(|e| JsValue::from_str(&e))
 }
 

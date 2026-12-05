@@ -38,6 +38,7 @@ use crate::languages::capability::{self, Capability};
 use crate::languages::error::LanguageError;
 use crate::rt::time::{sleep_until, TimerInstant};
 
+pub mod install;
 pub mod language;
 
 /// How long the host's call into a language may run before the calls behind it
@@ -128,6 +129,14 @@ thread_local! {
     /// The addresses the host serves: `register_language` inserts;
     /// `is_registered`, `is_language_loaded` and `language_by_address` read.
     static REGISTERED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+
+    /// The page's language loader, once `register_language_loader` ran:
+    /// install-by-address hands it a verified bundle's source.
+    static HOST_LOADER: RefCell<Option<js_sys::Function>> = const { RefCell::new(None) };
+
+    /// The name each language's module declared (`export const name`), by
+    /// address — `LanguageController::get_language_name`'s cache.
+    static NAMES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
 }
 
 /// Registers the page's language host: `call(language, export, argsJson)` must
@@ -155,6 +164,56 @@ pub fn register_language_host(call: js_sys::Function) -> Result<(), String> {
 /// Whether the channel has a host (`register_language_host` ran).
 pub fn host_registered() -> bool {
     HOST_CALL.with(|slot| slot.borrow().is_some())
+}
+
+/// Registers the page's language loader: `load(address, source, settingsJson)`
+/// must import `source`, register the module's exports with the language host
+/// under `address`, run its `init` and resolve (the resolved value is ignored),
+/// or reject with the load's error. Install-by-address calls it only for a
+/// bundle that already verified — the address's hash and, for a user-named
+/// address, the meta's proof and author. Registers once; a second registration
+/// is an error.
+pub fn register_language_loader(call: js_sys::Function) -> Result<(), String> {
+    HOST_LOADER.with(|slot| {
+        if slot.borrow().is_some() {
+            return Err("a language loader is already registered".to_string());
+        }
+        *slot.borrow_mut() = Some(call);
+        Ok(())
+    })
+}
+
+/// Whether the channel has a loader (`register_language_loader` ran).
+pub fn loader_registered() -> bool {
+    HOST_LOADER.with(|slot| slot.borrow().is_some())
+}
+
+/// One verified bundle through the page's loader: resolves when the bundle is
+/// imported, registered and initialized. A rejection is the load's error; a
+/// missing loader is "the install path is not wired".
+pub(crate) async fn call_language_loader(
+    address: &str,
+    source: &str,
+    settings_json: &str,
+) -> Result<(), String> {
+    let call = HOST_LOADER
+        .with(|slot| slot.borrow().clone())
+        .ok_or_else(|| {
+            "no language loader is registered: the page's install path is not wired".to_string()
+        })?;
+    let promise = call
+        .call3(
+            &JsValue::NULL,
+            &JsValue::from_str(address),
+            &JsValue::from_str(source),
+            &JsValue::from_str(settings_json),
+        )
+        .map_err(describe_error)?;
+    let promise: js_sys::Promise = promise
+        .dyn_into()
+        .map_err(|_| "the language loader did not answer a Promise".to_string())?;
+    JsFuture::from(promise).await.map_err(describe_error)?;
+    Ok(())
 }
 
 /// Registers one language with its capability set, as the host reported it.
@@ -199,14 +258,14 @@ pub fn register_language_with_deadline(
 }
 
 /// The capabilities the JS host's dispatch table serves
-/// (web-executor/js/language-host.ts `EXPORTS`): the 13 flat exports it can
-/// actually call. `languageGetSource`, `handleHolochainSignal` and the
-/// identity/token exports are real capabilities but the web host has no
-/// dispatch case for them; registering them would claim a capability that can
-/// never be invoked.
-const DISPATCHED: [Capability; 13] = [
+/// (web-executor/js/language-host.ts `EXPORTS`): the 14 flat exports it can
+/// actually call. `handleHolochainSignal` and the identity/token exports are
+/// real capabilities but the web host has no dispatch case for them;
+/// registering them would claim a capability that can never be invoked.
+const DISPATCHED: [Capability; 14] = [
     Capability::ExpressionGet,
     Capability::ExpressionCreate,
+    Capability::LanguageGetSource,
     Capability::PerspectiveCommit,
     Capability::PerspectiveSync,
     Capability::PerspectiveRender,
@@ -244,6 +303,36 @@ pub fn register_language_exports(address: &str, exports: Vec<String>) -> Result<
     }
     register_language(address, capabilities);
     Ok(())
+}
+
+/// `register_language_exports` plus the name the bundle's module declared:
+/// `languageHost.register` passes `module.name`, which fills
+/// `get_language_name` until an install's meta name overrides it.
+pub fn register_language_exports_named(
+    address: &str,
+    exports: Vec<String>,
+    name: Option<String>,
+) -> Result<(), String> {
+    register_language_exports(address, exports)?;
+    if let Some(name) = name.filter(|name| !name.is_empty()) {
+        set_language_name(address, &name);
+    }
+    Ok(())
+}
+
+/// The cached name of a language, as `get_language_name` answers it.
+pub fn language_name(address: &str) -> Option<String> {
+    NAMES.with(|names| names.borrow().get(address).cloned())
+}
+
+/// Sets a language's cached name (the meta's `name` after an install, or the
+/// module's own at registration).
+pub fn set_language_name(address: &str, name: &str) {
+    NAMES.with(|names| {
+        names
+            .borrow_mut()
+            .insert(address.to_string(), name.to_string())
+    });
 }
 
 /// Whether `address` is a language the host serves. Synchronous: a language
@@ -542,11 +631,31 @@ pub fn host_agent_open_sealed(sealed_json: String) -> Result<String, String> {
     .map_err(|e| e.to_string())
 }
 
+/// `agentCreateSignedExpression`: `data_json` is the expression's data as
+/// JSON; the answer is the `Expression` the main agent signed, serialized.
+/// The store languages sign their meta and neighbourhood expressions
+/// through it, as the native `agent_create_signed_expression` op does
+/// (js_core/agent_extension.rs).
+pub fn host_agent_create_signed_expression(data_json: String) -> Result<String, String> {
+    let data: JsonValue =
+        serde_json::from_str(&data_json).map_err(|e| format!("expression data: {e}"))?;
+    let expression =
+        crate::agent::create_signed_expression(data, &crate::agent::AgentContext::main_agent())
+            .map_err(|e| e.to_string())?;
+    serde_json::to_string(&expression).map_err(|e| e.to_string())
+}
+
 /// `hash`: CIDv1 of `data` (sha2-256 multihash over the bytes, codec 0,
 /// base58btc, `Qm` prefix) — the algorithm `utils_extension::hash` computes
 /// (js_core/utils_extension.rs), which `calculate_language_hash`
 /// (languages/mod.rs) duplicates for language addresses.
 pub fn host_hash(data: String) -> String {
+    language_hash(&data)
+}
+
+/// The same hash over borrowed data: the address of a bundle whose source is
+/// `data`, checked by install-by-address before any bundle is evaluated.
+pub(crate) fn language_hash(data: &str) -> String {
     use cid::Cid;
     use multibase::Base;
     use multihash_codetable::{Code, MultihashDigest};
@@ -615,4 +724,5 @@ pub fn unregister_language(address: &str) {
         }
     });
     capability::remove_capabilities(address);
+    NAMES.with(|names| names.borrow_mut().remove(address));
 }

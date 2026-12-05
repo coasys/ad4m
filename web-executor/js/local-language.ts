@@ -55,18 +55,92 @@ const spentKeys = new Set<string>()
 // The `ad4m:host` implementation one loaded bundle delegates to. The agent,
 // hashing and emit functions are the synchronous Wasm exports; fetch goes to
 // the platform's; storage is an in-memory map per language (gone on unload,
-// as native's per-language KV is gone when the executor's store is).
-function makeHost(core: WebExecutorCore, address: string) {
+// as native's per-language KV is gone when the executor's store is). The
+// shared-store extension's file calls are synchronous in the host contract
+// (`host.d.ts`: `readStorageFile` answers a string, not a promise), so they
+// read and write real files only where a synchronous fs exists — Node's
+// builtin under the test harness; `process` absent on any other platform
+// throws the same not-available error, and the store language runs on its
+// KV mode when its settings name no `storagePath`.
+const nodeFs = (): typeof import('node:fs') => {
+    const fs = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } })
+        .process?.getBuiltinModule?.('node:fs') as typeof import('node:fs') | undefined
+    if (!fs) {
+        throw new Error(
+            '[ad4m:host] the Storage File I/O extension is not available in the web executor',
+        )
+    }
+    return fs
+}
+
+const nodePath = (): typeof import('node:path') => {
+    const path = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } })
+        .process?.getBuiltinModule?.('node:path') as typeof import('node:path') | undefined
+    if (!path) {
+        throw new Error(
+            '[ad4m:host] the Storage File I/O extension is not available in the web executor',
+        )
+    }
+    return path
+}
+
+// The File I/O extension's scope: the language's own directory — the
+// `storagePath` its settings name. A fetched language's settings are the
+// seed's `languageSettings[address]`, never the bundle's own words, so the
+// operator's pin is the grant. Native scopes the same calls through Deno
+// permissions to the language's storage dir (plus the working dir for a
+// system language); here every path that resolves outside the granted
+// directory — absolute or through `..` — is refused, and a language whose
+// settings name no `storagePath` gets no file IO at all.
+const storageDir = (settingsJson: string): string | null => {
+    try {
+        const settings = JSON.parse(settingsJson || 'null') as { storagePath?: unknown } | null
+        return settings &&
+            typeof settings === 'object' &&
+            typeof settings.storagePath === 'string' &&
+            settings.storagePath !== ''
+            ? settings.storagePath
+            : null
+    } catch {
+        return null
+    }
+}
+
+function makeHost(core: WebExecutorCore, address: string, settingsJson = '{}') {
     const storage = new Map<string, string>()
+    const root = storageDir(settingsJson)
+    const scopedStoragePath = (path: string): string => {
+        const node = nodePath()
+        if (root === null) {
+            throw new Error(
+                '[ad4m:host] the Storage File I/O extension is not available in the web executor: ' +
+                    'the language names no storagePath in its settings',
+            )
+        }
+        const base = node.resolve(root)
+        const resolved = node.resolve(base, path)
+        if (resolved !== base && !resolved.startsWith(base + node.sep)) {
+            throw new Error(
+                `[ad4m:host] ${path} is outside the language's storage directory`,
+            )
+        }
+        return resolved
+    }
     return {
         agentDid: () => core.host_agent_did(),
         agentSigningKeyId: () => core.host_agent_signing_key_id(),
         agentSignStringHex: (payload: string) => core.host_agent_sign_string_hex(payload),
+        agentCreateSignedExpression: (data: unknown) =>
+            JSON.parse(core.host_agent_create_signed_expression(JSON.stringify(data))),
         agentOpenSealed: (sealed: unknown) =>
             core.host_agent_open_sealed(JSON.stringify(sealed)),
         hash: (data: string) => core.host_hash(data),
         languageAddress: () => address,
-        languageSettings: () => ({}),
+        languageSettings: () => settingsJson,
+        readStorageFile: (path: string) =>
+            nodeFs().readFileSync(scopedStoragePath(path), 'utf8'),
+        writeStorageFile: (path: string, data: string) =>
+            void nodeFs().writeFileSync(scopedStoragePath(path), data),
         async httpFetch(
             url: string,
             method: string,
@@ -146,6 +220,77 @@ export async function loadLocalLanguage(
         return { address: spec.address, unload }
     } catch (error) {
         hosts().delete(key)
+        throw error
+    }
+}
+
+// The `ad4m:host` specifier a fetched bundle asks for. Kept bare by the
+// install path's bundles, so it is the one marker the rewrite looks for.
+const HOST_SPECIFIER = /(['"`])ad4m:host\1/g
+
+// The fetched path's per-address attempt count. Every install attempt
+// gets its own `data:` specifier below, so a retry after a failed init
+// imports a fresh module — native's retry is a fresh isolate — rather
+// than re-entering the failed attempt's cached one: a module once
+// imported can never be un-imported.
+const fetchedAttempts = new Map<string, number>()
+
+/**
+ * Loads a bundle the install path fetched and verified. The core calls this
+ * through `register_language_loader` only after the address's hash — and, for
+ * a user-named address, the meta's proof and author — checked, so what runs
+ * here is already trusted to be the language `address` names. The bundle
+ * imports `ad4m:host` as a bare specifier; the rewrite points it at
+ * `ad4m-host-shim.mjs?key=<address>` — the query keys the host lookup and
+ * makes each address's shim its own cached module. `settingsJson` is the
+ * install meta's settings, `"{}"` when it names none.
+ */
+export async function loadFetchedLanguage(
+    core: WebExecutorCore,
+    languageHost: LanguageHost,
+    address: string,
+    source: string,
+    settingsJson: string,
+): Promise<void> {
+    if (hosts().has(address)) {
+        throw new Error(`a language is already loaded under "${address}"`)
+    }
+    if (spentKeys.has(address)) {
+        throw new Error(
+            `a language under "${address}" was loaded once in this Worker; ` +
+                `a reload would reuse its cached module — reload the Worker instead`,
+        )
+    }
+    const shimUrl = new URL('./ad4m-host-shim.mjs', import.meta.url)
+    shimUrl.searchParams.set('key', address)
+    const attempt = (fetchedAttempts.get(address) ?? 0) + 1
+    fetchedAttempts.set(address, attempt)
+    // The attempt marker makes every install's specifier distinct: the
+    // ESM cache keys on it, so the retry a failed install gets from the
+    // Rust side runs a fresh module instead of the cached failed one.
+    const rewritten =
+        source.replace(HOST_SPECIFIER, JSON.stringify(shimUrl.href)) +
+        `\n// ad4m install attempt ${attempt}`
+    hosts().set(address, makeHost(core, address, settingsJson))
+    try {
+        const module = (await import(
+            `data:text/javascript;charset=utf-8,${encodeURIComponent(rewritten)}`
+        )) as LanguageModule & HostedLanguage
+        // Registering before `init` runs is what makes a diff emitted
+        // during `init` routable.
+        languageHost.register(address, module)
+        try {
+            await module.init?.()
+        } catch (error) {
+            languageHost.unregister(address)
+            throw error
+        }
+        // Only a load that completed spends the key: a failed attempt's
+        // module never entered service, and the install path's retry
+        // re-runs the pipeline under the next attempt's specifier.
+        spentKeys.add(address)
+    } catch (error) {
+        hosts().delete(address)
         throw error
     }
 }

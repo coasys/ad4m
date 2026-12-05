@@ -21,6 +21,7 @@ import type { WebExecutorCore } from './worker.ts'
 export const EXPORTS = [
   'expressionGet',
   'expressionCreate',
+  'languageGetSource',
   'perspectiveCommit',
   'perspectiveSyncSync',
   'perspectiveSyncRender',
@@ -54,10 +55,13 @@ export function createLanguageHost(core: WebExecutorCore): LanguageHost {
   return {
     register(address, language) {
       // `registerLanguage` is a synchronous host function: the core knows the
-      // language's capabilities now, not at the first call.
+      // language's capabilities now, not at the first call. The module's own
+      // `name` fills the handle's name until an install's meta overrides it.
+      const declared = (language as { name?: unknown }).name
       core.registerLanguage(
         address,
         EXPORTS.filter((name) => typeof language[name] === 'function'),
+        typeof declared === 'string' && declared !== '' ? declared : undefined,
       )
       languages.set(address, language)
     },

@@ -21,6 +21,7 @@ pub mod log_files;
 pub mod log_filter;
 pub mod logging;
 pub mod metrics;
+pub mod neighbourhoods;
 pub mod perspectives;
 pub mod presence;
 #[path = "web/prolog_service/mod.rs"]
