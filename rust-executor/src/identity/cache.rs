@@ -75,7 +75,8 @@ pub(crate) const PENDING_TTL: Duration = Duration::from_secs(15 * 60);
 /// The most logs, the most "no log" answers and the most pending marks the key map holds.
 /// Past it the logs and the "no log" answers start over and fill again from the cache and the
 /// store; the pending marks never do ([`KeyMap::note_pending`]). Over it stay only the logs of
-/// local identities ([`KeyMap::pin`]) and of the keys held now ([`KeyMap::hold`]).
+/// local identities ([`KeyMap::pin`]), and the logs and "no log" answers of the keys held now
+/// ([`KeyMap::hold`]).
 pub(crate) const KEY_MAP_BOUND: usize = 16_384;
 
 /// The trusted part of one log: its state and the seq of its accepted, store-signed head.
@@ -102,7 +103,7 @@ struct KeyMapInner {
     /// Signing multikey → SCID, for every key a trusted log lists at or below its trusted seq.
     keys: HashMap<String, String>,
     logs: HashMap<String, Arc<TrustedLog>>,
-    /// Keys no log lists, with when the store said so.
+    /// Keys no log lists, with when the store said so. The bound keeps a held key's answer.
     no_log: HashMap<String, Instant>,
     /// Signing keys asked about and not answered yet: the key index not asked (a batch's
     /// discovery cap) or not answering, or a log that lists the key only past its
@@ -115,8 +116,8 @@ struct KeyMapInner {
     /// The signing keys of batches being judged now, each with how many [`PendingHold`]s name
     /// it: one of them with no answer at judgment is pending, whatever became of its mark
     /// (pruned past [`PENDING_TTL`], or never held while the marks were full), and the bound
-    /// keeps a log that lists one. Outside the bound: it holds only the keys of batches in
-    /// flight, and each batch drops its own.
+    /// keeps a log that lists one and the "no log" answer of one. Outside the bound: it holds
+    /// only the keys of batches in flight, and each batch drops its own.
     held: HashMap<String, usize>,
     /// The SCIDs of local identities (a row in `identity_agents`): the bound never drops them.
     pinned: HashSet<String>,
@@ -285,7 +286,8 @@ impl KeyMap {
         inner.logs.insert(scid.to_string(), Arc::new(log));
     }
 
-    /// The store's answer that no log lists `key`.
+    /// The store's answer that no log lists `key`. A full map first drops the expired answers,
+    /// then every other one; a held key's answer ([`KeyMap::hold`]) stays through both.
     pub fn note_no_log(&self, key: &str) {
         let Ok(mut inner) = self.inner.lock() else {
             return;
@@ -293,10 +295,13 @@ impl KeyMap {
         if inner.keys.contains_key(key) {
             return;
         }
-        if inner.no_log.len() >= KEY_MAP_BOUND {
-            inner.no_log.retain(|_, at| at.elapsed() < NO_LOG_TTL);
-            if inner.no_log.len() >= KEY_MAP_BOUND {
-                inner.no_log.clear();
+        // Room for one answer per held key on top of the bound, as for logs ([`KeyMap::put`]).
+        let bound = KEY_MAP_BOUND + inner.held.len();
+        if inner.no_log.len() >= bound {
+            let KeyMapInner { no_log, held, .. } = &mut *inner;
+            no_log.retain(|key, at| held.contains_key(key) || at.elapsed() < NO_LOG_TTL);
+            if no_log.len() >= bound {
+                no_log.retain(|key, _| held.contains_key(key));
             }
         }
         inner.pending.remove(key);
@@ -375,8 +380,9 @@ impl KeyMap {
     /// Holds `keys` (signing multikeys) for one batch until the returned hold drops. A key of
     /// them the map has no answer for when the batch's links are judged is pending
     /// ([`KeyMap::is_pending`]), so its unanchored link is `CantCheck`, not `Valid` as one by a
-    /// key no log lists. A log that lists a key of them stays past [`KEY_MAP_BOUND`], so what
-    /// the batch read is there to judge by; a newer head still replaces it. The marks of [`KeyMap::note_pending`] are bounded and age out after
+    /// key no log lists. A log that lists a key of them and the "no log" answer of one stay
+    /// past [`KEY_MAP_BOUND`], so what the batch read is there to judge by; a newer head still
+    /// replaces it. The marks of [`KeyMap::note_pending`] are bounded and age out after
     /// [`PENDING_TTL`]; nothing bounds how long a batch takes between its prepare and its
     /// judgment (each signer's refresh waits on the store), so the batch keeps its own.
     pub fn hold(self: &Arc<Self>, keys: impl IntoIterator<Item = String>) -> PendingHold {
@@ -2085,6 +2091,30 @@ pub(crate) mod tests {
         map.note_no_log("z6MkAnswered");
         let _hold = map.hold(["z6MkAnswered".to_string()]);
         assert!(matches!(map.lookup("z6MkAnswered"), KeyLookup::NoLog));
+    }
+
+    /// A held key's "no log" answer stays past the bound, as a held key's log does: an
+    /// import asks about many unknown signers before it reads their answers.
+    #[test]
+    fn a_held_keys_no_log_answer_stays_past_the_bound() {
+        let map = Arc::new(KeyMap::new());
+        let _hold = map.hold(["z6MkA".to_string(), "z6MkB".to_string()]);
+        for i in 0..KEY_MAP_BOUND {
+            map.note_no_log(&format!("z6MkFill{i}"));
+        }
+        map.note_no_log("z6MkA");
+        map.note_no_log("z6MkB");
+        assert!(matches!(map.lookup("z6MkA"), KeyLookup::NoLog));
+        assert!(matches!(map.lookup("z6MkB"), KeyLookup::NoLog));
+
+        // A full map of fresh answers still drops the unheld ones.
+        for i in 0..KEY_MAP_BOUND {
+            map.note_no_log(&format!("z6MkMore{i}"));
+        }
+        assert!(matches!(map.lookup("z6MkA"), KeyLookup::NoLog));
+        assert!(matches!(map.lookup("z6MkB"), KeyLookup::NoLog));
+        assert!(matches!(map.lookup("z6MkFill0"), KeyLookup::Unknown));
+        assert!(map.inner.lock().unwrap().no_log.len() <= KEY_MAP_BOUND + 2);
     }
 
     /// The store key [`FakeStore`] signs its heads with.

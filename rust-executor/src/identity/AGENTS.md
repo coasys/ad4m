@@ -411,8 +411,8 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   in that window stays counted as below (`flagged` by the re-check only if the `revoke`
   names a `since` at or before its receipt, or its bot scope expired). `ImportSigners`
   holds the file's signing keys (`KeyMap::hold`) for the load, so a file with more signers
-  than `KEY_MAP_BOUND` keeps every log it read: until the import ends the map takes up to
-  `KEY_MAP_BOUND` logs plus one per signer of the file. An unanchored link
+  than `KEY_MAP_BOUND` keeps every log and "no log" answer it read: until the import ends
+  the map takes up to `KEY_MAP_BOUND` of each plus one per signer of the file. An unanchored link
   from a signer with no answer (key index down) is `cantCheck`, not `valid`, and the 60 s
   re-check (`Recheck::CantCheck`) reads the log and judges it. A restart confirms nothing
   until each log is read again. `ADMIT_FRESHNESS` is
