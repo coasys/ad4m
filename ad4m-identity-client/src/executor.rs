@@ -117,7 +117,8 @@ pub struct RecordStored {
 /// [`crate::WithEncKey`] with that key, never by the executor. The secret is wiped when this
 /// drops.
 pub struct TakenMaster {
-    /// Acknowledge it (`identity.inboxAck`) once the vault keeps the key.
+    /// Acknowledge it (`identity.inboxAck`) once the vault keeps the key and the record says this
+    /// device holds it.
     pub message_id: String,
     pub did: String,
     pub index: u32,
