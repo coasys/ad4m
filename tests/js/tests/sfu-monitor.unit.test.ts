@@ -176,11 +176,21 @@ describe("SFU Monitor", () => {
     feed(4_000, (t) => { t[0].left = [{ at: 4_000, participantId: "b-1" }]; });
     expect(violations("departure")).to.have.length(1);
   });
-  it("flags completed RPC maximum and p95", () => {
-    for (const ms of [75, 101]) {
-      const { feed, violations } = setup(); feed(0); feed(150, (t) => { t[0].rpcLatencyMs = [{ id: "r", method: "sfu.callResume", start: 1, at: 1 + ms, ms }]; });
-      expect(violations("rpc")).to.have.length(1);
-    }
+  it("flags completed RPC p95 below the maximum bound", () => {
+    const { feed, violations } = setup(); feed(0);
+    feed(150, (t) => { t[0].rpcLatencyMs = [{ id: "r", method: "sfu.callResume", start: 1, at: 76, ms: 75 }]; });
+    expect(violations("rpc")).to.have.length(1);
+  });
+  for (const pending of [false, true]) it(`protects the RPC maximum independently of p95 (${pending ? "pending" : "completed"})`, () => {
+    const { feed, monitor, violations } = setup(); feed(0);
+    feed(150, (t) => {
+      t[0].rpcLatencyMs = Array.from({ length: 20 }, (_, i) => ({ id: `fast-${i}`, method: "sfu.callResume", start: 10, at: 20, ms: 10 }));
+      if (pending) t[0].rpcInFlight = [{ id: "hung", method: "sfu.callResume", start: 1 }];
+      else t[0].rpcLatencyMs.push({ id: "slow", method: "sfu.callResume", start: 1, at: 102, ms: 101 });
+    });
+    expect(monitor.result().metrics.rpc.p95).to.equal(10);
+    expect(monitor.result().metrics.rpc.max).to.equal(pending ? 149 : 101);
+    expect(violations("rpc")).to.have.length(1);
   });
   it("counts ages of RPCs still in flight", () => {
     const { feed, violations } = setup(); feed(0); feed(150, (t) => { t[0].rpcInFlight = [{ id: "hung", method: "sfu.callResume", start: 1 }]; });
