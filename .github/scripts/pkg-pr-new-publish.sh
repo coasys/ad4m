@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Publish ./core and ./connect to pkg.pr.new, and run the whole publish again when the service
+# Publish ./core, ./connect and ./web-executor/npm (@coasys/ad4m-executor) to pkg.pr.new, and run the whole publish again when the service
 # fails in the way that a new run fixes. Test: bash .github/scripts/pkg-pr-new-publish.test.sh
 #
 # pkg.pr.new answers some publishes with a 500. The CLI then retries inside its own run, and the
@@ -13,7 +13,7 @@ out="$(mktemp)"
 trap 'rm -f "$out"' EXIT
 
 for ((try = 1; try <= ATTEMPTS; try++)); do
-  pnpm dlx pkg-pr-new@0.0.88 publish --pnpm --commentWithSha ./core ./connect 2>&1 | tee "$out"
+  pnpm dlx pkg-pr-new@0.0.88 publish --pnpm --commentWithSha ./core ./connect ./web-executor/npm 2>&1 | tee "$out"
   status=${PIPESTATUS[0]}
   [ "$status" -eq 0 ] && exit 0
   if ! grep -q -e 'Server error (5[0-9][0-9])' -e 'There is no workflow defined' "$out"; then
