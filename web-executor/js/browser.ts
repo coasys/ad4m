@@ -67,7 +67,10 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
   const persistent = files === null ? Promise.resolve(false) : requestPersistentStorage()
   const host = new WorkerHost((message) => worker.postMessage(message))
   worker.addEventListener('message', (event) => host.receive(event.data))
-  worker.addEventListener('error', (event) => host.died(`web executor Worker failed: ${event.message}`))
+  // A script that does not load (404, CSP, cross-origin) fires `error` with no message.
+  worker.addEventListener('error', (event) =>
+    host.died(`web executor Worker failed: ${event.message || `could not load ${String(url)}`}`))
+  worker.addEventListener('messageerror', () => host.died('web executor Worker sent a message that could not be read'))
   host.boot(options.config ?? {}, options.logLevel)
   try {
     await host.ready

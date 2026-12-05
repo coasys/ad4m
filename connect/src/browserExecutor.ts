@@ -6,7 +6,9 @@
 // a Web Lock elects a leader); the other tabs of the origin reach it over a BroadcastChannel.
 //
 // Assets: the app serves these four files next to each other, under `assetBaseUrl` (default
-// `ad4m-web-executor/` relative to the page's base URL):
+// `ad4m-web-executor/` relative to the page's base URL). It must be on the page's own origin:
+// `worker.js` becomes a module Worker, and a Worker script is always same-origin (CORS and
+// `worker-src` do not change that). `assetBase` refuses another origin.
 //   worker.js              the Worker (browser-worker.ts and the wasm-bindgen glue, bundled)
 //   web_executor_bg.wasm   the executor
 //   brotli_wasm_bg.wasm    the Worker's brotli fallback (Chromium has no brotli stream)
@@ -20,6 +22,13 @@ import type { WebExecutorOptions } from './types';
 export interface BrowserTab {
   WorkerSocket: new (url: string, protocols?: string | string[]) => WebSocket;
   readonly role: 'follower' | 'leader' | 'closed';
+  /**
+   * Resolves once this tab leads and its Worker booted; rejects when that boot failed (missing
+   * Wasm, CSP, a store that would not open). A healthy follower never settles it.
+   */
+  leading?: Promise<void>;
+  /** Called after each role change (this tab took over, or closed). */
+  onRoleChange?: ((role: 'follower' | 'leader' | 'closed') => void) | null;
   call(name: string, args?: unknown): Promise<unknown>;
   close(): void;
 }
@@ -43,23 +52,83 @@ export type BrowserStorage = {
   persistent: boolean;
   /** This tab runs the Worker (`leader`) or reaches another tab's (`follower`). */
   role: string;
+  /**
+   * The agent file and the other core files are kept in IndexedDB (`files` not null). They are
+   * separate from the database: a `memory` database with saved files keeps the agent.
+   */
+  filesSaved: boolean;
 };
 
-/** localStorage key (through `setLocal`) for the user's choice of connection. */
+/**
+ * localStorage key for the user's choice of connection. Unlike the session keys it carries no
+ * package version: the agent stays in this origin's IndexedDB across an upgrade, so the choice
+ * must too. `readMode` moves a choice stored under an older `${version}/ad4m-mode` key.
+ */
 export const MODE_KEY = 'ad4m-mode';
 export const BROWSER_MODE = 'browser';
 
+const VERSIONED_MODE = /\/ad4m-mode$/;
+
+function versionedModeKeys(): string[] {
+  const keys: string[] = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i);
+    if (key && VERSIONED_MODE.test(key)) keys.push(key);
+  }
+  return keys;
+}
+
+function withStorage<T>(fallback: T, fn: () => T): T {
+  try { return fn(); } catch { return fallback; }
+}
+
+/** The stored choice of connection; an older versioned key is moved to `MODE_KEY`. */
+export function readMode(): string | null {
+  return withStorage(null, () => {
+    const mode = localStorage.getItem(MODE_KEY);
+    if (mode !== null) return mode;
+    const old = versionedModeKeys();
+    const found = old.map((key) => localStorage.getItem(key)).find((value) => value === BROWSER_MODE) ?? null;
+    if (found) localStorage.setItem(MODE_KEY, found);
+    old.forEach((key) => localStorage.removeItem(key));
+    return found;
+  });
+}
+
+export function writeMode(mode: string): void {
+  withStorage(undefined, () => localStorage.setItem(MODE_KEY, mode));
+}
+
+/** Forget the choice, under the stable key and any older versioned one. */
+export function clearMode(): void {
+  withStorage(undefined, () => {
+    localStorage.removeItem(MODE_KEY);
+    versionedModeKeys().forEach((key) => localStorage.removeItem(key));
+  });
+}
+
 export const DEFAULT_ASSET_DIR = 'ad4m-web-executor/';
 
-/** The directory the Worker and its Wasm files are served from, as an absolute URL. */
+/**
+ * The directory the Worker and its Wasm files are served from, as an absolute URL. Throws for
+ * another origin than the page's: the browser would refuse the module Worker anyway, later
+ * and with a less clear error.
+ */
 export function assetBase(options: WebExecutorOptions = {}): URL {
   const base = options.assetBaseUrl ?? DEFAULT_ASSET_DIR;
   const href = String(base).endsWith('/') ? String(base) : `${base}/`;
-  return new URL(href, document.baseURI);
+  const url = new URL(href, document.baseURI);
+  const page = new URL(document.baseURI).origin;
+  if (url.origin !== page) {
+    throw new Error(`webExecutor.assetBaseUrl must be on the page's same origin (${page}), not ${url.origin}: `
+      + 'the executor runs in a module Worker, and a Worker script cannot come from another origin');
+  }
+  return url;
 }
 
 /** Loads the web executor's page side and starts (or joins) this origin's executor. */
 export async function startBrowserTab(options: WebExecutorOptions = {}): Promise<BrowserTab> {
+  const workerUrl = new URL('worker.js', assetBase(options));
   const mod: WebExecutorModule = options.load
     ? await options.load()
     : await import('@coasys/ad4m-executor/browser');
@@ -68,12 +137,12 @@ export async function startBrowserTab(options: WebExecutorOptions = {}): Promise
     files: options.files,
     logLevel: options.logLevel,
     config: options.config,
-    workerUrl: new URL('worker.js', assetBase(options)),
+    workerUrl,
   });
 }
 
-export async function readBrowserStorage(tab: BrowserTab): Promise<BrowserStorage> {
+export async function readBrowserStorage(tab: BrowserTab, options: WebExecutorOptions = {}): Promise<BrowserStorage> {
   const status = await tab.call('storage.status') as { backend: BrowserStorage['backend'] };
   const persistent = await navigator.storage?.persisted?.().catch(() => false) ?? false;
-  return { backend: status.backend, persistent, role: tab.role };
+  return { backend: status.backend, persistent, role: tab.role, filesSaved: options.files !== null };
 }

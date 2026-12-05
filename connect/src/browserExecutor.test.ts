@@ -16,6 +16,8 @@ const { agent, client, tab, startTabExecutor } = vi.hoisted(() => {
     role: 'leader',
     call: vi.fn(),
     close: vi.fn(),
+    leading: new Promise<void>(() => {}) as Promise<void>,
+    onRoleChange: null as null | ((role: string) => void),
   };
   const startTabExecutor = vi.fn(() => tab);
   return { agent, client, tab, startTabExecutor };
@@ -45,11 +47,37 @@ const options = (webExecutor: object = {}) => ({
 
 const status = (obj: object) => new AgentStatus(obj);
 
+/**
+ * The client's live `agent.status` entry: awaited it reads once (`agent.status.mock`), subscribed
+ * it hears every `push` (another tab unlocked, a reconnect to a fresh Worker).
+ */
+function liveStatus(first: object) {
+  const listeners = new Set<(s: unknown) => void>();
+  let snapshot: any = { state: 'unknown', value: undefined };
+  const live = {
+    getSnapshot: () => snapshot,
+    subscribe(fn: (s: unknown) => void) { listeners.add(fn); return () => listeners.delete(fn); },
+    then(ok?: any, bad?: any) {
+      snapshot = { state: 'fresh', value: status(first) };
+      return Promise.resolve(snapshot.value).then(ok, bad);
+    },
+    push(obj: object) {
+      snapshot = { state: 'fresh', value: status(obj) };
+      listeners.forEach((fn) => fn(snapshot));
+    },
+    listeners,
+  };
+  agent.status.mockReturnValue(live);
+  return live;
+}
+
 describe('Run ADAM in this browser', () => {
   beforeEach(() => {
     localStorage.clear();
     vi.clearAllMocks();
     tab.role = 'leader';
+    tab.leading = new Promise<void>(() => {});
+    tab.onRoleChange = null;
     tab.call.mockImplementation(async (name: string) =>
       name === 'storage.status' ? { backend: 'opfs', persistent: false, skipped: [] } : undefined);
   });
@@ -113,7 +141,7 @@ describe('Run ADAM in this browser', () => {
     const core = new Ad4mConnect(options());
     expect(await core.browserStorage()).toBeNull();
     await core.connectInBrowser();
-    expect(await core.browserStorage()).toEqual({ backend: 'opfs', persistent: false, role: 'leader' });
+    expect(await core.browserStorage()).toEqual({ backend: 'opfs', persistent: false, role: 'leader', filesSaved: true });
   });
 
   it('leaving the browser option forgets the choice and closes the tab', async () => {
@@ -126,6 +154,7 @@ describe('Run ADAM in this browser', () => {
     expect(core.browserTab).toBeUndefined();
     expect(core.mode).toBe('node');
     expect(getLocal('ad4m-mode')).toBeFalsy();
+    expect(localStorage.getItem('ad4m-mode')).toBeNull();
   });
 
   it('a failed executor start reports the error and keeps no tab', async () => {
@@ -151,6 +180,77 @@ describe('Run ADAM in this browser', () => {
 
   it('assetBase adds the trailing slash and defaults to ad4m-web-executor/', () => {
     expect(assetBase().href).toBe(new URL('ad4m-web-executor/', document.baseURI).href);
-    expect(assetBase({ assetBaseUrl: 'https://cdn.example/adam' }).href).toBe('https://cdn.example/adam/');
+    expect(assetBase({ assetBaseUrl: '/static/adam' }).href).toBe(new URL('/static/adam/', document.baseURI).href);
+  });
+
+  it('refuses a cross-origin assetBaseUrl: a module Worker must be same-origin', async () => {
+    expect(() => assetBase({ assetBaseUrl: 'https://cdn.example/adam' })).toThrow(/same origin/);
+    const core = new Ad4mConnect(options({ assetBaseUrl: 'https://cdn.example/adam' }));
+    await expect(core.connectInBrowser()).rejects.toThrow(/same origin/);
+    expect(startTabExecutor).not.toHaveBeenCalled();
+  });
+
+  it('a failed flush after create keeps the agent but surfaces the error', async () => {
+    agent.status.mockResolvedValue(status({ isInitialized: false, isUnlocked: false }));
+    agent.generate.mockResolvedValue(status({ isInitialized: true, isUnlocked: true, did: 'did:key:z1' }));
+    tab.call.mockImplementation(async (name: string) => {
+      if (name === 'files.flush') throw new Error('QuotaExceededError');
+    });
+    const core = new Ad4mConnect(options());
+    await core.connectInBrowser();
+    expect(await core.createBrowserAgent('pw')).toBe(true);
+    expect(core.authState).toBe('authenticated');
+    expect(core.browserSaveError).toMatch(/QuotaExceededError/);
+  });
+
+  it('follows the live agent status: another tab unlocks, a fresh leader comes up locked', async () => {
+    const live = liveStatus({ isInitialized: true, isUnlocked: false, did: 'did:key:z1' });
+    const core = new Ad4mConnect(options());
+    await core.connectInBrowser();
+    expect(core.authState).toBe('locked');
+
+    live.push({ isInitialized: true, isUnlocked: true, did: 'did:key:z1' });
+    expect(core.authState).toBe('authenticated');
+
+    live.push({ isInitialized: true, isUnlocked: false, did: 'did:key:z1' });
+    expect(core.authState).toBe('locked');
+
+    core.leaveBrowser();
+    expect(live.listeners.size).toBe(0);
+  });
+
+  it('a leader change is announced, so the view can refresh the role', async () => {
+    agent.status.mockResolvedValue(status({ isInitialized: true, isUnlocked: true }));
+    const core = new Ad4mConnect(options());
+    const roles: string[] = [];
+    core.addEventListener('browserrolechange', (e: any) => roles.push(e.detail));
+    tab.role = 'follower';
+    await core.connectInBrowser();
+    tab.role = 'leader';
+    tab.onRoleChange!('leader');
+    expect(roles).toEqual(['leader']);
+  });
+
+  it('a Worker that fails to boot fails the start at once, not after a status timeout', async () => {
+    tab.leading = Promise.reject(new Error('web executor Worker failed: 404'));
+    agent.status.mockReturnValue(new Promise(() => {}));
+    const core = new Ad4mConnect(options());
+    await expect(core.connectInBrowser()).rejects.toThrow(/404/);
+    expect(core.connectionState).toBe('error');
+    expect(tab.close).toHaveBeenCalled();
+    expect(core.browserTab).toBeUndefined();
+  });
+
+  it('keeps the browser choice across a package upgrade', async () => {
+    localStorage.setItem('0.10.1/ad4m-mode', 'browser');
+    expect(new Ad4mConnect(options()).mode).toBe('browser');
+    expect(localStorage.getItem('ad4m-mode')).toBe('browser');
+    expect(localStorage.getItem('0.10.1/ad4m-mode')).toBeNull();
+
+    agent.status.mockResolvedValue(status({ isInitialized: true, isUnlocked: true }));
+    const core = new Ad4mConnect(options());
+    await core.connectInBrowser();
+    core.leaveBrowser();
+    expect(new Ad4mConnect(options()).mode).toBe('node');
   });
 });

@@ -38,6 +38,7 @@ export type WebExecutorOptions = {
   /**
    * Where worker.js, web_executor_bg.wasm, brotli_wasm_bg.wasm and ad4m-host-shim.mjs are
    * served. Relative URLs resolve against `document.baseURI`. Default `ad4m-web-executor/`.
+   * Must be on the page's origin: the Worker is a module Worker, which is always same-origin.
    */
   assetBaseUrl?: string | URL;
   /** Web Lock / BroadcastChannel name: one executor per name and origin (default `ad4m-web-executor`). */

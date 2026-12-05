@@ -14,6 +14,7 @@ export class CurrentState extends LitElement {
   @property({ type: Boolean }) inBrowser = false;
   @property({ attribute: false }) browserStorage: BrowserStorage | null = null;
   @property({ type: String }) did = "";
+  @property({ type: String }) saveError = "";
 
   static styles = [
     sharedStyles,
@@ -41,6 +42,11 @@ export class CurrentState extends LitElement {
       .hint {
         font-size: 13px;
         opacity: 0.7;
+      }
+
+      .hint.error {
+        opacity: 1;
+        color: var(--ac-danger-color, #e5484d);
       }
 
       .auth-status {
@@ -96,6 +102,7 @@ export class CurrentState extends LitElement {
             <span class="detail-value did">${this.did}</span>
           </div>
         ` : ''}
+        ${this.saveError ? html`<p class="hint error" data-testid="save-error">${this.saveError}</p>` : ''}
         <div class="row">
           <span>Storage:</span>
           <span class="detail-value" data-testid="storage-backend">${s?.backend ?? '…'}</span>
@@ -110,7 +117,9 @@ export class CurrentState extends LitElement {
         </div>
         ${s && (s.backend === 'memory' || !s.persistent) ? html`
           <p class="hint">${s.backend === 'memory'
-            ? 'Memory only: the agent is lost when the page closes.'
+            ? (s.filesSaved
+              ? 'Memory-only database: perspectives and links are lost when the page closes. The agent itself is saved separately and stays.'
+              : 'Memory only (files: null): the agent and its data are lost when the page closes.')
             : 'The browser may clear this data under storage pressure.'}</p>
         ` : ''}
         <div class="row">

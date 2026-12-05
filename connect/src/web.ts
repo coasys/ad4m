@@ -260,6 +260,15 @@ export class Ad4mConnectElement extends LitElement {
       this.requestUpdate();
     });
 
+    // In-browser executor: a Worker that did not boot, a leader change, an agent not saved.
+    this.core.addEventListener('browserfailed', (e: any) => {
+      this.browserError = `The in-browser executor did not start: ${e.detail}`;
+      this.currentView = "browser-agent";
+      this.modalOpen = true;
+    });
+    this.core.addEventListener('browserrolechange', () => this.refreshBrowserStorage());
+    this.core.addEventListener('browsersaveerror', () => this.requestUpdate());
+
     // Hosting events
     this.core.addEventListener('userinfochange', (e: any) => {
       const incoming = e.detail as UserInfo;
@@ -373,6 +382,8 @@ export class Ad4mConnectElement extends LitElement {
         ? await this.core.createBrowserAgent(passphrase)
         : await this.core.unlockBrowserAgent(passphrase);
       if (!ok) this.browserError = create ? "Could not create the agent" : "Wrong passphrase";
+      // Created but not saved: keep the agent, and show why in the settings view.
+      else if (create && this.core.browserSaveError) await this.openSettings();
     } catch (error) {
       this.browserError = error instanceof Error ? error.message : String(error);
     } finally {
@@ -383,11 +394,14 @@ export class Ad4mConnectElement extends LitElement {
   private async openSettings() {
     this.currentView = this.core.connectedHost ? "logged-in-dashboard" : "current-state";
     this.modalOpen = true;
-    if (this.core.browserTab) {
-      this.browserStorage = null;
-      try { this.browserStorage = await this.core.browserStorage(); }
-      catch (error) { console.error('[Ad4m Connect UI] storage.status failed:', error); }
-    }
+    this.browserStorage = null;
+    await this.refreshBrowserStorage();
+  }
+
+  private async refreshBrowserStorage() {
+    if (!this.core.browserTab) return;
+    try { this.browserStorage = await this.core.browserStorage(); }
+    catch (error) { console.error('[Ad4m Connect UI] storage.status failed:', error); }
   }
 
   private async verifyLocalAd4mCode(event: CustomEvent) {
@@ -581,7 +595,9 @@ export class Ad4mConnectElement extends LitElement {
     switch (this.currentView) {
       case "local-authentication": return "connection-options";
       case "host-browser": return "connection-options";
-      case "browser-agent": return this.core.browserAgent?.initialized === false || this.browserError ? "connection-options" : null;
+      // Always: while it starts, to create, and to unlock (a forgotten passphrase). Back keeps
+      // the agent in the browser's storage; it only stops this tab's executor.
+      case "browser-agent": return "connection-options";
       case "host-detail": return "host-browser";
       case "remote-authentication": return this.selectedHost ? "host-detail" : "connection-options";
       default: return null;
@@ -740,6 +756,7 @@ export class Ad4mConnectElement extends LitElement {
           .inBrowser=${!!this.core.browserTab}
           .browserStorage=${this.browserStorage}
           .did=${this.core.browserAgent?.did ?? ''}
+          .saveError=${this.core.browserSaveError ?? ''}
           @close=${() => { this.modalOpen = false; }}
           @disconnect=${this.disconnect}
         ></current-state>
