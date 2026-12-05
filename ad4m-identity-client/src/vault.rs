@@ -1,7 +1,10 @@
 //! The vault holds master keys; [`MasterSigner`] signs with one without giving its bytes out
 //! Every use of a master key opens the vault once for a whole flow
 //! ([`Vault::unlock`]: one prompt per change to the identity) and the flow's [`Unlocked`]
-//! guard expires after [`MasterUse::ttl_s`] and wipes the key when it drops.
+//! guard expires after [`MasterUse::ttl_s`] and wipes the key when it drops. A flow that has the
+//! master in hand also proves this device's holder fact with it; the vault keeps that proven
+//! fact beside the key ([`Vault::keep_holder_fact`]), so that later record writes need no
+//! unlock.
 //!
 //! Implementations: `DesktopVault` (the desktop shell), `PhoneVault` and `WebVault` (neither
 //! written yet), and [`MemoryVault`] for tests (feature `test-vault`, never in a release build).
@@ -10,7 +13,7 @@ use ad4m_hash_chain::Head;
 use ad4m_identity_core::build::Signer;
 use ad4m_identity_core::inbox::{seal, sign_payload, InboxAddress, InboxBody, InboxError};
 use ad4m_identity_core::link::SignedBy;
-use ad4m_identity_core::record::Seen;
+use ad4m_identity_core::record::{HolderFact, Seen};
 use ad4m_identity_core::{Event, KeyId, Multikey};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -80,19 +83,23 @@ pub enum VaultError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stored {
     /// The key is kept now: none was kept, or the kept one was at this or a lower index.
-    Stored,
+    Stored {
+        /// The custody epoch this store or promote moved to ([`Vault::custody_epoch`]),
+        /// answered by the same atomic step.
+        epoch: u64,
+    },
     /// Nothing changed: the vault keeps a key at a higher index, installed by another app
     /// since the caller checked. Its authenticated index.
     AlreadyNewer { kept: u32 },
 }
 
-/// What [`Vault::forget_master`] did.
+/// What [`Vault::forget_master_at`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Forgot {
-    /// The kept key was at the index named and is forgotten, or none was kept.
+    /// The kept key is forgotten, or none was kept.
     Forgot,
-    /// Nothing changed: the vault keeps a key at another index, installed by another app
-    /// sharing the vault since the caller checked. Its authenticated index.
+    /// Nothing changed: custody moved since the epoch the caller read, as another app sharing
+    /// the vault installed a key or a removal reserved. The authenticated index kept.
     Kept(u32),
 }
 
@@ -172,7 +179,8 @@ impl Unlocked {
 /// and its write. The writes are atomic and generation-aware, so a caller never has to
 /// re-check after them: [`Vault::store_master`] and [`Vault::promote_master`] report
 /// [`Stored::AlreadyNewer`] with the index kept rather than replace a newer key, and
-/// [`Vault::forget_master`] is a compare-and-delete on the index the caller checked.
+/// [`Vault::forget_master_at`] is a compare-and-delete on the custody state the caller
+/// checked.
 /// Everything that names the master index this device holds (the `Taken`/`Promoted`/`kept`
 /// answers, the record's `masterIndex`) names the index the vault keeps, not the one the
 /// flow set out to install.
@@ -182,14 +190,17 @@ impl Unlocked {
 /// between a flow's check and its forget, keeps the index and changes custody. So a flow
 /// reads [`Vault::custody_epoch`] before the checks it makes about who holds the key, and
 /// forgets with [`Vault::forget_master_at`], which deletes only while that epoch is unchanged.
+/// A removal moves the epoch itself first ([`Vault::reserve_removal`]), which also stops the
+/// holder marks and proofs in flight on the computer.
 ///
 /// **What a persistent vault owes.** Every app on the computer shares one store, so each
 /// operation here is linearizable across every handle and process on that store: the
 /// authenticated comparison and the mutation it decides are one step, under a cross-process
 /// lock or a transaction of the store, never a read in one process and a write in another.
 /// `Ok` from a write ([`Vault::store_master`], [`Vault::stage_master`],
-/// [`Vault::promote_master`]) means the key is durable: a crash after it leaves the key where
-/// the answer said, and a take acknowledges its inbox message only after such an `Ok`. A
+/// [`Vault::promote_master`], [`Vault::keep_holder_fact`]) means what it wrote is durable: a
+/// crash after it leaves the key where the answer said, and a take acknowledges its inbox
+/// message only after such an `Ok`. A
 /// promote is crash-safe: after a crash in it, the key is staged or kept, never neither. An
 /// index or epoch the store cannot vouch for is an error or `None`, never a guess. The
 /// in-memory [`MemoryVault`] (tests) is exempt from durability and from the cross-process
@@ -248,16 +259,9 @@ pub trait Vault: Send + Sync {
         index: u32,
         owner: Option<&StageToken>,
     ) -> Result<(), VaultError>;
-    /// Forgets the kept master key of `scid`, only when it is still the key at `index`: a
-    /// compare-and-delete, so a key another app sharing the vault installed at another index
-    /// since the caller read [`Vault::master_index`] is never removed ([`Forgot::Kept`] names
-    /// its index, authenticated; [`Forgot::Forgot`] covers none kept as well). The person
-    /// removed it from this device, or it was replaced by a rotation. A caller never forgets
-    /// on a `master_index` of `None`. A staged key stays: it may belong to a rotation in
-    /// flight in another app sharing the vault, and only [`Vault::discard_staged`] removes it.
-    fn forget_master(&self, scid: &str, index: u32) -> Result<Forgot, VaultError>;
-    /// The custody epoch of `scid`: a value that moves on every successful [`Vault::store_master`],
-    /// [`Vault::promote_master`] and forget of `scid`'s kept key, a store or promote of the SAME
+    /// The custody epoch of `scid`: a value that moves on every [`Vault::reserve_removal`] and
+    /// on every successful [`Vault::store_master`], [`Vault::promote_master`] and forget of
+    /// `scid`'s kept key, a store or promote of the SAME
     /// index with the same bytes included (a duplicate delivery re-stores the same key, and a
     /// removal that read the epoch before it must not then forget it), never otherwise
     /// ([`Stored::AlreadyNewer`], a refused promote and [`Forgot::Kept`] leave it), and never
@@ -265,14 +269,33 @@ pub trait Vault: Send + Sync {
     /// the same lock as the writes; never a digest of the key or its sealed bytes, which repeats
     /// for the same key. Needs no unlock.
     fn custody_epoch(&self, scid: &str) -> Result<u64, VaultError>;
+    /// Moves the custody epoch of `scid`, with or without a key kept, and changes nothing
+    /// else: a removal announces itself with it before it reads the record
+    /// ([`crate::flows::master::remove_master`]), so every holder mark and proof that read the
+    /// epoch before it sees that it moved. Answers the new epoch. As durable and as atomic
+    /// across processes as a custody change.
+    fn reserve_removal(&self, scid: &str) -> Result<u64, VaultError>;
     /// Forgets the kept master key of `scid` only while its custody epoch is still `epoch`
     /// ([`Vault::custody_epoch`], read before the caller's checks), as one atomic step: a key
     /// installed since, at any index, the same one included, is never the one forgotten
-    /// ([`Forgot::Kept`] names the index kept then). None kept is [`Forgot::Forgot`].
+    /// ([`Forgot::Kept`] names the index kept then). None kept is [`Forgot::Forgot`]. The person
+    /// removed the key from this device, or a rotation replaced it. A caller never forgets on
+    /// a `master_index` of `None`. A staged key stays: it may belong to a rotation in flight
+    /// in another app sharing the vault, and only [`Vault::discard_staged`] removes it.
     fn forget_master_at(&self, scid: &str, epoch: u64) -> Result<Forgot, VaultError>;
     /// One unlock (one prompt where the OS needs it) for a flow that uses the master key `why`.
     /// `now` starts the unlock's [`MasterUse::ttl_s`] (pass `why` to [`Unlocked::new`]).
     fn unlock(&self, scid: &str, why: MasterUse, now: u64) -> Result<Unlocked, VaultError>;
+    /// Keeps `fact`, this device's holder fact as its device key and the kept master signed it,
+    /// beside the kept key of `fact.scid`, only while the custody epoch is still `epoch` and
+    /// the kept key is the one at `fact.master_index`, as one atomic step. Replaces the fact
+    /// kept before. Answers whether it is kept. Durable when it answers `Ok(true)`. The fact
+    /// holds no secret.
+    fn keep_holder_fact(&self, fact: &HolderFact, epoch: u64) -> Result<bool, VaultError>;
+    /// The holder fact kept for the kept key of `scid`; `None` when none was kept for it. A
+    /// forget of the key, and a store or promote of a key at another index, drop it; a store of
+    /// the same index keeps it. Needs no unlock.
+    fn holder_fact(&self, scid: &str) -> Result<Option<HolderFact>, VaultError>;
     /// Keeps the co-signed incept of a new identity (`incept.scid`), whose master #0 the vault
     /// holds, until [`Vault::incept_published`]; replaces a kept incept of the same identity.
     /// The incept holds public keys and proofs only, no secret.
@@ -461,6 +484,8 @@ mod memory {
         /// Each identity's custody epoch: bumped on every change of its kept key, under the
         /// `keys` lock.
         epochs: Mutex<HashMap<String, u64>>,
+        /// Each identity's proven holder fact, for its kept key; changed under the `keys` lock.
+        facts: Mutex<HashMap<String, HolderFact>>,
         staged: Mutex<Staged>,
         pending: Mutex<Vec<Event>>,
         pushes: Mutex<Vec<PendingPush>>,
@@ -483,14 +508,29 @@ mod memory {
 
         /// The kept key of `scid` changed: its custody epoch moves on. Called with the `keys`
         /// lock held, so the change and the epoch are one step.
-        fn bump(&self, scid: &str) -> Result<(), VaultError> {
-            *self
-                .epochs
-                .lock()
-                .map_err(poisoned)?
-                .entry(scid.to_string())
-                .or_default() += 1;
-            Ok(())
+        fn bump(&self, scid: &str) -> Result<u64, VaultError> {
+            let mut epochs = self.epochs.lock().map_err(poisoned)?;
+            let epoch = epochs.entry(scid.to_string()).or_default();
+            *epoch += 1;
+            Ok(*epoch)
+        }
+
+        /// Makes `(index, secret)` the kept key of `scid`, under the `keys` lock. A key at
+        /// another index than the one kept before takes no holder fact with it.
+        fn install(
+            &self,
+            keys: &mut Keys,
+            scid: &str,
+            index: u32,
+            secret: Secret<[u8; 32]>,
+        ) -> Result<Stored, VaultError> {
+            let before = keys.insert(scid.to_string(), (index, secret));
+            if before.is_none_or(|(kept, _)| kept != index) {
+                self.facts.lock().map_err(poisoned)?.remove(scid);
+            }
+            Ok(Stored::Stored {
+                epoch: self.bump(scid)?,
+            })
         }
     }
 
@@ -516,9 +556,7 @@ mod memory {
                     return Ok(Stored::AlreadyNewer { kept: *kept });
                 }
             }
-            keys.insert(scid.to_string(), (index, secret));
-            self.bump(scid)?;
-            Ok(Stored::Stored)
+            self.install(&mut keys, scid, index, secret)
         }
 
         fn master_index(&self, scid: &str) -> Result<Option<u32>, VaultError> {
@@ -530,19 +568,6 @@ mod memory {
                 .map(|(index, _)| *index))
         }
 
-        fn forget_master(&self, scid: &str, index: u32) -> Result<Forgot, VaultError> {
-            let mut keys = self.keys.lock().map_err(poisoned)?;
-            match keys.get(scid).map(|(kept, _)| *kept) {
-                Some(kept) if kept != index => Ok(Forgot::Kept(kept)),
-                _ => {
-                    if keys.remove(scid).is_some() {
-                        self.bump(scid)?;
-                    }
-                    Ok(Forgot::Forgot)
-                }
-            }
-        }
-
         fn custody_epoch(&self, scid: &str) -> Result<u64, VaultError> {
             let _keys = self.keys.lock().map_err(poisoned)?;
             Ok(self
@@ -552,6 +577,11 @@ mod memory {
                 .get(scid)
                 .copied()
                 .unwrap_or(0))
+        }
+
+        fn reserve_removal(&self, scid: &str) -> Result<u64, VaultError> {
+            let _keys = self.keys.lock().map_err(poisoned)?;
+            self.bump(scid)
         }
 
         fn forget_master_at(&self, scid: &str, epoch: u64) -> Result<Forgot, VaultError> {
@@ -567,6 +597,7 @@ mod memory {
                 Some(kept) if now != epoch => Ok(Forgot::Kept(kept)),
                 Some(_) => {
                     keys.remove(scid);
+                    self.facts.lock().map_err(poisoned)?.remove(scid);
                     self.bump(scid)?;
                     Ok(Forgot::Forgot)
                 }
@@ -612,9 +643,7 @@ mod memory {
                 }
             }
             let (index, secret, _) = staged.remove(scid).ok_or(VaultError::NotFound)?;
-            keys.insert(scid.to_string(), (index, secret));
-            self.bump(scid)?;
-            Ok(Stored::Stored)
+            self.install(&mut keys, scid, index, secret)
         }
 
         fn discard_staged(
@@ -642,6 +671,31 @@ mod memory {
                 why,
                 now,
             ))
+        }
+
+        fn keep_holder_fact(&self, fact: &HolderFact, epoch: u64) -> Result<bool, VaultError> {
+            let keys = self.keys.lock().map_err(poisoned)?;
+            let now = self
+                .epochs
+                .lock()
+                .map_err(poisoned)?
+                .get(&fact.scid)
+                .copied()
+                .unwrap_or(0);
+            let kept = keys.get(&fact.scid).map(|(index, _)| *index);
+            if now != epoch || kept.is_none() || kept != fact.master_index {
+                return Ok(false);
+            }
+            self.facts
+                .lock()
+                .map_err(poisoned)?
+                .insert(fact.scid.clone(), fact.clone());
+            Ok(true)
+        }
+
+        fn holder_fact(&self, scid: &str) -> Result<Option<HolderFact>, VaultError> {
+            let _keys = self.keys.lock().map_err(poisoned)?;
+            Ok(self.facts.lock().map_err(poisoned)?.get(scid).cloned())
         }
 
         fn store_pending_incept(&self, incept: &Event) -> Result<(), VaultError> {
@@ -837,8 +891,54 @@ mod memory {
             vault
                 .stage_master("Qm", 1, Secret::new([1; 32]), &b)
                 .unwrap();
-            assert_eq!(vault.promote_master("Qm", 1).unwrap(), Stored::Stored);
+            assert!(matches!(
+                vault.promote_master("Qm", 1).unwrap(),
+                Stored::Stored { .. }
+            ));
             assert_eq!(vault.master_index("Qm").unwrap(), Some(1));
+        }
+
+        /// The proven holder fact stays with the key it names: kept only while the custody epoch
+        /// and the kept index are the ones it was made for, through a store of the same index, and
+        /// dropped with a forget or a key at another index.
+        #[test]
+        fn a_holder_fact_stays_only_with_the_key_it_names() {
+            let vault = MemoryVault::new();
+            let fact = HolderFact::unsigned("Qm", "d1", Some(0), 1);
+            let store = |index| match vault.store_master("Qm", index, Secret::new([3; 32])) {
+                Ok(Stored::Stored { epoch }) => epoch,
+                other => panic!("{other:?}"),
+            };
+            let first = store(0);
+            assert_eq!(vault.custody_epoch("Qm").unwrap(), first);
+            let epoch = store(0);
+            assert!(
+                !vault.keep_holder_fact(&fact, first).unwrap(),
+                "custody moved"
+            );
+            assert_eq!(vault.holder_fact("Qm").unwrap(), None);
+            assert!(vault.keep_holder_fact(&fact, epoch).unwrap());
+            store(0);
+            assert_eq!(vault.holder_fact("Qm").unwrap(), Some(fact.clone()));
+
+            let current = vault.custody_epoch("Qm").unwrap();
+            assert_eq!(
+                vault.forget_master_at("Qm", current).unwrap(),
+                Forgot::Forgot
+            );
+            assert_eq!(vault.holder_fact("Qm").unwrap(), None);
+            let forgotten = vault.custody_epoch("Qm").unwrap();
+            assert!(!vault.keep_holder_fact(&fact, forgotten).unwrap(), "no key");
+            let epoch = store(0);
+            assert_eq!(vault.holder_fact("Qm").unwrap(), None);
+
+            assert!(vault.keep_holder_fact(&fact, epoch).unwrap());
+            let epoch = store(1);
+            assert_eq!(vault.holder_fact("Qm").unwrap(), None);
+            assert!(
+                !vault.keep_holder_fact(&fact, epoch).unwrap(),
+                "another index"
+            );
         }
 
         /// The kept key never goes back a generation: a store of an older index answers
@@ -848,9 +948,11 @@ mod memory {
         fn an_older_key_never_replaces_a_newer_kept_one() {
             let vault = MemoryVault::new();
             vault.store_master("Qm", 2, Secret::new([3; 32])).unwrap();
-            assert_eq!(
-                vault.store_master("Qm", 2, Secret::new([3; 32])).unwrap(),
-                Stored::Stored,
+            assert!(
+                matches!(
+                    vault.store_master("Qm", 2, Secret::new([3; 32])).unwrap(),
+                    Stored::Stored { .. }
+                ),
                 "the kept index again"
             );
             assert_eq!(
@@ -879,22 +981,25 @@ mod memory {
             );
         }
 
-        /// The forget is a compare-and-delete on the index the caller checked: a key another
-        /// app installed through a second handle on the same vault, between the read and the
-        /// forget, is never removed.
+        /// The forget is a compare-and-delete on the custody epoch the caller read: a key
+        /// another app installed through a second handle on the same vault, between the read
+        /// and the forget, is never removed, the same index included.
         #[test]
-        fn a_forget_removes_only_the_index_checked() {
+        fn a_forget_removes_only_the_custody_checked() {
             let shared = std::sync::Arc::new(MemoryVault::new());
             let (mine, theirs) = (shared.clone(), shared.clone());
             mine.store_master("Qm", 0, Secret::new([3; 32])).unwrap();
-            // Mine reads #0; theirs installs #1; mine's forget of #0 leaves #1.
-            assert_eq!(mine.master_index("Qm").unwrap(), Some(0));
+            // Mine reads the epoch; theirs installs #0 again, then #1.
+            let read = mine.custody_epoch("Qm").unwrap();
+            theirs.store_master("Qm", 0, Secret::new([3; 32])).unwrap();
+            assert_eq!(mine.forget_master_at("Qm", read).unwrap(), Forgot::Kept(0));
             theirs.store_master("Qm", 1, Secret::new([4; 32])).unwrap();
-            assert_eq!(mine.forget_master("Qm", 0).unwrap(), Forgot::Kept(1));
+            assert_eq!(mine.forget_master_at("Qm", read).unwrap(), Forgot::Kept(1));
             assert_eq!(mine.master_index("Qm").unwrap(), Some(1));
-            // At the kept index it forgets, and over nothing kept it is still Forgot.
-            assert_eq!(mine.forget_master("Qm", 1).unwrap(), Forgot::Forgot);
-            assert_eq!(mine.forget_master("Qm", 1).unwrap(), Forgot::Forgot);
+            // At the current epoch it forgets, and over nothing kept it is still Forgot.
+            let read = mine.custody_epoch("Qm").unwrap();
+            assert_eq!(mine.forget_master_at("Qm", read).unwrap(), Forgot::Forgot);
+            assert_eq!(mine.forget_master_at("Qm", read).unwrap(), Forgot::Forgot);
             assert_eq!(mine.master_index("Qm").unwrap(), None);
         }
 
@@ -906,8 +1011,8 @@ mod memory {
             vault.store_master("Qm", 2, Secret::new([3; 32])).unwrap();
             assert_eq!(vault.master_index("Qm").unwrap(), Some(2));
             assert!(vault.unlocks().is_empty());
-            vault.forget_master("Qm", 2).unwrap();
-            vault.forget_master("Qm", 2).unwrap();
+            let epoch = vault.custody_epoch("Qm").unwrap();
+            vault.forget_master_at("Qm", epoch).unwrap();
             assert_eq!(vault.master_index("Qm").unwrap(), None);
             assert!(matches!(
                 vault.unlock("Qm", MasterUse::Revoke, 0),
@@ -925,7 +1030,8 @@ mod memory {
             vault
                 .stage_master("Qm", 1, Secret::new([5; 32]), &owner)
                 .unwrap();
-            vault.forget_master("Qm", 0).unwrap();
+            let epoch = vault.custody_epoch("Qm").unwrap();
+            vault.forget_master_at("Qm", epoch).unwrap();
             assert_eq!(vault.master_index("Qm").unwrap(), None);
             assert_eq!(vault.staged_index("Qm").unwrap(), Some(1));
             vault.promote_master("Qm", 1).unwrap();

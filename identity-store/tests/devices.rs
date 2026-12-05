@@ -1420,8 +1420,8 @@ async fn the_recovery_key_needs_the_current_masters_attestation() {
     assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
     assert_eq!(reply.body["error"], "recovery-key");
 
-    // After a rotation m0's attestation no longer counts: a write carrying it is refused, a
-    // device write drops the key, and the new master attests it again.
+    // After a rotation m0's attestation no longer counts: a device write carrying it is
+    // refused, and so is one dropping the key; the new master attests it again.
     let rotate = alice.rotate(&[]);
     let reply = t.append_push(&mut alice, rotate).await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
@@ -1437,15 +1437,66 @@ async fn the_recovery_key_needs_the_current_masters_attestation() {
     assert_eq!(reply.body["error"], "attestation");
     let dropped = alice.sealed_record_by(4, None, &phone.key);
     let reply = signed_body(&t, &alice, "PUT", &path, &put(&dropped), d1).await;
-    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    assert_eq!(reply.body["error"], "recovery-key");
     assert_eq!(alice.master_id(), "m1");
-    let v5 = alice.sealed_record_by(
-        5,
+    let v4 = alice.sealed_record_by(
+        4,
         Some(alice.attest_recovery(key_b)),
         &alice.current_master(),
     );
-    assert_eq!(v5.recovery_attestation.as_ref().unwrap().key_id, "m1");
-    let reply = signed_body(&t, &alice, "PUT", &path, &put(&v5), d1).await;
+    assert_eq!(v4.recovery_attestation.as_ref().unwrap().key_id, "m1");
+    let reply = signed_body(&t, &alice, "PUT", &path, &put(&v4), d1).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+}
+
+/// After a rotation the old master's attestation no longer counts and the new master has not
+/// attested the recovery key yet. A device write that leaves the key out would take the words'
+/// way into the record, so the store refuses it: only a master-signed write follows.
+#[tokio::test]
+async fn a_device_does_not_drop_a_recovery_key_that_waits_for_the_new_master() {
+    let t = TestStore::with_identity_burst(100);
+    let (mut alice, _phone) = alice_with_phone(&t).await;
+    let path = format!("/v1/private/{}", alice.scid());
+    let d1_key = alice.device_key(1);
+    let d1 = ("d1", &d1_key);
+    let key = x25519_multikey_of(&X25519Secret::from([5u8; 32]));
+    let v1 = alice.sealed_record_by(
+        1,
+        Some(alice.attest_recovery(key.clone())),
+        &alice.current_master(),
+    );
+    let v1 = serde_json::to_value(v1).unwrap();
+    let reply = signed_body(&t, &alice, "PUT", &path, &v1, d1).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let rotate = alice.rotate(&[]);
+    let reply = t.append_push(&mut alice, rotate).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+
+    let dropped = serde_json::to_value(alice.sealed_record(2, None)).unwrap();
+    let reply = signed_body(&t, &alice, "PUT", &path, &dropped, d1).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    assert_eq!(reply.body["error"], "recovery-key");
+    assert_eq!(
+        signed(&t, &alice, "GET", &path, d1).await.body["record"],
+        v1
+    );
+
+    // The new master attests the key again, and from then a device write carries it.
+    let again = alice.sealed_record_by(
+        2,
+        Some(alice.attest_recovery(key.clone())),
+        &alice.current_master(),
+    );
+    let reply = signed_body(
+        &t,
+        &alice,
+        "PUT",
+        &path,
+        &serde_json::to_value(again).unwrap(),
+        d1,
+    )
+    .await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
 }
 

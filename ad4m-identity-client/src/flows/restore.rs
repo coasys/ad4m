@@ -411,14 +411,10 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             )));
         }
         // The new master is current in the log: the vault keeps it, or a later one ([`keep`]).
-        keep(self.vault, &scid, &self.seed, index)?;
+        let (_, installed) = keep(self.vault, &scid, &self.seed, index)?;
         let key_id = self
             .link_this(&this_device, master_of(&self.seed, index)?)
             .await?;
-        // What the hand-over records is read after the link, the custody epoch that fences it
-        // first, so a change to the kept key after either read is seen.
-        let fence_epoch = self.vault.custody_epoch(&scid)?;
-        let kept = self.vault.master_index(&scid)?;
         let signer = master_of(&self.seed, index)?;
         let secret = words::recovery_secret(&self.seed);
         let reader = Reader::Recovery {
@@ -432,12 +428,11 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             &self.did,
             &signer,
             &reader,
-            Some(ThisDevice {
+            ThisDevice {
                 key_id: key_id.clone(),
                 entry: Some(this_device),
-                kept,
-            }),
-            Some(fence_epoch),
+                installed,
+            },
             &recovery_key_of(&self.seed),
             exclude,
             self.clock,

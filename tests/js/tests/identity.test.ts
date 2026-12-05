@@ -1102,8 +1102,10 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
             const opened = await reader.send({ cmd: "record", did });
             expect(opened.version).to.equal(sent.record + 1);
             expect(opened.record.devices.d2).to.include({ name: "Desk", holdsMaster: true });
-            // The desktop's own device key says so too (`identity.signHolderFact`).
+            // The desktop's own device key says so too (`identity.signHolderFact`), and the
+            // master it keeps proves it.
             expect(opened.record.devices.d2.holderFact).to.include({ keyId: "d2", holdsMaster: true, masterIndex: 0 });
+            expect(opened.record.devices.d2.holderFact.masterSig).to.match(/^z/);
         }
     });
 
@@ -1122,6 +1124,8 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
         const kept = await service.identity.signHolderFact(1, 0);
         expect(kept).to.include({ scid, keyId: "d2", holdsMaster: true, masterIndex: 0, n: 1 });
         expect(kept.sig).to.match(/^z/);
+        // The executor has no master key to prove the claim with.
+        expect(kept).to.not.have.property("masterSig");
         const none = await service.identity.signHolderFact(2);
         expect(none).to.include({ scid, keyId: "d2", holdsMaster: false, n: 2 });
         expect(none).to.not.have.property("masterIndex");

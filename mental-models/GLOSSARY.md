@@ -64,7 +64,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Consensus rule** (`ConsensusRule` in `shacl_parser.rs`, `ConsensusRule.from_role`): The number of different DIDs that must sign a transition proposal before the transition settles. An optional role is a model query that each voter must match at the time of the vote. Example: "The consensus rule needs two DIDs with the role `reviewer`." [Flows](perspectives/social-dna/flows/README.md)
 
-**Custody epoch** (`Vault::custody_epoch`): A value in the vault that changes each time the vault stores, promotes or forgets the kept master key of an identity. A flow compares it to learn whether the kept key changed during its work. Example: "The removal forgets the key only at the custody epoch that it read." [Master key](agents/identity/person-identity/master-key/README.md)
+**Custody epoch** (`Vault::custody_epoch`): A value in the vault that changes each time the vault stores, promotes or forgets the kept master key of an identity, and each time a removal reserves it. A flow compares it to learn whether the kept key changed, or its removal began, during its work. Example: "The removal forgets the key only at the custody epoch that it read." [Master key](agents/identity/person-identity/master-key/README.md)
 
 **Custody service** (`--custody-channel`, `Principal::Custody`, `identity::custody`): The part of the desktop app that keeps the person's master key. It calls the executor over the custody channel with the custody credential. Example: "The custody service reads the sealed message from the executor's joined inbox." [Custody channel](agents/identity/person-identity/custody-channel.md)
 
@@ -106,7 +106,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Holder** (`ad4m-identity-client`): An app that keeps the master key of a person identity and signs with it. Example: "The holder compares the match code and adds the device key." [Person identity](agents/identity/person-identity/README.md)
 
-**Holder fact** (`HolderFact`, `identity.signHolderFact`): A device's own signed word, in its entry of the private record, on whether it keeps the master key of the person identity, with a counter that rises with each new one. Example: "The rotation sends the new key only where the holder fact says the device kept one." [Private record](agents/identity/person-identity/store-data/private-record.md)
+**Holder fact** (`HolderFact`, `identity.signHolderFact`): A device's own signed word, in its entry of the private record, on whether it keeps the master key of the person identity, with a counter that rises with each new one. A claim to keep a master also carries that master's signature, made once and carried unchanged by later writes. Example: "The rotation sends the new key only where the holder fact says the device kept one." [Private record](agents/identity/person-identity/store-data/private-record.md)
 
 **Holochain service** (`HolochainService`, `HolochainServiceInterface`): The executor service that runs the embedded Holochain conductor behind one actor channel. Example: "Languages call Holochain through the Holochain service." [Holochain service](agents/executor/services/holochain.md)
 

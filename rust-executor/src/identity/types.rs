@@ -727,7 +727,9 @@ pub struct SignHolderFactParams {
 
 /// `identity.signHolderFact`: this device's word on whether it keeps the master key, for its
 /// entry of the private record (`ad4m_identity_core::record::HolderFact`, domain
-/// `coasys:holder-fact`). Signed for the custody channel only.
+/// `coasys:holder-fact`). Signed for the custody channel only, by the device key alone: a fact
+/// that names a master counts in the record once the app that keeps that master adds
+/// `masterSig`, its signature over the same bytes (the executor has no master key).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct HolderFact {

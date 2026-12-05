@@ -217,6 +217,17 @@ pub enum ClientError {
     /// The record's version moved under every write tried.
     #[error("the private record kept changing; try again")]
     RecordBusy,
+    /// Custody of the master key moved on this computer under a flow (another app stored,
+    /// promoted or removed it, or reserved its removal), and the flow stopped: a holder mark
+    /// that finds the same key kept writes nothing, and a take whose proof the vault refused
+    /// leaves its message, so the next take proves it again.
+    #[error("custody of the master key changed meanwhile")]
+    CustodyMoved,
+    /// The proven holder fact this device keeps is older than a fact of this device that says
+    /// it keeps no master or another one (a removal wrote it): a write that would put the old
+    /// fact back wrote nothing. Only a flow with the master in hand makes a newer one.
+    #[error("the proven holder fact was superseded by a newer one")]
+    HolderFactSuperseded,
     /// The words derive no master key of the identity: the key index lists no identity whose
     /// master #0 they derive, or they do not derive its current master. A word that passes the
     /// checksum can still be the wrong one.

@@ -234,16 +234,20 @@ pub async fn answer<R: ExecutorRpc>(
 /// log shows them ended there), then the listed keys are revoked with master
 /// *n*+1 ([`super::revoke::revoke_and_rotate`]; this device keeps *n*+1 and sends it to the apps
 /// that kept the master key, never to the keys being revoked), and the request is deleted with
-/// master *n*+1. A rotation that landed with a revoke that failed is `RotatedNotRevoked`, and
-/// [`finish_answer`] publishes only the revoke (answering again would rotate again). The request
+/// master *n*+1. `since` is the person's answer to when the listed keys stopped being theirs,
+/// as [`super::revoke::revoke_and_rotate`] takes it; the request names none. A rotation that
+/// landed with a revoke that failed is `RotatedNotRevoked`, and [`finish_answer`] publishes
+/// only the revoke (answering again would rotate again). The request
 /// stays until then, except when the rotation unlinked its poster: the store has then deleted
 /// it, and the delete's `404` counts as done. A request of another kind is answered as
 /// [`answer`] does.
+#[allow(clippy::too_many_arguments)]
 pub async fn answer_with_words<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
     did: &str,
     request: &DeviceRequest,
+    since: Option<u64>,
     words: &ad4m_identity_core::words::Words,
     clock: &dyn Clock,
     random: &dyn Random,
@@ -255,7 +259,7 @@ pub async fn answer_with_words<R: ExecutorRpc>(
     check_poster(request, did, &chain)?;
     check_current(request, &chain, clock.now())?;
     let rotated =
-        revoke_and_rotate(executor, vault, did, key_ids, None, words, clock, random).await?;
+        revoke_and_rotate(executor, vault, did, key_ids, since, words, clock, random).await?;
     // The rotation is public from here: a failed delete is reported with it, not as an error.
     let deleted = async {
         let signer = master_of(&ad4m_identity_core::words::seed(words), rotated.index)?;

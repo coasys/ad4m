@@ -1609,7 +1609,7 @@ pub fn joined(log: &Log, n: u32) -> InboxAddress {
 }
 
 /// The holder fact number `counter` of `d<n>` on the device vectors' log, keeping master
-/// `kept`, signed by `signer`.
+/// `kept`, signed by `signer` and proven by master `kept`.
 pub fn holder_fact(
     log: &Log,
     n: u32,
@@ -1620,6 +1620,9 @@ pub fn holder_fact(
     let mut fact = HolderFact::unsigned(&log.chain.state().scid, &format!("d{n}"), kept, counter);
     let bytes = fact.signing_bytes().unwrap();
     fact.sig = ad4m_hash_chain::encode_proof_value(&Signer::sign(signer, &bytes));
+    if let Some(index) = kept {
+        fact.prove(&master(index)).unwrap();
+    }
     fact
 }
 

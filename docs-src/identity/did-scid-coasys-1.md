@@ -833,12 +833,13 @@ whose attestation by that master has a lower one, so a host cannot put an earlie
 the same master back. A copy of an attestation keeps its `n`. A recovery
 key counts only while `keyId` is the log's current master and the signature verifies. A host
 refuses a write whose attestation does not (`400 attestation`). A device-signed write copies the
-stored record's counting recovery key and attestation unchanged, or carries none when it has
-none (`400 recovery-key`). Only a master-signed write installs, replaces or drops it, so a
-device cannot put back a key the master replaced. After a rotation the old master's attestation
-no longer counts. A host refuses a write that carries it, and a device writer refuses to
-write rather than seal the record without the recovery key, until the new master attests it
-again. A reader still opens a record written before the
+stored record's counting recovery key and attestation unchanged, or carries none when the stored
+record names none (`400 recovery-key`). Only a master-signed write installs, replaces or drops
+it, so a device can neither put back a key the master replaced nor take the key out. After a
+rotation the old master's attestation no longer counts. Until the new master attests the key
+again, a host refuses a write that carries the old attestation and a device-signed write that
+leaves the key out, so no device-signed write passes, and a device writer refuses to write
+rather than send one. A reader still opens a record written before the
 rotation (its receipt names a seq where the writer was valid), but does not trust its recovery
 key. A reader refuses outright a record whose attestation no master of the log signed. So a
 rotation is followed promptly by a master-signed write that attests the recovery key with the
@@ -900,24 +901,42 @@ is read as an unknown index.
 
 Every writer of the record can rewrite every entry, so these two members are what writers say,
 not proof. A device's own word is its entry's `holderFact`: `{scid, keyId, holdsMaster,
-masterIndex, n, sig}`, where `sig` (base58btc multibase) is device key `keyId` over
-`signing_bytes("coasys:holder-fact", {scid, keyId, holdsMaster, masterIndex, n})`, and
-`holdsMaster` is a boolean with `masterIndex` left out when it is `false`. A fact counts for the
-entry of `keyId` only when `scid` is this identity, the signature verifies against that device
-key, the key is valid at the head and has no bot mark, `holdsMaster` is `true`, and
-`masterIndex` names a master the log lists. A device signs it when it marks what it keeps: at
-creation, when it takes or promotes a master key, in a rotation it makes, and when it removes
-the key. A refresh that only forgets a replaced key signs nothing. Other writers copy the fact
-unchanged. So a device can lie only about itself. An executor signs the fact
+masterIndex, n, sig, masterSig}`, where `sig` (base58btc multibase) is device key `keyId` over
+`signing_bytes("coasys:holder-fact", {scid, keyId, holdsMaster, masterIndex, n})`,
+`holdsMaster` is a boolean with `masterIndex` and `masterSig` left out when it is `false`, and
+`masterSig` is master `masterIndex` over the same bytes. A fact is the word of the device of
+`keyId` when `scid` is this identity, `sig` verifies against that device key, and the key is
+valid at the head and has no bot mark. It says the device keeps a master key only when, besides,
+`holdsMaster` is `true`, `masterIndex` names a master the log lists and `masterSig` verifies
+against that master's key. A device that removed the master key still has its device key, so
+`sig` alone is no proof of custody: `masterSig` is. An executor signs `sig`
 (`identity.signHolderFact`) for its custody channel only: the custody service keeps the master
-key, so only it says whether this device holds it. The admin credential, an app, a user and an
-operator without a credential get 403. A caller that gets 403 writes the entry without a fact
-and goes on with its flow, so the device is sent no master key and counts as no copy.
+key, so only it says whether this device holds it. The admin credential, an app, a user and
+an operator without a credential get 403. A caller that gets 403 writes no fact of its own and
+goes on with its flow, so a device that never had one is sent no master key and counts as no
+copy.
+
+A fact that says a device keeps a master key is proven once, where the app has that master in
+hand: at creation, when it takes or promotes the key, in a rotation it makes (its own fact) and
+in a restore. The executor has no master key, so the app adds `masterSig` itself and keeps the
+proven fact in its vault beside the key, only while custody has not moved since that key was
+stored. When the vault refuses the fact for that and still keeps that key with no proven fact,
+the app claims nothing for it: a take stops, and the record write of a creation, rotation,
+restore or promote lists the device `holdsMaster: false` and signs no fact for it. Every later
+write that leaves the claim as it is carries that fact unchanged, with the same `n`, `sig` and
+`masterSig`: no such write signs about custody or unlocks the master key. A
+write whose proven fact is older than a fact of the device in the record that says it keeps
+none, or another master, writes nothing. A fact that says a device keeps none is signed with
+`sig` alone, when the app removes the key. A refresh that only forgets a replaced key signs
+nothing. Other writers copy facts unchanged. So a device can lie only about itself.
+`masterSig` shows that the device had the key when it made the fact, not that it still has it: a
+reader that has not seen the later fact of a removal still accepts an earlier proven one that a
+writer puts back (the counter `n` below).
 
 `n` orders the facts of one device, so that a writer cannot put an older one back unseen. The
-caller names it in `identity.signHolderFact`: one above the higher of the `n` of the verified fact
-in the device's entry of the record version the write builds on and the writer's own mark for that
-device. The executor signs it in. A reader that saw a fact refuses a record with an older one of
+caller names it in `identity.signHolderFact`: one above the highest of the `n` of the verified
+fact in the device's entry of the record it last read, the writer's own mark for that device and
+the `n` of the proven fact its vault keeps. The executor signs it in. A reader that saw a fact refuses a record with an older one of
 the same device. A reader with no mark for a device has only the fact it reads. Two facts with the
 same `n` are not ordered. A writer can also drop a fact: the entry then counts as no copy and
 raises no mark. `n` is at most 2^53 − 1 (section 2): a fact with a larger one has no signing
@@ -1145,14 +1164,16 @@ current master key:
   expired unlock) keeps it on the list. The app retries what is left at each start and unlock.
   A key goes only to a device the record lists: before each send the app makes sure of that,
   and sends nothing when it cannot. The holder marks the device `holdsMaster: "offered"`; the
-  device marks itself `true` with the key's `masterIndex`, and signs its `holderFact` saying so,
-  once its vault keeps the key, and only the operation that keeps it does so, fenced by the vault's custody epoch: the mark
-  names the index the vault keeps, and once it lands the epoch is read again — moved, a
-  removal won and the entry is written to `false` (or to the index the vault keeps then).
+  device proves its `holderFact` while it has the key in hand, and marks itself `true` with the
+  key's `masterIndex` once its vault keeps the key. Only the operation that keeps the key does
+  so, fenced by the vault's custody epoch: the app reads the epoch, then the index kept, then
+  the record, then the epoch again before it writes. Moved, that write is not made: with the
+  same key still kept the app stops (a removal may be under way), else it starts again from what
+  the vault keeps now.
   A take acknowledges the message only after the record says the device holds the key, so a
   failed write is made on a later take. A take whose mark is refused while the recovery pair
-  waits on the new master is owed the mark still: the key is stored, the message stays in the
-  inbox until the mark lands, and the caller completes it — there is no persistent repair queue, and a later refresh that finds the
+  waits on the new master is owed the mark still: the key is stored with its proven fact, the
+  message stays in the inbox until the mark lands, and the caller completes it with that fact — there is no persistent repair queue, and a later refresh that finds the
   current key kept repairs nothing on its own. An
   `"offered"` never replaces `true`: the holder writes it only on a version where the device's
   entry is not `true`, and checks again on every newer version it reads after a stale one, so
@@ -1174,6 +1195,18 @@ current master key:
   acknowledgements; when one fails, the app keeps the key and reports the error, and the
   person removes it again. A master key sent after the removal is a new delivery. Of two
   devices removing it at once, the second write builds on the first's version and is refused.
+  Against a holder mark of an app that shares its vault, the removal first reserves: it moves
+  the custody epoch before it reads the record, and forgets the key only at that epoch. A mark
+  that read the epoch before and reads it again after writes nothing. A mark that passed that
+  second read before the reservation read the record before the removal's write, so the host
+  takes only one of the two on that version: a mark that lands first is written over, and a
+  mark that comes second is stale, reads again and finds the epoch moved. A mark that begins
+  after the reservation may land before the removal's write, which goes over it; between that
+  write and the forget its proven fact is older than the removal's, so it writes nothing (an
+  app without the custody channel signs no fact in its removal, and there such a mark can say
+  "held" until the forget, after which the removal marks again). A proof for a key stored
+  before the reservation is not kept after it. A key stored after the reservation is not
+  forgotten.
 - *Lists itself at creation.* The record's first version, written right after the `incept`
   lands, lists the creating device as `d1` with `holdsMaster: true`, `masterIndex` 0 and its
   `holderFact`, so it
@@ -1246,7 +1279,7 @@ current master key:
   posted the request (its signed store request, by that device key at a position the log
   holds, covers `JCS({body, expires})`) and that it still holds (not past `expires`; a
   `confirm-revoke` names keys valid at the head): `send-master` as above, `confirm-revoke` with a
-  `revoke` signed by the master key (one with `rotate` needs the 12 words: a `rotate` that unlinks the keys to revoke that are still valid comes first, so the log itself shows them ended at the rotation (a key already unlinked ended earlier), then the `revoke` of all of them signed by master *n*+1 (a revoke wins over an unlink), so a log a rival event froze, which accepts only a `rotate`, recovers; the keys being revoked are not sent master *n*+1. A rotation that landed with the `revoke` failed is reported as such (the master is replaced, the keys are not revoked), and a separate resume publishes only the revoke, signed by the master that rotation made current, with a `since` the caller may correct; once the log moved to another master the resume is refused and a new revoke-with-rotation starts over. A restore's device is enrolled only after its lock-out is revoked). It then deletes the
+  `revoke` signed by the master key that carries the `since` the person names, if any (one with `rotate` needs the 12 words: a `rotate` that unlinks the keys to revoke that are still valid comes first, so the log itself shows them ended at the rotation (a key already unlinked ended earlier), then the `revoke` of all of them signed by master *n*+1 (a revoke wins over an unlink), so a log a rival event froze, which accepts only a `rotate`, recovers; the keys being revoked are not sent master *n*+1. A rotation that landed with the `revoke` failed is reported as such (the master is replaced, the keys are not revoked), and a separate resume publishes only the revoke, signed by the master that rotation made current, with a `since` the caller may correct; once the log moved to another master the resume is refused and a new revoke-with-rotation starts over. A restore's device is enrolled only after its lock-out is revoked). It then deletes the
   request with a store request the master key signs (after a rotation, master *n*+1). A deletion
   that fails (an unlock that expired by then signs none) does not undo the answer: the app
   reports both, and the request stays in the box. After a rotation that landed with the `revoke`

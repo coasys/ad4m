@@ -41,8 +41,8 @@
 //! attestation unchanged: only a master-signed write installs, replaces or drops it. When the
 //! stored pair's attestation is stale — by a master a rotation replaced — a device write is
 //! refused [`ClientError::RecoveryNeedsReattest`] rather than seal the record without the
-//! recovery key (the store takes the stale pair as none, and the words could not open it any
-//! more); a device holding the new master re-attests it with a master-signed write
+//! recovery key (the words could not open it any more; the store refuses such a write too); a
+//! device holding the new master re-attests it with a master-signed write
 //! ([`Reader::Master`]), as a rotation's rewrite does ([`Reader::Recovery`]).
 //!
 //! **The marks.** A store can serve back an older version with a receipt that still verifies,
@@ -66,7 +66,7 @@
 
 use ad4m_identity_core::record::{
     attest_recovery_key, decrypt_record, next_fact_n, open_record, own_fact, recovery_of,
-    seal_record, seal_unsigned, verify_receipt, DeviceEntry, DeviceKind, HoldsMaster,
+    seal_record, seal_unsigned, verify_receipt, DeviceEntry, DeviceKind, HolderFact, HoldsMaster,
     PendingRevocation, PrivateRecord, RecordError, RecordReceipt, Recovery, SealedRecord, Seen,
     RECOVERY_ENTRY,
 };
@@ -151,10 +151,18 @@ pub enum Change {
     /// reached it), which stands.
     NotSent { key_id: KeyId, index: u32 },
     /// The executor's device says, about its own listed entry, that its vault keeps master
-    /// `kept` (`None`: none). Its device key signs the fact in the write, on the version the
-    /// write builds on ([`crate::ViaExecutor::sign_holder_fact`]), with an `n` above the entry's
-    /// fact and above the vault's mark for this device. A caller that is not the custody
-    /// service gets no fact, and the entry keeps what it had.
+    /// `kept` (`None`: none).
+    ///
+    /// `None`: its device key signs the fact in the write, on the version the write builds on
+    /// ([`crate::ViaExecutor::sign_holder_fact`]), with an `n` above the entry's fact, the
+    /// vault's mark for this device and the fact the vault keeps. A caller that is not the
+    /// custody service gets no fact, and the entry keeps what it had.
+    ///
+    /// `Some`: nothing is signed. The write puts in the proven fact the vault keeps
+    /// ([`Vault::holder_fact`], made where a flow had the master in hand), unchanged. With
+    /// none kept for that index, or the entry's own fact at the same or a higher `n` for the
+    /// same index, the entry keeps what it had; with a newer own fact that says otherwise (a
+    /// removal wrote it), the write is refused [`ClientError::HolderFactSuperseded`].
     HolderFact { kept: Option<u32> },
     /// A revocation no reachable master key could sign yet; one per key.
     PendingRevocation(PendingRevocation),
@@ -272,7 +280,7 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
                     }
                 }
             }
-            // Signed by the write, on what this builds ([`sign_facts`]).
+            // Put in by the write, on what this builds ([`sign_facts`]).
             Change::HolderFact { .. } => {}
             Change::PendingRevocation(pending) => {
                 if !record
@@ -298,12 +306,18 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
     });
 }
 
-/// Puts into `record` the holder fact each [`Change::HolderFact`] asks for, signed by the
-/// executor's device key about its own entry: `n` is one above the higher of the entry's fact
-/// and the vault's mark for this device, so a reader that saw an older fact takes this one and
-/// refuses the older ones from then on. [`ClientError::NotListed`] when `record` does not list
-/// the device; [`RecordError::HolderFactExhausted`], before the executor is asked to sign, when
-/// no higher `n` exists.
+/// Puts into `record` the holder fact each [`Change::HolderFact`] asks for, about the
+/// executor's own entry.
+///
+/// "Keeps none" is signed here, by the device key: `n` is one above the highest of the entry's
+/// fact, the vault's mark for this device and the fact the vault keeps, so a removal's word is
+/// always newer than the proven fact it ends. [`RecordError::HolderFactExhausted`], before the
+/// executor is asked to sign, when no higher `n` exists.
+///
+/// "Keeps master *n*" is never signed here: the vault's proven fact goes in as it is, never
+/// over a newer fact that says otherwise.
+///
+/// [`ClientError::NotListed`] when `record` does not list the device.
 async fn sign_facts<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -321,12 +335,40 @@ async fn sign_facts<R: ExecutorRpc>(
         let Some(entry) = record.devices.get_mut(&key_id) else {
             return Err(ClientError::NotListed(key_id));
         };
-        let in_record = own_fact(chain, &key_id, entry).map_or(0, |fact| fact.n);
-        let seen = vault.record_seen(chain.id())?;
-        let highest = in_record.max(seen.holder_facts.get(&key_id).copied().unwrap_or(0));
-        let n = next_fact_n(&key_id, highest)?;
-        if let Some(fact) = executor.sign_holder_fact(*kept, n).await? {
-            entry.holder_fact = Some(fact);
+        let own = own_fact(chain, &key_id, entry).map(|fact| (fact.n, fact.master_index));
+        let proven = vault
+            .holder_fact(chain.id())?
+            .filter(|fact| fact.key_id == key_id);
+        match *kept {
+            None => {
+                let seen = vault.record_seen(chain.id())?;
+                let highest = own
+                    .map_or(0, |(n, _)| n)
+                    .max(seen.holder_facts.get(&key_id).copied().unwrap_or(0))
+                    .max(proven.map_or(0, |fact| fact.n));
+                let n = next_fact_n(&key_id, highest)?;
+                if let Some(signed) = executor.sign_holder_fact(None, n).await? {
+                    // Only the signature is the executor's: the record gets the fact this
+                    // client asked for.
+                    entry.holder_fact = Some(HolderFact {
+                        sig: signed.sig,
+                        ..HolderFact::unsigned(chain.id(), &key_id, None, n)
+                    });
+                }
+            }
+            Some(index) => {
+                let Some(proven) = proven.filter(|fact| fact.master_index == Some(index)) else {
+                    continue;
+                };
+                match own {
+                    Some((n, says)) if n >= proven.n => {
+                        if says != Some(index) {
+                            return Err(ClientError::HolderFactSuperseded);
+                        }
+                    }
+                    _ => entry.holder_fact = Some(proven),
+                }
+            }
         }
     }
     Ok(())
@@ -719,7 +761,7 @@ pub async fn write_if<R: ExecutorRpc>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn write_checked<R: ExecutorRpc>(
+pub(crate) async fn write_checked<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
     did: &str,

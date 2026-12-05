@@ -92,7 +92,9 @@ pub struct Rotated {
     /// vault's retry list).
     pub pushes: Vec<(KeyId, Result<String, ClientError>)>,
     /// The record write: the one before the pushes (none go when it fails), or the marking
-    /// write after them when a push went out. The rotation stands either way.
+    /// write after them when a push went out. The rotation stands either way. Where the vault
+    /// refused this device's holder fact and keeps *n*+1 with none, the write lists this
+    /// device as holding none.
     pub record: Result<u64, ClientError>,
     /// The index of the master key the vault keeps after this rotation ([`Vault::promote_master`]
     /// or the vault rule of [`Vault::store_master`]): this rotation's *n*+1, or a later one
@@ -149,13 +151,18 @@ pub(crate) fn stage(
 /// the computer shares the vault, so another one's `refresh_master` may have promoted it
 /// already (a `NotFound` while the vault keeps master `index` or a later one), or kept a later
 /// rotation's key before this one's promotion ran ([`Stored::AlreadyNewer`]). Answers the
-/// index the vault keeps, `Err` when it keeps no master at `index` or later.
-pub(crate) fn promote(vault: &dyn Vault, scid: &str, index: u32) -> Result<u32, VaultError> {
+/// index the vault keeps and, when this call installed `index`, the custody epoch it moved
+/// to; `Err` when the vault keeps no master at `index` or later.
+pub(crate) fn promote(
+    vault: &dyn Vault,
+    scid: &str,
+    index: u32,
+) -> Result<(u32, Option<u64>), VaultError> {
     match vault.promote_master(scid, index) {
-        Ok(Stored::Stored) => Ok(index),
-        Ok(Stored::AlreadyNewer { kept }) => Ok(kept),
+        Ok(Stored::Stored { epoch }) => Ok((index, Some(epoch))),
+        Ok(Stored::AlreadyNewer { kept }) => Ok((kept, None)),
         Err(VaultError::NotFound) => match vault.master_index(scid)? {
-            Some(kept) if kept >= index => Ok(kept),
+            Some(kept) if kept >= index => Ok((kept, None)),
             _ => Err(VaultError::NotFound),
         },
         Err(e) => Err(e),
@@ -378,24 +385,24 @@ pub(crate) fn kept_holders(
 }
 
 /// This device after a rotation: the key id it has in the log, its whole entry when the
-/// record should list it anew (a restore), else only its `holdsMaster`, and the master index
-/// its vault keeps (`holdsMaster: true` with that index — the rotation's, or a later one the
-/// vault kept first; `None` keeps none, `holdsMaster: false`).
+/// record should list it anew (a restore), else only its `holdsMaster` changes, and, when the
+/// flow installed the new master in the vault, the custody epoch that install moved to.
 pub(crate) struct ThisDevice {
     pub key_id: KeyId,
     pub entry: Option<DeviceEntry>,
-    pub kept: Option<u32>,
+    pub installed: Option<u64>,
 }
 
 /// Steps 4 and 5: the record's re-attestation first — `reader` (the new master, signing)
 /// writes the record, attesting the recovery key again and marking `this`, before any key is
 /// pushed: until that write lands the stored pair is stale, and every device write — a take's
 /// among them — is refused [`ClientError::RecoveryNeedsReattest`] rather than seal the record
-/// without it. `fence_epoch` is the custody epoch the caller's store or promote of the key
-/// produced ([`Vault::custody_epoch`], read right after it): when `this` marks the device
-/// holding it and the epoch moved under the write — a removal won — the entry is written to
-/// the vault's custody again ([`master::hold_mark_as`]). Then master `signer` (now current) to
-/// every kept holder, then the pushes' marks. Answers the pushes and the last record write.
+/// without it. Where the flow installed the new master (`this.installed`), `signer` proves
+/// this device's holder fact before that write ([`master::prove_custody`]). The write marks
+/// `this` as the vault's custody, fenced by the custody epoch ([`master::write_custody`]); where
+/// the vault refused the proof and keeps the key with none, it lists `this` as holding none.
+/// Then master `signer` (now current) to every kept holder, then the pushes' marks. Answers
+/// the pushes and the last record write.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn hand_over<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
@@ -403,8 +410,7 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
     did: &str,
     signer: &KeySigner,
     reader: &Reader<'_>,
-    this: Option<ThisDevice>,
-    fence_epoch: Option<u64>,
+    this: ThisDevice,
     recovery_key: &Multikey,
     exclude: &[KeyId],
     clock: &dyn Clock,
@@ -428,79 +434,45 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
         Err(ClientError::Record(RecordError::Distrusted(_))) => None,
         Err(e) => return (Vec::new(), Err(e)),
     };
-    let own = this.as_ref().map(|t| t.key_id.clone());
     let index = signer.index();
+    let ThisDevice {
+        key_id: own,
+        entry,
+        installed,
+    } = this;
+    let mut unproven = None;
+    if let Some(epoch) = installed {
+        // While the master is in hand. Custody that moved on since keeps nothing, and the
+        // mark below follows the vault.
+        match master::prove_custody(executor, vault, &scid, &own, signer, epoch).await {
+            Ok(true) => {}
+            Ok(false) => unproven = Some(index),
+            Err(e) => return (Vec::new(), Err(e)),
+        }
+    }
     // The master-signed write comes before the pushes: it re-attests the recovery key with
     // the new master — while the stored pair is stale, a device that took the key could not
     // write the record at all — and it lists `this` device.
-    // `this`'s mark asserts the custody `fence_epoch` produced, when it kept the key.
-    let fence = match (&this, fence_epoch) {
-        (Some(this), Some(epoch)) if this.kept.is_some() => Some((this.key_id.clone(), epoch)),
-        _ => None,
-    };
-    // This device's own word on what its vault keeps, which the write signs with its device
-    // key. A caller that is not the custody service gets none: the write and the pushes go on
-    // without it.
-    let own_word = this
-        .as_ref()
-        .map(|this| Change::HolderFact { kept: this.kept });
-    let mut changes = Vec::new();
-    match this {
-        Some(ThisDevice {
-            key_id,
-            entry: Some(entry),
-            kept,
-        }) => changes.push(Change::Device {
-            key_id,
-            entry: DeviceEntry {
-                holds_master: if kept.is_some() {
-                    HoldsMaster::Yes
-                } else {
-                    HoldsMaster::No
-                },
-                master_index: kept,
-                ..entry
-            },
-        }),
-        Some(ThisDevice {
-            key_id,
-            entry: None,
-            kept: Some(index),
-        }) => changes.push(Change::Holds { key_id, index }),
-        Some(ThisDevice {
-            key_id,
-            entry: None,
-            kept: None,
-        }) => changes.push(Change::HoldsMaster {
-            key_id,
-            holds: HoldsMaster::No,
-        }),
-        None => {}
-    }
-    changes.extend(own_word);
-    let mut written = record::write_as(
+    let listed: Vec<Change> = entry
+        .map(|entry| Change::Device {
+            key_id: own.clone(),
+            entry,
+        })
+        .into_iter()
+        .collect();
+    let written = master::write_custody(
         executor,
         vault,
         did,
+        &scid,
+        &own,
         reader,
-        &changes,
+        &listed,
         Some(recovery_key),
+        unproven,
         random,
     )
     .await;
-    // Custody moved under the mark — a removal won — so the entry is set to what the vault
-    // keeps now (`holdsMaster: false` when it keeps none).
-    if let (Ok(_), Some((key_id, epoch))) = (&written, fence) {
-        match vault.custody_epoch(&scid) {
-            Ok(now) if now == epoch => {}
-            Ok(_) => {
-                written =
-                    master::hold_mark_as(executor, vault, did, &scid, &key_id, reader, random)
-                        .await;
-            }
-            Err(e) => written = Err(e.into()),
-        }
-    }
     if written.is_err() {
         return (Vec::new(), written);
     }
@@ -512,7 +484,7 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
         .await
         .unwrap_or((events, chain));
     let holders = opened
-        .map(|o| kept_holders(&o.record, &events, &chain, own.as_deref(), exclude))
+        .map(|o| kept_holders(&o.record, &events, &chain, Some(&own), exclude))
         .unwrap_or_default();
     let mut pushes = Vec::new();
     let mut marks = Vec::new();
@@ -591,30 +563,28 @@ pub async fn rotate<R: ExecutorRpc>(
 }
 
 /// The vault keeps master `index` of `seed` for `scid` once the log made it current: promoted
-/// here or by another app's refresh first ([`promote`]). Nothing staged at `index` and the
-/// vault keeping no master at or past it (another app's rotation re-staged the slot): the
-/// words make the same key, so it is stored under the vault's never-go-back rule
-/// ([`Vault::store_master`]; a key another app kept meanwhile wins). Answers the index the
-/// vault keeps: this one, or a later one.
+/// from the stage, or, with nothing staged at `index` (another app's refresh promoted it
+/// first, or its rotation re-staged the slot), stored from the words, which make the same key,
+/// under the vault's never-go-back rule ([`Vault::store_master`]; a later key another app kept
+/// meanwhile wins). Answers the index the vault keeps (this one, or a later one) and, when
+/// this call installed `index`, the custody epoch it moved to.
 pub(crate) fn keep(
     vault: &dyn Vault,
     scid: &str,
     seed: &Seed,
     index: u32,
-) -> Result<u32, ClientError> {
-    match promote(vault, scid, index) {
-        Ok(kept) => Ok(kept),
+) -> Result<(u32, Option<u64>), ClientError> {
+    let stored = match vault.promote_master(scid, index) {
         Err(VaultError::NotFound) => {
             let key = words::master_key(seed, index)?;
-            Ok(
-                match vault.store_master(scid, index, Secret::new(key.to_bytes()))? {
-                    Stored::Stored => index,
-                    Stored::AlreadyNewer { kept } => kept,
-                },
-            )
+            vault.store_master(scid, index, Secret::new(key.to_bytes()))?
         }
-        Err(e) => Err(e.into()),
-    }
+        other => other?,
+    };
+    Ok(match stored {
+        Stored::Stored { epoch } => (index, Some(epoch)),
+        Stored::AlreadyNewer { kept } => (kept, None),
+    })
 }
 
 /// [`rotate`] that never sends master *n*+1 to the devices `exclude` (key ids), whatever the
@@ -659,43 +629,35 @@ pub(crate) async fn rotate_excluding<R: ExecutorRpc>(
     .await?;
     let index = published.signer.index();
     // The rotation is public from here: what fails after it is reported, not returned.
-    let kept = keep(vault, &scid, &seed, index);
-    // The record's rewrite is the new master's: it re-attests the recovery key, which a
-    // device-signed write cannot install. The mark this write makes is fenced by the custody
-    // epoch, read before the index it records, so a change to the kept key after either read
-    // is seen. Without them nothing is written, and the record reports why.
-    let observed = vault
-        .custody_epoch(&scid)
-        .and_then(|epoch| Ok((epoch, vault.master_index(&scid)?)));
-    let (pushes, record) = match observed {
-        Err(e) => (Vec::new(), Err(e.into())),
-        Ok((fence_epoch, held)) => {
-            let secret = words::recovery_secret(&seed);
-            let reader = Reader::Recovery {
-                secret: &secret,
-                master: &published.signer,
-                clock,
-            };
-            hand_over(
-                executor,
-                vault,
-                did,
-                &published.signer,
-                &reader,
-                Some(ThisDevice {
-                    key_id: own,
-                    entry: None,
-                    kept: held.filter(|_| kept.is_ok()),
-                }),
-                Some(fence_epoch),
-                &recovery_key_of(&seed),
-                exclude,
-                clock,
-                random,
-            )
-            .await
-        }
+    let (kept, installed) = match keep(vault, &scid, &seed, index) {
+        Ok((kept, installed)) => (Ok(kept), installed),
+        Err(e) => (Err(e), None),
     };
+    // The record's rewrite is the new master's: it re-attests the recovery key, which a
+    // device-signed write cannot install.
+    let secret = words::recovery_secret(&seed);
+    let reader = Reader::Recovery {
+        secret: &secret,
+        master: &published.signer,
+        clock,
+    };
+    let (pushes, record) = hand_over(
+        executor,
+        vault,
+        did,
+        &published.signer,
+        &reader,
+        ThisDevice {
+            key_id: own,
+            entry: None,
+            installed,
+        },
+        &recovery_key_of(&seed),
+        exclude,
+        clock,
+        random,
+    )
+    .await;
     Ok(Rotated {
         head: published.head,
         index,

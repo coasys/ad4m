@@ -103,7 +103,10 @@ request box), is informative.
   `coasys:holder-fact` over `{scid, keyId, holdsMaster, masterIndex, n}`). Any writer can rewrite
   every entry, so `holdsMaster` alone proves nothing: `own_fact` answers only a fact the entry's
   own device key signed, naming this identity and key id, that key valid at the head and without
-  the bot mark, and `held_master` the index such a fact says the device keeps. `n` orders one
+  the bot mark, and `held_master` the index such a fact says the device keeps, only when the
+  fact also carries that master's signature over the same bytes (`masterSig`, added by
+  `HolderFact::prove`): a device that gave the key up still signs facts, so keeping a master
+  is proven by the master, while keeping none needs the device alone. `n` orders one
   device's facts: the signer takes it above the entry's fact and the writer's mark, and a reader
   that saw it refuses a lower one (`Seen`, above). `next_fact_n` is the one rule for the next
   `n`: past `MAX_SAFE_INTEGER` it is `HolderFactExhausted`, and a fact with such an `n` has no
