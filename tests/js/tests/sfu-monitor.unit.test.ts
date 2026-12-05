@@ -409,7 +409,7 @@ describe("SFU probe telemetry", () => {
       const telemetry = createTelemetry({});
       const session = { participants: [] as any[], on() {} };
       telemetry.beginJoin("a-1", true, true); telemetry.attach(session);
-      const connect = (peer: string) => {
+      const connect = (peer: string, observer = telemetry) => {
         const track = { id: `${peer}-${Date.now()}` };
         const pc = { iceConnectionState: "connected", connectionState: "connected",
           getReceivers: () => [{ track }], addEventListener() {}, close() {},
@@ -417,9 +417,9 @@ describe("SFU probe telemetry", () => {
         } as unknown as RTCPeerConnection;
         session.participants = session.participants.filter((p) => p.participantId !== peer);
         session.participants.push({ participantId: peer, stream: { getTracks: () => [track] } });
-        telemetry.connection(pc); return pc;
+        observer.connection(pc); return pc;
       };
-      const sample = () => feed(Date.now(), (t) => Object.assign(t[0], telemetry.read()));
+      const sample = (observer = telemetry) => feed(Date.now(), (t) => Object.assign(t[0], observer.read()));
       const first = connect("b-1"); sample();
       clock.tick(10); connect("c-1"); sample();
       expect(violations("rebuild")).to.deep.equal([]);
@@ -437,6 +437,13 @@ describe("SFU probe telemetry", () => {
       clock.tick(1); truth.add("a"); monitor.truthChanged();
       telemetry.beginJoin("a-2", true, true); connect("b-1"); sample();
       expect(violations("rebuild")).to.have.length(1);
+      clock.tick(1); truth.delete("a"); monitor.truthChanged();
+      clock.tick(1); truth.add("a"); monitor.truthChanged();
+      const restarted = createTelemetry({}); restarted.beginJoin("a-2", true, true); restarted.attach(session);
+      const afterRestart = connect("b-1", restarted); sample(restarted);
+      expect(violations("rebuild")).to.have.length(1);
+      clock.tick(1); afterRestart.close(); connect("b-1", restarted); sample(restarted);
+      expect(violations("rebuild")).to.have.length(2);
     } finally { clock.restore(); }
   });
   it("keeps pending RPCs visible and records their eventual duration without changing results", async () => {

@@ -48,7 +48,7 @@ export function createTelemetry(api: any) {
   };
   const rebuild = (reason: string) => {
     incarnation++;
-    rebuildEvents.push({ at: Date.now(), incarnation: String(incarnation), reason, connection: String(connectionId) });
+    rebuildEvents.push({ at: Date.now(), incarnation: String(incarnation), reason, connection: `${rpcEpoch}:${connectionId}` });
   };
   for (const [name, method] of Object.entries(methods)) {
     if (typeof api[name] !== "function") continue;
@@ -89,7 +89,7 @@ export function createTelemetry(api: any) {
       });
     },
     connection(pc: RTCPeerConnection) {
-      const record: Connection = { incarnation: String(++connectionId), at: Date.now(), session: sessionId, peers: [], ice: pc.iceConnectionState };
+      const record: Connection = { incarnation: `${rpcEpoch}:${++connectionId}`, at: Date.now(), session: sessionId, peers: [], ice: pc.iceConnectionState };
       connections.set(pc, record); connectionHistory.push(record);
       const close = pc.close.bind(pc);
       pc.close = () => { bindConnections(); record.ice = "closed"; connections.delete(pc); ice.delete(pc); close(); };
