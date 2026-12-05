@@ -8,10 +8,16 @@
 // import.meta.url)` is the pattern Vite, webpack and esbuild follow).
 
 import { WorkerHost } from './WorkerSocket.ts'
+import { requestPersistentStorage } from './file-store.ts'
 
 export interface WebExecutorOptions {
   config?: object
   logLevel?: string
+  /**
+   * The IndexedDB database the core's files (agent file, profiles) persist in (default
+   * `ad4m-web`); `null` keeps them in memory, so a reload starts with no agent.
+   */
+  files?: string | null
   /** Where the Worker script is, if not next to this file. */
   workerUrl?: string | URL
 }
@@ -19,13 +25,22 @@ export interface WebExecutorOptions {
 export interface WebExecutor {
   WorkerSocket: WorkerHost['WorkerSocket']
   dead: Promise<string>
+  /**
+   * Whether the browser keeps this origin's storage under pressure (`navigator.storage.persist`).
+   * `false`: incognito, a refusal, or `files: null`; the agent may not survive.
+   */
+  persistent: boolean
+  /** Waits for the core's file writes to reach IndexedDB. */
+  flush(): Promise<void>
   terminate(): void
   worker: Worker
 }
 
 export async function startWebExecutor(options: WebExecutorOptions = {}): Promise<WebExecutor> {
   const url = options.workerUrl ?? new URL('./browser-worker.ts', import.meta.url)
-  const worker = new Worker(url, { type: 'module' })
+  const files = options.files === undefined ? 'ad4m-web' : options.files
+  const worker = new Worker(url, { type: 'module', name: JSON.stringify({ files }) })
+  const persistent = files === null ? Promise.resolve(false) : requestPersistentStorage()
   const host = new WorkerHost((message) => worker.postMessage(message))
   worker.addEventListener('message', (event) => host.receive(event.data))
   worker.addEventListener('error', (event) => host.died(`web executor Worker failed: ${event.message}`))
@@ -40,6 +55,8 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
   return {
     WorkerSocket: host.WorkerSocket,
     dead: host.dead,
+    persistent: await persistent,
+    flush: async () => { await host.call('files.flush') },
     terminate: () => {
       host.shutDown()
       worker.terminate()

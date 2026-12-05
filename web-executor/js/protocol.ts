@@ -10,7 +10,8 @@
 //   {op: 'close', cid}               the socket closed: end the connection
 //   {op: 'panic-for-test', message}  only for tests/web-executor/worker-death.test.mjs
 //   {op: 'call', id, call, args}     a worker op the Worker's local-language surface answers
-//                                    (`localLanguage.load`, `linkLanguage.attach`, ...);
+//                                    (`localLanguage.load`, `linkLanguage.attach`,
+//                                    `files.flush`, `files.status`, ...);
 //                                    `id` matches its `reply`
 // Worker -> host:
 //   {op: 'ready'}                    the core booted
