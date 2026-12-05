@@ -8,11 +8,11 @@
  */
 
 import { injectFault } from "../../faults/inject.js";
-import { e2eScenario } from "../scenario.js";
+import { e2eScenario, type E2eDefinition } from "../scenario.js";
 
 const EVERYONE = ["u1", "u2", "u3", "u4"];
 
-export const e7ExecutorRestart = e2eScenario({
+export const e7Definition: E2eDefinition = {
   id: "e7",
   name: "Executor restart during an SFU call",
   description: "The executor restarts mid-call; every session rejoins by itself and everyone hears everyone",
@@ -29,7 +29,11 @@ export const e7ExecutorRestart = e2eScenario({
       await call.eventually(call.hearsEveryone(), 60_000, "audio");
     });
 
-    const fault = injectFault(call.monitor, { kind: "executor-restart", apply: () => world.restartExecutor(), clear: async () => {} }, EVERYONE, { recoverMs: 90_000 });
+    const fault = injectFault(call.monitor, { kind: "executor-restart", apply: () => world.restartExecutor(), clear: async () => {} }, EVERYONE, {
+      recoverMs: 90_000,
+      // The host loses every session; only their pre-restart IDs may depart.
+      expectedDepartures: EVERYONE.map((user) => ({ user, afterMs: 0, untilMs: 90_000 })),
+    });
     await step("the executor restarts", async () => { await fault.apply(); await fault.clear(); });
     metric("recovered_ms", await step("every session brings the call back by itself", async () => {
       const started = Date.now();
@@ -38,4 +42,5 @@ export const e7ExecutorRestart = e2eScenario({
       return Date.now() - started;
     }));
   },
-});
+};
+export const e7ExecutorRestart = e2eScenario(e7Definition);

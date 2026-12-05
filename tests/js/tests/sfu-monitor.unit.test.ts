@@ -11,15 +11,16 @@ import { toneFor } from "../helpers/sfu/e2e/media.js";
 import type { Snapshot } from "../helpers/sfu/e2e/protocol.js";
 import type { World } from "../helpers/sfu/e2e/world.js";
 import { e16Row } from "../helpers/sfu/e2e/scenarios/e16-switch-topology.js";
+import { e7Definition } from "../helpers/sfu/e2e/scenarios/e7-executor-restart.js";
 import { faultSteps, type E2eContext } from "../helpers/sfu/e2e/scenario.js";
 
 const rules: Rules = { recoverMs: 200, deadPairMs: 100, rosterConvergeMs: 100, rpcP95Ms: 50, rpcMaxMs: 100 };
 const names = ["a", "b", "c"];
-function ticks(at: number, count = at + 1): Tick[] {
-  return names.map((user) => ({
+function ticks(at: number, count = at + 1, users = names): Tick[] {
+  return users.map((user) => ({
     at, user, joined: true, participantId: `${user}-1`, incarnation: "1", rebuilds: 0,
-    roster: names.filter((n) => n !== user).map((n) => `${n}-1`),
-    pairs: names.filter((n) => n !== user).map((sender) => ({ receiver: user, sender: `${sender}-1`, audioPkts: count, videoPkts: count, videoFrames: count })),
+    roster: users.filter((n) => n !== user).map((n) => `${n}-1`),
+    pairs: users.filter((n) => n !== user).map((sender) => ({ receiver: user, sender: `${sender}-1`, audioPkts: count, videoPkts: count, videoFrames: count })),
     intent: { audio: "send", video: "send" }, ice: [], rpcLatencyMs: [], rpcInFlight: [], errors: [], left: [], rebuildEvents: [], failures: [],
   }));
 }
@@ -238,6 +239,56 @@ describe("SFU Monitor", () => {
     expect(String(error)).to.contain("b");
     expect(applied).to.equal(false);
     expect(monitor.faults).to.deep.equal([]);
+  });
+  it("e7 binds every user's expected departure to its pre-restart ID and finite bound", async () => {
+    for (const [offset, replacement, expected] of [
+      [1_000, false, 0], [90_000, false, 0], [90_001, false, 12], [1_000, true, 12],
+    ] as const) {
+      const clock = sinon.useFakeTimers();
+      try {
+        const users = e7Definition.world.users.map((u) => u.name);
+        const monitor = new Monitor([], rules, () => new Set(users), { evidence: false });
+        const call = {
+          monitor,
+          async join(joined: string[]) {
+            expect(joined).to.deep.equal(users);
+            monitor.observe(ticks(Date.now(), undefined, users));
+            clock.tick(1);
+          },
+          rosterIsEveryone: () => () => [], hearsEveryone: () => () => [], async eventually() {},
+        } as unknown as Call;
+        let restarted = false;
+        await e7Definition.run({
+          call: () => call, step: async (_name, fn) => fn(), metric() {},
+          world: { async restartExecutor() {
+            const window = monitor.faults.find((w) => w.kind === "executor-restart")!;
+            // Registration binds all IDs before the executor is stopped.
+            expect(window.expectedDepartures).to.deep.equal(users.map((user) => ({
+              user, participantId: `${user}-1`, afterMs: 0, untilMs: 90_000,
+            })));
+            restarted = true;
+            clock.tick(10);
+          } } as unknown as World,
+        });
+        expect(restarted).to.equal(true);
+        const window = monitor.faults.find((w) => w.kind === "executor-restart")!;
+        expect(window.recoverMs).to.equal(90_000);
+        expect(window.end).to.equal(11);
+        clock.tick(window.start + offset - Date.now());
+        const batch = ticks(Date.now(), undefined, users);
+        if (replacement) for (const tick of batch) {
+          tick.participantId = `${tick.user}-2`;
+          tick.identities = [{ at: 0, participantId: `${tick.user}-1` }, { at: 100, participantId: tick.participantId }];
+          tick.roster = tick.roster.map((id) => id.replace(/-1$/, "-2"));
+          for (const pair of tick.pairs) pair.sender = pair.sender.replace(/-1$/, "-2");
+        }
+        for (const tick of batch) tick.left = batch.filter((peer) => peer.user !== tick.user)
+          .map((peer) => ({ at: Date.now(), participantId: peer.participantId! }));
+        monitor.observe(batch);
+        expect(monitor.result().violations.filter((v) => v.rule === "departure")).to.have.length(expected);
+        expect(window.expectedDepartures!.map((p) => p.participantId)).to.deep.equal(users.map((user) => `${user}-1`));
+      } finally { clock.restore(); }
+    }
   });
   it("keeps short media dropouts strict without an explicit departure policy", () => {
     const { monitor, feed, violations } = setup(); feed(0);

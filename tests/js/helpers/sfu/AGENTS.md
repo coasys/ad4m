@@ -132,6 +132,8 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   allows expiration only of u2's participant ID observed when the fault is registered,
   from 10 s after apply until the recovery deadline, capped at 90 s after apply.
   A replacement ID, its short outage and all socket-only faults stay strict.
+  E7's host restart allows every user's pre-fault ID to depart from apply
+  through 90 s after apply, within the fault's recovery window.
   Registering a departure allowance without a sampled ID fails before fault apply.
   Muted, removed and receive-only tracks owe no media. Audio and video keep
   independent readiness and stall clocks. Missing observations retain their
