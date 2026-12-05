@@ -1129,8 +1129,8 @@ current master key:
   when another flow of the app already kept or marked another event at that seq or past it (the
   kept event chosen for replacement excepted), the keep is refused and nothing is published.
   Raising the mark is a compare-and-set too: when the mark already holds another hash at that
-  seq, it does not change, and the app does not use the key (this stops a `revoke` or `unlink`
-  as well).
+  seq, or when a higher head's log does not hold the mark, it does not change, and the app
+  does not use the key (this stops a `revoke` or `unlink` as well).
   Apps or devices with separate stores are not covered: there the store takes one event per
   seq. A served log that ends under the
   kept event's seq gets it published again first, unless a publish of it was answered with a
@@ -1138,6 +1138,8 @@ current master key:
   it again: the store takes later some of what it refused once (a `since` ahead of its clock),
   and the refused event would then take the seq of the one the person signs instead. It stays
   kept, since the refusal comes from the executor and does not prove the event never landed.
+  When the app cannot read that record, it does not send the kept event either; the event
+  stays kept.
   The kept event cannot land when it was refused so, when the executor refuses that publish for
   good, or when the served log holds another event at its seq (a
   device's `unlink` of itself, or another holder of the master key, was first; the event hash
