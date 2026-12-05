@@ -44,7 +44,7 @@ describe("SFU Monitor", () => {
   it("accepts media recovered from a baseline wholly after clear", () => {
     const { feed, monitor } = setup(); feed(0);
     monitor.addFault({ id: "f", kind: "loss", users: ["a"], start: 10, end: 100 });
-    feed(101); feed(150); feed(301);
+    feed(101); feed(250); feed(301);
     expect(monitor.result().violations).to.deep.equal([]);
   });
   it("does not use a collection that straddled clear as recovery evidence", () => {
@@ -226,5 +226,74 @@ describe("SFU Monitor sampling and fault continuity", () => {
       const missing = monitor.untilJudged(unobserved, 100).then(() => "passed", (e: Error) => e.message);
       await clock.tickAsync(100); expect(await missing).to.contain("no sample inside cut");
     } finally { clock.restore(); }
+  });
+});
+
+describe("SFU Monitor decoded-frame adapter", () => {
+  it("uses wrtc sink frames without pretending that they are packet counts", () => {
+    const { feed, monitor } = setup();
+    const decoded = (t: Tick[]) => { for (const tick of t) for (const p of tick.pairs) { p.audioFrames = p.audioPkts; p.audioPkts = p.videoPkts = 0; } };
+    feed(0, decoded); feed(50, decoded); feed(250, decoded);
+    expect(monitor.result().violations).to.deep.equal([]);
+    feed(500, (t) => { decoded(t); t[0].pairs[0].audioFrames = 251; });
+    expect(monitor.result().violations.some((v) => v.rule === "media")).to.equal(true);
+  });
+});
+
+describe("SFU Monitor replacement and recovery boundaries", () => {
+  it("a newly joined peer owes each pair only once it flows during an uninterrupted fault", () => {
+    const { feed, monitor, truth, violations } = setup(); truth.delete("c"); feed(0); feed(50);
+    monitor.addFault({ id: "f", kind: "lost-answer", users: names, start: 60, end: null, uninterrupted: true });
+    truth.add("c");
+    feed(75, (t) => { t[2].pairs = []; });
+    feed(100, (t) => { t[2].pairs = t[2].pairs.filter((p) => p.sender === "a-1"); });
+    feed(125, (t) => { t[2].pairs = t[2].pairs.filter((p) => p.sender === "a-1"); });
+    expect(violations("media")).to.deep.equal([]);
+    feed(250, (t) => { t[2].pairs = t[2].pairs.filter((p) => p.sender === "a-1"); t[2].pairs[0].videoFrames = 126; });
+    expect(violations("media").some((v) => v.user === "c" && v.detail.includes("from a"))).to.equal(true);
+  });
+  it("recovery growth spans whole collections, not overlapping snapshots", () => {
+    const { monitor, feed, violations } = setup(); feed(0);
+    monitor.addFault({ id: "f", kind: "loss", users: ["a"], start: 1, end: 100 });
+    monitor.observe(ticks(210), 110);
+    monitor.observe(ticks(300), 250); // Only 40 ms separates the collections; growth span is 100 ms.
+    expect(violations("recovery")).to.have.length(1);
+  });
+  it("a later recovery cannot erase an earlier missed deadline", () => {
+    const { monitor, feed, violations } = setup(); feed(0);
+    monitor.addFault({ id: "f", kind: "loss", users: ["a"], start: 1, end: 100 });
+    feed(101); feed(301); feed(450);
+    expect(violations("recovery")).to.have.length(1);
+  });
+});
+
+// The same factory is serialized into browser pages and used in each wrtc process.
+import { createTelemetry } from "../helpers/sfu/telemetry.js";
+describe("SFU probe telemetry", () => {
+  it("keeps pending RPCs visible and records their eventual duration without changing results", async () => {
+    const clock = sinon.useFakeTimers();
+    try {
+      let answer!: (value: string) => void;
+      const api = { sfuCallResume: () => new Promise<string>((resolve) => { answer = resolve; }) };
+      const telemetry = createTelemetry(api);
+      const result = api.sfuCallResume();
+      await clock.tickAsync(150);
+      expect(telemetry.read().rpcInFlight).to.deep.equal([{ id: "1", method: "sfu.callResume", start: 0 }]);
+      answer("resumed"); expect(await result).to.equal("resumed");
+      expect(telemetry.read().rpcInFlight).to.deep.equal([]);
+      expect(telemetry.read().rpcLatencyMs[0].ms).to.equal(150);
+    } finally { clock.restore(); }
+  });
+  it("records autonomous join incarnations, but not explicit user rejoins", async () => {
+    let id = 0;
+    const api = { sfuCallJoin: async () => ({ participantId: `p${++id}` }) };
+    const telemetry = createTelemetry(api);
+    telemetry.beginJoin("mesh-device", true, false);
+    await api.sfuCallJoin(); await api.sfuCallJoin();
+    expect(telemetry.read().rebuildEvents).to.have.length(1);
+    expect(telemetry.read().rebuildEvents[0].reason).to.contain("another join");
+    expect(telemetry.read().participantId).to.equal("p2");
+    telemetry.beginJoin("mesh-device", true, false); await api.sfuCallJoin();
+    expect(telemetry.read().rebuilds).to.equal(1);
   });
 });

@@ -9,7 +9,7 @@ export function injectFault(monitor: Monitor, fault: Fault, users: string[], opt
     get window() { return window; },
     async apply() {
       if (window) throw new Error(`${fault.kind} already applied`);
-      window = { id: `${fault.kind}-${monitor.faults.length + 1}`, kind: fault.kind, users: [...users], start: Date.now(), end: null, ...options };
+      window = { id: `${fault.kind}-${monitor.faults.length + 1}`, kind: fault.kind, users: [...users], start: Date.now(), end: null, recoverMs: options.recoverMs, uninterrupted: options.uninterrupted };
       monitor.addFault(window);
       await fault.apply();
     },

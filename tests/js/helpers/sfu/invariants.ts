@@ -1,7 +1,7 @@
 /** Shared, observer-independent call invariants. Truth and faults belong to the scenario. */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { RUN_RECOVER_MS, GROWTH_MS, SAMPLE_MS, PROBE_MS } from "./faults/timing.js";
+import { RUN_RECOVER_MS, GROWTH_MS, SAMPLE_MS, PROBE_MS, JUDGED_SAMPLE_MS } from "./faults/timing.js";
 
 export type TrackIntent = "send" | "muted" | "removed" | "receive-only";
 export interface PairView {
@@ -9,10 +9,12 @@ export interface PairView {
   /** Remote participant id, not an agent DID (two devices are two senders). */
   sender: string;
   audioPkts: number;
+  /** wrtc uses decoded sink counters; when present, packet counters are unavailable. */
+  audioFrames?: number;
   videoPkts: number;
   videoFrames: number;
 }
-export interface Rebuild { at: number; incarnation: string; reason: string }
+export interface Rebuild { at: number; incarnation: string; reason: string; connection?: string }
 export interface Failure { at: number; kind: "ice" | "sdp"; reason: string }
 export interface RpcPending { id: string; method: string; start: number }
 export interface RpcLatency extends RpcPending { at: number; ms: number }
@@ -22,6 +24,7 @@ export interface Tick {
   joined: boolean;
   participantId: string | null;
   incarnation: string;
+  connections?: { incarnation: string; at: number; ice: string }[];
   roster: string[];
   pairs: PairView[];
   intent: { audio: TrackIntent; video: TrackIntent };
@@ -72,6 +75,7 @@ export interface MonitorOptions {
 }
 interface PairState {
   previous?: PairView;
+  history: { pair: PairView; from: number; at: number }[];
   from: number;
   at: number;
   audioAt: number;
@@ -87,9 +91,13 @@ const same = (a: string[], b: string[]) => [...a].sort().join("\0") === [...b].s
 /** The counter comparison shared by adapters' readiness assertions and the Monitor. */
 export function mediaGrowth(before: PairView | undefined, now: PairView | undefined, intent = { audio: "send" as TrackIntent, video: "send" as TrackIntent }): string[] {
   const problems: string[] = [];
-  if (intent.audio === "send" && (!now || now.audioPkts <= (before?.audioPkts ?? 0))) problems.push("audio packets did not grow");
+  if (intent.audio === "send") {
+    const audio = now?.audioFrames ?? now?.audioPkts;
+    const was = before?.audioFrames ?? before?.audioPkts ?? 0;
+    if (audio === undefined || audio <= was) problems.push("audio counter did not grow");
+  }
   if (intent.video === "send") {
-    if (!now || now.videoPkts <= (before?.videoPkts ?? 0)) problems.push("video packets did not grow");
+    if (!now || now.audioFrames === undefined && now.videoPkts <= (before?.videoPkts ?? 0)) problems.push("video packets did not grow");
     if (!now || now.videoFrames <= (before?.videoFrames ?? 0)) problems.push("video frames did not grow");
   }
   return problems;
@@ -125,6 +133,7 @@ export class Monitor {
   /** Record scenario membership immediately, before an asynchronous join/leave can emit events. */
   truthChanged(at = Date.now()): void {
     const users = new Set(this.truth());
+    for (const name of this.latest.keys()) if (!users.has(name)) this.latest.delete(name);
     const ids = new Map([...this.latest].flatMap(([name, tick]) => tick.participantId ? [[name, tick.participantId] as const] : []));
     const last = this.membership[this.membership.length - 1];
     if (!last || !same([...last.users], [...users]) || [...ids].some(([n, id]) => last.ids.get(n) !== id)) this.membership.push({ at, users, ids });
@@ -176,24 +185,26 @@ export class Monitor {
       for (const sender of others) {
         const source = this.latest.get(sender);
         const id = source?.participantId;
-        const intent = source?.intent ?? { audio: "send", video: "send" };
+        const intent: Tick["intent"] = source?.intent ?? { audio: "send", video: "send" };
         const intentKey = `${intent.audio}/${intent.video}`;
         const key = `${tick.user}/${sender}/${id ?? "pending"}`;
         livePairs.add(key);
         const current = tick.pairs.find((p) => p.sender === id);
         let state = this.pairs.get(key);
         if (!state || state.intent !== intentKey) {
-          state = { from, at: tick.at, audioAt: tick.at, videoAt: tick.at, ready: false, intent: intentKey, since: tick.at, grewAt: -Infinity, growthFrom: -Infinity };
+          state = { history: [], from, at: tick.at, audioAt: tick.at, videoAt: tick.at, ready: false, intent: intentKey, since: tick.at, grewAt: -Infinity, growthFrom: -Infinity };
           this.pairs.set(key, state);
         }
         const needed = intent.audio === "send" || intent.video === "send";
         const growth = mediaGrowth(state.previous, current, intent);
         const growing = needed && growth.length === 0 && state.previous !== undefined;
-        if (intent.audio !== "send" || (current && current.audioPkts > (state.previous?.audioPkts ?? 0))) state.audioAt = tick.at;
-        if (intent.video !== "send" || (current && current.videoPkts > (state.previous?.videoPkts ?? 0) && current.videoFrames > (state.previous?.videoFrames ?? 0))) state.videoAt = tick.at;
-        if (growing) {
-          state.ready = true; state.grewAt = tick.at; state.growthFrom = state.from;
-        }
+        if (intent.audio !== "send" || !growth.some((p) => p.startsWith("audio"))) state.audioAt = tick.at;
+        if (intent.video !== "send" || !growth.some((p) => p.startsWith("video"))) state.videoAt = tick.at;
+        if (growing || needed && current && mediaGrowth(undefined, current, intent).length === 0) state.ready = true;
+        // A whole baseline collection must predate this collection by a growth span.
+        const baseline = [...state.history].reverse().find((b) => b.at <= from - Math.min(GROWTH_MS, this.rules.deadPairMs));
+        const judgedGrowth = needed && !!baseline && mediaGrowth(baseline.pair, current, intent).length === 0;
+        if (judgedGrowth) { state.grewAt = tick.at; state.growthFrom = baseline!.from; }
         const windows = this.covered([tick.user, sender], tick.at);
         const exempt = windows.some((w) => !w.uninterrupted || !state!.ready);
         const staleFor = Math.max(intent.audio === "send" ? tick.at - state.audioAt : 0, intent.video === "send" ? tick.at - state.videoAt : 0);
@@ -204,9 +215,11 @@ export class Monitor {
         const rows = dead.get(tick.user) ?? []; rows.push({ sender, stalled: completelyDead && stalled && !exempt, flowing: growing }); dead.set(tick.user, rows);
         for (const w of this.faults) {
           if (!w.users.includes(tick.user) && !w.users.includes(sender)) continue;
-          if (state.previous && growing && from >= w.start && tick.at <= (w.end === null ? Infinity : w.end + (w.recoverMs ?? this.rules.recoverMs))) this.judged.add(w.id);
+          if (judgedGrowth && from >= w.start && tick.at <= (w.end === null ? Infinity : w.end + (w.recoverMs ?? this.rules.recoverMs))) this.judged.add(w.id);
         }
         state.previous = current; state.from = from; state.at = tick.at;
+        state.history = state.history.filter((b) => b.at >= tick.at - 20_000);
+        if (current) state.history.push({ pair: current, from, at: tick.at });
       }
     }
     for (const key of this.pairs.keys()) if (!livePairs.has(key) && batch.some((t) => key.startsWith(`${t.user}/`))) this.pairs.delete(key);
@@ -296,7 +309,7 @@ export class Monitor {
       await new Promise((r) => setTimeout(r, Math.min(100, deadline - Date.now())));
     }
   }
-  async untilJudged(window: FaultWindow, timeoutMs = 6_000): Promise<void> {
+  async untilJudged(window: FaultWindow, timeoutMs = JUDGED_SAMPLE_MS): Promise<void> {
     const end = Date.now() + timeoutMs;
     while (!this.hasJudged(window)) {
       if (Date.now() >= end) throw new Error(`no sample inside ${window.kind} could judge media within ${timeoutMs}ms`);
@@ -320,7 +333,7 @@ export class Monitor {
       try {
         return await Promise.race([probe.tick(), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("probe timed out")), this.rules.rpcMaxMs); })]);
       } catch (error) {
-        this.fail("probe", Date.now(), `${probe.name}:${this.sequence++}`, `${probe.name}: ${String(error)}`, probe.name);
+        if (this.truth().has(probe.name)) this.fail("probe", Date.now(), `${probe.name}:${this.sequence++}`, `${probe.name}: ${String(error)}`, probe.name);
         return null;
       } finally { clearTimeout(timer); }
     }));
