@@ -30,7 +30,10 @@ fn the_handler_map_serves_the_ring_2_namespaces_only() {
                 && !m.starts_with("neighbourhood.")
         })
         .collect();
-    assert!(outside.is_empty(), "methods outside the web set: {outside:?}");
+    assert!(
+        outside.is_empty(),
+        "methods outside the web set: {outside:?}"
+    );
     // Only `language.get` registered of `language.*`: publish, templates,
     // settings writes and removal have no web path this slice.
     let languages: Vec<&&str> = methods

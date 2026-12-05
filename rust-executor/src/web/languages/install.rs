@@ -192,12 +192,7 @@ fn install_record(address: &str) -> Option<Arc<InstallRecord>> {
 /// enters the controller's map once init has completed.
 pub fn install_running(address: &str) -> bool {
     install_record(address)
-        .map(|record| {
-            matches!(
-                &*record.state.lock().unwrap(),
-                InstallState::Running { .. }
-            )
-        })
+        .map(|record| matches!(&*record.state.lock().unwrap(), InstallState::Running { .. }))
         .unwrap_or(false)
 }
 
