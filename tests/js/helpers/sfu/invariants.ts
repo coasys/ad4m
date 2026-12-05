@@ -166,7 +166,8 @@ export class Monitor {
     this.violations.push(violation);
     if (this.options.evidence !== false) {
       const safe = (s: string) => s.replace(/[^\w.-]/g, "_").slice(0, 120);
-      const dir = join(this.options.directory ?? "evidence", safe(this.options.run ?? "sfu-monitor"), violation.id);
+      const directory = this.options.directory ?? (process.env.TEST_ARTIFACTS ? join(process.env.TEST_ARTIFACTS, "sfu-evidence") : "evidence");
+      const dir = join(directory, safe(this.options.run ?? "sfu-monitor"), violation.id);
       mkdirSync(dir, { recursive: true });
       writeFileSync(join(dir, "evidence.json"), JSON.stringify({
         violation, seed: this.options.seed ?? null, schedule: this.options.schedule ?? null,

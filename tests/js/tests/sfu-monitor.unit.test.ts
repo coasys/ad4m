@@ -358,6 +358,31 @@ describe("SFU Monitor", () => {
       expect(evidence.ticks.every((t: Tick) => t.at >= 10_000)).to.equal(true);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
+  for (const destination of ["ci", "explicit", "local"] as const) it(`writes evidence to the ${destination} directory`, () => {
+    const dir = mkdtempSync(join(tmpdir(), "sfu-monitor-path-"));
+    const cwd = process.cwd(), artifacts = process.env.TEST_ARTIFACTS;
+    try {
+      process.chdir(dir);
+      if (destination === "local") delete process.env.TEST_ARTIFACTS;
+      else process.env.TEST_ARTIFACTS = join(dir, "artifacts");
+      const directory = destination === "explicit" ? join(dir, "custom") : undefined;
+      const monitor = new Monitor([], rules, () => new Set(names), { directory, run: "unit" });
+      monitor.observe(ticks(0));
+      const bad = ticks(50);
+      bad[0].left = [{ at: 25, participantId: "b-1" }];
+      monitor.observe(bad);
+      const root = destination === "ci" ? "artifacts" : destination === "explicit" ? "custom" : "evidence";
+      expect(readdirSync(dir)).to.deep.equal([root]);
+      const evidenceDir = destination === "ci" ? join(dir, root, "sfu-evidence") : join(dir, root);
+      const evidence = JSON.parse(readFileSync(join(evidenceDir, "unit", "001-departure", "evidence.json"), "utf8"));
+      expect(evidence.violation).to.include({ rule: "departure", user: "a", at: 25 });
+    } finally {
+      process.chdir(cwd);
+      if (artifacts === undefined) delete process.env.TEST_ARTIFACTS;
+      else process.env.TEST_ARTIFACTS = artifacts;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("SFU Monitor sampling and fault continuity", () => {

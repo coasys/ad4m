@@ -160,7 +160,9 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   sample period is 500 ms, growth span 1 s, dead-pair bound 3 s, recovery 20 s,
   roster convergence 100 s (includes mesh stale-device expiry), RPC p95 5 s
   and max 30 s; rows can tighten/extend the bounds with `rules` or `recoverMs`.
-- Violations write `evidence/<run>/<violation>/evidence.json`: the optional
+- Violations default to `$TEST_ARTIFACTS/sfu-evidence/<run>/<violation>/evidence.json`
+  when `TEST_ARTIFACTS` is set, otherwise `evidence/<run>/<violation>/evidence.json`;
+  an explicit Monitor `directory` overrides both. Evidence contains the optional
   seed/schedule, injector windows, scenario truth, the previous 20 s of ticks,
   a replay command, and browser console errors when available. Probes that
   fail or time out are missing evidence and fail the run. `stop()` also rejects
