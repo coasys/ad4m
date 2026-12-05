@@ -1316,9 +1316,14 @@ impl PerspectiveInstance {
         // One immediate check after an install that worked, rather than a wait.
         let mut just_installed = false;
         // Whether this perspective was just published here, so the attach
-        // owes the room the creator's links. Read before anything can
-        // overwrite `NeighbourhoodCreationInitiated` (a failed install below,
-        // or the language's own state emit) and kept across the retries.
+        // owes the room the creator's links. This records what this loop
+        // iteration observes: a Synced callback from the language can arrive
+        // before the first read and overwrite the state, so the flag is not
+        // a guaranteed pre-empt. The flag is memory-only and is lost if the
+        // executor restarts between publish and attach. A failed install
+        // below, or the language's own early `Synced` emit, overwrites
+        // `NeighbourhoodCreationInitiated`; the flag accumulates across
+        // retries so attach does not read the state directly.
         let mut owes_publish_push = false;
         while !self.is_teardown.load(Ordering::Acquire) {
             let Some(nh) = self.persisted.load().neighbourhood.clone() else {
@@ -7756,8 +7761,15 @@ mod tests {
         .expect("the first install did not fail");
 
         // The commit of the link, with no link language yet, queued it.
-        // Clear that, as S13 saw on the creator (queue empty, link unsent):
-        // only the publish push can send it now.
+        // Clear that, simulating S13's observation (queue empty, link
+        // unsent). In production the pending-diffs loop normally delivers
+        // the link before or alongside the publish push (a commit that
+        // finds no language queues the link immediately). Clearing it here
+        // skips the production publish-push path and isolates
+        // share_links_after_publish as the sole recovery, which shows it
+        // works alone. This also changes the #2090 diagnosis: in production
+        // the pending queue may already deliver the link;
+        // share_links_after_publish is belt-and-suspenders, not the sole fix.
         let db = crate::db_backend::db_backend();
         let (_, ids) = db.get_pending_diffs(&instance.uuid, None).unwrap();
         db.clear_pending_diffs(&instance.uuid, ids).unwrap();
