@@ -75,3 +75,4 @@ export { isEmbedded };
 // The stored "Run ADAM in this browser" choice: the app's read of the session without
 // scanning localStorage itself.
 export { hasStoredBrowserSession } from './browserExecutor';
+export type { GrantedCapability } from './utils';

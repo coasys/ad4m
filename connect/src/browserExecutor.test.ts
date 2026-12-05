@@ -349,6 +349,17 @@ describe('Run ADAM in this browser', () => {
     });
   });
 
+  it('exposes the operator grant: all capabilities, operator true, and no token', async () => {
+    // The Worker socket is the executor's operator connection, so the getters answer with the
+    // operator's grant and the app never reads a token.
+    agent.status.mockResolvedValue(status({ isInitialized: true, isUnlocked: true }));
+    const core = new Ad4mConnect(options());
+    await core.connectInBrowser();
+    expect(core.token).toBe('');
+    expect(core.operator).toBe(true);
+    expect(core.capabilities).toEqual([{ with: { domain: '*', pointers: ['*'] }, can: ['*'] }]);
+  });
+
   it('hasStoredBrowserSession reads the stored choice', async () => {
     expect(hasStoredBrowserSession()).toBe(false);
     agent.status.mockResolvedValue(status({ isInitialized: true, isUnlocked: true }));

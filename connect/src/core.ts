@@ -1,4 +1,4 @@
-import { isEmbedded, setLocal, getLocal, removeLocal, checkConnection, wsUrlToHttpBase, adoptStoredSession } from './utils';
+import { isEmbedded, setLocal, getLocal, removeLocal, checkConnection, wsUrlToHttpBase, adoptStoredSession, capabilitiesFromToken, holdsOperatorCredential, ALL_CAPABILITIES, type GrantedCapability } from './utils';
 import { PostMessageWebSocket } from './PostMessageWebSocket';
 import { makePostMessageFetch } from './PostMessageFetch';
 import { Ad4mClient, VerificationRequestResult } from "@coasys/ad4m";
@@ -110,6 +110,26 @@ export default class Ad4mConnect extends EventTarget {
   /** The user's stored choice: `browser` reconnects to the in-tab executor on load. */
   get mode(): 'browser' | 'node' {
     return readMode() === BROWSER_MODE ? 'browser' : 'node';
+  }
+
+  /**
+   * What the executor granted this session, for what to offer — the executor decides what is
+   * allowed on every call, from the same grant. The in-tab executor's Worker socket is the
+   * operator — it holds everything and no token says so — so `ALL_CAPABILITIES` answers there.
+   * For a node it is the grant inside the stored token, and `null` when that is not readable:
+   * unknown, to be read as "could be anything", never as "nothing".
+   */
+  get capabilities(): GrantedCapability[] | null {
+    return this.browserTab || this.mode === 'browser' ? ALL_CAPABILITIES : capabilitiesFromToken(this.token);
+  }
+
+  /**
+   * Whether this session is the executor's operator — it holds the calls a grant never gets
+   * (minting capability tokens, installing AI), whatever its capabilities say. Always true for
+   * the in-tab executor; for a node, when no grant JWT names the session.
+   */
+  get operator(): boolean {
+    return this.browserTab || this.mode === 'browser' ? true : holdsOperatorCredential(this.token);
   }
 
   private embeddedResolve?: (client: Ad4mClient) => void;
