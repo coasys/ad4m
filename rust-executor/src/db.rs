@@ -575,6 +575,14 @@ impl Ad4mDb {
         // The target as Oxigraph normalises it (`literal:` targets re-encoded): the row's key,
         // while `target` keeps the signed bytes. NULL on rows from before, which key on `target`.
         alter_add_column("ALTER TABLE link ADD COLUMN target_key TEXT")?;
+        // The rows' identity as the canonical lookups (`LINK_ROW_OWN_SQL`,
+        // `LINK_ROW_DELETE_SQL`) spell it, so a write finds its row by index instead of
+        // scanning its source/predicate group (`link_unique_idx` keys the raw target).
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS link_key_idx
+             ON link (perspective, source, predicate, author, timestamp, COALESCE(target_key, target))",
+            [],
+        )?;
 
         // Add hosting columns to users table
         alter_add_column("ALTER TABLE users ADD COLUMN remaining_credits REAL DEFAULT 0")?;
@@ -1851,8 +1859,7 @@ impl Ad4mDb {
         let key = row.key();
         let found: Option<bool> = tx
             .query_row(
-                "SELECT own FROM link WHERE perspective = ?1 AND source = ?2 AND predicate = ?3 AND author = ?4 AND timestamp = ?5
-                   AND COALESCE(target_key, target) = ?6 AND signature = ?7 AND key = ?8 AND own = 1 LIMIT 1",
+                LINK_ROW_OWN_SQL,
                 params![
                     perspective_uuid,
                     key.source,
@@ -1875,8 +1882,7 @@ impl Ad4mDb {
         key: &LinkRowKey,
     ) -> Ad4mDbResult<()> {
         tx.execute(
-            "DELETE FROM link WHERE perspective = ?1 AND source = ?2 AND predicate = ?3 AND author = ?4 AND timestamp = ?5
-               AND COALESCE(target_key, target) = ?6",
+            LINK_ROW_DELETE_SQL,
             params![
                 perspective_uuid,
                 key.source,
@@ -4694,8 +4700,45 @@ impl Ad4mDb {
     }
 }
 
+/// Whether a link's row is `own` with a given proof; keyed as `link_key_idx` indexes rows.
+const LINK_ROW_OWN_SQL: &str = "SELECT own FROM link WHERE perspective = ?1 AND source = ?2 AND predicate = ?3 AND author = ?4 AND timestamp = ?5
+   AND COALESCE(target_key, target) = ?6 AND signature = ?7 AND key = ?8 AND own = 1 LIMIT 1";
+/// Delete a link's row by its canonical identity; keyed as `link_key_idx` indexes rows.
+const LINK_ROW_DELETE_SQL: &str = "DELETE FROM link WHERE perspective = ?1 AND source = ?2 AND predicate = ?3 AND author = ?4 AND timestamp = ?5
+   AND COALESCE(target_key, target) = ?6";
+
 #[cfg(test)]
 mod tests {
+
+    /// Lal round 2 (#2092): the canonical row lookups use an index, not a scan of the
+    /// source/predicate group.
+    #[test]
+    fn link_row_lookups_use_the_canonical_key_index() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        for sql in [LINK_ROW_OWN_SQL, LINK_ROW_DELETE_SQL] {
+            let mut stmt = db
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let plan: Vec<String> = stmt
+                .query_map(
+                    rusqlite::params_from_iter(
+                        ["p", "s", "pr", "a", "t", "k", "sig", "key"]
+                            .iter()
+                            .take(stmt.parameter_count()),
+                    ),
+                    |r| r.get::<_, String>(3),
+                )
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            let plan = plan.join(" | ");
+            assert!(
+                plan.contains("USING INDEX link_key_idx") && plan.contains("<expr>=?"),
+                "{sql}: {plan}"
+            );
+        }
+    }
     use super::*;
     use crate::types::{Endpoint, EndpointKind, ExpressionProof, Link, LinkExpression, ModelType};
     use crate::types::{PerspectiveHandle, PerspectiveState};

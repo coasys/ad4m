@@ -17,8 +17,10 @@
 //!
 //! A row write that fails is returned to the caller and latched: the next
 //! [`crate::web::db::flush`] (the host's `files.flush`, which `terminate` runs) reports it,
-//! once. Until a restart the live store then holds a write its rows do not; after a restart
-//! the rows win.
+//! once. Before it returns, the perspective's live store is rebuilt from its committed rows
+//! ([`restore`]), so the failed write is undone in memory too and reads, Prolog, live queries
+//! and the neighbourhood (which the caller skips on the error) all agree with the rows. Only
+//! when that rebuild fails too does the live store keep the write until the next restart.
 //!
 //! On native builds the store is RocksDB on disk and is its own durable copy: [`mirror`] does
 //! nothing and [`restore`] is not called.
@@ -45,12 +47,21 @@ pub fn take_error() -> Option<String> {
 #[cfg(target_arch = "wasm32")]
 fn latched<T>(
     perspective_uuid: &str,
+    store: &SparqlStore,
     what: &str,
     result: Result<T, anyhow::Error>,
 ) -> Result<T, anyhow::Error> {
     result.map_err(|e| {
+        // The store already took the write; put it back to the committed rows so it serves
+        // what a restart would, and the caller's early return leaves nothing half-published.
+        let rolled_back = match restore(perspective_uuid, store) {
+            Ok(_) => "the live store was rolled back to the stored rows".to_string(),
+            Err(r) => format!(
+                "rolling the live store back to the stored rows also failed, so it holds the write until the next restart: {r}"
+            ),
+        };
         let text = format!(
-            "links of perspective {perspective_uuid} not written to SQLite ({what}); they are lost at the next restart: {e}"
+            "links of perspective {perspective_uuid} not written to SQLite ({what}); {rolled_back}: {e}"
         );
         log::error!("{text}");
         FIRST_ERROR.with(|first| {
@@ -88,8 +99,8 @@ fn key(link: &LinkExpression) -> crate::db::LinkRowKey {
 
 /// Write one store write to the perspective's rows, after `store` committed it: `removals`
 /// deleted, `additions` written as `store` now keeps them (replacing the row of the same
-/// link). `own`: as the store write took it. A failure is returned and latched for
-/// [`crate::web::db::flush`].
+/// link). `own`: as the store write took it. A failure rolls `store` back to the stored rows
+/// and is returned and latched for [`crate::web::db::flush`].
 pub fn mirror(
     perspective_uuid: &str,
     store: &SparqlStore,
@@ -112,7 +123,7 @@ pub fn mirror(
             crate::db_backend::db_backend().apply_link_rows(perspective_uuid, &keys, &rows)?;
             Ok(())
         })();
-        latched(perspective_uuid, &what, result)
+        latched(perspective_uuid, store, &what, result)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -123,7 +134,7 @@ pub fn mirror(
 
 /// Replace every row of the perspective with the links `store` holds (an import), in one
 /// transaction, keeping `own` where the stored row has it for the same proof. A failure
-/// leaves the rows as they were, and is returned and latched.
+/// leaves the rows as they were, rolls `store` back to them, and is returned and latched.
 pub fn resync(perspective_uuid: &str, store: &SparqlStore) -> Result<(), anyhow::Error> {
     #[cfg(target_arch = "wasm32")]
     {
@@ -136,7 +147,7 @@ pub fn resync(perspective_uuid: &str, store: &SparqlStore) -> Result<(), anyhow:
             crate::db_backend::db_backend().replace_link_rows(perspective_uuid, &rows)?;
             Ok(())
         })();
-        latched(perspective_uuid, "an import", result)
+        latched(perspective_uuid, store, "an import", result)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {

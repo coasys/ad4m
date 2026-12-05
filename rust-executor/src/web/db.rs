@@ -220,12 +220,13 @@ pub(crate) fn open_database() -> Result<(), String> {
 /// to do. Also fails, once, with a link row write that failed since the last flush.
 pub async fn flush() -> Result<(), String> {
     // A link row SQLite did not take (phase A3, `perspectives::link_rows`): latched there,
-    // reported here once, after the snapshot of what it did take.
-    let rows = crate::perspectives::link_rows::take_error();
+    // reported here once, after the snapshot of what it did take. Taken only after the
+    // snapshot: a failed snapshot returns its own error and leaves the row error latched for
+    // the next flush, so neither is lost.
     if backend() == Some(Backend::FileStore) {
         snapshot().await?;
     }
-    rows.map_or(Ok(()), Err)
+    crate::perspectives::link_rows::take_error().map_or(Ok(()), Err)
 }
 
 async fn install_opfs() -> Result<(), (String, bool)> {

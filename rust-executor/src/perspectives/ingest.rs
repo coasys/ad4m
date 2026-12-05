@@ -105,13 +105,14 @@ impl PerspectiveInstance {
             removals,
         };
         // The durable copy on wasm32 (no-op on native): what the store took, and the links
-        // a tombstone retracted that the store did remove. A peer's diff has no caller to
-        // fail: a row write that failed is latched for `web::db::flush` (and logged).
+        // a tombstone retracted that the store did remove. A row write that failed rolls the
+        // store back to its rows and is latched for `web::db::flush` (and logged); the diff
+        // is then not applied, so it is not published either (error below).
         let removed: Vec<LinkExpression> = retracted_removed
             .into_iter()
             .chain(applied.removals.iter().cloned())
             .collect();
-        let _ = super::link_rows::mirror(
+        let mirrored = super::link_rows::mirror(
             &self.persisted.load().uuid,
             &self.sparql_store,
             &removed,
@@ -132,6 +133,7 @@ impl PerspectiveInstance {
         ) {
             self.clear_shape_cache();
         }
+        mirrored?;
         Ok((applied, effects))
     }
 }
