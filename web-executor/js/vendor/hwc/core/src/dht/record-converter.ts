@@ -26,6 +26,7 @@ import {
   type RecordEntry,
 } from "@holochain/client";
 
+import { decode } from "@msgpack/msgpack";
 import { buildAgentValidationPkgAction, buildAppEntryType, buildCreateAction, buildCreateLinkAction, buildDeleteAction, buildDeleteLinkAction, buildDnaAction, buildInitZomesCompleteAction, buildUpdateAction } from "../types/holochain-serialization.ts";
 import type { EntryType } from "../types/holochain-serialization.ts";
 
@@ -59,8 +60,12 @@ function ensureAgentPubKey(raw: Uint8Array): AgentPubKey {
  * behavior; the storage layer would need a visibility field before this
  * could report `"Private"`.
  */
-function entryTypeFromStored(entryType: AppEntryType | null): EntryType {
+function entryTypeFromStored(
+  entryType: AppEntryType | 'CapClaim' | 'CapGrant' | null
+): EntryType {
   if (!entryType) return "AgentPubKey";
+  // Capability entries store the unit-variant marker directly.
+  if (entryType === "CapClaim" || entryType === "CapGrant") return entryType;
   return buildAppEntryType({
     entry_index: entryType.entry_index,
     zome_index: entryType.zome_id,
@@ -203,6 +208,16 @@ export function storedEntryToClientEntry(stored: StoredEntry): Entry {
   if (stored.entryType === "Agent") {
     // Agent entry
     return { entry_type: "Agent", entry: stored.entryContent } as Entry;
+  }
+
+  if (stored.entryType === "CapClaim" || stored.entryType === "CapGrant") {
+    // Capability entries store the msgpack-encoded struct; decode it back
+    // to the map so `Entry::CapGrant`/`Entry::CapClaim` re-serialize
+    // identically to what the guest sent.
+    return {
+      entry_type: stored.entryType,
+      entry: decode(stored.entryContent),
+    } as unknown as Entry;
   }
 
   // App entries

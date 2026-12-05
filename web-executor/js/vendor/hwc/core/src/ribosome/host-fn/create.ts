@@ -10,8 +10,10 @@ import { getStorageProvider } from "../../storage/storage-provider.ts";
 import type { CreateAction, StoredEntry, AppEntryType } from "../../storage/types.ts";
 import { validateWasmCreateInput } from "../wasm-io-types.ts";
 import type { WasmCreateInput } from "../wasm-io-types.ts";
-import { computeAppEntryHash, computeActionHashV2, serializeAction } from "../../hash/index.ts";
+import { encode } from "@msgpack/msgpack";
+import { computeAppEntryHash, computeEntryHash, computeActionHashV2, serializeAction } from "../../hash/index.ts";
 import { buildCreateAction, buildAppEntryType } from "../../types/holochain-serialization.ts";
+import type { EntryType } from "../../types/holochain-serialization.ts";
 import { signAction } from "../../signing/index.ts";
 import { checkEntrySize, checkPrevTimestamp } from "../sys-validate.ts";
 
@@ -31,14 +33,22 @@ export const create: HostFunctionImpl = (context, inputPtr, inputLen) => {
     validateWasmCreateInput, 'WasmCreateInput'
   );
 
-  // Extract entry content from the validated structure
-  const entryContent = input.entry.entry;
+  // Extract entry content from the validated structure. App/Agent entries
+  // carry msgpack bytes; CapClaim/CapGrant carry the decoded entry map,
+  // which we store re-encoded as bytes.
+  const entryContent =
+    input.entry.entry instanceof Uint8Array
+      ? input.entry.entry
+      : new Uint8Array(encode(input.entry.entry));
 
   // Pre-commit sys validation: entry size limit (checked, not constructed)
   checkEntrySize(entryContent);
 
-  // Hash the entry - App entries hash the serialized Entry enum { entry_type: "App", entry: content }
-  const entryHash = computeAppEntryHash(entryContent);
+  // Hash the entry - hashes the serialized Entry enum { entry_type, entry }
+  const entryHash =
+    input.entry.entry_type === 'App'
+      ? computeAppEntryHash(entryContent)
+      : computeEntryHash(input.entry.entry_type, input.entry.entry);
 
   // Get current chain head (synchronous with StorageProvider interface)
   const [dnaHash, agentPubKey] = callContext.cellId;
@@ -53,18 +63,26 @@ export const create: HostFunctionImpl = (context, inputPtr, inputLen) => {
   // Pre-commit sys validation: timestamp must not precede the chain head
   checkPrevTimestamp(timestampMicros, chainHead);
 
-  // Extract entry type from entry_location for storage format
-  const entryType: AppEntryType = {
-    zome_id: input.entry_location.App.zome_index,
-    entry_index: input.entry_location.App.entry_def_index,
-  };
+  // Extract entry type from entry_location for storage format. Capability
+  // entries arrive as the bare strings "CapClaim"/"CapGrant" (externally
+  // tagged unit variants) and store under the same marker.
+  const entryType: AppEntryType | 'CapClaim' | 'CapGrant' =
+    typeof input.entry_location === 'string'
+      ? input.entry_location
+      : {
+          zome_id: input.entry_location.App.zome_index,
+          entry_index: input.entry_location.App.entry_def_index,
+        };
 
   // Build serializable entry type for action
-  const serializableEntryType = buildAppEntryType({
-    entry_index: entryType.entry_index,
-    zome_index: entryType.zome_id,
-    visibility: "Public",
-  });
+  const serializableEntryType =
+    typeof entryType === 'string'
+      ? (entryType as EntryType)
+      : buildAppEntryType({
+          entry_index: entryType.entry_index,
+          zome_index: entryType.zome_id,
+          visibility: "Public",
+        });
 
   // Build action using type-safe builder (ensures correct field ordering for serialization)
   const serializableAction = buildCreateAction({

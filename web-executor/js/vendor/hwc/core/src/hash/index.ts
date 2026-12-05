@@ -90,6 +90,19 @@ export function computeAppEntryHash(entryContent: Uint8Array): EntryHash {
 }
 
 /**
+ * Compute EntryHash for any entry variant.
+ *
+ * Same as `computeAppEntryHash` but for non-App variants: hash the
+ * serialized `{ entry_type, entry }` struct. `entry` is the decoded
+ * content (bytes for App/Agent, a map for CapClaim/CapGrant).
+ */
+export function computeEntryHash(entryType: string, entry: unknown): EntryHash {
+  const serialized = encode({ entry_type: entryType, entry });
+  const hash32 = blake2b256(new Uint8Array(serialized));
+  return hashFrom32AndType(hash32, HoloHashType.Entry) as EntryHash;
+}
+
+/**
  * Compute EntryHash for an Agent entry
  *
  * For Agent entries, Holochain does NOT hash the content.

@@ -38,6 +38,7 @@ import type {
     DnaHash,
 } from '@holochain/client'
 import { encodeHashToBase64 } from '@holochain/client'
+import { encode as msgpackEncode } from '@msgpack/msgpack'
 import { toUint8Array } from '../vendor/hwc/core/src/utils/bytes.ts'
 import { MemoryStorage } from './memory-storage.ts'
 
@@ -226,8 +227,8 @@ class ProxyNetworkService implements NetworkService {
             throw new Error('network request timed out')
         }
         const dv = new DataView(networkResultBuffer)
-        const status = dv.getInt32(0)
-        const bodyLength = dv.getInt32(4)
+        const status = dv.getInt32(0, true)
+        const bodyLength = dv.getInt32(4, true)
         return {
             status,
             body: new Uint8Array(new Uint8Array(networkResultBuffer, 8, bodyLength)),
@@ -577,6 +578,13 @@ const networkService = new ProxyNetworkService()
 
 let zomeCallChain: Promise<void> = Promise.resolve()
 
+// Cells whose `init` callback already ran. Native conductors invoke `init`
+// on every coordinator zome once, right after genesis; the vendored ribosome
+// never does. p-diff-sync relies on `init` → `add_active_agent_link` for
+// peer discovery, so the first CALL_ZOME per cell runs `init` on each
+// coordinator zome first and folds its records into the publish set.
+const initDone = new Set<string>()
+
 async function handleCallZome(payload: any): Promise<any> {
     const { dnaWasm, cellId, zome, fn, payloadBytes, provenance, dnaManifest } = payload
     const cellIdBytes: [DnaHash, AgentPubKey] = [
@@ -618,9 +626,43 @@ async function handleCallZome(payload: any): Promise<any> {
         dnaManifest: normalizedManifest,
     }
 
+    // `init` callback — runs before the caller's fn on the first call per
+    // cell (genesis happens inside whichever callZome runs first). A zome
+    // that doesn't export `init` fails that call only, matching native
+    // semantics where an absent export is skipped.
+    const initCellKey = `${encodeHashToBase64(cellIdBytes[0])}:${encodeHashToBase64(cellIdBytes[1])}`
+    const extraResults: any[] = []
+    if (!initDone.has(initCellKey) && !payload.isInitCallback) {
+        initDone.add(initCellKey)
+        const coordZomes: string[] = (normalizedManifest?.coordinator_zomes || [])
+            .map((z: any) => z.name)
+        for (const initZome of coordZomes.length ? coordZomes : [zome]) {
+            const initResult = await callZome({
+                ...request,
+                zome: initZome,
+                fn: 'init',
+                // ExternInput for `()` — the msgpack nil byte.
+                payload: msgpackEncode(null),
+                isInitCallback: true,
+            }).catch((error) => {
+                console.warn(`[hwc] init callback on ${initZome} failed:`, error)
+                return null
+            })
+            if (initResult) extraResults.push(initResult)
+        }
+    }
+
     const zomeResult = await callZome(request)
 
     let pendingRecordsForTransport: any[] | undefined
+    zomeResult.pendingRecords = [
+        ...(extraResults.flatMap((r) => r.pendingRecords || [])),
+        ...(zomeResult.pendingRecords || []),
+    ]
+    zomeResult.signals = [
+        ...(extraResults.flatMap((r) => r.signals || [])),
+        ...(zomeResult.signals || []),
+    ]
     if (zomeResult.pendingRecords && zomeResult.pendingRecords.length > 0) {
         pendingRecordsForTransport = zomeResult.pendingRecords.map((record) => {
             let entryForTransport: any = undefined

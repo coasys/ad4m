@@ -171,6 +171,16 @@ export class HwcConductor {
                 sessionToken: token,
             })
         })
+        // auth_ok carries an empty token when the linker runs without auth:
+        // the worker still needs the linkerUrl, so configure on connect too.
+        ws.onStateChange((state) => {
+            if (state === 'connected' && !this.sessionToken) {
+                void this.request('CONFIGURE_NETWORK', {
+                    linkerUrl: this.linkerUrl,
+                    sessionToken: '',
+                })
+            }
+        })
         this.ws = ws
         ws.connect()
     }
@@ -546,7 +556,9 @@ export class HwcConductor {
                     entry:
                         present.entry instanceof Uint8Array
                             ? present.entry
-                            : new Uint8Array(present.entry),
+                            : Array.isArray(present.entry)
+                              ? new Uint8Array(present.entry)
+                              : present.entry, // CapGrant/CapClaim: decoded map
                 },
             }
         }

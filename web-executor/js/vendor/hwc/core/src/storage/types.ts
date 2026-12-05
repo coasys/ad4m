@@ -38,7 +38,7 @@ export interface ActionBase {
 export interface EntryAction extends ActionBase {
   actionType: 'Create' | 'Update';
   entryHash: Uint8Array;            // 39-byte entry hash
-  entryType: AppEntryType | null;   // null for agent entry
+  entryType: AppEntryType | 'CapClaim' | 'CapGrant' | null;   // null for agent entry
 }
 
 export interface CreateAction extends EntryAction {

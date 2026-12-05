@@ -53,6 +53,13 @@ export interface EntryDefLocation {
   };
 }
 
+/**
+ * EntryDefLocation as it arrives over WASM: the `App` map for app entries,
+ * the bare strings `"CapClaim"`/`"CapGrant"` (externally-tagged unit
+ * variants) for capability entries.
+ */
+export type WasmEntryDefLocation = EntryDefLocation | 'CapClaim' | 'CapGrant';
+
 // ============================================================================
 // Create Input
 // ============================================================================
@@ -70,7 +77,7 @@ export interface EntryDefLocation {
  */
 export interface WasmCreateInput {
   /** Entry location with zome and entry def indices */
-  entry_location: EntryDefLocation;
+  entry_location: WasmEntryDefLocation;
 
   /** Entry visibility */
   entry_visibility: EntryVisibility;
@@ -78,7 +85,9 @@ export interface WasmCreateInput {
   /** Entry wrapper with type and content */
   entry: {
     entry_type: 'App' | 'Agent' | 'CapClaim' | 'CapGrant';
-    entry: Uint8Array;  // MessagePack-serialized entry content
+    // App/Agent: MessagePack-serialized entry content bytes.
+    // CapClaim/CapGrant: the decoded entry struct (a map).
+    entry: unknown;
   };
 
   /** Chain top ordering */
@@ -89,12 +98,20 @@ export function validateWasmCreateInput(input: unknown): input is WasmCreateInpu
   if (!input || typeof input !== 'object') return false;
   const i = input as Record<string, unknown>;
 
-  // Check entry_location
-  if (!i.entry_location || typeof i.entry_location !== 'object') return false;
-  const loc = i.entry_location as Record<string, unknown>;
-  if (!loc.App || typeof loc.App !== 'object') return false;
-  const app = loc.App as Record<string, unknown>;
-  if (typeof app.zome_index !== 'number' || typeof app.entry_def_index !== 'number') return false;
+  // Check entry_location: {App: {zome_index, entry_def_index}} for app
+  // entries, or the bare strings "CapClaim"/"CapGrant" (unit variants) for
+  // capability entries created via create_cap_grant/create_cap_claim.
+  const loc = i.entry_location;
+  if (typeof loc === 'string') {
+    if (loc !== 'CapClaim' && loc !== 'CapGrant') return false;
+  } else if (loc && typeof loc === 'object') {
+    const app = (loc as Record<string, unknown>).App;
+    if (!app || typeof app !== 'object') return false;
+    const appLoc = app as Record<string, unknown>;
+    if (typeof appLoc.zome_index !== 'number' || typeof appLoc.entry_def_index !== 'number') return false;
+  } else {
+    return false;
+  }
 
   // Check entry_visibility
   if (i.entry_visibility !== 'Public' && i.entry_visibility !== 'Private') return false;
@@ -103,7 +120,9 @@ export function validateWasmCreateInput(input: unknown): input is WasmCreateInpu
   if (!i.entry || typeof i.entry !== 'object') return false;
   const entry = i.entry as Record<string, unknown>;
   if (!['App', 'Agent', 'CapClaim', 'CapGrant'].includes(entry.entry_type as string)) return false;
-  if (!(entry.entry instanceof Uint8Array)) return false;
+  // App/Agent carry msgpack bytes; CapClaim/CapGrant carry the decoded map.
+  if (entry.entry === undefined || entry.entry === null) return false;
+  if ((entry.entry_type === 'App' || entry.entry_type === 'Agent') && !(entry.entry instanceof Uint8Array)) return false;
 
   // Check chain_top_ordering
   if (i.chain_top_ordering !== 'Strict' && i.chain_top_ordering !== 'Relaxed') return false;
