@@ -15,9 +15,10 @@ An **expression** is data signed by an agent: `{author, timestamp, data, proof}`
 `expression.get(url)`:
 
 1. `LanguageController::parse_expr_url` splits the URL into language and expression address.
-2. `literal:` URLs decode in Rust. Other URLs go to the language: `expressionGet(address)` in its isolate. `get_expression` calls the language with `AgentContext::main_agent()`, so every read runs as the main agent.
+2. `literal:` URLs decode in Rust. Other reads use the language's `expressionGet(address)`, unless an executor cache answers first. Calls into the language run as `AgentContext::main_agent()`.
 3. If the language says `isImmutableExpression(address)`, the executor reads the SQLite `expression` cache first, and writes to it after a fetch.
-4. `verify_expression_proof` sorts the keys of `data`, checks the signature and the signer's key log ([Signing and verification](../../agents/identity/signing-and-verification.md)), and sets `proof.valid` / `proof.invalid`.
+4. The agent language has a separate in-memory cache keyed by language address and DID. A found profile stays for 5 minutes; a missing profile stays for 60 seconds. Errors are not cached. The cache holds at most 10,000 entries. The executor verifies the proof again on each read, including a cache hit. Local profile writes invalidate the affected entries.
+5. `verify_expression_proof` sorts the keys of `data`, checks the signature and the signer's key log ([Signing and verification](../../agents/identity/signing-and-verification.md)), and sets `proof.valid` / `proof.invalid`.
 
 `expression.create(content, language)`:
 
@@ -40,6 +41,7 @@ The parameters must parse as JSON before the executor puts them into the call sc
 
 - [rust-executor/src/types/core.rs](../../../rust-executor/src/types/core.rs): `Expression<T>`, `ExpressionProof`, `ExpressionRef`, `LanguageRef`.
 - [rust-executor/src/languages/mod.rs](../../../rust-executor/src/languages/mod.rs): `get_expression`, `verify_expression_proof`, `expression_create`, `is_immutable_expression`, `expression_interactions`, `expression_interact`.
+- [rust-executor/src/languages/agent_profile_cache.rs](../../../rust-executor/src/languages/agent_profile_cache.rs): `AgentProfileCache`, `FOUND_TTL`, `NOT_FOUND_TTL`, `CAPACITY`.
 - [rust-executor/src/api/expressions_ws.rs](../../../rust-executor/src/api/expressions_ws.rs): RPC `expression.get`, `getRaw`, `getMany`, `create`, `interactions`, `interact`.
 - [core/src/expression/](../../../core/src/expression): SDK types and client.
 - [docs-src/pages/expressions.mdx](../../../docs-src/pages/expressions.mdx): user docs.
