@@ -109,6 +109,24 @@ const languageHash = (content) => {
   return 'Qm' + 'z' + base58Encode(cidBytes);
 };
 
+// The CIDv1 format (`cidv1_content_hash`, rust-executor/src/content_hash.rs):
+// raw codec 0x55, base32-lower multibase ("b" prefix), so "bafkrei…". The
+// address a native node publishes under once #2108 flips `content_hash`.
+const BASE32 = 'abcdefghijklmnopqrstuvwxyz234567';
+const cidv1Hash = (content) => {
+  const sha256 = createHash('sha256').update(content, 'utf8').digest();
+  const bytes = Buffer.concat([Buffer.from([0x01, 0x55, 0x12, 0x20]), sha256]);
+  let bits = 0, value = 0, out = 'b';
+  for (const byte of bytes) {
+    value = (value << 8) | byte; bits += 8;
+    while (bits >= 5) { out += BASE32[(value >>> (bits - 5)) & 31]; bits -= 5; }
+  }
+  if (bits > 0) out += BASE32[(value << (5 - bits)) & 31];
+  return out;
+};
+// Pinned by `content_hash::tests::cidv1_hello_world_is_pinned` on the Rust side.
+const NATIVE_CIDV1_HELLO_WORLD = 'bafkreifzjut3te2nhyekklss27nh3k72ysco7y32koao5eei66wof36n5e';
+
 // ── The meta signature ──
 //
 // `agent::create_signed_expression`: the signature is ed25519 over
@@ -444,6 +462,37 @@ const cases = [
     await waitFor('removal on A',
       async () => (!(await hasTarget(perspA, 'test://s13/target-b-to-a'))) || null, 5000);
     return 'gone on A';
+  }],
+  ['a bafk (CIDv1) address installs, as a Qm one does', async () => {
+    if (cidv1Hash('hello world') !== NATIVE_CIDV1_HELLO_WORLD) {
+      fail(`cidv1 helper drifted from native: ${cidv1Hash('hello world')}`);
+    }
+    const source = DEDUPE_SOURCE.replace('dedupe-probe', 'cidv1-probe');
+    const bafk = cidv1Hash(source);
+    const qm = languageHash(source);
+    for (const address of [bafk, qm]) {
+      store.putBundle(address, source);
+      store.putMeta(address, await publisher.sign(
+        languageMetaData(address, publisher.did, 'cidv1-probe'),
+      ));
+    }
+    const one = await ad4mA.languages.byAddress(bafk);
+    if (one.address !== bafk) fail(`bafk handle ${one.address}`);
+    const two = await ad4mA.languages.byAddress(qm);
+    if (two.address !== qm) fail(`qm handle ${two.address}`);
+    return `${bafk.slice(0, 12)}… and ${qm.slice(0, 6)}… installed`;
+  }],
+  ['a bafk address whose bytes differ is refused', async () => {
+    const claimed = cidv1Hash('// signed for these bytes');
+    store.putBundle(claimed, '// but served these');
+    store.putMeta(claimed, await publisher.sign(
+      languageMetaData(claimed, publisher.did, 'cidv1-mismatch'),
+    ));
+    const answer = await ad4mA.languages.byAddress(claimed).then(
+      () => 'installed', (e) => `error: ${e.message}`,
+    );
+    if (!/hash|mismatch|match/i.test(answer)) fail(`bafk mismatch answer: ${answer}`);
+    return 'refused';
   }],
   ['a bundle whose hash is not its address is refused', async () => {
     // The address names different bytes than the store serves: the CID is
