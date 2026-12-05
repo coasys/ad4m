@@ -279,3 +279,5 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **Vault** (`Vault`): The place where a holder keeps its master keys, its retry list of master-key sends, the highest private record marks that it accepted from a read or a write, the seq and event hash of the highest log head at which it used a master key and a master-signed event that no log showed yet, with whether its publish was refused. Example: "The device stores the master key in its vault." [Person identity](agents/identity/person-identity/README.md)
 
 **Wallet** (`WalletBackend`, `LocalWallet`, `SharedWallet`): The executor's store of all its Ed25519 keys, by name, which the operator's passphrase locks. The keystore is its encrypted form in a file. Example: "The wallet holds the main key and the key of each managed agent." [Wallet and keys](agents/identity/wallet-and-keys.md)
+
+**Web executor** (`lib_wasm.rs`, `target_arch = "wasm32"`): The wasm32 build of the executor crate. On that target `lib.rs` includes `lib_wasm.rs`. Example: "The web executor spawns tasks on the JS event loop." [Web executor](agents/executor/web/README.md)
