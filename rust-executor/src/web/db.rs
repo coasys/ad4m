@@ -45,9 +45,9 @@ pub const DB_FILE: &str = "/ad4m_db.sqlite";
 pub const SNAPSHOT_PATH: &str = "/ad4m-web/ad4m_db.sqlite";
 /// Which backend owns the database (`opfs` or `file-store`), in the file store.
 pub const OWNER_PATH: &str = "/ad4m-web/db-backend";
-/// The OPFS directory: the executor's own, not the VFS crate's default, so another SQLite
-/// user of the same origin does not share it.
-const STORE_NAME: &str = "ad4m-executor-db";
+/// The OPFS directory when the page names none ([`set_directory`]): the executor's own, not
+/// the VFS crate's default, so another SQLite user of the same origin does not share it.
+const DEFAULT_DIRECTORY: &str = "ad4m-executor-db";
 /// How long after a change [`Backend::FileStore`] writes its snapshot.
 const SNAPSHOT_DELAY_MS: u64 = 1000;
 
@@ -74,6 +74,25 @@ impl Backend {
     }
 }
 
+/// Names the OPFS directory of this executor's database: browser-worker.ts derives it from the
+/// executor's name (`identity.ts`), so two executors with different names on one origin get
+/// two databases. Before [`open_storage`]; afterwards it would name a pool nobody opens.
+pub fn set_directory(directory: String) -> Result<(), String> {
+    if directory.is_empty() || directory.contains(['/', '\\']) {
+        return Err(format!("database directory {directory:?}: empty or has a path separator"));
+    }
+    if opened().is_some() {
+        return Err("database directory: storage is already open".to_string());
+    }
+    DIRECTORY.with(|slot| *slot.borrow_mut() = Some(directory));
+    Ok(())
+}
+
+/// The OPFS directory [`install_opfs`] opens.
+pub fn directory() -> String {
+    DIRECTORY.with(|slot| slot.borrow().clone()).unwrap_or_else(|| DEFAULT_DIRECTORY.to_string())
+}
+
 /// What [`open_storage`] chose, and why it passed over each backend before it.
 #[derive(Clone, Debug)]
 pub struct Opened {
@@ -83,6 +102,7 @@ pub struct Opened {
 
 thread_local! {
     static OPENED: RefCell<Option<Opened>> = const { RefCell::new(None) };
+    static DIRECTORY: RefCell<Option<String>> = const { RefCell::new(None) };
     /// `total_changes` at the last snapshot that reached the store ([`Backend::FileStore`]).
     static SNAPSHOT_AT: Cell<Option<u64>> = const { Cell::new(None) };
 }
@@ -237,7 +257,7 @@ async fn install_opfs() -> Result<(), (String, bool)> {
         ));
     }
     let cfg = sahpool::OpfsSAHPoolCfgBuilder::new()
-        .directory(STORE_NAME)
+        .directory(&directory())
         .build();
     sahpool::install::<WasmOsCallback>(&cfg, true)
         .await
