@@ -84,7 +84,7 @@ trend page. The full contract is the header of `scripts/perf/perf.mjs`.
   into `$PERF_RESULTS_DIR`. Wrap the job's tests in `perf_setup` and
   `perf_finish` (`.circleci/config.yml`).
 - **Tests**: run `pnpm run test-perf-unit` in `tests/js`. It runs mocha for
-  `sfu-perf.unit.test.ts`, `agent-scale.unit.test.ts` and `throttle-proxy.unit.test.ts`, and `node --test 'scripts/perf/*.test.mjs'`. The git
+  `sfu-perf.unit.test.ts`, `sfu-renegotiation.unit.test.ts`, `agent-scale.unit.test.ts` and `throttle-proxy.unit.test.ts`, and `node --test 'scripts/perf/*.test.mjs'`. The git
   tests push only to bare repos in a temp directory. The `js-unit-tests` CI job
   runs them.
 
