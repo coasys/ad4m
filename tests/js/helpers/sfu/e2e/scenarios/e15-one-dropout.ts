@@ -25,7 +25,7 @@ export const e15Row: ScenarioRow = {
       const remember = (ports: ReturnType<typeof socketPorts>) => ports.forEach((s) => cut.add(`${s.protocol}/${s.port}`));
       return {
         at: `u2 drops out for ${hold / 1000} s`, users: ["u2"], hold, recoverMs: hold < 10_000 ? 20_000 : 60_000,
-        // A lost ICE path can expire u2 after the server's 10 s grace.
+        // Only u2's identity observed at fault apply may expire after the server's 10 s grace.
         expectedDepartures: hold >= 30_000 ? [{ user: "u2", afterMs: 10_000, untilMs: hold + 60_000 }] : [],
         fault: {
           kind: `participant-dropout-${hold}`,

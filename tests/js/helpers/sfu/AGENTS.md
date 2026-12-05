@@ -129,8 +129,10 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   bounded roster convergence, signalling RPC p95/max (pending ages included),
   no departure of a joined participant, and a receiver dead for every sender
   while other receivers still get them. E15's long media outage explicitly
-  allows u2's expiration from 10 s after apply until the recovery deadline, capped at
-  90 s after apply; its short outage and all socket-only faults stay strict.
+  allows expiration only of u2's participant ID observed when the fault is registered,
+  from 10 s after apply until the recovery deadline, capped at 90 s after apply.
+  A replacement ID, its short outage and all socket-only faults stay strict.
+  Registering a departure allowance without a sampled ID fails before fault apply.
   Muted, removed and receive-only tracks owe no media. Audio and video keep
   independent readiness and stall clocks. Missing observations retain their
   counter baselines; only explicit identity/connection replacement resets them.

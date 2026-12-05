@@ -52,8 +52,8 @@ export interface FaultWindow {
   recoverMs?: number;
   /** Socket-only faults must not interrupt established media pairs. */
   uninterrupted?: boolean;
-  /** Scenario-owned expiration allowance for a media outage, offsets from start. */
-  expectedDepartures?: { user: string; afterMs: number; untilMs: number }[];
+  /** Scenario-owned media-outage allowance; addFault binds the observed ID before apply. Offsets from start. */
+  expectedDepartures?: { user: string; afterMs: number; untilMs: number; participantId?: string }[];
 }
 export interface Rules { recoverMs: number; deadPairMs: number; rosterConvergeMs: number; rpcP95Ms: number; rpcMaxMs: number }
 export const DEFAULT_RULES: Rules = {
@@ -140,6 +140,11 @@ export class Monitor {
 
   addFault(window: FaultWindow): void {
     if (this.faults.some((f) => f.id === window.id)) throw new Error(`duplicate fault ${window.id}`);
+    window.expectedDepartures = window.expectedDepartures?.map((allowance) => {
+      const participantId = this.latest.get(allowance.user)?.participantId;
+      if (!participantId) throw new Error(`expected departure for ${allowance.user} needs a sampled participant identity before fault apply`);
+      return { ...allowance, participantId };
+    });
     this.faults.push(window);
   }
   /** Record scenario membership immediately, before an asynchronous join/leave can emit events. */
@@ -308,7 +313,7 @@ export class Monitor {
       };
       const subject = truth && [...truth.users].find((name) => identityAt(name) === event.participantId);
       const expected = subject && this.covered([subject], event.at).some((w) => !w.uninterrupted && w.expectedDepartures?.some((p) =>
-        p.user === subject && Number.isFinite(p.untilMs) && p.afterMs >= 0 && event.at >= w.start + p.afterMs && event.at <= w.start + p.untilMs));
+        p.user === subject && p.participantId === event.participantId && Number.isFinite(p.untilMs) && p.afterMs >= 0 && event.at >= w.start + p.afterMs && event.at <= w.start + p.untilMs));
       if (subject && truth?.users.has(tick.user) && !expected) this.fail("departure", event.at, key, `${tick.user} reported participant-left for still-joined ${event.participantId}`, tick.user);
     }
   }
