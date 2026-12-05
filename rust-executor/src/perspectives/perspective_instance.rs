@@ -1970,7 +1970,7 @@ impl PerspectiveInstance {
         // neighbourhoods catching up at once hold no runtime worker. The
         // signer hold goes with it and ends when the store has judged the links.
         let this = self.clone();
-        let (applied, effects) = tokio::task::spawn_blocking(move || {
+        let (applied, effects) = crate::rt::spawn_blocking(move || {
             let persisted = this.persist_remote_diff(store_diff);
             drop(signers);
             persisted

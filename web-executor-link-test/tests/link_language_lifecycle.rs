@@ -159,7 +159,7 @@ async fn attached(perspective: &PerspectiveInstance) {
     wait_for(
         "the link language to attach",
         move || {
-            let state = perspective.persisted.try_lock().ok()?.state.clone();
+            let state = perspective.persisted.load().state.clone();
             (state == PerspectiveState::Synced).then_some(())
         },
         Duration::from_secs(10),
@@ -244,7 +244,7 @@ async fn reattaching_the_same_address_is_a_noop() {
         .await
         .expect("re-attaching the same address answers Ok");
     assert_eq!(
-        perspective.persisted.lock().await.state,
+        perspective.persisted.load().state,
         PerspectiveState::Synced,
         "a real second attach would have reset the state",
     );
@@ -279,7 +279,7 @@ async fn detach_is_refused_and_the_perspective_keeps_syncing() {
         "the refusal names the only way out: {error}"
     );
     assert_eq!(
-        perspective.persisted.lock().await.state,
+        perspective.persisted.load().state,
         PerspectiveState::Synced,
         "a refused detach still changed the handle",
     );
@@ -323,7 +323,7 @@ async fn a_uuid_that_had_a_language_keeps_it_after_teardown() {
         .expect("the address it had is a no-op");
     rt::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
-        perspective.persisted.lock().await.state,
+        perspective.persisted.load().state,
         PerspectiveState::Private,
         "the no-op attach gave the re-created perspective a neighbourhood",
     );
