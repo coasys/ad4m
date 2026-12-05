@@ -120,13 +120,13 @@ async fn send_broadcast(params: Value, ctx: Arc<RequestContext>) -> Result<Value
     let body: BroadcastRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let start = std::time::Instant::now();
+    let start = crate::rt::time::Instant::now();
     let (sent, phases) = crate::call_diag::timed(async {
         let agent_context = ctx.acts_as();
-        let mut mark = std::time::Instant::now();
+        let mut mark = crate::rt::time::Instant::now();
         let perspective_instance = guarded_perspective(&params).await?;
         crate::call_diag::phase("perspective_lookup", mark.elapsed());
-        mark = std::time::Instant::now();
+        mark = crate::rt::time::Instant::now();
         let signed_perspective =
             build_signed_perspective(&body.payload, body.signed.unwrap_or(true), &agent_context)?;
         crate::call_diag::phase("sign", mark.elapsed());
