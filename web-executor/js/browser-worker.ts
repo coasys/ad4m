@@ -7,6 +7,12 @@
 import init, * as glue from '../pkg/web/web_executor.js'
 import { serveCore, type WebExecutorCore } from './worker.ts'
 import { indexedDbFileStore } from './file-store.ts'
+import { installBrotliShim } from './brotli-shim.ts'
+
+// The languages run in this Worker's global scope. Without native brotli in CompressionStream
+// (Chromium), they get the Wasm one (brotli-shim.ts). brotli-wasm's web glue fetches
+// `brotli_wasm_bg.wasm` next to this Worker's script, on the first brotli stream only.
+installBrotliShim(globalThis as never, async () => (await import('brotli-wasm')).default)
 
 const scope = self as unknown as {
   name: string
