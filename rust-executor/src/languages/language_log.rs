@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use ts_rs::TS;
 
 /// The most lines a ring holds.
@@ -26,7 +26,15 @@ pub(crate) const MAX_BYTES: usize = 512 * 1024;
 /// The last `seq` given to a line or a ring of this process. A new ring takes one as its
 /// base and numbers its lines after it, so a restarted runtime's lines come after every line
 /// of the runtime before it, and a reader's `after` from that runtime is below the new base.
-static LAST_SEQ: AtomicU64 = AtomicU64::new(0);
+/// It starts at the process's start time in microseconds, so every `seq` of a later process
+/// is above every `seq` of an earlier one (a process gives far fewer than one `seq` per
+/// microsecond), and stays below 2^53, so a JavaScript number holds it exactly.
+static LAST_SEQ: LazyLock<AtomicU64> = LazyLock::new(|| {
+    let micros = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_micros() as u64);
+    AtomicU64::new(micros)
+});
 
 /// The level of a line. Ordered from the most to the least severe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS)]
@@ -156,8 +164,8 @@ impl LanguageLogRing {
     pub fn read(&self, after: Option<u64>, min_level: Option<LanguageLogLevel>) -> LanguageLog {
         let ring = self.ring();
         let (after, restarted) = match after {
-            // Past the newest line: read in an earlier executor process. Read the ring from
-            // its start.
+            // Past the newest line: a cursor this process never gave (the clock went back
+            // between two processes). Read the ring from its start.
             Some(after) if after > ring.newest => (ring.base, true),
             Some(after) => (after, false),
             None => (ring.base, false),
@@ -290,9 +298,13 @@ mod tests {
     fn an_after_from_an_earlier_process_reads_from_the_start() {
         let ring = LanguageLogRing::default();
         ring.push(Level::Info, "fresh");
-        let read = ring.read(Some(u64::MAX), None);
-        assert_eq!(texts(&read), ["fresh"]);
-        assert!(read.dropped);
+        // An earlier process started earlier, so its cursors are below this ring's base;
+        // one it never gave (above the newest line) reads the same way.
+        for after in [6, u64::MAX] {
+            let read = ring.read(Some(after), None);
+            assert_eq!(texts(&read), ["fresh"]);
+            assert!(read.dropped);
+        }
     }
 
     /// A restarted runtime's ring numbers its lines after the runtime before it: a reader

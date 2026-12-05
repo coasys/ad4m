@@ -1035,9 +1035,11 @@ fn added_delta(tx: &Transaction<'_>, links: &[LinkExpression]) -> Result<WriteDe
 
 /// Whether `tx` holds a link with `reifier`, its own writes included.
 fn holds_reifier(tx: &Transaction<'_>, reifier: &NamedNode) -> bool {
+    // Only the reifier's own `rdf:reifies` annotation: another link may use this IRI as
+    // its source, and that triple does not mean this link is stored.
     tx.quads_for_pattern(
         Some(reifier.as_ref().into()),
-        None,
+        Some(NamedNodeRef::new_unchecked(RDF_REIFIES)),
         None,
         Some(GraphNameRef::DefaultGraph),
     )
@@ -4305,6 +4307,23 @@ mod tests {
 
     fn new_service() -> SparqlStore {
         SparqlStore::new(None).unwrap()
+    }
+
+    #[test]
+    fn apply_diff_counts_a_link_whose_reifier_another_link_names_as_its_source() {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        let b = make_link(&signer, "ad4m://b", "ad4m://p", "ad4m://c");
+        // A link about B, held before B: its direct triple has B's reifier as subject.
+        let about_b = make_link(
+            &signer,
+            make_reifier_iri(&b).as_str(),
+            "ad4m://note",
+            "ad4m://x",
+        );
+        assert_eq!(svc.apply_diff(&[], &[about_b], false).unwrap(), (1, 0));
+        assert_eq!(svc.apply_diff(&[], &[b.clone()], false).unwrap(), (1, 0));
+        assert_eq!(svc.apply_diff(&[], &[b], false).unwrap(), (0, 0));
     }
 
     /// `apply_diff` removes before it adds, so a link removed and re-added
