@@ -104,6 +104,76 @@ ui.connect().then((client) => {
 });
 ```
 
+### Run ADAM in this browser
+
+The options include **"Run ADAM in this browser"**: the web executor runs in a Worker of the
+app's tab (one leader tab per origin, the other tabs share it). The user creates an agent with a
+passphrase; after a reload Connect starts the executor again and asks only for the passphrase.
+The settings view shows the storage backend (`opfs`, `file-store` or `memory`) and whether the
+browser marked the storage persistent. The client Connect hands out is an operator connection:
+there is no token, and `capabilities` are not asked for (see "Security model" below).
+
+Connect follows the live agent status, so a tab whose agent another tab created or unlocked, or
+which reconnected to a fresh leader after the leading tab closed, shows the right screen. A Worker
+that fails to boot (a missing file, a CSP block, a store that does not open) fails the start at
+once with its error. A new agent that could not be written to IndexedDB (for example quota) stays
+usable in memory, and the settings view says it was not saved.
+
+The executor's page-side code is bundled into Connect's build (no code splitting yet): what is
+lazy is starting the Worker and fetching the ~15 MB Wasm, not the JS. `@coasys/ad4m-executor/browser`
+is a build alias inside this repo, not a published package export.
+
+The Worker fetches its files at runtime. Serve these four files in one directory of the app:
+
+| File | What |
+|---|---|
+| `worker.js` | the Worker (executor glue, file store, brotli shim) |
+| `web_executor_bg.wasm` | the executor (~15 MB raw) |
+| `brotli_wasm_bg.wasm` | brotli for link-language commits (Chromium has no brotli stream) |
+| `ad4m-host-shim.mjs` | what local language bundles import as `ad4m:host` |
+
+Build them from the ad4m repo, then copy the directory into the app's public dir:
+
+```bash
+bash scripts/web-executor/build.sh web     # web-executor/pkg/web
+(cd web-executor/js && npm ci)             # brotli-wasm
+cd connect && pnpm run build:web-executor  # -> dist/ad4m-web-executor/
+cp -r dist/ad4m-web-executor <app>/public/
+```
+
+By default Connect loads them from `ad4m-web-executor/` relative to the page. Another path works,
+but it must be on the page's **same origin**: `worker.js` becomes a module Worker, and the browser
+only runs a Worker script from the page's own origin (CORS headers and `worker-src` do not change
+that). A CDN URL is refused with an error at start. To serve the large Wasm from a CDN, put a
+same-origin reverse proxy (or rewrite) in front of it.
+
+```js
+getAd4mConnect({
+  ...,
+  webExecutor: {
+    assetBaseUrl: "/static/adam/", // where the four files are; same origin as the page
+    name: "my-app",   // Web Lock + BroadcastChannel name (default ad4m-web-executor)
+    files: "ad4m-web", // IndexedDB name of the agent's files
+  },
+});
+```
+
+`webExecutor: false` hides the option. Content-Security-Policy: the page needs `worker-src 'self'`
+and `script-src 'wasm-unsafe-eval'`. The executor's database (settings, API
+keys, perspectives) is not encrypted at rest; see `web-executor/js/browser.ts` (`StorageStatus`).
+
+#### Security model / limits (pending a decision)
+
+- The executor runs on the **app's origin**. Every Worker socket is an operator session without a
+  token, so the app and **every script on its page** have full operator rights: all perspectives,
+  and the agent's signing once it is unlocked.
+- There is no capability request or grant step, unlike a native node; `capabilities` are ignored.
+- The passphrase form's event is `composed`, so the page can read the passphrase.
+
+This fits an app that *is* the agent's home (a trusted operator app). It does not fit a
+third-party app that expects the native grant model. Which of the two this mode is for is not
+decided yet; until then, use `webExecutor: false` in apps that load untrusted scripts.
+
 ### In Node.js / Electron
 
 ```js
