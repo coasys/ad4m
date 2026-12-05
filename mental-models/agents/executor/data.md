@@ -35,13 +35,16 @@ Web executor (wasm32, in a page's dedicated Worker):
 | Data | Where | Survives a reload |
 |---|---|---|
 | agent file, profiles (`rt::fs`) | an in-memory map, written through to the page's file store: IndexedDB database `ad4m-web` in a browser, a directory on Node | yes, when a store is given |
-| SQLite (`Ad4mDb`) | `:memory:` | no |
-| perspective stores | in-memory Oxigraph | no |
+| SQLite (`Ad4mDb`: settings, API keys, KelCache, perspective records, pending diffs) | the first that works: OPFS SAHPool, IndexedDB (`relaxed-idb`), a snapshot file in the file store (Node), `:memory:` | yes, except `memory` |
+| perspective link stores | in-memory Oxigraph | no (A3) |
 
 1. Before `boot`, the Worker calls `restore_files(store)`: every stored file goes into `rt::fs`'s map, and the store is attached.
 2. `boot` reads a restored agent file in (`AgentService::load`). The agent is locked: its keystore opens only with `agent.unlock(passphrase)`.
 3. Each `rt::fs::write` updates the map and starts the store's `put` at once, so the store sees writes in call order. Reads use only the map. `files.flush` (a worker op) waits for the puts and reports a failed one.
 4. The page asks `navigator.storage.persist()`; `startWebExecutor` returns the answer as `persistent`.
+5. After the files and before `boot`, the Worker calls `open_storage(persist)` (`web::db`). It installs the chosen VFS as SQLite's default, so `Ad4mDb`'s own `Connection::open` uses it. OPFS commits are synchronous (~2 ms each: batch hot writes in one transaction). IndexedDB commits are asynchronous: a tab killed ~100 ms after a write can lose it. The file-store snapshot is written a second after a change and on `files.flush`.
+6. One Worker owns the OPFS database. When OPFS exists but the pool does not install (another tab holds it), the choice is `memory`, never a second copy in IndexedDB. Multi-tab is A4.
+7. `boot` opens the stored perspectives (`perspectives::open_at_start`), as native `run()` does. `storage.status` (a worker op; `storage` from the browser's `startWebExecutor`) reports the backend and why each earlier one was skipped.
 
 </details>
 
@@ -55,5 +58,6 @@ Web executor (wasm32, in a page's dedicated Worker):
 - [rust-executor/src/db/grants.rs](../../../rust-executor/src/db/grants.rs): the `grants` table ([App grants](../access/app-grants.md)).
 - [rust-executor/src/utils.rs](../../../rust-executor/src/utils.rs): `ad4m_data_directory`, `languages_directory`.
 - [rust-executor/src/web/fs.rs](../../../rust-executor/src/web/fs.rs): the web executor's files (`restore`, `write`, `flush`); [web-executor/js/file-store.ts](../../../web-executor/js/file-store.ts): the IndexedDB store; [web-executor/js/node-file-store.ts](../../../web-executor/js/node-file-store.ts): the directory store.
+- [rust-executor/src/web/db.rs](../../../rust-executor/src/web/db.rs): where the web executor's SQLite lives (`open_storage`, `open_database`, `flush`).
 
 </details>
