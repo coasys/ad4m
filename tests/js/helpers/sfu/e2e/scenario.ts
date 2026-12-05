@@ -58,6 +58,7 @@ export interface FaultStep {
   recovered?(): Promise<void>;
 }
 export interface ScenarioRow extends E2eDefinition {
+  /** Descriptive metadata; world/run configure the resources. */
   topology: "sfu" | "mesh";
   clients: ("wrtc" | "chromium" | "firefox" | "webkit")[];
   // Factories bind real faults to the world/call created by run(), never a second runner.

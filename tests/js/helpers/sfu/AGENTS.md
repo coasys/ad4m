@@ -128,12 +128,21 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   The six rules cover media growth and bounded recovery, justified rebuilds,
   bounded roster convergence, signalling RPC p95/max (pending ages included),
   no departure of a joined participant, and a receiver dead for every sender
-  while other receivers still get them. Muted, removed and receive-only tracks
-  owe no media. `telemetry.ts` observes SDK calls/events and WebRTC failures;
-  it records connection incarnations and rebuild reason/time without changing
-  product code. Node probes count decoded sink frames; browser probes count
+  while other receivers still get them. E15's long media outage explicitly
+  allows u2's expiration from 10 s after apply until the recovery deadline, capped at
+  90 s after apply; its short outage and all socket-only faults stay strict.
+  Muted, removed and receive-only tracks owe no media. Audio and video keep
+  independent readiness and stall clocks. Missing observations retain their
+  counter baselines; only explicit identity/connection replacement resets them.
+  `telemetry.ts` records SDK rebuild reason/time and physical connections.
+  Receiver tracks bind mesh connections to public participant streams; closed
+  connection records survive sampling gaps. A replacement of a bound connection
+  is judged even without a recovery event; a new peer's first receiving
+  connection and initial negotiation before a receiver binding are not rebuilds.
+  Node probes count decoded sink frames; browser probes count
   RTP packets and decoded video frames. Tone, dimensions, audibility, luminance
-  and payload-type assertions remain scenario-specific.
+  and payload-type assertions remain scenario-specific. E25/E26 check tone and
+  video throughout the active socket fault, including in the PR set.
 - `faults/inject.ts` owns each window: register before applying, close after
   clearing. Recovery permits rebuilds only until `end + recoverMs`; ICE/SDP
   failure evidence expires after the same bound. Windows name affected users,
@@ -148,12 +157,17 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
 - Violations write `evidence/<run>/<violation>/evidence.json`: the optional
   seed/schedule, injector windows, scenario truth, the previous 20 s of ticks,
   a replay command, and browser console errors when available. Probes that
-  fail or time out are missing evidence and fail the run.
+  fail or time out are missing evidence and fail the run. `stop()` also rejects
+  unsampled truth members, unresolved rosters and absent initial media even
+  before their deadlines; it adds no fixed roster hold.
 - **Rows (`e2e/scenario.ts`).** `ScenarioRow` adds topology, client kinds,
   rules and a fault-step factory to `E2eDefinition {world, run}`. `faultSteps`
   runs the same step recorder and injector lifecycle, then waits for recovery.
+  Topology and client kinds are descriptive metadata; `world` and `run`
+  configure the actual resources.
   E15 (4 s/30 s dropout) retains its original sudo-tc gate and joins the timing
-  set. E16 replaces sessions in a staggered SFU/mesh/SFU switch. E25/E26 are
+  set. E16 replaces sessions in a staggered SFU/mesh/SFU switch; its transition
+  metrics include applying the switch and its stagger. E25/E26 are
   socket data rows. E27-E30 keep their packet-specific sequencing and use the
   Monitor throughout. All other e2e rows use it too, except the existing kernel
   rows E6/E14/E17/E18/E24, which retain their own assertions. No second checker
