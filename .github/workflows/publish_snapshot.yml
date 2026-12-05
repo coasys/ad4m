@@ -62,9 +62,14 @@ jobs:
       - name: Install deps
         run: pnpm install --no-frozen-lockfile
 
-      # The same build as the npm release in `publish_staging.yml`: core, then connect.
+      # The same build as the npm release in `publish_staging.yml`: core, then connect. The env
+      # bakes the commit into connect's dist, so the built `@coasys/ad4m-connect` resolves the
+      # `@coasys/ad4m-executor` snapshot of the same commit as its "Run ADAM in this browser"
+      # assets. On a pull request the snapshot is filed under the head sha, not `github.sha`.
       - name: Build modules
         run: pnpm run build-npm-packages
+        env:
+          AD4M_EXECUTOR_SNAPSHOT: ${{ github.event.pull_request.head.sha || github.sha }}
 
       # @coasys/ad4m-executor: the web executor (Rust for wasm32) and the assets Connect's
       # "Run ADAM in this browser" fetches, so an app copies them from the snapshot of the same

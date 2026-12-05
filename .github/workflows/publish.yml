@@ -434,6 +434,17 @@ jobs:
       - name: Build modules
         run: pnpm run build-npm-packages
 
+      # @coasys/ad4m-executor is the web executor's Wasm — a Rust build, so `build-npm-packages`
+      # does not make it. It is what a released connect fetches for "Run ADAM in this browser".
+      # The image has the wasm32 target; the wasm-bindgen CLI must be the Cargo.lock version.
+      - name: Build the web executor package
+        run: |
+          WASM_BINDGEN=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)
+          if ! wasm-bindgen --version 2>/dev/null | grep -q " $WASM_BINDGEN\$"; then
+            cargo install wasm-bindgen-cli --version "$WASM_BINDGEN" --locked
+          fi
+          bash web-executor/npm/build.sh
+
       - name: Set NPM tag
         run: |
           if [ "$CONTAINS_PRERELEASE" = "true" ]; then
@@ -460,6 +471,14 @@ jobs:
         with:
           token: ${{ secrets.COASYS_NPM_TOKEN }}
           package: connect/package.json
+          tag: ${{ env.NPM_TAG }}
+          access: public
+
+      - name: Publish web-executor
+        uses: JS-DevTools/npm-publish@v1
+        with:
+          token: ${{ secrets.COASYS_NPM_TOKEN }}
+          package: web-executor/npm/package.json
           tag: ${{ env.NPM_TAG }}
           access: public
 
