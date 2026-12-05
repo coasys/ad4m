@@ -166,7 +166,7 @@ fn log_slow_broadcast(
         log::Level::Warn,
         "broadcast.slow",
         "perspective" => params.get("uuid").and_then(Value::as_str).unwrap_or_default(),
-        "did" => crate::api::ws_rpc::caller_label(ctx),
+        "did" => crate::api::rpc_session::caller_label(ctx),
         "payload_bytes" => params.get("payload").map_or(0, |p| p.to_string().len()),
         "perspective_lookup_ms" => phase_ms(phases, "perspective_lookup"),
         "sign_ms" => phase_ms(phases, "sign"),
