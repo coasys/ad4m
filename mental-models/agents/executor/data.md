@@ -36,7 +36,7 @@ Web executor (wasm32, in a page's dedicated Worker):
 |---|---|---|
 | agent file, profiles (`rt::fs`) | an in-memory map, written through to the page's file store: IndexedDB database `ad4m-web` in a browser, a directory on Node | yes, when a store is given and after `await flush()`: a write not yet flushed can be lost |
 | SQLite (`Ad4mDb`: settings, API keys, KelCache, perspective records, pending diffs) | the first that works: OPFS SAHPool, IndexedDB (`relaxed-idb`), a snapshot file in the file store (Node), `:memory:` | yes, except `memory` |
-| perspective link stores | in-memory Oxigraph | no (A3) |
+| perspective links | SQLite `link` rows (the durable copy); in-memory Oxigraph is the index rebuilt from them at boot | yes, with SQLite |
 
 1. Before `boot`, the Worker calls `restore_files(store)`: every stored file goes into `rt::fs`'s map, and the store is attached.
 2. `boot` reads a restored agent file in (`AgentService::load`). The agent is locked: its keystore opens only with `agent.unlock(passphrase)`.
@@ -45,6 +45,7 @@ Web executor (wasm32, in a page's dedicated Worker):
 5. After the files and before `boot`, the Worker calls `open_storage(persist)` (`web::db`). It installs the chosen VFS as SQLite's default, so `Ad4mDb`'s own `Connection::open` uses it. OPFS commits are synchronous (~2 ms each: batch hot writes in one transaction). IndexedDB commits are asynchronous: a tab killed ~100 ms after a write can lose it. The file-store snapshot is written a second after a change and on `files.flush`.
 6. One Worker owns the OPFS database. When OPFS exists but the pool does not install (another tab holds it), the choice is `memory`, never a second copy in IndexedDB. Multi-tab is A4.
 7. `boot` opens the stored perspectives (`perspectives::open_at_start`), as native `run()` does. `storage.status` (a worker op; `storage` from the browser's `startWebExecutor`) reports the backend and why each earlier one was skipped.
+8. Links (A3, `perspectives::link_rows`): each store write that lands (`write_link_diff`, a peer's diff in `persist_remote_diff`, an import) is mirrored into SQLite's `link` table in one transaction, with the proof's `anchor` and whether the write signed it (`own`). Opening a perspective at boot rebuilds its Oxigraph from those rows (`SparqlStore::reload_rows`), so each link gets back the verdict it had; the rows are marked migrated so the old rusqlite→SPARQL migration does not read them again as peers' links. On native builds the mirror does nothing: RocksDB is its own durable copy.
 
 </details>
 
@@ -58,6 +59,7 @@ Web executor (wasm32, in a page's dedicated Worker):
 - [rust-executor/src/db/grants.rs](../../../rust-executor/src/db/grants.rs): the `grants` table ([App grants](../access/app-grants.md)).
 - [rust-executor/src/utils.rs](../../../rust-executor/src/utils.rs): `ad4m_data_directory`, `languages_directory`.
 - [rust-executor/src/web/fs.rs](../../../rust-executor/src/web/fs.rs): the web executor's files (`restore`, `write`, `flush`); [web-executor/js/file-store.ts](../../../web-executor/js/file-store.ts): the IndexedDB store; [web-executor/js/node-file-store.ts](../../../web-executor/js/node-file-store.ts): the directory store.
+- [rust-executor/src/perspectives/link_rows.rs](../../../rust-executor/src/perspectives/link_rows.rs): the web executor's durable links (`mirror`, `restore`).
 - [rust-executor/src/web/db.rs](../../../rust-executor/src/web/db.rs): where the web executor's SQLite lives (`open_storage`, `open_database`, `flush`).
 
 </details>
