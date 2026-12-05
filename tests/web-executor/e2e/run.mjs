@@ -19,9 +19,9 @@
 //      storage reopens on OPFS (not the "held" memory fallback) and the data is there.
 //   3. a second browser context (a second user): its own executor and agent.
 //   4. two contexts join one neighbourhood through a local link-server
-//      (server-link-language) and see each other's links. Today the join and sync run, then
-//      the case SKIPs: Chromium has no `CompressionStream('brotli')`, which the language's
-//      commit format needs (see the TODO in the case).
+//      (server-link-language) and see each other's links. Chromium has no
+//      `CompressionStream('brotli')`, which the language's commit format needs: the Worker's
+//      Wasm brotli shim (web-executor/js/brotli-shim.ts) provides it.
 
 import { createRequire } from 'node:module';
 import { createServer } from 'node:http';
@@ -73,6 +73,9 @@ async function build() {
     outfile: path.join(out, 'worker.js'),
   });
   await copyFile(path.join(glue, 'web_executor_bg.wasm'), path.join(out, 'web_executor_bg.wasm'));
+  // The brotli shim's Wasm: brotli-wasm's web glue fetches it next to the Worker's script.
+  await copyFile(path.join(root, 'web-executor/js/node_modules/brotli-wasm/pkg.web/brotli_wasm_bg.wasm'),
+    path.join(out, 'brotli_wasm_bg.wasm'));
   await copyFile(path.join(root, 'web-executor/js/ad4m-host-shim.mjs'), path.join(out, 'ad4m-host-shim.mjs'));
   await writeFile(path.join(out, 'index.html'),
     '<!doctype html><meta charset="utf-8"><title>loading</title><script type="module" src="./page.js"></script>\n');
@@ -293,17 +296,10 @@ const cases = [
       await waitFor('B synced', synced(b, pb), 30000);
 
       // server-link-language seals each commit batch as brotli, then AES-GCM
-      // (src/encryption.ts `sealBatch`): `new CompressionStream('brotli')`. Node has it;
-      // Chromium (158) does not, with or without flags, so every commit fails in the browser
-      // and stays a pending diff. The format is inside the encryption, so the server cannot
-      // help.
-      // TODO(web exec): a brotli fallback (e.g. a Wasm brotli) or a versioned codec in the
-      // sealed batch; then this branch goes and the case below runs in Chromium.
-      const brotli = await e(a, () => { try { new CompressionStream('brotli'); return null; } catch (err) { return err.message; } });
-      if (brotli) {
-        throw new Skip(`both contexts joined the room and reached SYNCED; the link exchange is blocked: ${brotli} ` +
-          '(server-link-language seals commits with brotli; TODO in run.mjs)');
-      }
+      // (src/encryption.ts `sealBatch`): `new CompressionStream('brotli')`. Chromium (158) has
+      // no brotli there; the Worker installs a Wasm one (web-executor/js/brotli-shim.ts).
+      const brotli = await e(a, () => { try { new CompressionStream('brotli'); return 'native'; } catch { return 'shim'; } });
+      console.log(`  (page brotli: ${brotli === 'native' ? 'native' : 'none; the Worker uses the Wasm shim'})`);
 
       const has = (page, uuid, target) => async () =>
         (await rpc(page, 'perspective.queryLinks', { uuid, query: { source: 'test://a5/nh' } }))

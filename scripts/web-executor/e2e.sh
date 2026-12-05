@@ -7,13 +7,14 @@
 #   - `build.sh web` (web-executor/pkg/web; needs the wasm-bindgen CLI of Cargo.lock's version);
 #     E2E_REBUILD=1 rebuilds it anyway (after a Rust change);
 #   - playwright-core into $E2E_DEPS (default ~/.cache/ad4m-web-e2e), outside the repo;
+#   - web-executor/js: `npm ci` (brotli-wasm, the Worker's brotli fallback);
 #   - link-server: `npm ci && npm run build` (esbuild for the bundles, and test 4's server).
 # The browser: $CHROMIUM, else playwright's own Chromium (`npx playwright install chromium`
 # in $E2E_DEPS), else `chromium`/`google-chrome` on the PATH.
 #
 # Test 4 (neighbourhood through the link-server) also needs server-link-language's deps
 # (`pnpm install` at the root) and the ad4m-ldk build; without them it SKIPs with the reason.
-# It SKIPs in Chromium today anyway: see the TODO in tests/web-executor/e2e/run.mjs.
+# In Chromium its commits go through the Worker's Wasm brotli (web-executor/js/brotli-shim.ts).
 #
 # Env passed through to run.mjs: E2E_ONLY, E2E_HEADED, E2E_VERBOSE, E2E_CORE_LOG, CHROMIUM.
 # Not in CI: no CI job installs a browser yet.
@@ -33,6 +34,10 @@ if [ ! -f "$DEPS/node_modules/playwright-core/package.json" ]; then
     mkdir -p "$DEPS"
     [ -f "$DEPS/package.json" ] || echo '{"private": true}' >"$DEPS/package.json"
     npm install --prefix "$DEPS" --no-audit --no-fund "playwright-core@$PLAYWRIGHT_VERSION"
+fi
+
+if [ ! -f web-executor/js/node_modules/brotli-wasm/package.json ]; then
+    (cd web-executor/js && npm ci --no-audit --no-fund)
 fi
 
 if [ ! -f link-server/dist/index.js ] || [ ! -d link-server/node_modules/esbuild ]; then
