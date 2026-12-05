@@ -317,6 +317,7 @@ async fn a_queued_call_errors_after_the_deadline_and_never_runs() {
         Duration::from_millis(100),
     );
     // The running call: a 300 ms sleep, started detached as the hung one.
+    let started = rt::time::Instant::now();
     rt::spawn(async move {
         let _ = host::call(TIMED, "sleep", vec![json!(300)]).await;
     });
@@ -327,10 +328,12 @@ async fn a_queued_call_errors_after_the_deadline_and_never_runs() {
         .await
         .expect_err("the queued caller gets the deadline error");
     assert!(error.to_string().contains("busy"), "{error}");
+    // Measured from the running call's start, as the deadline is: the 50 ms
+    // sleep above may overshoot, so the queued caller's own wait can be shorter.
     assert!(
-        waited.elapsed() >= Duration::from_millis(50),
+        started.elapsed() >= Duration::from_millis(100),
         "the caller gave up before the deadline: {:?}",
-        waited.elapsed()
+        started.elapsed()
     );
     // A new call while the running call is past the deadline fails at once.
     let waited = rt::time::Instant::now();
