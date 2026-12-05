@@ -26,6 +26,8 @@ export interface Tick {
   incarnation: string;
   connections?: { incarnation: string; at: number; ice: string }[];
   roster: string[];
+  /** Optional independent SDK participant list, checked alongside event-derived roster. */
+  participantIds?: string[];
   pairs: PairView[];
   intent: { audio: TrackIntent; video: TrackIntent };
   rebuilds: number;
@@ -149,7 +151,7 @@ export class Monitor {
     const violation: Violation = { id: `${String(this.violations.length + 1).padStart(3, "0")}-${rule}`, rule, at, user, detail };
     this.violations.push(violation);
     if (this.options.evidence !== false) {
-      const safe = (s: string) => s.replace(/[^\w.-]/g, "_");
+      const safe = (s: string) => s.replace(/[^\w.-]/g, "_").slice(0, 120);
       const dir = join(this.options.directory ?? "evidence", safe(this.options.run ?? "sfu-monitor"), violation.id);
       mkdirSync(dir, { recursive: true });
       writeFileSync(join(dir, "evidence.json"), JSON.stringify({
@@ -258,7 +260,7 @@ export class Monitor {
       if (this.seen.has(key)) continue;
       this.seen.add(key);
       const truth = [...this.membership].reverse().find((m) => m.at <= event.at);
-      if (truth && truth.users.has(tick.user) && [...truth.users].some((name) => truth.ids.get(name) === event.participantId)) this.fail("departure", event.at, key, `${tick.user} reported participant-left for still-joined ${event.participantId}`, tick.user);
+      if (truth && truth.users.has(tick.user) && [...truth.users].some((name) => (truth.ids.get(name) ?? this.latest.get(name)?.participantId) === event.participantId)) this.fail("departure", event.at, key, `${tick.user} reported participant-left for still-joined ${event.participantId}`, tick.user);
     }
   }
   private checkRoster(tick: Tick, expected: string[], from: number): void {
@@ -266,12 +268,12 @@ export class Monitor {
     if (!state || !same(state.expected, expected)) {
       state = { expected, since: from, matched: false }; this.roster.set(tick.user, state);
     }
-    if (tick.joined && same(tick.roster, expected)) {
+    if (tick.joined && same(tick.roster, expected) && (!tick.participantIds || same(tick.participantIds, expected))) {
       if (!state.matched) this.metrics.rosterConvergeMs.push(tick.at - state.since);
       state.matched = true; state.badSince = undefined;
     } else {
       state.badSince ??= state.matched ? from : state.since;
-      if (tick.at - state.badSince >= this.rules.rosterConvergeMs && !this.covered([tick.user, ...this.truth()], tick.at).length) this.fail("roster", tick.at, `${tick.user}:${state.badSince}`, `${tick.user} roster [${tick.roster}] != scenario [${expected}]`, tick.user);
+      if (tick.at - state.badSince >= this.rules.rosterConvergeMs && !this.covered([tick.user, ...this.truth()], tick.at).length) this.fail("roster", tick.at, `${tick.user}:${state.badSince}`, `${tick.user} roster [${tick.roster}], participants [${tick.participantIds ?? tick.roster}] != scenario [${expected}]`, tick.user);
     }
   }
   private checkRpc(tick: Tick): void {
@@ -284,10 +286,11 @@ export class Monitor {
     }
     this.rpc = this.rpc.filter((r) => r.at >= tick.at - 20_000);
     const durations = this.rpc.filter((r) => r.user === tick.user).map((r) => r.ms);
-    const pending = tick.rpcInFlight.filter((r) => !this.covered([tick.user], tick.at).length).map((r) => tick.at - Math.max(r.start, ...this.faults.filter((w) => w.users.includes(tick.user) && w.end !== null && w.end >= r.start && w.end <= tick.at).map((w) => w.end! + (w.recoverMs ?? this.rules.recoverMs))));
+    const ages = (sample: Tick) => sample.rpcInFlight.filter(() => !this.covered([sample.user], sample.at).length).map((r) => sample.at - Math.max(r.start, ...this.faults.filter((w) => w.users.includes(sample.user) && w.end !== null && w.end >= r.start && w.end <= sample.at).map((w) => w.end! + (w.recoverMs ?? this.rules.recoverMs))));
+    const pending = ages(tick);
     const values = [...durations, ...pending];
     const p95 = percentile(values, .95), max = Math.max(0, ...values);
-    const all = [...this.rpc.map((r) => r.ms), ...pending];
+    const all = [...this.rpc.map((r) => r.ms), ...[...this.latest.values()].flatMap(ages)];
     this.metrics.rpc = { p50: percentile(all, .5), p95: percentile(all, .95), max: Math.max(this.metrics.rpc.max, max) };
     if (p95 > this.rules.rpcP95Ms || max > this.rules.rpcMaxMs) this.fail("rpc", tick.at, tick.user, `${tick.user}: signalling p95 ${p95}ms, max ${max}ms (in-flight ages included)`, tick.user);
   }

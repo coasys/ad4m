@@ -3,6 +3,7 @@ import type { Failure, Rebuild, RpcLatency, RpcPending, Tick } from "./invariant
 export type Telemetry = ReturnType<typeof createTelemetry>;
 export function createTelemetry(api: any) {
   let next = 0;
+  const rpcEpoch = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   let incarnation = 0;
   let participantId: string | null = null;
   let explicitJoin = true;
@@ -14,6 +15,7 @@ export function createTelemetry(api: any) {
   const failures: Failure[] = [];
   const left: Tick["left"] = [];
   const roster = new Set<string>();
+  let observedSession: any;
   const intent: Tick["intent"] = { audio: "receive-only", video: "receive-only" };
   const ice = new Map<object, string>();
   const methods: Record<string, string> = {
@@ -33,7 +35,7 @@ export function createTelemetry(api: any) {
     if (typeof api[name] !== "function") continue;
     const original = api[name].bind(api);
     api[name] = async (...args: any[]) => {
-      const start = Date.now(), id = String(++next);
+      const start = Date.now(), id = `${rpcEpoch}:${++next}`;
       pending.set(id, { id, method, start });
       if (name === "sfuCallJoin") {
         if (!explicitJoin) rebuild("SFU requested another join for the active call");
@@ -56,6 +58,7 @@ export function createTelemetry(api: any) {
       intent.audio = audio ? "send" : "receive-only"; intent.video = video ? "send" : "removed";
     },
     attach(session: any) {
+      observedSession = session;
       const key = (p: any) => p.participantId ?? p.did ?? p.agentDid;
       session.on("participant-joined", (p: any) => roster.add(key(p)));
       session.on("participant-left", (p: any) => { roster.delete(key(p)); left.push({ at: Date.now(), participantId: key(p) }); });
@@ -80,12 +83,12 @@ export function createTelemetry(api: any) {
         };
       }
     },
-    read(): Pick<Tick, "participantId" | "incarnation" | "connections" | "rebuilds" | "rebuildEvents" | "failures" | "left" | "roster" | "ice" | "rpcLatencyMs" | "rpcInFlight" | "intent"> {
+    read(): Pick<Tick, "participantId" | "incarnation" | "connections" | "rebuilds" | "rebuildEvents" | "failures" | "left" | "roster" | "participantIds" | "ice" | "rpcLatencyMs" | "rpcInFlight" | "intent"> {
       // Events are cumulative within this evidence horizon; repeated reads never consume them.
       const cutoff = Date.now() - 20_000;
       for (const list of [completed, failures, left] as { at: number }[][]) while (list.length && list[0].at < cutoff) list.shift();
       return { connections: [...connections].filter(([pc]) => pc.connectionState !== "closed").map(([pc, c]) => ({ ...c, ice: pc.iceConnectionState })), participantId, incarnation: String(incarnation), rebuilds: incarnation, rebuildEvents: [...rebuildEvents], failures: [...failures],
-        left: [...left], roster: [...roster], ice: [...ice.values()], rpcLatencyMs: [...completed], rpcInFlight: [...pending.values()], intent: { ...intent } };
+        left: [...left], roster: [...roster], participantIds: (observedSession?.participants ?? []).map((p: any) => p.participantId ?? p.did ?? p.agentDid), ice: [...ice.values()], rpcLatencyMs: [...completed], rpcInFlight: [...pending.values()], intent: { ...intent } };
     },
   };
 }

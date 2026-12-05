@@ -277,7 +277,8 @@ describe("SFU probe telemetry", () => {
       const telemetry = createTelemetry(api);
       const result = api.sfuCallResume();
       await clock.tickAsync(150);
-      expect(telemetry.read().rpcInFlight).to.deep.equal([{ id: "1", method: "sfu.callResume", start: 0 }]);
+      expect(telemetry.read().rpcInFlight).to.have.length(1);
+      expect(telemetry.read().rpcInFlight[0]).to.include({ method: "sfu.callResume", start: 0 });
       answer("resumed"); expect(await result).to.equal("resumed");
       expect(telemetry.read().rpcInFlight).to.deep.equal([]);
       expect(telemetry.read().rpcLatencyMs[0].ms).to.equal(150);
@@ -294,5 +295,19 @@ describe("SFU probe telemetry", () => {
     expect(telemetry.read().participantId).to.equal("p2");
     telemetry.beginJoin("mesh-device", true, false); await api.sfuCallJoin();
     expect(telemetry.read().rebuilds).to.equal(1);
+  });
+});
+
+describe("SFU Monitor roster sources", () => {
+  it("checks the participant list even when the event roster is correct", () => {
+    const { feed, violations } = setup();
+    const missing = (t: Tick[]) => { t[0].participantIds = []; };
+    feed(0, missing); feed(101, missing);
+    expect(violations("roster")).to.have.length(1);
+  });
+  it("keeps pending RPC ages in aggregate metrics when the last sampled user is healthy", () => {
+    const { feed, monitor } = setup(); feed(0);
+    feed(150, (t) => { t[0].rpcInFlight = [{ id: "pending", method: "sfu.callResume", start: 1 }]; });
+    expect(monitor.result().metrics.rpc.p95).to.equal(149);
   });
 });
