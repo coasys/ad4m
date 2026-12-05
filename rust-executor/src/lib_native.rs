@@ -5,6 +5,7 @@ pub mod api;
 pub mod config;
 pub mod config_file;
 pub mod config_rpc;
+pub mod content_hash;
 pub mod email_service;
 pub mod entanglement_service;
 pub mod exit;
