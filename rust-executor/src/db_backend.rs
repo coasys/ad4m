@@ -378,6 +378,14 @@ macro_rules! ad4m_db_methods {
             fn is_perspective_migrated(&self, perspective_uuid: &str) -> Ad4mDbResult<bool>;
             fn mark_perspective_as_migrated(&self, perspective_uuid: &str) -> Ad4mDbResult<()>;
             fn delete_all_links_for_perspective(&self, perspective_uuid: &str) -> Ad4mDbResult<usize>;
+            fn apply_link_rows(
+                &self,
+                perspective_uuid: &str,
+                removals: &[LinkExpression],
+                additions: &[LinkExpression],
+                own: bool
+            ) -> Ad4mDbResult<()>;
+            fn get_link_rows(&self, perspective_uuid: &str) -> Ad4mDbResult<Vec<(LinkExpression, bool)>>;
             fn add_pending_diff(&self, perspective_uuid: &str, diff: &PerspectiveDiff) -> Ad4mDbResult<()>;
             fn get_pending_diffs(
                 &self,

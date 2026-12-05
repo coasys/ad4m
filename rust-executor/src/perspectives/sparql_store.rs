@@ -3763,8 +3763,15 @@ impl SparqlStore {
     /// store before. Do not reach for it to reorder or re-admit links in a
     /// live store.
     pub fn reload(&self, links: Vec<LinkExpression>) -> Result<(), Error> {
+        self.reload_rows(links.into_iter().map(|link| (link, false)).collect())
+    }
+
+    /// [`Self::reload`] with, per link, whether its write signed it (`own`, as
+    /// [`Self::add_link`] takes it): the web executor's rebuild from its link rows
+    /// (`perspectives::link_rows`), which gives each link back the verdict it was stored with.
+    pub fn reload_rows(&self, links: Vec<(LinkExpression, bool)>) -> Result<(), Error> {
         self.clear()?;
-        for link in &links {
+        for (link, own) in &links {
             if refuse_link_metadata(link).is_err() {
                 log::warn!(
                     "SPARQL reload: skipping a link in the metadata vocabulary: {} -[{}]-> {}",
@@ -3774,7 +3781,7 @@ impl SparqlStore {
                 );
                 continue;
             }
-            self.insert_link_triples(link, false)?;
+            self.insert_link_triples(link, *own)?;
         }
         // wasm32 stores are in memory: there is no flush and nothing to flush.
         #[cfg(not(target_arch = "wasm32"))]

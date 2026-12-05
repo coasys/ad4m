@@ -534,6 +534,13 @@ impl Ad4mDb {
         // fresh table.
         alter_add_column("ALTER TABLE tasks ADD COLUMN agent_did TEXT")?;
 
+        // The web executor's link rows (phase A3): Oxigraph is in memory on wasm32, so each
+        // link write is also a row here and a booting executor rebuilds the store from them.
+        // The signed anchor and whether the write signed it (`own`) are what the store needs
+        // to give a link back the verdict it had. Native builds never write these.
+        alter_add_column("ALTER TABLE link ADD COLUMN anchor INTEGER")?;
+        alter_add_column("ALTER TABLE link ADD COLUMN own INTEGER NOT NULL DEFAULT 0")?;
+
         // Add hosting columns to users table
         alter_add_column("ALTER TABLE users ADD COLUMN remaining_credits REAL DEFAULT 0")?;
         alter_add_column("ALTER TABLE users ADD COLUMN hot_wallet_address TEXT")?;
@@ -1753,6 +1760,91 @@ impl Ad4mDb {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// One link write of the web executor as rows (phase A3): `removals` deleted, then
+    /// `additions` written (a link already there is replaced, so a status change lands), with
+    /// its anchor and `own`. One transaction, so a write is one commit on OPFS.
+    pub fn apply_link_rows(
+        &self,
+        perspective_uuid: &str,
+        removals: &[LinkExpression],
+        additions: &[LinkExpression],
+        own: bool,
+    ) -> Ad4mDbResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for link in removals {
+            tx.execute(
+                "DELETE FROM link WHERE perspective = ?1 AND source = ?2 AND predicate = ?3 AND target = ?4 AND author = ?5 AND timestamp = ?6",
+                params![
+                    perspective_uuid,
+                    link.data.source,
+                    link.data.predicate.as_deref().unwrap_or(""),
+                    link.data.target,
+                    link.author,
+                    link.timestamp,
+                ],
+            )?;
+        }
+        for link in additions {
+            let status = serde_json::to_string(link.status.as_ref().unwrap_or(&LinkStatus::Shared))?;
+            tx.execute(
+                "INSERT OR REPLACE INTO link (perspective, source, predicate, target, author, timestamp, signature, key, status, anchor, own)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    perspective_uuid,
+                    link.data.source,
+                    link.data.predicate.as_deref().unwrap_or(""),
+                    link.data.target,
+                    link.author,
+                    link.timestamp,
+                    link.proof.signature,
+                    link.proof.key,
+                    status,
+                    link.proof.anchor.map(|a| a as i64),
+                    own,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The link rows of a perspective as [`Self::apply_link_rows`] wrote them: each link with
+    /// its status and anchor, and whether its write signed it.
+    pub fn get_link_rows(&self, perspective_uuid: &str) -> Ad4mDbResult<Vec<(LinkExpression, bool)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT source, predicate, target, author, timestamp, signature, key, status, anchor, own FROM link WHERE perspective = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![perspective_uuid], |row| {
+            let status: LinkStatus =
+                serde_json::from_str(&row.get::<_, String>(7)?).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        7,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
+            Ok((
+                LinkExpression {
+                    data: Link {
+                        source: row.get(0)?,
+                        predicate: Self::normalize_predicate(row.get(1)?),
+                        target: row.get(2)?,
+                    },
+                    proof: ExpressionProof {
+                        signature: row.get(5)?,
+                        key: row.get(6)?,
+                        anchor: row.get::<_, Option<i64>>(8)?.map(|a| a as u64),
+                    },
+                    author: row.get(3)?,
+                    timestamp: row.get(4)?,
+                    status: Some(status),
+                },
+                row.get::<_, bool>(9)?,
+            ))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     pub fn update_link(

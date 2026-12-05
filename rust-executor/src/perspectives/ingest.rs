@@ -104,6 +104,21 @@ impl PerspectiveInstance {
             additions,
             removals,
         };
+        // The durable copy on wasm32 (no-op on native): what the store took, and the links
+        // a tombstone retracted.
+        let retracted: Vec<LinkExpression> = effects
+            .retracted
+            .iter()
+            .cloned()
+            .map(LinkExpression::from)
+            .chain(applied.removals.iter().cloned())
+            .collect();
+        super::link_rows::mirror(
+            &self.persisted.load().uuid,
+            &retracted,
+            &applied.additions,
+            false,
+        );
         // The same rule as `write_link_diff`: a write that touches a shape
         // own link drops the cached shapes before it returns, so a peer that
         // never registered a class still reads it the moment its SHACL

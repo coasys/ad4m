@@ -53,6 +53,20 @@ impl PerspectiveInstance {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let stats = this.sparql_store.import_links_file(&path)?;
+            // wasm32: the store is in memory, so its links are written to SQLite again as
+            // rows (`link_rows`). An import is rare; it rewrites every row, in one write.
+            #[cfg(target_arch = "wasm32")]
+            {
+                let uuid = this.persisted.load().uuid.clone();
+                let links: Vec<crate::types::LinkExpression> = this
+                    .sparql_store
+                    .get_all_links(&crate::perspectives::sparql_store::EvalStop::none())?
+                    .into_iter()
+                    .map(crate::types::LinkExpression::from)
+                    .collect();
+                crate::perspectives::link_rows::forget(&uuid);
+                crate::perspectives::link_rows::mirror(&uuid, &[], &links, false);
+            }
             // In the write itself, with no await after the store write: a shape cached
             // from the old graph must not outlive the load.
             this.clear_shape_cache();
