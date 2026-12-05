@@ -9,15 +9,17 @@
 //! store into the map and attaches the store. From then on every [`write`] starts the store's
 //! `put` synchronously, so the store sees writes in call order (IndexedDB runs read-write
 //! transactions on one object store in the order they were created). Reads never wait on the
-//! store: the map is the truth while the Worker lives. [`flush`] waits for the pending puts
-//! and reports the first that failed. Without a store (Node tests, a page that gives none)
+//! store: the map is the truth while the Worker lives. Only unsettled puts are counted; a
+//! settled one is forgotten, and the first failure is latched. [`flush`] is a barrier: it
+//! waits until no put is unsettled (every concurrent flush waits on the same barrier), then
+//! reports the latched failure, once. Without a store (Node tests, a page that gives none)
 //! the map is all there is, and a reload loses it.
 //!
 //! What is stored is the bytes the executor wrote: the agent file's keystore is already
 //! encrypted with the agent's passphrase (the wallet), and nothing in it opens without
 //! `agent.unlock`. Profiles are public data.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -29,8 +31,12 @@ thread_local! {
     static FILES: RefCell<HashMap<PathBuf, Vec<u8>>> = RefCell::new(HashMap::new());
     /// The page's store, once `restore` attached it.
     static STORE: RefCell<Option<js_sys::Object>> = const { RefCell::new(None) };
-    /// Puts started and not yet awaited by `flush`, with their path.
-    static PENDING: RefCell<Vec<(PathBuf, js_sys::Promise)>> = const { RefCell::new(Vec::new()) };
+    /// How many puts are started and not yet settled.
+    static UNSETTLED: Cell<usize> = const { Cell::new(0) };
+    /// The first put that failed since the last flush reported one.
+    static FIRST_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The flushes waiting for `UNSETTLED` to reach 0: their promises' resolve functions.
+    static WAITERS: RefCell<Vec<js_sys::Function>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Whether a file is stored at `path`.
@@ -134,19 +140,26 @@ pub async fn restore(store: js_sys::Object) -> Result<usize, String> {
     Ok(count)
 }
 
-/// Waits for every put started so far. Fails with the first failed put's path and error
-/// (each failure is reported once). `Ok` at once without a store.
+/// Waits until no put is unsettled: every put started before the call, and any started while
+/// it waits. Concurrent flushes wait on the same barrier. Fails with the first failed put's
+/// path and error since the last failed flush (each failure is reported once, to one flush).
+/// `Ok` at once without a store.
 pub async fn flush() -> Result<(), String> {
-    let pending = PENDING.with(|pending| std::mem::take(&mut *pending.borrow_mut()));
-    let mut first_error = None;
-    for (path, promise) in pending {
-        if let Err(e) = JsFuture::from(promise).await {
-            first_error.get_or_insert_with(|| {
-                format!("file store put {}: {}", path.display(), js_text(&e))
-            });
-        }
+    if UNSETTLED.with(Cell::get) > 0 {
+        let barrier = js_sys::Promise::new(&mut |resolve, _reject| {
+            WAITERS.with(|waiters| waiters.borrow_mut().push(resolve))
+        });
+        // The barrier only resolves.
+        let _ = JsFuture::from(barrier).await;
     }
-    first_error.map_or(Ok(()), Err)
+    FIRST_ERROR
+        .with(|error| error.borrow_mut().take())
+        .map_or(Ok(()), Err)
+}
+
+/// How many puts are started and not yet settled (tests).
+pub fn unsettled_puts() -> usize {
+    UNSETTLED.with(Cell::get)
 }
 
 fn put(path: &Path, contents: &[u8]) {
@@ -166,15 +179,27 @@ fn put(path: &Path, contents: &[u8]) {
         Err(e) => js_sys::Promise::reject(&JsValue::from_str(&e)),
     };
     let display = path.display().to_string();
-    // Logged when it fails, so a write that nobody flushes is not silent (and the rejection
-    // is never unhandled).
-    let watched = promise.clone();
+    UNSETTLED.with(|n| n.set(n.get() + 1));
+    // Settles the put: logs and latches a failure (so a write nobody flushes is not silent,
+    // and the rejection is never unhandled), then opens the barrier when it was the last.
     wasm_bindgen_futures::spawn_local(async move {
-        if let Err(e) = JsFuture::from(watched).await {
-            log::error!("rt::fs: could not persist {display}: {}", js_text(&e));
+        if let Err(e) = JsFuture::from(promise).await {
+            let message = format!("file store put {display}: {}", js_text(&e));
+            log::error!("rt::fs: could not persist: {message}");
+            FIRST_ERROR.with(|error| {
+                error.borrow_mut().get_or_insert(message);
+            });
+        }
+        let left = UNSETTLED.with(|n| {
+            n.set(n.get() - 1);
+            n.get()
+        });
+        if left == 0 {
+            for resolve in WAITERS.with(|waiters| std::mem::take(&mut *waiters.borrow_mut())) {
+                let _ = resolve.call0(&JsValue::UNDEFINED);
+            }
         }
     });
-    PENDING.with(|pending| pending.borrow_mut().push((path.to_path_buf(), promise)));
 }
 
 fn method(store: &js_sys::Object, name: &str) -> Result<js_sys::Function, String> {

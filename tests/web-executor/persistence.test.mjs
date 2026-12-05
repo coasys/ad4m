@@ -9,7 +9,7 @@
 //   node tests/web-executor/persistence.test.mjs
 
 import { fileURLToPath } from 'node:url';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -43,6 +43,12 @@ const cases = [
     await host.call('files.flush');
     const stored = (await readdir(dir)).map(decodeURIComponent);
     if (!stored.some((p) => p.endsWith('agent.json'))) fail(`stored: ${stored}`);
+    const dirMode = (await stat(dir)).mode & 0o777;
+    if (dirMode !== 0o700) fail(`dir mode ${dirMode.toString(8)}, want 700`);
+    for (const name of await readdir(dir)) {
+      const mode = (await stat(path.join(dir, name))).mode & 0o777;
+      if (mode !== 0o600) fail(`${name} mode ${mode.toString(8)}, want 600`);
+    }
     await host.terminate();
     return `generated ${did.slice(0, 20)}…, stored ${stored.length} file(s)`;
   }],
@@ -69,6 +75,41 @@ const cases = [
     if (link.author !== did) fail(`link author ${link.author}`);
     await host.terminate();
     return 'unlocked, signed a link';
+  }],
+  ['a replaced file keeps a stricter mode', async () => {
+    const { directoryFileStore } = await import(path.join(root, 'web-executor/js/node-file-store.ts'));
+    const d = await mkdtemp(path.join(tmpdir(), 'ad4m-web-a1-mode-'));
+    try {
+      const store = await directoryFileStore(path.join(d, 'files'));
+      const enc = (t) => new TextEncoder().encode(t);
+      await store.put('/w/agent.json', enc('a'));
+      const file = path.join(d, 'files', encodeURIComponent('/w/agent.json'));
+      await chmod(file, 0o400);
+      await store.put('/w/agent.json', enc('b'));
+      const mode = (await stat(file)).mode & 0o777;
+      if (mode !== 0o400) fail(`replaced mode ${mode.toString(8)}, want 400`);
+      const [[, bytes]] = await store.load();
+      if (new TextDecoder().decode(bytes) !== 'b') fail('content not replaced');
+      const dirMode = (await stat(path.join(d, 'files'))).mode & 0o777;
+      if (dirMode !== 0o700) fail(`dir mode ${dirMode.toString(8)}`);
+      return 'kept 400';
+    } finally {
+      await rm(d, { recursive: true, force: true });
+    }
+  }],
+  ['terminate reports a write that failed', async () => {
+    const ro = await mkdtemp(path.join(tmpdir(), 'ad4m-web-a1-ro-'));
+    try {
+      await start(ro);
+      await chmod(ro, 0o500);
+      await ad4m.agent.generate(PASSPHRASE);
+      const error = await host.terminate().then(() => null, (e) => e);
+      if (!error) fail('terminate resolved although the write failed');
+      return `rejected: ${String(error.message ?? error).slice(0, 60)}`;
+    } finally {
+      await chmod(ro, 0o700);
+      await rm(ro, { recursive: true, force: true });
+    }
   }],
   ['no store starts empty', async () => {
     await start(null);
