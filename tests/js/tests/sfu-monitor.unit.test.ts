@@ -69,6 +69,19 @@ describe("SFU Monitor", () => {
     expect(violations("media")).to.have.length(2);
     expect(violations("asymmetric")).to.have.length(1);
   });
+  it("explicit receiver connection replacement starts a new counter baseline", () => {
+    const { feed, violations } = setup();
+    const connection = (id: string, at: number) => ({ incarnation: id, at, ice: "connected", session: 1, peers: ["sfu"] });
+    feed(0, (t) => { t[0].connections = [connection("1", 0)]; }, 100);
+    feed(50, (t) => { t[0].connections = [connection("1", 0)]; }, 150);
+    feed(150, (t) => {
+      t[0].connections = [connection("1", 0), connection("2", 150)];
+      t[0].failures = [{ at: 149, kind: "ice", reason: "failed before replacement" }];
+      for (const p of t[0].pairs) p.audioPkts = p.videoPkts = p.videoFrames = 1;
+    });
+    expect(violations("media")).to.deep.equal([]);
+    expect(violations("rebuild")).to.deep.equal([]);
+  });
   it("requires fresh media by the recovery deadline, including missing pairs", () => {
     const { feed, monitor, violations } = setup(); feed(0);
     monitor.addFault({ id: "f", kind: "loss", users: ["a"], start: 10, end: 100 });

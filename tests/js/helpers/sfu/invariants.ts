@@ -94,6 +94,10 @@ interface PairState {
 }
 const percentile = (ns: number[], p: number): number => ns.length ? [...ns].sort((a, b) => a - b)[Math.max(0, Math.ceil(ns.length * p) - 1)] : 0;
 const same = (a: string[], b: string[]) => [...a].sort().join("\0") === [...b].sort().join("\0");
+const pairKey = (tick: Tick, sender: string, id?: string | null): string => {
+  const connection = tick.connections?.filter((c) => c.peers.includes("sfu") || !!id && c.peers.includes(id)).slice(-1)[0];
+  return `${tick.user}/${tick.participantId}/${connection ? `${connection.session}:${connection.incarnation}` : tick.incarnation}/${sender}/${id ?? "pending"}`;
+};
 /** The counter comparison shared by adapters' readiness assertions and the Monitor. */
 export function mediaGrowth(before: PairView | undefined, now: PairView | undefined, intent = { audio: "send" as TrackIntent, video: "send" as TrackIntent }): string[] {
   const problems: string[] = [];
@@ -194,7 +198,7 @@ export class Monitor {
         const source = this.latest.get(sender);
         const id = source?.participantId;
         const intent: Tick["intent"] = source?.intent ?? { audio: "send", video: "send" };
-        const key = `${tick.user}/${sender}/${id ?? "pending"}`;
+        const key = pairKey(tick, sender, id);
         livePairs.add(key);
         const current = tick.pairs.find((p) => p.sender === id);
         let state = this.pairs.get(key);
@@ -235,8 +239,8 @@ export class Monitor {
           if (!w.users.includes(tick.user) && !w.users.includes(sender)) continue;
           if (judgedGrowth && from >= w.start && tick.at <= (w.end === null ? Infinity : w.end + (w.recoverMs ?? this.rules.recoverMs))) this.judged.add(w.id);
         }
-        // A missing observation is not a new counter generation. Participant-id
-        // replacement gets its own pair state; absence keeps the last baseline.
+        // Only an explicit identity/connection replacement starts new counters.
+        // Absence keeps the last baseline.
         if (current) state.previous = current;
         state.at = tick.at;
         state.history = state.history.filter((b) => b.at >= tick.at - 20_000);
@@ -414,7 +418,7 @@ export class Monitor {
       }
       for (const sender of others) {
         const source = this.latest.get(sender);
-        const pair = this.pairs.get(`${user}/${sender}/${source?.participantId ?? "pending"}`);
+        const pair = this.pairs.get(pairKey(tick, sender, source?.participantId));
         if ((!source || source.intent.audio === "send" || source.intent.video === "send") && (!pair || [pair.audio, pair.video].some((t) => t.intent === "send" && !t.ready))) {
           this.fail("media", at, `unfinished:${user}/${sender}`, `${user}: run ended without initial media from ${sender}`, user);
         }
