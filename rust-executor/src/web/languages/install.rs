@@ -398,10 +398,12 @@ fn set_system_language(slot: SystemSlot, address: String) {
     });
 }
 
-/// The language language's channel address: the hash of the seed's bundle —
-/// what `save_language_bundle` computes for it on native.
+/// The language language's channel address: the legacy-format hash of the
+/// seed's bundle. Native saves the embedded language language under
+/// `legacy_content_hash` too, whatever `content_hash` produces: that is the
+/// address the seed and the language language's own store know it by.
 fn language_language_address(seed: &BootSeed) -> String {
-    language_hash(&seed.language_language_bundle)
+    crate::content_hash::legacy_content_hash(&seed.language_language_bundle)
 }
 
 // ── The pipelines ──
