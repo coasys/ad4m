@@ -4360,10 +4360,21 @@ impl PerspectiveInstance {
         );
         match self.sparql_store.apply_diff(&removals, &additions, own) {
             Ok(()) => {
+                // The durable copy on wasm32 (no-op on native), before any await. A row the
+                // store holds but SQLite did not take fails the write (and is latched for
+                // `web::db::flush`): it would be gone after a restart.
+                let mirrored = super::link_rows::mirror(
+                    &self.persisted.load().uuid,
+                    &self.sparql_store,
+                    &removals,
+                    &additions,
+                    own,
+                );
                 if touches {
                     self.clear_shape_cache();
                 }
                 crate::metrics::record_link_writes(&self.metrics, additions.len(), removals.len());
+                mirrored?;
                 return Ok(effects);
             }
             Err(e) => log::warn!(
@@ -4374,15 +4385,15 @@ impl PerspectiveInstance {
         }
 
         // Removals first
-        let mut removed = 0;
+        let mut removed = Vec::new();
         for removal in &removals {
             match self.sparql_store.remove_link(removal) {
-                Ok(_) => removed += 1,
+                Ok(_) => removed.push(removal.clone()),
                 Err(e) => log::warn!("Failed to remove link from SPARQL store: {:?}", e),
             }
         }
         // Additions after
-        let mut added = 0;
+        let mut added = Vec::new();
         for addition in &additions {
             let write = if own {
                 self.sparql_store.add_link(addition)
@@ -4390,14 +4401,23 @@ impl PerspectiveInstance {
                 self.sparql_store.add_link_supplied(addition)
             };
             match write {
-                Ok(_) => added += 1,
+                Ok(_) => added.push(addition.clone()),
                 Err(e) => log::warn!("Failed to add link to SPARQL store: {:?}", e),
             }
         }
+        // Only what the store took goes to the durable copy.
+        let mirrored = super::link_rows::mirror(
+            &self.persisted.load().uuid,
+            &self.sparql_store,
+            &removed,
+            &added,
+            own,
+        );
         if touches {
             self.clear_shape_cache();
         }
-        crate::metrics::record_link_writes(&self.metrics, added, removed);
+        crate::metrics::record_link_writes(&self.metrics, added.len(), removed.len());
+        mirrored?;
 
         // EXPERIMENT: removed per-write flush. The fix-branch added a flush
         // call here to reclaim memtable memory, but flushing on EVERY single

@@ -35,6 +35,7 @@ mod interpretation_e2e;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod interpretation_harness_e2e;
+pub mod link_rows;
 // `pub(crate)` so test modules outside `perspectives` (e.g. the MCP flow
 // tools, which read flow state through the same loaders) can seed a real
 // `PerspectiveInstance` instead of duplicating the setup. Still `#[cfg(test)]`,
@@ -185,6 +186,27 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
         // Spawn async task to initialize perspective
         tasks.push(crate::rt::spawn(async move {
             let p = PerspectiveInstance::new(handle_clone.clone(), None);
+
+            // wasm32: the store is in memory; rebuild it from the link rows in SQLite
+            // (`link_rows`, phase A3). Native stores are on disk. The rows are this
+            // executor's own, not a pre-SPARQL store: the migration below must not read them
+            // again (as peers' links, which would drop the verdict of the agent's own links).
+            #[cfg(target_arch = "wasm32")]
+            match link_rows::restore(&handle_clone.uuid, &p.sparql_store).and_then(|n| {
+                crate::db_backend::db_backend().mark_perspective_as_migrated(&handle_clone.uuid)?;
+                Ok(n)
+            }) {
+                Ok(0) => {}
+                Ok(n) => log::info!("Rebuilt {} link(s) of {} from SQLite", n, handle_clone.uuid),
+                Err(e) => {
+                    log::error!(
+                        "Not opening perspective {}: its links could not be read from SQLite: {}",
+                        handle_clone.uuid,
+                        e
+                    );
+                    return;
+                }
+            }
 
             // Run literal:// → literal: URI migration (idempotent)
             match migration::migrate_links_from_rusqlite_to_sparql(

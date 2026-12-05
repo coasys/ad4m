@@ -240,6 +240,38 @@ pub(crate) fn link_identity(
     )
 }
 
+/// Which link row (phase A3): the link's identity as Oxigraph keys it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkRowKey {
+    pub source: String,
+    pub predicate: String,
+    /// The target as the store normalises it (`sparql_store::canonical_target`).
+    pub target_key: String,
+    pub author: String,
+    pub timestamp: String,
+}
+
+/// A link row (phase A3): the link as the store kept it (its proof, the signed target bytes
+/// and its status), keyed on `target_key`, and whether the write that stored it signed it.
+#[derive(Clone, Debug)]
+pub struct LinkRow {
+    pub link: LinkExpression,
+    pub target_key: String,
+    pub own: bool,
+}
+
+impl LinkRow {
+    pub fn key(&self) -> LinkRowKey {
+        LinkRowKey {
+            source: self.link.data.source.clone(),
+            predicate: self.link.data.predicate.clone().unwrap_or_default(),
+            target_key: self.target_key.clone(),
+            author: self.link.author.clone(),
+            timestamp: self.link.timestamp.clone(),
+        }
+    }
+}
+
 pub struct Ad4mDb {
     conn: Connection,
 }
@@ -533,6 +565,24 @@ impl Ad4mDb {
         // column (a v0.12.0 data folder). Appended last so its `SELECT *` position matches a
         // fresh table.
         alter_add_column("ALTER TABLE tasks ADD COLUMN agent_did TEXT")?;
+
+        // The web executor's link rows (phase A3): Oxigraph is in memory on wasm32, so each
+        // link write is also a row here and a booting executor rebuilds the store from them.
+        // The signed anchor and whether the write signed it (`own`) are what the store needs
+        // to give a link back the verdict it had. Native builds never write these.
+        alter_add_column("ALTER TABLE link ADD COLUMN anchor INTEGER")?;
+        alter_add_column("ALTER TABLE link ADD COLUMN own INTEGER NOT NULL DEFAULT 0")?;
+        // The target as Oxigraph normalises it (`literal:` targets re-encoded): the row's key,
+        // while `target` keeps the signed bytes. NULL on rows from before, which key on `target`.
+        alter_add_column("ALTER TABLE link ADD COLUMN target_key TEXT")?;
+        // The rows' identity as the canonical lookups (`LINK_ROW_OWN_SQL`,
+        // `LINK_ROW_DELETE_SQL`) spell it, so a write finds its row by index instead of
+        // scanning its source/predicate group (`link_unique_idx` keys the raw target).
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS link_key_idx
+             ON link (perspective, source, predicate, author, timestamp, COALESCE(target_key, target))",
+            [],
+        )?;
 
         // Add hosting columns to users table
         alter_add_column("ALTER TABLE users ADD COLUMN remaining_credits REAL DEFAULT 0")?;
@@ -1753,6 +1803,165 @@ impl Ad4mDb {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// One link write of the web executor as rows (phase A3): `removals` deleted, then
+    /// `additions` written, each replacing the row of the same link. A row is keyed on the
+    /// link's identity as Oxigraph keys it (author, source, predicate, timestamp and the
+    /// normalised target, [`LinkRow::target_key`]), so a removal by another spelling of the
+    /// same target finds it. `own` is never downgraded: a row stays `own` while its proof is
+    /// the one that write signed. One transaction, so a write is one commit on OPFS.
+    pub fn apply_link_rows(
+        &self,
+        perspective_uuid: &str,
+        removals: &[LinkRowKey],
+        additions: &[LinkRow],
+    ) -> Ad4mDbResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for key in removals {
+            Self::delete_link_row(&tx, perspective_uuid, key)?;
+        }
+        for row in additions {
+            let own = row.own || Self::stored_own(&tx, perspective_uuid, row)?;
+            Self::delete_link_row(&tx, perspective_uuid, &row.key())?;
+            Self::insert_link_row(&tx, perspective_uuid, row, own)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every row of a perspective replaced by `rows` (an import), in one transaction: a
+    /// failure leaves the rows as they were. A link whose row was `own` with the same proof
+    /// stays `own`.
+    pub fn replace_link_rows(&self, perspective_uuid: &str, rows: &[LinkRow]) -> Ad4mDbResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut owned = Vec::with_capacity(rows.len());
+        for row in rows {
+            owned.push(row.own || Self::stored_own(&tx, perspective_uuid, row)?);
+        }
+        tx.execute(
+            "DELETE FROM link WHERE perspective = ?1",
+            params![perspective_uuid],
+        )?;
+        for (row, own) in rows.iter().zip(owned) {
+            Self::insert_link_row(&tx, perspective_uuid, row, own)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether the stored row of `row`'s link is `own` with the same proof.
+    fn stored_own(
+        tx: &rusqlite::Transaction<'_>,
+        perspective_uuid: &str,
+        row: &LinkRow,
+    ) -> Ad4mDbResult<bool> {
+        let key = row.key();
+        let found: Option<bool> = tx
+            .query_row(
+                LINK_ROW_OWN_SQL,
+                params![
+                    perspective_uuid,
+                    key.source,
+                    key.predicate,
+                    key.author,
+                    key.timestamp,
+                    key.target_key,
+                    row.link.proof.signature,
+                    row.link.proof.key,
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.unwrap_or(false))
+    }
+
+    fn delete_link_row(
+        tx: &rusqlite::Transaction<'_>,
+        perspective_uuid: &str,
+        key: &LinkRowKey,
+    ) -> Ad4mDbResult<()> {
+        tx.execute(
+            LINK_ROW_DELETE_SQL,
+            params![
+                perspective_uuid,
+                key.source,
+                key.predicate,
+                key.author,
+                key.timestamp,
+                key.target_key,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn insert_link_row(
+        tx: &rusqlite::Transaction<'_>,
+        perspective_uuid: &str,
+        row: &LinkRow,
+        own: bool,
+    ) -> Ad4mDbResult<()> {
+        let link = &row.link;
+        let status = serde_json::to_string(link.status.as_ref().unwrap_or(&LinkStatus::Shared))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO link (perspective, source, predicate, target, author, timestamp, signature, key, status, anchor, own, target_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                perspective_uuid,
+                link.data.source,
+                link.data.predicate.as_deref().unwrap_or(""),
+                link.data.target,
+                link.author,
+                link.timestamp,
+                link.proof.signature,
+                link.proof.key,
+                status,
+                link.proof.anchor.map(|a| a as i64),
+                own,
+                row.target_key,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The link rows of a perspective as [`Self::apply_link_rows`] wrote them: each link with
+    /// its status and anchor, and whether its write signed it.
+    pub fn get_link_rows(
+        &self,
+        perspective_uuid: &str,
+    ) -> Ad4mDbResult<Vec<(LinkExpression, bool)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT source, predicate, target, author, timestamp, signature, key, status, anchor, own FROM link WHERE perspective = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![perspective_uuid], |row| {
+            let status: LinkStatus =
+                serde_json::from_str(&row.get::<_, String>(7)?).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        7,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
+            Ok((
+                LinkExpression {
+                    data: Link {
+                        source: row.get(0)?,
+                        predicate: Self::normalize_predicate(row.get(1)?),
+                        target: row.get(2)?,
+                    },
+                    proof: ExpressionProof {
+                        signature: row.get(5)?,
+                        key: row.get(6)?,
+                        anchor: row.get::<_, Option<i64>>(8)?.map(|a| a as u64),
+                    },
+                    author: row.get(3)?,
+                    timestamp: row.get(4)?,
+                    status: Some(status),
+                },
+                row.get::<_, bool>(9)?,
+            ))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     pub fn update_link(
@@ -4491,8 +4700,45 @@ impl Ad4mDb {
     }
 }
 
+/// Whether a link's row is `own` with a given proof; keyed as `link_key_idx` indexes rows.
+const LINK_ROW_OWN_SQL: &str = "SELECT own FROM link WHERE perspective = ?1 AND source = ?2 AND predicate = ?3 AND author = ?4 AND timestamp = ?5
+   AND COALESCE(target_key, target) = ?6 AND signature = ?7 AND key = ?8 AND own = 1 LIMIT 1";
+/// Delete a link's row by its canonical identity; keyed as `link_key_idx` indexes rows.
+const LINK_ROW_DELETE_SQL: &str = "DELETE FROM link WHERE perspective = ?1 AND source = ?2 AND predicate = ?3 AND author = ?4 AND timestamp = ?5
+   AND COALESCE(target_key, target) = ?6";
+
 #[cfg(test)]
 mod tests {
+
+    /// Lal round 2 (#2092): the canonical row lookups use an index, not a scan of the
+    /// source/predicate group.
+    #[test]
+    fn link_row_lookups_use_the_canonical_key_index() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        for sql in [LINK_ROW_OWN_SQL, LINK_ROW_DELETE_SQL] {
+            let mut stmt = db
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let plan: Vec<String> = stmt
+                .query_map(
+                    rusqlite::params_from_iter(
+                        ["p", "s", "pr", "a", "t", "k", "sig", "key"]
+                            .iter()
+                            .take(stmt.parameter_count()),
+                    ),
+                    |r| r.get::<_, String>(3),
+                )
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            let plan = plan.join(" | ");
+            assert!(
+                plan.contains("USING INDEX link_key_idx") && plan.contains("<expr>=?"),
+                "{sql}: {plan}"
+            );
+        }
+    }
     use super::*;
     use crate::types::{Endpoint, EndpointKind, ExpressionProof, Link, LinkExpression, ModelType};
     use crate::types::{PerspectiveHandle, PerspectiveState};
