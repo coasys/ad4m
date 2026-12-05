@@ -97,14 +97,15 @@ const same = (a: string[], b: string[]) => [...a].sort().join("\0") === [...b].s
 /** The counter comparison shared by adapters' readiness assertions and the Monitor. */
 export function mediaGrowth(before: PairView | undefined, now: PairView | undefined, intent = { audio: "send" as TrackIntent, video: "send" as TrackIntent }): string[] {
   const problems: string[] = [];
+  const grew = (value: number | undefined, was: number | undefined) => Number.isFinite(value) && Number.isFinite(was) && value! > was!;
   if (intent.audio === "send") {
     const audio = now?.audioFrames ?? now?.audioPkts;
-    const was = before?.audioFrames ?? before?.audioPkts ?? 0;
-    if (audio === undefined || audio <= was) problems.push("audio counter did not grow");
+    const was = before ? before.audioFrames ?? before.audioPkts : 0;
+    if (!grew(audio, was)) problems.push("audio counter did not grow");
   }
   if (intent.video === "send") {
-    if (!now || now.audioFrames === undefined && now.videoPkts <= (before?.videoPkts ?? 0)) problems.push("video packets did not grow");
-    if (!now || now.videoFrames <= (before?.videoFrames ?? 0)) problems.push("video frames did not grow");
+    if (!now || now.audioFrames === undefined && !grew(now.videoPkts, before ? before.videoPkts : 0)) problems.push("video packets did not grow");
+    if (!grew(now?.videoFrames, before ? before.videoFrames : 0)) problems.push("video frames did not grow");
   }
   return problems;
 }

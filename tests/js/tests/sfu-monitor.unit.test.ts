@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import sinon from "sinon";
-import { Monitor, type Tick, type Rules } from "../helpers/sfu/invariants.js";
+import { Monitor, mediaGrowth, type Tick, type Rules } from "../helpers/sfu/invariants.js";
 import { createTelemetry } from "../helpers/sfu/telemetry.js";
 import { injectFault } from "../helpers/sfu/faults/inject.js";
 import { Call, all } from "../helpers/sfu/e2e/call.js";
@@ -324,6 +324,14 @@ describe("SFU Monitor sampling and fault continuity", () => {
 });
 
 describe("SFU Monitor decoded-frame adapter", () => {
+  it("unknown and non-finite counters never establish media growth", () => {
+    for (const field of ["audioPkts", "videoPkts", "videoFrames"] as const) for (const value of [undefined, NaN, Infinity]) {
+      const before = ticks(0)[0].pairs[0];
+      const after = ticks(50)[0].pairs[0];
+      expect(mediaGrowth(before, { ...after, [field]: value }).length).to.be.greaterThan(0);
+      expect(mediaGrowth({ ...before, [field]: value }, after).length).to.be.greaterThan(0);
+    }
+  });
   it("uses wrtc sink frames without pretending that they are packet counts", () => {
     const { feed, monitor } = setup();
     const decoded = (t: Tick[]) => { for (const tick of t) for (const p of tick.pairs) { p.audioFrames = p.audioPkts; p.audioPkts = p.videoPkts = 0; } };
