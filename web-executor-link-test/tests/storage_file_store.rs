@@ -1,4 +1,4 @@
-//! Phase A2: with no OPFS and no IndexedDB (Node) but a file store attached (phase A1), the
+//! Phase A2: with no OPFS (Node) but a file store attached (phase A1), the
 //! database lives in memory and its snapshot is a file of that store: restored from it before
 //! boot, written back after changes and on `flush`. The store is a JS fake that already holds
 //! a database with a `marker` table, as a Worker that ran before would have left it.
@@ -58,7 +58,19 @@ async fn the_database_snapshot_round_trips_through_the_file_store() {
     );
     assert!(opened.backend.persistent());
     let tried: Vec<&str> = opened.skipped.iter().map(|(b, _)| b.name()).collect();
-    assert_eq!(tried, ["opfs", "indexeddb"]);
+    // The snapshot (no record: an older build) is the owner, so OPFS is not even tried.
+    assert_eq!(tried, ["opfs"]);
+    assert!(
+        opened.skipped[0].1.contains("recorded"),
+        "{:?}",
+        opened.skipped
+    );
+    // The choice is recorded, so a later boot reopens this backend even if OPFS appears.
+    fs::flush().await.unwrap();
+    assert_eq!(
+        stored_bytes(db::OWNER_PATH).as_deref(),
+        Some(&b"file-store"[..])
+    );
 
     boot::boot("{}").expect("boot on the restored database");
     // The earlier run's row is there, beside the executor's own schema.

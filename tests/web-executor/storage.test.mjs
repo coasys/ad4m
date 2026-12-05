@@ -1,7 +1,7 @@
 // Phase A2: the web executor's SQLite database survives a Worker restart. Node has no OPFS and
 // no IndexedDB, so with a file store (`startWebExecutor({ files: dir })`) the database is an
 // in-memory SQLite whose snapshot is a file of that store; without one it is memory. The
-// browser's OPFS / IndexedDB rungs run the same Ad4mDb code on another VFS (spike:
+// browser's OPFS rung runs the same Ad4mDb code on another VFS (spike:
 // planning, A2). What persists here is what lives in SQLite: a perspective's record and,
 // since A3, its links (Oxigraph is in memory on wasm32 and is rebuilt from the link rows at
 // boot). One line per case; exit 0 when all pass.
@@ -38,8 +38,8 @@ const cases = [
     await start(dir);
     const status = await host.call('storage.status');
     if (status.backend !== 'file-store' || !status.persistent) fail(`storage: ${JSON.stringify(status)}`);
-    // Fallback order: OPFS, then IndexedDB, were tried first and said why not.
-    if (backends(status) !== 'opfs,indexeddb') fail(`skipped: ${JSON.stringify(status.skipped)}`);
+    // OPFS was tried first and said why not (no IndexedDB VFS: no owner guard, no barrier).
+    if (backends(status) !== 'opfs') fail(`skipped: ${JSON.stringify(status.skipped)}`);
     await ad4m.agent.generate(PASSPHRASE);
     const p = await ad4m.perspective.add('kept across restarts');
     uuid = p.uuid;
