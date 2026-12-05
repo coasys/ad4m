@@ -138,6 +138,8 @@ async fn the_embedded_language_language_serves_cidv1_and_legacy_addresses() {
     let cidv1_installed = LanguageController::install_language(cidv1.clone()).await;
     let legacy_installed = LanguageController::install_language(legacy.clone()).await;
     let unknown_source = controller.get_language_source("zNotAnAddress").await;
+    // 4. expressionGet on the language-language returns metadata for the bafk address.
+    let cidv1_expression = controller.get_expression(&ll, &cidv1).await;
 
     controller.system_addresses.lock().await.language_language = previous;
 
@@ -162,6 +164,13 @@ async fn the_embedded_language_language_serves_cidv1_and_legacy_addresses() {
         unknown_source.unwrap(),
         "",
         "an address in neither format is refused"
+    );
+    let expr = cidv1_expression
+        .expect("expressionGet on bafk… address must not error")
+        .expect("expressionGet on bafk… address must return Some");
+    assert!(
+        expr.to_string().contains(&cidv1),
+        "expressionGet metadata must contain the bafk address: {expr}"
     );
 
     for address in [&cidv1, &legacy, &ll] {
