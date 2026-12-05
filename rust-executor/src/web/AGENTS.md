@@ -15,8 +15,9 @@ Code that exists only in the web executor (`target_arch = "wasm32"`). Declared f
 | `prolog_service/` | `crate::prolog_service` without scryer: the items ring 2 names, same signatures as native, `PROLOG_MODE` `Disabled`; every query is an error ("Prolog is not available in the web executor"). Declared by path in `lib_wasm.rs` as `crate::prolog_service`. `python3 -I scripts/web-executor/check-prolog-stub.py` checks that every `prolog_service::` path ring 2 uses is here |
 
 Invariants:
-- Same names and methods as the tokio items `crate::rt` re-exports on native, so a call
-  site compiles on both targets unchanged.
+- Same names as the tokio items `crate::rt` re-exports on native. `JoinError` on both
+  targets has `is_cancelled` and `is_panic`. A wasm join has no panic payload
+  (`try_into_panic`, `into_panic` and `id` are native only), so `is_panic` is always false.
 - No threads: `spawn` needs no `Send`, `spawn_blocking` runs its closure at once.
 - Stubs return errors and never panic.
 
