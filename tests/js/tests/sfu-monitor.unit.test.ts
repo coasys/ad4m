@@ -311,3 +311,12 @@ describe("SFU Monitor roster sources", () => {
     expect(monitor.result().metrics.rpc.p95).to.equal(149);
   });
 });
+
+describe("SFU Monitor departed pairs", () => {
+  it("does not demand recovery of a pair the scenario explicitly removed", () => {
+    const { feed, monitor, truth, violations } = setup(); feed(0); feed(50);
+    monitor.addFault({ id: "f", kind: "cut", users: ["a"], start: 60, end: 100 });
+    truth.delete("c"); feed(101); feed(250); feed(301);
+    expect(violations("recovery")).to.deep.equal([]);
+  });
+});

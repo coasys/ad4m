@@ -77,6 +77,8 @@ export interface MonitorOptions {
   capture?: () => unknown;
 }
 interface PairState {
+  receiver: string;
+  sender: string;
   previous?: PairView;
   history: { pair: PairView; from: number; at: number }[];
   from: number;
@@ -195,7 +197,7 @@ export class Monitor {
         const current = tick.pairs.find((p) => p.sender === id);
         let state = this.pairs.get(key);
         if (!state || state.intent !== intentKey) {
-          state = { history: [], from, at: tick.at, audioAt: tick.at, videoAt: tick.at, ready: false, intent: intentKey, since: tick.at, grewAt: -Infinity, growthFrom: -Infinity };
+          state = { receiver: tick.user, sender, history: [], from, at: tick.at, audioAt: tick.at, videoAt: tick.at, ready: false, intent: intentKey, since: tick.at, grewAt: -Infinity, growthFrom: -Infinity };
           this.pairs.set(key, state);
         }
         const needed = intent.audio === "send" || intent.video === "send";
@@ -225,7 +227,7 @@ export class Monitor {
         if (current) state.history.push({ pair: current, from, at: tick.at });
       }
     }
-    for (const key of this.pairs.keys()) if (!livePairs.has(key) && batch.some((t) => key.startsWith(`${t.user}/`))) this.pairs.delete(key);
+    for (const [key, pair] of this.pairs) if (!truth.has(pair.receiver) || !truth.has(pair.sender) || !livePairs.has(key) && batch.some((t) => t.user === pair.receiver)) this.pairs.delete(key);
     for (const [receiver, rows] of dead) {
       const intended = rows.filter((r) => {
         const i = this.latest.get(r.sender)?.intent;
@@ -297,7 +299,7 @@ export class Monitor {
   private checkRecovery(at: number): void {
     for (const w of this.faults) {
       if (w.end === null || this.recovered.has(w.id)) continue;
-      const relevant = [...this.pairs].filter(([key]) => w.users.some((u) => key.startsWith(`${u}/`) || key.split("/")[1] === u));
+      const relevant = [...this.pairs].filter(([, p]) => w.users.includes(p.receiver) || w.users.includes(p.sender));
       const healthy = relevant.every(([, p]) => !p.intent.split("/").includes("send") || p.growthFrom >= w.end! && p.grewAt <= w.end! + (w.recoverMs ?? this.rules.recoverMs));
       if (at >= w.end && healthy && relevant.length) {
         this.recovered.add(w.id);
