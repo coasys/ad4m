@@ -9,6 +9,7 @@ The **web executor** is the wasm32 build of the executor crate (`ad4m-executor`,
 ## Parts
 - [Web executor boot](boot.md): in-memory start, `dispatch` of one RPC frame, and the six calls the smoke test makes.
 - [Web executor transport](transport.md): `Ad4mClient` on a `WorkerSocket`. One operator connection per socket, on the shared RPC loop.
+- [Web language host](languages.md): the typed channel through which the core calls the page's languages.
 - [Web executor stubs](stubs.md): languages, identity, Prolog, AI, Holochain, the SFU and the other modules this build does not run.
 
 <details><summary>How it works</summary>

@@ -10,7 +10,7 @@ A stub is the wasm32 stand-in for a module the [web executor](README.md) does no
 
 | Module | On wasm32 |
 |---|---|
-| `languages` | `capability`, `error` and `literal` are the native files. `load_core_system_languages` returns `Ok(())`: there is no system language to load. Every other `LanguageController` call returns a `LanguageError`. `Language` has an empty capability set: `has` is false, `commit` returns `None`, `sync` returns `Ok`. |
+| `languages` | `capability`, `error` and `literal` are the native files. A language the [web language host](languages.md) registered takes its calls through that channel. `load_core_system_languages` returns `Ok(())`: there is no system language to load. Every other `LanguageController` call returns a `LanguageError`. `Language` has the capability set the host reported: `has` answers for it, and a capability it lacks gets the native absent answer (`commit` returns `None`, `sync` returns `Ok`). |
 | `identity` | The signature check is real (`signature_holds`, then `verdict::judge`). There are no key logs. [Link verdicts](../../../perspectives/links/verdicts.md) states the rule. `service()` returns 503. `anchor_for` returns `None`. `admit_call` refuses every custody call. |
 | `prolog_service` | `PROLOG_MODE` is `Disabled`. A call on the service returns `Prolog is not available in the web executor`. |
 | `ai_service` | `AIService::global_instance` returns an error. No model server runs. |
