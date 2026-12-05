@@ -168,3 +168,63 @@ describe("SFU Monitor", () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
+
+describe("SFU Monitor sampling and fault continuity", () => {
+  it("keeps independent pairs accountable during another user's fault", () => {
+    const { feed, monitor, violations } = setup(); feed(0); feed(50);
+    monitor.addFault({ id: "f", kind: "cut", users: ["a"], start: 60, end: null });
+    feed(251, (t) => { const pair = t[1].pairs.find((p) => p.sender === "c-1")!; pair.videoFrames = 51; });
+    expect(violations("media")).to.have.length(1);
+    expect(violations("media")[0].user).to.equal("b");
+  });
+  it("a joiner is judged per pair once that pair carried media", () => {
+    const { feed, monitor, violations } = setup(); feed(0); feed(50);
+    monitor.addFault({ id: "f", kind: "lost-answer", users: ["a"], start: 60, end: null, uninterrupted: true });
+    // a-c already worked; a-b is still connecting. a-c must not lose its obligation.
+    feed(75, (t) => { t[0].pairs = t[0].pairs.filter((p) => p.sender === "c-1"); });
+    feed(251, (t) => { t[0].pairs = t[0].pairs.filter((p) => p.sender === "c-1"); t[0].pairs[0].videoFrames = 76; });
+    expect(violations("media").some((v) => v.detail.includes("from c"))).to.equal(true);
+  });
+  it("replaying cumulative departure and rebuild events does not duplicate violations", () => {
+    const { feed, monitor } = setup(); feed(0);
+    const events = (t: Tick[]) => {
+      t[0].left = [{ at: 25, participantId: "b-1" }];
+      t[0].rebuildEvents = [{ at: 25, incarnation: "1", reason: "unexpected" }];
+    };
+    feed(50, events); feed(75, events);
+    expect(monitor.result().violations.map((v) => v.rule)).to.deep.equal(["rebuild", "departure"]);
+  });
+  it("a brief uninterrupted window must have a growth observation, including its recovery", async () => {
+    const { monitor, feed } = setup(); feed(0);
+    monitor.addFault({ id: "f", kind: "cut", users: ["a"], start: 1, end: 2, uninterrupted: true });
+    const result = await monitor.stop();
+    expect(result.violations.some((v) => v.detail.includes("no evidence it flowed"))).to.equal(true);
+  });
+  it("a failed or hung probe is missing evidence, never a pass", async () => {
+    const clock = sinon.useFakeTimers();
+    try {
+      for (const tick of [() => Promise.reject(new Error("snapshot failed")), () => new Promise<Tick>(() => {})]) {
+        const monitor = new Monitor([{ name: "a", tick }], rules, () => new Set(["a"]), { evidence: false });
+        monitor.start(50);
+        await clock.tickAsync(101);
+        const ending = monitor.abort(); await clock.tickAsync(101); await ending;
+        expect(monitor.result().violations.some((v) => v.rule === "probe")).to.equal(true);
+      }
+    } finally { clock.restore(); }
+  });
+  it("untilJudged waits for evidence and has a bound when it is absent", async () => {
+    const clock = sinon.useFakeTimers();
+    try {
+      const { monitor, feed } = setup(); feed(0);
+      const window = { id: "f", kind: "cut", users: ["a"], start: 0, end: null, uninterrupted: true };
+      monitor.addFault(window);
+      let done = false;
+      const waiting = monitor.untilJudged(window, 500).then(() => { done = true; });
+      await clock.tickAsync(100); expect(done).to.equal(false);
+      feed(100); await clock.tickAsync(100); await waiting; expect(done).to.equal(true);
+      const unobserved = { ...window, id: "missing", start: 200 }; monitor.addFault(unobserved);
+      const missing = monitor.untilJudged(unobserved, 100).then(() => "passed", (e: Error) => e.message);
+      await clock.tickAsync(100); expect(await missing).to.contain("no sample inside cut");
+    } finally { clock.restore(); }
+  });
+});

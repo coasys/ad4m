@@ -1,0 +1,343 @@
+/** Shared, observer-independent call invariants. Truth and faults belong to the scenario. */
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { RUN_RECOVER_MS, GROWTH_MS, SAMPLE_MS, PROBE_MS } from "./faults/timing.js";
+
+export type TrackIntent = "send" | "muted" | "removed" | "receive-only";
+export interface PairView {
+  receiver: string;
+  /** Remote participant id, not an agent DID (two devices are two senders). */
+  sender: string;
+  audioPkts: number;
+  videoPkts: number;
+  videoFrames: number;
+}
+export interface Rebuild { at: number; incarnation: string; reason: string }
+export interface Failure { at: number; kind: "ice" | "sdp"; reason: string }
+export interface RpcPending { id: string; method: string; start: number }
+export interface RpcLatency extends RpcPending { at: number; ms: number }
+export interface Tick {
+  at: number;
+  user: string;
+  joined: boolean;
+  participantId: string | null;
+  incarnation: string;
+  roster: string[];
+  pairs: PairView[];
+  intent: { audio: TrackIntent; video: TrackIntent };
+  rebuilds: number;
+  rebuildEvents: Rebuild[];
+  failures: Failure[];
+  ice: string[];
+  rpcLatencyMs: RpcLatency[];
+  rpcInFlight: RpcPending[];
+  left: { at: number; participantId: string }[];
+  errors: string[];
+}
+export interface Probe { name: string; tick(): Promise<Tick> }
+export interface FaultWindow {
+  id: string;
+  kind: string;
+  users: string[];
+  start: number;
+  end: number | null;
+  recoverMs?: number;
+  /** Socket-only faults must not interrupt established media pairs. */
+  uninterrupted?: boolean;
+}
+export interface Rules { recoverMs: number; deadPairMs: number; rosterConvergeMs: number; rpcP95Ms: number; rpcMaxMs: number }
+export const DEFAULT_RULES: Rules = {
+  recoverMs: RUN_RECOVER_MS, deadPairMs: GROWTH_MS * 3,
+  // Includes the SFU's abrupt-loss grace and the mesh's stale-device timeout.
+  rosterConvergeMs: 100_000, rpcP95Ms: PROBE_MS, rpcMaxMs: 30_000,
+};
+export interface Violation { id: string; rule: "media" | "recovery" | "rebuild" | "roster" | "rpc" | "departure" | "asymmetric" | "probe"; at: number; user?: string; detail: string }
+export interface Metrics {
+  ticks: number;
+  rebuilds: number;
+  rpc: { p50: number; p95: number; max: number };
+  recoveryMs: Record<string, number[]>;
+  rosterConvergeMs: number[];
+  deadPairSeconds: number;
+  asymmetricEvents: number;
+}
+export interface MonitorOptions {
+  evidence?: boolean;
+  directory?: string;
+  run?: string;
+  seed?: number;
+  replay?: string;
+  schedule?: unknown;
+  capture?: () => unknown;
+}
+interface PairState {
+  previous?: PairView;
+  from: number;
+  at: number;
+  audioAt: number;
+  videoAt: number;
+  ready: boolean;
+  intent: string;
+  since: number;
+  grewAt: number;
+  growthFrom: number;
+}
+const percentile = (ns: number[], p: number): number => ns.length ? [...ns].sort((a, b) => a - b)[Math.max(0, Math.ceil(ns.length * p) - 1)] : 0;
+const same = (a: string[], b: string[]) => [...a].sort().join("\0") === [...b].sort().join("\0");
+/** The counter comparison shared by adapters' readiness assertions and the Monitor. */
+export function mediaGrowth(before: PairView | undefined, now: PairView | undefined, intent = { audio: "send" as TrackIntent, video: "send" as TrackIntent }): string[] {
+  const problems: string[] = [];
+  if (intent.audio === "send" && (!now || now.audioPkts <= (before?.audioPkts ?? 0))) problems.push("audio packets did not grow");
+  if (intent.video === "send") {
+    if (!now || now.videoPkts <= (before?.videoPkts ?? 0)) problems.push("video packets did not grow");
+    if (!now || now.videoFrames <= (before?.videoFrames ?? 0)) problems.push("video frames did not grow");
+  }
+  return problems;
+}
+
+export class Monitor {
+  readonly faults: FaultWindow[] = [];
+  private violations: Violation[] = [];
+  private keys = new Set<string>();
+  private ticks: Tick[] = [];
+  private latest = new Map<string, Tick>();
+  private pairs = new Map<string, PairState>();
+  private roster = new Map<string, { expected: string[]; since: number; matched: boolean; badSince?: number }>();
+  private membership: { at: number; users: Set<string>; ids: Map<string, string> }[] = [];
+  private seen = new Set<string>();
+  private recovered = new Set<string>();
+  private judged = new Set<string>();
+  private rpc: (RpcLatency & { user: string })[] = [];
+  private metrics: Metrics = { ticks: 0, rebuilds: 0, rpc: { p50: 0, p95: 0, max: 0 }, recoveryMs: {}, rosterConvergeMs: [], deadPairSeconds: 0, asymmetricEvents: 0 };
+  private timer?: ReturnType<typeof setTimeout>;
+  private inflight?: Promise<void>;
+  private running = false;
+  private stopping?: Promise<{ violations: Violation[]; metrics: Metrics }>;
+  private sampleMs = SAMPLE_MS;
+  private sequence = 0;
+
+  constructor(readonly probes: Probe[], readonly rules: Rules, private truth: () => Set<string>, private options: MonitorOptions = {}) {}
+
+  addFault(window: FaultWindow): void {
+    if (this.faults.some((f) => f.id === window.id)) throw new Error(`duplicate fault ${window.id}`);
+    this.faults.push(window);
+  }
+  /** Record scenario membership immediately, before an asynchronous join/leave can emit events. */
+  truthChanged(at = Date.now()): void {
+    const users = new Set(this.truth());
+    const ids = new Map([...this.latest].flatMap(([name, tick]) => tick.participantId ? [[name, tick.participantId] as const] : []));
+    const last = this.membership[this.membership.length - 1];
+    if (!last || !same([...last.users], [...users]) || [...ids].some(([n, id]) => last.ids.get(n) !== id)) this.membership.push({ at, users, ids });
+  }
+  private covered(users: string[], at: number, recovery = true): FaultWindow[] {
+    return this.faults.filter((w) => w.users.some((u) => users.includes(u)) && at >= w.start && at <= (w.end === null ? Infinity : w.end + (recovery ? w.recoverMs ?? this.rules.recoverMs : 0)));
+  }
+  private fail(rule: Violation["rule"], at: number, key: string, detail: string, user?: string): void {
+    key = `${rule}:${key}`;
+    if (this.keys.has(key)) return;
+    this.keys.add(key);
+    const violation: Violation = { id: `${String(this.violations.length + 1).padStart(3, "0")}-${rule}`, rule, at, user, detail };
+    this.violations.push(violation);
+    if (this.options.evidence !== false) {
+      const safe = (s: string) => s.replace(/[^\w.-]/g, "_");
+      const dir = join(this.options.directory ?? "evidence", safe(this.options.run ?? "sfu-monitor"), violation.id);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "evidence.json"), JSON.stringify({
+        violation, seed: this.options.seed ?? null, schedule: this.options.schedule ?? null,
+        faults: this.faults, truth: this.membership.map((m) => ({ at: m.at, users: [...m.users], ids: Object.fromEntries(m.ids) })),
+        ticks: this.ticks.filter((t) => t.at >= at - 20_000 && t.at <= at),
+        replay: this.options.replay ?? "pnpm run test-sfu-e2e", capture: this.options.capture?.() ?? null,
+      }, null, 2));
+    }
+  }
+
+  /** A batch's `from` precedes every observation in it; never use a straddling collection as a recovery baseline. */
+  observe(batch: Tick[], from = Math.min(...batch.map((t) => t.at))): void {
+    if (!batch.length) { this.truthChanged(from); return; }
+    const at = Math.max(...batch.map((t) => t.at));
+    const previous = new Map(this.latest);
+    for (const tick of batch) this.latest.set(tick.user, tick);
+    this.truthChanged(at);
+    const truth = new Set(this.truth());
+    this.ticks.push(...batch);
+    this.ticks = this.ticks.filter((t) => t.at >= at - 20_000);
+    this.metrics.ticks += batch.length;
+    const livePairs = new Set<string>();
+    const dead = new Map<string, { sender: string; stalled: boolean; flowing: boolean }[]>();
+    for (const tick of batch) {
+      const old = previous.get(tick.user);
+      this.checkRebuilds(tick, old);
+      this.checkDepartures(tick);
+      this.checkRpc(tick);
+      if (!truth.has(tick.user)) continue;
+      const others = [...truth].filter((n) => n !== tick.user);
+      const expected = others.map((n) => this.latest.get(n)?.participantId ?? `pending:${n}`);
+      this.checkRoster(tick, expected, from);
+      for (const sender of others) {
+        const source = this.latest.get(sender);
+        const id = source?.participantId;
+        const intent = source?.intent ?? { audio: "send", video: "send" };
+        const intentKey = `${intent.audio}/${intent.video}`;
+        const key = `${tick.user}/${sender}/${id ?? "pending"}`;
+        livePairs.add(key);
+        const current = tick.pairs.find((p) => p.sender === id);
+        let state = this.pairs.get(key);
+        if (!state || state.intent !== intentKey) {
+          state = { from, at: tick.at, audioAt: tick.at, videoAt: tick.at, ready: false, intent: intentKey, since: tick.at, grewAt: -Infinity, growthFrom: -Infinity };
+          this.pairs.set(key, state);
+        }
+        const needed = intent.audio === "send" || intent.video === "send";
+        const growth = mediaGrowth(state.previous, current, intent);
+        const growing = needed && growth.length === 0 && state.previous !== undefined;
+        if (intent.audio !== "send" || (current && current.audioPkts > (state.previous?.audioPkts ?? 0))) state.audioAt = tick.at;
+        if (intent.video !== "send" || (current && current.videoPkts > (state.previous?.videoPkts ?? 0) && current.videoFrames > (state.previous?.videoFrames ?? 0))) state.videoAt = tick.at;
+        if (growing) {
+          state.ready = true; state.grewAt = tick.at; state.growthFrom = state.from;
+        }
+        const windows = this.covered([tick.user, sender], tick.at);
+        const exempt = windows.some((w) => !w.uninterrupted || !state!.ready);
+        const staleFor = Math.max(intent.audio === "send" ? tick.at - state.audioAt : 0, intent.video === "send" ? tick.at - state.videoAt : 0);
+        const stalled = needed && staleFor >= (state.ready ? this.rules.deadPairMs : this.rules.recoverMs);
+        if (stalled && !exempt) this.fail("media", tick.at, key, `${tick.user} receives no growth from ${sender} for ${staleFor}ms`, tick.user);
+        if (stalled) this.metrics.deadPairSeconds += Math.max(0, tick.at - state.at) / 1000;
+        const completelyDead = needed && (intent.audio !== "send" || tick.at - state.audioAt >= this.rules.deadPairMs) && (intent.video !== "send" || tick.at - state.videoAt >= this.rules.deadPairMs);
+        const rows = dead.get(tick.user) ?? []; rows.push({ sender, stalled: completelyDead && stalled && !exempt, flowing: growing }); dead.set(tick.user, rows);
+        for (const w of this.faults) {
+          if (!w.users.includes(tick.user) && !w.users.includes(sender)) continue;
+          if (state.previous && growing && from >= w.start && tick.at <= (w.end === null ? Infinity : w.end + (w.recoverMs ?? this.rules.recoverMs))) this.judged.add(w.id);
+        }
+        state.previous = current; state.from = from; state.at = tick.at;
+      }
+    }
+    for (const key of this.pairs.keys()) if (!livePairs.has(key) && batch.some((t) => key.startsWith(`${t.user}/`))) this.pairs.delete(key);
+    for (const [receiver, rows] of dead) {
+      const intended = rows.filter((r) => {
+        const i = this.latest.get(r.sender)?.intent;
+        return !i || i.audio === "send" || i.video === "send";
+      });
+      if (intended.length && intended.every((r) => r.stalled && [...dead].some(([other, rs]) => other !== receiver && rs.some((p) => p.sender === r.sender && p.flowing)))) {
+        const before = this.violations.length;
+        this.fail("asymmetric", at, receiver, `${receiver} is dead for all senders while other receivers get them`, receiver);
+        this.metrics.asymmetricEvents += this.violations.length - before;
+      }
+    }
+    this.checkRecovery(at);
+  }
+
+  private checkRebuilds(tick: Tick, old?: Tick): void {
+    const events = [...tick.rebuildEvents];
+    // A user-directed leave/rejoin starts another call; it is not an autonomous rebuild.
+    if (old && this.membership.some((m) => m.at >= old!.at && m.at <= tick.at && !m.users.has(tick.user))) old = undefined;
+    if (old && tick.incarnation !== old.incarnation && events.every((e) => e.incarnation !== tick.incarnation)) events.push({ at: tick.at, incarnation: tick.incarnation, reason: "incarnation changed without a rebuild record" });
+    if (old && tick.rebuilds > old.rebuilds && !events.length) events.push({ at: tick.at, incarnation: tick.incarnation, reason: "rebuild count increased without a record" });
+    for (const event of events) {
+      const key = `rebuild:${tick.user}:${event.at}:${event.incarnation}`;
+      if (this.seen.has(key)) continue;
+      this.seen.add(key); this.metrics.rebuilds++;
+      const failure = [...(old?.failures ?? []), ...tick.failures].some((f) => f.at <= event.at && event.at - f.at <= this.rules.recoverMs);
+      if (!this.covered([tick.user], event.at).length && !failure) this.fail("rebuild", event.at, key, `${tick.user} rebuilt ${event.incarnation}: ${event.reason}`, tick.user);
+    }
+  }
+  private checkDepartures(tick: Tick): void {
+    for (const event of tick.left) {
+      const key = `left:${tick.user}:${event.at}:${event.participantId}`;
+      if (this.seen.has(key)) continue;
+      this.seen.add(key);
+      const truth = [...this.membership].reverse().find((m) => m.at <= event.at);
+      if (truth && truth.users.has(tick.user) && [...truth.users].some((name) => truth.ids.get(name) === event.participantId)) this.fail("departure", event.at, key, `${tick.user} reported participant-left for still-joined ${event.participantId}`, tick.user);
+    }
+  }
+  private checkRoster(tick: Tick, expected: string[], from: number): void {
+    let state = this.roster.get(tick.user);
+    if (!state || !same(state.expected, expected)) {
+      state = { expected, since: from, matched: false }; this.roster.set(tick.user, state);
+    }
+    if (tick.joined && same(tick.roster, expected)) {
+      if (!state.matched) this.metrics.rosterConvergeMs.push(tick.at - state.since);
+      state.matched = true; state.badSince = undefined;
+    } else {
+      state.badSince ??= state.matched ? from : state.since;
+      if (tick.at - state.badSince >= this.rules.rosterConvergeMs && !this.covered([tick.user, ...this.truth()], tick.at).length) this.fail("roster", tick.at, `${tick.user}:${state.badSince}`, `${tick.user} roster [${tick.roster}] != scenario [${expected}]`, tick.user);
+    }
+  }
+  private checkRpc(tick: Tick): void {
+    const overlaps = (start: number, end: number) => this.faults.some((w) => w.users.includes(tick.user) && start <= (w.end ?? Infinity) && end >= w.start);
+    for (const r of tick.rpcLatencyMs) {
+      const key = `rpc:${tick.user}:${r.id}`;
+      if (this.seen.has(key)) continue;
+      this.seen.add(key);
+      if (!overlaps(r.start, r.at)) this.rpc.push({ ...r, user: tick.user });
+    }
+    this.rpc = this.rpc.filter((r) => r.at >= tick.at - 20_000);
+    const durations = this.rpc.filter((r) => r.user === tick.user).map((r) => r.ms);
+    const pending = tick.rpcInFlight.filter((r) => !this.covered([tick.user], tick.at).length).map((r) => tick.at - Math.max(r.start, ...this.faults.filter((w) => w.users.includes(tick.user) && w.end !== null && w.end >= r.start && w.end <= tick.at).map((w) => w.end! + (w.recoverMs ?? this.rules.recoverMs))));
+    const values = [...durations, ...pending];
+    const p95 = percentile(values, .95), max = Math.max(0, ...values);
+    const all = [...this.rpc.map((r) => r.ms), ...pending];
+    this.metrics.rpc = { p50: percentile(all, .5), p95: percentile(all, .95), max: Math.max(this.metrics.rpc.max, max) };
+    if (p95 > this.rules.rpcP95Ms || max > this.rules.rpcMaxMs) this.fail("rpc", tick.at, tick.user, `${tick.user}: signalling p95 ${p95}ms, max ${max}ms (in-flight ages included)`, tick.user);
+  }
+  private checkRecovery(at: number): void {
+    for (const w of this.faults) {
+      if (w.end === null || this.recovered.has(w.id)) continue;
+      const relevant = [...this.pairs].filter(([key]) => w.users.some((u) => key.startsWith(`${u}/`) || key.split("/")[1] === u));
+      const healthy = relevant.every(([, p]) => !p.intent.split("/").includes("send") || p.growthFrom >= w.end! && p.grewAt <= w.end! + (w.recoverMs ?? this.rules.recoverMs));
+      if (at >= w.end && healthy && relevant.length) {
+        this.recovered.add(w.id);
+        (this.metrics.recoveryMs[w.kind] ??= []).push(at - w.end);
+      } else if (at >= w.end + (w.recoverMs ?? this.rules.recoverMs)) this.fail("recovery", at, w.id, `${w.kind}: no fresh media on every affected pair within ${w.recoverMs ?? this.rules.recoverMs}ms`);
+    }
+  }
+  hasJudged(window: FaultWindow): boolean { return this.judged.has(window.id); }
+  async untilRecovered(window: FaultWindow, timeoutMs = window.recoverMs ?? this.rules.recoverMs): Promise<void> {
+    const deadline = Math.min(Date.now() + timeoutMs, (window.end ?? Date.now()) + (window.recoverMs ?? this.rules.recoverMs));
+    while (!this.recovered.has(window.id)) {
+      if (Date.now() >= deadline) throw new Error(`${window.kind}: no fresh media within recovery bound`);
+      await new Promise((r) => setTimeout(r, Math.min(100, deadline - Date.now())));
+    }
+  }
+  async untilJudged(window: FaultWindow, timeoutMs = 6_000): Promise<void> {
+    const end = Date.now() + timeoutMs;
+    while (!this.hasJudged(window)) {
+      if (Date.now() >= end) throw new Error(`no sample inside ${window.kind} could judge media within ${timeoutMs}ms`);
+      await new Promise((r) => setTimeout(r, Math.min(100, end - Date.now())));
+    }
+  }
+  start(sampleMs = SAMPLE_MS): void {
+    if (this.running || this.stopping) return;
+    this.sampleMs = sampleMs; this.running = true; this.truthChanged();
+    const next = () => {
+      if (!this.running) return;
+      this.inflight = this.sample().finally(() => { if (this.running) this.timer = setTimeout(next, sampleMs); });
+    };
+    next();
+  }
+  private async sample(): Promise<void> {
+    const from = Date.now();
+    this.truthChanged(from);
+    const results = await Promise.all(this.probes.filter((probe) => this.truth().has(probe.name)).map(async (probe) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([probe.tick(), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("probe timed out")), this.rules.rpcMaxMs); })]);
+      } catch (error) {
+        this.fail("probe", Date.now(), `${probe.name}:${this.sequence++}`, `${probe.name}: ${String(error)}`, probe.name);
+        return null;
+      } finally { clearTimeout(timer); }
+    }));
+    this.observe(results.filter((t): t is Tick => t !== null), from);
+  }
+  result(): { violations: Violation[]; metrics: Metrics } { return { violations: [...this.violations], metrics: this.metrics }; }
+  stop(): Promise<{ violations: Violation[]; metrics: Metrics }> { return this.stopping ??= this.finish(); }
+  private async finish(): Promise<{ violations: Violation[]; metrics: Metrics }> {
+    if (this.running) {
+      while (this.faults.some((w) => w.end !== null && !this.recovered.has(w.id) && Date.now() < w.end + (w.recoverMs ?? this.rules.recoverMs))) await new Promise((r) => setTimeout(r, Math.min(100, this.sampleMs)));
+      this.running = false; clearTimeout(this.timer); await this.inflight; await this.sample();
+    }
+    for (const w of this.faults) {
+      if (w.end === null) this.fail("recovery", Date.now(), w.id, `${w.kind}: injector never cleared its fault`);
+      if (w.uninterrupted && !this.hasJudged(w)) this.fail("media", Date.now(), `unjudged:${w.id}`, `no sample inside ${w.kind} could judge media: no evidence it flowed`);
+    }
+    return this.result();
+  }
+  async abort(): Promise<void> { this.running = false; clearTimeout(this.timer); await this.inflight; }
+}
