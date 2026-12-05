@@ -456,16 +456,40 @@ describe("SFU Monitor decoded-frame adapter", () => {
 });
 
 describe("SFU Monitor replacement and recovery boundaries", () => {
-  it("a newly joined peer owes each pair only once it flows during an uninterrupted fault", () => {
-    const { feed, monitor, truth, violations } = setup(); truth.delete("c"); feed(0); feed(50);
-    monitor.addFault({ id: "f", kind: "lost-answer", users: names, start: 60, end: null, uninterrupted: true });
-    truth.add("c");
-    feed(75, (t) => { t[2].pairs = []; });
-    feed(100, (t) => { t[2].pairs = t[2].pairs.filter((p) => p.sender === "a-1"); });
-    feed(125, (t) => { t[2].pairs = t[2].pairs.filter((p) => p.sender === "a-1"); });
-    expect(violations("media")).to.deep.equal([]);
-    feed(250, (t) => { t[2].pairs = t[2].pairs.filter((p) => p.sender === "a-1"); t[2].pairs[0].videoFrames = 126; });
-    expect(violations("media").some((v) => v.user === "c" && v.detail.includes("from a"))).to.equal(true);
+  it("a joiner inside an uninterrupted window owes media only after its pair flows, then stalls", () => {
+    for (const counter of ["audioPkts", "videoFrames"] as const) {
+      const { feed, monitor, truth } = setup();
+      truth.delete("c");
+      const beforeJoin = (t: Tick[]) => {
+        t.pop();
+        for (const tick of t) {
+          tick.roster = tick.roster.filter((id) => id !== "c-1");
+          tick.pairs = tick.pairs.filter((p) => p.sender !== "c-1");
+        }
+      };
+      feed(0, beforeJoin); feed(50, beforeJoin);
+      monitor.addFault({ id: "f", kind: "lost-answer", users: ["c"], start: 60, end: null, uninterrupted: true });
+      truth.add("c");
+      const noPair = (t: Tick[]) => {
+        t[0].pairs = t[0].pairs.filter((p) => p.sender !== "c-1");
+        t[2].pairs = t[2].pairs.filter((p) => p.sender !== "a-1");
+      };
+      feed(75, noPair);
+      // Past even the initial-media grace: only unreadiness inside the window excuses this.
+      feed(276, noPair);
+      expect(monitor.result().violations).to.deep.equal([]);
+      feed(300); feed(350);
+      expect(monitor.result().violations).to.deep.equal([]);
+      // Past deadPairMs but before recoverMs: both directions must now be accountable.
+      feed(451, (t) => {
+        t[0].pairs.find((p) => p.sender === "c-1")![counter] = 351;
+        t[2].pairs.find((p) => p.sender === "a-1")![counter] = 351;
+      });
+      expect(monitor.result().violations.map(({ rule, at, user, detail }) => ({ rule, at, user, detail }))).to.deep.equal([
+        { rule: "media", at: 451, user: "a", detail: "a receives no growth from c for 101ms" },
+        { rule: "media", at: 451, user: "c", detail: "c receives no growth from a for 101ms" },
+      ]);
+    }
   });
   it("recovery growth spans whole collections, not overlapping snapshots", () => {
     const { monitor, feed, violations } = setup(); feed(0);
