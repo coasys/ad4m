@@ -9,6 +9,7 @@
 
 import { WorkerHost } from './WorkerSocket.ts'
 import { requestPersistentStorage } from './file-store.ts'
+import { startTab, type Tab } from './multitab.ts'
 
 export interface WebExecutorOptions {
   config?: object
@@ -49,6 +50,8 @@ export interface WebExecutor {
   flush(): Promise<void>
   terminate(): void
   worker: Worker
+  /** The Worker's host: the backend a multi-tab leader serves followers from (`multitab.ts`). */
+  host: WorkerHost
 }
 
 export async function startWebExecutor(options: WebExecutorOptions = {}): Promise<WebExecutor> {
@@ -78,5 +81,40 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
       worker.terminate()
     },
     worker,
+    host,
   }
+}
+
+export interface TabExecutorOptions extends WebExecutorOptions {
+  /** The Web Lock and BroadcastChannel name (default `ad4m-web-executor`): one leader per name. */
+  name?: string
+}
+
+/**
+ * The web executor shared by every tab of this origin (phase A4): the tab that holds the Web
+ * Lock runs the Worker, the others reach it over a BroadcastChannel. Only the leader opens
+ * storage. On a leader change, follower sockets close with 1012 and `Ad4mClient` redials:
+ *
+ *   const tab = startTabExecutor()
+ *   const ad4m = new Ad4mClient(location.origin, '', { webSocketImpl: tab.WorkerSocket })
+ *
+ * `options` (config, files, workerUrl) apply to whichever tab boots the Worker: give every tab
+ * the same ones.
+ */
+export function startTabExecutor(options: TabExecutorOptions = {}): Tab {
+  const name = options.name ?? 'ad4m-web-executor'
+  const tab = startTab({
+    lockName: name,
+    channelName: name,
+    startLeader: async () => {
+      const executor = await startWebExecutor(options)
+      return { host: executor.host, stop: () => executor.terminate() }
+    },
+  })
+  // A tab that goes away lets go of the lock at once; `pagehide` also tells the followers
+  // (a crash does not: they learn it from the next leader's announcement).
+  globalThis.addEventListener?.('pagehide', (event: Event) => {
+    if (!(event as PageTransitionEvent).persisted) tab.close()
+  })
+  return tab
 }

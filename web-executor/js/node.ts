@@ -43,6 +43,8 @@ export interface WebExecutor {
    */
   terminate(): Promise<void>
   worker: Worker
+  /** The Worker's host: the backend a multi-tab leader serves followers from (`multitab.ts`). */
+  host: WorkerHost
 }
 
 /** Starts a Worker, boots the core in it, and resolves once it answers. */
@@ -64,6 +66,7 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
   }
   return {
     WorkerSocket: host.WorkerSocket,
+    host,
     dead: host.dead,
     call: (name, args) => host.call(name, args),
     panicForTest: (message) => host._post({ op: 'panic-for-test', message }),
