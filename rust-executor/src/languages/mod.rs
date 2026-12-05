@@ -532,20 +532,7 @@ impl LanguageController {
 
     /// Calculate IPFS hash for a language bundle using the same algorithm as utils_extension::hash()
     fn calculate_language_hash(&self, bundle_content: &str) -> String {
-        use cid::Cid;
-        use multibase::Base;
-        use multihash_codetable::{Code, MultihashDigest};
-
-        // Compute the SHA-256 multihash
-        let multihash = Code::Sha2_256.digest(bundle_content.as_bytes());
-
-        // Create a CID with version 1, raw codec (0x00)
-        let cid = Cid::new_v1(0x00, multihash);
-
-        // Encode the CID in base58btc
-        let encoded_cid = multibase::encode(Base::Base58Btc, cid.to_bytes());
-
-        format!("Qm{}", encoded_cid)
+        crate::content_hash::content_hash(bundle_content)
     }
 
     /// Get language settings from storage
