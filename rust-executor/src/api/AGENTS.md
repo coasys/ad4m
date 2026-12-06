@@ -22,7 +22,9 @@ client's delayed ACK (about 40 ms on Linux). A new listener must set it too.
 `languages`, `neighbourhoods`, `perspectives` (largest; also SHACL + interpretation
 handlers), `runtime`, `config` (`runtime.config`, `runtime.setConfig`), `users`, `identity`,
 `key_login` (login with a device key and the calls of key sessions; the work is in
-`identity::key_login`), `agent_session` (`perspective.runAgent`), and `perspective_instances` (`perspective.mutate`:
+`identity::key_login`), `storage` (`storage.unlock`, `storage.keys`, `runtime.storageStatus`,
+`storage.rotateSecret`, `storage.rotatePersonKey`, `storage.reencrypt`; the work is in
+`at_rest`), `agent_session` (`perspective.runAgent`), and `perspective_instances` (`perspective.mutate`:
 an ordered list of validated instance writes over `perspectives/instances/`, the same
 functions as the MCP `instance_*` tools; a refused write is a `WsRpcError` with the
 `InstanceError` plus the failing op's `opIndex` as `data`: 422 for a shape violation, see the
@@ -128,6 +130,16 @@ without that check. A guard runs before the handler's own checks. A handler chec
 part of the guard (compute credits, param validation beyond the contract type) runs after the
 access check: a call that fails both gets the access answer.
 
+**Sealed storage.** Until the operator secret unlocks the keyring (`at_rest::StorageGate`), only
+`runtime.storageStatus` and `storage.unlock` answer (`at_rest::ANSWERED_WHILE_GATED`); every
+other method gets 503 `storage-sealed` from `HandlerMap::check_gate`, before its guard, in
+dispatch and admission alike. `events.watch` is not gated, so a client can wait for
+`storage-state-changed` (operator audience). The same holds while the gate is `Migrating`
+(plaintext data moving under its keys right after the unlock), which publishes
+`storage-migration-progress` (operator audience). While sealed, the admin credential and an empty
+token open a session; a JWT is refused (close 1013 on the socket, 503 on REST), since checking
+it needs the stores. `/health` answers throughout.
+
 **Local only.** A method flagged `.local_only()` (`MethodFlags::local_only`) answers only the
 operator on this machine (`Session::is_operator_on_this_machine`: the admin credential, or no
 token on an executor without one, on a loopback listener). The dispatcher checks it after the
@@ -215,7 +227,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-257 methods: Cap 89, CapAnyPointer 1, Executor 45, Open 9, Operator 40, Owns 65, UserLoginOrOperator 1, UserOrOperator 7. Local only (the operator on this machine): 15.
+263 methods: Cap 89, CapAnyPointer 1, Executor 45, Open 10, Operator 45, Owns 65, UserLoginOrOperator 1, UserOrOperator 7. Local only (the operator on this machine): 18.
 
 | Method | Guard |
 |---|---|
@@ -428,6 +440,7 @@ the guard checked:
 | `runtime.setLogFilter` | `Operator` |
 | `runtime.setStatus` | `Cap(runtime.my_status:UPDATE)` |
 | `runtime.setUnytMembraneProof` | `Operator` |
+| `runtime.storageStatus` | `Open` |
 | `runtime.tlsDomain` | `Open` |
 | `runtime.unytAgentKey` | `Operator` |
 | `runtime.unytHotAgentPubkey` | `Operator` |
@@ -458,6 +471,11 @@ the guard checked:
 | `sfu.startRoom` | `Cap(neighbourhood:UPDATE)` |
 | `sfu.status` | `Cap(neighbourhood:READ)` |
 | `sfu.stopRoom` | `Cap(neighbourhood:UPDATE)` |
+| `storage.keys` | `Operator` |
+| `storage.reencrypt` | `Operator`, local only |
+| `storage.rotatePersonKey` | `Operator` |
+| `storage.rotateSecret` | `Operator`, local only |
+| `storage.unlock` | `Operator`, local only |
 | `user.create` | `Cap(runtime.user_management:CREATE)` |
 | `user.credits` | `Operator` |
 | `user.currentSession` | `Open` |
