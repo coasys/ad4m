@@ -320,4 +320,49 @@ if data[15 + n] != 0:
     raise SystemExit("checksum flag shifted")
 PY
 
+# The newest identity-core slot is from before the start marker, and it is
+# newer than the slot this build's feature set left behind. It must not be
+# archived. A unit written after the marker is archived, and so is an older
+# registry file that unit names.
+marked=$TMP/marked
+mkdir -p "$marked/target/release/.fingerprint/ad4m-identity-core-1111111111111111" \
+  "$marked/target/release/.fingerprint/ad4m-identity-core-2222222222222222" \
+  "$marked/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb" \
+  "$marked/target/release/deps"
+echo STALE > "$marked/target/release/.fingerprint/ad4m-identity-core-1111111111111111/lib-ad4m_identity_core"
+echo REUSED > "$marked/target/release/.fingerprint/ad4m-identity-core-2222222222222222/lib-ad4m_identity_core"
+echo STALERLIB > "$marked/target/release/deps/libad4m_identity_core-1111111111111111.rlib"
+echo REUSEDRLIB > "$marked/target/release/deps/libad4m_identity_core-2222222222222222.rlib"
+echo NEW > "$marked/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/lib-rust_executor"
+echo NEWRLIB > "$marked/target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib"
+printf 'dep -abcdef0123456789\n' > "$marked/target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rmeta"
+echo SERDE > "$marked/target/release/deps/libserde-abcdef0123456789.rlib"
+touch -d '2020-03-01' \
+  "$marked/target/release/.fingerprint/ad4m-identity-core-2222222222222222/lib-ad4m_identity_core"
+touch -d '2020-06-01' \
+  "$marked/target/release/.fingerprint/ad4m-identity-core-1111111111111111/lib-ad4m_identity_core" \
+  "$marked/target/release/deps/libad4m_identity_core-1111111111111111.rlib"
+touch -d '2019-01-01' "$marked/target/release/deps/libserde-abcdef0123456789.rlib"
+touch -d '2020-07-01' "$marked/target/release/.release-units-since"
+touch -d '2020-08-01' \
+  "$marked/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/lib-rust_executor" \
+  "$marked/target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rlib" \
+  "$marked/target/release/deps/librust_executor-bbbbbbbbbbbbbbbb.rmeta"
+( cd "$marked" && env -u RELEASE_UNITS_SINCE bash "$SCRIPT" save "$TMP/marked.tar" )
+tar -tf "$TMP/marked.tar" > "$TMP/marked.list"
+grep -q 'librust_executor-bbbbbbbbbbbbbbbb.rlib' "$TMP/marked.list"
+grep -q 'libserde-abcdef0123456789.rlib' "$TMP/marked.list"
+if grep -q 'release-units-since' "$TMP/marked.list"; then
+  echo "the start marker was archived" >&2
+  exit 1
+fi
+if grep -q '1111111111111111' "$TMP/marked.list"; then
+  echo "a unit from before the start marker was saved" >&2
+  exit 1
+fi
+if grep -q '2222222222222222' "$TMP/marked.list"; then
+  echo "a pre-marker slot nothing links was saved" >&2
+  exit 1
+fi
+
 echo "release-units tests: passed"

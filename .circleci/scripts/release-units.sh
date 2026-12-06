@@ -54,6 +54,20 @@
 # name is already in `deps/` (E0460, reported as E0463). The mount is not
 # visible to other jobs.
 #
+# The stamp is safe only for a unit this build compiled or reused. `save`
+# otherwise picks the newest fingerprint slot on the warm runner, and that
+# slot can be a different feature set left by an older checkout. After the
+# stamp, Cargo's mtime check (source mtime <= dep-info mtime) treats it as
+# fresh and does not rebuild. Stable Cargo does not hash source contents
+# here, so leaving the stamp off would mark every path crate dirty: the
+# test job checks out before it restores. `build` writes
+# `target/release/.release-units-since` before it compiles (and
+# `RELEASE_UNITS_SINCE`, the same instant, for a later step). `save` ignores
+# unit files older than that marker. The dependency closure still packs
+# older files those units link, including an rlib this build reused and the
+# registry crates it names, so an incremental build does not make the test
+# job recompile them. With no marker, `save` keeps the newest-slot choice.
+#
 # A missing archive fails the job. Building from scratch here would compile
 # the release executor a second time, which is what this split exists to stop,
 # and it would hide a build that never stashed the units.
@@ -92,7 +106,16 @@ is_unit_file() {
 # outputs named with that directory's hash.
 collect() {
   local pkg dir base hash name slot mtime prev_m
+  local since=0 skipped=0
   local fp=target/release/.fingerprint
+  # RELEASE_UNITS_SINCE wins over the file: a retried build step keeps the
+  # instant the job first recorded, instead of moving the marker past units
+  # that compile already wrote.
+  if [ -n "${RELEASE_UNITS_SINCE:-}" ]; then
+    since=$RELEASE_UNITS_SINCE
+  elif [ -f target/release/.release-units-since ]; then
+    since=$(stat -c %Y target/release/.release-units-since)
+  fi
   declare -A newest_m newest_dir
   for pkg in "${packages[@]}"; do
     for dir in "$fp/$pkg"-*; do
@@ -108,6 +131,12 @@ collect() {
         # place does not change the directory mtime, and a directory created
         # later for an older feature set would otherwise win.
         mtime=$(stat -c %Y "$slot")
+        # Older than the marker means this build did not write it. The newest
+        # such slot is how a warm runner's other feature set gets archived.
+        if [ "$since" -gt 0 ] && [ "$mtime" -lt "$since" ]; then
+          skipped=$((skipped + 1))
+          continue
+        fi
         slot=$(basename "$slot")
         prev_m=${newest_m[$pkg:$slot]:-}
         if [[ -z "$prev_m" || "$mtime" -gt "$prev_m" ]]; then
@@ -164,9 +193,19 @@ collect() {
     esac
   done
 
-  local bin
+  if [ "$since" -gt 0 ]; then
+    echo "release-units: start marker $since, skipped $skipped unit files older than it" >&2
+  fi
+
+  local bin bin_m
   for bin in ad4m ad4m-executor identity-store examples/holder; do
     if [ -e "target/release/$bin" ]; then
+      if [ "$since" -gt 0 ]; then
+        bin_m=$(stat -c %Y "target/release/$bin")
+        if [ "$bin_m" -lt "$since" ]; then
+          continue
+        fi
+      fi
       echo "target/release/$bin"
     fi
   done
