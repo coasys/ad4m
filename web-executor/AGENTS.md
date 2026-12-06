@@ -83,12 +83,26 @@ JS calls and sends the core's `log` records to the console.
 - Real browser (headless Chromium, playwright-core): `bash scripts/web-executor/e2e.sh`
   (`tests/web-executor/e2e/`: reload on OPFS, the two-tab leader change, two browser
   contexts, a neighbourhood through the link-server). Not run by CI: no CI job provisions a
-  Chromium browser; run locally. Expected result: 3 pass + 1 skip — test 4 (neighbourhood)
-  always skips in Chromium because `CompressionStream('brotli')` is unavailable there;
-  server-link-language seals commit batches with brotli before AES-GCM encryption, so the
-  link exchange cannot proceed. See the TODO in `tests/web-executor/e2e/run.mjs`.
-- In memory only: a reload starts with no agent and no perspectives. The page is the
-  operator (no token, decision 6): every socket is the operator; any script on the page
+  Chromium browser; run locally. Expected result: 4 pass, 0 skipped — the brotli shim
+  (`js/brotli-shim.ts`) supplies Wasm brotli where `CompressionStream('brotli')` is
+  unavailable, so the neighbourhood test no longer skips.
+- Persistence: in a browser the agent file and profiles are written through to IndexedDB
+  (`file-store.ts`), and the database (perspectives, links) lives in OPFS SAHPool, else an
+  IndexedDB snapshot (`rust-executor/src/web/db.rs`). A reload keeps the agent (locked
+  until `agent.unlock`), its perspectives and links; `{"files": null}` in the Worker's name
+  keeps the files in memory only. Under Node `startWebExecutor({ files: dir })` does the
+  same with a directory.
+- The page is the operator (no token, decision 6): every socket is the operator; any script on the page
   can call anything.
+- Brotli fallback (`js/brotli-shim.ts`): where the Worker has no brotli in
+  `CompressionStream` (Chromium), `browser-worker.ts` gives the languages a Wasm one
+  (brotli-wasm 3.0.1, Apache-2.0: the Rust `brotli` crate compiled to Wasm, not Google's C
+  library; `js/package.json`: `cd web-executor/js && npm ci`). Decompression streams in
+  64 KiB steps and errors past 32 MiB (`maxDecompressedBytes`): input comes from other room
+  members, so a brotli bomb must not fill the Worker. Its
+  `brotli_wasm_bg.wasm` (1.06 MB, 0.50 MB gzip) must be served next to the Worker's script; it
+  is fetched on the first brotli stream only. Do not change a language bundle to avoid
+  brotli: the bundle hash is the language address. Test: `node --test
+  tests/web-executor/brotli-shim.test.mjs` (shim ↔ Node zlib, both ways; a 211 B → 256 MiB bomb).
 - Native: `#![cfg(target_arch = "wasm32")]` and wasm32-only dependencies, so an empty lib.
 - Do not put JS types into `rust-executor`: they stay here and in `src/web/`.
