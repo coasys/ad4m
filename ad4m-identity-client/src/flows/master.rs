@@ -524,7 +524,9 @@ pub async fn retry_pushes<R: ExecutorRpc>(
 
 /// The device's side, after its own unlock: takes the master key sealed to its enc key
 /// (`identity.takeMaster`, which only [`crate::WithEncKey`] answers), checks that it is the
-/// current master of the log as this app folds it, keeps it in `vault`, marks this device
+/// current master of the log as this app folds it, notes that log's head in `vault` as a use of
+/// the master key does (`request::master_log_of`, which refuses a log that does not hold what the
+/// vault marked or signed), keeps the key in `vault`, marks this device
 /// `holdsMaster: true` in the record ([`hold_mark`], fenced by the custody epoch), and then
 /// acknowledges the message. `None` when no master key waits. A key that does not check, a
 /// vault that refuses it, or a record write that fails ([`Taken::record`]) leaves the message
@@ -541,15 +543,25 @@ pub async fn take_master<R: ExecutorRpc>(
         return Ok(None);
     };
     let scid = scid_of(&taken.did)?;
-    let chain = chain_of(executor, &taken.did).await?;
-    let state = chain.state();
-    let wrong = || ClientError::Inbox(InboxError::Master(taken.index));
-    let listed = state.masters.get(taken.index as usize).ok_or_else(wrong)?;
     // In hand until the vault takes the secret and the holder fact is proven.
     let master = KeySigner::new(taken.secret.expose(), taken.index);
-    if master.key() != listed.sign || state.current_master().map(|m| &m.id) != Some(&listed.id) {
-        return Err(wrong());
-    }
+    // The key is the current master of `chain`.
+    let check = |chain: &KelChain| {
+        let state = chain.state();
+        let listed = state.masters.get(taken.index as usize);
+        let current = state.current_master().map(|m| &m.id);
+        match listed {
+            Some(listed) if master.key() == listed.sign && current == Some(&listed.id) => Ok(()),
+            _ => Err(ClientError::Inbox(InboxError::Master(taken.index))),
+        }
+    };
+    // Checked before the vault's mark moves: a log that does not list the key notes nothing, as
+    // the mark never gives way.
+    check(&chain_of(executor, &taken.did).await?)?;
+    // Noted before the key is kept, though the take may never use it: a later `refresh_master`
+    // compares against the mark before it forgets the key.
+    let (_, chain) = master_log_of(executor, vault, &taken.did).await?;
+    check(&chain)?;
     let key_id =
         executor.status().await?.key_id.ok_or_else(|| {
             ClientError::Protocol("the executor's device key is in no log".into())

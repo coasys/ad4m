@@ -65,7 +65,11 @@ master key for the person.
   envelope (with its attestation) is signed and right before each store request is. A head below
   the mark is
   `ClientError::ServedLog`; a log with another event at the mark's seq is
-  `ClientError::ForkedLog`. A vault that never used the key has no mark, and a revoke made on
+  `ClientError::ForkedLog`. A take counts as a use (`take_master`): it
+  reads the log with `master_log_of` before it stores the key, so a device that never signs with
+  it still refuses a log that does not hold the head it took the key at. A log that does not list
+  the taken key as its current master is refused before that, and marks nothing. A vault that
+  never took or used the key has no mark, and a revoke made on
   another surface is unknown until a log shows it.
 - **A master-signed event is kept before its publish** (`request::publish_by_master`,
   `Vault::keep_publish`): the executor may take it and drop the answer, so it counts as used

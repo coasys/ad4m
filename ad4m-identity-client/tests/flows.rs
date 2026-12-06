@@ -9024,12 +9024,7 @@ async fn a_refresh_served_a_terminal_sibling_destroys_no_key() {
     );
 
     let seed = words::seed(&words);
-    let mut branch = a.events(&did).await.unwrap()[..1].to_vec();
-    let chain = ad4m_identity_core::fold(&branch).unwrap();
-    let (_, salt) = words::next_commitment(&seed, 1).unwrap();
-    let master = words::master_key(&seed, 1).unwrap();
-    branch.push(build::rotate(&chain, &master, &salt, None, &[]).unwrap());
-    assert!(ad4m_identity_core::fold(&branch).unwrap().state().ended);
+    let branch = terminal_sibling(a.events(&did).await.unwrap(), &seed);
     let host = ViaExecutor::new(ForkedOff {
         inner: a.rpc(),
         branch,
@@ -9058,6 +9053,97 @@ async fn a_refresh_served_a_terminal_sibling_destroys_no_key() {
     );
     assert_eq!(vault.staged_index(&scid).unwrap(), Some(3));
     assert_eq!(vault.master_index(&scid).unwrap(), Some(2));
+}
+
+/// The log of `events` up to its first rotation, then a sibling of the next one that master #1
+/// signs and that ends the identity.
+fn terminal_sibling(events: Vec<Event>, seed: &words::Seed) -> Vec<Event> {
+    let mut branch = events[..1].to_vec();
+    let chain = ad4m_identity_core::fold(&branch).unwrap();
+    let (_, salt) = words::next_commitment(seed, 1).unwrap();
+    let master = words::master_key(seed, 1).unwrap();
+    branch.push(build::rotate(&chain, &master, &salt, None, &[]).unwrap());
+    assert!(ad4m_identity_core::fold(&branch).unwrap().state().ended);
+    branch
+}
+
+/// A device that took the master key and never used it still holds the head it took the key at:
+/// a take notes it, so a refresh served the terminal sibling destroys nothing. A take served that
+/// sibling keeps nothing and notes nothing, so the honest log still serves the next one.
+#[tokio::test]
+async fn a_device_that_only_took_the_key_keeps_it_against_a_terminal_sibling() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 207).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    let words = words::from_entropy(&[207; 16]);
+    for _ in 0..2 {
+        rotate(&a, &vault, &did, &words, &[], &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+    }
+    let desktop = entry("Desk", DeviceKind::DesktopApp);
+    let d2 = link_app(&a, &vault, &did, &desk, desktop, true).await;
+    send_master(&a, &vault, &did, &d2, &SystemClock, &OsRandom)
+        .await
+        .unwrap()
+        .record
+        .unwrap();
+    let seed = words::seed(&words);
+    let events = a.events(&did).await.unwrap();
+    let head = ad4m_identity_core::fold(&events).unwrap().head().clone();
+    let host = ViaExecutor::new(ForkedOff {
+        inner: desk.rpc(),
+        branch: terminal_sibling(events, &seed),
+    });
+
+    // A vault that marked a later head (another app of this computer used the key there) takes
+    // nothing on this log.
+    let ahead = MemoryVault::new();
+    let later = Head {
+        seq: head.seq + 1,
+        hash: head.hash.clone(),
+    };
+    assert!(ahead.mark_head_used(&scid, &later, &|_| true).unwrap());
+    let refused = take_master(&desk, &ahead, &OsRandom).await;
+    assert!(
+        matches!(refused, Err(ClientError::ServedLog { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(ahead.master_index(&scid).unwrap(), None);
+
+    let desk_vault = MemoryVault::new();
+    let refused = take_master(&host, &desk_vault, &OsRandom).await;
+    assert!(matches!(refused, Err(ClientError::Inbox(_))), "{refused:?}");
+    assert_eq!(desk_vault.master_index(&scid).unwrap(), None);
+    assert_eq!(desk_vault.head_used(&scid).unwrap(), None);
+
+    let taken = take_master(&desk, &desk_vault, &OsRandom)
+        .await
+        .unwrap()
+        .expect("a master key waits");
+    taken.record.unwrap();
+    assert!(desk_vault.unlocks().is_empty());
+    assert_eq!(desk_vault.head_used(&scid).unwrap(), Some(head.clone()));
+
+    let staged = words::master_key(&seed, 3).unwrap();
+    desk_vault
+        .stage_master(
+            &scid,
+            3,
+            ad4m_identity_client::Secret::new(staged.to_bytes()),
+            &StageToken::new(&OsRandom),
+        )
+        .unwrap();
+    let refused = refresh_master(&host, &desk_vault, &did, &SystemClock, &OsRandom).await;
+    assert!(
+        matches!(refused, Err(ClientError::ServedLog { served: 1, used }) if used == head.seq),
+        "{refused:?}"
+    );
+    assert_eq!(desk_vault.staged_index(&scid).unwrap(), Some(3));
+    assert_eq!(desk_vault.master_index(&scid).unwrap(), Some(2));
 }
 
 /// Lal's review at 42de52d10, closed: a refresh promotes a key staged at the log's current

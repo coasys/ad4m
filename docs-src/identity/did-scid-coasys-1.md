@@ -1137,7 +1137,7 @@ current master key:
   `unlink` is signed and published also when the app cannot keep the event, raise the mark or
   read either, since whatever head it is built on it only ends keys. Everything that hands out
   trust (an offer and its ticket, list requests, an `add`, the master key to a device) is
-  refused then. An app that has not used the key has no such mark, and a
+  refused then. An app that has not taken or used the key has no such mark, and a
   revocation made elsewhere is unknown to it until it is served. A revocation that races a push
   cannot be closed beyond the `since` rule (K17).
 - *Links with the holder scanning.* It reads a device string, refuses one past its `exp` or
@@ -1170,6 +1170,10 @@ current master key:
   the record, then the epoch again before it writes. Moved, that write is not made: with the
   same key still kept the app stops (a removal may be under way), else it starts again from what
   the vault keeps now.
+  A take counts as a use for the mark above, also when the app never uses the key: it keeps the
+  key only on a log that passes that check, and raises the mark to the log's head before it
+  stores the key. A later refresh then refuses a log that does not hold that head. A log that
+  does not list the key as its current master raises no mark.
   A take acknowledges the message only after the record says the device holds the key, so a
   failed write is made on a later take. A take whose mark is refused while the recovery pair
   waits on the new master is owed the mark still: the key is stored with its proven fact, the
