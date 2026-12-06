@@ -764,6 +764,18 @@ export class PerspectiveProxy {
     }
 
     /**
+     * Like {@link getExpression}, for an Expression that a link of this perspective names as
+     * its source or target; rejects with 404 when none does. A bot reads expressions only
+     * this way: its grant names perspectives, and `getExpression` names none.
+     *
+     * @param expressionURI - URI of the Expression to retrieve
+     * @returns The rendered Expression, or `null` when it is unknown
+     */
+    async getLinkedExpression(expressionURI: string): Promise<ExpressionRendered | null> {
+        return await this.#client.getLinkedExpression(this.#handle.uuid, expressionURI)
+    }
+
+    /**
      * Creates a new Expression in the specified Language.
      * 
      * @param content - Content for the new Expression

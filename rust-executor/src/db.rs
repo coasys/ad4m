@@ -24,6 +24,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 mod ai_sessions;
+mod bots;
 mod commit_batches;
 mod endpoints;
 pub(crate) mod grants;
@@ -31,6 +32,7 @@ mod identity;
 mod model_migration;
 mod rekey;
 mod tasks;
+pub use bots::{BotActivityRow, BotGrantRow, BotRow};
 pub use commit_batches::{commit_batches, split_off_commit_batch};
 pub use endpoints::InvalidEndpoint;
 pub use grants::{GrantKeyRow, GrantRow};
@@ -437,6 +439,8 @@ impl Ad4mDb {
         Self::create_grants_table(&conn)?;
         // The operator record and the identities local agents speak for: see identity::.
         Self::create_identity_tables(&conn)?;
+        // The bots and their activity log: see bots::.
+        Self::create_bot_tables(&conn)?;
 
         conn.execute(
             "CREATE TABLE IF NOT EXISTS email_verifications (

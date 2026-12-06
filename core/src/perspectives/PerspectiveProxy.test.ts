@@ -22,6 +22,7 @@ describe('perspective.liveSparql', () => {
       subscribe,
       onQueryUpdate: (_cb: any) => () => {},
       onReconnect: (cb: () => void) => { reconnects.add(cb); return () => reconnects.delete(cb); },
+      onSubscriptionEnded: () => () => {},
       disposeQuerySubscription: jest.fn().mockResolvedValue(true),
     }) as any;
     return { client, reconnects };

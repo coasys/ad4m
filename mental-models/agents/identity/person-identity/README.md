@@ -1,6 +1,6 @@
 # Person identity
 
-A person's identity is a `did:scid:coasys:1` DID: a key log signed by the person's master keys. A device key signs only one event: the `unlink` of itself. An agent's `did:key` can be a **device key** in that log, and then it speaks for the person. The executor holds device keys only; the master keys and the 12 words stay in the person's apps. The identity store also holds what a person's devices leave for each other: device inboxes, the private record and the request box.
+A person's identity is a `did:scid:coasys:1` DID: a key log signed by the person's master keys. A device key signs only one event: the `unlink` of itself. An agent's `did:key` can be a **device key** in that log, and then it speaks for the person, except a key with the bot mark, which belongs to a [bot](bots/README.md). The executor holds device keys only; the master keys and the 12 words stay in the person's apps. The identity store also holds what a person's devices leave for each other: device inboxes, the private record and the request box.
 
 **Why:** A master key that never reaches an executor cannot leak from it. The person adds and removes devices in the log, and every executor checks a key against the same log. Logs arrive through the agent language (the identity store), so a deployment can change the store without a change to the executor.
 
@@ -11,6 +11,7 @@ A person's identity is a `did:scid:coasys:1` DID: a key log signed by the person
 - [Joining](joining.md): how the main agent claims an offer, by link or device string, and binds.
 - [Custody channel](custody-channel.md): the calls of the desktop app's custody service.
 - [Master key](master-key/README.md): who keeps it, and how it is rotated, restored or removed.
+- [Bots](bots/README.md): agents that act for the person under a bot grant.
 
 <details><summary>How it works</summary>
 
