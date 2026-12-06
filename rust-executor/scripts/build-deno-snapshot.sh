@@ -17,9 +17,10 @@
 #   FORCE_DENO_SNAPSHOT=1   build even when the stamp matches.
 #   SNAPSHOT_NO_BUILD=1     do not compile. A stamp hit or a cache hit still
 #                           exits 0. Anything that would compile exits 2 and
-#                           writes nothing (no stamp): clippy uses that so a
-#                           miss cannot compile the release executor while
-#                           `build` is compiling it. The caller may write
+#                           writes nothing (no stamp, and a cache entry that
+#                           fails its digest is not copied in): clippy uses
+#                           that so a miss cannot compile the release executor
+#                           while `build` is compiling it. The caller may write
 #                           compile-only stubs; it must not write a stamp,
 #                           or the next real build would embed the stubs.
 #   CI_ARTIFACT_DIR=<dir>   also keep and reuse the outputs in
@@ -129,17 +130,24 @@ if [[ "${FORCE_DENO_SNAPSHOT:-}" != 1 ]]; then
     exit 0
   fi
   rm -f "$stamp"
-  # Only an entry with a digest is copied, and the copy must match it. A copy
-  # that fails (another runner pruned the entry meanwhile) or does not match
-  # builds, and the store after the build replaces a damaged entry.
+  # Digest a copy, then install it. Checking the digest after copying into the
+  # workdir left the rejected files there, and SNAPSHOT_NO_BUILD exits without
+  # putting the previous outputs back. A copy that fails (another runner pruned
+  # the entry meanwhile) or does not match builds, and the store after the
+  # build replaces a damaged entry.
   if [[ -n "$cache" ]] && want=$(cat "$cache/$hash/digest" 2>/dev/null) && [[ -n "$want" ]] \
-    && have_outputs "$cache/$hash" && cp "${outputs[@]/#/$cache/$hash/}" .; then
-    if sum=$(digest .) && [[ "$sum" == "$want" ]]; then
-      echo "$hash $sum" >"$stamp"
-      store "$sum"
+    && have_outputs "$cache/$hash"; then
+    stage=$(mktemp -d "${TMPDIR:-/tmp}/deno-snapshot.XXXXXX")
+    if cp "${outputs[@]/#/$cache/$hash/}" "$stage/" && got=$(digest "$stage") \
+      && [[ "$got" == "$want" ]]; then
+      cp "${outputs[@]/#/$stage/}" .
+      rm -rf "$stage"
+      echo "$hash $got" >"$stamp"
+      store "$got"
       echo "Deno snapshot restored from $cache/$hash"
       exit 0
     fi
+    rm -rf "$stage"
     echo "Deno snapshot cache entry $cache/$hash does not match its digest; building"
   fi
 fi
