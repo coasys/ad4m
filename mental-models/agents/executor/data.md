@@ -38,7 +38,7 @@ Web executor (wasm32, in a page's dedicated Worker):
 | SQLite (`Ad4mDb`: settings, AI endpoints with API keys, perspective records, pending diffs; the KelCache is stubbed on wasm) | the backend recorded at `/ad4m-web/db-backend`, else the first that works: OPFS SAHPool, a snapshot file in the file store, `:memory:`. Unencrypted at rest, `ai_endpoints.api_key` included | yes, except `memory` |
 | perspective links | SQLite `link` rows (the durable copy); in-memory Oxigraph is the index rebuilt from them at boot | yes, with SQLite |
 
-1. Before `boot`, the Worker calls `restore_files(store)`: every stored file goes into `rt::fs`'s map, and the store is attached.
+1. Before `boot`, the Worker calls `restore_files(store)`: every stored file goes into `rt::fs`'s map, and the store is attached. The browser Worker reads the store once at start for `agent.peek` only; the restore loads it again after the storage lock is held, so it sees the previous owner's last flush.
 2. `boot` reads a restored agent file in (`AgentService::load`). The agent is locked: its keystore opens only with `agent.unlock(passphrase)`.
 3. Each `rt::fs::write` updates the map and starts the store's `put` at once, so the store sees writes in call order. Reads use only the map. `files.flush` (a worker op) waits until no put is unsettled and reports the first failed one. Only after `await flush()` resolves do the files survive a reload. On Node the directory is 0700 and its files 0600, as native.
 4. The page asks `navigator.storage.persist()`; `startWebExecutor` returns the answer as `persistent`.

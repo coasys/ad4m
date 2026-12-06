@@ -149,6 +149,24 @@ const cases = [
     }
   }],
 
+  ['log.tail caps each line, so 300 lines stay a bounded reply', async () => {
+    const { consoleTail, TAIL_LINE_CHARS } = await import(path.join(root, 'web-executor/js/worker.ts'));
+    const saved = Object.fromEntries(['debug', 'log', 'info', 'warn', 'error'].map((l) => [l, console[l]]));
+    try {
+      for (const level of Object.keys(saved)) console[level] = () => {};
+      const lines = consoleTail(3);
+      console.log('x'.repeat(TAIL_LINE_CHARS * 10));
+      console.log('short');
+      if (lines.length !== 2) fail(`${lines.length} lines`);
+      if (lines[0].length > TAIL_LINE_CHARS + 40) fail(`a ${lines[0].length}-char line kept`);
+      if (!/more chars\]$/.test(lines[0])) fail(`no truncation marker: ${lines[0].slice(-40)}`);
+      if (lines[1] !== '[log] short') fail(`short line ${lines[1]}`);
+      return `long line kept as ${lines[0].length} chars`;
+    } finally {
+      Object.assign(console, saved);
+    }
+  }],
+
   ['log.tail keeps the boot phase timings', async () => {
     const host = await startWebExecutor({ quiet: true, logLevel: 'warn' });
     try {

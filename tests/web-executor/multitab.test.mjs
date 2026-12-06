@@ -235,6 +235,37 @@ test('boot progress reaches the leading tab while its Worker still boots', async
   a.close();
 });
 
+test("the early ops reach this tab's booting Worker before it leads; others wait for a leader", async () => {
+  const n = names();
+  let finish;
+  const gate = new Promise((resolve) => { finish = resolve; });
+  const calls = [];
+  const a = startTab({ ...n, startLeader: async (attach) => {
+    let host;
+    host = new WorkerHost((message) => queueMicrotask(() => {
+      if (message.op !== 'call') return;
+      calls.push(message.call);
+      host.receive({ op: 'reply', id: message.id, ok: true, result: { call: message.call } });
+    }));
+    attach(host);
+    await gate;
+    return { host, stop: () => host.shutDown() };
+  } });
+  await tick(30);
+  for (const op of ['agent.peek', 'executor.status', 'log.tail']) {
+    const reply = await within(500, a.call(op), `${op} while booting`);
+    if (reply.call !== op) fail(`${op} answered ${JSON.stringify(reply)}`);
+  }
+  let storage = false;
+  void a.call('storage.status').then(() => { storage = true; }, () => {});
+  await tick(30);
+  if (storage || calls.includes('storage.status')) fail('storage.status skipped the boot');
+  if (a.role !== 'follower') fail(`A is ${a.role}`);
+  finish();
+  await within(2000, a.leading, 'leader A');
+  a.close();
+});
+
 test('close() inside onRoleChange releases the lock', async () => {
   const n = names();
   const a = startTab({ ...n, startLeader: echoLeader });

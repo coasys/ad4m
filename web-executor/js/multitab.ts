@@ -112,6 +112,9 @@ export interface Tab {
   close(): void
 }
 
+/** Worker ops answered before boot ends (`worker.ts`'s `early`): routed to a booting host. */
+const EARLY_OPS = new Set(['agent.peek', 'executor.status', 'log.tail'])
+
 const newId = (): string =>
   (globalThis.crypto as Crypto | undefined)?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`
 
@@ -386,7 +389,11 @@ export function startTab(options: TabOptions): Tab {
     leading,
     call(name, args = {}) {
       if (role === 'closed') return Promise.reject(new Error('this tab closed its web executor'))
-      return leader ? leader.host.call(name, args) : remote.call(name, args)
+      if (leader) return leader.host.call(name, args)
+      // The ops a booting Worker answers before it is ready go to this tab's own Worker while
+      // it boots: no leader has announced yet, so the relay would hold them until boot ends.
+      if (booting && EARLY_OPS.has(name)) return booting.call(name, args)
+      return remote.call(name, args)
     },
     get served() { return server?.served ?? 0 },
     onRoleChange: null,

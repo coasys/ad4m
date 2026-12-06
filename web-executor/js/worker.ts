@@ -76,17 +76,22 @@ export interface ServedCore {
  * (bounded), for `log.tail` — what Connect's "Copy diagnostics" attaches. Install before
  * anything logs.
  */
-export function consoleTail(max = 300): string[] {
+export function consoleTail(max = 300, maxLine = TAIL_LINE_CHARS): string[] {
   const lines: string[] = []
   for (const level of ['debug', 'log', 'info', 'warn', 'error'] as const) {
     const original = console[level].bind(console)
     console[level] = (...args: unknown[]) => {
-      lines.push(`[${level}] ${args.map((arg) => typeof arg === 'string' ? arg : tailArg(arg)).join(' ')}`)
+      lines.push(capLine(`[${level}] ${args.map((arg) => typeof arg === 'string' ? arg : tailArg(arg)).join(' ')}`, maxLine))
       if (lines.length > max) lines.shift()
       original(...args)
     }
   }
   return lines
+}
+/** One tail line's cap, so 300 lines stay a bounded reply (300 × 2 KiB at most). */
+export const TAIL_LINE_CHARS = 2048
+function capLine(line: string, max: number): string {
+  return line.length > max ? `${line.slice(0, max)}… [${line.length - max} more chars]` : line
 }
 function tailArg(arg: unknown): string {
   try { return JSON.stringify(arg) } catch { return String(arg) }
