@@ -38,6 +38,8 @@ generate_snapshot = []  # Feature flag for snapshot generation mode
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
+# Literal (literal: URLs); its own crate because ad4m-client does not build for wasm32.
+ad4m-literal = { path = "../ad4m-literal", version="0.13.1-staging.24" }
 arc-swap = "1.9.2"
 url = "2.3.1"
 urlencoding = "2.1"
@@ -290,6 +292,10 @@ wasm-bindgen-futures = "0.4"
 wasmtimer = "0.4"
 # Utc::now / Local::now from the JS Date.
 chrono = { version = "0.4.6", features = ["serde", "wasmbind"] }
+# Features native gets from other crates (deno: fallible_uint; elliptic-curve: zeroize):
+# u64 values in SQLite rows (db.rs), Zeroizing over a digest (agent/sealed_box.rs).
+rusqlite = { version = "0.40.0", features = ["fallible_uint"] }
+generic-array = { version = "0.14", features = ["zeroize"] }
 
 [target.'cfg(all(not(target_env = "msvc"), not(target_arch = "wasm32")))'.dependencies]
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
