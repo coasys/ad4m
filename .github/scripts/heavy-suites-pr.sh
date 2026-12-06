@@ -149,14 +149,19 @@ start_pipeline() {
 # A heavy job runs heavy_gate's step (found by its name, "Stack gate ..."). It
 # ran when a step follows that one; it halted when the job finished with that
 # step last (`circleci-agent step halt` leaves exit 0 and status success, so the
-# step list is the only sign). Verified on real jobs of this project. The light
-# jobs' step is "Draft gate ...": GATE_PREFIX picks which one is looked for, so
-# a light job is never counted as a heavy one. A job that passed Stack gate and
-# finished with the "Path gate" step last halted there (every changed file on its
-# skip list): it counts as ran, unless the PR now has the override ($o is
-# "true": the gate answered "force:"), which that run did not see: then it halted.
+# step list is the only sign). Verified on real jobs of this project. An empty
+# or missing steps list is "unread", never "light": v1.1 gives no usable steps
+# for this project's jobs at times ("Build not found", or an empty array), and a
+# heavy job read as light made a fully green run count as stopped (pipeline
+# 13757). For a finished job, dur_state below then decides from the v2
+# duration. The light jobs' step is "Draft gate ...": GATE_PREFIX picks which
+# one is looked for, so a light job is never counted as a heavy one. A job that
+# passed Stack gate and finished with the "Path gate" step last halted there
+# (every changed file on its skip list): it counts as ran, unless the PR now
+# has the override ($o is "true": the gate answered "force:"), which that run
+# did not see: then it halted.
 # shellcheck disable=SC2016 # jq's $g, not the shell's
-JOB_STATE='if (.steps | type) != "array" then "unread" else
+JOB_STATE='if ((.steps | type) != "array" or (.steps | length) == 0) then "unread" else
   ([.steps[]?.name] | map(startswith($p)) | index(true)) as $g
   | if $g == null then "light"
     elif $o == "true" and .lifecycle == "finished" and (.steps[-1].name | startswith("Path gate")) then "halted"
@@ -165,31 +170,72 @@ JOB_STATE='if (.steps | type) != "array" then "unread" else
 GATE_PREFIX="Stack gate"
 ONLY_JOB="" # when set, workflow_state and look read only the job of this name
 
+# Fallback for a job whose v1.1 steps cannot be read: the v2 duration
+# (started_at to stopped_at in the same /workflow/<id>/job answer). A gate halt
+# is the job's last step but only the third or so it runs — fix_workdir,
+# checkout and the gate come before it — so it ends the job seconds in (about
+# ten seconds on this project's halted jobs); the suites take minutes. A heavy
+# job, or the job ONLY_JOB names, that ran GATE_HALT_MAX_SECS or more cannot be
+# a halt: "dran", a ran guess. A shorter finished one is a halt guess ("dhalted"): a fast suite
+# can fall under the bound (rust-client-tests runs in under a minute) and then
+# starts a pipeline it did not need — cheap against the other direction, a
+# success posted for suites that never ran, so the bound sits far above the
+# observed halt: five minutes, so a slow checkout before a gate halt (CircleCI
+# has taken two minutes) still reads as a halt. Neither guess is cached; a
+# readable v1.1 answer on a later poll replaces it. Other names are the light jobs: their duration says nothing
+# about the heavy gate, so they stay "light" (a stacked PR's build runs minutes
+# while every heavy job halts). An absent or unparseable timestamp — a running
+# or blocked job — stays unread, as any unreadable read does.
+GATE_HALT_MAX_SECS=300
+dur_state() { # <name> <started_at> <stopped_at>: echoes light|dran|dhalted|unread
+  case "$1" in
+    "$ONLY_JOB"|rust-*|integration-tests-*) ;;
+    *) echo light; return ;;
+  esac
+  local a z
+  [ -n "$2" ] && [ -n "$3" ] || { echo unread; return; }
+  a="$(date -d "$2" +%s 2>/dev/null)" || { echo unread; return; }
+  z="$(date -d "$3" +%s 2>/dev/null)" || { echo unread; return; }
+  [ $(( z - a )) -ge "$GATE_HALT_MAX_SECS" ] && echo dran || echo dhalted
+}
+
 # workflow_state <workflow id> <workflow status>: ran, halted, waiting or stopped.
 # A job whose details cannot be read may have halted: while one is unread, the
 # workflow did not run the suites as far as we know (waiting), unless another
-# job halted.
+# job halted. A duration guess is not cached, so a readable v1.1 answer on a
+# later poll overrides it; and it never outranks a job that ran — the gate's
+# verdict is one per workflow, so minutes of run anywhere prove it.
 workflow_state() {
-  local jobs num st js ran=0 unread=0
+  local jobs num st jstart jstop name js ran=0 unread=0 dhalted=0
   jobs="$(cci "/workflow/$1/job")" || { echo waiting; return; }
-  while read -r num st; do
+  while read -r num st jstart jstop name; do
     [ "$num" = null ] && continue # not started
     if [ -f "$cache/$num" ]; then
       js="$(cat "$cache/$num")"
     else
       past && { echo waiting; return; }
       js="$(cci_job "$num" | jq -r --arg p "$GATE_PREFIX" --arg o "$override" "$JOB_STATE" 2>/dev/null)" || js=""
-      case "$js" in light|ran|halted|gate) ;; *) unread=1; continue ;; esac
-      case "$st" in running|queued|not_running|on_hold) ;; *) echo "$js" > "$cache/$num" ;; esac
+      case "$js" in light|ran|halted|gate) ;; *) js="$(dur_state "$name" "$jstart" "$jstop")" ;; esac
+      case "$js" in
+        unread|dran|dhalted) ;;
+        *) case "$st" in running|queued|not_running|on_hold) ;; *) echo "$js" > "$cache/$num" ;; esac ;;
+      esac
     fi
     case "$js" in
       halted) echo halted; return ;;
-      ran) ran=1 ;;
+      ran|dran) ran=1 ;;
+      dhalted) dhalted=1 ;;
+      unread) unread=1 ;;
     esac
-  done < <(jq -r --arg only "$ONLY_JOB" '.items[] | select($only == "" or .name == $only) | "\(.job_number) \(.status)"' <<<"$jobs" 2>/dev/null)
+  done < <(jq -r --arg only "$ONLY_JOB" '.items[] | select($only == "" or .name == $only)
+    | "\(.job_number) \(.status) \(.started_at) \(.stopped_at) \(.name)"' <<<"$jobs" 2>/dev/null)
   if [ "$unread" = 1 ]; then echo waiting; return; fi
   if [ "$ran" = 1 ]; then echo ran; return; fi
-  case "$2" in running|on_hold|failing|not_run) echo waiting ;; *) echo stopped ;; esac
+  if [ "$dhalted" = 1 ]; then echo halted; return; fi
+  # stopped is a workflow that ended without the heavy jobs: failed, error or
+  # canceled. A success whose jobs all read light is not an end: it waits out
+  # the poll, and the final pending names the re-run.
+  case "$2" in failed|error|canceled) echo stopped ;; *) echo waiting ;; esac
 }
 
 # look: the state of this commit's newest build-and-test workflow, in its
