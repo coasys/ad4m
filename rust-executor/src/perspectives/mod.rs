@@ -1,5 +1,8 @@
+// AI: not in the web executor (wasm32).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod agent_session;
 #[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod agent_session_tests;
 pub mod auto_processor;
 pub(crate) mod content_address;
@@ -18,10 +21,13 @@ pub(crate) mod hardwired_class;
 pub(crate) mod hosted_status;
 pub(crate) mod ingest;
 pub mod instances;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod interpretation;
 #[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod interpretation_e2e;
 #[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod interpretation_harness_e2e;
 // `pub(crate)` so test modules outside `perspectives` (e.g. the MCP flow
 // tools, which read flow state through the same loaders) can seed a real
@@ -30,6 +36,7 @@ mod interpretation_harness_e2e;
 #[cfg(test)]
 mod ingest_proof_tests;
 #[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod interpretation_test_support;
 pub mod memory_diagnostics;
 pub mod migration;
@@ -88,12 +95,10 @@ static FAIL_METADATA_SWEEP: std::sync::Mutex<Vec<String>> = std::sync::Mutex::ne
 
 /// Remove the links in the store's metadata vocabulary that `p`'s store holds
 /// (see [`sparql_store::SparqlStore::purge_link_metadata_links`]).
-fn sweep_link_metadata(p: &PerspectiveInstance) -> Result<usize, deno_core::anyhow::Error> {
+fn sweep_link_metadata(p: &PerspectiveInstance) -> Result<usize, anyhow::Error> {
     #[cfg(test)]
     if FAIL_METADATA_SWEEP.lock().unwrap().contains(&p.uuid) {
-        return Err(deno_core::anyhow::anyhow!(
-            "induced metadata-vocabulary sweep failure"
-        ));
+        return Err(anyhow::anyhow!("induced metadata-vocabulary sweep failure"));
     }
     p.sparql_store.purge_link_metadata_links()
 }
@@ -134,7 +139,7 @@ static OPENED: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
 /// tasks have ended, whether each opened or not (see [`opened`]).
 pub fn open_at_start() {
     let tasks = initialize_from_db();
-    tokio::spawn(async move {
+    crate::rt::spawn(async move {
         for task in tasks {
             let _ = task.await;
         }
@@ -150,7 +155,7 @@ pub async fn opened() {
 
 /// Open every perspective in the database, each in its own task. Returns the
 /// tasks, so a test can wait for them.
-pub fn initialize_from_db() -> Vec<tokio::task::JoinHandle<()>> {
+pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
     let mut tasks = Vec::new();
     let handles = crate::db_backend::db_backend()
         .get_all_perspectives()
@@ -172,7 +177,7 @@ pub fn initialize_from_db() -> Vec<tokio::task::JoinHandle<()>> {
         }
 
         // Spawn async task to initialize perspective
-        tasks.push(tokio::spawn(async move {
+        tasks.push(crate::rt::spawn(async move {
             let p = PerspectiveInstance::new(handle_clone.clone(), None);
 
             // Run literal:// → literal: URI migration (idempotent)
@@ -295,7 +300,7 @@ pub fn initialize_from_db() -> Vec<tokio::task::JoinHandle<()>> {
 
             if should_start_tasks {
                 // Start background tasks
-                tokio::spawn(p.start_background_tasks());
+                crate::rt::spawn(p.start_background_tasks());
             }
         }));
     }
@@ -337,7 +342,7 @@ pub async fn add_perspective(
     }
 
     let p = PerspectiveInstance::new(handle.clone(), created_from_join);
-    tokio::spawn(p.clone().start_background_tasks());
+    crate::rt::spawn(p.clone().start_background_tasks());
 
     {
         let mut perspectives = PERSPECTIVES.write().unwrap();
@@ -728,7 +733,7 @@ pub fn handle_telepresence_signal_from_link_language(
         // Slow path: need to look up perspective by language address. Not
         // `spawn_host_task`: a signal must not wait behind the language's diff ingests,
         // and signals need no order.
-        tokio::spawn(handle_telepresence_signal_from_link_language_impl(
+        crate::rt::spawn(handle_telepresence_signal_from_link_language_impl(
             signal,
             language_address,
             recipient_did,

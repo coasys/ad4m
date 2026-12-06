@@ -16,7 +16,8 @@ A **literal expression** is a value encoded in the URL itself: `literal:string:<
 
 <details><summary>Where in the code</summary>
 
-- [rust-executor/src/languages/literal.rs](../../../rust-executor/src/languages/literal.rs): `literal_encode`, `literal_decode`, `RFC3986_COMPONENT_ENCODE`.
+- [ad4m-literal/src/lib.rs](../../../ad4m-literal/src/lib.rs): `Literal` and `LiteralValue` for `string`, `number` and `json`. The crate has no I/O. The executor depends on it. [rust-client/src/lib.rs](../../../rust-client/src/lib.rs) re-exports it as `literal`.
+- [rust-executor/src/languages/literal.rs](../../../rust-executor/src/languages/literal.rs): `literal_encode`, `literal_decode`, `RFC3986_COMPONENT_ENCODE`, including `boolean`.
 - [rust-executor/src/languages/mod.rs](../../../rust-executor/src/languages/mod.rs): the `"literal"` branches in `get_expression`, `expression_create`, `is_immutable_expression`, `parse_expr_url`.
 - [core/src/Literal.ts](../../../core/src/Literal.ts): SDK `Literal.from(…).toUrl()`, `Literal.fromUrl(…).get()`.
 
