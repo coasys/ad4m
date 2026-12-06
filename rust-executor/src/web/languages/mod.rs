@@ -1,0 +1,418 @@
+//! The language host channel: typed language/export/args calls to the page's
+//! language host, answered one language at a time on the JS event loop.
+//!
+//! The web executor has no language runtime. A language lives on the JS side
+//! (an object with flat exports); this channel is the bridge. The core's half
+//! is one request queue per language address plus the registry of the
+//! addresses the host serves; the host's half is one `js_sys::Function` the
+//! language's owner task calls once per request. JS values stay out of the
+//! core's structs: the host function lives in the spawned owner tasks, and
+//! `crate::languages` (`LanguageController`, `Language`) only ever sees its
+//! queue's sender.
+//!
+//! A request is `(language, export, args)`: the export names a flat export
+//! (`Capability::export_name`), never a script — nothing here evaluates a
+//! Rust-built JavaScript string.
+//!
+//! Each language's calls are served one at a time, in send order, as a native
+//! language runtime serves them: a call that never returns blocks only its own
+//! language. Once the running call has run for `LANGUAGE_CALL_DEADLINE` a
+//! queued caller gets an error and a new call fails at once instead of being
+//! queued, and a request whose caller has gone is never started — the
+//! semantics of `languages::language_runtime_handle`.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures::channel::{mpsc, oneshot};
+use futures::future::Either;
+use futures::StreamExt;
+use serde_json::Value as JsonValue;
+use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::JsFuture;
+
+use crate::languages::capability::{self, Capability};
+use crate::languages::error::LanguageError;
+use crate::rt::time::{sleep_until, TimerInstant};
+
+pub mod language;
+
+/// How long the host's call into a language may run before the calls behind it
+/// stop waiting for it: native's `LANGUAGE_CALL_DEADLINE`
+/// (languages/language_runtime_handle.rs), for the same reason.
+///
+/// A language serves its calls one at a time, and nothing interrupts a call
+/// once it runs: a call that never returns blocks every later call to it. Once
+/// the running call has run for the deadline, a caller whose call is still
+/// queued gets an error, and a new call fails at once instead of being queued.
+/// The owner task never starts a call whose caller has gone, so a caller that
+/// got the error can retry without doing the work twice. The running call's
+/// own caller waits until it ends: the deadline is for hangs, not slow calls.
+pub(crate) const LANGUAGE_CALL_DEADLINE: Duration = Duration::from_secs(60);
+
+/// Ids for `HostRequest::id`.
+static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(0);
+
+/// One call the host serves: the flat export to call, its arguments as JSON
+/// values, and the caller's answer channel.
+struct HostRequest {
+    id: u64,
+    export: &'static str,
+    args: Vec<JsonValue>,
+    reply: oneshot::Sender<Result<JsonValue, String>>,
+}
+
+/// The call a language's owner task is running: its request id and when it
+/// started. The callers queued behind it give up once it has run for the
+/// language's deadline. The shape of native's `RunningRequest`
+/// (languages/language_runtime.rs), so a caller may hold it across an await.
+type RunningCall = Arc<Mutex<Option<(u64, TimerInstant)>>>;
+
+/// What `call` holds across its await: the running-call record it watches and
+/// the deadline, all `Send` — the callers' futures go into `Send` task sets
+/// (`perspective_instance`'s query futures). The sender sent already; the
+/// receiver and the host function stay on the owner task's side.
+struct CallSide {
+    running: RunningCall,
+    deadline: Duration,
+}
+
+/// One language's queue: the owner task takes requests off `receiver` in send
+/// order and keeps `running`; the callers keep `requests`. `deadline` is
+/// `LANGUAGE_CALL_DEADLINE` but for a test's language.
+struct LanguageQueue {
+    requests: mpsc::UnboundedSender<HostRequest>,
+    receiver: RefCell<Option<mpsc::UnboundedReceiver<HostRequest>>>,
+    running: RunningCall,
+    deadline: Duration,
+}
+
+impl LanguageQueue {
+    /// The caller side of this queue, for `call` to take out of the map.
+    fn call_side(&self) -> CallSide {
+        CallSide {
+            running: self.running.clone(),
+            deadline: self.deadline,
+        }
+    }
+}
+
+thread_local! {
+    /// The page's host function, once `register_language_host` ran. It lives
+    /// here, not in a core type: only the owner tasks call it.
+    static HOST_CALL: RefCell<Option<js_sys::Function>> = const { RefCell::new(None) };
+
+    /// The request queue of each registered language address.
+    static QUEUES: RefCell<HashMap<String, LanguageQueue>> =
+        RefCell::new(HashMap::new());
+
+    /// The addresses the host serves: `register_language` inserts;
+    /// `is_registered`, `is_language_loaded` and `language_by_address` read.
+    static REGISTERED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+}
+
+/// Registers the page's language host: `call(language, export, argsJson)` must
+/// resolve to a JSON string with the export's result (`"null"` for none) or
+/// reject with the call's error. Each registered language's owner task calls
+/// it for that language's requests, one at a time and in send order, as a
+/// native language runtime serves its calls. Registers once; a second
+/// registration is an error.
+pub fn register_language_host(call: js_sys::Function) -> Result<(), String> {
+    HOST_CALL.with(|slot| {
+        if slot.borrow().is_some() {
+            return Err("a language host is already registered".to_string());
+        }
+        *slot.borrow_mut() = Some(call);
+        Ok(())
+    })?;
+    // Languages registered before the host get their owner task now.
+    let addresses: Vec<String> = QUEUES.with(|queues| queues.borrow().keys().cloned().collect());
+    for address in addresses {
+        maybe_spawn_owner(&address);
+    }
+    Ok(())
+}
+
+/// Whether the channel has a host (`register_language_host` ran).
+pub fn host_registered() -> bool {
+    HOST_CALL.with(|slot| slot.borrow().is_some())
+}
+
+/// Registers one language with its capability set, as the host reported it.
+/// The address then answers `is_registered`, `is_language_loaded` and
+/// `language_by_address`, and its exports take calls through its own queue
+/// with `LANGUAGE_CALL_DEADLINE`.
+/// Install-by-address stays unavailable: this is the only way a language
+/// arrives in this slice.
+pub fn register_language(address: &str, capabilities: HashSet<Capability>) {
+    register_language_with_deadline(address, capabilities, LANGUAGE_CALL_DEADLINE);
+}
+
+/// `register_language` with a call deadline other than
+/// `LANGUAGE_CALL_DEADLINE` (a test's short one; a deadline test does not wait
+/// a minute). Registering the same address again keeps the first queue and
+/// its deadline.
+pub fn register_language_with_deadline(
+    address: &str,
+    capabilities: HashSet<Capability>,
+    deadline: Duration,
+) {
+    capability::register_capabilities(address, capabilities);
+    REGISTERED.with(|set| set.borrow_mut().insert(address.to_string()));
+    QUEUES.with(|queues| {
+        queues
+            .borrow_mut()
+            .entry(address.to_string())
+            .or_insert_with(|| {
+                let (tx, rx) = mpsc::unbounded();
+                LanguageQueue {
+                    requests: tx,
+                    receiver: RefCell::new(Some(rx)),
+                    running: Arc::new(Mutex::new(None)),
+                    deadline,
+                }
+            });
+    });
+    maybe_spawn_owner(address);
+}
+
+/// The capabilities the JS host's dispatch table serves
+/// (web-executor/js/language-host.ts `EXPORTS`): the 13 flat exports it can
+/// actually call. `languageGetSource`, `handleHolochainSignal` and the
+/// identity/token exports are real capabilities but the web host has no
+/// dispatch case for them; registering them would claim a capability that can
+/// never be invoked.
+const DISPATCHED: [Capability; 13] = [
+    Capability::ExpressionGet,
+    Capability::ExpressionCreate,
+    Capability::PerspectiveCommit,
+    Capability::PerspectiveSync,
+    Capability::PerspectiveRender,
+    Capability::PerspectiveCurrentRevision,
+    Capability::PerspectiveQuery,
+    Capability::PeersLocal,
+    Capability::PeersRemote,
+    Capability::TelepresenceSetStatus,
+    Capability::TelepresenceGetAgents,
+    Capability::TelepresenceSendSignal,
+    Capability::TelepresenceSendBroadcast,
+];
+
+/// `register_language` from the JS side: `exports` are flat export names the
+/// TS host can dispatch (`Capability::export_name`). A real capability the
+/// web host does not dispatch, or an unknown name, is an error — the language
+/// is not registered.
+pub fn register_language_exports(address: &str, exports: Vec<String>) -> Result<(), String> {
+    let mut capabilities = HashSet::new();
+    for export in exports {
+        match DISPATCHED.iter().find(|cap| cap.export_name() == export) {
+            Some(cap) => {
+                capabilities.insert(*cap);
+            }
+            None if Capability::ALL
+                .iter()
+                .any(|cap| cap.export_name() == export) =>
+            {
+                return Err(format!(
+                    "the web language host does not serve export {export:?}"
+                ));
+            }
+            None => return Err(format!("unknown language export {export:?}")),
+        }
+    }
+    register_language(address, capabilities);
+    Ok(())
+}
+
+/// Whether `address` is a language the host serves. Synchronous: a language
+/// callback may re-enter it while its own request is in flight.
+pub fn is_registered(address: &str) -> bool {
+    REGISTERED.with(|set| set.borrow().contains(address))
+}
+
+/// Starts the language's owner task, when a host is registered and the task is
+/// not running yet: `receiver` is the task's own end, so a taken one means the
+/// task runs.
+fn maybe_spawn_owner(address: &str) {
+    let Some(call) = HOST_CALL.with(|slot| slot.borrow().clone()) else {
+        return;
+    };
+    let Some((mut requests, running)) = QUEUES.with(|queues| {
+        let queues = queues.borrow();
+        let queue = queues.get(address)?;
+        let receiver = queue.receiver.borrow_mut().take()?;
+        Some((receiver, queue.running.clone()))
+    }) else {
+        return;
+    };
+    let language = address.to_string();
+    wasm_bindgen_futures::spawn_local(async move {
+        while let Some(request) = requests.next().await {
+            // A request whose caller has gone is never started: nobody would
+            // get the result, and the caller may have queued the work again.
+            // Native drops it under the running lock; here the check and the
+            // start are one step on the one thread.
+            if request.reply.is_canceled() {
+                continue;
+            }
+            *running.lock().unwrap() = Some((request.id, TimerInstant::now()));
+            let answer = serve(&call, &language, &request).await;
+            *running.lock().unwrap() = None;
+            // A caller that dropped its receiver still got one full serve:
+            // the request completed exactly once either way.
+            let _ = request.reply.send(answer);
+        }
+    });
+}
+
+/// Sends one typed request on the language's own queue and waits for its
+/// answer, outside every lock: the thread-local map is borrowed only for the
+/// send, and the reply oneshot is awaited with nothing held, so the language
+/// may re-enter a synchronous host function while its call is in flight.
+pub async fn call(
+    language: &str,
+    export: &'static str,
+    args: Vec<JsonValue>,
+) -> Result<JsonValue, LanguageError> {
+    if !host_registered() {
+        return Err(unavailable(language));
+    }
+    let (reply, answer) = oneshot::channel();
+    let id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+    let sent = QUEUES.with(|queues| {
+        queues.borrow().get(language).map(|queue| {
+            // Not queued behind a call that has run past the deadline:
+            // retries during a hang would pile up in the channel (native's
+            // `send`).
+            if let Some((_, since)) = *queue.running.lock().unwrap() {
+                if since.elapsed() >= queue.deadline {
+                    return Err(LanguageError::RuntimeError {
+                        address: language.to_string(),
+                        message: busy_error(language, since, queue.deadline),
+                    });
+                }
+            }
+            queue
+                .requests
+                .unbounded_send(HostRequest {
+                    id,
+                    export,
+                    args,
+                    reply,
+                })
+                .map(|()| queue.call_side())
+                .map_err(|_| unavailable(language))
+        })
+    });
+    let queue = match sent {
+        Some(Ok(queue)) => queue,
+        Some(Err(error)) => return Err(error),
+        None => {
+            return Err(LanguageError::RuntimeError {
+                address: language.to_string(),
+                message: format!("language not registered: {language}"),
+            })
+        }
+    };
+    wait_for_call(language, &queue, id, answer)
+        .await
+        .map_err(|message| LanguageError::RuntimeError {
+            address: language.to_string(),
+            message,
+        })
+}
+
+/// Waits for the call's answer, as native's `wait_for_call`: the caller of the
+/// running call waits until it ends, but a caller whose call is still queued
+/// gets the busy error once the running call has run for the deadline.
+async fn wait_for_call(
+    language: &str,
+    queue: &CallSide,
+    id: u64,
+    mut answer: oneshot::Receiver<Result<JsonValue, String>>,
+) -> Result<JsonValue, String> {
+    loop {
+        let check_at = match *queue.running.lock().unwrap() {
+            // Our call is the running one: it runs until it ends.
+            Some((running_id, _)) if running_id == id => break,
+            Some((_, since)) if since.elapsed() >= queue.deadline => {
+                // The caller is gone from now on: dropping the receiver makes
+                // the owner task skip this request instead of running it.
+                drop(answer);
+                return Err(busy_error(language, since, queue.deadline));
+            }
+            Some((_, since)) => since + queue.deadline,
+            None => TimerInstant::now() + queue.deadline,
+        };
+        match futures::future::select(&mut answer, sleep_until(check_at)).await {
+            Either::Left((response, _timer)) => {
+                return response.unwrap_or_else(|_| Err(dropped_reply(language)))
+            }
+            Either::Right(_) => {}
+        }
+    }
+    answer
+        .await
+        .unwrap_or_else(|_| Err(dropped_reply(language)))
+}
+
+/// The error a call gets with no host to serve it, and any `crate::languages`
+/// answer that stays "not available" in this slice.
+pub(crate) fn unavailable(address: &str) -> LanguageError {
+    LanguageError::RuntimeError {
+        address: address.to_string(),
+        message: crate::web::stubs::NotAvailable("the language runtime").to_string(),
+    }
+}
+
+/// The error for a call that will not run because the language's running call
+/// has run for the deadline (native's `busy_error`).
+fn busy_error(language: &str, since: TimerInstant, deadline: Duration) -> String {
+    format!(
+        "Language {language} is busy: its running call has run for {:?}, past the call deadline of {deadline:?}",
+        since.elapsed()
+    )
+}
+
+/// The answer channel is gone: the owner task ended with the request unserved.
+fn dropped_reply(language: &str) -> String {
+    format!("the language host dropped the call to {language} without answering")
+}
+
+/// One request through the host: `call` invoked once, its answer sent once.
+async fn serve(
+    call: &js_sys::Function,
+    language: &str,
+    request: &HostRequest,
+) -> Result<JsonValue, String> {
+    let args = serde_json::to_string(&request.args).map_err(|e| e.to_string())?;
+    let promise = call
+        .call3(
+            &JsValue::NULL,
+            &JsValue::from_str(language),
+            &JsValue::from_str(request.export),
+            &JsValue::from_str(&args),
+        )
+        .map_err(describe_error)?;
+    let promise: js_sys::Promise = promise
+        .dyn_into()
+        .map_err(|_| "the language host did not answer a Promise".to_string())?;
+    let value = JsFuture::from(promise).await.map_err(describe_error)?;
+    let text = value
+        .as_string()
+        .ok_or_else(|| "the language host did not answer a string".to_string())?;
+    serde_json::from_str(&text).map_err(|e| format!("the language host answered invalid JSON: {e}"))
+}
+
+fn describe_error(error: JsValue) -> String {
+    if let Some(js_error) = error.dyn_ref::<js_sys::Error>() {
+        js_error.message().into()
+    } else if let Some(text) = error.as_string() {
+        text
+    } else {
+        format!("{error:?}")
+    }
+}

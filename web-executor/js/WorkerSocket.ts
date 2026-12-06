@@ -51,8 +51,8 @@ export class WorkerHost {
   get deadCode(): number { return this.#deadCode }
 
   /** Starts the core: the first message the Worker gets. */
-  boot(config: object = {}, logLevel?: string): void {
-    this.#post({ op: 'boot', config: JSON.stringify(config), logLevel })
+  boot(config: object = {}, logLevel?: string, testFixture?: boolean): void {
+    this.#post({ op: 'boot', config: JSON.stringify(config), logLevel, testFixture })
   }
 
   /** One message from the Worker. */

@@ -21019,8 +21019,11 @@ version = "0.0.0"
 dependencies = [
  "ad4m-executor",
  "futures",
+ "js-sys",
  "jsonwebtoken 10.4.0",
  "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "wasm-bindgen-test",
 ]
 

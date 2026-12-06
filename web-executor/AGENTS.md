@@ -9,12 +9,18 @@ JS calls and sends the core's `log` records to the console.
   (`send(frame)`, `close()`): one RPC connection on the core's own loop (`api/rpc_session.rs`),
   so `ping`, `request.cancel`, `events.watch` and live queries behave as on the native socket;
   `dispatch(frame_json) -> Promise<string>` (one frame outside any connection, for the smoke
-  test); `on_panic(callback)` (the panic message, before the module aborts); `panic_for_test`.
+  test); `on_panic(callback)` (the panic message, before the module aborts); `panic_for_test`;
+  the language host channel: `register_language_host(call)` (the page's host, once),
+  `registerLanguage(address, exports)` and `isLanguageRegistered(address)` (synchronous host
+  functions a language callback may re-enter mid-call).
 - `js/` (erasable TypeScript: Node runs it as it is; a bundler builds the browser side):
   `WorkerSocket.ts` (`WorkerHost`, and the WebSocket surface `ApiClient` uses: each socket is
   one connection), `worker.ts` (the Worker's side), `node.ts` + `node-worker.ts`
   (`worker_threads`), `browser.ts` + `browser-worker.ts` (a module Worker), `protocol.ts`
-  (the messages). `new Ad4mClient(url, '', { webSocketImpl: host.WorkerSocket })`.
+  (the messages), `language-host.ts` (the page's languages behind the fixed export table;
+  `serveCore` registers the host at boot, and the one test fixture only when the boot
+  message's `testFixture` asks for it — `node.ts`'s test option, never a production boot).
+  `new Ad4mClient(url, '', { webSocketImpl: host.WorkerSocket })`.
 - A panic aborts the module: the Worker catches the `RuntimeError`, posts `dead` with the panic
   message, and every socket closes 1011 with it; later sockets close at once the same way.
 - Build: `bash scripts/web-executor/build.sh [node|web]` (release, wasm-bindgen CLI of the
