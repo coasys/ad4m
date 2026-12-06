@@ -4,8 +4,9 @@
  * The store's word that it accepted a record write: its head key (`store`, a did:key) over
  * `{scid, version, envelope, seq, kelHash, time, store}` (domain `coasys:record-receipt`).
  * `envelope` is the sha2-256 multihash of the signed envelope (with `sig`), `seq` and
- * `kelHash` the log's head the write was checked against: a reader checks that its log holds
- * `kelHash` at `seq`, and the record's writer there
+ * `kelHash` the log's head the write was checked against and `time` the store's clock then: a
+ * reader checks that its log holds `kelHash` at `seq`, checks the record's writer there, and
+ * refuses one revoked with `since` at or before `time`
  * (`ad4m_identity_core::record::open_record`). The executor passes it unchanged.
  */
 export type RecordReceipt = { scid: string, version: number, 

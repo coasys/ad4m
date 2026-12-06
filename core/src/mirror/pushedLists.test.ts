@@ -144,6 +144,23 @@ describe('perspective.all, a pushed entry', () => {
         expect(asks('perspective.all')).toBe(1)
     })
 
+    it('the reply of an add does not overwrite a newer perspective-updated event that arrived before it', async () => {
+        await names(ad4m)
+        const before = Sock.handle
+        let release!: () => void
+        Sock.handle = (msg, sock) => msg.type === 'perspective.create'
+            ? new Promise((resolve) => { release = () => resolve(handle('c', msg.params.name)) })
+            : before(msg, sock)
+        const add = ad4m.perspective.add('mine')
+        await settle()
+        emit({ type: 'perspective-added', perspectiveUuid: 'c', perspective: handle('c', 'mine') })
+        emit({ type: 'perspective-updated', perspectiveUuid: 'c', perspective: handle('c', 'theirs') })
+        release()
+        await add
+        expect(await names(ad4m)).toEqual(['a:a', 'b:b', 'c:theirs'])
+        expect(asks('perspective.all')).toBe(1)
+    })
+
     it('the reply of an own update, sent while the list was not fresh, does not bring back a perspective removed meanwhile', async () => {
         const before = Sock.handle
         let release!: () => void

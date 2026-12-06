@@ -2,6 +2,13 @@
 import type { RecordReceipt } from "./RecordReceipt";
 
 /**
- * `identity.recordPut`: the version written and the store's receipt for it.
+ * `identity.recordPut`: the version written, the signature of the stored envelope and the
+ * store's receipt for it. With `sig` the writer of an envelope the executor signed has the
+ * stored envelope, so it can check the receipt against it.
  */
-export type RecordStored = { version: number, receipt: RecordReceipt, };
+export type RecordStored = { version: number, 
+/**
+ * The signed envelope's `sig`: the device key's for an envelope sent with none, else
+ * the one sent.
+ */
+sig: string, receipt: RecordReceipt, };
