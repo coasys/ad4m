@@ -447,6 +447,61 @@ async fn a_queued_call_errors_after_the_deadline_and_never_runs() {
 const PARKED: &str = "QmWebParkedLanguage";
 /// A language with every concurrent slot held, for the not-started deadline.
 const FULL: &str = "QmWebFullLanguage";
+/// A language whose full lane frees after a waiting caller gave up.
+const GAVE_UP: &str = "QmWebGaveUpLanguage";
+
+/// A concurrent call whose caller gives up while it waits for a slot is never
+/// served once a slot frees (#2128 review): the cancel is checked again at the
+/// actual start, as the ordered path and native `LanguageRuntime::begin` do.
+#[wasm_bindgen_test]
+async fn a_concurrent_call_cancelled_while_waiting_for_a_slot_never_runs() {
+    boot_host();
+    host::register_language_with_deadline(
+        GAVE_UP,
+        HashSet::from([Capability::ExpressionGet]),
+        Duration::from_secs(10),
+    );
+    for _ in 0..host::MAX_CONCURRENT_CALLS {
+        rt::spawn(async move {
+            let _ = host::call_concurrent(GAVE_UP, "sleep", vec![json!(300)]).await;
+        });
+    }
+    rt::time::timeout(Duration::from_secs(5), async {
+        while served()
+            .iter()
+            .filter(|s| s.starts_with(&format!("{GAVE_UP}:sleep:")))
+            .count()
+            < host::MAX_CONCURRENT_CALLS
+        {
+            rt::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the lane never filled");
+
+    // The caller gives up while every slot is held: its future is dropped.
+    let gave_up = rt::time::timeout(
+        Duration::from_millis(50),
+        host::call_concurrent(GAVE_UP, "expressionGet", vec![json!("gave-up://read")]),
+    )
+    .await;
+    assert!(gave_up.is_err(), "the lane was not full");
+
+    // The slots free; a later call still gets one and is served.
+    let later = rt::time::timeout(
+        Duration::from_secs(5),
+        host::call_concurrent(GAVE_UP, "expressionGet", vec![json!("gave-up://later")]),
+    )
+    .await
+    .expect("a later call never got a slot")
+    .expect("the later call answers");
+    assert_eq!(later["data"]["url"], "gave-up://later");
+    assert!(
+        !served().iter().any(|s| s.contains("gave-up://read")),
+        "a call whose caller gave up was served: {:?}",
+        served()
+    );
+}
 
 /// `CallKind::Concurrent` runs beside the language's ordered call, as
 /// native's language runtime serves the same exports: `get_expression` (the
