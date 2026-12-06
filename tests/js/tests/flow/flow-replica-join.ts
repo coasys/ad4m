@@ -28,9 +28,14 @@
  *  - `to: "Mid"` is therefore not "Begin is in the bookkeeping". The test
  *    waits until `flowFired` lists Begin for this instance and Bob's
  *    definition names Ready, Mid and Done and the Mid → Done transition,
- *    and only then lets Alice settle Finish. When the catch-up landed at
- *    Ready, it also waits for the ordinary event that fires Begin before
- *    reading history. `flowFired` takes the instance URIs and returns one
+ *    and only then lets Alice settle Finish. Before reading history it
+ *    waits until the listener has Begin's ordinary event whenever one is
+ *    still owed. A catch-up at Ready always owes it. A catch-up at Mid owes
+ *    it once a step back to Ready has been delivered, and may owe it while
+ *    the pass that marked Begin is still between the write and the publish.
+ *    A Mid catch-up that marked Begin itself publishes nothing; a flushed
+ *    listener that stays quiet is that case. `flowFired` takes the instance
+ *    URIs and returns one
  *    `{ instance, fired }` entry each; `fired` is the marked proposal URIs. An
  *    ordinary event in that wait may report Begin (and, if the recorded
  *    state has to move back to Ready first, one event with no proposals).
@@ -61,7 +66,7 @@ import fs from "fs";
 import { v4 as uuidv4 } from "uuid";
 import { TestContext } from "../test-context";
 import { waitUntil } from "../../helpers/index";
-import { pollUntil } from "../../utils/utils";
+import { pollUntil, sleep } from "../../utils/utils";
 import { LinkLangConfig, holochainLinkLang, publishLinkLanguage } from "../../utils/linkLangConfig";
 
 const DIFF_SYNC_OFFICIAL = fs.readFileSync("./scripts/perspective-diff-sync-hash").toString();
@@ -195,23 +200,34 @@ export default function flowReplicaJoinTests(
         );
         expect(bobView[0].currentStateName, "findAll reads the caught-up state").to.equal("Mid");
 
-        // A catch-up at Ready marks Begin on a later pass, and that pass
-        // publishes the ordinary event after `flowFired` can already see the
-        // mark. Read the history only once that event is in the listener.
-        // A catch-up at Mid may have marked Begin itself and then publishes
-        // no Begin event, so there is nothing to wait for.
-        if (first.to === "Ready") {
-          await pollUntil(
-            () =>
-              forInstance().some((e) =>
-                (e.firedProposals ?? []).includes(begin.proposalUri),
-              ),
-            {
+        // The mark is written before its event is published, so `flowFired`
+        // can list Begin while the listener still lacks the event. Ready
+        // always publishes that event on a later pass. Mid publishes it when
+        // the catch-up did not mark it, sometimes after a step back to Ready,
+        // and publishes nothing when the catch-up marked it.
+        const beginDelivered = () =>
+          forInstance()
+            .slice(1)
+            .some((e) => (e.firedProposals ?? []).includes(begin.proposalUri));
+        const stepBackWithoutBegin = () =>
+          forInstance()
+            .slice(1)
+            .some((e) => e.to === "Ready") && !beginDelivered();
+        const quietHoldMs = 1_000;
+        const holdDeadline = Date.now() + quietHoldMs;
+        while (!beginDelivered()) {
+          await bob.agent.me();
+          if (beginDelivered()) break;
+          if (first.to === "Ready" || stepBackWithoutBegin()) {
+            await pollUntil(() => beginDelivered(), {
               timeoutMs: 180_000,
               intervalMs: 100,
               label: "Bob's ordinary event that fires Begin",
-            },
-          );
+            });
+            break;
+          }
+          if (Date.now() >= holdDeadline) break;
+          await sleep(100);
         }
 
         const history = forInstance();
