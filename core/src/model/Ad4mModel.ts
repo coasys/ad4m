@@ -1,26 +1,24 @@
-import { Literal } from "../Literal";
-import { Link } from "../links/Links";
-import { LinkQuery } from "../perspectives/LinkQuery";
 import { PerspectiveProxy } from "../perspectives/PerspectiveProxy";
 import { CallOptions } from "../apiClient";
 import { makeRandomId } from "./util";
 import { getPropertiesMetadata, getRelationsMetadata, setPropertyRegistryEntry, setRelationRegistryEntry, Model } from "./decorators";
 import type { PropertyOptions, PropertyMetadataEntry, RelationMetadataEntry } from "./decorators";
-import { formatQueryValue, compileWhereClause } from "./query-utils";
-import { requireSingleParent, resolveParentPredicate } from "./query-common";
+import { requireSingleParent, requireTotalCount, resolveParentPredicate, resolveParentRelation } from "./query-common";
 import { isArrayType, determinePredicate, determineNamespace, buildModelFromJSONSchema } from "./json-schema";
 import type { SHACLShape } from "../shacl/SHACLShape";
+import type { RegisterResult } from "../generated/api/RegisterResult";
+import type { MutateOp, ParentRef } from "../generated/api";
 import type { JSONSchemaProperty, JSONSchema, JSONSchemaToModelOptions } from "./json-schema";
 
-import { buildSPARQLQuery, valueToLiteralIri, effectiveLiteralStorage } from "./query-sparql";
-import { ModelQueryBuilder } from "./ModelQueryBuilder";
+import type { LiveOptions, LiveQuery } from "../perspectives/LiveQuery";
 import {
   normalizeValue,
+  sameValue,
 } from "./hydration";
 import type {
-  Scope, TraverseScope, IncludeMap, Query,
-  GetOptions, AllInstancesResult, ResultsWithTotalCount,
-  PaginationResult, PropertyMetadata, RelationMetadata, ModelMetadata,
+  Scope, IncludeMap, Query,
+  GetOptions, Page, ResultsWithTotalCount,
+  PaginationResult, CursorPage, PropertyMetadata, RelationMetadata, ModelMetadata,
   IncludeProjection,
   TypedQuery, IncludeExtras, IncludeOf, LinksMap,
 } from "./types";
@@ -49,11 +47,39 @@ import { isContainedScope, isContainmentTraversal, isTraverseScope } from "./typ
  * `tests/js/tests/model/model-polymorphic.test.ts` drives both ends against one
  * executor, so the drift fails a test rather than a user's query.
  *
- * The executor also returns `__subjectClasses`, the whole set this one names the
- * head of. Nothing here reads it — it rides onto the instance with every other
- * JSON key, for a caller that wants to know a choice was made.
+ * The value is the class's target class IRI (two classes may share a name):
+ * {@link classKey} of the class it was read as. The executor also returns
+ * `__subjectClasses`, the whole set this one names the head of, by target
+ * class IRI. Nothing here reads it — it rides onto the instance with every
+ * other JSON key, for a caller that wants to know a choice was made.
  */
 const SUBJECT_CLASS_KEY = '__subjectClass';
+
+/**
+ * The IRI the executor names `cls` by (`queriedAs`: its target class), or
+ * `undefined` for something that is not a declared model class.
+ */
+function classKey(cls: unknown): string | undefined {
+  try {
+    const key = (cls as any)?.queriedAs?.();
+    return typeof key === 'string' ? key : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The namespace of a target class IRI: everything up to and including its
+ * last `#`, `:` or `/`, the split the executor's `class_name_of` makes
+ * (`urn:isbn:Book` → `urn:isbn:`, `a://b/c/Thing` → `a://b/c/`). `undefined`
+ * when there is no local name after it.
+ */
+function namespaceOf(targetClass: string | undefined): string | undefined {
+  if (!targetClass) return undefined;
+  const split = Math.max(targetClass.lastIndexOf('#'), targetClass.lastIndexOf(':'), targetClass.lastIndexOf('/'));
+  if (split < 0 || split === targetClass.length - 1) return undefined;
+  return targetClass.slice(0, split + 1);
+}
 
 /**
  * Turn on `polymorphic` for every relation that declares it, at every depth of
@@ -73,7 +99,8 @@ const SUBJECT_CLASS_KEY = '__subjectClass';
  * The walk stops descending *through* a polymorphic relation, because there is
  * nothing to descend into: its targets are of several classes by definition, so
  * no single class's metadata could say what a deeper include means. The
- * executor resolves those nested includes against each concrete class instead.
+ * executor applies each concrete class's declared default from its shape
+ * (`ad4m://polymorphic`) to those nested includes instead.
  */
 function applyPolymorphicIncludeDefaults(includes: IncludeMap, ctor: Function): void {
   const relMeta = getRelationsMetadata(ctor);
@@ -108,10 +135,10 @@ function applyPolymorphicIncludeDefaults(includes: IncludeMap, ctor: Function): 
         subQuery.preferClasses === undefined &&
         meta.instantiateAs
       ) {
-        const names = (meta.instantiateAs() ?? [])
-          .map((cls) => (cls as any)?.className)
-          .filter((name): name is string => typeof name === 'string');
-        if (names.length) subQuery.preferClasses = names;
+        const classes = (meta.instantiateAs() ?? [])
+          .map(classKey)
+          .filter((key): key is string => typeof key === 'string');
+        if (classes.length) subQuery.preferClasses = classes;
       }
     }
 
@@ -164,7 +191,7 @@ function splitIncludeProjections(include: IncludeMap): {
 }
 
 /**
- * Tag each projection with its target class name, so the executor can resolve
+ * Tag each projection with its target class IRI, so the executor can resolve
  * the target shape through its in-memory cache when applying a projection's
  * where-clause. `ctor` is the class the projections are read against; without
  * one (the members of a polymorphic relation) nothing is tagged, and the
@@ -177,10 +204,9 @@ function tagProjectionTargets(projections: Record<string, IncludeProjection>, ct
     const relMeta = allRelMeta[proj.from];
     if (!proj.targetClassName && relMeta?.target) {
       try {
-        const TargetClass = relMeta.target();
-        const targetMeta = (TargetClass as any).getModelMetadata?.();
-        if (targetMeta?.className) {
-          proj.targetClassName = targetMeta.className;
+        const TargetClass = relMeta.target() as any;
+        if (typeof TargetClass?.queriedAs === 'function') {
+          proj.targetClassName = TargetClass.queriedAs();
         }
       } catch (e) { console.debug(`prepareModelQueryParams: target class unavailable for projection:`, e); }
     }
@@ -237,6 +263,18 @@ function liftNestedProjections(includes: IncludeMap, ctor: Function | undefined)
     out[relName] = subQuery;
   }
   return out;
+}
+
+/** Snapshot a hydrated instance for dirty tracking, so `save()` on it (a query
+ *  row, a union row, a subscription push, or a record an `include` loaded)
+ *  takes the update path. Only the included relations (not `$` projections)
+ *  are recorded. Rows of a query by class name are base `Ad4mModel`s:
+ *  nothing to track. */
+function snapshotHydrated(instance: any, include?: IncludeMap): void {
+  if (!(instance instanceof Ad4mModel) || instance.constructor === Ad4mModel) return;
+  const relations = include && Object.fromEntries(Object.entries(include).filter(([k]) => !k.startsWith('$')));
+  const recorded = relations && Object.keys(relations).length > 0 ? relations : undefined;
+  (instance as any).takeSnapshot(recorded);
 }
 
 function jsonToModelInstance<T extends Ad4mModel>(
@@ -300,20 +338,20 @@ function jsonToModelInstance<T extends Ad4mModel>(
       // class back on the instance, because it had to know it in order to
       // hydrate against the right shape at all. What it cannot send is the
       // constructor, so `instantiateAs` names the classes this side can build
-      // and the name → class map is derived from them: `@Model` records each
-      // class's name on the class itself, so listing the classes and listing
-      // their names would be the same list written twice, free to disagree.
+      // and the target class → class map is derived from them: each class
+      // knows its own target class IRI, which the executor names it by (two
+      // classes may share a name).
       //
       // Built on first use rather than at decoration time, because the thunk
       // exists to be called late: a class defined further round a circular
       // import graph is not there yet when the decorator runs.
-      let byClassName: Record<string, any> | undefined;
+      let byTargetClass: Map<string, any> | undefined;
       // May resolve to nothing: a polymorphic relation is allowed to declare no
       // target at all, and the list may not name the class that arrived — it
       // says what this call site can construct, not what the relation may hold.
-      // The item then stays plain JSON — correct data, carrying its class name
-      // for a caller that wants to dispatch on it — rather than being forced
-      // through a constructor that does not exist.
+      // The item then stays plain JSON — correct data, carrying its target
+      // class for a caller that wants to dispatch on it — rather than being
+      // forced through a constructor that does not exist.
       const resolveChildClass = (item: any): any => {
         if (!meta.polymorphic) return TargetClass;
         const concrete = item?.[SUBJECT_CLASS_KEY];
@@ -322,14 +360,15 @@ function jsonToModelInstance<T extends Ad4mModel>(
         // own declared target is the right shape.
         if (typeof concrete !== 'string') return TargetClass;
         if (meta.instantiateAs) {
-          if (!byClassName) {
-            byClassName = {};
+          if (!byTargetClass) {
+            byTargetClass = new Map();
             for (const cls of meta.instantiateAs() ?? []) {
-              const name = (cls as any)?.className;
-              if (typeof name === 'string') byClassName[name] = cls;
+              const key = classKey(cls);
+              if (key) byTargetClass.set(key, cls);
             }
           }
-          if (byClassName[concrete]) return byClassName[concrete];
+          const cls = byTargetClass.get(concrete);
+          if (cls) return cls;
         }
         // The declared target is not a fallback, and having named no classes to
         // build does not make it one. Where a relation both declares a target
@@ -339,7 +378,7 @@ function jsonToModelInstance<T extends Ad4mModel>(
         // not, carrying fields that class never declared — the exact
         // mislabelling polymorphic reads exist to prevent. It fits only when it
         // is the class the executor named.
-        return (TargetClass as any)?.className === concrete ? TargetClass : undefined;
+        return TargetClass && classKey(TargetClass) === concrete ? TargetClass : undefined;
       };
       const nestedInclude =
         typeof includeVal === 'object' && includeVal !== null
@@ -370,38 +409,100 @@ function jsonToModelInstance<T extends Ad4mModel>(
     }
   }
 
+  // After its relations are built, so the snapshot holds what was loaded.
+  snapshotHydrated(instance, include);
   return instance;
 }
 
+/**
+ * The ops of each open {@link Ad4mModel.transaction}, by the id of the batch it
+ * opened, with the undo of each write's provisional snapshot. A model write
+ * that names such a batch is queued here and sent with the others as one
+ * `perspective.mutate` call, so a later write of the transaction finds an
+ * instance an earlier one created. When the call or the callback fails,
+ * the undos run, so no instance looks saved that was not.
+ */
+const transactionOps = new Map<string, { perspective: PerspectiveProxy; ops: MutateOp[]; undo: (() => void)[]; done: (() => void)[] }>();
 
 /**
- * Put `childId` under `parent`. A containment scope `{ id }` writes through the
- * built-in `Container` (#1446): the executor runs the adder of the parent's own
- * `children` relation when its class has one (a block's `we://child`), else
- * writes `ad4m://has_child`. The other forms write their one predicate.
+ * Writes `ops` as one `perspective.mutate` call: into the open batch `batchId`
+ * when given (the caller commits), else committed at once. In a transaction's
+ * batch they are queued instead; the transaction sends them, and runs `undo`
+ * if they are never written.
  */
-async function linkToParent(
-  perspective: PerspectiveProxy,
-  parent: Exclude<Scope, TraverseScope>,
-  childCtor: Function,
-  childId: string,
-  batchId?: string,
-): Promise<void> {
-  if (isContainedScope(parent)) {
-    await perspective.updateSubject(
-      "ad4m://Container",
-      parent.id,
-      { children: { action: "adder", value: [childId] } },
-      batchId,
-    );
+async function writeOps(perspective: PerspectiveProxy, ops: MutateOp[], batchId?: string, claim?: WriteClaim): Promise<void> {
+  const queued = batchId ? transactionOps.get(batchId) : undefined;
+  if (queued) {
+    if (queued.perspective.uuid !== perspective.uuid) {
+      throw new Error(
+        `The batch ${batchId} belongs to perspective ${queued.perspective.uuid}, not ${perspective.uuid}`,
+      );
+    }
+    // A copy: the ops hold the caller's JSON values, which it may change before the flush.
+    queued.ops.push(...ops.map((op) => JSON.parse(JSON.stringify(op)) as MutateOp));
+    if (claim) {
+      queued.undo.push(claim.undo);
+      queued.done.push(claim.done);
+    }
     return;
   }
-  const link = new Link({
-    source: parent.id,
-    predicate: resolveParentPredicate(parent, childCtor),
-    target: childId,
-  });
-  await perspective.add(link, 'shared', batchId);
+  await perspective.mutate(ops, batchId ? { batch: batchId } : {});
+  claim?.done();
+}
+
+/** The fields an update op writes. */
+function opFields(op: MutateOp): string[] {
+  const { set, add, remove } = op as { set?: object; add?: object; remove?: object };
+  return [...new Set([...Object.keys(set ?? {}), ...Object.keys(add ?? {}), ...Object.keys(remove ?? {})])];
+}
+
+/** A write's hold on the fields it carries (see `claimFields`): `undo` when it was not written, `done` when it was. */
+type WriteClaim = { undo: () => void; done: () => void };
+
+/**
+ * One write of one field: what the field held before it (`unsaved`: the instance
+ * was not in the store then), and whether the write is in the store.
+ */
+type FieldClaim = { owner: object; had: boolean; before: unknown; unsaved: boolean; settled: boolean };
+
+/**
+ * The writes of each instance field, oldest first, back to the oldest one not
+ * settled (see `claimFields`). A value cannot tell an undo what to restore: a
+ * later write may store the same value again, or still fail itself.
+ */
+const fieldClaims = new WeakMap<object, Map<string, FieldClaim[]>>();
+
+/**
+ * The instances whose `save()` is `Model.create()`'s, with the create's parent: it creates under
+ * that parent (see `persist`) and reads nothing back, whatever a `save(batchId)` override forwards.
+ */
+const creating = new WeakMap<object, { parent?: ParentRef }>();
+
+/** The fields of `instance` with a write not settled yet: the store may not hold them, so a read does not own them. */
+function unsettledFields(instance: object): string[] {
+  const claims = fieldClaims.get(instance);
+  if (!claims) return [];
+  return [...claims].filter(([, held]) => held.some((c) => !c.settled)).map(([field]) => field);
+}
+
+/**
+ * The `parent` of a create op for `create(…, { parent })`. Resolving it first
+ * means a parent that names no single instance or no relation to `childCtor`
+ * throws before anything is written. `{ id }` (containment, #1446) has the
+ * executor use the parent's own `children` relation, else `ad4m://has_child`;
+ * `{ model, id }` names the parent's relation to the child class, written
+ * through its adder (with ordering) or, for a `@HasOne`, as the relation's one
+ * member; `{ id, predicate }` is one plain link.
+ */
+function parentRef(scope: Scope, childCtor: Function): ParentRef {
+  const parent = requireSingleParent(scope);
+  if (isContainedScope(parent)) return { id: parent.id };
+  if ('predicate' in parent) return { id: parent.id, predicate: parent.predicate };
+  return {
+    id: parent.id,
+    relation: resolveParentRelation(parent, childCtor),
+    model: parent.model.queriedAs(),
+  };
 }
 
 /**
@@ -496,34 +597,29 @@ async function linkToParent(
  *   limit: 10
  * });
  * 
- * // Use the fluent query builder
- * const popularRecipes = await Recipe.query(perspective)
- *   .where({ averageRating: { gt: 4.5 } })
- *   .order({ averageRating: "DESC" })
- *   .limit(5)
- *   .get();
+ * // Sort and limit
+ * const popularRecipes = await Recipe.findAll(perspective, {
+ *   where: { averageRating: { gt: 4.5 } },
+ *   order: { averageRating: "DESC" },
+ *   limit: 5
+ * });
  * 
- * // Subscribe to real-time updates
- * await Recipe.query(perspective)
- *   .where({ status: "recipe://cooking" })
- *   .subscribe(recipes => {
- *     console.log("Currently being cooked:", recipes);
- *   });
+ * // Follow real-time updates with a live query
+ * const live = Recipe.query(perspective, { where: { status: "recipe://cooking" } });
+ * live.subscribe(({ data }) => {
+ *   if (data) console.log("Currently being cooked:", data.results);
+ * });
  * 
  * // Paginate results
- * const { results, totalCount, pageNumber } = await Recipe.query(perspective)
- *   .where({ status: "recipe://published" })
- *   .paginate(10, 1);
+ * const { results, totalCount, pageNumber } = await Recipe.paginate(perspective, 10, 1, {
+ *   where: { status: "recipe://published" }
+ * });
  * ```
  */
 export class Ad4mModel {
   private _baseExpression: string;
   private _perspective: PerspectiveProxy;
   private _snapshot: Record<string, any> | null = null;
-  /** True when the constructor minted the id: no record can hold links yet. */
-  private _idMinted: boolean = false;
-  /** Predicates this instance has already written relation links under (`add*`/`set*`), so they may hold links. */
-  private _relationsWritten = new Set<string>();
   author: string;
   createdAt: any;
   updatedAt: any;
@@ -532,25 +628,6 @@ export class Ad4mModel {
    * were asked. Absent when the query did not ask for any.
    */
   declare __links?: LinksMap;
-
-  /**
-   * Backwards compatibility alias for createdAt.
-   * @deprecated Use createdAt instead. This will be removed in a future version.
-   */
-  get timestamp(): any {
-    return (this as any).createdAt;
-  }
-
-  private static classNamesByClass = new WeakMap<typeof Ad4mModel, { [perspectiveId: string]: string }>();
-
-  /**
-   * Generates the SDNA (Subject DNA) Prolog rules for this model class.
-   * Injected at class-definition time by the `@Model` decorator.
-   * Returns a default value on un-decorated base classes.
-   */
-  static generateSDNA(): { sdna: string; name: string } {
-    return { sdna: '', name: '' };
-  }
 
   /**
    * Generates the SHACL shape graph for this model class.
@@ -562,29 +639,20 @@ export class Ad4mModel {
     return { shape: null, name: '' };
   }
 
-  static async getClassName(perspective: PerspectiveProxy) {
-      // Check if this is the Ad4mModel class itself or a subclass
-      const isBaseClass = this === Ad4mModel;
-  
-      // For the base Ad4mModel class, we can't use the cache
-      if (isBaseClass) {
-        return await perspective.stringOrTemplateObjectToSubjectClassName(this);
-      }
+  /** The `@Model` name of this class: its human-facing name. Two classes
+   *  may share one; the executor addresses each by {@link getTargetClass}. */
+  static getClassName(): string {
+    const className = (this as any).className;
+    if (!className) throw new Error(`Class ${this.name} has no class name: declare it with @Model.`);
+    return className;
+  }
 
-    // Get or create the cache for this class
-    let classCache = this.classNamesByClass.get(this);
-    if (!classCache) {
-      classCache = {};
-      this.classNamesByClass.set(this, classCache);
-    }
-
-    // Get or create the cached name for this perspective
-    const perspectiveID = perspective.uuid;
-    if (!classCache[perspectiveID]) {
-      classCache[perspectiveID] = await perspective.stringOrTemplateObjectToSubjectClassName(this);
-    }
-
-    return classCache[perspectiveID];
+  /** The target class IRI of this class (`sh:targetClass` of its shape),
+   *  which the executor addresses it by. */
+  static getTargetClass(): string {
+    const targetClass = this.generateSHACL().shape?.targetClass;
+    if (!targetClass) throw new Error(`Class ${this.name} has no target class: declare it with @Model.`);
+    return targetClass;
   }
 
   /**
@@ -651,9 +719,7 @@ export class Ad4mModel {
         readOnly: !(options.writable ?? false),
         ...(options.initial !== undefined && { initial: options.initial }),
         ...(options.resolveLanguage !== undefined && { resolveLanguage: options.resolveLanguage }),
-        ...(options.prologGetter !== undefined && { prologGetter: options.prologGetter }),
         ...(options.getter !== undefined && { getter: options.getter }),
-        ...(options.prologSetter !== undefined && { prologSetter: options.prologSetter }),
         ...(options.local !== undefined && { local: options.local }),
         ...(options.flag !== undefined && { flag: options.flag }),
         ...(options.transform !== undefined && { transform: options.transform })
@@ -764,7 +830,6 @@ export class Ad4mModel {
     // IRIs, so relation links like `<post> --has_comment--> <comment-id>`
     // round-trip correctly through the SPARQL store.
     this._baseExpression = baseExpression ? baseExpression : `ad4m://obj/${makeRandomId(24)}`;
-    this._idMinted = !baseExpression;
     this._perspective = perspective;
   }
 
@@ -804,73 +869,32 @@ export class Ad4mModel {
   }
 
   /**
-   * Generate property setter action from metadata.
+   * Refuses a write of field `key` when its class declares a call writer
+   * for it. A call writer is the mount form of a write: the executor runs it
+   * from the shape, and a language owns the record. A `mutate` update would
+   * write the field as links and bypass that language. A create hands the
+   * field on, because the executor runs the shape's constructor and setters.
    * @private
    */
-  private generatePropertySetterAction(key: string, metadata: PropertyMetadataEntry): any[] {
-    // Flags are always immutable — throw a clear error
-    if (metadata.flag) {
+  private refuseCallWriter(key: string): void {
+    if (this.getPropertyMetadata(key)?.setter) {
       throw new Error(
-        `Property "${key}" is a @Flag and cannot be written. ` +
-        `Flags are immutable type markers set at creation time.`
+        `Property "${key}" declares a call setter — call writers run only through ` +
+        `the executor's shape actions, so Ad4mModel's save path cannot ` +
+        `write it. Declare a plain @Property (no setter) for SDK-written properties.`
       );
     }
-
-    // Check if property is read-only
-    if (metadata.readOnly) {
-      throw new Error(`Property "${key}" is read-only and cannot be written`);
-    }
-
-    if (metadata.prologSetter) {
-      // Custom Prolog setter - throw error for now (Phase 2)
+    const relation = this.getRelationOptions(key);
+    if (relation?.adder || relation?.remover) {
+      const writers = [relation.adder && "adder", relation.remover && "remover"]
+        .filter(Boolean).join("/");
       throw new Error(
-        `Custom Prolog setter for property "${key}" not yet supported without Prolog. ` +
-        `Use standard @Property decorator or enable Prolog for custom setters.`
+        `Relation "${key}" declares a call ${writers} — call writers run only through ` +
+        `the executor's shape actions, so Ad4mModel's save path cannot ` +
+        `write it. Declare a plain relation (no adder/remover) for SDK-written relations.`
       );
     }
-
-    if (!metadata.through) {
-      throw new Error(`Property "${key}" has no 'through' predicate defined`);
-    }
-
-    return [{
-      action: "setSingleTarget",
-      source: "this",
-      predicate: metadata.through,
-      target: "value",
-      ...(metadata.local && { local: true })
-    }];
   }
-
-  /**
-   * Generate relation action from metadata.
-   * @private
-   */
-  private generateRelationAction(key: string, actionType: 'adder' | 'remover' | 'setter'): any[] {
-    const metadata = this.getRelationOptions(key);
-    if (!metadata) {
-      throw new Error(`Relation "${key}" has no metadata defined`);
-    }
-
-    if (!metadata.predicate) {
-      throw new Error(`Relation "${key}" has no predicate defined`);
-    }
-
-    const actionMap = {
-      adder: "addLink",
-      remover: "removeLink",
-      setter: "collectionSetter"
-    };
-
-    return [{
-      action: actionMap[actionType],
-      source: "this",
-      predicate: metadata.predicate,
-      target: "value",
-      ...(metadata.local && { local: true })
-    }];
-  }
-
   // ──────────────────────────────────────────────────────────
   //  Snapshot / dirty tracking
   // ──────────────────────────────────────────────────────────
@@ -983,7 +1007,7 @@ export class Ad4mModel {
       // Without this guard, a relation populated by hydrateFromLinks with
       // raw string IDs would appear "dirty" against a missing snapshot
       // entry and trigger an unnecessary (and potentially destructive)
-      // setRelationValues call during innerUpdate.
+      // relation write on save().
       if (!(field in this._snapshot)) continue;
 
       const current = normalizeValue((this as any)[field]);
@@ -1006,102 +1030,79 @@ export class Ad4mModel {
           a.sort();
           b.sort();
         }
-        if (a.length !== b.length || a.some((v: any, i: number) => v !== b[i])) {
+        if (a.length !== b.length || a.some((v: any, i: number) => !sameValue(v, b[i]))) {
           changed.push(field);
         }
-      } else if (current !== original) {
+      } else if (!sameValue(current, original)) {
         changed.push(field);
       }
     }
     return changed;
   }
 
-  private async getData(opts?: GetOptions) {
-    // Route through the Rust model query endpoint — same pipeline as executeModelQuery
-    // but for a single instance by ID.
-    try {
-      const ctor = this.constructor as typeof Ad4mModel;
-      const query: Query = {
-        where: { id: this._baseExpression },
-        limit: 1,
-        deepQuery: true,  // Single-instance get() always evaluates property getters
-      };
-      if (opts?.properties) query.properties = opts.properties;
-      if (opts?.include) query.include = opts.include;
+  /** Hydrate this instance from the executor. `null` when no instance has this ID. */
+  private async getData(opts?: GetOptions): Promise<this | null> {
+    const ctor = this.constructor as typeof Ad4mModel;
+    const query: Query = {
+      where: { id: this._baseExpression },
+      limit: 1,
+      deepQuery: true,  // Single-instance get() always evaluates property getters
+    };
+    if (opts?.properties) query.properties = opts.properties;
+    if (opts?.include) query.include = opts.include;
 
-      const { results } = await (ctor as any).executeModelQuery(
-        this._perspective, query, null
-      );
+    const { results } = await (ctor as any).executeModelQuery(
+      this._perspective, query, null
+    );
+    if (results.length === 0) return null;
 
-      if (results.length > 0) {
-        const hydrated = results[0];
-        // Copy all hydrated values from the Rust-side result onto this instance
-        for (const [key, value] of Object.entries(hydrated as any)) {
-          if (key === '_baseExpression' || key === '_perspective' || key === '_snapshot') continue;
-          if (key.startsWith('_')) continue;
-          // Check for readonly getters
-          let isReadonly = false;
-          let proto = Object.getPrototypeOf(this);
-          while (proto) {
-            const desc = Object.getOwnPropertyDescriptor(proto, key);
-            if (desc) { isReadonly = !!(desc.get && !desc.set); break; }
-            proto = Object.getPrototypeOf(proto);
-          }
-          if (isReadonly) continue;
-          (this as any)[key] = value;
-        }
+    // A field with a write not settled yet (queued in a transaction, or in flight)
+    // is not the store's to give: it keeps its value and its snapshot, which the
+    // write's claim owns (see `claimFields`).
+    const pending = new Set(unsettledFields(this));
+    const held = this._snapshot;
+    // Copy all hydrated values from the executor's result onto this instance
+    for (const [key, value] of Object.entries(results[0] as any)) {
+      if (key.startsWith('_') || pending.has(key)) continue;
+      // Check for readonly getters
+      let isReadonly = false;
+      let proto = Object.getPrototypeOf(this);
+      while (proto) {
+        const desc = Object.getOwnPropertyDescriptor(proto, key);
+        if (desc) { isReadonly = !!(desc.get && !desc.set); break; }
+        proto = Object.getPrototypeOf(proto);
       }
-
-      // Property getters and relation conformance getters are now evaluated
-      // Rust-side via evaluate_getters() in model_query.rs.
-    } catch (e) {
-      console.error(`getData via Rust model query failed for ${this._baseExpression}:`, e);
+      if (isReadonly) continue;
+      (this as any)[key] = value;
     }
 
     this.takeSnapshot(opts?.include);
+    for (const field of pending) {
+      if (held && field in held && this._snapshot) this._snapshot[field] = held[field];
+    }
     return this;
   }
 
   /**
-   * Generates a SPARQL query from a Query object.
-   * 
-   * @description
-   * This method translates high-level query parameters into a SPARQL query string
-   * that can be executed against the SPARQL backend. Unlike Prolog queries which
-   * operate on SDNA-aware predicates, SPARQL queries operate directly on raw links
-   * stored in SPARQL.
-   * 
-   * The generated query uses a CTE (Common Table Expression) pattern:
-   * 1. First, identify candidate base expressions by filtering links based on where conditions
-   * 2. Then, for each candidate base, resolve properties and relations via subqueries
-   * 3. Finally, apply ordering, pagination (LIMIT/START) at the SQL level
-   * 
-   * Key architectural notes:
-   * - SPARQL stores only raw links (source, predicate, target, author, timestamp)
-   * - No SDNA knowledge at the database level
-   * - Properties are resolved via subqueries that look for links with specific predicates
-   * - Relations are similar but return multiple values instead of one
-   * - Special fields (base, author, timestamp) are accessed directly, not via subqueries
-   * 
-   * @param perspective - The perspective to query (used for metadata extraction)
-   * @param query - Query parameters (where, order, limit, offset, properties, relations)
-   * @returns Complete SPARQL query string ready for execution
-   * 
-   * @example
-   * ```typescript
-   * const query = Recipe.queryToSPARQL(perspective, {
-   *   where: { name: "Pasta", rating: { gt: 4 } },
-   *   order: { timestamp: "DESC" },
-   *   limit: 10
-   * });
-   * // Returns: SELECT source AS base, array::first(target[WHERE predicate = ...]) AS name, ...
-   * //          FROM link WHERE ... GROUP BY source ORDER BY timestamp DESC LIMIT 10
-   * ```
+   * `query` with `includeAll` expanded to an `include` of every forward
+   * (has-many / has-one) relation of `classes`; explicit `include` entries win.
+   * @internal
    */
-  public static async queryToSPARQL(perspective: PerspectiveProxy, query: Query): Promise<string> {
-    const metadata = this.getModelMetadata();
-    const allRelMeta = getRelationsMetadata(this as any);
-    return buildSPARQLQuery(metadata, allRelMeta, query, this);
+  static withIncludeAll(classes: (typeof Ad4mModel)[], query: Query): Query {
+    if (!query.includeAll) return query;
+    const { includeAll, ...rest } = query;
+    if (classes.some((c) => c === Ad4mModel)) {
+      // A query by class name runs on the undecorated base class: the client
+      // does not know the named model's relations, so it cannot expand them.
+      throw new Error("includeAll needs a decorated model class; for a query by class name, list the relations in `include`");
+    }
+    const expanded: IncludeMap = {};
+    for (const c of classes) {
+      for (const [name, rel] of Object.entries(c.getModelMetadata().relations)) {
+        if (rel.direction !== 'reverse') expanded[name] = true;
+      }
+    }
+    return { ...rest, include: { ...expanded, ...query.include } };
   }
 
   /**
@@ -1111,34 +1112,25 @@ export class Ad4mModel {
    * @internal
    */
   /**
-   * The name the executor knows this class by: its class name, or a
+   * The IRI the executor addresses this class by: its target class, or a
    * built-in abstract class's URI (`ad4m://TextContent`, #1446). The URI is
    * the class's own static only: a subclass is a class of its own.
    * @internal
    */
   static queriedAs(): string {
     const builtinUri = Object.prototype.hasOwnProperty.call(this, 'builtinUri') ? (this as any).builtinUri : undefined;
-    return builtinUri || this.getModelMetadata().className;
+    return builtinUri || this.getTargetClass();
   }
 
   static prepareModelQueryParams(
     query: Query = {},
     classNameOverride?: string | null,
-  ): { className: string; queryJson: string; metadata: ModelMetadata } {
-    const metadata = this.getModelMetadata();
+  ): { className: string; queryJson: string } {
+    // A query by class name runs on the undecorated base class: no metadata,
+    // so queriedAs() (which may read it) only runs without an override.
     const className = classNameOverride || this.queriedAs();
 
-    // Expand includeAll: true to a full IncludeMap covering every forward relation.
-    if (query.includeAll) {
-      const allRelMeta = getRelationsMetadata(this as any);
-      const expanded: IncludeMap = {};
-      for (const [relName, relMeta] of Object.entries(allRelMeta)) {
-        if ((relMeta as any).direction !== 'reverse') {
-          expanded[relName] = true;
-        }
-      }
-      query = { ...query, include: { ...expanded, ...query.include } };
-    }
+    query = Ad4mModel.withIncludeAll([this], query);
 
     const queryInput: any = {};
     if (query.parent && isContainedScope(query.parent)) {
@@ -1208,6 +1200,7 @@ export class Ad4mModel {
     }
     if (query.offset !== undefined) queryInput.offset = query.offset;
     if (query.limit !== undefined) queryInput.limit = query.limit;
+    if (query.after !== undefined) queryInput.after = query.after;
     if (query.count !== undefined) queryInput.count = query.count;
     if (query.links) queryInput.links = query.links;
     queryInput.deepQuery = query.deepQuery ?? true;
@@ -1221,13 +1214,12 @@ export class Ad4mModel {
     return {
       className,
       queryJson: JSON.stringify(queryInput),
-      metadata,
     };
   }
 
   /**
    * Parse raw model query/subscription result JSON into typed model instances.
-   * Used by ModelQueryBuilder to convert subscription updates without circular imports.
+   * Used by live queries to convert subscription updates without circular imports.
    * @internal
    */
   static parseModelResult<T extends Ad4mModel>(
@@ -1241,20 +1233,6 @@ export class Ad4mModel {
     const arr = data.instances || data;
     if (!Array.isArray(arr)) return [];
     return arr.map((json: any) => jsonToModelInstance(this, perspective, json, include, properties));
-  }
-
-  /**
-   * Snapshot freshly built instances for dirty tracking, with the relations
-   * `include` loaded (its `$`-prefixed projection keys are not relations).
-   * Used by every query path, and by ModelQueryBuilder for pushed results.
-   * @internal
-   */
-  static takeSnapshots(instances: Ad4mModel[], include?: IncludeMap): void {
-    const relations = include
-      ? Object.fromEntries(Object.entries(include).filter(([k]) => !k.startsWith('$')))
-      : undefined;
-    const snapshot = relations && Object.keys(relations).length > 0 ? relations : undefined;
-    for (const inst of instances) inst.takeSnapshot?.(snapshot);
   }
 
 
@@ -1341,7 +1319,8 @@ export class Ad4mModel {
 
   /**
    * Build each row of a union result as the class the executor hydrated it as
-   * (`__subjectClass`). A row of a class not in `classes` stays plain JSON.
+   * (`__subjectClass`, the key it was asked for: {@link queriedAs}). A row of
+   * a class not in `classes` stays plain JSON.
    * @internal
    */
   static parseUnionResult(
@@ -1354,9 +1333,9 @@ export class Ad4mModel {
     const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
     const arr = data.instances || data;
     if (!Array.isArray(arr)) return [];
-    const byName = new Map(classes.map((c) => [c.getModelMetadata().className, c]));
+    const byKey = new Map(classes.map((c) => [c.queriedAs(), c]));
     return arr.map((json: any) => {
-      const cls = byName.get(json?.[SUBJECT_CLASS_KEY]);
+      const cls = byKey.get(json?.[SUBJECT_CLASS_KEY]);
       return cls ? jsonToModelInstance(cls as any, perspective, json, include, properties) : json;
     });
   }
@@ -1367,11 +1346,11 @@ export class Ad4mModel {
     classes: (typeof Ad4mModel)[],
     query: Query = {},
     options?: CallOptions,
-  ): Promise<ResultsWithTotalCount<Ad4mModel>> {
+  ): Promise<Page<Ad4mModel>> {
+    query = Ad4mModel.withIncludeAll(classes, query);
     const { classNames, queryJson } = Ad4mModel.prepareUnionQueryParams(classes, query);
     const result = await perspective.modelQuery(classNames, queryJson, options);
     const results = Ad4mModel.parseUnionResult(classes, perspective, result, query.include, query.properties);
-    Ad4mModel.takeSnapshots(results, query.include);
     return { results, totalCount: result.totalCount };
   }
 
@@ -1411,23 +1390,67 @@ export class Ad4mModel {
   }
 
   /**
-   * A {@link ModelQueryBuilder} over several model classes: the builder form of
-   * {@link findAllOf}. `subscribe()` registers one subscription, which re-runs
-   * when any of the classes changes.
+   * A live page of the query: one {@link LiveQuery} that opens at once, holds
+   * the current {@link Page} and moves to the next one whenever the result
+   * changes. The snapshot's `initial` is true for the opening page only.
+   *
+   * `Page.totalCount` is set when the query asks for `count`. A cursor
+   * (`after`) is not sent: a live query re-runs one query, it does not walk
+   * pages. `options.className` queries the class registered under that name
+   * instead of this class (rows of an undecorated `Ad4mModel` hydrate as plain
+   * `Ad4mModel`s, and `includeAll` is not available: list the relations in
+   * `include`). Call `dispose()` when done.
    *
    * @example
    * ```typescript
-   * const builder = Ad4mModel.queryOf(perspective, [Placement, EdgeRoute])
-   *   .parent(canvas.id, "canvas://item");
-   * await builder.subscribe((items) => render(items));
+   * const live = Recipe.query(perspective, { where: { status: "cooking" }, limit: 10, count: true });
+   * const page = await live.first;
+   * const stop = live.subscribe((snap) => render(snap.data?.results));
+   * // later
+   * stop();
+   * live.dispose();
    * ```
    */
+  static query<T extends Ad4mModel, Q extends TypedQuery<T> = {}>(
+    this: typeof Ad4mModel & (new (...args: any[]) => T),
+    perspective: PerspectiveProxy,
+    query?: Q,
+    options: LiveOptions & { className?: string } = {},
+  ): LiveQuery<Page<T & IncludeExtras<T, IncludeOf<Q>>>> {
+    const { after: _after, ...cursorless } = (query ?? {}) as Query;
+    const withAll = Ad4mModel.withIncludeAll([this], cursorless);
+    const { className, queryJson } = this.prepareModelQueryParams(withAll, options.className);
+    return perspective.client.liveQuery<Page<T & IncludeExtras<T, IncludeOf<Q>>>>(
+      perspective.uuid, { className, queryJson },
+      (raw) => ({
+        // A copy: LiveQuery keeps the raw result to apply later diffs to.
+        results: this.parseModelResult(perspective, structuredClone(raw), withAll.include, withAll.properties) as (T & IncludeExtras<T, IncludeOf<Q>>)[],
+        ...(raw?.totalCount !== undefined ? { totalCount: raw.totalCount } : {}),
+      }),
+      options,
+    );
+  }
+
+  /** {@link query} over several model classes: one live query that re-runs when any of them changes. */
   static queryOf<C extends (typeof Ad4mModel)[]>(
     perspective: PerspectiveProxy,
     classes: [...C],
     query?: Query,
-  ): ModelQueryBuilder<InstanceType<C[number]>> {
-    return new ModelQueryBuilder<InstanceType<C[number]>>(perspective, Ad4mModel, query, classes);
+    options: LiveOptions = {},
+  ): LiveQuery<Page<InstanceType<C[number]>>> {
+    // Copy once, so a caller changing its array later does not change hydration.
+    const classList = [...classes];
+    const { after: _after, ...cursorless } = query ?? {};
+    const withAll = Ad4mModel.withIncludeAll(classList, cursorless);
+    const { classNames, queryJson } = Ad4mModel.prepareUnionQueryParams(classList, withAll);
+    return perspective.client.liveQuery<Page<InstanceType<C[number]>>>(
+      perspective.uuid, { className: classNames, queryJson },
+      (raw) => ({
+        results: Ad4mModel.parseUnionResult(classList, perspective, structuredClone(raw), withAll.include, withAll.properties) as InstanceType<C[number]>[],
+        ...(raw?.totalCount !== undefined ? { totalCount: raw.totalCount } : {}),
+      }),
+      options,
+    );
   }
 
   // instancesFromQueryResult — removed (superseded by Rust executeModelQuery pipeline)
@@ -1446,26 +1469,20 @@ export class Ad4mModel {
     query: Query = {},
     classNameOverride?: string | null,
     options?: CallOptions,
-  ): Promise<ResultsWithTotalCount<T>> {
+  ): Promise<Page<T>> {
     // Delegate query input building to the shared prepareModelQueryParams
     // helper.  The executor resolves the shape from SHACL server-side.
+    query = Ad4mModel.withIncludeAll([this], query);
     const { className, queryJson } = this.prepareModelQueryParams(
       query, classNameOverride,
     );
 
     const result = await perspective.modelQuery(className, queryJson, options);
 
-    // Convert JSON instances to model class instances, recursively constructing
-    // class instances for any included relations resolved by Rust.
-    const instances: T[] = result.instances.map((json: any) => {
-      return jsonToModelInstance(this, perspective, json, query.include, query.properties);
-    });
-
-    Ad4mModel.takeSnapshots(instances, query.include);
-
     return {
-      results: instances,
+      results: this.parseModelResult(perspective, result, query.include, query.properties),
       totalCount: result.totalCount,
+      ...(result.nextCursor !== undefined ? { nextCursor: result.nextCursor } : {}),
     };
   }
 
@@ -1561,8 +1578,8 @@ export class Ad4mModel {
     query?: Q,
     options?: CallOptions,
   ): Promise<ResultsWithTotalCount<T & IncludeExtras<T, IncludeOf<Q>>>> {
-    const out = await this.executeModelQuery(perspective, (query ?? {}) as Query, undefined, options);
-    return out as ResultsWithTotalCount<T & IncludeExtras<T, IncludeOf<Q>>>;
+    const answer = await this.executeModelQuery(perspective, { ...((query ?? {}) as Query), count: true }, undefined, options);
+    return { results: answer.results as (T & IncludeExtras<T, IncludeOf<Q>>)[], totalCount: requireTotalCount(answer) };
   }
 
   /**
@@ -1590,21 +1607,55 @@ export class Ad4mModel {
     query?: Q,
     options?: CallOptions,
   ): Promise<PaginationResult<T & IncludeExtras<T, IncludeOf<Q>>>> {
-    const paginationQuery = { ...((query ?? {}) as Query), limit: pageSize, offset: pageSize * (pageNumber - 1), count: true };
-    const { results, totalCount } = await this.executeModelQuery(perspective, paginationQuery, undefined, options);
-    return { results: results as (T & IncludeExtras<T, IncludeOf<Q>>)[], totalCount, pageSize, pageNumber };
+    // Page numbers page by offset; a cursor from the starting query has no meaning here.
+    const { after: _after, ...base } = (query ?? {}) as Query;
+    const paginationQuery = { ...base, limit: pageSize, offset: pageSize * (pageNumber - 1), count: true };
+    const answer = await this.executeModelQuery(perspective, paginationQuery, undefined, options);
+    return { results: answer.results as (T & IncludeExtras<T, IncludeOf<Q>>)[], totalCount: requireTotalCount(answer), pageSize, pageNumber };
   }
 
   /**
-   * Generates a SPARQL COUNT query for the model.
-   * 
-   * @param perspective - The perspective context
-   * @param query - Query parameters to filter the count
-   * @returns SPARQL COUNT query string
-   * 
-   * @private
+   * One page in timestamp order, continued by cursor rather than by offset.
+   *
+   * Pass no `after` (or `""`) for the first page, then each page's
+   * `nextCursor`. A row created while you page cannot shift a later page the
+   * way it shifts an `offset` page. The query may order by `timestamp`,
+   * `createdAt` or `updatedAt` (either direction) or not at all; the executor
+   * refuses any other order, and `offset` is dropped. Use `paginate()` for
+   * page numbers or other orders.
+   *
+   * `nextCursor` is `undefined` on the last page — and `undefined` (or `""`)
+   * as `after` asks for the first page, so loop on the cursor:
+   * `while (page.nextCursor)`. A `do … while (page.results.length)` loop
+   * passes `page?.nextCursor` — `undefined` again on the last page — and
+   * re-reads page one forever.
+   *
+   * @example
+   * ```typescript
+   * let page = await Message.page(perspective, 50, undefined, { order: { createdAt: "DESC" } });
+   * while (page.nextCursor) {
+   *   page = await Message.page(perspective, 50, page.nextCursor, { order: { createdAt: "DESC" } });
+   * }
+   * ```
    */
-  // countQueryToSPARQL — removed (zero callers; Rust COUNT fast-path supersedes)
+  static async page<T extends Ad4mModel, Q extends TypedQuery<T> = {}>(
+    this: typeof Ad4mModel & (new (...args: any[]) => T),
+    perspective: PerspectiveProxy,
+    pageSize: number,
+    after?: string,
+    query?: Q,
+    options?: CallOptions,
+  ): Promise<CursorPage<T & IncludeExtras<T, IncludeOf<Q>>>> {
+    // A cursor page returns no total, so `count` is dropped with `offset`: no COUNT runs for it.
+    const { offset: _offset, count: _count, ...rest } = (query ?? {}) as Query;
+    const pageQuery: Query = { ...rest, limit: pageSize, after: after ?? '' };
+    const { results, nextCursor } = await this.executeModelQuery(perspective, pageQuery, undefined, options);
+    return {
+      results: results as (T & IncludeExtras<T, IncludeOf<Q>>)[],
+      ...(nextCursor !== undefined ? { nextCursor } : {}),
+      pageSize,
+    };
+  }
 
   /**
    * Gets a count of all matching instances.
@@ -1627,38 +1678,9 @@ export class Ad4mModel {
     query?: TypedQuery<T>,
     options?: CallOptions,
   ): Promise<number> {
-    const { totalCount } = await this.executeModelQuery(perspective, { ...((query ?? {}) as Query), limit: 0 }, undefined, options);
-    return totalCount;
-  }
-
-  private async setProperty(key: string, value: any, batchId?: string) {
-    const metadata = this.getPropertyMetadata(key);
-    if (!metadata) {
-      console.warn(`Property "${key}" has no metadata, skipping`);
-      return;
-    }
-
-    // Generate actions from metadata (replaces Prolog query)
-    const actions = this.generatePropertySetterAction(key, metadata);
-
-    // Skip storing empty/null/undefined values to avoid invalid empty literals (e.g. literal:string:)
-    if (value === undefined || value === null || value === "") {
-      return;
-    }
-
-    const mode = effectiveLiteralStorage(metadata);
-    if (mode.kind === "custom") {
-      // Custom language: route through expression_create on that language.
-      value = await this._perspective.createExpression(value, mode.language);
-    } else if (mode.kind === "envelope") {
-      // Built-in literal language: signed-envelope expression (provenance).
-      value = await this._perspective.createExpression(value, "literal");
-    } else {
-      // Deterministic literal: IRI (POS-index friendly).
-      value = valueToLiteralIri(value);
-    }
-
-    await this._perspective.executeAction(actions, this._baseExpression, [{ name: "value", value }], batchId);
+    // A total is one figure over the whole scope; a cursor pages it, so `after` is dropped like `paginate` does.
+    const { after: _after, ...countQuery } = (query ?? {}) as Query;
+    return requireTotalCount(await this.executeModelQuery(perspective, { ...countQuery, limit: 0, count: true }, undefined, options));
   }
 
   /** Resolve a relation argument to a plain string ID. Accepts either a raw
@@ -1669,120 +1691,60 @@ export class Ad4mModel {
     return String(value);
   }
 
-  /** A relation write on a row read through an abstract class (#1435). The
-   *  relation's predicate is the abstract class's, which no record's class
-   *  reads: the executor runs the adder, remover or setter of each of the
-   *  record's classes for the relation answering to `key`. */
-  private async relationThroughAbstract(
-    abstractName: string,
-    key: string,
-    action: 'adder' | 'remover' | 'setter',
-    value: any,
-    batchId?: string
-  ) {
-    const ids = (Array.isArray(value) ? value : [value]).map((v) => this.resolveRelationId(v));
-    await this._perspective.updateSubject(abstractName, this._baseExpression, { [key]: { action, value: ids } }, batchId);
-  }
-
   private async setRelationValues(key: string, value: any, batchId?: string) {
-    const metadata = this.getRelationOptions(key);
-    if (!metadata) {
-      console.warn(`Relation "${key}" has no metadata, skipping`);
-      return;
-    }
-    this._relationsWritten.add(metadata.predicate);
-    const abstractName = this.abstractName();
-    if (abstractName) {
-      if (value != null) await this.relationThroughAbstract(abstractName, key, 'setter', value, batchId);
-      return;
-    }
-
-    // Generate actions from metadata (replaces Prolog query)
-    const actions = this.generateRelationAction(key, 'setter');
-
-    if (value != null) {
-      if (Array.isArray(value)) {
-        await this._perspective.executeAction(
-          actions,
-          this._baseExpression,
-          value.map((v) => ({ name: "value", value: this.resolveRelationId(v) })),
-          batchId
-        );
-      } else {
-        await this._perspective.executeAction(actions, this._baseExpression, [{ name: "value", value: this.resolveRelationId(value) }], batchId);
-      }
-    }
+    await this.writeRelation(key, 'set', value, batchId);
   }
 
   private async addRelationValue(key: string, value: any, batchId?: string) {
-    const metadata = this.getRelationOptions(key);
-    if (!metadata) {
-      console.warn(`Relation "${key}" has no metadata, skipping`);
-      return;
-    }
-    this._relationsWritten.add(metadata.predicate);
-    const abstractName = this.abstractName();
-    if (abstractName) {
-      if (value != null) await this.relationThroughAbstract(abstractName, key, 'adder', value, batchId);
-      return;
-    }
-
-    // Generate actions from metadata (replaces Prolog query)
-    const actions = this.generateRelationAction(key, 'adder');
-
-    if (value != null) {
-      if (Array.isArray(value)) {
-        await Promise.all(
-          value.map((v) =>
-            this._perspective.executeAction(actions, this._baseExpression, [{ name: "value", value: this.resolveRelationId(v) }], batchId)
-          )
-        );
-      } else {
-        await this._perspective.executeAction(actions, this._baseExpression, [{ name: "value", value: this.resolveRelationId(value) }], batchId);
-      }
-    }
+    await this.writeRelation(key, 'add', value, batchId);
   }
 
   private async removeRelationValue(key: string, value: any, batchId?: string) {
-    const metadata = this.getRelationOptions(key);
-    if (!metadata) {
+    await this.writeRelation(key, 'remove', value, batchId);
+  }
+
+  /** One update op that sets (`set`: an array sets the members), adds or removes the members of relation `key`. */
+  private async writeRelation(key: string, kind: 'set' | 'add' | 'remove', value: any, batchId?: string) {
+    if (!this.getRelationOptions(key)) {
       console.warn(`Relation "${key}" has no metadata, skipping`);
       return;
     }
-    const abstractName = this.abstractName();
-    if (abstractName) {
-      if (value != null) await this.relationThroughAbstract(abstractName, key, 'remover', value, batchId);
-      return;
-    }
-
-    // Generate actions from metadata (replaces Prolog query)
-    const actions = this.generateRelationAction(key, 'remover');
-
-    if (value != null) {
-      if (Array.isArray(value)) {
-        await Promise.all(
-          value.map((v) =>
-            this._perspective.executeAction(actions, this._baseExpression, [{ name: "value", value: this.resolveRelationId(v) }], batchId)
-          )
-        );
-      } else {
-        await this._perspective.executeAction(actions, this._baseExpression, [{ name: "value", value: this.resolveRelationId(value) }], batchId);
-      }
-    }
+    this.refuseCallWriter(key);
+    if (value == null) return;
+    const ids = (Array.isArray(value) ? value : [value]).map((v) => this.resolveRelationId(v));
+    // A single-valued relation (`@HasOne`) has one member: adding one points the relation at it,
+    // which is a `set`; the executor refuses `add` on a relation that is not a collection.
+    const single = (this.constructor as typeof Ad4mModel).getModelMetadata().relations[key].maxCount === 1;
+    const asSet = kind === 'set' || (kind === 'add' && single);
+    const members = { [key]: asSet ? this.relationWrite(key, ids) : ids };
+    const change = asSet ? { set: members } : { [kind]: members };
+    await writeOps(this._perspective, [{ op: 'update', class: this.mutateClass(), id: this._baseExpression, ...change }], batchId);
   }
 
   /**
    * Saves the model instance to the perspective.
    *
-   * **New instances** (no snapshot yet): creates the subject via
-   * `createSubject` with initial scalar values, then sets relations
-   * via `innerUpdate`.
+   * Every save is one `perspective.mutate` call.
+   *
+   * **New instances** (no snapshot yet): one `create` op with every
+   * property that has a value and every relation that has members, then
+   * (without a `batchId`) a refresh from the perspective. To create
+   * without that read, use `Model.create()`.
    *
    * **Existing instances** (snapshot present, i.e. fetched via `get()`
-   * or a query): updates only dirty fields via `innerUpdate`, then
-   * refreshes from the perspective.
+   * or a query): one `update` op with the dirty fields only, then a
+   * refresh from the perspective.
+   *
+   * A property set to `null` or `''` has no links after the write: an
+   * existing instance's links are removed, a new instance gets none.
+   * `undefined` writes nothing.
    * 
-   * @param batchId - Optional batch ID for batch operations
+   * @param batchId - Optional batch ID for batch operations. In a batch you
+   *   opened with `createBatch()`, a `save()` of a new instance stages it;
+   *   a later `save()` of it in the same batch fails `notFound` (the
+   *   executor finds an instance an earlier call staged only after the
+   *   commit). Inside `Ad4mModel.transaction` the writes are one call, so
+   *   they see each other.
    * @throws Will throw if instance creation, linking, or updating fails
    * 
    * @example
@@ -1798,132 +1760,226 @@ export class Ad4mModel {
    * ```
    */
   async save(batchId?: string) {
-    // Existing instance → update path (has been fetched / hydrated before)
-    if (this._snapshot) {
-      const abstractName = this.abstractName();
-      if (abstractName) {
-        await this.perspective.updateSubject(abstractName, this._baseExpression, this.changedValuesForDispatch(), batchId);
-      } else {
-        await this.innerUpdate(true, batchId);
-      }
-      if (batchId) {
-        // Batch hasn't been committed yet — getData() would fetch stale data
-        // and overwrite in-memory values. Just refresh the snapshot so further
-        // saves within the same batch diff correctly.
-        this.takeSnapshot();
-      } else {
-        await this.getData();
-      }
-      return;
-    }
+    await this.persist(batchId);
+    // With a caller's batch nothing is committed yet: reading would fetch
+    // stale data and overwrite in-memory values. `create()` reads the row itself.
+    if (!batchId && !creating.has(this)) await this.getData();
+  }
 
-    // New instance → create path. The executor refuses an abstract class
-    // too; refusing here keeps the error ahead of the batch.
-    const abstractName = this.abstractName();
-    if (abstractName) {
+  /**
+   * Writes this instance with one `perspective.mutate` op: an update of the
+   * changed fields for an instance with a snapshot, a create (with `parent`
+   * when given) for one without. Then takes the snapshot, so a further
+   * `save()` diffs against what was written and updates instead of creating
+   * again.
+   */
+  private async persist(batchId?: string): Promise<void> {
+    const parent = creating.get(this)?.parent;
+    const op = this._snapshot ? this.updateOp() : this.createOp(parent);
+    // Nothing to write: the snapshot (and an undo that waits on it) stays as it is.
+    if (!op) return;
+    const before = this._snapshot;
+    // The snapshot holds what the op carries: take it before the await, so a field
+    // changed while the call is pending stays dirty for the next save.
+    this.takeSnapshot();
+    const fields = op.op === "create" ? Object.keys(this._snapshot!) : opFields(op);
+    const claim = this.claimFields(fields, before);
+    try {
+      await writeOps(this._perspective, [op], batchId, claim);
+    } catch (e) {
+      claim.undo();
+      throw e;
+    }
+  }
+
+  /**
+   * Records one write of `fields` on top of the writes of them not settled yet.
+   * Its `undo` takes the write out: when no later write of a field is held, the
+   * snapshot goes back to what the field held before (when that was before a
+   * create, the instance is unsaved again once no field is left); otherwise the
+   * next write starts from that value instead, so whichever undo comes last restores what the store
+   * holds, in any order. Its `done` marks it written; the written writes at the
+   * bottom are dropped, as nothing older can hand them a value.
+   *
+   * Example: the store and the snapshot hold `title` "O". Write A sets "A"
+   * (claim: before "O"), then write B sets "B" (claim: before "A"); neither is
+   * written yet, so the snapshot shows "B".
+   * - Undo B, then A: B is the top claim, so the snapshot goes back to "A"; A is
+   *   then the top claim, so it goes back to "O".
+   * - Undo A, then B: a later claim (B) is held, so A leaves the snapshot alone
+   *   and B's before becomes "O"; B, now the top claim, restores "O".
+   * - Undo A, B written: B's before becomes "O", but B's `done` drops it: the
+   *   snapshot keeps "B", which the store holds.
+   */
+  private claimFields(fields: string[], before: Record<string, any> | null): WriteClaim {
+    const claims = fieldClaims.get(this) ?? new Map<string, FieldClaim[]>();
+    fieldClaims.set(this, claims);
+    const owner = {};
+    for (const field of fields) {
+      const held = claims.get(field) ?? [];
+      claims.set(field, held);
+      held.push({ owner, had: !!before && field in before, before: before?.[field], unsaved: !before, settled: false });
+    }
+    const each = (fn: (field: string, held: FieldClaim[], at: number) => void) => {
+      for (const field of fields) {
+        const held = claims.get(field);
+        const at = held ? held.findIndex((c) => c.owner === owner) : -1;
+        if (held && at >= 0) fn(field, held, at);
+      }
+    };
+    const drop = (field: string, held: FieldClaim[]) => {
+      while (held[0]?.settled) held.shift();
+      if (held.length === 0) claims.delete(field);
+    };
+    return {
+      undo: () => {
+        const snapshot = this._snapshot;
+        let unsaved = false;
+        each((field, held, at) => {
+          const [claim] = held.splice(at, 1);
+          const later = held[at];
+          if (later) {
+            later.had = claim.had;
+            later.before = claim.before;
+            later.unsaved = claim.unsaved;
+          } else if (snapshot) {
+            if (claim.had) snapshot[field] = claim.before;
+            else delete snapshot[field];
+            unsaved ||= claim.unsaved;
+          }
+          drop(field, held);
+        });
+        // The last field of a create taken back: the instance is not in the store.
+        if (snapshot && unsaved && Object.keys(snapshot).length === 0) this._snapshot = null;
+      },
+      done: () =>
+        each((field, held, at) => {
+          held[at].settled = true;
+          drop(field, held);
+        }),
+    };
+  }
+
+  /** The class the executor writes this instance as. */
+  private mutateClass(): string {
+    return (this.constructor as typeof Ad4mModel).queriedAs();
+  }
+
+  /** The metadata of relation `key`, or `null` when the relation is not written: a getter, read-only, or a filtered view of a base relation. */
+  private writableRelation(key: string): RelationMetadata | null {
+    const metadata = (this.constructor as typeof Ad4mModel).getModelMetadata();
+    const relMeta = metadata.relations[key];
+    if (relMeta.getter || relMeta.readOnly) return null;
+    // A target+filter relation is a filtered *view* of a base relation when
+    // another relation claims the same predicate: writing it would collide.
+    if (relMeta.target && relMeta.filter !== false) {
+      const collides = Object.entries(metadata.relations).some(
+        ([otherName, other]) => otherName !== key && (other as RelationMetadata).predicate === relMeta.predicate,
+      );
+      if (collides) return null;
+    }
+    return relMeta;
+  }
+
+  /**
+   * Members `ids` of relation `key` as the executor takes them: one id (or
+   * `null` for none) for a single-valued relation, which refuses an array;
+   * the array for a collection. More than one member for a single-valued
+   * relation stays an array, so the executor refuses it.
+   */
+  private relationWrite(key: string, ids: string[]): string | string[] | null {
+    const single = (this.constructor as typeof Ad4mModel).getModelMetadata().relations[key].maxCount === 1;
+    if (!single || ids.length > 1) return ids;
+    return ids[0] ?? null;
+  }
+
+  /** A relation field's value as the member ids to write: an array, a single member, or a `{ action, value }` envelope. */
+  private relationMembers(value: any): string[] {
+    const members = value?.action ? value.value : value;
+    if (members == null || members === "") return [];
+    return (Array.isArray(members) ? members : [members]).map((v) => this.resolveRelationId(v));
+  }
+
+  /** The create op of this instance: every property with a value and every relation with members. */
+  private createOp(parent?: ParentRef): MutateOp {
+    const ctor = this.constructor as typeof Ad4mModel;
+    // The executor refuses an abstract class too; refusing here keeps the
+    // error ahead of the call.
+    if ((ctor as typeof Ad4mModel & { isAbstract?: boolean }).isAbstract) {
+      const name = ctor.getClassName();
       throw new Error(
-        `'${abstractName}' is an abstract class and cannot be created. Create an instance of ` +
-        `a class that has its properties; querying '${abstractName}' reads it.`
+        `'${name}' is an abstract class and cannot be created. Create an instance of ` +
+        `a class that has its properties; querying '${name}' reads it.`
       );
     }
-    let batchCreatedHere = false;
-    if(!batchId) {
-      batchId = await this.perspective.createBatch()
-      batchCreatedHere = true;
-    }
-
-    const metadata = (this.constructor as typeof Ad4mModel).getModelMetadata();
-
-    // Track properties resolved through expression_create — a signed literal
-    // envelope or a custom (non-"literal") resolveLanguage. These may fail
-    // inside a batch context, so defer them to setProperty after createSubject.
-    const deferredExpressionProps: string[] = [];
-
-    const initialValues = {};
+    const metadata = ctor.getModelMetadata();
+    const values: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(this)) {
-      if (value !== undefined && value !== null && !(Array.isArray(value) && value.length > 0) && !value?.action) {
-        const propMeta = metadata.properties[key];
-        // Only offer keys with a declared, settable model property. This
-        // excludes ORM bookkeeping fields (_baseExpression, _perspective —
-        // enumerable instance fields, not model properties), relations
-        // (@HasOne also registers a property, but innerUpdate writes it as a
-        // relation), and read-only properties/flags (readOnly: true). None of
-        // these have an `ad4m://setter` on the Rust side, which otherwise logs
-        // a "declares no setter" warning per key on every save().
-        if (!propMeta || propMeta.readOnly || metadata.relations[key]) {
-          continue;
-        }
-        if (effectiveLiteralStorage(propMeta).kind !== "deterministic") {
-          deferredExpressionProps.push(key);
-          continue;
-        }
-        initialValues[key] = value;
+      if (value === undefined || value === null || value === "") continue;
+      if (metadata.relations[key]) {
+        if (!this.writableRelation(key)) continue;
+        // A remover has nothing to remove from a new instance.
+        if (value?.action === "remover") continue;
+        const members = this.relationMembers(value);
+        if (members.length > 0) values[key] = this.relationWrite(key, members);
+        continue;
       }
-    }
-
-    const className = await this.perspective.stringOrTemplateObjectToSubjectClassName(this);
-
-    await this.perspective.createSubject(
-      className,
-      this._baseExpression,
-      initialValues,
-      batchId
-    );
-
-    // Relations via innerUpdate; createSubject wrote the scalar properties.
-    await this.innerUpdate(false, batchId)
-
-    for (const key of deferredExpressionProps) {
-      const value = (this as any)[key];
-      if (value !== undefined && value !== null) {
-        await this.setProperty(key, value, batchId);
+      // Only a declared, settable property: not ORM bookkeeping, a read-only
+      // property or a flag (the executor writes the flags itself).
+      const propMeta = metadata.properties[key];
+      if (!propMeta || propMeta.readOnly || propMeta.flag) continue;
+      if (Array.isArray(value)) {
+        console.warn(`Property "${key}" holds an array and is not a relation, skipping`);
+        continue;
       }
+      values[key] = value;
     }
-
-    // If we got a batchId passed in, we let the caller decide when to commit.
-    // We can't call getData() since the instance won't exist in the perspective
-    // until the batch is committed.
-    if (batchCreatedHere) {
-      await this.perspective.commitBatch(batchId)
-      await this.getData();
-    } else {
-      // Take a snapshot so that a subsequent save() within the same batch
-      // routes through the UPDATE path instead of CREATE, avoiding duplicate
-      // links (e.g. two competing "title" values).
-      this.takeSnapshot();
-    }
+    return { op: "create", class: this.mutateClass(), id: this._baseExpression, values, ...(parent && { parent }) };
   }
 
-  /** The name the executor knows the class by when it is abstract (#1435):
-   *  a built-in's URI (#1446). Through an abstract class, the executor
-   *  writes to the record's own classes. */
-  private abstractName(): string | undefined {
-    const ctor = this.constructor as typeof Ad4mModel & { isAbstract?: boolean };
-    return ctor.isAbstract ? ctor.queriedAs() : undefined;
-  }
-
-  private changedValues(): Record<string, any> {
-    return Object.fromEntries(this.changedFields().map((key) => [key, (this as any)[key]]));
-  }
-
-  /** `changedValues()` with each relation's members as IDs, as the relation
-   *  helpers send them: a member may be a model instance. An action envelope
-   *  (`{ action: "adder", value }`) keeps its action, as `innerUpdate()` runs
-   *  it; an action it does not know is a setter there, so it is one here. */
-  private changedValuesForDispatch(): Record<string, any> {
-    const relations = (this.constructor as typeof Ad4mModel).getModelMetadata().relations;
-    const ids = (value: any) =>
-      Array.isArray(value) ? value.map((v) => this.resolveRelationId(v)) : this.resolveRelationId(value);
-    return Object.fromEntries(
-      Object.entries(this.changedValues()).map(([key, value]) => {
-        if (!relations[key] || value == null) return [key, value];
-        if (value.action) {
-          const action = ["adder", "remover", "setter"].includes(value.action) ? value.action : "setter";
-          return [key, { action, value: ids(value.value) }];
+  /**
+   * The update op of the fields changed since the snapshot, or `undefined`
+   * when none is. A property set to `null` or `""` is cleared; an array sets
+   * a relation's members; a `{ action, value }` envelope adds, removes or sets.
+   */
+  private updateOp(): MutateOp | undefined {
+    const metadata = (this.constructor as typeof Ad4mModel).getModelMetadata();
+    const dirty = new Set(this.changedFields());
+    const set: Record<string, unknown> = {};
+    const add: Record<string, string[]> = {};
+    const remove: Record<string, string[]> = {};
+    for (const [key, value] of Object.entries(this)) {
+      if (value === undefined || !dirty.has(key)) continue;
+      this.refuseCallWriter(key);
+      if (metadata.relations[key]) {
+        if (!this.writableRelation(key)) continue;
+        const members = this.relationMembers(value);
+        // An envelope that is not an adder or a remover sets, as `set<Rel>` does;
+        // an adder of a single-valued relation points it at the member, as
+        // `add<Rel>` does (the executor refuses `add` on a relation that is not a collection).
+        if (value?.action === "adder" && metadata.relations[key].maxCount === 1) {
+          if (members.length > 0) set[key] = this.relationWrite(key, members);
+        } else if (value?.action === "adder" || value?.action === "remover") {
+          if (members.length > 0) (value.action === "adder" ? add : remove)[key] = members;
+        } else if (value?.action || Array.isArray(value) || members.length > 0 || metadata.relations[key].maxCount === 1) {
+          set[key] = this.relationWrite(key, members);
         }
-        return [key, ids(value)];
-      })
+        continue;
+      }
+      const propMeta = metadata.properties[key];
+      // Flags are immutable after creation.
+      if (!propMeta || propMeta.flag) continue;
+      if (Array.isArray(value)) {
+        console.warn(`Property "${key}" holds an array and is not a relation, skipping`);
+        continue;
+      }
+      set[key] = value === "" ? null : value;
+    }
+    const changes = Object.fromEntries(
+      Object.entries({ set, add, remove }).filter(([, change]) => Object.keys(change).length > 0),
     );
+    if (Object.keys(changes).length === 0) return undefined;
+    return { op: "update", class: this.mutateClass(), id: this._baseExpression, ...changes };
   }
 
   private cleanCopy() {
@@ -1948,112 +2004,6 @@ export class Ad4mModel {
     return cleanCopy;
   }
 
-  private async innerUpdate(setProperties: boolean = true, batchId?: string) {
-    const ctor = this.constructor as typeof Ad4mModel;
-
-    // Determine which fields actually changed (skip unchanged when snapshot exists)
-    const dirty = this._snapshot ? new Set(this.changedFields()) : null;
-
-    // Only iterate schema-declared fields, not internal ORM properties
-    const metadata = ctor.getModelMetadata();
-    const schemaFields = new Set([
-      ...Object.keys(metadata.properties),
-      ...Object.keys(metadata.relations),
-    ]);
-
-    const entries = Object.entries(this);
-    for (const [key, value] of entries) {
-      // Only process schema-declared fields
-      if (!schemaFields.has(key)) continue;
-      // Skip unchanged fields when a snapshot is available
-      if (dirty && !dirty.has(key)) continue;
-
-      // Skip read-only relations — explicit getters never write links, and
-      // neither does a relation declared `readOnly`.
-      // For target+filter relations, skip only when another relation on this
-      // model claims the same predicate (i.e., this is a filtered *view* of a
-      // base relation and writing would collide).
-      const relMeta = metadata.relations[key];
-      if (relMeta) {
-        if (relMeta.getter || relMeta.readOnly) continue;
-        if (relMeta.target && relMeta.filter !== false) {
-          // Check for predicate collision with a sibling relation
-          const hasCollision = Object.entries(metadata.relations).some(
-            ([otherName, otherMeta]) =>
-              otherName !== key &&
-              (otherMeta as RelationMetadata).predicate === relMeta.predicate
-          );
-          if (hasCollision) continue;
-        }
-      }
-
-      if (value !== undefined && value !== null) {
-        if (value?.action) {
-          switch (value.action) {
-            case "setter":
-              await this.setRelationValues(key, value.value, batchId);
-              break;
-            case "adder":
-              await this.addRelationValue(key, value.value, batchId);
-              break;
-            case "remover":
-              await this.removeRelationValue(key, value.value, batchId);
-              break;
-            default:
-              await this.setRelationValues(key, value.value, batchId);
-              break;
-          }
-        } else if (Array.isArray(value)) {
-          // Handle all arrays as relations, including empty ones (which clears the relation).
-          // A record being created under an id minted here has no links to
-          // clear, so an empty relation there costs a round trip and writes nothing.
-          if (value.length === 0 && !this._snapshot && this._idMinted && !this._relationsWritten.has(this.getRelationOptions(key)?.predicate ?? key)) continue;
-          await this.setRelationValues(key, value, batchId);
-        } else if (value !== undefined && value !== null && value !== "") {
-          // A scalar handed to a relation field is a single-member relation.
-          //
-          // This used to `continue` — "Skip, it's a relation, not a regular
-          // property" — so `Model.create(p, { source: 'uri://x' })` typechecked,
-          // ran, resolved, and wrote no link. The record was created with the
-          // relation empty and nothing anywhere said so, which surfaces later as
-          // a *reader* complaining about a malformed instance: a Relationship
-          // with no endpoints, a Placement pointing at nothing. Both look like
-          // rendering bugs from the outside, because the record exists and the
-          // thing that should reference it does not.
-          //
-          // The array form is the documented path and stays correct; the problem
-          // is that the scalar form is plausible, typechecks against a field
-          // declared `string`, and fails silently. Coercing matches what a caller
-          // reaching for it meant. A value `setRelationValues` cannot use now
-          // fails there, loudly, instead of vanishing here.
-          //
-          // Deliberately outside the `setProperties` gate, mirroring the array
-          // branch above. `create` passes `setProperties: false` when the class
-          // has a constructor, because `create_subject` writes the values map —
-          // but a relation carries `ad4m://adder`, not `ad4m://setter`, so
-          // `create_subject` drops it (see the warning added in 3ee2b5bc6).
-          // Relations have to be written here in both cases or they are lost by
-          // both paths at once.
-          const relationMeta = this.getRelationOptions(key);
-          if (relationMeta) {
-            await this.setRelationValues(key, [value], batchId);
-            continue;
-          }
-
-          if (setProperties) {
-            // Skip flag properties — they are immutable after creation
-            const propMeta = this.getPropertyMetadata(key);
-            if (propMeta?.flag) {
-              continue;
-            }
-
-            await this.setProperty(key, value, batchId);
-          }
-        }
-      }
-    }
-  }
-
   /**
    * Evaluate SPARQL getters for a batch of instances on demand.
    *
@@ -2069,7 +2019,7 @@ export class Ad4mModel {
    *
    * @example
    * ```typescript
-   * const messages = await Message.query(perspective).deepQuery(false).limit(30).get();
+   * const messages = await Message.findAll(perspective, { deepQuery: false, limit: 30 });
    * // messages[i].replyingTo is undefined (getter skipped)
    *
    * // Evaluate getters for the visible subset
@@ -2087,10 +2037,10 @@ export class Ad4mModel {
 
     const instanceIds = instances.map(inst => inst.id || (inst as any)._baseExpression);
 
-    // The executor reads getter SPARQL from the perspective's SHACL triples
-    // (written by `addSdna`), so no shape JSON is shipped with the call.
+    // The executor reads getter SPARQL from the registered shape, so no
+    // shape JSON is shipped with the call.
     const result = await perspective.evaluateGetters(
-      metadata.className,
+      this.queriedAs(),
       instanceIds,
       propertyNames,
     );
@@ -2139,13 +2089,13 @@ export class Ad4mModel {
    * @param optsOrInclude - Optional hydration options. Accepts two forms:
    *   - `GetOptions` wrapper: `{ include: { comments: true }, properties: ['title'] }`
    *   - `IncludeMap` shorthand: `{ comments: true }` (equivalent to `{ include: { comments: true } }`)
-   * @returns The populated model instance
-   * @throws Will throw if data retrieval fails
+   * @returns This instance, populated, or `null` when no instance has this ID
+   * @throws If the read fails
    *
    * @example
    * ```typescript
    * const recipe = new Recipe(perspective, existingId);
-   * await recipe.get();
+   * if (!(await recipe.get())) throw new Error('not found');
    * console.log(recipe.name, recipe.ingredients);
    *
    * // Shorthand — pass IncludeMap directly:
@@ -2155,7 +2105,7 @@ export class Ad4mModel {
    * await recipe.get({ include: { ingredients: true }, properties: ['name'] });
    * ```
    */
-  async get(optsOrInclude?: GetOptions | IncludeMap) {
+  async get(optsOrInclude?: GetOptions | IncludeMap): Promise<this | null> {
     // Normalise: if the caller passed a plain IncludeMap shorthand (no `include`
     // or `properties` key at the top level) wrap it in GetOptions automatically.
     let opts: GetOptions | undefined;
@@ -2172,9 +2122,15 @@ export class Ad4mModel {
 
   /**
    * Deletes the model instance from the perspective.
+   *
+   * One `delete` op: the executor runs the class's destructor, else removes
+   * the links of the properties and relations the class declares, then
+   * removes every incoming link (any link whose target is this instance,
+   * e.g. a parent's `@HasMany` link to it), so no reference to the deleted
+   * instance is left behind.
    * 
    * @param batchId - Optional batch ID for batch operations
-   * @throws Will throw if removal fails
+   * @throws Will throw if removing the instance's links or its incoming links fails
    * 
    * @example
    * ```typescript
@@ -2188,60 +2144,7 @@ export class Ad4mModel {
    * ```
    */
   async delete(batchId?: string) {
-    const metadata = (this.constructor as typeof Ad4mModel).getModelMetadata();
-    // Through an abstract class (#1435), `removeSubject` runs the destructors
-    // of the record's own classes.
-    const hasDestructor = !!this.abstractName() || Object.values(metadata.properties).some(
-      (p) => p.required || p.flag || p.initial !== undefined
-    );
-
-    if (hasDestructor) {
-      // Remove the subject itself (destructor actions)
-      await this._perspective.removeSubject(this, this._baseExpression, batchId);
-    } else {
-      // No destructor (all-optional model).
-      // SAFETY: We must NOT remove all outgoing links because another model
-      // class may be instantiated on the same base expression.  Removing
-      // everything would silently destroy that other instance's data — and
-      // if that instance has a destructor, it can no longer be called
-      // cleanly, leaving link debris.
-      //
-      // Instead we only remove outgoing links whose predicate is declared
-      // by THIS model's schema (properties + relations).
-      try {
-        const knownPredicates = new Set<string>();
-        for (const p of Object.values(metadata.properties)) {
-          if (p.predicate) knownPredicates.add(p.predicate);
-        }
-        for (const r of Object.values(metadata.relations)) {
-          if (r.predicate) knownPredicates.add(r.predicate);
-        }
-
-        const outgoingLinks = await this._perspective.get(new LinkQuery({ source: this._baseExpression }));
-        const ownLinks = outgoingLinks.filter(
-          (link) => link.data.predicate && knownPredicates.has(link.data.predicate)
-        );
-        if (ownLinks.length > 0) {
-          await this._perspective.removeLinks(ownLinks, batchId);
-        }
-      } catch (e) {
-        console.warn(`delete(): failed to remove outgoing links for ${this._baseExpression}:`, e);
-      }
-    }
-
-    // Clean up incoming links — remove any links that point **to** this instance.
-    // Unlike outgoing links (scoped above), incoming links originate from OTHER
-    // nodes.  Removing them doesn't damage sibling models on this node; it
-    // prevents dangling references elsewhere (e.g. a parent's has_child link).
-    try {
-      const incomingLinks = await this._perspective.get(new LinkQuery({ target: this._baseExpression }));
-      if (incomingLinks.length > 0) {
-        await this._perspective.removeLinks(incomingLinks, batchId);
-      }
-    } catch (e) {
-      // Non-fatal: the subject was already deleted; incoming link cleanup is best-effort
-      console.warn(`delete(): failed to clean up incoming links for ${this._baseExpression}:`, e);
-    }
+    await writeOps(this._perspective, [{ op: "delete", class: this.mutateClass(), id: this._baseExpression }], batchId);
   }
 
   // ──────────────────────────────────────────────────────────
@@ -2252,13 +2155,25 @@ export class Ad4mModel {
    * Creates and saves a new model instance in one step.
    *
    * @param perspective - The perspective to create the instance in
-   * @param data - Property values to assign before saving
+   * @param data - Property values to assign before saving (`null` or `''`
+   *               leaves a property unwritten)
    * @param options - Optional settings:
    *   - `parent` — a `Scope` (model form or raw form) whose `id` will
    *     be used to create an incoming link from the parent to the new instance.
    *   - `batchId` — an existing batch id; when provided the link write and
    *     `save()` are added to the batch instead of committed immediately.
-   * @returns The saved model instance
+   *   - `returns` — `'id'` (default) returns the instance built from the
+   *     values written, with its `id`, and sends no read after the commit:
+   *     `author`, `createdAt`, `updatedAt`, getters and relations that were
+   *     not written stay unset. `'row'` reads the row back after the commit
+   *     (one round trip) and fills them. Not allowed with `batchId`: nothing
+   *     is committed yet to read.
+   * @returns The created model instance (see `returns`). A later `save()` on
+   *   it updates; it does not create again.
+   * @throws If a write or the commit fails (the batch it opened is discarded);
+   *   with `returns: 'row'`, also if the read fails after the commit (the
+   *   record exists then: the message names its id, so do not retry the
+   *   create); with `returns: 'row'` and a `batchId`, before anything is written
    *
    * @example
    * ```typescript
@@ -2283,33 +2198,44 @@ export class Ad4mModel {
     this: typeof Ad4mModel & (new (...args: any[]) => T),
     perspective: PerspectiveProxy,
     data: Record<string, any> = {},
-    options?: { parent?: Scope; batchId?: string },
+    options?: { parent?: Scope; batchId?: string; returns?: 'id' | 'row' },
   ): Promise<T> {
+    if (options?.returns === 'row' && options.batchId) {
+      throw new Error(
+        "create(): returns: 'row' reads the row after the commit, which a caller's batch (batchId) has not had yet. " +
+        "Commit the batch, then read the instance with get()."
+      );
+    }
     const instance = new this(perspective) as T;
     Object.assign(instance, data);
+    // Resolved before any write, so an invalid parent writes nothing.
+    const parent = options?.parent ? parentRef(options.parent, this) : undefined;
 
-    // When a parent scope is provided without a caller-supplied batch, open a
-    // new batch ourselves so that the instance creation and the parent→child
-    // link are committed atomically.  If either step throws, commitBatch is
-    // never reached and the batch is implicitly abandoned (rollback).
-    if (options?.parent && !options?.batchId) {
-      const batchId = await perspective.createBatch();
-      await instance.save(batchId);
-      await linkToParent(perspective, requireSingleParent(options.parent), this, instance.id, batchId);
-      await perspective.commitBatch(batchId);
-      // Hydrate the instance now that the batch has been committed (mirrors the
-      // behaviour of save() when it manages its own batch).
-      await instance.get();
-      return instance;
+    // One create op, with the parent: the executor commits the instance and
+    // its parent link together, or writes nothing. In a caller's batch, the
+    // caller commits.
+    // Through save(), the one public write: code that wraps it (a write
+    // check) sees every create. The create has no read-back of its own; the
+    // row is read below when the caller asks for it.
+    // The parent rides on the instance, not through save()'s arguments, so a
+    // subclass whose save(batchId) override forwards only the batch id still
+    // creates the child under it.
+    creating.set(instance, { parent });
+    try {
+      await instance.save(options?.batchId);
+    } finally {
+      creating.delete(instance);
     }
+    if (options?.batchId) return instance;
 
-    await instance.save(options?.batchId);
-
-    // Create parent → child link if a parent scope was provided
-    if (options?.parent) {
-      await linkToParent(perspective, requireSingleParent(options.parent), this, instance.id, options?.batchId);
+    // The instance holds what it wrote and its snapshot is taken (persist()
+    // did that), so nothing is read back unless the caller asked for the row.
+    if (options?.returns === 'row') {
+      const failed = (cause?: unknown) =>
+        Object.assign(new Error(`${this.name}.create(): ${instance.id} was created, but reading it back failed`), { cause });
+      const row = await instance.getData().catch((e) => { throw failed(e); });
+      if (!row) throw failed();
     }
-
     return instance;
   }
 
@@ -2321,8 +2247,10 @@ export class Ad4mModel {
    *
    * @param perspective - The perspective containing the instance
    * @param id - The expression URI of the instance to update
-   * @param data - Property values to merge before saving
+   * @param data - Property values to merge before saving (`null` or `''`
+   *               removes the property's links)
    * @returns The updated model instance
+   * @throws If no instance has this `id` (nothing is written)
    *
    * @example
    * ```typescript
@@ -2338,7 +2266,9 @@ export class Ad4mModel {
     data: Record<string, any>,
   ): Promise<T> {
     const instance = new this(perspective, id) as T;
-    await instance.get();
+    if (!(await instance.get())) {
+      throw new Error(`${this.getModelMetadata().className} not found: ${id}`);
+    }
     Object.assign(instance, data);
     await instance.save();
     return instance;
@@ -2347,33 +2277,11 @@ export class Ad4mModel {
   /**
    * Deletes an existing model instance identified by `id`.
    *
-   * Also cleans up any incoming links that point to this instance.
+   * Also removes every incoming link that points to this instance.
    *
    * @param perspective - The perspective containing the instance
    * @param id - The expression URI of the instance to delete
-   *
-   * @example
-   * ```typescript
-   * await Recipe.delete(perspective, recipeId);
-   * ```
-   *
-   * @deprecated Use the name `delete` — `remove` is preserved as an alias.
-   */
-  static async remove(
-    this: typeof Ad4mModel & (new (...args: any[]) => Ad4mModel),
-    perspective: PerspectiveProxy,
-    id: string,
-  ): Promise<void> {
-    return this.delete(perspective, id);
-  }
-
-  /**
-   * Deletes an existing model instance identified by `id`.
-   *
-   * Also cleans up any incoming links that point to this instance.
-   *
-   * @param perspective - The perspective containing the instance
-   * @param id - The expression URI of the instance to delete
+   * @throws Will throw if removing the instance's links or its incoming links fails
    *
    * @example
    * ```typescript
@@ -2407,14 +2315,15 @@ export class Ad4mModel {
   static async register(
     this: typeof Ad4mModel,
     perspective: PerspectiveProxy,
-  ): Promise<void> {
-    await perspective.ensureSDNASubjectClass(this);
+  ): Promise<RegisterResult> {
+    return Ad4mModel.registerAll(perspective, [this]);
   }
 
   /**
-   * Batch-registers multiple model classes on a perspective in a single RPC call.
-   * This is significantly faster than calling `register()` on each model individually
-   * because it eliminates N-1 round-trips and mutex acquisitions.
+   * Registers model classes on a perspective in one call. A class whose
+   * stored shape already is its shape is `unchanged` and nothing is written,
+   * so registering on every start is cheap; built-in classes (`TextContent`)
+   * live in the executor and are skipped.
    *
    * @param perspective - The perspective to register the models on
    * @param models - Array of Ad4mModel subclasses to register
@@ -2427,17 +2336,29 @@ export class Ad4mModel {
   static async registerAll(
     perspective: PerspectiveProxy,
     models: (typeof Ad4mModel)[],
-  ): Promise<void> {
-    await perspective.ensureSubjectClasses(models);
+  ): Promise<RegisterResult> {
+    const shapes = models
+      .filter(model => !Object.prototype.hasOwnProperty.call(model, 'builtinUri'))
+      .map(model => {
+        const { shape } = model.generateSHACL();
+        if (!shape) throw new Error(`Class ${model.name} has no shape: declare it with @Model.`);
+        return shape as SHACLShape;
+      });
+    return perspective.registerShapes(shapes);
   }
 
   /**
    * Executes a set of model operations inside a single batch (transaction).
    *
    * All `save`, `update`, and `delete` calls made via the provided `batchId`
-   * are buffered and flushed atomically when the callback completes.
-   * If the callback throws, the batch is **not** committed, preventing
-   * partial writes.
+   * are queued as ops and sent as one `perspective.mutate` call, then
+   * committed atomically, when the callback completes. The ops see each
+   * other (a `save()` of a new instance, then an update of it). A refused op
+   * fails the call, so the validation errors surface when the callback
+   * returns, not at the `save()`. If the callback throws, nothing is sent,
+   * the batch is discarded, and the error is rethrown: no partial writes.
+   * The `batchId` also takes raw link writes (`perspective.add(link, 'shared',
+   * tx.batchId)`), which stage at once.
    *
    * @param perspective - The perspective to operate on
    * @param fn - Async callback that receives a `TransactionContext` object.
@@ -2452,7 +2373,7 @@ export class Ad4mModel {
    *   recipe.name = "Spaghetti";
    *   await recipe.save(tx.batchId);
    *
-   *   const old = await Recipe.query(perspective).where({ name: "Stale" }).run();
+   *   const old = await Recipe.findAll(perspective, { where: { name: "Stale" } });
    *   for (const r of old) await r.delete(tx.batchId);
    * });
    * // All changes committed atomically here
@@ -2463,40 +2384,26 @@ export class Ad4mModel {
     fn: (tx: { batchId: string }) => Promise<R>,
   ): Promise<R> {
     const batchId = await perspective.createBatch();
-    const result = await fn({ batchId });
-    await perspective.commitBatch(batchId);
-    return result;
-  }
-
-  /**
-   * Creates a query builder for fluent query construction.
-   * 
-   * @param perspective - The perspective to query
-   * @param query - Optional initial query parameters
-   * @returns A new query builder instance
-   * 
-   * @example
-   * ```typescript
-   * const recipes = await Recipe.query(perspective)
-   *   .where({ category: "Dessert" })
-   *   .order({ rating: "DESC" })
-   *   .limit(5)
-   *   .run();
-   * 
-   * // With real-time updates
-   * await Recipe.query(perspective)
-   *   .where({ status: "cooking" })
-   *   .subscribe(recipes => {
-   *     console.log("Currently cooking:", recipes);
-   *   });
-   * ```
-   */
-  static query<T extends Ad4mModel>(
-    this: typeof Ad4mModel & (new (...args: any[]) => T),
-    perspective: PerspectiveProxy,
-    query?: TypedQuery<T>,
-  ): ModelQueryBuilder<T> {
-    return new ModelQueryBuilder<T>(perspective, this as any, (query ?? {}) as Query);
+    const queue = { perspective, ops: [] as MutateOp[], undo: [] as (() => void)[], done: [] as (() => void)[] };
+    transactionOps.set(batchId, queue);
+    try {
+      const result = await fn({ batchId });
+      // The model writes of the callback go out as one call, so a later op
+      // finds an instance an earlier one created, and a refused op fails all.
+      transactionOps.delete(batchId);
+      if (queue.ops.length > 0) await perspective.mutate(queue.ops, { batch: batchId });
+      await perspective.commitBatch(batchId);
+      for (const done of queue.done) done();
+      return result;
+    } catch (e) {
+      // Nothing was written: the instances saved in the callback are unsaved again.
+      for (const undo of queue.undo.reverse()) undo();
+      // A failed discard must not hide the original error.
+      await perspective.discardBatch(batchId).catch(() => {});
+      throw e;
+    } finally {
+      transactionOps.delete(batchId);
+    }
   }
 
   /**
@@ -2576,7 +2483,7 @@ export class Ad4mModel {
    * This method recovers those values so that old perspectives are queried
    * with the correct type-discriminator triple.
    *
-   * @param shape - SHACL node shape (as returned by `PerspectiveProxy.getAllShacl()`)
+   * @param shape - SHACL node shape (as returned by `PerspectiveProxy.shapes()`)
    * @param name  - Class name to assign (e.g. "Channel")
    * @returns Generated Ad4mModel subclass, ready for querying
    */
@@ -2662,6 +2569,7 @@ export class Ad4mModel {
       } else {
         setPropertyRegistryEntry(DynamicModelClass, prop.name, {
           through: prop.path,
+          ...(prop.minCount !== undefined && prop.minCount >= 1 && { required: true }),
           writable: prop.writable ?? true,
           ...(prop.resolveLanguage !== undefined && { resolveLanguage: prop.resolveLanguage }),
           ...(prop.local !== undefined && { local: prop.local }),
@@ -2669,7 +2577,10 @@ export class Ad4mModel {
       }
     }
 
-    const ModelDecorator = Model({ name });
+    // The class keeps the shape's target class, which the executor
+    // addresses it by: its namespace is everything before the local name.
+    const namespace = namespaceOf(shape.targetClass);
+    const ModelDecorator = Model({ name, ...(namespace && { namespace }) });
     ModelDecorator(DynamicModelClass);
 
     return DynamicModelClass as typeof Ad4mModel;

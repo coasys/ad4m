@@ -20,7 +20,10 @@
 use super::{INFERRED_PREFIX, OVERLAY_KIND_PRED};
 use crate::agent::AgentContext;
 use crate::perspectives::interpretation::replace_link;
-use crate::perspectives::model_query::utils::{emittable_iri, parse_literal_value};
+use crate::perspectives::model_query::types::Scope;
+use crate::perspectives::model_query::utils::{
+    emittable_iri, parse_literal_value, values_or_str_filter,
+};
 use crate::perspectives::perspective_instance::PerspectiveInstance;
 use crate::perspectives::sparql_store::decorated_links_query;
 use crate::types::{DecoratedLinkExpression, LinkExpression, LinkQuery};
@@ -92,11 +95,28 @@ fn view_from_links(base: &str, links: &[DecoratedLinkExpression]) -> Option<Over
 }
 
 /// Every base in the perspective that currently carries an overlay — the
-/// pending-suggestions list a UI renders — sorted by base.
+/// pending-suggestions list a UI renders — sorted by base. With `scope`, only
+/// the bases the links `<scope.id> <scope.predicate> ?` point to: a review
+/// list is about one collection or one call, and the other overlays of the
+/// perspective never leave the store. Only [`Scope::Raw`] names a parent this
+/// way; any other variant is an error.
 ///
 /// Two reads, whatever the number of overlays:
 ///
-/// 1. `get_links` on the `kind` predicate gives the bases.
+/// 1. The bases. Unscoped, `get_links` on the `kind` predicate. Scoped, one
+///    SPARQL query that joins the scope link with the `kind` predicate:
+///    `<scope.id> <scope.predicate> ?base . ?base <kind> ?k`. The store seeks
+///    the scope's children by `(id, predicate)` and probes each for a `kind`
+///    triple, so the work follows the scope's child count and the query
+///    returns only bases that carry an overlay. The other way, `get_links` on
+///    the scope and an intersection with the `kind` bases, would decode every
+///    child's link with its reifier metadata (15,000 of them for a large
+///    collection) to keep a few hundred. The query reads plain triples only.
+///    A scope id that is not a valid IRI (a Flux `literal://string:…` id)
+///    falls back to a `STR()` filter on the scope link's subject, as
+///    [`values_or_str_filter`] does. The scope predicate must be a valid IRI.
+///    Children stored as RDF literals (single-colon `literal:<kind>:` ids)
+///    join through two small extra queries, see [`scoped_bases`].
 /// 2. One SPARQL query over all those bases returns only their overlay links
 ///    (`kind`, `run`, `inferred/<p>`). The predicate filter runs in the store,
 ///    so a base's normal data is never decoded or returned.
@@ -117,14 +137,21 @@ fn view_from_links(base: &str, links: &[DecoratedLinkExpression]) -> Option<Over
 /// perspective by the caller.
 pub(crate) async fn list_overlays(
     perspective: &PerspectiveInstance,
+    scope: Option<&Scope>,
 ) -> anyhow::Result<Vec<OverlayView>> {
-    let kind_links = perspective
-        .get_links(&LinkQuery {
-            predicate: Some(OVERLAY_KIND_PRED.to_string()),
-            ..Default::default()
-        })
-        .await?;
-    let mut bases: Vec<String> = kind_links.into_iter().map(|l| l.data.source).collect();
+    let mut bases: Vec<String> = match scope {
+        None => perspective
+            .get_links(&LinkQuery {
+                predicate: Some(OVERLAY_KIND_PRED.to_string()),
+                ..Default::default()
+            })
+            .await?
+            .into_iter()
+            .map(|l| l.data.source)
+            .collect(),
+        Some(Scope::Raw { id, predicate }) => scoped_bases(perspective, id, predicate)?,
+        Some(_) => anyhow::bail!("an overlay scope must be a raw scope {{ id, predicate }}"),
+    };
     bases.sort();
     bases.dedup();
     if bases.is_empty() {
@@ -163,6 +190,69 @@ pub(crate) async fn list_overlays(
             view_from_links(&base, &links)
         })
         .collect())
+}
+
+/// Step 1 of a scoped [`list_overlays`]: the targets of `<id> <predicate> ?`
+/// that carry a `kind` link.
+///
+/// A link's target and a link's source are stored differently: a
+/// `literal:string:` / `:number:` / `:boolean:` / `:json:` target becomes an RDF
+/// literal, while the same text as a source is a node (see
+/// `target_to_storage_term`). A target that is a node joins its overlay's
+/// subject directly, so the first query keeps the index join (the scope can
+/// have thousands of children). The mapping to a literal is lossy (percent
+/// decoding, number and JSON canonicalisation), so it cannot be inverted in
+/// SPARQL; a second query reads the scope's literal targets, which
+/// [`SparqlStore::query`](crate::perspectives::sparql_store::SparqlStore::query)
+/// renders back to their wire text as it does for `get_links`, and a third
+/// asks which of those wire ids carry a `kind` link. The second and third
+/// queries touch only the literal children, usually few and often none.
+fn scoped_bases(
+    perspective: &PerspectiveInstance,
+    id: &str,
+    predicate: &str,
+) -> anyhow::Result<Vec<String>> {
+    use crate::perspectives::sparql_store::EvalStop;
+    anyhow::ensure!(
+        emittable_iri(predicate),
+        "the overlay scope predicate is not a valid IRI: {predicate}"
+    );
+    let scope = values_or_str_filter("scope", &[id.to_string()]);
+    let column = |rows: String, var: &str| -> anyhow::Result<Vec<String>> {
+        let rows: Vec<BTreeMap<String, String>> = serde_json::from_str(&rows)?;
+        Ok(rows.into_iter().filter_map(|mut r| r.remove(var)).collect())
+    };
+    let mut bases = column(
+        perspective.sparql_store.query_arbitrary(
+            &EvalStop::none(),
+            &format!(
+                "SELECT DISTINCT ?base WHERE {{ {scope} ?scope <{predicate}> ?base . ?base <{OVERLAY_KIND_PRED}> ?kind . }}"
+            ),
+        )?,
+        "base",
+    )?;
+    let literal_children = column(
+        perspective.sparql_store.query(
+            &EvalStop::none(),
+            &format!(
+                "SELECT DISTINCT ?target WHERE {{ {scope} ?scope <{predicate}> ?target . FILTER(isLiteral(?target)) }}"
+            ),
+        )?,
+        "target",
+    )?;
+    if !literal_children.is_empty() {
+        bases.extend(column(
+            perspective.sparql_store.query_arbitrary(
+                &EvalStop::none(),
+                &format!(
+                    "SELECT DISTINCT ?base WHERE {{ {} ?base <{OVERLAY_KIND_PRED}> ?kind . }}",
+                    values_or_str_filter("base", &literal_children),
+                ),
+            )?,
+            "base",
+        )?);
+    }
+    Ok(bases)
 }
 
 /// The batched read behind [`list_overlays`]: every overlay link whose
@@ -223,7 +313,7 @@ pub(crate) async fn accept_interpretation(
 /// Reject the overlay's suggestion(s) on `base`. `property = Some(p)` drops just
 /// that suggestion. `property = None` rejects the whole base: a `create` overlay
 /// deletes the suggested instance outright — including any inbound links (e.g.
-/// an AutoProcessor `mint_scope` parent link) that would otherwise dangle after
+/// an AutoProcessor `mint_scopes` parent link) that would otherwise dangle after
 /// the base is gone; an `update` overlay is removed while the real
 /// (pre-inference) value is left untouched.
 pub(crate) async fn reject_interpretation(
@@ -252,7 +342,7 @@ pub(crate) async fn reject_interpretation(
     // Whole-base reject.
     if kind == "create" {
         // The LLM authored the whole instance — discard it, its overlay, AND
-        // every inbound link that points at it (e.g. the `mint_scope` parent
+        // every inbound link that points at it (e.g. the `mint_scopes` parent
         // link an AutoProcessor writes). Without the inbound sweep, a
         // parent-scope UI querying "children of X" would keep seeing a link
         // to a base whose scalars have all been deleted (CodeRabbit #881
@@ -475,7 +565,7 @@ mod tests {
     /// before comparing to `"create"`, or it silently takes the update
     /// branch and leaves the LLM-authored instance orphaned — CodeRabbit
     /// #881 review. Also verifies inbound-link sweep so an AutoProcessor
-    /// `mint_scope` parent link doesn't dangle after the base is gone.
+    /// `mint_scopes` parent link doesn't dangle after the base is gone.
     #[tokio::test]
     async fn reject_create_normalises_literal_kind_and_sweeps_inbound_links() {
         let (mut p, _s, ctx) = setup_perspective_no_llm(&[]).await;
@@ -507,7 +597,7 @@ mod tests {
             &ctx,
         )
         .await;
-        // Simulate an inbound `mint_scope` parent link the auto-processor
+        // Simulate an inbound `mint_scopes` parent link the auto-processor
         // would have written.
         let parent = "soa://project/lit";
         let contains_pred = "soa://contains";
@@ -600,7 +690,7 @@ mod tests {
         .await;
         add(&mut p, plain, OVERLAY_KIND_PRED, "update", &ctx).await;
 
-        let views = list_overlays(&p).await.unwrap();
+        let views = list_overlays(&p, None).await.unwrap();
         let kind_of = |base: &str| {
             views
                 .iter()
@@ -651,6 +741,7 @@ mod tests {
                 proof: crate::types::ExpressionProof {
                     key: "k".into(),
                     signature: "s".into(),
+                    anchor: None,
                 },
                 status: Some(LinkStatus::Shared),
             })
@@ -669,6 +760,214 @@ mod tests {
             .iter()
             .map(|(p, _)| p.as_str())
             .collect()
+    }
+
+    /// The raw scope `<id> ad4m://has_child ?`.
+    fn raw(id: &str) -> Scope {
+        Scope::Raw {
+            id: id.into(),
+            predicate: "ad4m://has_child".into(),
+        }
+    }
+
+    /// A link `source --predicate--> target`.
+    fn link(source: &str, predicate: &str, target: &str) -> Link {
+        Link {
+            source: source.into(),
+            predicate: Some(predicate.into()),
+            target: target.into(),
+        }
+    }
+
+    fn bases(v: &[OverlayView]) -> Vec<&str> {
+        v.iter().map(|o| o.base.as_str()).collect()
+    }
+
+    /// A scope lists only the overlays on the targets of its link. The other
+    /// parent's overlay and an overlay reached by another predicate stay out;
+    /// an unscoped call lists all; a child without overlay does not appear;
+    /// and a scope with no children lists nothing.
+    #[tokio::test]
+    async fn list_overlays_scope_lists_only_children_overlays() {
+        let (mut p, _s, ctx) = setup_perspective_no_llm(&[]).await;
+        let mut links = vec![];
+        for b in ["soa://a", "soa://b", "soa://other", "soa://orphan"] {
+            links.push(link(b, OVERLAY_KIND_PRED, "literal:string:update"));
+            links.push(link(
+                b,
+                &format!("{INFERRED_PREFIX}soa://title"),
+                "literal:string:T",
+            ));
+        }
+        links.push(link("soa://parent", "ad4m://has_child", "soa://a"));
+        links.push(link("soa://parent", "ad4m://has_child", "soa://b"));
+        links.push(link("soa://parent", "ad4m://has_child", "soa://plain"));
+        links.push(link("soa://parent", "ad4m://other_rel", "soa://orphan"));
+        links.push(link("soa://parent2", "ad4m://has_child", "soa://other"));
+        p.add_links(links, LinkStatus::Local, None, &ctx)
+            .await
+            .unwrap();
+
+        let scoped = list_overlays(&p, Some(&raw("soa://parent"))).await.unwrap();
+        assert_eq!(bases(&scoped), vec!["soa://a", "soa://b"]);
+        assert_eq!(inferred_of(&scoped, "soa://a"), vec!["soa://title"]);
+
+        let all = list_overlays(&p, None).await.unwrap();
+        assert_eq!(
+            bases(&all),
+            vec!["soa://a", "soa://b", "soa://orphan", "soa://other"]
+        );
+
+        let none = list_overlays(&p, Some(&raw("soa://childless")))
+            .await
+            .unwrap();
+        assert!(none.is_empty());
+    }
+
+    /// Bases that are not valid IRIs (Flux ids) are listed when they are in
+    /// the scope, with the data the unscoped call reads for them. A scope id
+    /// that is not a valid IRI works too.
+    #[tokio::test]
+    async fn list_overlays_scope_includes_non_iri_bases_and_parents() {
+        let (mut p, _s, ctx) = setup_perspective_no_llm(&[]).await;
+        let flux = "literal://string:fluxMessage1";
+        let flux_parent = "literal://string:fluxChannel";
+        assert!(!emittable_iri(flux) && !emittable_iri(flux_parent));
+        let mut links = vec![];
+        for b in [flux, "soa://iri", "soa://elsewhere"] {
+            links.push(link(b, OVERLAY_KIND_PRED, "literal:string:create"));
+            links.push(link(
+                b,
+                &format!("{INFERRED_PREFIX}soa://title"),
+                "literal:string:T",
+            ));
+        }
+        links.push(link("soa://parent", "ad4m://has_child", flux));
+        links.push(link("soa://parent", "ad4m://has_child", "soa://iri"));
+        links.push(link(flux_parent, "ad4m://has_child", "soa://iri"));
+        p.add_links(links, LinkStatus::Local, None, &ctx)
+            .await
+            .unwrap();
+
+        let scoped = list_overlays(&p, Some(&raw("soa://parent"))).await.unwrap();
+        assert_eq!(bases(&scoped), vec![flux, "soa://iri"]);
+        assert_eq!(inferred_of(&scoped, flux), vec!["soa://title"]);
+
+        let by_flux_parent = list_overlays(&p, Some(&raw(flux_parent))).await.unwrap();
+        assert_eq!(bases(&by_flux_parent), vec!["soa://iri"]);
+    }
+
+    /// A child whose id is a single-colon `literal:<kind>:` text is stored as an
+    /// RDF literal in the scope's link, and as a node on its own links. The scope
+    /// lists its overlay all the same, next to an IRI child, and so does the
+    /// unscoped call.
+    #[tokio::test]
+    async fn list_overlays_scope_includes_literal_stored_children() {
+        let (mut p, _s, ctx) = setup_perspective_no_llm(&[]).await;
+        let string_id = "literal:string:task1";
+        let number_id = "literal:number:7";
+        let encoded_id = "literal:string:task%202";
+        let mut links = vec![];
+        for b in [
+            string_id,
+            number_id,
+            encoded_id,
+            "soa://iri",
+            "soa://elsewhere",
+        ] {
+            links.push(link(b, OVERLAY_KIND_PRED, "literal:string:create"));
+            links.push(link(
+                b,
+                &format!("{INFERRED_PREFIX}soa://title"),
+                "literal:string:T",
+            ));
+        }
+        for child in [string_id, number_id, encoded_id, "soa://iri", "soa://plain"] {
+            links.push(link("soa://parent", "ad4m://has_child", child));
+        }
+        // A literal child without overlay stays out.
+        links.push(link(
+            "soa://parent",
+            "ad4m://has_child",
+            "literal:string:nokind",
+        ));
+        p.add_links(links, LinkStatus::Local, None, &ctx)
+            .await
+            .unwrap();
+
+        let mut expected = vec![string_id, encoded_id, number_id, "soa://iri"];
+        expected.sort();
+        let scoped = list_overlays(&p, Some(&raw("soa://parent"))).await.unwrap();
+        assert_eq!(bases(&scoped), expected);
+        assert_eq!(inferred_of(&scoped, string_id), vec!["soa://title"]);
+
+        let all = list_overlays(&p, None).await.unwrap();
+        for b in &expected {
+            assert!(bases(&all).contains(b), "unscoped list lacks {b}");
+        }
+    }
+
+    /// A parent with 2,000 children, 300 overlays in the perspective, 50 of
+    /// them on children of the parent: the scoped call returns exactly those
+    /// 50, equal to the unscoped result filtered to them (RocksDB, the store a
+    /// running executor uses). Both timings are printed, not asserted.
+    #[tokio::test]
+    async fn list_overlays_scope_large_child_set_returns_exact_share() {
+        let (mut p, _s, ctx) = setup_perspective_no_llm(&[]).await;
+        let dir = tempfile::tempdir().unwrap();
+        p.sparql_store = std::sync::Arc::new(
+            crate::perspectives::sparql_store::SparqlStore::new(Some(dir.path().to_str().unwrap()))
+                .unwrap(),
+        );
+        seed_overlays(&mut p, &ctx, 300, 3).await;
+        // 2,000 children: 50 overlay bases and 1,950 plain ones.
+        let mut links = vec![];
+        for i in 0..50 {
+            links.push(link(
+                "soa://big",
+                "ad4m://has_child",
+                &format!("soa://ext/Scale/{i}"),
+            ));
+        }
+        for i in 0..1950 {
+            links.push(link(
+                "soa://big",
+                "ad4m://has_child",
+                &format!("soa://ext/Plain/{i}"),
+            ));
+        }
+        p.add_links(links, LinkStatus::Local, None, &ctx)
+            .await
+            .unwrap();
+
+        let scope = raw("soa://big");
+        let scoped = list_overlays(&p, Some(&scope)).await.unwrap();
+        let all = list_overlays(&p, None).await.unwrap();
+        assert_eq!(all.len(), 300);
+        assert_eq!(scoped.len(), 50);
+        let expected: Vec<OverlayView> = all
+            .into_iter()
+            .filter(|o| {
+                o.base
+                    .strip_prefix("soa://ext/Scale/")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < 50)
+            })
+            .collect();
+        assert_eq!(json(&scoped), json(&expected));
+
+        let reps = 5;
+        let t = std::time::Instant::now();
+        for _ in 0..reps {
+            list_overlays(&p, Some(&scope)).await.unwrap();
+        }
+        let scoped_ms = t.elapsed().as_secs_f64() * 1000.0 / f64::from(reps);
+        let t = std::time::Instant::now();
+        for _ in 0..reps {
+            list_overlays(&p, None).await.unwrap();
+        }
+        let all_ms = t.elapsed().as_secs_f64() * 1000.0 / f64::from(reps);
+        eprintln!("scoped {scoped_ms:.1} ms, unscoped {all_ms:.1} ms");
     }
 
     #[tokio::test]
@@ -843,7 +1142,7 @@ mod tests {
         );
 
         let reference = list_overlays_per_base(&p).await;
-        let new = list_overlays(&p).await.unwrap();
+        let new = list_overlays(&p, None).await.unwrap();
         assert_eq!(
             json(&new),
             json(&reference),
@@ -944,7 +1243,7 @@ mod tests {
     async fn time_both(p: &PerspectiveInstance, n: usize, reps: u32) -> (f64, f64) {
         // The first calls also warm the store's caches for both paths.
         let old = list_overlays_per_base(p).await;
-        let new = list_overlays(p).await.unwrap();
+        let new = list_overlays(p, None).await.unwrap();
         assert_eq!(
             json(&new),
             json(&old),
@@ -958,7 +1257,7 @@ mod tests {
         let old_ms = t.elapsed().as_secs_f64() * 1000.0 / f64::from(reps);
         let t = std::time::Instant::now();
         for _ in 0..reps {
-            list_overlays(p).await.unwrap();
+            list_overlays(p, None).await.unwrap();
         }
         let new_ms = t.elapsed().as_secs_f64() * 1000.0 / f64::from(reps);
         (old_ms, new_ms)
@@ -1034,7 +1333,7 @@ mod tests {
             .await
             .unwrap();
 
-        let new = list_overlays(&p).await.unwrap();
+        let new = list_overlays(&p, None).await.unwrap();
         assert_eq!(json(&new), json(&list_overlays_per_base(&p).await));
         assert_eq!(new.len(), 1);
         assert_eq!(inferred_of(&new, flux), vec!["soa://title"]);
@@ -1064,7 +1363,7 @@ mod tests {
         let scan_ms = t.elapsed().as_secs_f64() * 1000.0 / f64::from(reps);
         let t = std::time::Instant::now();
         for _ in 0..reps {
-            list_overlays(&p).await.unwrap();
+            list_overlays(&p, None).await.unwrap();
         }
         let new_ms = t.elapsed().as_secs_f64() * 1000.0 / f64::from(reps);
         println!(

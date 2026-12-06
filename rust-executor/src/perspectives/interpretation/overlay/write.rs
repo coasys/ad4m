@@ -8,7 +8,7 @@ use crate::agent::AgentContext;
 use crate::perspectives::interpretation::replace_link;
 use crate::perspectives::perspective_instance::{PerspectiveInstance, SubjectClassOption};
 use crate::types::LinkQuery;
-use ad4m_client::literal::Literal;
+use ad4m_literal::Literal;
 
 /// Write (or update in place) the overlay for one base: ensure the overlay
 /// subject exists with its `kind` + `run`, then replace each `inferred/<p>`
@@ -32,7 +32,7 @@ pub(super) async fn write_overlay(
         // Overlay already minted (earlier pass): keep its original `kind`, just
         // bump the `run` pointer to this pass.
         perspective
-            .update_subject(
+            .update_subject_raw(
                 SubjectClassOption {
                     class_name: Some(INTERP_OVERLAY_CLASS.to_string()),
                     query: None,
@@ -47,7 +47,7 @@ pub(super) async fn write_overlay(
     } else {
         // First overlay on this base: mint it (kind flag) with kind + run.
         perspective
-            .create_subject(
+            .create_subject_raw(
                 SubjectClassOption {
                     class_name: Some(INTERP_OVERLAY_CLASS.to_string()),
                     query: None,

@@ -56,9 +56,10 @@ extern "C" {
     ) -> Result<JsValue, JsValue>;
 
     // ----- Runtime utilities (spec §7.7) -----
-    // Canonical AD4M content-address hash: SHA-256 -> CIDv1 -> base58btc,
-    // prefixed with "Qm". The deterministic address function used by
-    // every content-addressed Language.
+    // Canonical AD4M content-address hash: SHA-256 multihash in a CIDv1
+    // (raw codec), base32-lower multibase — a "bafk…" string. The
+    // deterministic address function used by every content-addressed
+    // Language. (Legacy "Qmz…" addresses were `ad4m-legacy-hash-v0`.)
     #[wasm_bindgen(js_name = "hash", catch)]
     pub fn hash(data: &str) -> Result<String, JsValue>;
 
@@ -224,7 +225,9 @@ pub async fn holochain_call_typed<T: Serialize + ?Sized>(
 pub fn agent_create_signed_expression_typed<T: Serialize + ?Sized>(
     data: &T,
 ) -> crate::errors::LanguageResult<JsValue> {
-    Ok(agent_create_signed_expression(crate::__serde::to_js(data)?)?)
+    Ok(agent_create_signed_expression(crate::__serde::to_js(
+        data,
+    )?)?)
 }
 
 /// Response from `http_fetch_typed`.
@@ -285,16 +288,16 @@ fn fetch_response(v: &JsValue) -> HttpFetchResponse {
         .ok()
         .and_then(|b| b.as_string())
         .unwrap_or_default();
-    HttpFetchResponse { status, body: resp_body }
+    HttpFetchResponse {
+        status,
+        body: resp_body,
+    }
 }
 
 /// POST a JSON-serializable body to `url` and return the response body as
 /// a String. Sets `Content-Type: application/json` automatically. Returns
 /// `Err` on non-2xx status codes or network failures.
-pub async fn http_post_json<T: Serialize + ?Sized>(
-    url: &str,
-    body: &T,
-) -> Result<String, JsValue> {
+pub async fn http_post_json<T: Serialize + ?Sized>(url: &str, body: &T) -> Result<String, JsValue> {
     let body_s = serde_json::to_string(body)
         .map_err(|e| JsValue::from_str(&format!("http_post_json serialize: {}", e)))?;
     let headers = "{\"Content-Type\":\"application/json\"}";

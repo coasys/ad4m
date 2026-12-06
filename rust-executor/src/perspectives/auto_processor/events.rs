@@ -249,13 +249,13 @@ impl AutoProcessorEvent {
 
 /// The DIDs that may read perspective `uuid` now: its owners, or the main agent for an
 /// unowned perspective (`perspectives::event_recipients`, the audience of every perspective
-/// topic). Empty when no perspective with this UUID is registered. Waits for the handle; no
-/// emitter holds it while it emits.
+/// topic). Empty when no perspective with this UUID is registered. Takes a snapshot without
+/// waiting for handle writers.
 pub(crate) async fn readers(uuid: &str) -> Vec<String> {
     let Some(instance) = crate::perspectives::get_perspective(uuid) else {
         return vec![];
     };
-    let handle = instance.persisted.lock().await;
+    let handle = instance.persisted.snapshot();
     crate::perspectives::event_recipients(&handle)
 }
 
@@ -347,13 +347,13 @@ pub async fn next_event_matching<F>(
 where
     F: FnMut(&AutoProcessorEvent) -> bool,
 {
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = crate::rt::time::TimerInstant::now() + timeout;
     loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let remaining = deadline.saturating_duration_since(crate::rt::time::TimerInstant::now());
         if remaining.is_zero() {
             return None;
         }
-        match tokio::time::timeout(remaining, rx.recv()).await {
+        match crate::rt::time::timeout(remaining, rx.recv()).await {
             Ok(Ok(json)) => {
                 if let Ok(ev) = serde_json::from_str::<AutoProcessorEvent>(&json) {
                     if pred(&ev) {

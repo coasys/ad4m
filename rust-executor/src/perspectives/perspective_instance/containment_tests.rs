@@ -66,7 +66,7 @@ pub(super) async fn create(
     name: &str,
     base: &str,
 ) {
-    p.create_subject(class(name), base.into(), Some(json!({})), None, ctx)
+    p.create_subject_raw(class(name), base.into(), Some(json!({})), None, ctx)
         .await
         .unwrap_or_else(|e| panic!("create {name} at {base}: {e}"));
 }
@@ -146,7 +146,7 @@ async fn the_edge_set_is_has_child_plus_each_aliased_predicate() {
         described,
         vec![
             (HAS_CHILD.to_string(), None),
-            ("we://child".to_string(), Some("Block".to_string())),
+            ("we://child".to_string(), Some("ns://Block".to_string())),
         ]
     );
     // Cached until the installed shapes change.
@@ -444,17 +444,9 @@ async fn a_containment_subscription_follows_new_edges_and_removals() {
     let parent = "ad4m://later-a-block";
     create(&mut p, &ctx, "Message", "ad4m://m3").await;
     let (mut sub, initial) = Sub::open(&p, "Message", json!({"parent": {"id": parent}})).await;
-    assert!(initial.contains("\"totalCount\":0"), "{initial}");
+    assert!(initial.contains("\"instances\":[]"), "{initial}");
 
-    p.add_sdna(
-        "Block".into(),
-        String::new(),
-        SdnaType::SubjectClass,
-        Some(BLOCK_SDNA.into()),
-        &ctx,
-    )
-    .await
-    .unwrap();
+    p.register_shape_json(BLOCK_SDNA, &ctx).await.unwrap();
     sub.pass(
         &p,
         &[("ns://BlockShape", "sh://property", "ns://Block.blocks")],
@@ -493,7 +485,8 @@ async fn a_containment_subscription_follows_new_edges_and_removals() {
         .await
         .expect("a removed containment link re-runs the subscription");
     assert!(
-        !update.contains("ad4m://m4") && update.contains("\"totalCount\":0"),
+        // An update carries the ids in the result and the rows that changed.
+        !update.contains("ad4m://m4") && update.contains("\"ids\":[]"),
         "{update}"
     );
 }
@@ -517,7 +510,7 @@ async fn targets(p: &PerspectiveInstance, source: &str, predicate: &str) -> Vec<
 
 /// Writes through `Container` (open question 5): under a Block its own
 /// adder runs (`we://child`); under a node no class describes, and under a
-/// FluxChannel (not a Container), one `has_child` link. `updateSubject` on
+/// FluxChannel (not a Container), one `has_child` link. an update op on
 /// `ad4m://Container` is the same write, adder and remover.
 #[tokio::test(flavor = "multi_thread")]
 async fn writes_under_a_parent_go_through_its_own_relation_or_has_child() {
@@ -528,7 +521,7 @@ async fn writes_under_a_parent_go_through_its_own_relation_or_has_child() {
     create(&mut p, &ctx, "FluxChannel", flux).await;
 
     for parent in [block, "ad4m://plain/w", flux] {
-        p.add_to_container(parent, "ad4m://c/1", None, &ctx)
+        p.add_to_container(parent, "ad4m://c/1", &Staged::none(), None, &ctx)
             .await
             .unwrap_or_else(|e| panic!("add under {parent}: {e}"));
     }
@@ -542,7 +535,7 @@ async fn writes_under_a_parent_go_through_its_own_relation_or_has_child() {
 
     let through =
         |action: &str, child: &str| json!({"children": {"action": action, "value": [child]}});
-    p.update_subject(
+    p.update_subject_raw(
         class(CONTAINER_URI),
         "ad4m://plain/w".into(),
         through("adder", "ad4m://c/2"),
@@ -551,7 +544,7 @@ async fn writes_under_a_parent_go_through_its_own_relation_or_has_child() {
     )
     .await
     .unwrap();
-    p.update_subject(
+    p.update_subject_raw(
         class(CONTAINER_URI),
         "ad4m://plain/w".into(),
         through("remover", "ad4m://c/1"),
@@ -564,7 +557,7 @@ async fn writes_under_a_parent_go_through_its_own_relation_or_has_child() {
         targets(&p, "ad4m://plain/w", HAS_CHILD).await,
         vec!["ad4m://c/2"]
     );
-    p.update_subject(
+    p.update_subject_raw(
         class(CONTAINER_URI),
         block.into(),
         through("remover", "ad4m://c/1"),
@@ -601,7 +594,7 @@ async fn remove_under_a_block(predicates: &[&str]) -> (PerspectiveInstance, &'st
     link(&mut p, &ctx, block, HAS_CHILD, kept).await;
     assert_eq!(held(&p, block).await, vec![kept, child]);
     let remove = json!({"children": {"action": "remover", "value": [child]}});
-    p.update_subject(class(CONTAINER_URI), block.into(), remove, None, &ctx)
+    p.update_subject_raw(class(CONTAINER_URI), block.into(), remove, None, &ctx)
         .await
         .unwrap();
     (p, block)
@@ -729,10 +722,27 @@ async fn a_containment_walk_follows_every_edge_nearest_first() {
         .await
         .unwrap_err();
     assert!(refused.to_string().contains("levels"), "{refused}");
+    // A transitive walk with no `order` is ordered by the walk, not by
+    // timestamp, so a keyset cursor on it would page the wrong order: it is
+    // refused.
+    let refused = p
+        .model_query_classes(
+            &QueryClasses::One("Block".into()),
+            &json!({
+                "parent": {"ids": [m], "direction": "in", "transitive": true},
+                "after": "",
+                "limit": 1
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("`after`"), "{refused}");
 }
 
 /// The rows and `totalCount` of a query over `classes`.
-async fn query_page(p: &PerspectiveInstance, classes: &str, q: Value) -> (Vec<String>, u64) {
+async fn query_page(p: &PerspectiveInstance, classes: &str, mut q: Value) -> (Vec<String>, u64) {
+    q["count"] = json!(true);
     let json = p
         .model_query_classes(&QueryClasses::One(classes.into()), &q.to_string())
         .await
@@ -1002,7 +1012,7 @@ async fn a_containment_step_in_sees_a_holder_become_a_container() {
         json!({"parent": {"ids": [m], "direction": "in"}}),
     )
     .await;
-    assert!(initial.contains("\"totalCount\":0"), "{initial}");
+    assert!(initial.contains("\"instances\":[]"), "{initial}");
 
     // A Block elsewhere: holds no anchor, re-runs nothing.
     let other = "ad4m://other/r";

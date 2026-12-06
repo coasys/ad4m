@@ -2,7 +2,7 @@
  * Shared type definitions for the Ad4mModel system.
  *
  * Extracted into a standalone module so that utility files
- * (`query-utils.ts`, `decorators.ts`, etc.) can import types without
+ * (`decorators.ts`, `query-common.ts`, etc.) can import types without
  * creating circular runtime dependencies on `Ad4mModel.ts`.
  */
 
@@ -87,14 +87,14 @@ export type Order = { [propertyName: string]: "ASC" | "DESC" };
  * Reusable across contexts that need to identify "the subtree under node X
  * linked via predicate P": query-time filtering as a `parent` filter on a
  * `ModelQuery` (the "all Messages belonging to Channel X" case) AND
- * AutoProcessor's `existingScope` / `mintScope` fields — the former
+ * AutoProcessor's `existingScope` / `mintScopes` fields — the former
  * constrains dedup lookups; the latter turns each new mint into a child
- * link under the given node.
+ * link under each given node.
  *
  * **Model form** (preferred for parent-filter queries) — predicate
  * auto-resolved from the parent model's relation metadata. Use `field` to
  * disambiguate when the parent has multiple relations targeting the same
- * child class. AutoProcessor `mintScope` requires the **Raw form** because
+ * child class. AutoProcessor `mintScopes` entries require the **Raw form** because
  * only Raw carries an explicit linking predicate; `Model` scopes have no
  * predicate to write.
  *
@@ -307,7 +307,8 @@ export function isTraverseScope(scope: Scope): scope is TraverseScope {
  * // One level deep
  * { comments: true }
  *
- * // Sub-query: only the 5 most-recent comments
+ * // Sub-query: only the 5 most-recent comments of each parent
+ * // (`limit` and `offset` page every parent's relation on its own)
  * { comments: { order: { createdAt: 'DESC' }, limit: 5 } }
  *
  * // Nested eager-load
@@ -400,6 +401,16 @@ export type Query = {
   order?: Order;
   offset?: number;
   limit?: number;
+  /**
+   * Keyset cursor: `""` for the first page, then the previous result's
+   * `nextCursor`. Needs the timestamp order (no `order`, or one of
+   * `timestamp` / `createdAt` / `updatedAt`, either direction), a `limit`, and
+   * no non-zero `offset`; the executor refuses it on any other query. Unlike
+   * `offset`, a row added before the cursor does not shift the next page.
+   * The subscribe RPC rejects a cursor, so `Ad4mModel.query` and `queryOf` drop it before sending.
+   */
+  after?: string;
+  /** Ask for `totalCount`. Without it the result has none and the executor runs no COUNT query. */
   count?: boolean;
   /**
    * When true, SPARQL property getters (@Property with `getter`) ARE evaluated
@@ -523,15 +534,16 @@ export type LinksMap = Record<string, LinkRow[]>;
 /**
  * Sub-query options for a specific relation inside an `IncludeMap`.
  *
- * Equivalent to `Query` without top-level scoping (`parent`) or `count`,
- * since the result set is already constrained to the linked relation.
+ * Equivalent to `Query` without top-level scoping (`parent`), `count` or a
+ * cursor (`after`), since the result set is already constrained to the linked
+ * relation. Page a relation with `limit`/`offset`.
  *
  * @example
  * ```typescript
  * await post.get({ include: { comments: { order: { createdAt: 'DESC' }, limit: 5 } } });
  * ```
  */
-export type RelationSubQuery = Omit<Query, 'parent' | 'count'>;
+export type RelationSubQuery = Omit<Query, 'parent' | 'count' | 'after'>;
 
 // ---------------------------------------------------------------------------
 // Typed Query DSL — Phase 1 of PLAN_6_TYPED_QUERIES.md
@@ -745,6 +757,8 @@ type StrictTypedQuery<T extends Ad4mModel> = {
   order?: TypedOrder<T>;
   offset?: number;
   limit?: number;
+  /** See {@link Query.after}. */
+  after?: string;
   count?: boolean;
   deepQuery?: boolean;
   /** See {@link Query.linkStatus}. */
@@ -772,8 +786,20 @@ export type GetOptions = Pick<Query, 'include' | 'properties'>;
 // ---------------------------------------------------------------------------
 
 export type AllInstancesResult = { AllInstances: Ad4mModel[]; TotalCount?: number };
-export type ResultsWithTotalCount<T> = { results: T[]; totalCount?: number };
-export type PaginationResult<T> = { results: T[]; totalCount?: number; pageSize: number; pageNumber: number };
+/**
+ * A model query's rows; `totalCount` is set when the query asked for it
+ * (`count: true`), `nextCursor` when a cursor query (`after`) got a full page.
+ */
+export type Page<T> = { results: T[]; totalCount?: number; nextCursor?: string };
+/** The result of `findAllAndCount()`, which always asks for the count. */
+export type ResultsWithTotalCount<T> = { results: T[]; totalCount: number };
+/**
+ * One cursor page. `nextCursor` is present while a full page came back; pass
+ * it to the next `page()` call. Its absence means this was the last page.
+ */
+export type CursorPage<T> = { results: T[]; nextCursor?: string; pageSize: number };
+/** The result of `paginate()`, which always asks for the count. */
+export type PaginationResult<T> = { results: T[]; totalCount: number; pageSize: number; pageNumber: number };
 
 // ---------------------------------------------------------------------------
 // Internal value transport
@@ -806,10 +832,6 @@ export interface PropertyMetadata {
    *   - `<custom address>`  → expression on that custom language
    */
   resolveLanguage?: string;
-  /** Custom Prolog getter code */
-  prologGetter?: string;
-  /** Custom Prolog setter code */
-  prologSetter?: string;
   /** Custom getter code */
   getter?: string;
   /** Whether stored locally only */
@@ -834,6 +856,8 @@ export interface RelationMetadata {
   readOnly?: boolean;
   /** Whether stored locally only */
   local?: boolean;
+  /** 1 for `@HasOne` / `@BelongsToOne`: the relation holds one member and is written as one id. Unset for a collection. */
+  maxCount?: number;
   /** Link direction: 'forward' for HasMany/HasOne, 'reverse' for BelongsToMany/BelongsToOne */
   direction?: 'forward' | 'reverse';
   /**

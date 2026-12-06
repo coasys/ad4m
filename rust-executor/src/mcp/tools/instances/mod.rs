@@ -12,8 +12,7 @@
 //! one social DNA loaded, ~85 with two — and it changes at runtime as
 //! neighbourhoods are joined. That breaks every statically-declared
 //! integration (plugin manifests, agent tool configs, docs) and degrades LLM
-//! tool selection long before hard limits bite. Design and trade-offs:
-//! `planning/mcp-tool-surface-redesign-2026-09-06.md`.
+//! tool selection long before hard limits bite.
 //!
 //! Correctness is unchanged. Every write through the typed tools is validated
 //! against the class's SHACL shape *before* anything is written
@@ -24,7 +23,7 @@
 //! rejection names the property, the expected type and the cardinality —
 //! the agent gets less schema up front than with per-property tool
 //! parameters, so the error has to carry it instead. Accepted writes go
-//! through the same `create_subject` / `update_subject` / link paths the
+//! through the same instance writers (`perspectives/instances/`) the
 //! per-class tools use. The dynamic generators themselves are untouched and
 //! keep feeding the in-process interpretation harness.
 //!
@@ -50,7 +49,7 @@
 //! The writes themselves (`instance_create` / `_update` / `_remove` /
 //! `_add_to_collection` / `_remove_from_collection`) are
 //! [`crate::perspectives::instances`], the same functions the
-//! `perspective.instance*` RPC methods call; the tools here format their
+//! `perspective.mutate` RPC method runs; the tools here format their
 //! results and errors as they always have.
 
 pub mod children;
@@ -81,7 +80,7 @@ pub(crate) use validate::{
 
 pub(crate) use crate::perspectives::instances::{
     class_properties, fetch_instance, find_property, generate_instance_uri, link_target,
-    run_model_query, subject_class, PropView,
+    subject_class, PropView,
 };
 // What the tests reach through `use super::*` from before the write core moved out.
 #[cfg(test)]
@@ -213,6 +212,14 @@ pub(super) fn common_error(error: &InstanceError) -> Option<String> {
                 registered.join(", ")
             }
         )),
+        InstanceError::AmbiguousClass {
+            class_name,
+            candidates,
+        } => error_json(format!(
+            "'{class_name}' names more than one registered class — pass its target class IRI \
+             instead: {}. Call describe_perspective to see their schemas.",
+            candidates.join(", ")
+        )),
         InstanceError::AbstractClass { class_name } => error_json(format!(
             "'{class_name}' is an abstract class: collection membership is written through the \
              record's own class, the `__subjectClass` a query on '{class_name}' returns. \
@@ -235,6 +242,14 @@ pub(super) fn common_error(error: &InstanceError) -> Option<String> {
         InstanceError::BatchNotFound { batch_id } => {
             error_json(format!("No open batch '{batch_id}' — nothing was written."))
         }
+        InstanceError::BatchConflict { batch_id } => error_json(format!(
+            "Batch '{batch_id}' was written to meanwhile — nothing was written; try again."
+        )),
+        InstanceError::ConcurrentWrite => error_json(
+            "Another write changed the links this call replaced meanwhile — nothing was \
+             written; try again."
+                .to_string(),
+        ),
         _ => return None,
     })
 }

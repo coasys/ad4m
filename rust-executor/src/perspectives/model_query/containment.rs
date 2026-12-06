@@ -35,7 +35,7 @@ use super::types::{IncludeValue, ModelQueryInput, ModelShape, Scope, WhereCondit
 use super::utils::{validate_iri, values_or_str_filter};
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
 use crate::types::LinkStatus;
-use deno_core::anyhow::{anyhow, Error};
+use anyhow::{anyhow, Error};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -523,7 +523,7 @@ pub async fn fill_container_rows(
     // Required patterns before the first OPTIONAL (see `links::attach_links`): after it,
     // oxigraph leaves the joins before the OPTIONALs unkeyed, a cartesian product.
     let sparql = format!(
-        r#"SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proofSig ?proofValid WHERE {{
+        r#"SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?proofKey ?proofSig ?proofAnchor ?proofValid ?person WHERE {{
     {{ {} }}
     {}
     ?_reifier <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?predicate ?target )>> .
@@ -531,8 +531,10 @@ pub async fn fill_container_rows(
     ?_reifier <ad4m://ontology/timestamp> ?timestamp .
 {link_status}{proof_valid}    OPTIONAL {{ ?_reifier <ad4m://ontology/proofKey> ?proofKey . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/proofSignature> ?proofSig . }}
+    OPTIONAL {{ ?_reifier <ad4m://ontology/proofAnchor> ?proofAnchor . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/proofValid> ?proofValid . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/wireTarget> ?wireTarget . }}
+    OPTIONAL {{ ?_reifier <ad4m://ontology/person> ?person . }}
 }}"#,
         branches.join(" } UNION { "),
         values_or_str_filter("source", &ids),
@@ -660,7 +662,7 @@ mod tests {
                 json!({ "id": "we://s7", LINKS_KEY: { "children": [] } }),
                 json!({ "id": "we://s8", "children": [] }),
             ];
-            let started = std::time::Instant::now();
+            let started = web_time::Instant::now();
             fill_container_rows(
                 &crate::perspectives::sparql_store::EvalStop::none(),
                 &store,

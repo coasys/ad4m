@@ -1,3 +1,4 @@
+use crate::agent::AgentContext;
 use ::futures::Future;
 use deno_core::anyhow::anyhow;
 use deno_core::error::AnyError;
@@ -15,16 +16,16 @@ use std::env::current_dir;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
 use tokio::sync::Mutex as TokioMutex;
 use url::Url;
 
 pub mod agent_extension;
 pub mod error;
 mod futures;
+pub mod language_kv;
 pub mod languages_extension;
 mod options;
-pub use options::ad4m_language_extensions;
+pub use options::{ad4m_language_extensions, LANGUAGE_HEAP_LIMIT};
 pub mod pubsub_extension;
 #[allow(dead_code)]
 pub mod residual_lazy;
@@ -44,10 +45,43 @@ use self::futures::{EventLoopFuture, SmartGlobalVariableFuture};
 pub struct JsCore {
     worker: Arc<TokioMutex<MainWorker>>,
     loaded_modules: Arc<TokioMutex<HashSet<String>>>,
+    /// Event-loop errors a call's future found while driving the loop, for
+    /// the loop's owner to report: an event-loop error belongs to the
+    /// isolate, not to the call whose poll surfaced it (`futures.rs`).
+    event_loop_errors: futures::EventLoopErrors,
+    /// Set when the isolate reached [`LANGUAGE_HEAP_LIMIT`].
+    out_of_memory: Arc<OutOfMemory>,
 }
 
-// Dummy LanguageController placeholder — use a real type if available
-pub type LanguageController = ();
+/// The isolate reached its heap limit: its near-heap-limit callback stopped the script that
+/// ran and gave V8 [`HEAP_LIMIT_HEADROOM`] once, to unwind it. The isolate is not used again:
+/// its owner waits for [`JsCore::out_of_memory`] and drops it.
+#[derive(Default)]
+struct OutOfMemory {
+    hit: std::sync::atomic::AtomicBool,
+    /// Wakes the one waiter, the language runtime's loop. `notify_one` keeps a permit when
+    /// that loop is not waiting yet; a second waiter would never wake.
+    notify: tokio::sync::Notify,
+}
+
+/// The heap V8 gets past [`LANGUAGE_HEAP_LIMIT`], once, to unwind the script the limit
+/// stopped. A later hit gets none: the limit stays bounded, and V8 aborts the process
+/// rather than let one isolate grow without end.
+const HEAP_LIMIT_HEADROOM: usize = 64 * 1024 * 1024;
+
+impl OutOfMemory {
+    /// Records the hit and wakes the waiter. Returns the new heap limit for V8:
+    /// `current` plus the headroom the first time, `current` after.
+    fn near_heap_limit(&self, current: usize) -> usize {
+        let first = !self.hit.swap(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_one();
+        if first {
+            current + HEAP_LIMIT_HEADROOM
+        } else {
+            current
+        }
+    }
+}
 
 /// Per-language-instance runtime state.
 /// Stored in a thread-local and accessed by Deno ops via languages_extension.rs.
@@ -55,7 +89,6 @@ pub type LanguageController = ();
 pub struct IsolateState {
     pub agent_did: Option<String>,
     pub agent_signing_key_id: Option<String>,
-    pub language_controller_ref: Arc<StdMutex<Option<LanguageController>>>,
     /// Language context — set by the runtime before calling init()
     pub language_storage_directory: Option<String>,
     pub language_address: Option<String>,
@@ -67,7 +100,6 @@ impl IsolateState {
         Self {
             agent_did: None,
             agent_signing_key_id: None,
-            language_controller_ref: Arc::new(StdMutex::new(None)),
             language_storage_directory: None,
             language_address: None,
             language_settings: None,
@@ -169,9 +201,13 @@ impl JsCore {
         worker_options: WorkerOptions,
         permissions: PermissionsContainer,
     ) -> Self {
+        // In tests, start V8 with the process's flags before the worker can start it without
+        // them: a test that sets them after that aborts the process (`!IsFrozen()`).
+        #[cfg(test)]
+        crate::test_utils::init_v8_platform();
         let fs = Arc::new(RealFs);
 
-        let worker = MainWorker::bootstrap_from_options(
+        let mut worker = MainWorker::bootstrap_from_options(
             &module_url,
             WorkerServiceOptions::<
                 DenoInNpmPackageChecker,
@@ -204,11 +240,42 @@ impl JsCore {
             worker_options,
         );
 
+        // The headroom returned (`OutOfMemory::near_heap_limit`) is what lets V8 unwind the
+        // terminated script instead of aborting the process; the isolate is dropped right after.
+        let out_of_memory = Arc::<OutOfMemory>::default();
+        {
+            let isolate = worker.js_runtime.v8_isolate().thread_safe_handle();
+            let out_of_memory = out_of_memory.clone();
+            worker
+                .js_runtime
+                .add_near_heap_limit_callback(move |current, _initial| {
+                    isolate.terminate_execution();
+                    out_of_memory.near_heap_limit(current)
+                });
+        }
+
         JsCore {
             #[allow(clippy::arc_with_non_send_sync)]
             worker: Arc::new(TokioMutex::new(worker)),
             loaded_modules: Arc::new(TokioMutex::new(HashSet::new())),
+            event_loop_errors: Default::default(),
+            out_of_memory,
         }
+    }
+
+    /// Resolves once the isolate has reached its heap limit (at once when it already has).
+    /// From then on the isolate runs no script: every call into it fails.
+    pub async fn out_of_memory(&self) {
+        if !self.is_out_of_memory() {
+            self.out_of_memory.notify.notified().await;
+        }
+    }
+
+    /// Whether the isolate has reached its heap limit.
+    pub fn is_out_of_memory(&self) -> bool {
+        self.out_of_memory
+            .hit
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Set the language context into the thread-local IsolateState.
@@ -244,12 +311,31 @@ impl JsCore {
         Ok(())
     }
 
-    /// Load an ES module from source code directly (no file I/O).
-    /// The module is registered under a synthetic URL so it can be evaluated.
+    /// Loads an ES module from source code (no file I/O), registered under the
+    /// synthetic URL `specifier`, and evaluates it as `agent`. A module loaded
+    /// before is not evaluated again.
+    ///
+    /// `__ad4mEnterCallAgent` takes the agent's token (`agent_extension`,
+    /// registered under `call_id`) into the isolate's async context the way
+    /// `__ad4mRunCall` does (`agent_extension.js`); `mod_evaluate` runs the
+    /// module's top-level code under it — deno_core carries the ambient
+    /// continuation-preserved embedder data into the evaluation and every
+    /// continuation it creates — and `__ad4mLeaveCallAgent` restores the
+    /// context. The evaluation is driven by `with_event_loop_promise`, so an
+    /// error the loop reports — a top-level throw, or a top-level await that
+    /// can never settle — ends this load, not whatever call happened to be
+    /// driving the loop.
+    ///
+    /// A stalled top-level await leaves the pending evaluation behind: deno
+    /// reports it on every `poll_event_loop` while the loop is otherwise
+    /// idle, and nothing retracts it. The caller is expected to end the
+    /// isolate on this error (a failed load drops the runtime).
     pub async fn load_module_from_source(
         &self,
         specifier: &str,
         source: String,
+        call_id: u64,
+        agent: AgentContext,
     ) -> Result<(), AnyError> {
         let mut worker = self.worker.lock().await;
         let mut loaded_modules = self.loaded_modules.lock().await;
@@ -264,12 +350,31 @@ impl JsCore {
             .load_side_es_module_from_code(&url, source)
             .await?;
         loaded_modules.insert(specifier.to_string());
-        let evaluate_fut = worker.js_runtime.mod_evaluate(module_id);
-        worker
+
+        agent_extension::register_call_agent(call_id, agent);
+        let entered = worker.execute_script(
+            "js_core",
+            format!("globalThis.__ad4mEnterCallAgent({call_id})").into(),
+        );
+        // The token is taken out on entry; drop it if entry failed.
+        agent_extension::forget_call_agent(call_id);
+        entered.map_err(|e| anyhow!("Failed to enter the call's agent: {}", e))?;
+        // `mod_evaluate` calls `module.evaluate` synchronously, under the
+        // async context the isolate holds now, before the token is left.
+        let evaluate = worker.js_runtime.mod_evaluate(module_id);
+        let leave = worker.execute_script(
+            "js_core",
+            deno_core::FastString::from_static("globalThis.__ad4mLeaveCallAgent()"),
+        );
+        let evaluated = worker
             .js_runtime
-            .with_event_loop_future(evaluate_fut, PollEventLoopOptions::default())
-            .await?;
-        Ok(())
+            .with_event_loop_promise(evaluate, PollEventLoopOptions::default())
+            .await;
+        match (evaluated, leave) {
+            (Err(e), _) => Err(e.into()),
+            (Ok(_), Err(e)) => Err(anyhow!("Failed to restore the async context: {}", e)),
+            (Ok(_), Ok(_)) => Ok(()),
+        }
     }
 
     /// Initialize a language-specific runtime by executing the minimal bootstrap module.
@@ -301,7 +406,7 @@ impl JsCore {
     }
 
     pub(crate) fn event_loop(&self) -> EventLoopFuture {
-        EventLoopFuture::new(self.worker.clone())
+        EventLoopFuture::new(self.worker.clone(), self.event_loop_errors.clone())
     }
 
     async fn execute_async_smart(
@@ -345,7 +450,30 @@ impl JsCore {
 
         Ok(SmartGlobalVariableFuture::new(
             self.worker.clone(),
+            self.event_loop_errors.clone(),
             resolve_fut,
         ))
+    }
+}
+
+#[cfg(test)]
+mod out_of_memory_tests {
+    use super::{OutOfMemory, HEAP_LIMIT_HEADROOM};
+
+    /// The isolate gets headroom past its limit once. If it reached the new limit again (the
+    /// terminated script or a later turn allocating), more headroom each time would let one
+    /// language grow the heap without end.
+    #[test]
+    fn the_heap_limit_grows_once_by_the_headroom() {
+        let oom = OutOfMemory::default();
+        let limit = super::LANGUAGE_HEAP_LIMIT;
+        assert_eq!(oom.near_heap_limit(limit), limit + HEAP_LIMIT_HEADROOM);
+        assert!(oom.hit.load(std::sync::atomic::Ordering::SeqCst));
+        let raised = limit + HEAP_LIMIT_HEADROOM;
+        assert_eq!(
+            oom.near_heap_limit(raised),
+            raised,
+            "no headroom a second time"
+        );
     }
 }

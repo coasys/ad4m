@@ -1024,8 +1024,11 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
             });
         }
 
@@ -1123,8 +1126,11 @@ mod tests {
                 signature: "test_signature".to_string(),
                 valid: Some(true),
                 invalid: Some(false),
+                anchor: None,
             },
             status: None,
+            verdict: None,
+            person: None,
         }];
         let result = pool
             .update_all_engines_with_links("test".to_string(), test_links, None, None)
@@ -1158,8 +1164,11 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
             },
             DecoratedLinkExpression {
                 author: "user2".to_string(),
@@ -1174,8 +1183,11 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
             },
         ];
 
@@ -1229,6 +1241,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_regular_queries_use_complete_pool() {
+        AgentService::init_global_test_instance();
         let pool = PrologEnginePool::new();
         pool.initialize(2).await.unwrap();
 
@@ -1246,8 +1259,11 @@ mod tests {
                 signature: "test_signature".to_string(),
                 valid: Some(true),
                 invalid: Some(false),
+                anchor: None,
             },
             status: None,
+            verdict: None,
+            person: None,
         }];
         pool.update_all_engines_with_links("test".to_string(), test_links, None, None)
             .await
@@ -1312,8 +1328,11 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
             },
             DecoratedLinkExpression {
                 author: "user2".to_string(),
@@ -1328,8 +1347,11 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
             },
         ];
 
@@ -1494,8 +1516,11 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
             },
             DecoratedLinkExpression {
                 author: "user2".to_string(),
@@ -1510,8 +1535,11 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
             },
             DecoratedLinkExpression {
                 author: "user3".to_string(),
@@ -1526,8 +1554,11 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
             },
         ];
 
@@ -1699,8 +1730,11 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
             },
             DecoratedLinkExpression {
                 author: "item1".to_string(),
@@ -1715,8 +1749,11 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
             },
             DecoratedLinkExpression {
                 author: "other_user".to_string(),
@@ -1731,8 +1768,11 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
             },
         ];
 
@@ -1850,8 +1890,11 @@ mod tests {
                 signature: "test_signature".to_string(),
                 valid: Some(true),
                 invalid: Some(false),
+                anchor: None,
             },
             status: None,
+            verdict: None,
+            person: None,
         });
 
         // Use the PRODUCTION method that properly sets up the pool state
@@ -1975,8 +2018,11 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
             },
             DecoratedLinkExpression {
                 author: "user2".to_string(),
@@ -1991,8 +2037,11 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
             },
         ]);
 
@@ -2215,8 +2264,11 @@ mod tests {
                 signature: "test_signature".to_string(),
                 valid: Some(true),
                 invalid: Some(false),
+                anchor: None,
             },
             status: None,
+            verdict: None,
+            person: None,
         }];
 
         // Use the PRODUCTION method that properly sets up the pool state
@@ -2333,7 +2385,7 @@ mod tests {
         println!("🧪 Testing SDNA subject_class definition loading in engine pool");
 
         use crate::types::{DecoratedLinkExpression, Link};
-        use ad4m_client::literal::Literal;
+        use ad4m_literal::Literal;
         let now = chrono::Utc::now().to_rfc3339();
 
         // Step 1: Test basic data without SDNA first
@@ -2354,8 +2406,11 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
             },
             DecoratedLinkExpression {
                 author: "user1".to_string(),
@@ -2370,8 +2425,11 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
             },
         ];
 
@@ -2427,8 +2485,11 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
             },
             DecoratedLinkExpression {
                 author: "user1".to_string(),
@@ -2443,8 +2504,11 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
             },
         ]);
 
@@ -2464,8 +2528,11 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
             },
             // SDNA Prolog code: subject class name -> ad4m://sdna -> literal with actual subject_class rule
             DecoratedLinkExpression {
@@ -2481,8 +2548,11 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
             },
         ]);
 
@@ -2628,8 +2698,11 @@ mod tests {
                 signature: "test_signature".to_string(),
                 valid: Some(true),
                 invalid: Some(false),
+                anchor: None,
             },
             status: None,
+            verdict: None,
+            person: None,
         }];
 
         pool.update_all_engines_with_links("facts".to_string(), test_links, None, None)
@@ -2783,8 +2856,11 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
             },
             DecoratedLinkExpression {
                 author: "user1".to_string(),
@@ -2799,8 +2875,11 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
             },
             DecoratedLinkExpression {
                 author: "user1".to_string(),
@@ -2815,8 +2894,11 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
             },
             // User1 profile
             DecoratedLinkExpression {
@@ -2832,8 +2914,11 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
             },
         ];
 
@@ -3114,8 +3199,11 @@ mod tests {
                 signature: "test_signature".to_string(),
                 valid: Some(true),
                 invalid: Some(false),
+                anchor: None,
             },
             status: None,
+            verdict: None,
+            person: None,
         }];
 
         pool.update_all_engines_with_links("test_facts".to_string(), test_links, None, None)
@@ -3285,8 +3373,11 @@ mod tests {
                 signature: "test_signature".to_string(),
                 valid: Some(true),
                 invalid: Some(false),
+                anchor: None,
             },
             status: None,
+            verdict: None,
+            person: None,
         }];
 
         pool.update_all_engines_with_links("facts".to_string(), test_links, None, None)
@@ -3611,8 +3702,11 @@ mod tests {
                 signature: "test_signature".to_string(),
                 valid: Some(true),
                 invalid: Some(false),
+                anchor: None,
             },
             status: None,
+            verdict: None,
+            person: None,
         }];
 
         pool.update_all_engines_with_links("facts".to_string(), test_links, None, None)
@@ -3667,8 +3761,11 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
             },
             DecoratedLinkExpression {
                 author: "user2".to_string(),
@@ -3683,8 +3780,11 @@ mod tests {
                     signature: "test_signature".to_string(),
                     valid: Some(true),
                     invalid: Some(false),
+                    anchor: None,
                 },
                 status: None,
+                verdict: None,
+                person: None,
             },
         ];
 

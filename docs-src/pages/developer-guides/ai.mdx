@@ -334,10 +334,25 @@ await perspective.rejectInterpretation(base, "soa://title"); // one property
 
 `o.kind` is `"create"` or `"update"`, whichever way the overlay was written.
 
+A review list is usually about one collection or one call. Pass a scope
+`{ id, predicate }` to list only the overlays on the records that the links
+`<id> <predicate> ?` point to. The executor does the filtering, so the other
+overlays of the perspective are not read or sent:
+
+```typescript
+const overlays = await perspective.interpretationOverlays({
+  id: collectionId,
+  predicate: "ad4m://has_child",
+});
+```
+
+Without a scope the call lists every overlay of the perspective. Only this raw
+form is accepted; other scope shapes are refused.
+
 `interpretationOverlays()` always reads from the executor: the list reflects the
 executor's state at the time of the request, and nothing is cached after it
-returns. When several callers ask at the same time (for example, many components
-rendering after a sync burst), they share one request, and each caller gets its
+returns. When several callers ask at the same time with the same scope (for example, many
+components rendering after a sync burst), they share one request, and each caller gets its
 own copy of the array. A call made after that request has finished sends a new
 one. `acceptInterpretation()` and `rejectInterpretation()` detach a request
 that is still running, so a call made after they resolve sends a new request
