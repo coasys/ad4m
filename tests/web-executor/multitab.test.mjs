@@ -226,7 +226,11 @@ test('boot progress reaches the leading tab while its Worker still boots', async
   let finish;
   const gate = new Promise((resolve) => { finish = resolve; });
   const a = startTab({ ...n, startLeader: async (attach) => {
-    const host = new WorkerHost(() => {});
+    // Answers worker ops (the leader's executor.status probe before it announces).
+    let host;
+    host = new WorkerHost((message) => queueMicrotask(() => {
+      if (message.op === 'call') host.receive({ op: 'reply', id: message.id, ok: true, result: {} });
+    }));
     attach(host);
     host.receive({ op: 'progress', progress: { phase: 'wasm' } });
     await gate;
