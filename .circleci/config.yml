@@ -1729,7 +1729,7 @@ jobs:
               echo "$server"
               exit 0
             fi
-            echo "ERROR: $problem. Runner host $(hostname), user $(id -un), resource class coasys/marvin." >&2
+            echo "ERROR: $problem. Runner host $(hostname), user $(id -un), resource class coasys/marvin-host." >&2
             echo "The runner owner must give this user a working Docker Engine (.circleci/AGENTS.md, Runner hosts)." >&2
             exit 1
       - setup_integration_test_environment:
