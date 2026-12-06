@@ -418,16 +418,34 @@ commands:
               touch -d "@${RELEASE_UNITS_SINCE}" target/release/.release-units-since
             fi
             pnpm run build-libs
+            # A unit Cargo reused keeps its old mtime, and so does a binary
+            # recreated as a hard link. Record the hashes Cargo reports for
+            # this compile, reused ones included, so save still has an archive.
+            # This second build is the same `cargo build --release` and is fresh
+            # when build-libs just ran it (turbo skipping the script included).
+            set -o pipefail
+            units_json=$(mktemp)
+            cargo build --release --manifest-path cli/Cargo.toml \
+              --message-format=json-render-diagnostics > "$units_json"
+            bash .circleci/scripts/release-units.sh record < "$units_json"
+            rm -f "$units_json"
           no_output_timeout: 30m
       - run:
           # The identity suite's tools: the integration runners compile no Rust.
           # One invocation with `ad4m`: the holder reaches the executor through rust-client,
           # whose TLS needs OpenSSL, and only `ad4m`'s graph vendors it (no system OpenSSL here).
+          # The JSON on stdout is the artifact list. Diagnostics stay on stderr.
+          # Different features from the cli build, so this graph is recorded too.
           name: Build identity-store and the identity test holder
           command: |
+            set -o pipefail
+            units_json=$(mktemp)
             cargo build --release -p ad4m -p identity-store -p ad4m-identity-client \
               --bin identity-store --example holder \
-              --features ad4m-identity-client/ws,ad4m-identity-client/test-vault
+              --features ad4m-identity-client/ws,ad4m-identity-client/test-vault \
+              --message-format=json-render-diagnostics > "$units_json"
+            bash .circleci/scripts/release-units.sh record < "$units_json"
+            rm -f "$units_json"
           no_output_timeout: 30m
 
   build_integration_inputs:

@@ -63,14 +63,18 @@
 # test job checks out before it restores. `build` writes
 # `target/release/.release-units-since` before it compiles (and
 # `RELEASE_UNITS_SINCE`, that same instant at sub-second precision, for a
-# later step). `save` keeps a unit file only when `find -newer` says it is
+# later step). `save` keeps a unit file when `find -newer` says it is
 # strictly newer than that marker, so a unit from earlier in the marker's
-# second is not archived. The dependency closure still packs older files
+# second is not archived. Cargo does not touch a unit it reuses, and a
+# recreated hard link keeps the old mtime, so a build that reuses every
+# unit would otherwise pack nothing and fail. The compile also records
+# `target/release/.release-units-keep`, the artifact hashes Cargo reported
+# for this build, reused ones included (`release-units.sh record`). `save`
+# keeps those slots too. The dependency closure still packs older files
 # those units link, including an rlib this build reused and the registry
-# crates it names, so an incremental build does not make the test job
-# recompile them. With no positive marker, `save` exits 1 and writes no
-# archive. Newest-slot selection is how a warm runner's other feature set
-# was archived. `RELEASE_UNITS_TEST_ALLOW_MISSING_MARKER=1` is the test-only
+# crates it names. A slot this build did not compile and Cargo did not
+# report is left out. With no positive marker, `save` exits 1 and writes no
+# archive. `RELEASE_UNITS_TEST_ALLOW_MISSING_MARKER=1` is the test-only
 # opt-out for fixtures that have no marker. CI does not set it.
 #
 # A missing archive fails the job. Building from scratch here would compile
@@ -80,6 +84,7 @@
 # Usage, from the repo root:
 #   release-units.sh save  <tar>
 #   release-units.sh restore <tar>
+#   release-units.sh record   # cargo JSON artifacts on stdin
 set -euo pipefail
 
 # Workspace packages whose release rlib or bin the crate tests link, plus the
@@ -172,12 +177,36 @@ ts_gt() {
 
 # Newest fingerprint directory of each non-test unit, then the deps and build
 # outputs named with that directory's hash.
+# $1 is a top-level binary that may be a hard link to an older deps file.
+# Cargo's report of that hash means this build reused it.
+bin_hash_kept() {
+  local path=$1 dep h ino dev
+  [ -f "$path" ] || return 1
+  [ "${#keep_hash[@]}" -gt 0 ] || return 1
+  ino=$(stat -c %i "$path")
+  dev=$(stat -c %d "$path")
+  for h in "${!keep_hash[@]}"; do
+    for dep in target/release/deps/*"$h"*; do
+      [ -f "$dep" ] || continue
+      [ "$(stat -c %d "$dep")" = "$dev" ] && [ "$(stat -c %i "$dep")" = "$ino" ] && return 0
+    done
+  done
+  return 1
+}
+
 collect() {
   local pkg dir base hash name slot mtime prev_m
-  local skipped=0
+  local skipped=0 kept_reuse=0
   local fp=target/release/.fingerprint
+  local keep_line
   prepare_marker || return 1
-  declare -A newest_m newest_dir
+  declare -A newest_m newest_dir keep_hash
+  if [ -f target/release/.release-units-keep ]; then
+    while IFS= read -r keep_line || [ -n "$keep_line" ]; do
+      [[ "$keep_line" =~ ^[0-9a-f]{16}$ ]] || continue
+      keep_hash[$keep_line]=1
+    done < target/release/.release-units-keep
+  fi
   for pkg in "${packages[@]}"; do
     for dir in "$fp/$pkg"-*; do
       [ -d "$dir" ] || continue
@@ -194,9 +223,15 @@ collect() {
         # Not strictly newer than the marker means this build did not write
         # it. Whole-second mtime would let a unit from earlier in the
         # marker's second through; find -newer keeps the fraction.
+        # A hash Cargo reported is the unit this build reused. Its mtime stays
+        # old. Any other slot older than the marker is a feature set this
+        # build did not use.
         if ! unit_is_current "$slot"; then
-          skipped=$((skipped + 1))
-          continue
+          if [ -z "${keep_hash[$hash]:-}" ]; then
+            skipped=$((skipped + 1))
+            continue
+          fi
+          kept_reuse=$((kept_reuse + 1))
         fi
         mtime=$(LC_ALL=C stat -c %.Y "$slot")
         slot=$(basename "$slot")
@@ -256,13 +291,14 @@ collect() {
   done
 
   if [ -n "$marker_file" ]; then
-    echo "release-units: start marker $(LC_ALL=C stat -c %.Y "$marker_file"), skipped $skipped unit files not newer than it" >&2
+    echo "release-units: start marker $(LC_ALL=C stat -c %.Y "$marker_file"), skipped $skipped unit files not newer than it, reused $kept_reuse from cargo's artifact list" >&2
   fi
 
-  local bin
+  local bin path
   for bin in ad4m ad4m-executor identity-store examples/holder; do
-    if [ -e "target/release/$bin" ] && unit_is_current "target/release/$bin"; then
-      echo "target/release/$bin"
+    path=target/release/$bin
+    if [ -e "$path" ] && { unit_is_current "$path" || bin_hash_kept "$path"; }; then
+      echo "$path"
     fi
   done
   if [ -n "$marker_tmp" ]; then
@@ -622,8 +658,122 @@ restore() {
   echo "release-units: restored $(tar -tf "$src" | wc -l | tr -d ' ') entries from $src into release-units/ (build root $old)"
 }
 
+# Cargo JSON artifacts (compiler-artifact filenames) on stdin. Appends the
+# 16-hex hashes of this build's current units to target/release/.release-units-keep.
+# A filename with no hash is resolved through a hard link in deps/.
+record() {
+  local json
+  json=$(mktemp)
+  cat > "$json"
+  if ! python3 - "$json" << 'PY'
+import json, os, re, sys
+
+data_path = sys.argv[1]
+
+name_hash = re.compile(r"(?:^|[^0-9a-f])([0-9a-f]{16})(?:[^0-9a-f]|$)")
+seen = []
+seen_set = set()
+release_dir = None
+deps_by_ino = None
+
+def add(digest):
+    if (
+        digest
+        and len(digest) == 16
+        and all(c in "0123456789abcdef" for c in digest)
+        and digest not in seen_set
+    ):
+        seen_set.add(digest)
+        seen.append(digest)
+
+def hashes_in(path):
+    return [m.group(1) for m in name_hash.finditer(os.path.basename(path))]
+
+def as_release(path):
+    norm = path.replace("\\", "/")
+    token = "/target/release/"
+    if norm.startswith("target/release/"):
+        return "target/release"
+    idx = norm.find(token)
+    if idx < 0:
+        return None
+    prefix = path[:idx]
+    return os.path.join(prefix, "target", "release") if prefix else os.path.join("target", "release")
+
+def load_deps(release):
+    global deps_by_ino, release_dir
+    if deps_by_ino is not None and release_dir == release:
+        return
+    release_dir = release
+    deps_by_ino = {}
+    deps = os.path.join(release, "deps")
+    if not os.path.isdir(deps):
+        return
+    for name in os.listdir(deps):
+        path = os.path.join(deps, name)
+        if not os.path.isfile(path) or not hashes_in(path):
+            continue
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        deps_by_ino.setdefault((st.st_dev, st.st_ino), []).append(path)
+
+def consider(path):
+    for digest in hashes_in(path):
+        add(digest)
+    release = as_release(path)
+    if release is None or not os.path.isfile(path):
+        return
+    load_deps(release)
+    try:
+        st = os.stat(path)
+    except OSError:
+        return
+    for other in deps_by_ino.get((st.st_dev, st.st_ino), ()):
+        if os.path.abspath(other) == os.path.abspath(path):
+            continue
+        for digest in hashes_in(other):
+            add(digest)
+
+for line in open(data_path, encoding="utf-8"):
+    line = line.strip()
+    if not line.startswith("{"):
+        continue
+    try:
+        obj = json.loads(line)
+    except ValueError:
+        continue
+    if obj.get("reason") != "compiler-artifact":
+        continue
+    for filename in obj.get("filenames") or []:
+        if isinstance(filename, str):
+            consider(filename)
+
+if release_dir is None:
+    release_dir = "target/release"
+dest = os.path.join(release_dir, ".release-units-keep")
+if os.path.isfile(dest):
+    for line in open(dest, encoding="utf-8"):
+        add(line.strip())
+if not seen:
+    sys.exit(0)
+os.makedirs(release_dir, exist_ok=True)
+with open(dest, "w", encoding="utf-8") as fh:
+    for digest in seen:
+        fh.write(digest + "\n")
+print(f"release-units: recorded {len(seen)} current artifact hashes", file=sys.stderr)
+PY
+  then
+    rm -f "$json"
+    return 1
+  fi
+  rm -f "$json"
+}
+
 case "${1:-}" in
   save) save "${2:?}" ;;
   restore) restore "${2:?}" ;;
-  *) echo "usage: release-units.sh save|restore <tar>" >&2; exit 2 ;;
+  record) record ;;
+  *) echo "usage: release-units.sh save|restore <tar> | record" >&2; exit 2 ;;
 esac

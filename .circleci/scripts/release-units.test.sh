@@ -466,4 +466,57 @@ if grep -q 'cccccccccccccccc' "$TMP/same-env.list"; then
   exit 1
 fi
 
+# Cargo reused every unit: both slots are older than the marker, and the
+# binary is a hard link to the older deps file. The hash Cargo reported is
+# archived. The other slot, even though its unit file is newer, is not.
+reused=$TMP/reused
+mkdir -p "$reused/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb" \
+  "$reused/target/release/.fingerprint/ad4m-executor-1111111111111111" \
+  "$reused/target/release/deps"
+echo KEPT > "$reused/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/lib-rust_executor"
+echo STALE > "$reused/target/release/.fingerprint/ad4m-executor-1111111111111111/lib-rust_executor"
+echo KEPTBIN > "$reused/target/release/deps/ad4m-executor-bbbbbbbbbbbbbbbb"
+ln "$reused/target/release/deps/ad4m-executor-bbbbbbbbbbbbbbbb" \
+  "$reused/target/release/ad4m-executor"
+echo STALERLIB > "$reused/target/release/deps/librust_executor-1111111111111111.rlib"
+touch -d '2020-01-01 00:00:00.100000000' \
+  "$reused/target/release/.fingerprint/ad4m-executor-bbbbbbbbbbbbbbbb/lib-rust_executor" \
+  "$reused/target/release/deps/ad4m-executor-bbbbbbbbbbbbbbbb"
+touch -d '2020-01-01 00:00:00.400000000' \
+  "$reused/target/release/.fingerprint/ad4m-executor-1111111111111111/lib-rust_executor" \
+  "$reused/target/release/deps/librust_executor-1111111111111111.rlib"
+touch -d '2020-01-01 00:00:00.900000000' "$reused/target/release/.release-units-since"
+# No keep file: save has nothing newer than the marker, so it must not publish.
+if ( cd "$reused" && env -u RELEASE_UNITS_SINCE -u RELEASE_UNITS_TEST_ALLOW_MISSING_MARKER \
+     bash "$SCRIPT" save "$TMP/reused-empty.tar" ) >"$TMP/reused-empty.out" 2>"$TMP/reused-empty.err"; then
+  echo "save of only pre-marker units exited 0" >&2
+  exit 1
+fi
+if [ -e "$TMP/reused-empty.tar" ]; then
+  echo "save of only pre-marker units wrote an archive" >&2
+  exit 1
+fi
+# The binary path has no hash. record follows the hard link.
+printf '%s\n' \
+  '{"reason":"compiler-artifact","filenames":["target/release/ad4m-executor","target/release/deps/libignored-dddddddddddddddd.rmeta"]}' \
+  | ( cd "$reused" && bash "$SCRIPT" record )
+grep -qx 'bbbbbbbbbbbbbbbb' "$reused/target/release/.release-units-keep"
+grep -qx 'dddddddddddddddd' "$reused/target/release/.release-units-keep"
+if grep -qx '1111111111111111' "$reused/target/release/.release-units-keep"; then
+  echo "record stored a hash cargo did not report" >&2
+  exit 1
+fi
+( cd "$reused" && env -u RELEASE_UNITS_SINCE bash "$SCRIPT" save "$TMP/reused.tar" )
+tar -tf "$TMP/reused.tar" > "$TMP/reused.list"
+grep -q 'bbbbbbbbbbbbbbbb' "$TMP/reused.list"
+grep -q 'target/release/ad4m-executor$' "$TMP/reused.list"
+if grep -q '1111111111111111' "$TMP/reused.list"; then
+  echo "a pre-marker slot cargo did not report was saved" >&2
+  exit 1
+fi
+if grep -q 'release-units-keep' "$TMP/reused.list"; then
+  echo "the artifact-hash list was archived" >&2
+  exit 1
+fi
+
 echo "release-units tests: passed"

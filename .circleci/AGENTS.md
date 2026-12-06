@@ -84,10 +84,12 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   `cargo test -p ad4m` is a separate invocation from the identity-client
   tests, so identity-core stays on the `build` feature the executor was
   compiled with. `build` records `target/release/.release-units-since` before
-  it compiles. `save` archives fingerprint slots newer than that instant, then
-  the deps those units link, including a dep this build reused. A slot an
-  older job left on the runner is not archived, so a test whose feature set
-  the build did not compile builds that unit from this checkout. `restore`
+  it compiles, and `target/release/.release-units-keep`, the artifact hashes
+  Cargo reported for that build, including a unit it reused. `save` archives
+  those slots and any slot newer than the marker, then the deps those units
+  link, including a dep this build reused. A slot this build did not compile
+  and Cargo did not report is not archived, so a test whose feature set the
+  build did not compile builds that unit from this checkout. `restore`
   still gives the archived files one mtime, after the test checkout, so the
   units this build did produce stay fresh. `drop-mismatched-rlibs.sh` runs in `build` before it
   compiles, not after this restore. It is not part of `rust-tests`: nextest
