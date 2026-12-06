@@ -11,6 +11,7 @@ pub mod guards;
 pub mod internal;
 pub mod metrics;
 pub mod openai_compat;
+pub mod rpc_session;
 pub mod types;
 pub mod ws_rpc;
 

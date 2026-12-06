@@ -1,6 +1,6 @@
 # Executor
 
-The **executor** is the ADAM process (crate `ad4m-executor`, lib `rust_executor`). It hosts the agents, runs the perspectives, the language runtimes and the executor services, and serves the APIs. The operator starts it with `ad4m-executor run`, or the **launcher** embeds it. The same crate builds for wasm32 as the [web executor](web/README.md): on that target the crate root is `lib_wasm.rs`, and the `web-executor` crate exposes in-memory boot and RPC dispatch through wasm-bindgen, with nothing stored on disk ([Web executor boot](web/boot.md)).
+The **executor** is the ADAM process (crate `ad4m-executor`, lib `rust_executor`). It hosts the agents, runs the perspectives, the language runtimes and the executor services, and serves the APIs. The operator starts it with `ad4m-executor run`, or the **launcher** embeds it. The same crate builds for wasm32 as the [web executor](web/README.md): on that target the crate root is `lib_wasm.rs`, and a page runs it in a Worker with nothing stored on disk ([Web executor boot](web/boot.md)).
 
 **Why:** One process holds everything an agent needs, so an agent's data stays on the machine that runs it. Multi-user mode runs many agents on the same code paths, so a host can serve users who run no executor. Who may act on the executor is on [Access](../access/README.md).
 
@@ -12,7 +12,7 @@ The **executor** is the ADAM process (crate `ad4m-executor`, lib `rust_executor`
 - [Executor data](data.md): the files under the app data path, and the shared backends of hosted mode.
 - [Managed agents](managed-agents.md): multi-user mode: user accounts, sign-up and login, how a managed agent acts.
 - [Executor services](services/README.md): the Rust modules that are not languages: AI, SFU, Holochain, billing, email, runtime service.
-- [Executor runtime](runtime.md): `crate::rt`, the tasks, clocks and timers. Native uses tokio. The web executor uses the JS event loop.
+- [Executor runtime](runtime.md): `crate::rt`, the tasks, clocks, timers and `JoinSet`. Native uses tokio. The web executor uses the JS event loop.
 - [Web executor](web/README.md): the wasm32 build. It compiles the agent, the perspectives, the database and the wallet, and stubs the modules it does not run.
 
 <details><summary>How it works</summary>

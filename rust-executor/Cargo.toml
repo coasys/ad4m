@@ -39,7 +39,7 @@ generate_snapshot = []  # Feature flag for snapshot generation mode
 
 [dependencies]
 # Literal (literal: URLs); its own crate because ad4m-client does not build for wasm32.
-ad4m-literal = { path = "../ad4m-literal", version="0.13.1-staging.24" }
+ad4m-literal = { path = "../ad4m-literal", version="0.13.1-staging.25" }
 arc-swap = "1.9.2"
 url = "2.3.1"
 urlencoding = "2.1"
