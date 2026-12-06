@@ -329,7 +329,7 @@ function fakeLocks() {
   const waits = new Map();  // name -> [{ clientId, signal, callback, resolve, reject }]
   let seq = 0;
   const grant = (name, clientId, callback, resolve, reject) => {
-    held.set(name, { clientId });
+    held.set(name, { clientId, reject });
     const release = () => {
       if (held.get(name)?.clientId !== clientId) return;  // a steal already took it over
       held.delete(name);
@@ -362,7 +362,10 @@ function fakeLocks() {
           return reject(new DOMException("The 'signal' and 'steal' options cannot be used together.", 'NotSupportedError'));
         }
         if (options?.steal) {
-          held.delete(name);  // the holder finds out through `query` (or its release), not here
+          // The holder's request rejects with AbortError (Chromium); its callback runs on.
+          const stolen = held.get(name);
+          held.delete(name);
+          stolen?.reject(new DOMException('The lock was stolen.', 'AbortError'));
           grant(name, clientId, callback, resolve, reject);
           return;
         }
@@ -432,10 +435,10 @@ test('frozen leader: flagged unresponsive, lock stolen, leader demotes as it dra
   await within(4000, b.leading, 'B leading after the takeover');
   if (b.role !== 'leader') fail(`B is ${b.role}`);
   if (boots !== before + 1) fail('B did not boot its own Worker');
-  // The frozen page still believes it leads — it cannot have processed the stepdown yet.
-  if (a.role !== 'leader') fail(`frozen A is ${a.role}`);
-  // A thaws: the queued 'stepdown' and B's announce drain; the lock table says A lost, so A
-  // stops its Worker and follows B.
+  // A learns it lost either from its stolen lock request (the fake rejects it at once; a
+  // really frozen page runs that rejection on thaw) or, on thaw, from the queued 'stepdown'
+  // and B's announce checked against the lock table. Either way it stops its Worker and
+  // follows B.
   hub.unmute(hub.channels[0]);
   await untilTrue(() => a.role === 'follower', 3000, 'A demoted after the drain');
   await untilTrue(() => a.leader?.id !== null && a.leader.unresponsive === false, 2000, 'A following B');
@@ -504,6 +507,41 @@ test("a stale 'leader' announce does not depose the lock holder", async () => {
   if (a.role !== 'leader') fail(`a stale announce made A ${a.role}`);
   // A's re-announce puts B back on the real leader.
   await untilTrue(() => b.leader?.id !== null && b.leader.id !== 'ghost', 2000, 'B back on A');
+  a.close(); b.close();
+});
+
+// A tab whose lock is stolen while its Worker boots goes no further: the boot is aborted, it
+// never announces, and the thief leads alone.
+test('a lock stolen mid-boot aborts that boot; the stolen tab never announces', async () => {
+  const n = names();
+  const locks = fakeLocks();
+  const hub = fakeChannelHub();
+  let finishA;
+  const gateA = new Promise((resolve) => { finishA = resolve; });
+  let abortedA = false;
+  const announces = [];
+  const spy = hub.makeChannel();
+  spy.onmessage = (e) => { if (e.data?.t === 'leader') announces.push(e.data.from); };
+  const a = startTab({ ...n, locks, makeChannel: hub.makeChannel, autoTakeover: false, startLeader: async (attach) => {
+    const host = new WorkerHost((message) => queueMicrotask(() => {
+      if (message.op === 'call') host.receive({ op: 'reply', id: message.id, ok: true, result: {} });
+    }));
+    attach(host, () => { abortedA = true; });
+    await gateA;
+    return { host, stop: () => host.shutDown() };
+  } });
+  await tick(30);
+  if (a.role !== 'follower') fail(`A is ${a.role} while booting`);
+  const b = startTab({ ...n, locks, makeChannel: hub.makeChannel, autoTakeover: false, startLeader: echoLeader });
+  b.takeover();
+  await within(2000, b.leading, 'leader B');
+  if (!abortedA) fail("A's booting Worker was not aborted when its lock went");
+  finishA();
+  await tick(50);
+  if (a.role !== 'follower') fail(`A is ${a.role} after its boot ended`);
+  if (b.role !== 'leader') fail(`B is ${b.role}`);
+  if (announces.length === 0) fail('B never announced');
+  if (new Set(announces).size !== 1) fail(`two tabs announced: ${JSON.stringify(announces)}`);
   a.close(); b.close();
 });
 
