@@ -14,6 +14,12 @@
 // blob: URL is no base, so the Worker gets each file's URL explicitly (`assets`;
 // web-executor/js/worker-assets.ts). CSP: see the README (`blob:` in script-src is then allowed
 // document-wide; same-origin self-hosting needs no `blob:`).
+//
+// The verified files are kept in Cache Storage keyed by their sha512 digest
+// (`readAssetCache`/`writeAssetCache`): a reload asking for the same build reads them there —
+// no fetch, no untar, no re-verify. Every step of the load is timed and logged
+// (`[ad4m boot] phase <name> took N ms`), and reported to the caller as boot progress
+// (`download` → `verify` → `worker`, then the Worker's own phases from `wasm` on).
 //   worker.js              the Worker (browser-worker.ts and the wasm-bindgen glue, bundled)
 //   web_executor_bg.wasm   the executor
 //   brotli_wasm_bg.wasm    the Worker's brotli fallback (Chromium has no brotli stream)
@@ -94,10 +100,12 @@ export function resolveSeedUrl(
 
 /**
  * One boot-progress update of the in-tab executor (web-executor's `BootProgress`; the
- * `boot-progress` RPC event carries the same payload): `phase` walks
- * wasm → files → storage → boot → ready, then `languages` — one update per language
- * install — until `done`. `index`/`total` is the seed's "n of m" plan; `pending` the
- * addresses still installing; `error` a failed step's reason.
+ * `boot-progress` RPC event carries the same payload). The page reports its own phases
+ * first — `download` (the package/files fetch, or `status` `'cached'` when the verified
+ * asset cache answered), `verify` (the digest check), `worker` (the Worker start) — then
+ * the Worker's `phase` walks wasm → files → storage → boot → ready, then `languages` —
+ * one update per language install — until `done`. `index`/`total` is the seed's "n of m"
+ * plan; `pending` the addresses still installing; `error` a failed step's reason.
  */
 export interface BrowserProgress {
   phase: string;
@@ -365,11 +373,94 @@ async function verifiedExecutor(
     if (bytes === undefined) throw new Error(`the web executor at ${from} holds no ${name}`);
     await verifyDigest(name, bytes, digests[name], from);
   }
+  return prepareExecutor(files, withSeed);
+}
+
+/** The blob: URLs and the parsed seed of a files map that is trusted (verified or digest-keyed). */
+function prepareExecutor(files: Map<string, Uint8Array>, withSeed: boolean): PreparedExecutor {
   const assets: Record<string, string> = {};
   for (const name of RESOLVED_FILES) assets[name] = blobUrl(files.get(name)!, MIME[name]).href;
   const seedBytes = withSeed ? files.get(SEED_FILE) : undefined;
   const seed = seedBytes === undefined ? undefined : JSON.parse(UTF8.decode(seedBytes)) as object;
   return { workerUrl: blobUrl(files.get(WORKER_SCRIPT)!, MIME[WORKER_SCRIPT]), assets, seed };
+}
+
+/** Logs one measured boot step — the same line shape the Worker logs for its own phases. */
+function logPhase(phase: string, startedAt: number, note = ''): void {
+  console.log(`[ad4m boot] phase ${phase} took ${Math.round(performance.now() - startedAt)} ms${note}`);
+}
+
+// ── The verified-asset cache ─────────────────────────────────────────────
+// The executor's files in Cache Storage, one entry per file, keyed by the
+// sha512 digest it was verified against: a reload that asks for the same build
+// reads them here and skips the fetch, the untar and the verify. A digest-keyed
+// entry is trusted — only bytes that matched their digest are ever put under
+// that key — so a hit needs no re-check. No Cache API (insecure context), a
+// miss, or a read error falls back to the network path; a failed `put` only
+// loses the cache. `cache.keys()` is pruned to the wanted digest set so old
+// builds do not pile up (~20 MB each).
+
+const ASSET_CACHE = 'ad4m-executor-assets';
+
+/** The cache key of one file under its sha512 digest; the name only keeps the key readable. */
+function assetCacheKey(name: string, digest: string): Request {
+  return new Request(`https://ad4m-executor.invalid/${name}?digest=${encodeURIComponent(digest)}`);
+}
+
+async function openAssetCache(): Promise<Cache | null> {
+  try {
+    return typeof caches === 'undefined' ? null : await caches.open(ASSET_CACHE);
+  } catch {
+    return null;
+  }
+}
+
+/** The `names` found in the cache under their digests — all of them, or null on any miss. */
+async function readAssetCache(names: string[], digests: Record<string, string>): Promise<Map<string, Uint8Array> | null> {
+  const cache = await openAssetCache();
+  if (!cache) return null;
+  try {
+    const files = new Map<string, Uint8Array>();
+    for (const name of names) {
+      const digest = digests[name];
+      if (typeof digest !== 'string') return null;
+      const hit = await cache.match(assetCacheKey(name, digest));
+      if (!hit) return null;
+      files.set(name, new Uint8Array(await hit.arrayBuffer()));
+    }
+    return files;
+  } catch {
+    return null;
+  }
+}
+
+/** Stores the verified `names` under their digests, and drops entries no wanted digest names. */
+async function writeAssetCache(
+  files: Map<string, Uint8Array>,
+  names: string[],
+  digests: Record<string, string>,
+): Promise<void> {
+  const cache = await openAssetCache();
+  if (!cache) return;
+  try {
+    const wanted = new Set<string>();
+    for (const name of names) {
+      const bytes = files.get(name);
+      const digest = digests[name];
+      if (bytes === undefined || typeof digest !== 'string') continue;
+      const key = assetCacheKey(name, digest);
+      wanted.add(key.url);
+      await cache.put(
+        key,
+        new Response(bytes.slice().buffer, {
+          headers: { 'content-type': MIME[name] ?? 'application/octet-stream' },
+        }),
+      );
+    }
+    for (const key of await cache.keys()) {
+      if (!wanted.has(key.url)) await cache.delete(key);
+    }
+  } catch { /* the cache is opportunistic: a failed write loses the cache, not the boot */ }
 }
 
 /** A `blob:` URL the page hands the Worker. A blob: URL takes no query or relative path. */
@@ -409,16 +500,33 @@ type PreparedExecutor = {
   seed?: object;
 };
 
+/** What a remote source resolves to: the prepared Worker files, and what to cache. */
+type RemoteAssets = {
+  prepared: PreparedExecutor;
+  /** Files the source delivered and verified, to write into the asset cache once the Worker is started. */
+  toCache: { files: Map<string, Uint8Array>; names: string[]; digests: Record<string, string> } | null;
+};
+
 /**
  * The files of a cross-origin directory. All of them are fetched by the page, checked against
  * the digests, and handed over as blob: URLs (a Worker script cannot come from another origin,
  * and a file the Worker fetched itself would be unchecked). The default seed is fetched and
  * checked the same way; an explicit `seedUrl` is the app's own choice and is fetched as before.
+ * The digest-keyed cache is read first: a hit skips the fetch and the verify.
  */
-async function remoteDir(base: URL, options: WebExecutorOptions): Promise<PreparedExecutor> {
+async function remoteDir(base: URL, options: WebExecutorOptions, progress: (update: BrowserProgress) => void): Promise<RemoteAssets> {
   const digests = digestsFor(options, base);
   const withSeed = options.seedUrl === undefined && !(options.config && 'seed' in options.config);
   const names = withSeed ? EXECUTOR_FILES : EXECUTOR_FILES.filter((name) => name !== SEED_FILE);
+  const cacheAt = performance.now();
+  const cached = await readAssetCache(names, digests);
+  logPhase('cache', cacheAt, cached ? ` (hit: ${cached.size} files)` : ' (miss)');
+  if (cached) {
+    progress({ phase: 'download', status: 'cached' });
+    return { prepared: prepareExecutor(cached, withSeed), toCache: null };
+  }
+  progress({ phase: 'download' });
+  const downloadAt = performance.now();
   const files = new Map<string, Uint8Array>();
   // Fetch each file with a per-file ceiling: do not buffer an oversize response.
   await Promise.all(names.map(async (name) => {
@@ -426,15 +534,41 @@ async function remoteDir(base: URL, options: WebExecutorOptions): Promise<Prepar
     const buf = await streamBounded(response, MAX_DIR_FILE_BYTES, name, new URL(name, base));
     files.set(name, new Uint8Array(buf));
   }));
-  return verifiedExecutor(files, digests, base, withSeed);
+  logPhase('download', downloadAt);
+  progress({ phase: 'verify' });
+  const verifyAt = performance.now();
+  const prepared = await verifiedExecutor(files, digests, base, withSeed);
+  logPhase('verify', verifyAt);
+  return { prepared, toCache: { files, names, digests } };
 }
 
 /** The `dist/` files of the package's tar+gzip (pkg.pr.new and the npm registry serve one). */
-async function remotePackage(url: URL, options: WebExecutorOptions): Promise<PreparedExecutor> {
+async function remotePackage(url: URL, options: WebExecutorOptions, progress: (update: BrowserProgress) => void): Promise<RemoteAssets> {
   const digests = digestsFor(options, url);
+  // Require the seed unless the caller explicitly opts out (seedUrl: null) or supplied one
+  // in config.seed. A package without a seed that the caller did not opt out of would boot
+  // with no language-language and no system languages — neighbourhood.joinFromUrl would fail.
+  const seedOptedOut = options.seedUrl === null || (options.config != null && 'seed' in options.config);
+  const missingSeedError = () => new Error(
+    `the web executor package (${url}) carries no mainnet_seed.json; ` +
+    'pass webExecutor.seedUrl: null to boot without a seed (neighbourhood.joinFromUrl will fail)');
+  // The digest-keyed cache is read first; the seed counts only while the boot wants it.
+  const names = EXECUTOR_FILES.filter((name) => name !== SEED_FILE || !seedOptedOut);
+  const cacheAt = performance.now();
+  const cached = await readAssetCache(names, digests);
+  logPhase('cache', cacheAt, cached ? ` (hit: ${cached.size} files)` : ' (miss)');
+  if (cached) {
+    if (!cached.has(SEED_FILE) && !seedOptedOut) throw missingSeedError();
+    progress({ phase: 'download', status: 'cached' });
+    return { prepared: prepareExecutor(cached, cached.has(SEED_FILE) && !seedOptedOut), toCache: null };
+  }
+  progress({ phase: 'download' });
+  const downloadAt = performance.now();
   const response = await fetchOk(url, 'package');
   // Stream the body: cancel before the ceiling, do not buffer the whole oversize response.
   const compressed = await streamBounded(response, MAX_PACKAGE_COMPRESSED_BYTES, 'package', url);
+  logPhase('download', downloadAt);
+  const untarAt = performance.now();
   const keep = EXECUTOR_FILES.map((name) => `package/dist/${name}`);
   const files = await untarGz(compressed, { keep });
   const dist = new Map<string, Uint8Array>();
@@ -442,16 +576,16 @@ async function remotePackage(url: URL, options: WebExecutorOptions): Promise<Pre
   for (const name of [WORKER_SCRIPT, ...RESOLVED_FILES]) {
     if (!dist.has(name)) throw new Error(`the web executor package (${url}) holds no dist/${name}`);
   }
-  // Require the seed unless the caller explicitly opts out (seedUrl: null) or supplied one
-  // in config.seed. A package without a seed that the caller did not opt out of would boot
-  // with no language-language and no system languages — neighbourhood.joinFromUrl would fail.
-  const seedOptedOut = options.seedUrl === null || (options.config != null && 'seed' in options.config);
-  if (!dist.has(SEED_FILE) && !seedOptedOut) {
-    throw new Error(
-      `the web executor package (${url}) carries no mainnet_seed.json; ` +
-      'pass webExecutor.seedUrl: null to boot without a seed (neighbourhood.joinFromUrl will fail)');
-  }
-  return verifiedExecutor(dist, digests, url, dist.has(SEED_FILE) && !seedOptedOut);
+  logPhase('untar', untarAt);
+  if (!dist.has(SEED_FILE) && !seedOptedOut) throw missingSeedError();
+  progress({ phase: 'verify' });
+  const verifyAt = performance.now();
+  const prepared = await verifiedExecutor(dist, digests, url, dist.has(SEED_FILE) && !seedOptedOut);
+  logPhase('verify', verifyAt);
+  // Cache every file that verified — the seed only when it is wanted (unverified files must
+  // never land under a digest key).
+  const verified = EXECUTOR_FILES.filter((name) => name !== SEED_FILE || (dist.has(name) && !seedOptedOut));
+  return { prepared, toCache: { files: dist, names: verified, digests } };
 }
 
 const UTF8 = new TextDecoder();
@@ -608,16 +742,26 @@ export function paxRecords(data: Uint8Array): Map<string, string> {
   return records;
 }
 
-/** Loads the web executor's page side and starts (or joins) this origin's executor. */
-export async function startBrowserTab(options: WebExecutorOptions = {}): Promise<BrowserTab> {
+/**
+ * Loads the web executor's page side and starts (or joins) this origin's executor.
+ * `onProgress` gets the page's own boot phases — `download` → `verify` → `worker` — the
+ * steps before the Worker exists; once it does, the returned tab's `onProgress` carries
+ * its phases (`wasm` on).
+ */
+export async function startBrowserTab(
+  options: WebExecutorOptions = {},
+  onProgress?: (update: BrowserProgress) => void,
+): Promise<BrowserTab> {
+  const progress = onProgress ?? (() => {});
   const mod: WebExecutorModule = options.load
     ? await options.load()
     : await import('@coasys/ad4m-executor/browser');
   const source = assetSource(options);
   let prepared: PreparedExecutor;
-  if (source.kind === 'package') prepared = await remotePackage(source.url, options);
+  let toCache: RemoteAssets['toCache'] = null;
+  if (source.kind === 'package') ({ prepared, toCache } = await remotePackage(source.url, options, progress));
   else if (sameOrigin(source.url)) prepared = { workerUrl: new URL(WORKER_SCRIPT, source.url) };
-  else prepared = await remoteDir(source.url, options);
+  else ({ prepared, toCache } = await remoteDir(source.url, options, progress));
 
   // The bootstrap seed into `config.seed`, unless the caller set it or opted out: the checked
   // one the source carried (a package, a cross-origin dir), else fetched from `resolveSeedUrl`.
@@ -630,7 +774,8 @@ export async function startBrowserTab(options: WebExecutorOptions = {}): Promise
     if (seed !== undefined) config = { ...config, seed };
   }
 
-  return mod.startTabExecutor({
+  progress({ phase: 'worker' });
+  const tab = mod.startTabExecutor({
     name: options.name,
     files: options.files,
     logLevel: options.logLevel,
@@ -638,6 +783,14 @@ export async function startBrowserTab(options: WebExecutorOptions = {}): Promise
     workerUrl: prepared.workerUrl,
     assets: prepared.assets,
   });
+  // The verified files land in the asset cache while the Worker spawns and compiles; a failed
+  // write only loses the cache (its phases log themselves as `cache-write`).
+  if (toCache) {
+    const writeAt = performance.now();
+    void writeAssetCache(toCache.files, toCache.names, toCache.digests)
+      .then(() => logPhase('cache-write', writeAt));
+  }
+  return tab;
 }
 
 export async function readBrowserStorage(tab: BrowserTab, options: WebExecutorOptions = {}): Promise<BrowserStorage> {

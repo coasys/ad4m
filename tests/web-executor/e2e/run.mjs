@@ -32,6 +32,9 @@
 //      and its Wasm from blob: URLs: it boots and creates an agent.
 //   7. a cross-origin assetBaseUrl (a second server, CORS): the same, from that origin.
 //   8. a cross-origin worker.js that does not match the baked digest: refused, no Worker.
+//   9. the package source, a reload in between: the cold boot logs download → untar → verify
+//      and misses the asset cache; the warm one hits it (no second fetch) — a cold-vs-warm
+//      boot timeline (`[ad4m boot]` lines + `browserprogress` events).
 
 import { createRequire } from 'node:module';
 import { createServer } from 'node:http';
@@ -538,6 +541,78 @@ const cases = [
       await waitFor('the refusal', () => errors.some((e) => /worker\.js.*digest/.test(e)), 30000);
       if (page.workers().length !== 0) fail('a Worker started from a tampered worker.js');
       return 'refused before any Worker started';
+    } finally {
+      await context.close();
+    }
+  }],
+
+  ['connect: a warm reload boots from the asset cache — the cold/warm timeline', async () => {
+    if (!existsSync(path.join(out, 'connect-pinned.js'))) throw new Skip("connect/ deps missing: Connect's page was not built");
+    const tgz = await readFile(path.join(out, 'executor.tgz'));
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      let tarballFetches = 0;
+      await page.route(/^https:\/\/(registry\.npmjs\.org|pkg\.pr\.new)\//, (route) => {
+        tarballFetches++;
+        route.fulfill({ status: 200, contentType: 'application/octet-stream', headers: { 'access-control-allow-origin': '*' }, body: tgz });
+      });
+      // Page- and Worker-side [ad4m boot] lines (a Worker's console reaches the page's
+      // console events), split at the reload.
+      const boot = { cold: [], warm: [] };
+      let warm = false;
+      page.on('pageerror', (err) => logs.push(`[connect-cache] pageerror ${err.message}`));
+      page.on('console', (msg) => {
+        if (msg.text().startsWith('[ad4m boot]')) (warm ? boot.warm : boot.cold).push(msg.text());
+        if (msg.type() === 'error') logs.push(`[connect-cache] ${msg.text()}`);
+      });
+      const c = (fn) => page.evaluate(fn);
+      const progress = () => c(() => globalThis.connectE2E.bootProgress());
+      const booted = async () => {
+        // 'ready' is the Worker's last boot phase; the passphrase field then answers for the agent view.
+        await waitFor('the executor ready', async () => (await progress()).some((p) => p.phase === 'ready'), 90000)
+          .catch(async (err) => {
+            console.log(`  bootProgress so far: ${JSON.stringify(await progress().catch(() => 'unreadable'))}`);
+            console.log(`  boot lines: ${JSON.stringify((warm ? boot.warm : boot.cold))}`);
+            console.log(`  view: ${await c(() => document.querySelector('ad4m-connect')?.shadowRoot?.textContent?.slice(0, 400)).catch(() => 'unreadable')}`);
+            throw err;
+          });
+        await page.locator('browser-agent input[name=passphrase]').waitFor({ timeout: 60000 });
+      };
+
+      await page.goto(`${origin}/connect-pinned.html?source=package&log=${process.env.E2E_CORE_LOG ?? 'error'}`);
+      await page.waitForFunction(() => document.title.endsWith('ready'));
+      await page.locator('[data-testid=run-in-browser]').click({ timeout: 20000 });
+      await booted();
+      const coldProgress = await progress();
+
+      warm = true;
+      await page.reload();
+      await page.waitForFunction(() => document.title.endsWith('ready'));
+      // The stored choice restarts the executor on its own — no click, no download.
+      await booted();
+      const warmProgress = await progress();
+
+      if (tarballFetches !== 1) fail(`the package was fetched ${tarballFetches} times, want 1`);
+      const coldLog = boot.cold.join('\n'), warmLog = boot.warm.join('\n');
+      for (const phase of ['cache', 'download', 'untar', 'verify'])
+        if (!new RegExp(`phase ${phase} took \\d+ ms`).test(coldLog)) fail(`the cold boot logs no ${phase} phase`);
+      if (!/phase cache took \d+ ms \(miss\)/.test(coldLog)) fail('the cold boot did not miss the cache');
+      for (const phase of ['worker-start', 'wasm-compile', 'wasm-instantiate'])
+        if (!new RegExp(`phase ${phase} took \\d+ ms`).test(coldLog)) fail(`the cold boot logs no ${phase}`);
+      if (!/phase cache took \d+ ms \(hit: 5 files\)/.test(warmLog)) fail(`the warm boot did not hit the cache: ${warmLog}`);
+      if (/phase download took|phase untar took|phase verify took/.test(warmLog))
+        fail(`the warm boot redid the fetch, the untar or the verify: ${warmLog}`);
+      if (!warmProgress.some((p) => p.phase === 'download' && p.status === 'cached'))
+        fail(`the warm boot reported no cached download: ${JSON.stringify(warmProgress)}`);
+      const [worker] = page.workers();
+      if (!worker?.url().startsWith('blob:')) fail(`the warm Worker runs from ${worker?.url()}, not a cached blob:`);
+
+      const arrow = (p) => p.map((x) => `${x.phase}${x.status === 'cached' ? ':cached' : ''}@${x.t}`).join(' → ');
+      const readyAt = (p) => p.find((x) => x.phase === 'ready')?.t;
+      console.log(`  cold: ${arrow(coldProgress)}\n  warm: ${arrow(warmProgress)}\n` +
+        `  cold log: ${coldLog.replaceAll('\n', ' | ')}\n  warm log: ${warmLog.replaceAll('\n', ' | ')}`);
+      return `1 package fetch; ready at ${readyAt(coldProgress)} ms cold, ${readyAt(warmProgress)} ms warm`;
     } finally {
       await context.close();
     }

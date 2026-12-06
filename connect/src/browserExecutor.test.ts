@@ -89,6 +89,24 @@ function digestsOf(files: Record<string, string | Uint8Array>): Record<string, s
     [name, `sha512-${createHash('sha512').update(content).digest('base64')}`]));
 }
 
+/** A fake Cache Storage (`caches.open`): request url → stored bytes. */
+function fakeCacheStorage() {
+  const entries = new Map<string, Uint8Array>();
+  const cache = {
+    match: vi.fn(async (request: Request) => {
+      const bytes = entries.get(request.url);
+      return bytes === undefined ? undefined : new Response(bytes.slice().buffer);
+    }),
+    put: vi.fn(async (request: Request, response: Response) => {
+      entries.set(request.url, new Uint8Array(await response.arrayBuffer()));
+    }),
+    keys: vi.fn(async () => [...entries.keys()].map((url) => new Request(url))),
+    delete: vi.fn(async (request: Request) => entries.delete(request.url)),
+  };
+  vi.stubGlobal('caches', { open: vi.fn(async () => cache) });
+  return { cache, entries };
+}
+
 /** The bytes behind a blob: URL the code under test made. */
 async function blobOf(url: string): Promise<Blob> {
   const blob = (createdBlobs as Map<string, Blob>).get(url);
@@ -364,6 +382,24 @@ describe('Run ADAM in this browser', () => {
       const core = new Ad4mConnect(options({ assetBaseUrl: 'https://cdn.example/adam' }));
       await expect(core.connectInBrowser()).rejects.toThrow(/digest/);
       expect(startTabExecutor).not.toHaveBeenCalled();
+    });
+
+    it('a reload over the asset cache fetches nothing', async () => {
+      vi.stubGlobal('AD4M_EXECUTOR_DIGESTS', digestsOf(FILES));
+      const { entries } = fakeCacheStorage();
+      const first = new Ad4mConnect(options({ assetBaseUrl: 'https://cdn.example/adam' }));
+      await first.connectInBrowser();
+      expect(calls.length).toBe(Object.keys(FILES).length);
+      await vi.waitFor(() => expect(entries.size).toBe(Object.keys(FILES).length));
+
+      calls.length = 0;
+      const second = new Ad4mConnect(options({ assetBaseUrl: 'https://cdn.example/adam' }));
+      await second.connectInBrowser();
+
+      expect(calls).toEqual([]);
+      const [opts] = startTabExecutor.mock.calls[1] as any[];
+      expect(String(opts.workerUrl)).toMatch(/^blob:/);
+      expect(opts.config).toMatchObject({ seed: { seed: 1 } });
     });
   });
 
@@ -774,6 +810,110 @@ describe('Run ADAM in this browser', () => {
       expect(streamCancelled).toBe(true);
       // Stream was cancelled early: fewer than all 70 chunks were delivered
       expect(chunksDelivered).toBeLessThan(TOTAL_CHUNKS);
+    });
+
+    // ── The digest-keyed asset cache ─────────────────────────────────────────
+    //
+    // The files a remote source verified are kept in Cache Storage under their
+    // sha512 digests (`writeAssetCache`, floated past the Worker start). A reload
+    // asking for the same digests is a hit: no fetch, no untar, no re-verify.
+
+    it('a reload over the asset cache skips the fetch, the untar and the verify', async () => {
+      const { entries } = fakeCacheStorage();
+      const first = new Ad4mConnect(packageOptions());
+      await first.connectInBrowser();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      // The verified files land in the cache while the Worker starts.
+      await vi.waitFor(() => expect(entries.size).toBe(Object.keys(DIST).length));
+
+      // A reload asking for the same digests boots even with the network gone.
+      fetchMock.mockRejectedValue(new Error('offline'));
+      const second = new Ad4mConnect(packageOptions());
+      await second.connectInBrowser();
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(startTabExecutor).toHaveBeenCalledTimes(2);
+      const [opts] = startTabExecutor.mock.calls[1] as any[];
+      expect(String(opts.workerUrl)).toMatch(/^blob:/);
+      expect(await (await blobOf(String(opts.workerUrl))).text()).toBe('WORKER JS');
+      expect((await blobOf(opts.assets['web_executor_bg.wasm'])).type).toBe('application/wasm');
+      expect(opts.config).toMatchObject({ seed: SEED });
+    });
+
+    it('reports the page boot phases, the cached path marked', async () => {
+      fakeCacheStorage();
+      const coldPhases: string[] = [];
+      const first = new Ad4mConnect(packageOptions());
+      first.addEventListener('browserprogress', (e: any) =>
+        coldPhases.push(`${e.detail.phase}:${e.detail.status ?? ''}`));
+      await first.connectInBrowser();
+
+      const warmPhases: string[] = [];
+      const second = new Ad4mConnect(packageOptions());
+      second.addEventListener('browserprogress', (e: any) =>
+        warmPhases.push(`${e.detail.phase}:${e.detail.status ?? ''}`));
+      await second.connectInBrowser();
+
+      expect(coldPhases).toEqual(['download:', 'verify:', 'worker:']);
+      expect(warmPhases).toEqual(['download:cached', 'worker:']);
+    });
+
+    it('logs each boot step as [ad4m boot] phase <name> took N ms', async () => {
+      const { entries } = fakeCacheStorage();
+      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const phases = () => log.mock.calls.map((c) => String(c[0])).filter((l) => l.startsWith('[ad4m boot]'));
+
+      await new Ad4mConnect(packageOptions()).connectInBrowser();
+      const cold = phases().join('\n');
+      expect(cold).toMatch(/phase cache took \d+ ms \(miss\)/);
+      expect(cold).toMatch(/phase download took \d+ ms/);
+      expect(cold).toMatch(/phase untar took \d+ ms/);
+      expect(cold).toMatch(/phase verify took \d+ ms/);
+      await vi.waitFor(() => expect(entries.size).toBe(Object.keys(DIST).length));
+
+      log.mockClear();
+      await new Ad4mConnect(packageOptions()).connectInBrowser();
+      const lines = phases().join('\n');
+      expect(lines).toMatch(/phase cache took \d+ ms \(hit: 5 files\)/);
+      expect(lines).not.toMatch(/phase download took \d+ ms/);
+      expect(lines).not.toMatch(/phase untar took \d+ ms/);
+      log.mockRestore();
+    });
+
+    it('a partial cache is a miss: the network path runs and the write completes it', async () => {
+      const { entries } = fakeCacheStorage();
+      const digests = digestsOf(DIST);
+      const onlyWorker = new URL(
+        `https://ad4m-executor.invalid/worker.js?digest=${encodeURIComponent(digests['worker.js'])}`).href;
+      entries.set(onlyWorker, new TextEncoder().encode('STALE'));
+
+      const core = new Ad4mConnect(packageOptions());
+      await core.connectInBrowser();
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => expect(entries.size).toBe(Object.keys(DIST).length));
+      expect(new TextDecoder().decode(entries.get(onlyWorker))).toBe('WORKER JS');
+    });
+
+    it('an entry no wanted digest names is pruned when the cache is written', async () => {
+      const { entries } = fakeCacheStorage();
+      const stale = 'https://ad4m-executor.invalid/worker.js?digest=sha512-ofAnOlderBuild';
+      entries.set(stale, new Uint8Array([9]));
+
+      const core = new Ad4mConnect(packageOptions());
+      await core.connectInBrowser();
+
+      await vi.waitFor(() => expect(entries.size).toBe(Object.keys(DIST).length));
+      expect(entries.has(stale)).toBe(false);
+    });
+
+    it('a failed cache write only loses the cache, not the boot', async () => {
+      const { cache } = fakeCacheStorage();
+      cache.put.mockRejectedValue(new Error('QuotaExceededError'));
+
+      const core = new Ad4mConnect(packageOptions());
+      await expect(core.connectInBrowser()).resolves.toBe(client);
+      expect(startTabExecutor).toHaveBeenCalledOnce();
     });
   });
 

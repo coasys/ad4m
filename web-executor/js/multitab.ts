@@ -69,8 +69,13 @@ export interface LocksLike {
 }
 
 export interface TabOptions {
-  /** Boots this tab's Worker once the tab leads (`startWebExecutor`'s host). */
-  startLeader: () => Promise<Leader>
+  /**
+   * Boots this tab's Worker once the tab leads (`startWebExecutor`'s host). Gets the tab's
+   * progress sink: pass it as `startWebExecutor`'s `onProgress` so the Worker's posts reach
+   * the tab's listeners from the first one ('wasm') — `host.onProgress` goes on only after
+   * the start resolves and would miss everything up to 'ready'.
+   */
+  startLeader: (onProgress: (update: BootProgress) => void) => Promise<Leader>
   /** The Web Lock name (default `ad4m-web`, `identity.ts`): one leader per name. */
   lockName?: string
   /** The BroadcastChannel name (default `ad4m-web`, `identity.ts`). */
@@ -433,7 +438,7 @@ export function startTab(options: TabOptions): Tab {
     if (role === 'closed') return
     let started: Leader
     try {
-      started = await options.startLeader()
+      started = await options.startLeader(progress)
     } catch (error) {
       // No Worker here: give the lock up, so another tab may try; this tab keeps following.
       leadingHooks.reject(error instanceof Error ? error : new Error(String(error)))
