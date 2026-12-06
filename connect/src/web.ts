@@ -7,7 +7,7 @@ import Ad4mConnect from "./core";
 import { Ad4mLogo, ArrowLeftIcon, CreditIcon } from "./components/icons";
 import { fetchHosts } from "./services/hostIndex";
 import type { RemoteHost, UserInfo } from "./types";
-import type { BrowserStorage } from "./browserExecutor";
+import type { BrowserProgress, BrowserStorage } from "./browserExecutor";
 
 import "./components/views/ConnectionOptions";
 import "./components/views/LocalAuthentication";
@@ -221,6 +221,7 @@ export class Ad4mConnectElement extends LitElement {
   @state() private browserError = "";
   @state() private browserBusy = false;
   @state() private browserStorage: BrowserStorage | null = null;
+  @state() private browserProgress: BrowserProgress | null = null;
   /** Aborts the background retry of the stored session (see `connectWhenReachable`). */
   private storedSessionRetry: AbortController | null = null;
 
@@ -268,6 +269,9 @@ export class Ad4mConnectElement extends LitElement {
     });
     this.core.addEventListener('browserrolechange', () => this.refreshBrowserStorage());
     this.core.addEventListener('browsersaveerror', () => this.requestUpdate());
+    this.core.addEventListener('browserprogress', (e: any) => {
+      this.browserProgress = e.detail as BrowserProgress;
+    });
 
     // Hosting events
     this.core.addEventListener('userinfochange', (e: any) => {
@@ -364,6 +368,7 @@ export class Ad4mConnectElement extends LitElement {
   private async startInBrowser() {
     this.stopStoredSessionRetry();
     this.browserError = "";
+    this.browserProgress = this.core.browserProgress;
     this.currentView = "browser-agent";
     this.modalOpen = true;
     try {
@@ -650,6 +655,7 @@ export class Ad4mConnectElement extends LitElement {
           .did=${agent?.did ?? ''}
           .error=${this.browserError}
           .busy=${this.browserBusy}
+          .progress=${this.browserProgress}
           @create-agent=${(e: CustomEvent) => this.browserPassphrase(true, e.detail.passphrase)}
           @unlock-agent=${(e: CustomEvent) => this.browserPassphrase(false, e.detail.passphrase)}
         ></browser-agent>
