@@ -30,8 +30,10 @@ use crate::api::ws_handler::{build_handler_map, HandlerMap};
 use crate::types::RequestContext;
 
 /// The app data path the agent service is given. Only a key prefix in `rt::fs`'s map: the
-/// global config keeps `app_data_path` empty, so perspectives open in-memory stores.
-const VIRTUAL_APP_PATH: &str = "/ad4m-web";
+/// global config keeps `app_data_path` empty, so perspectives open in-memory stores. The
+/// files under it are `ad4m/agent.json`, `ad4m/agentProfile.json`, `ad4m/users`, and the
+/// file-store cached language bundles (`languages/install::bundle_path`).
+pub(crate) const VIRTUAL_APP_PATH: &str = "/ad4m-web";
 
 /// What `boot` was given: a JSON object, every key optional. Unknown keys are refused.
 #[derive(Debug, Default, Deserialize)]

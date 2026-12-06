@@ -156,6 +156,22 @@ pub fn files_persistent() -> bool {
     rust_executor::rt::fs::is_persistent()
 }
 
+/// What the stored agent file says — `{"initialized": bool, "did": string|null}`
+/// — for Connect's unlock prompt: answerable while `boot` still runs (the file
+/// store is restored before it), where `agent.status` waits the boot out.
+#[wasm_bindgen]
+pub fn agent_peek() -> String {
+    rust_executor::web::status::agent_peek()
+}
+
+/// The executor's side of Connect's "ADAM status" panel as one JSON object:
+/// `{"version", "commit", "languages": [{address, name, state, error}]}`.
+/// Answered at any time, booted or not.
+#[wasm_bindgen]
+pub fn executor_status() -> String {
+    rust_executor::web::status::executor_status()
+}
+
 /// One request frame (`{"id", "type", "params"}`, a JSON string) in; resolves to its reply
 /// frame (`{"id", "result"}` or `{"id", "error"}`, a JSON string). Never rejects.
 #[wasm_bindgen]

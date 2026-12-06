@@ -342,6 +342,12 @@ pub fn is_registered(address: &str) -> bool {
     REGISTERED.with(|set| set.borrow().contains(address))
 }
 
+/// Every registered address — `install::languages_status` lists the ones no
+/// install record or boot plan covers (a `localLanguage.load`, a fixture).
+pub fn registered_addresses() -> Vec<String> {
+    REGISTERED.with(|set| set.borrow().iter().cloned().collect())
+}
+
 /// The requests `language`'s queue has admitted so far — the test seam for
 /// queue admission: a call refused at the pre-enqueue busy check is never
 /// counted, and an admitted one is, so "queued, then the running call's

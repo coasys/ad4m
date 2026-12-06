@@ -356,6 +356,73 @@ pub fn install_running(address: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Every language the boot plan or an install record knows, for Connect's
+/// "ADAM status" panel: `[{address, name, state, error}]`, the plan's order
+/// first. `state` is `pending` (the plan names it; nothing started),
+/// `loading` (the install record runs), `ready` or `failed` (with `error`);
+/// a registered address with no record is `ready` — a local load or a test
+/// fixture that never went through install-by-address. `name` is the
+/// verified meta's or the registered bundle's.
+pub fn languages_status() -> JsonValue {
+    let mut languages = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push = |address: &str| {
+        if !seen.insert(address.to_string()) {
+            return;
+        }
+        let record = install_record(address);
+        let (state, error) = record
+            .as_ref()
+            .map(|record| match &*record.state.lock().unwrap() {
+                InstallState::Running { .. } => ("loading", None),
+                InstallState::Loaded => ("ready", None),
+                InstallState::Failed(error) => ("failed", Some(error.clone())),
+            })
+            .unwrap_or_else(|| {
+                if super::is_registered(address) {
+                    ("ready", None)
+                } else {
+                    ("pending", None)
+                }
+            });
+        let name = record
+            .and_then(|record| record.meta.lock().unwrap().clone())
+            .map(|meta| meta.name)
+            .filter(|name| !name.is_empty())
+            .or_else(|| super::language_name(address));
+        languages.push(json!({
+            "address": address,
+            "name": name,
+            "state": state,
+            "error": error,
+        }));
+    };
+    let planned = BOOT_PLAN.with(|plan| {
+        let mut ordered: Vec<(String, u32)> = plan
+            .borrow()
+            .iter()
+            .map(|(address, (index, _))| (address.clone(), *index))
+            .collect();
+        ordered.sort_by_key(|(_, index)| *index);
+        ordered
+            .into_iter()
+            .map(|(address, _)| address)
+            .collect::<Vec<_>>()
+    });
+    for address in planned {
+        push(&address);
+    }
+    INSTALLS.with(|installs| {
+        for address in installs.borrow().keys() {
+            push(address);
+        }
+    });
+    for address in super::registered_addresses() {
+        push(&address);
+    }
+    json!(languages)
+}
+
 // ── Entry points ──
 
 /// `LanguageController::install_language`: dedup on the record and wait out
