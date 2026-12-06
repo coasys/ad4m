@@ -21,9 +21,9 @@ use crate::identity::types::{
     EndPreparedParams, IdentityLog, IdentityStatus, InboxAckParams, InboxEntry, InboxPutParams,
     InboxStored, JoinAccepted, JoinCancelled, JoinStatus, JoinStatusParams, LogParams,
     OfferListing, OfferOpened, OffersParams, OpenOfferParams, PostRequestParams,
-    PrepareDeviceParams, PreparedDevice, PreparedEnded, PublishParams, RecordParams,
+    PrepareDeviceParams, PreparedDevice, PreparedEnded, PublishParams, RecordKey, RecordParams,
     RecordPutParams, RecordStored, RequestPosted, RequestsParams, ResetLogParams, ResolveParams,
-    SealedInboxMessage, SignedHead, StoredRecord,
+    SealedInboxMessage, SignedHead, StoredRecord, UnwrapRecordKeyParams,
 };
 use crate::types::RequestContext;
 
@@ -311,6 +311,17 @@ async fn record_put(params: Value, ctx: Arc<RequestContext>) -> Result<Value, Ws
     )
 }
 
+/// `identity.unwrapRecordKey`: the main agent's record key of one version, for the app on this
+/// machine that opens the record (the desktop's custody service).
+async fn unwrap_record_key(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let p: UnwrapRecordKeyParams = parse(params)?;
+    answer(
+        crate::identity::service()?
+            .unwrap_record_key(&AgentContext::main_agent(), &p)
+            .await?,
+    )
+}
+
 async fn requests(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let p: RequestsParams = parse(params)?;
     answer(
@@ -448,6 +459,11 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .guard(Guard::UserOrOperator(AGENT_READ_CAPABILITY.clone()));
     map.method::<RecordPutParams, RecordStored>("identity.recordPut", record_put)
         .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    // The record key of the main agent's entry, opened in the wallet for the app on this
+    // machine that reads the record through this executor: the operator here only.
+    map.method::<UnwrapRecordKeyParams, RecordKey>("identity.unwrapRecordKey", unwrap_record_key)
+        .local_only()
+        .guard(Guard::Operator);
     map.method::<RequestsParams, Vec<DeviceRequest>>("identity.requests", requests)
         .read()
         .guard(Guard::UserOrOperator(AGENT_READ_CAPABILITY.clone()));
@@ -540,8 +556,8 @@ mod tests {
     /// Each call carries its guard: reads the agent read capability; co-signing, publishing and
     /// every call on the private record and the request box the agent capabilities, and for the
     /// main agent the operator (unlinking, a user's login or the operator, no app); other
-    /// writes the agent update capability; a claim for the main agent and a log reset the
-    /// operator.
+    /// writes the agent update capability; a claim for the main agent, a log reset, a rekey and
+    /// the main agent's record key (`identity.unwrapRecordKey`) the operator.
     #[test]
     fn every_identity_call_has_its_guard() {
         let mut map = HandlerMap::new();
@@ -603,6 +619,7 @@ mod tests {
                     Guard::UserLoginOrOperator(AGENT_UPDATE_CAPABILITY.clone())
                 ),
             ),
+            ("identity.unwrapRecordKey", format!("{:?}", Guard::Operator)),
         ];
         let got: Vec<(String, String)> = map
             .guards()
@@ -722,6 +739,10 @@ mod tests {
             ("identity.endPrepared", serde_json::json!({ "device": "d" })),
             ("identity.inbox", serde_json::json!({})),
             ("identity.inboxAck", serde_json::json!({ "id": "m1" })),
+            (
+                "identity.unwrapRecordKey",
+                serde_json::json!({ "wrapped": "x" }),
+            ),
             ("identity.acceptJoin", serde_json::json!({ "offerId": "o" })),
             ("identity.cancelJoin", serde_json::json!({ "offerId": "o" })),
         ] {

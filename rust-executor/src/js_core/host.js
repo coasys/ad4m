@@ -267,10 +267,11 @@ export function httpFetch(url, method, headersJson, body, maxBytes) {
 // Runtime utilities (Spec section 7.7)
 // ============================================================================
 //
-// Canonical AD4M content-address hash: SHA-256 → CIDv1 (DAG-Protobuf)
-// → base58btc, prefixed with "Qm". This is the hash function that
-// produces AD4M addresses; deterministic and collision-resistant for
-// the purposes of content addressing.
+// Canonical AD4M content-address hash: SHA-256 multihash in a CIDv1 with
+// the raw codec (0x55), base32-lower multibase: a "bafkrei..." string. This
+// is the hash function that produces new AD4M addresses. Addresses made
+// before the switch keep the legacy "Qmz..." format (ad4m-legacy-hash-v0);
+// a Language that checks an address must accept both.
 //
 // The runtime installs the underlying op as globalThis.UTILS.hash for
 // backwards compatibility with older Languages; new Languages should
@@ -282,8 +283,8 @@ function utils() {
         throw new Error(
             "[ad4m:host] UTILS global is not installed. " +
             "This is a required runtime-utilities surface; the host " +
-            "must expose globalThis.UTILS.hash as the CIDv1 base58btc " +
-            "hash used throughout AD4M."
+            "must expose globalThis.UTILS.hash as the CIDv1 (bafk...) " +
+            "content hash used throughout AD4M."
         );
     }
     return u;
