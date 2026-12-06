@@ -1114,6 +1114,14 @@ jobs:
               cargo test --release -p ad4m-hash-chain --all-features
             bash .circleci/scripts/with-release-root.sh \
               cargo test --release -p ad4m-identity-core --all-features
+            # build compiles identity-core once, with the feature union of ad4m,
+            # identity-store and the identity client. This test wants only
+            # build+stored-fold. A warm target can still hold that narrower unit
+            # from before this checkout. Restore stamps it newer than the source,
+            # so Cargo treats it as fresh and the tests compile against the old
+            # struct. Drop it and let this invocation build the checked-out source.
+            bash .circleci/scripts/with-release-root.sh \
+              cargo clean -p ad4m-identity-core --release
             bash .circleci/scripts/with-release-root.sh \
               cargo test --release -p identity-store
           no_output_timeout: 30m
