@@ -20,8 +20,11 @@ A link language exports `perspectiveCommit`, and usually `perspectiveSyncSync`, 
 |---|---|
 | `commit(diff)` → revision | `perspectiveCommit` |
 | `sync()`, `render()`, `current_revision()` | `perspectiveSyncSync`, `perspectiveSyncRender`, `perspectiveSyncCurrentRevision` |
+| `missing(links)` | `perspectiveSyncMissing` |
 | `set_local_agents(dids)`, `others()` | `peersSetLocal`, `peersRemote` |
 | telepresence calls ([Presence and signals](../../perspectives/neighbourhoods/presence-and-signals.md)) | `telepresence*` |
+
+`missing(links)` returns the supplied links the remote lacks, or no answer when the language cannot tell. The call runs in order with commits.
 
 1. Remote diffs reach the executor through `emitPerspectiveDiff(diff)` or the `linkSyncAddCallback` setter; both end in op `perspective_diff_received`.
 2. `handle_perspective_diff_from_link_language` finds the perspective for the address and calls `diff_from_link_language`, which stores the links as `Shared` ([Link write path](../../perspectives/links/write-path.md)). The routing cache `LINK_LANG_TO_PERSPECTIVE_HANDLE` holds one perspective per address; on a miss it takes the first perspective whose `neighbourhood.data.link_language` equals the address. Join reuses a perspective by neighbourhood URL, which makes a second local agent a co-owner.
@@ -32,7 +35,7 @@ A link language exports `perspectiveCommit`, and usually `perspectiveSyncSync`, 
 
 <details><summary>Where in the code</summary>
 
-- [rust-executor/src/languages/language.rs](../../../rust-executor/src/languages/language.rs): `commit`, `sync`, `current_revision`, `render`, `set_local_agents`, `others`, telepresence calls.
+- [rust-executor/src/languages/language.rs](../../../rust-executor/src/languages/language.rs): `commit`, `sync`, `current_revision`, `render`, `missing`, `set_local_agents`, `others`, telepresence calls.
 - [rust-executor/src/perspectives/perspective_instance.rs](../../../rust-executor/src/perspectives/perspective_instance.rs): `ensure_link_language`, `nh_sync_loop`, commit loop, `diff_from_link_language`.
 - [rust-executor/src/perspectives/mod.rs](../../../rust-executor/src/perspectives/mod.rs): `LINK_LANG_TO_PERSPECTIVE_HANDLE`, `handle_perspective_diff_from_link_language`, `handle_sync_state_changed_from_link_language`, `handle_telepresence_signal_from_link_language`.
 - [rust-executor/src/js_core/languages_extension.rs](../../../rust-executor/src/js_core/languages_extension.rs): ops from language to executor.
