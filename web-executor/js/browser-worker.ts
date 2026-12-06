@@ -94,11 +94,13 @@ const UTF8 = new TextDecoder()
 export interface AgentPeek { initialized: boolean; did: string | null }
 
 // The file store, opened at once — its read runs beside the Wasm fetch, so `agent.peek`
-// answers even while the executor itself still downloads. `files` then hands the read
-// entries to `restore_files`, so the store is read once. A store that fails to open or to
-// load rejects here: the boot then ends (`serveCore`'s files callback awaits this), as
-// before — a page that asked for persistence must not run on an empty agent it would write
-// over the stored one.
+// answers even while the executor itself still downloads. That early read is for the peek
+// only: `files` hands `restore_files` the store itself, which loads again once the storage
+// lock is held — a previous owner may still flush until it lets go, and a restore from the
+// early read would bring back the older image and later write it over the newer one. A store
+// that fails to open or to load rejects here: the boot then ends (`serveCore`'s files callback
+// awaits this), as before — a page that asked for persistence must not run on an empty agent
+// it would write over the stored one.
 const opened = (async (): Promise<{ store: FileStore | null; peek: AgentPeek }> => {
   if (workerName.persist === false || typeof indexedDB === 'undefined') {
     return { store: null, peek: { initialized: false, did: null } }
@@ -110,10 +112,7 @@ const opened = (async (): Promise<{ store: FileStore | null; peek: AgentPeek }> 
   if (agent) {
     try { did = JSON.parse(UTF8.decode(agent)).did ?? null } catch {}
   }
-  return {
-    store: { load: async () => entries, put: (path, bytes) => store.put(path, bytes) },
-    peek: { initialized: agent !== undefined, did },
-  }
+  return { store, peek: { initialized: agent !== undefined, did } }
 })()
 const peek = opened.then(({ peek }) => peek)
 // A fast store failure rejects `opened` before the boot's files callback awaits it: the

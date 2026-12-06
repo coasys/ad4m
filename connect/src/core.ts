@@ -656,7 +656,8 @@ export default class Ad4mConnect extends EventTarget {
         : null,
       executor: await executorPromise,
       perspectives,
-      storage: await this.browserStorage().catch(() => null),
+      // `storage.status` needs the booted core: before that it would wait out the boot.
+      storage: agent?.booted ? await this.browserStorage().catch(() => null) : null,
       storageUsage,
     };
   }

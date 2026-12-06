@@ -37,6 +37,11 @@ export interface WebExecutorOptions {
    * `ad4m-host-shim.mjs`) to its URL; the Worker passes each to its loader (`worker-assets.ts`).
    */
   assets?: Record<string, string>
+  /**
+   * Gets the Worker's host right after it is created, before the boot finishes: boot progress
+   * and the early ops reach the caller from there. `startTabExecutor` uses it.
+   */
+  onHost?: (host: WorkerHost) => void
 }
 
 export interface StorageStatus {
@@ -81,6 +86,7 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
   const worker = new Worker(url, { type: 'module', name: JSON.stringify({ name, persist, assets: options.assets }) })
   const persistent = persist ? requestPersistentStorage() : Promise.resolve(false)
   const host = new WorkerHost((message) => worker.postMessage(message))
+  options.onHost?.(host)
   worker.addEventListener('message', (event) => host.receive(event.data))
   // A script that does not load (404, CSP, cross-origin) fires `error` with no message.
   worker.addEventListener('error', (event) =>
@@ -141,8 +147,8 @@ export function startTabExecutor(options: TabExecutorOptions = {}): Tab {
     silentMs: options.silentMs,
     takeoverMs: options.takeoverMs,
     autoTakeover: options.autoTakeover,
-    startLeader: async () => {
-      const executor = await startWebExecutor({ ...options, name })
+    startLeader: async (attach) => {
+      const executor = await startWebExecutor({ ...options, name, onHost: attach })
       return { host: executor.host, stop: () => executor.terminate() }
     },
   })

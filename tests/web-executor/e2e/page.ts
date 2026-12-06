@@ -5,6 +5,8 @@
 
 import { startWebExecutor, startTabExecutor, type WebExecutor, type TabExecutorOptions } from '../../../web-executor/js/browser.ts'
 import type { Tab } from '../../../web-executor/js/multitab.ts'
+import { executorNames } from '../../../web-executor/js/identity.ts'
+import { indexedDbFileStore } from '../../../web-executor/js/file-store.ts'
 
 const WORKER_URL = new URL('./worker.js', location.href)
 // A cross-origin-isolated document (`?coi=1`) only runs a Worker whose script response
@@ -19,6 +21,7 @@ let Socket: (new (url: string) => WebSocket) | null = null
 let socket: WebSocket | null = null
 let opening: Promise<WebSocket> | null = null
 let nextId = 0
+let releaseStorage: (() => void) | null = null
 const pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>()
 
 function open(): Promise<WebSocket> {
@@ -142,6 +145,24 @@ const e2e = {
   call: (name: string, args?: unknown) => (tab ? tab.call(name, args) : executor!.host.call(name, args)),
   rpc,
   opfsEntries,
+  /**
+   * Holds the executor's storage lock from the page, as a previous owner still flushing would:
+   * the Worker's boot waits at the lock until `releaseStorageLock`.
+   */
+  holdStorageLock(name = 'ad4m-e2e') {
+    return new Promise<void>((granted) => {
+      void navigator.locks.request(executorNames(name).storageLock, { mode: 'exclusive' }, () => {
+        granted()
+        return new Promise<void>((release) => { releaseStorage = release })
+      })
+    })
+  },
+  releaseStorageLock() { releaseStorage?.(); releaseStorage = null },
+  /** Writes one file into the executor's IndexedDB file store, as its owner's flush would. */
+  async putStoredFile(path: string, text: string, name = 'ad4m-e2e') {
+    const store = await indexedDbFileStore(executorNames(name).files)
+    await store.put(path, new TextEncoder().encode(text))
+  },
   persisted: () => navigator.storage.persisted(),
 }
 
