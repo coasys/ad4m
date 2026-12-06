@@ -106,9 +106,37 @@ impl LanguageController {
         expression_address: &str,
     ) -> Result<Option<JsonValue>, LanguageError> {
         if lang_address == "literal" {
-            return Ok(Some(literal::literal_decode(expression_address)?));
+            let mut expression = literal::literal_decode(expression_address)?;
+            Self::verify_literal_proof(&mut expression);
+            return Ok(Some(expression));
         }
         Err(unavailable(lang_address))
+    }
+
+    /// Sets `proof.valid` / `proof.invalid` of a decoded literal from a real check, as native
+    /// `verify_expression_proof` does on every read. Whatever the URL carried in those fields is
+    /// overwritten. The check is `identity::check_signed_own`, the stubs' one real-work path:
+    /// a good signature counts for an author that is one of this executor's agents; any other
+    /// signer is `cantCheck` (no key log here), so not valid. A value that is not a signed
+    /// envelope, or a malformed one, reads invalid.
+    fn verify_literal_proof(expression: &mut JsonValue) {
+        let valid = match serde_json::from_value::<crate::types::Expression<JsonValue>>(
+            expression.clone(),
+        ) {
+            Ok(mut expr) => {
+                // Native signs over alphabetically sorted keys.
+                expr.data = sort_json_value(&expr.data);
+                hex::decode(&expr.proof.signature).is_ok()
+                    && crate::identity::check_signed_own(&expr, None, None)
+                        .verdict
+                        .counts()
+            }
+            Err(_) => false,
+        };
+        if let Some(proof) = expression.get_mut("proof").and_then(|p| p.as_object_mut()) {
+            proof.insert("valid".to_string(), JsonValue::Bool(valid));
+            proof.insert("invalid".to_string(), JsonValue::Bool(!valid));
+        }
     }
 
     /// `literal` signs and encodes without a language runtime — the same shared
@@ -124,5 +152,19 @@ impl LanguageController {
             return literal::literal_create_signed_expression(content, agent_context);
         }
         Err(unavailable(lang_address))
+    }
+}
+
+/// Keys in alphabetical order, at every depth: the order native signs over (`js_core` is not
+/// built on wasm32, so this is the same few lines).
+fn sort_json_value(value: &JsonValue) -> JsonValue {
+    match value {
+        JsonValue::Object(obj) => JsonValue::Object(serde_json::Map::from_iter(
+            obj.iter()
+                .map(|(k, v)| (k.clone(), sort_json_value(v)))
+                .collect::<std::collections::BTreeMap<_, _>>(),
+        )),
+        JsonValue::Array(arr) => JsonValue::Array(arr.iter().map(sort_json_value).collect()),
+        _ => value.clone(),
     }
 }
