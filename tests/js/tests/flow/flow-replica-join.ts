@@ -26,8 +26,10 @@
  *    the catch-up at `Mid`. Begin is then still unmarked. p-diff-sync may
  *    deliver the history in one diff or in several.
  *  - `to: "Mid"` is therefore not "Begin is in the bookkeeping". The test
- *    waits until `flowFired` contains Begin and Bob's definition names
- *    Ready, Mid and Done, and only then lets Alice settle Finish. An
+ *    waits until `flowFired` lists Begin for this instance and Bob's
+ *    definition names Ready, Mid and Done, and only then lets Alice settle
+ *    Finish. `flowFired` takes the instance URIs and returns one
+ *    `{ instance, fired }` entry each; `fired` is the marked proposal URIs. An
  *    ordinary event in that wait may report Begin (and, if the recorded
  *    state has to move back to Ready first, one event with no proposals).
  *    It may not report any other proposal.
@@ -152,7 +154,9 @@ export default function flowReplicaJoinTests(
         await waitUntil(
           async () => {
             try {
-              const fired = await bobP.flowFired(inst.uri);
+              const fired =
+                (await bobP.flowFired([inst.uri])).find((e) => e.instance === inst.uri)?.fired ??
+                [];
               const def = await bobP.getFlow("JoinCatchUpFlow");
               const names = new Set((def?.states ?? []).map((s) => s.name));
               const state = (await bobP.flowStates([inst.uri]))[0]?.currentState;
