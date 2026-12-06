@@ -1,6 +1,7 @@
 //! Phase A2: the recorded owner wins over a fresh choice. The file store says the database
-//! lives in OPFS (an earlier Worker chose it), but this Worker has no OPFS: the choice is
-//! `memory`, with that reason, never a new file-store snapshot that would hide the OPFS copy.
+//! lives in OPFS (an earlier Worker chose it), but this Worker has no OPFS: `open_storage`
+//! fails with that reason. Never an empty `memory` database served in its place, and never a
+//! new file-store snapshot that would hide the OPFS copy.
 //!
 //! Its own test binary: the storage choice and the file store are per Worker.
 #![cfg(target_arch = "wasm32")]
@@ -28,21 +29,13 @@ extern "C" {
 }
 
 #[wasm_bindgen_test]
-async fn a_database_recorded_in_opfs_is_not_replaced_by_a_snapshot() {
+async fn a_database_recorded_in_opfs_fails_where_opfs_is_missing() {
     fs::restore(fake_store()).await.unwrap();
-    let opened = db::open_storage(true).await.expect("open_storage");
-    assert_eq!(opened.backend, db::Backend::Memory, "{:?}", opened.skipped);
-    let reasons: Vec<String> = opened
-        .skipped
-        .iter()
-        .map(|(b, r)| format!("{}: {r}", b.name()))
-        .collect();
-    assert!(
-        reasons
-            .iter()
-            .any(|r| r.starts_with("file-store: ") && r.contains("opfs")),
-        "{reasons:?}"
-    );
+    let error = db::open_storage(true)
+        .await
+        .err()
+        .expect("open_storage must fail, not boot on memory");
+    assert!(error.contains("recorded in OPFS"), "{error}");
     fs::flush().await.unwrap();
     assert_eq!(stored_bytes(db::OWNER_PATH).as_deref(), Some(&b"opfs"[..]));
     assert!(stored_bytes(db::SNAPSHOT_PATH).is_none());
