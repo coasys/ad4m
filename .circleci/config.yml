@@ -981,7 +981,7 @@ jobs:
             cargo test --release -p identity-store
           no_output_timeout: 30m
       - run:
-          # ad4m-hash-chain on wasm32 under Node: the shared vectors, the RFC 8785 data, the
+          # ad4m-hash-chain and the web executor on wasm32 under Node. hash-chain: the shared vectors, the RFC 8785 data, the
           # text checks and the wasm-bindgen exports. The test runner must be the locked
           # wasm-bindgen version; it is installed once into the (persistent) target dir.
           name: identity crates wasm tests
@@ -994,6 +994,9 @@ jobs:
             fi
             CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=$RUNNER \
               cargo test -p ad4m-hash-chain --target wasm32-unknown-unknown --features wasm
+            # The web executor's own tests (link verdicts, JWT, probes) through boot and dispatch.
+            CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=$RUNNER \
+              cargo test -p web-executor-link-test --target wasm32-unknown-unknown
           no_output_timeout: 30m
       - run:
           # ad4m-literal (moved out of ad4m-client, which re-exports it): its tests, and the
