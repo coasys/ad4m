@@ -9473,6 +9473,7 @@ mod tests {
         use crate::db::BotRow;
         use crate::types::RequestContext;
 
+        let _bots = crate::bots::exclusive().await;
         let perspective = setup().await;
         let uuid = perspective.uuid.clone();
         crate::perspectives::register_perspective(uuid.clone(), perspective.clone());

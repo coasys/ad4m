@@ -330,6 +330,10 @@ fn bot_connection(
 /// log to read, so the log's half answers 503), not another space and not every perspective.
 #[tokio::test]
 async fn a_bot_watches_only_the_perspectives_of_its_grant() {
+    let _state = exclusive().await;
+    // The owner's log of this bot is unreadable. The key table outlives a test, and a test
+    // that gave this bot a key must not decide what this one reads.
+    set_test_key(BOT, Err(BotKeyError::StoreUnavailable));
     let answer = |out: &mut tokio::sync::mpsc::UnboundedReceiver<String>| -> Value {
         serde_json::from_str(&out.try_recv().expect("an inline reply")).unwrap()
     };
@@ -445,6 +449,7 @@ fn activity(did: &str) -> Vec<crate::db::BotActivityRow> {
 /// row (`started`, then `allowed`), not two.
 #[tokio::test]
 async fn an_answered_call_settles_its_attempt_entry() {
+    let _state = exclusive().await;
     crate::db::Ad4mDb::init_global_instance(":memory:").unwrap();
     let row = join_bot();
     let ctx = bot_ctx(row.clone());
@@ -468,6 +473,7 @@ async fn an_answered_call_settles_its_attempt_entry() {
 /// the call never answered, and part of its work may have applied.
 #[tokio::test]
 async fn a_cancelled_call_leaves_an_interrupted_entry() {
+    let _state = exclusive().await;
     crate::db::Ad4mDb::init_global_instance(":memory:").unwrap();
     let row = join_bot();
     let ctx = bot_ctx(row.clone());
@@ -495,6 +501,7 @@ async fn a_cancelled_call_leaves_an_interrupted_entry() {
 /// entry `interrupted` (indeterminate), never `allowed`.
 #[tokio::test]
 async fn a_panicking_handler_leaves_an_interrupted_entry() {
+    let _state = exclusive().await;
     crate::db::Ad4mDb::init_global_instance(":memory:").unwrap();
     let row = join_bot();
     let ctx = bot_ctx(row.clone());
@@ -513,6 +520,7 @@ async fn a_panicking_handler_leaves_an_interrupted_entry() {
 /// write or join never runs unlogged (fail closed).
 #[tokio::test]
 async fn an_unloggable_call_is_refused() {
+    let _state = exclusive().await;
     crate::db::Ad4mDb::init_global_instance(":memory:").unwrap();
     let row = join_bot();
     let ctx = bot_ctx(row.clone());
@@ -540,6 +548,7 @@ async fn an_unloggable_call_is_refused() {
 /// session is refused rather than served with a user's authority.
 #[tokio::test]
 async fn a_managed_session_is_refused_until_the_registry_has_loaded() {
+    let _state = exclusive().await;
     use crate::agent::capabilities::get_user_default_capabilities;
     use crate::agent::session::{Principal, Session};
     use crate::agent::AgentContext;
@@ -618,6 +627,7 @@ async fn set_grant(
 
 #[tokio::test]
 async fn a_hosted_owner_pauses_its_bot() {
+    let _state = exclusive().await;
     use crate::agent::AgentContext;
     use crate::identity::bot_key::tests::BotWorld;
     crate::test_utils::setup_wallet();
@@ -667,6 +677,7 @@ async fn a_hosted_owner_pauses_its_bot() {
 /// they never widen.
 #[tokio::test]
 async fn an_app_on_the_main_agent_cannot_widen_a_grant() {
+    let _state = exclusive().await;
     use crate::agent::AgentContext;
     use crate::identity::bot_key::tests::BotWorld;
     crate::test_utils::setup_wallet();

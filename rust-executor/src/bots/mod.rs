@@ -451,6 +451,16 @@ pub(crate) fn set_loaded(loaded: bool) {
     LOADED.store(loaded, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Held for the whole of a test that reads or writes the process-wide bot state: the
+/// registry, the loaded flag, the log's write-fail hook and the global database the log is
+/// written to. Tests run on parallel threads and share all four, so each such test takes this
+/// first and the tests that use them run one after the other.
+#[cfg(test)]
+pub(crate) async fn exclusive() -> tokio::sync::MutexGuard<'static, ()> {
+    static BOT_STATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    BOT_STATE.lock().await
+}
+
 /// Keeps `bot` (new, or with a changed grant) in the registry.
 pub(crate) fn remember(bot: BotRow) {
     if let Ok(mut bots) = BOTS.write() {
