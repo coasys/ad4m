@@ -47,6 +47,6 @@ identity-store = { path = "../identity-store" }
 axum = "0.8"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1.5"
-tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "sync"] }
 tempfile = "3.27.0"
 base64 = "0.22.1"

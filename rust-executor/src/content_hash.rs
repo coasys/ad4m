@@ -2,15 +2,15 @@ use cid::Cid;
 use multibase::Base;
 use multihash_codetable::{Code, MultihashDigest};
 
-/// The canonical AD4M content-address hash, shared by the native executor
-/// and the web (wasm) executor so the two cannot drift apart.
+/// The canonical AD4M content-address hash: SHA-256 multihash in a CIDv1
+/// with the raw codec (`0x55`), base32-lower multibase-encoded. Addresses
+/// start with `bafkrei`.
 ///
-/// On this base it still returns the legacy `ad4m-legacy-hash-v0` format
-/// (`Qmz` prefix), as native does here. #2108 (CIDv1 switch) flips this one
-/// function to [`cidv1_content_hash`]; both runtimes follow. Verification
-/// already accepts both formats via [`verify_content_address`].
+/// This format is the new default. Existing addresses (`ad4m-legacy-hash-v0`,
+/// `Qmz` prefix) remain verifiable via `verify_content_address`.
+/// The vectors in `ad4m-ldk/js/test/hash-vectors.json` pin both formats.
 pub fn content_hash(data: &str) -> String {
-    legacy_content_hash(data)
+    cidv1_content_hash(data)
 }
 
 /// The legacy content-address format (`ad4m-legacy-hash-v0`): `"Qm"` followed
@@ -53,25 +53,60 @@ pub fn verify_content_address(address: &str, content: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{cidv1_content_hash, content_hash, legacy_content_hash, verify_content_address};
+    use serde::Deserialize;
 
-    #[test]
-    fn content_hash_is_the_format_native_produces_on_this_base() {
-        assert_eq!(
-            content_hash("hello world"),
-            legacy_content_hash("hello world")
-        );
-        assert!(cidv1_content_hash("hello world").starts_with("bafkrei"));
-        assert!(legacy_content_hash("hello world").starts_with("Qmz"));
+    #[derive(Deserialize)]
+    struct Vector {
+        name: String,
+        input: String,
+        output: String,
     }
 
-    /// The web executor's Node test (tests/web-executor/language-install)
-    /// pins the same value for its JS CIDv1 helper.
+    #[derive(Deserialize)]
+    struct VectorSets {
+        legacy: Vec<Vector>,
+        cidv1: Vec<Vector>,
+    }
+
+    /// `content_hash()` is the content address every content-addressed
+    /// Language computes (spec section 7.7): two runtimes must agree or
+    /// Expression URLs stop being portable. The `cidv1` vectors pin what
+    /// `content_hash` returns; the `legacy` vectors pin the frozen
+    /// `ad4m-legacy-hash-v0` format that existing `Qmz` addresses verify
+    /// against. Other runtimes test against the same JSON.
     #[test]
-    fn cidv1_hello_world_is_pinned() {
-        assert_eq!(
-            cidv1_content_hash("hello world"),
-            "bafkreifzjut3te2nhyekklss27nh3k72ysco7y32koao5eei66wof36n5e"
+    fn hash_vectors_match_pinned_json() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../ad4m-ldk/js/test/hash-vectors.json"
         );
+        let json =
+            std::fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
+        let sets: VectorSets = serde_json::from_str(&json).unwrap();
+        assert!(!sets.legacy.is_empty(), "no legacy vectors in {path}");
+        assert!(!sets.cidv1.is_empty(), "no cidv1 vectors in {path}");
+        for v in &sets.legacy {
+            assert_eq!(
+                legacy_content_hash(&v.input),
+                v.output,
+                "legacy hash vector {:?} failed",
+                v.name
+            );
+        }
+        for v in &sets.cidv1 {
+            assert_eq!(
+                content_hash(&v.input),
+                v.output,
+                "content_hash (cidv1) vector {:?} failed",
+                v.name
+            );
+            assert_eq!(
+                cidv1_content_hash(&v.input),
+                v.output,
+                "cidv1 hash vector {:?} failed",
+                v.name
+            );
+        }
     }
 
     #[test]
