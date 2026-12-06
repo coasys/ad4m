@@ -58,9 +58,9 @@ export function adminRotationStep(
 /**
  * The key ring after a `/keys` read or open failed (network, server, a locked
  * agent). The keys already held are still the room's keys: a loaded ring
- * stays loaded, so commits still encrypt and inbound links still open. Catch-up
- * re-reads `/keys` while any link is held, so dropping the ring here would
- * turn one failed read into refused commits and held links. Only a ring that
+ * stays loaded, so commits still encrypt and inbound entries still open. The
+ * pull re-reads `/keys` while any entry is held, so dropping the ring here would
+ * turn one failed read into refused commits and held entries. Only a ring that
  * never loaded becomes "error".
  */
 export function afterFailedKeyRead(

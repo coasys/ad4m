@@ -7,7 +7,6 @@ import type {
     SfuQualityPreference,
     SfuParticipantInfo,
     SfuStatus,
-    IceServer,
 } from "./SfuTypes"
 
 export type SessionTopology = "mesh" | "sfu" | "auto"
@@ -92,10 +91,12 @@ export interface SessionCreateOptions {
     neighbourhoodUrl?: string
     /** The neighbourhood's call config. With `topology: "auto"`, its mode decides: any SFU mode
      *  runs through the SFU, `mesh` stays peer-to-peer. Passing one is the app's statement that
-     *  every member reaches the same SFU. */
+     *  every member reaches the same SFU.
+     *
+     *  Its `iceServers` (the executor's `sfu_ice_servers`, as `sfuConfig()` reads them) are a
+     *  mesh call's ICE servers. An SFU call reads the executor's again for each new connection,
+     *  and uses these only while no read has answered. With none, public STUN. */
     sfuConfig?: SfuConfig
-    /** NAT traversal for both paths, each server as given. Takes precedence over `sfuConfig.iceServers`. */
-    iceServers?: IceServer[]
     /**
      * The device this session calls from: a join from the same device replaces this agent's
      * earlier session (another tab); another device joins beside it, as a participant of its own.
@@ -110,8 +111,8 @@ interface SessionImplConfig {
     agentDid: string
     neighbourhoodUrl: string
     topology: SessionTopology
+    /** See `SessionCreateOptions.sfuConfig`. */
     sfuConfig?: SfuConfig
-    iceServers?: IceServer[]
     /** See `SessionCreateOptions.deviceId`. */
     deviceId?: string
     /** Signalling channel for mesh topology — required when topology resolves to mesh. It must
@@ -224,7 +225,7 @@ function sameDeviceChannel(agentDid: string, device: string, roomId: string): Br
 export function createSession(config: SessionImplConfig): Session {
     const {
         api, roomId, agentDid, neighbourhoodUrl,
-        topology, sfuConfig, iceServers, deviceId,
+        topology, sfuConfig, deviceId,
         channel, setOnlineStatus, ownOnlineStatus, onlineAgents,
         localSfuStatus, sfuServesAllMembers,
     } = config
@@ -618,33 +619,11 @@ export function createSession(config: SessionImplConfig): Session {
                     )
                 }
 
-                // Build effective ICE servers for the mesh path, using the
-                // same precedence as the SFU path: explicit iceServers →
-                // sfuConfig.iceServers → MeshManager default.
-                const meshIce: RTCIceServer[] = []
-                if (iceServers && iceServers.length > 0) {
-                    for (const s of iceServers) {
-                        meshIce.push({
-                            urls: s.urls,
-                            ...(s.username ? { username: s.username } : {}),
-                            ...(s.credential ? { credential: s.credential } : {}),
-                        })
-                    }
-                } else if (sfuConfig?.iceServers && sfuConfig.iceServers.length > 0) {
-                    for (const s of sfuConfig.iceServers) {
-                        meshIce.push({
-                            urls: s.urls,
-                            ...(s.username ? { username: s.username } : {}),
-                            ...(s.credential ? { credential: s.credential } : {}),
-                        })
-                    }
-                }
-
                 const mesh = new MeshManager({
                     channel,
                     callId: roomId,
                     selfId: selfPeer,
-                    ...(meshIce.length > 0 ? { iceServers: meshIce } : {}),
+                    iceServers: sfuConfig?.iceServers,
                     onNetworkChange: (cb: () => void) => api.onNetworkChange(cb),
                 })
                 meshManager = mesh
@@ -684,11 +663,7 @@ export function createSession(config: SessionImplConfig): Session {
             }
 
             // SFU path — this executor's SFU.
-            const iceConfig = iceServers && iceServers.length > 0
-                ? { servers: iceServers.map(s => ({ urls: s.urls, ...(s.username ? { username: s.username } : {}), ...(s.credential ? { credential: s.credential } : {}) })) }
-                : undefined
-
-            const manager = new SfuManager(api, roomId, agentDid, neighbourhoodUrl, iceConfig, sfuConfig, device)
+            const manager = new SfuManager(api, roomId, agentDid, neighbourhoodUrl, sfuConfig, device)
             sfuManager = manager
             wireSfuEvents(manager)
 

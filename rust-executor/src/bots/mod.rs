@@ -36,7 +36,7 @@ use ts_rs::TS;
 
 use crate::api::guards::{Guard, Owner};
 use crate::api::ws_handler::WsRpcError;
-use crate::db::BotRow;
+use crate::db::{BotGrantRow, BotRow};
 use crate::identity::bot_key::{BotKey, BotKeyError};
 use crate::identity::verdict::KeyVerdict;
 use crate::types::RequestContext;
@@ -127,7 +127,7 @@ pub enum Reach {
     /// (dispatch logs that refusal).
     Own,
     /// An action, in the space `space` (a perspective's UUID, or a neighbourhood URL to
-    /// join); `None` for a read of public data that names no space (an expression).
+    /// join); `None` only for the refused watch of every perspective ([`admit_watch`]).
     Action {
         action: BotAction,
         space: Option<Space>,
@@ -156,14 +156,6 @@ impl Space {
 
 /// Methods on the bot's own agent and session, beside the [`Guard::Open`] ones.
 const OWN: &[&str] = &["agent.get", "agent.status"];
-
-/// Methods that read public data and name no space: allowed with `read`.
-const READS_WITHOUT_SPACE: &[&str] = &[
-    "expression.get",
-    "expression.getMany",
-    "expression.getRaw",
-    "expression.interactions",
-];
 
 /// Joins: the method and the param that holds the neighbourhood URL.
 const JOINS: &[(&str, &str)] = &[("neighbourhood.join", "url")];
@@ -199,12 +191,6 @@ pub const BOT_MCP_TOOLS: &[&str] = &[
 pub fn reach(method: &str, guard: &Guard, params: &Value) -> Reach {
     if matches!(guard, Guard::Open) || OWN.contains(&method) {
         return Reach::Own;
-    }
-    if READS_WITHOUT_SPACE.contains(&method) {
-        return Reach::Action {
-            action: BotAction::Read,
-            space: None,
-        };
     }
     if let Some((_, param)) = JOINS.iter().find(|(name, _)| *name == method) {
         return match params.get(*param).and_then(Value::as_str) {
@@ -287,6 +273,19 @@ pub fn now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Whether the grant `new` lets the bot do anything `old` did not: a space or an action added,
+/// a later expiry (no expiry is the latest), or a paused grant made active. Spaces are compared
+/// as written. A change that widens needs the operator or a user's login (`bot.setGrant`).
+pub fn widens(old: &BotGrantRow, new: &BotGrantRow) -> bool {
+    let added = |new: &[String], old: &[String]| new.iter().any(|item| !old.contains(item));
+    let later = old
+        .expires
+        .is_some_and(|old| new.expires.is_none_or(|new| new > old));
+    let resumed =
+        old.state != GrantState::Active.as_str() && new.state == GrantState::Active.as_str();
+    added(&new.spaces, &old.spaces) || added(&new.can, &old.can) || later || resumed
 }
 
 /// The grant's half of the decision: revoked, the method, paused, expired, the action, the
@@ -606,7 +605,7 @@ async fn decide_at(
     let Reach::Action { action, .. } = reach else {
         return Ok(());
     };
-    decide_key(bot_key_of(bot).await, *action, now)?;
+    decide_key(bot_key_of(bot, *action).await, *action, now)?;
     decide_reason(*action, reason)
 }
 
@@ -675,7 +674,7 @@ pub async fn delivery(did: &str, perspective: Option<&str>) -> Delivery {
         if bot.grant.state == GrantState::Revoked.as_str() {
             return Delivery::End;
         }
-        return match bot_key_of(&bot).await {
+        return match bot_key_of(&bot, BotAction::Read).await {
             Ok(key) if matches!(key.verdict, KeyVerdict::Revoked | KeyVerdict::NotInLog) => {
                 Delivery::End
             }
@@ -693,8 +692,9 @@ pub async fn delivery(did: &str, perspective: Option<&str>) -> Delivery {
     }
 }
 
-/// What the owner's log says about `bot`'s key.
-async fn bot_key_of(bot: &BotRow) -> Result<BotKey, BotKeyError> {
+/// What the owner's log says about `bot`'s key, for `action`: a write or a join reads the
+/// store now (`bot_key_now`); a read serves the cached log up to `BOT_KEY_MAX_AGE`.
+async fn bot_key_of(bot: &BotRow, action: BotAction) -> Result<BotKey, BotKeyError> {
     #[cfg(test)]
     if let Some(key) = TEST_KEYS
         .read()
@@ -706,7 +706,10 @@ async fn bot_key_of(bot: &BotRow) -> Result<BotKey, BotKeyError> {
     match crate::identity::service() {
         Ok(identity) => {
             let key = bot.did.strip_prefix("did:key:").unwrap_or(&bot.did);
-            identity.bot_key(&bot.owner, key).await
+            match action {
+                BotAction::Read => identity.bot_key(&bot.owner, key).await,
+                BotAction::Write | BotAction::Join => identity.bot_key_now(&bot.owner, key).await,
+            }
         }
         Err(_) => Err(BotKeyError::StoreUnavailable),
     }

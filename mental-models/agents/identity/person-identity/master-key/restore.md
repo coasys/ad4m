@@ -14,12 +14,12 @@ read the log and the record ──► the person picks the devices to lock out
 rotate ──► revoke the picked keys ──► link this device ──► write the record
 ```
 
-1. `RestoreFlow::start` derives master #0 and asks `identity.keyOwner` which log lists it. The answer comes from the store's key index, so the flow checks the log: it lists that key as master #0, and the words derive its current master key. Else the answer is `NotTheseWords`.
+1. `RestoreFlow::start` derives master #0 and asks `identity.keyOwner` which log lists it. The answer comes from the store's key index, so the flow checks the log: it lists that key as master #0, and the words derive its current master key. Else the answer is `NotTheseWords`. The log read is the master-key read, so the vault's used-head mark rises before the record GET.
 2. The flow reads the [Private record](../store-data/private-record.md) with the recovery key. When it cannot, it shows the devices by key id (`record_error`).
-3. The list holds the device keys that are valid at the head, without this device's own. For the lock-out, a desktop app, a phone app, a browser and an unnamed device start ticked. A server, a community host, Coasys cloud and a bot start unticked (`locked_out_by_default`).
-4. `finish` publishes a [Rotation](rotation.md) that unlinks the picked keys. Then it publishes their `revoke`, signed by the new master key, with the person's `since`. A `since` later than now is refused before the rotation.
+3. The list holds the device keys that are valid at the head, without this device's own. Each shows what the log says (key id, the seq that added it, whether it may keep the master key) beside the record's name and kind. Every one starts ticked for the lock-out, because any linked device can write the record.
+4. When this computer already speaks for another identity, `finish` refuses (`HasIdentity`) before it publishes anything. Otherwise it publishes a [Rotation](rotation.md) that unlinks the picked keys. Like each rotation, it refuses a log that ends before a master key that the key index lists (`LogBehind`). Then it publishes their `revoke`, signed by the new master key, with the person's `since`. A `since` later than now is refused before the rotation.
 5. After a revoke that failed (`RotatedNotRevoked`), `revoke_locked_out` publishes it. Until then the flow does not link this device.
-6. The flow then keeps the new key in the vault. When the log does not list this device's key, the flow links it: a `device` offer bound to that key, which the device claims with `canKeepMaster` ([Joining](../joining.md), [Custody channel](../client-flows/custody-channel.md), [ViaStore](../client-flows/via-store.md)). A key that the log lists but that is no longer valid cannot join again. The key of another identity is refused (`HasIdentity`). When the claim is held (a desktop first run), the flow calls `identity.acceptJoin` before it publishes the `add`. A listed device gets its custody note intent before the vault keeps the key. A device that links here gets its receipt after the link ([Copies](copies.md)).
+6. The flow then keeps the new key in the vault. When the log does not list this device's key, the flow links it: a `device` offer bound to that key, which the device claims with `canKeepMaster` ([Joining](../joining.md), [Custody channel](../client-flows/custody-channel.md), [ViaStore](../client-flows/via-store.md)). A key that the log lists but that is no longer valid cannot join again. The key of another identity is refused (`HasIdentity`). When the claim is held (a desktop first run, a phone), the flow calls `identity.acceptJoin` before it publishes the `add`. A listed device gets its custody note intent before the vault keeps the key. A device that links here gets its receipt after the link ([Copies](copies.md)).
 7. Last, it writes the record with this device and sends the new key to the other holders, as a rotation does, but to no revoked key.
 8. A failure after the revoke is in `Restored::enrolled`. `enrol` runs these steps again without a second rotation, while the master key of the restore is still current. When the flow is dropped, the seed of the words is wiped.
 
@@ -27,7 +27,7 @@ rotate ──► revoke the picked keys ──► link this device ──► wri
 
 <details><summary>Where in the code</summary>
 
-- [ad4m-identity-client/src/flows/restore.rs](../../../../../ad4m-identity-client/src/flows/restore.rs): `RestoreFlow`, `locked_out_by_default`, `Restored`.
+- [ad4m-identity-client/src/flows/restore.rs](../../../../../ad4m-identity-client/src/flows/restore.rs): `RestoreFlow`, `ListedDevice`, `Restored`.
 - [rust-executor/src/identity/service.rs](../../../../../rust-executor/src/identity/service.rs): `key_owner` (`identity.keyOwner`).
 
 </details>

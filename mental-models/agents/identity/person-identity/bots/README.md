@@ -17,7 +17,7 @@ A **bot** is a managed agent that acts for a person under a **bot grant** that t
  open_bot (BotScope) ──► offer ◄──── claim ───────── bot.createAgent { name, offer }
  same match code ◄────── operator or app ◄────────── did, token, match code
  confirm ──────────────► log: add with the bot mark
-                         operator or app ──────────► bot.setGrant (spaces, can, state)
+                         operator or owner ────────► bot.setGrant (spaces, can, state)
                          bot (its token) ──────────► each call: grant, then log, then method guard
 ```
 
@@ -41,7 +41,7 @@ The SDK calls are `Ad4mClient.bot` ([TypeScript SDK](../../../interfaces/typescr
 - [rust-executor/src/api/bots_ws.rs](../../../../../rust-executor/src/api/bots_ws.rs): the `bot.*` methods and their guards.
 - [rust-executor/src/db/bots.rs](../../../../../rust-executor/src/db/bots.rs): `BotRow`, `BotGrantRow`, the activity log table.
 - [rust-executor/src/identity/claim.rs](../../../../../rust-executor/src/identity/claim.rs): `claim_for_agent`.
-- [rust-executor/src/identity/bot_key.rs](../../../../../rust-executor/src/identity/bot_key.rs): `IdentityService::bot_key`.
+- [rust-executor/src/identity/bot_key.rs](../../../../../rust-executor/src/identity/bot_key.rs): `IdentityService::bot_key`, `bot_key_now`.
 - [ad4m-identity-client/src/flows/link.rs](../../../../../ad4m-identity-client/src/flows/link.rs): `LinkFlow::open_bot`.
 - [core/src/bot/BotClient.ts](../../../../../core/src/bot/BotClient.ts): `BotClient`.
 

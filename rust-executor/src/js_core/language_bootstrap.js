@@ -85,6 +85,10 @@ if (typeof globalThis.LANGUAGE_CONTROLLER === "object" && globalThis.LANGUAGE_CO
     globalThis.LANGUAGE_CONTROLLER.readStorageFile = function(path) {
         return storageRead(String(path));
     };
+    // The host seals a file in the language's folder and replaces it atomically
+    // (a temporary file, then a rename). A file outside that folder, which only a
+    // system language may name, and only under the working directory, is written
+    // in the clear the same way.
     globalThis.LANGUAGE_CONTROLLER.writeStorageFile = function(path, content) {
         storageWrite(String(path), String(content));
     };
@@ -429,6 +433,7 @@ async function initLanguage(contextJson) {
         "perspectiveCommit",
         // Perspective-sync
         "perspectiveSyncSync", "perspectiveSyncRender", "perspectiveSyncCurrentRevision",
+        "perspectiveSyncMissing",
         // Perspective-query
         "perspectiveQuerySupportedKinds", "perspectiveQueryRun",
         // Peers

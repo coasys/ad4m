@@ -146,6 +146,7 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
         data: { kind: 'not-reachable', from: 'identified', to: 'nowhere' },
     } }),
     'perspective.getSubjectData': '{"name":"test"}',
+    'perspective.getLinkedExpression': { author: 'did:key:z6MkAlice', data: '"note"' },
     'perspective.createBatch': 'batch-id-1',
     'perspective.commitBatch': { additions: [], removals: [] },
     'perspective.subscribe': { subscriptionId: 'sub-1', result: [{ s: 'a' }], revision: 0 },
@@ -1383,6 +1384,14 @@ describe('BotClient', () => {
         expect(lastRpcCall!.type).toBe('bot.setGrant');
         expect(Object.keys(lastRpcCall!.params).sort()).toEqual(['bot', 'can', 'spaces', 'state', 'version']);
         expect(lastRpcCall!.params.can).toEqual(['read']);
+    });
+
+    test('a bot reads an expression through a perspective of its grant', async () => {
+        const proxy = await ad4m.perspective.byUUID('uuid-1');
+        const expression = await proxy!.getLinkedExpression('lang://address');
+        expect(lastRpcCall!.type).toBe('perspective.getLinkedExpression');
+        expect(lastRpcCall!.params).toEqual({ uuid: 'uuid-1', url: 'lang://address' });
+        expect(expression!.data).toBe('"note"');
     });
 
     test('log() sends the bot and the page', async () => {

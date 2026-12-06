@@ -12,6 +12,10 @@ REST/WS shim. Split plan: spec item 6.
 | `GET /metrics` | `metrics.rs` | Prometheus text of `crate::metrics::snapshot()`. Operator only (the `Guard::Operator` rule through the `RequestContext` extractor): 403 to every other caller, 401 for a token that opens no session. Users and perspectives are labels, so the output is personal data |
 | `/v1/*`, `/api/v1/openai/v1/*` | `openai_compat/router.rs` | chat/completions, embeddings, audio (`audio/transcriptions` passes through to the model's endpoint), realtime WS (`input_audio_buffer.commit` = one utterance) |
 
+Every connection the API accepts, cleartext or TLS, has `TCP_NODELAY` set. The socket writes
+small frames back to back, and with Nagle's algorithm on, the second frame waits for the
+client's delayed ACK (about 40 ms on Linux). A new listener must set it too.
+
 ## Handler modules
 
 `*_ws.rs`, one per RPC namespace: `agent`, `ai`, `expressions`, `hosting`,
@@ -94,7 +98,7 @@ writes it, and so does `bots::admit_watch` (a refused `events.watch`).
 | `Operator` | no capability; `ctx.is_operator()` (the admin credential, or no token on a loopback listener of an executor without one), else 403 "Admin credential required" (`guards::OPERATOR_ONLY`), whatever the caller's capabilities |
 | `Cap(cap)` | none: any caller holding `cap`. An anonymous caller holds only the anonymous set (request a capability, redeem it, sign up, log in, verify an email); the handler acts on `ctx.acts_as()` |
 | `Executor(cap)` | the operator or a grant on the main agent: 403 naming the method to a session on a managed agent, whatever its capabilities, and to an anonymous caller. A grant on the main agent passes (D5): WE web administers a local executor with an app token holding `*` |
-| `UserOrOperator(cap)` | the operator, or a session on a managed agent (a user, or an app the user approved): 403 "<method> for the main agent needs the admin credential" to a grant on the main agent, whatever its capabilities, and to an anonymous caller. For calls that bind the caller's agent for good (`identity.cosignIncept`, `identity.publish`) or speak for this device to its identity's other devices (`identity.postRequest`, `identity.deleteRequest`): every app holds their capabilities by default |
+| `UserOrOperator(cap)` | the operator, or a session on a managed agent (a user, or an app the user approved): 403 "<method> for the main agent needs the admin credential" to a grant on the main agent, whatever its capabilities, and to an anonymous caller. For calls that bind the caller's agent for good (`identity.cosignIncept`, `identity.publish`) or speak for this device to its identity's other devices (`identity.record`, `identity.recordPut`, `identity.requests`, `identity.postRequest`, `identity.deleteRequest`): every app holds their capabilities by default |
 | `UserLoginOrOperator(cap)` | the operator, or a user's own session on a managed agent (`LiveGrant::is_login`: a password login, which answers no capability request, or a key session, whose key binding is not delegated): 403 "<method> may not be called by an app, a user must call it" to an app the user approved, though it holds the capability; 403 "<method> for the main agent needs the admin credential" to a grant on the main agent and to an anonymous caller. For a call that ends the device's key for good (`identity.unlinkSelf`) |
 | `Owns { cap, id, owner }` | the resource `id` reads from the params exists and the operator or the session's agent owns it (`guards::owns`), else 404, missing or not |
 
@@ -151,7 +155,7 @@ move the whole data folder. `agent.import` is not local only either — but it i
 implemented: its handler answers "Agent import not yet implemented". The guard table marks
 the local-only methods "local only". `runtime.setConfig` is not local only as a whole: it refuses each `machine` key to a caller
 off this machine (`config_rpc`). `identity.custodyStatus`, `identity.inboxSealed` (the
-joined inbox still sealed to the custody service's key), the custody key in
+joined inbox still sealed to the custody service's key), `identity.signHolderFact`, the custody key in
 `identity.claimOffer` and `identity.prepareDevice` (when they carry a custody key), and, with the
 channel on, `identity.inboxAck` add the
 custody channel's own check (`identity::custody::admit`: the custody credential on a loopback
@@ -223,7 +227,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-261 methods: Cap 89, CapAnyPointer 1, Executor 48, Open 10, Operator 44, Owns 64, UserLoginOrOperator 1, UserOrOperator 4. Local only (the operator on this machine): 17.
+263 methods: Cap 89, CapAnyPointer 1, Executor 45, Open 10, Operator 45, Owns 65, UserLoginOrOperator 1, UserOrOperator 7. Local only (the operator on this machine): 18.
 
 | Method | Guard |
 |---|---|
@@ -290,10 +294,10 @@ the guard checked:
 | `ai.updateModel` | `Executor(artificial intelligence:UPDATE)` |
 | `ai.updateTask` | `Owns(Task task.taskId, artificial intelligence:CREATE)` |
 | `bot.createAgent` | `Executor(agent:UPDATE)` |
-| `bot.grant` | `Executor(agent:READ)` |
-| `bot.list` | `Executor(agent:READ)` |
+| `bot.grant` | `Cap(agent:READ)` |
+| `bot.list` | `Cap(agent:READ)` |
 | `bot.log` | `Executor(agent:READ)` |
-| `bot.setGrant` | `Executor(agent:UPDATE)` |
+| `bot.setGrant` | `Cap(agent:UPDATE)` |
 | `expression.create` | `Cap(expression:CREATE)` |
 | `expression.get` | `Cap(expression:READ)` |
 | `expression.getMany` | `Cap(expression:READ)` |
@@ -325,12 +329,13 @@ the guard checked:
 | `identity.postRequest` | `UserOrOperator(agent:UPDATE)` |
 | `identity.prepareDevice` | `Operator`, local only |
 | `identity.publish` | `UserOrOperator(agent:UPDATE)` |
-| `identity.record` | `Cap(agent:READ)` |
-| `identity.recordPut` | `Cap(agent:UPDATE)` |
+| `identity.record` | `UserOrOperator(agent:READ)` |
+| `identity.recordPut` | `UserOrOperator(agent:UPDATE)` |
 | `identity.rekey` | `Operator`, local only |
-| `identity.requests` | `Cap(agent:READ)` |
+| `identity.requests` | `UserOrOperator(agent:READ)` |
 | `identity.resetLog` | `Operator` |
 | `identity.resolve` | `Cap(agent:READ)` |
+| `identity.signHolderFact` | `Operator`, local only |
 | `identity.status` | `Cap(agent:READ)` |
 | `identity.unlinkSelf` | `UserLoginOrOperator(agent:UPDATE)` |
 | `identity.unwrapRecordKey` | `Operator`, local only |
@@ -369,6 +374,7 @@ the guard checked:
 | `perspective.flowStates` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.flowValidOutputs` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.get` | `Owns(Perspective uuid, perspective:READ)`, 404 → `null` |
+| `perspective.getLinkedExpression` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.getSubjectData` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.interpretationOverlays` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.linkMutations` | `Owns(Perspective uuid, perspective:UPDATE)` |

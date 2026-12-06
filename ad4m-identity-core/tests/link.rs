@@ -257,10 +257,13 @@ fn the_match_code_is_the_same_on_both_sides_and_names_the_key() {
     let log = Log::new();
     let scid = log.chain.state().scid.clone();
     let claim = link_claim(&log, 2, false);
-    let holder = match_code(&scid, &link_offer_id(), &claim.device_key);
-    let device = match_code(&scid, &claim.offer_id, &mk(&dev(2)));
+    let holder = match_code(&scid, &link_offer_id(), &claim.device_key, None);
+    let device = match_code(&scid, &claim.offer_id, &mk(&dev(2)), None);
     assert_eq!(holder, device);
-    assert_ne!(holder, match_code(&scid, &link_offer_id(), &mk(&dev(3))));
+    assert_ne!(
+        holder,
+        match_code(&scid, &link_offer_id(), &mk(&dev(3)), None)
+    );
 }
 
 fn claimed(log: &Log, n: u32) -> ClaimView {
@@ -560,7 +563,8 @@ fn a_device_string_up_to_the_envelope_limit_parses_and_a_longer_one_is_refused()
     // The largest device string with an empty store: the room left for the store's URL.
     let worst = DeviceString {
         sign: ad4m_hash_chain::encode_ed25519_multikey(&[0xff; 32]),
-        enc: ad4m_identity_core::encode_x25519_multikey(&[0xff; 32]),
+        // The high bytes of the largest canonical key.
+        enc: ad4m_identity_core::encode_x25519_multikey(&[0x7e; 32]),
         r: bs58::encode([0xff; 16]).into_string(),
         exp: ad4m_hash_chain::MAX_SAFE_INTEGER,
         hint: Some("\u{1}".repeat(HINT_MAX_CHARS)),

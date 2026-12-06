@@ -18,6 +18,7 @@ use ad4m_hash_chain::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use zeroize::Zeroizing;
 
 use crate::domain::{signing_bytes, verify_signed, DomainError};
 use crate::event::{BotScope, Event, KeyLife, Op, BOT_ACTIONS};
@@ -261,9 +262,16 @@ fn b58_exact(text: &str, len: usize, text_max: usize) -> Option<Vec<u8>> {
         .filter(|bytes| bytes.len() == len)
 }
 
-/// The secret `s` from its base58btc text, if it is 32 bytes.
-pub fn decode_secret(s: &str) -> Option<[u8; SECRET_LEN]> {
-    b58_exact(s, SECRET_LEN, SECRET_TEXT_MAX).and_then(|b| b.try_into().ok())
+/// The secret `s` from its base58btc text, if it is 32 bytes. Decoded straight into a buffer
+/// that is wiped when dropped: the same text form carries a master key in the inbox.
+pub fn decode_secret(s: &str) -> Option<Zeroizing<[u8; SECRET_LEN]>> {
+    if s.len() > SECRET_TEXT_MAX {
+        return None;
+    }
+    let mut secret = Zeroizing::new([0u8; SECRET_LEN]);
+    // `onto` a slice refuses a longer value; a shorter one gives a smaller count.
+    let len = bs58::decode(s).onto(&mut secret[..]).ok()?;
+    (len == SECRET_LEN).then_some(secret)
 }
 
 /// The offer commit: `multihash_b58(sha256("coasys:offer" ‖ s))`.
@@ -530,23 +538,33 @@ pub fn check_secret(offer: &Offer, c: &Claim) -> bool {
     decode_secret(&c.s).is_some_and(|s| offer_commit(&s) == offer.commit)
 }
 
-/// The bytes the match code hashes: `JCS({scid, offerId, deviceKey, domain: "coasys:match"})`.
-pub fn match_input(scid: &str, offer_id: &str, device_key: &str) -> Vec<u8> {
-    let value = json!({
+/// The bytes the match code hashes: `JCS({scid, offerId, deviceKey, domain: "coasys:match"})`,
+/// with `r` added on the device-string path. On that path the sender of a ticket picks `scid`
+/// and `offerId` after it has seen the device key, so without a secret it could grind a code
+/// equal to the one the person's other device shows. `r` is the device string's secret, which
+/// the holder has from the QR code and the store never sees, so only a holder that scanned the
+/// code can compute the code. The offer-string path (the device scans the holder's offer, so the
+/// offer id is fixed first) passes `None`.
+pub fn match_input(scid: &str, offer_id: &str, device_key: &str, r: Option<&str>) -> Vec<u8> {
+    let mut value = json!({
         "scid": scid,
         "offerId": offer_id,
         "deviceKey": device_key,
         "domain": MATCH_LABEL,
     });
+    if let Some(r) = r {
+        value["r"] = json!(r);
+    }
     canonical_json(&value)
         .expect("an object of strings has a canonical form")
         .into_bytes()
 }
 
 /// The match code both devices show: the first 6 characters of base32 (RFC 4648, no padding) of
-/// `sha256(match_input)`, as two groups of three (`"R7K Q2M"`, 30 bits).
-pub fn match_code(scid: &str, offer_id: &str, device_key: &str) -> String {
-    let digest = sha256(&match_input(scid, offer_id, device_key));
+/// `sha256(match_input)`, as two groups of three (`"R7K Q2M"`, 30 bits). `r` is the device
+/// string's `r` on the device-string path ([`match_input`]).
+pub fn match_code(scid: &str, offer_id: &str, device_key: &str, r: Option<&str>) -> String {
+    let digest = sha256(&match_input(scid, offer_id, device_key, r));
     let code = base32(&digest[..4]);
     format!("{} {}", &code[0..3], &code[3..6])
 }
@@ -783,14 +801,14 @@ mod tests {
 
     #[test]
     fn match_code_is_two_groups_of_three() {
-        let code = match_code("QmScid", "offer", "z6MkKey");
+        let code = match_code("QmScid", "offer", "z6MkKey", None);
         assert_eq!(code.len(), 7);
         assert_eq!(&code[3..4], " ");
         assert!(code
             .chars()
             .filter(|c| *c != ' ')
             .all(|c| BASE32.contains(&(c as u8))));
-        assert_ne!(code, match_code("QmScid", "offer", "z6MkOther"));
+        assert_ne!(code, match_code("QmScid", "offer", "z6MkOther", None));
     }
 
     #[test]

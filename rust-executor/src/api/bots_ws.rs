@@ -1,7 +1,11 @@
-//! The `bot.*` WS RPC calls with their guards. All act on the executor's bots, so the operator
-//! or an app on the main agent calls them (`Guard::Executor`), never a managed session: a bot
-//! never sets its own grant. An app on the main agent sees only the bots of the main agent's
-//! identity. The work is in `bots::service`.
+//! The `bot.*` WS RPC calls with their guards. The work is in `bots::service`, which shows a
+//! caller other than the operator only the bots owned by the identity of the agent it acts as.
+//!
+//! `bot.setGrant`, `bot.grant` and `bot.list` are `Guard::Cap`, so the owner of a bot reaches
+//! them from a managed session too. An app there or on the main agent may narrow, pause or
+//! revoke; only the operator or a user's login widens (`bots::widens`). `bot.createAgent` and
+//! `bot.log` take the operator or a grant on the main agent (`Guard::Executor`). A bot never
+//! sets its own grant: no `bot.*` method is in any grant (`bots::reach`).
 
 use std::sync::Arc;
 
@@ -49,20 +53,21 @@ async fn log(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcErro
 pub fn register_ws_handlers(map: &mut HandlerMap) {
     // Makes a managed agent and claims a bot offer with its key. A bot acts for a person, so
     // this takes `agent:UPDATE` (as `identity.openOffer`), never a sign-up's capability:
-    // `user.create`'s is the anonymous caller's too. It does not check whose offer it is. For
-    // an app on the main agent, `bot.list` and the calls on one bot cover only the bots that
-    // the main agent's identity owns.
+    // `user.create`'s is the anonymous caller's too. It does not check whose offer it is.
     map.method::<CreateBotParams, CreatedBot>("bot.createAgent", create_agent)
         .long()
         .guard(Guard::Executor(AGENT_UPDATE_CAPABILITY.clone()));
+    // The owner's own session: the capability, then `bots::service` checks the owner (404)
+    // and, for a change that widens, the operator or a login (403).
     map.method::<SetGrantParams, BotAgent>("bot.setGrant", set_grant)
-        .guard(Guard::Executor(AGENT_UPDATE_CAPABILITY.clone()));
+        .guard(Guard::Cap(AGENT_UPDATE_CAPABILITY.clone()));
+    // What a change of the grant starts from (its version): the same owner check.
     map.method::<BotParams, BotAgent>("bot.grant", grant)
         .read()
-        .guard(Guard::Executor(AGENT_READ_CAPABILITY.clone()));
+        .guard(Guard::Cap(AGENT_READ_CAPABILITY.clone()));
     map.method::<NoParams, Vec<BotAgent>>("bot.list", list)
         .read()
-        .guard(Guard::Executor(AGENT_READ_CAPABILITY.clone()));
+        .guard(Guard::Cap(AGENT_READ_CAPABILITY.clone()));
     map.method::<BotLogParams, Vec<BotActivity>>("bot.log", log)
         .read()
         .guard(Guard::Executor(AGENT_READ_CAPABILITY.clone()));

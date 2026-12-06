@@ -19,7 +19,7 @@ flow ──► ViaExecutor ─────┼─► WithEncKey ──► executo
 ```
 
 1. `ViaExecutor` holds the typed `identity.*` calls of the flows, over an `ExecutorRpc`.
-2. With the `ws` feature, the WebSocket RPC client of an executor is an `ExecutorRpc`. `WithEncKey` wraps one for a custody service ([Custody channel](custody-channel.md)). `ViaStore` is one without an executor. Only `WithEncKey` and `ViaStore` answer `identity.takeMaster`.
+2. With the `ws` feature, the WebSocket RPC client of an executor is an `ExecutorRpc`. `WithEncKey` wraps one for a custody service ([Custody channel](custody-channel.md)). `ViaStore` is one without an executor. The calls that answer a secret key are typed (`KeyCalls`): only `WithEncKey` and `ViaStore` give the master key (`take_master`).
 3. The app also passes the **vault** that keeps the master key ([Master key](../master-key/README.md)), the clock and the random source.
 4. The flows create an identity, link a device ([Joining](../joining.md)), send and take the master key ([Device inbox](../store-data/device-inbox.md)), write the [Private record](../store-data/private-record.md), answer the [Request box](../store-data/request-box.md), revoke or unlink device keys, and [rotate](../master-key/rotation.md), [restore](../master-key/restore.md) or [remove](../master-key/copies.md) the master key.
 

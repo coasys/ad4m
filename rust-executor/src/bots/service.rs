@@ -7,12 +7,12 @@ use ad4m_identity_core::did_of;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use super::{now, remember, BotAction, GrantState, NOT_AUTHORIZED, NOT_IN_CAN};
+use super::{now, remember, widens, BotAction, GrantState, NOT_AUTHORIZED, NOT_IN_CAN};
 use crate::agent::capabilities::{
     get_user_default_capabilities, AuthInfo, DEFAULT_TOKEN_VALID_PERIOD,
 };
 use crate::agent::grants::Grants;
-use crate::agent::{did_for_context, AgentContext};
+use crate::agent::AgentContext;
 use crate::api::ws_handler::WsRpcError;
 use crate::db::{BotActivityRow, BotGrantRow, BotRow};
 use crate::db_backend::db_backend;
@@ -28,6 +28,8 @@ pub const LOG_PAGE_MAX: usize = 200;
 pub const LOG_PAGE_DEFAULT: usize = 50;
 /// The longest bot name.
 pub const NAME_MAX: usize = 64;
+/// A change that widens a grant, asked by an app.
+pub const LOGIN_REQUIRED: &str = "login-required";
 
 /// `bot.createAgent` params.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
@@ -225,18 +227,17 @@ async fn view(bot: &BotRow) -> BotAgent {
     }
 }
 
-/// The identity of the main agent, for a caller that is not the operator: an app on the main
-/// agent manages only the bots of that identity.
+/// For a caller that is not the operator, the identity of the agent it acts as: it manages only
+/// the bots of that identity. `Some("")`, which owns no bot, when it speaks for none.
 async fn caller_identity(ctx: &RequestContext) -> Option<String> {
     if ctx.is_operator() {
         return None;
     }
-    let main = did_for_context(&AgentContext::main_agent()).ok()?;
-    crate::identity::service()
-        .ok()?
-        .identity_of(&main)
-        .await
-        .or_else(|| Some(String::new()))
+    let identity = match ctx.session.acts_as_did() {
+        Some(agent) => crate::identity::service::identity_of_agent(&agent).await,
+        None => None,
+    };
+    Some(identity.unwrap_or_default())
 }
 
 fn visible(bot: &BotRow, identity: &Option<String>) -> bool {
@@ -304,7 +305,7 @@ pub async fn create(params: CreateBotParams) -> Result<CreatedBot, WsRpcError> {
     let agent = AgentContext::managed(did.clone());
     let claimed = identity
         .claims()
-        .claim_for_agent(&agent, &offer, None, Some(name.clone()), || Ok(false))
+        .claim_for_agent(&agent, &offer, None, Some(name.clone()), None, || Ok(false))
         .await;
     let refusal = match &claimed {
         Ok(result) if result.kind == OfferKind::Bot => None,
@@ -417,6 +418,14 @@ pub async fn set_grant(
         version: bot.grant.version + 1,
         updated_at: now(),
     };
+    // The write below replaces only the version `bot` was read at, so what this compares is
+    // what changes.
+    let user = ctx.is_operator() || ctx.session.grant().is_some_and(|g| g.is_login());
+    if !user && widens(&bot.grant, &grant) {
+        return Err(WsRpcError::forbidden(format!(
+            "{LOGIN_REQUIRED}: only the operator or a user's login widens a bot's grant, not an app"
+        )));
+    }
     if !db_backend()
         .set_bot_grant(&bot.did, &grant, bot.grant.version)
         .map_err(db_error)?

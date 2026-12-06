@@ -15,7 +15,7 @@
 //!   inbox and the record key here: the executor passes only sealed text.
 //! - `store` (feature `store`): `ViaStore`, the identity store's routes as an
 //!   [`executor::ExecutorRpc`] for a device with no executor (the phone), with its own
-//!   [`EncKey`]; its `identity.takeMaster` runs the same open, check and choice as
+//!   [`EncKey`]; its [`KeyCalls::take_master`] runs the same open, check and choice as
 //!   [`WithEncKey`] (`enc`'s `take_from`).
 //! - [`flows::revoke`]: a `revoke` signed by the current master key, published, with an
 //!   optional `since` for a lost or stolen key; or, with the 12 words, a `rotate` to master *n*+1
@@ -49,9 +49,11 @@ pub mod secret;
 pub mod store;
 pub mod vault;
 
+/// A key log's seq and the event hash there: what [`Vault::head_used`] answers.
+pub use ad4m_hash_chain::Head;
 pub use ad4m_identity_core::record::VaultId;
 pub use enc::{EncKey, EncOpenError, SealedInboxMessage, SoftEncKey, WithEncKey};
-pub use executor::{ExecutorRpc, RpcError, ViaExecutor};
+pub use executor::{ExecutorRpc, KeyCalls, RpcError, ViaExecutor};
 pub use secret::Secret;
 #[cfg(feature = "store")]
 pub use store::{
@@ -187,11 +189,16 @@ pub enum ClientError {
     #[error("the record lists no device {0}, so its master key cannot be marked")]
     NotListed(ad4m_identity_core::KeyId),
     /// Not written: the record already lists device `key_id`, and the write was to insert its
-    /// entry only while it was missing (a retry whose device got its entry in between).
+    /// entry only while it was missing (before a master-key push to a device that has one).
     #[error("the record already lists device {0}")]
     Listed(ad4m_identity_core::KeyId),
+    /// Not published: since this flow read the log, another flow of this vault signed an event
+    /// at `seq` or past it. The flow runs again on the newer log.
+    #[error("another flow signed the event at seq {seq} first: run this one again")]
+    SignedMeanwhile { seq: u64 },
     /// The store served the record's version `served`, under the highest version `seen` this
-    /// client already opened for the identity: a replayed older version, refused.
+    /// client accepted for the identity (a read that opened it, or a write the store's receipt
+    /// proved): a replayed older version, refused.
     #[error("the store served version {served} of the record, under version {seen} read before")]
     ServedRecordVersion { served: u64, seen: u64 },
     /// Not written: the stored record's recovery key waits for the current master to re-attest
@@ -199,9 +206,27 @@ pub enum ClientError {
     /// the record without it, which the store takes as no recovery key, so the words could no
     /// longer open it. A device holding the current master re-attests it with a master-signed
     /// write (`flows::master::reattest_recovery`, which `flows::master::refresh_master` makes
-    /// on its own), then the write goes through.
+    /// on its own), then the write goes through. Where the stored version's writer is also
+    /// refused (K17), its recovery key is never re-attested: only a write that brings the
+    /// words' recovery key (a restore, a rotation) passes.
     #[error("the record waits for the master to re-attest the recovery key")]
     RecoveryNeedsReattest,
+    /// The executor served a log whose head is `served`, under the head `used` this vault used
+    /// the master key at, or under the seq of an event the master key signed that no log showed
+    /// yet: an older log, refused before the master key signs or seals anything.
+    #[error("the executor served the log up to seq {served}, under seq {used} the master key was used at")]
+    ServedLog { served: u64, used: u64 },
+    /// The executor served a log that reaches `seq` with another event there than the head this
+    /// vault used the master key at, or than an event the master key signed that no log showed
+    /// yet: another branch of the log, or one where another event took that seq first, refused
+    /// as [`ClientError::ServedLog`] is.
+    #[error("the executor served another event at seq {seq} than the one the master key was used at or signed")]
+    ForkedLog { seq: u64 },
+    /// The answer to a record write does not prove it: it names another version, or its
+    /// receipt does not hold for the envelope written. The store may hold the write; the
+    /// client raises no mark from the answer.
+    #[error("the answer to the record write does not prove it: {0}")]
+    WriteReceipt(ad4m_identity_core::record::RecordError),
     /// The record's version moved under every write tried.
     #[error("the private record kept changing; try again")]
     RecordBusy,
@@ -214,6 +239,11 @@ pub enum ClientError {
     /// head).
     #[error("the log kept changing under the rotation; try again")]
     LogBusy,
+    /// Nothing signed: the log read ends before master #`index`, which the store's key index
+    /// lists for the identity, so a rotation built on it would take a position the log already
+    /// holds. Try again when the whole log is served.
+    #[error("the log read is behind: the key index already lists master #{index}")]
+    LogBehind { index: u32 },
     /// This device holds the only usable copy of the master key: no other device valid at the
     /// head that the log lets keep it holds it (per the record). Removing it would leave only the 12 words.
     #[error("this device holds the only copy of the master key")]

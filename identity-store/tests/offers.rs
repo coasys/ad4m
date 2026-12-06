@@ -80,8 +80,8 @@ async fn an_offer_is_claimed_listed_and_spent_once_by_its_add() {
     let view: ad4m_identity_core::link::ClaimView =
         serde_json::from_value(state["claim"].clone()).unwrap();
     assert_eq!(
-        match_code(&alice.scid(), &id, &view.device_key),
-        match_code(&alice.scid(), &id, &phone.sign_key())
+        match_code(&alice.scid(), &id, &view.device_key, None),
+        match_code(&alice.scid(), &id, &phone.sign_key(), None)
     );
 
     let progress_reply = progress(&t, &alice.scid(), &id, &phone.sign_key()).await;

@@ -9,6 +9,8 @@ pub mod ai_task_access_tests;
 #[cfg(test)]
 pub mod anonymous_access_tests;
 #[cfg(test)]
+pub mod bot_expression_tests;
+#[cfg(test)]
 pub mod connection_tests;
 #[cfg(test)]
 pub mod error_tests;
@@ -38,6 +40,8 @@ pub mod perspective_instances_ws_tests;
 pub mod protocol_tests;
 #[cfg(test)]
 pub mod query_stop_tests;
+#[cfg(test)]
+pub mod run_interpretation_mint_scopes_tests;
 #[cfg(test)]
 pub mod runtime_access_tests;
 #[cfg(test)]

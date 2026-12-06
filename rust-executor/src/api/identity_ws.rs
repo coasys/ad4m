@@ -18,13 +18,13 @@ use crate::agent::AgentContext;
 use crate::identity::types::{
     AcceptJoinParams, CancelJoinParams, ClaimOfferParams, ClaimOfferResult, CosignInceptParams,
     DeleteRequestParams, DeviceKeys, DeviceRequest, DeviceView, DidResolutionResult,
-    EndPreparedParams, IdentityLog, IdentityStatus, InboxAckParams, InboxEntry, InboxPutParams,
-    InboxStored, JoinAccepted, JoinCancelled, JoinStatus, JoinStatusParams, KeyOwner,
-    KeyOwnerParams, LogParams, OfferListing, OfferOpened, OffersParams, OpenOfferParams,
+    EndPreparedParams, HolderFact, IdentityLog, IdentityStatus, InboxAckParams, InboxEntry,
+    InboxPutParams, InboxStored, JoinAccepted, JoinCancelled, JoinStatus, JoinStatusParams,
+    KeyOwner, KeyOwnerParams, LogParams, OfferListing, OfferOpened, OffersParams, OpenOfferParams,
     PostRequestParams, PrepareDeviceParams, PreparedDevice, PreparedEnded, PublishParams,
     RecordKey, RecordParams, RecordPutParams, RecordStored, RequestPosted, RequestsParams,
-    ResetLogParams, ResolveParams, SealedInboxMessage, SignedHead, StoredRecord,
-    UnwrapRecordKeyParams,
+    ResetLogParams, ResolveParams, SealedInboxMessage, SignHolderFactParams, SignedHead,
+    StoredRecord, UnwrapRecordKeyParams,
 };
 use crate::types::RequestContext;
 
@@ -215,7 +215,8 @@ async fn accept_join(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, 
     answer(
         crate::identity::service()?
             .claims()
-            .accept_join(&AgentContext::main_agent(), &p.offer_id)?,
+            .accept_join(&AgentContext::main_agent(), &p.offer_id)
+            .await?,
     )
 }
 
@@ -327,6 +328,19 @@ async fn unwrap_record_key(params: Value, _ctx: Arc<RequestContext>) -> Result<V
     )
 }
 
+/// `identity.signHolderFact`: the custody channel's call. This device's word on whether it
+/// keeps the master key decides where the next one is sent and what counts as a copy, so only
+/// the custody service, which keeps that key, has the main agent's device key sign it.
+async fn sign_holder_fact(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    crate::identity::custody::admit(&ctx.session, crate::config::custody_channel_on())?;
+    let p: SignHolderFactParams = parse(params)?;
+    answer(
+        crate::identity::service()?
+            .sign_holder_fact(&AgentContext::main_agent(), &p)
+            .await?,
+    )
+}
+
 async fn requests(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let p: RequestsParams = parse(params)?;
     answer(
@@ -391,9 +405,9 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     // Signs with the agent's own device key, and publishes what the custody service signed.
     // Both can bind the agent to an identity for good, so for the main agent only the
     // operator: every app holds these
-    // capabilities by default. A user acts for their own agent. `identity.postRequest` and
-    // `identity.deleteRequest` below take the same guard: they speak for this device to the
-    // identity's other devices.
+    // capabilities by default. A user acts for their own agent. The private record and the
+    // request box below take the same guard: they speak for this device to the identity's
+    // other devices.
     map.method::<CosignInceptParams, Value>("identity.cosignIncept", cosign_incept)
         .guard(Guard::UserOrOperator(AGENT_SIGN_CAPABILITY.clone()));
     map.method::<PublishParams, SignedHead>("identity.publish", publish)
@@ -458,24 +472,30 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     // The private record and the request box of the agent's identity: reads and writes
     // signed by a key of the identity, or by the agent's own device key. A record write
     // carries an envelope a key of the identity signed, so the device's request only carries
-    // it.
+    // it. The executor signs with the agent's device key when the caller passes no request,
+    // and a post is signed by that key alone: each speaks for this device. Every app holds
+    // agent:READ and agent:UPDATE by default, so as for publish: for the main agent only the
+    // operator (and the custody service, `identity::custody::CUSTODY_METHODS`), and a user
+    // acts for their own agent.
     map.method::<RecordParams, Option<StoredRecord>>("identity.record", record)
         .read()
-        .guard(Guard::Cap(AGENT_READ_CAPABILITY.clone()));
+        .guard(Guard::UserOrOperator(AGENT_READ_CAPABILITY.clone()));
     map.method::<RecordPutParams, RecordStored>("identity.recordPut", record_put)
-        .guard(Guard::Cap(AGENT_UPDATE_CAPABILITY.clone()));
+        .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
     // The record key of the main agent's entry, opened in the wallet for the app on this
     // machine that reads the record through this executor: the operator here only.
     map.method::<UnwrapRecordKeyParams, RecordKey>("identity.unwrapRecordKey", unwrap_record_key)
         .local_only()
         .guard(Guard::Operator);
+    // The device key's own word on the master key it keeps, for its record entry: the custody
+    // channel only (`identity::custody::admit`), since only the custody service keeps that key.
+    // Another caller's entry carries no fact, so it is sent no master and counts as no copy.
+    map.method::<SignHolderFactParams, HolderFact>("identity.signHolderFact", sign_holder_fact)
+        .local_only()
+        .guard(Guard::Operator);
     map.method::<RequestsParams, Vec<DeviceRequest>>("identity.requests", requests)
         .read()
-        .guard(Guard::Cap(AGENT_READ_CAPABILITY.clone()));
-    // A post is signed by the agent's own device key alone, and so is a deletion that carries
-    // no request: both speak for this device to the identity's other devices. Every app holds
-    // agent:UPDATE by default, so as for publish: for the main agent only the operator, and a
-    // user acts for their own agent.
+        .guard(Guard::UserOrOperator(AGENT_READ_CAPABILITY.clone()));
     map.method::<PostRequestParams, RequestPosted>("identity.postRequest", post_request)
         .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
     map.method::<DeleteRequestParams, bool>("identity.deleteRequest", delete_request)
@@ -563,8 +583,8 @@ mod tests {
     }
 
     /// Each call carries its guard: reads the agent read capability; co-signing, publishing and
-    /// posting to or deleting from the request box the agent sign and update capabilities, and
-    /// for the main agent the operator (unlinking, a user's login or the operator, no app); other
+    /// every call on the private record and the request box the agent capabilities, and for the
+    /// main agent the operator (unlinking, a user's login or the operator, no app); other
     /// writes the agent update capability; a claim for the main agent, a log reset, a rekey and
     /// the main agent's record key (`identity.unwrapRecordKey`) the operator.
     #[test]
@@ -609,12 +629,19 @@ mod tests {
                     Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone())
                 ),
             ),
-            ("identity.record", cap(&AGENT_READ_CAPABILITY)),
-            ("identity.recordPut", cap(&AGENT_UPDATE_CAPABILITY)),
+            ("identity.record", user_or_operator(&AGENT_READ_CAPABILITY)),
+            (
+                "identity.recordPut",
+                user_or_operator(&AGENT_UPDATE_CAPABILITY),
+            ),
             ("identity.rekey", format!("{:?}", Guard::Operator)),
-            ("identity.requests", cap(&AGENT_READ_CAPABILITY)),
+            (
+                "identity.requests",
+                user_or_operator(&AGENT_READ_CAPABILITY),
+            ),
             ("identity.resetLog", format!("{:?}", Guard::Operator)),
             ("identity.resolve", cap(&AGENT_READ_CAPABILITY)),
+            ("identity.signHolderFact", format!("{:?}", Guard::Operator)),
             ("identity.status", cap(&AGENT_READ_CAPABILITY)),
             (
                 "identity.unlinkSelf",
@@ -637,16 +664,17 @@ mod tests {
         assert_eq!(got, want);
     }
 
-    /// Review coasys/ad4m#1635: an app on the main agent with only the default capabilities
-    /// (agent:UPDATE among them) posted to the identity's request box signed by this device's
-    /// key, and deleted this device's pending requests. It gets 403 now, before any handler
-    /// runs; a user's session on its own agent still passes the guard.
+    /// An app on the main agent with only the default capabilities (agent:READ and agent:UPDATE
+    /// among them) must not post to, read or delete from the identity's request box, nor read or
+    /// write its private record: the executor signs those with this device's key. It gets 403
+    /// before any handler runs; a user's session on its own agent passes the guard.
     #[tokio::test]
     async fn an_app_with_the_default_capabilities_does_not_speak_for_this_device() {
         let mut map = HandlerMap::new();
         register_ws_handlers(&mut map);
         let defaults = crate::agent::capabilities::get_user_default_capabilities();
         assert!(defaults.contains(&AGENT_UPDATE_CAPABILITY));
+        assert!(defaults.contains(&AGENT_READ_CAPABILITY));
         let app = Arc::new(RequestContext::app_for_test(defaults.clone()));
         let user = RequestContext::user_for_test("did:key:alice", defaults);
         for (method, params) in [
@@ -655,6 +683,15 @@ mod tests {
                 serde_json::json!({ "body": { "kind": "send-master" } }),
             ),
             ("identity.deleteRequest", serde_json::json!({ "id": "r" })),
+            ("identity.requests", serde_json::json!({})),
+            ("identity.record", serde_json::json!({})),
+            (
+                "identity.recordPut",
+                serde_json::json!({ "record": {
+                    "version": 1, "wrapped": {}, "keyHash": "h", "nonce": "n",
+                    "ciphertext": "c", "signer": "d1", "sig": "z",
+                } }),
+            ),
         ] {
             let refused = map
                 .dispatch(method, params.clone(), app.clone())
@@ -730,6 +767,7 @@ mod tests {
             ("identity.rekey", serde_json::json!({})),
             ("identity.custodyStatus", serde_json::json!({})),
             ("identity.inboxSealed", serde_json::json!({})),
+            ("identity.signHolderFact", serde_json::json!({ "n": 1 })),
             ("identity.prepareDevice", serde_json::json!({})),
             ("identity.endPrepared", serde_json::json!({ "device": "d" })),
             ("identity.inbox", serde_json::json!({})),
@@ -879,6 +917,68 @@ mod tests {
                 refused.message
             );
         }
+    }
+
+    /// This device's holder fact decides where a rotation sends the new master key and what
+    /// counts as a copy of it, so only the custody service has it signed: not an operator
+    /// session (an app's window may hold the admin credential), not an operator without a
+    /// credential, not a user. The custody service gets it on a `--custody-channel` executor
+    /// only.
+    #[tokio::test]
+    async fn only_the_custody_channel_has_a_holder_fact_signed() {
+        use crate::agent::session::{Principal, Session};
+        let mut map = HandlerMap::new();
+        register_ws_handlers(&mut map);
+        let call = |ctx: RequestContext| {
+            map.dispatch(
+                "identity.signHolderFact",
+                serde_json::json!({ "masterIndex": 0, "vault": "1111111111111111", "n": 1 }),
+                Arc::new(ctx),
+            )
+        };
+        let custody =
+            || RequestContext::for_session(Session::for_test(Principal::Operator).as_custody());
+        let defaults = crate::agent::capabilities::get_user_default_capabilities();
+
+        let channel = crate::config::CustodyChannelForTest::on();
+        let others = [
+            call(RequestContext::operator_for_test()).await,
+            call(RequestContext::for_session(
+                Session::for_test(Principal::Operator).without_credential(),
+            ))
+            .await,
+            call(RequestContext::user_for_test("did:key:alice", defaults)).await,
+        ];
+        // Past the guard and the channel, the custody session reaches the handler: this test's
+        // executor runs no identity service, which is what answers it.
+        let admitted = call(custody()).await;
+        drop(channel);
+        for answer in others {
+            let refused = answer.expect_err("only custody has a holder fact signed");
+            assert_eq!(refused.code, 403, "{}", refused.message);
+        }
+        if let Err(e) = admitted {
+            assert_ne!(e.code, 403, "{}", e.message);
+        }
+
+        let saved = crate::config::GLOBAL_AD4M_CONFIG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        crate::config::set_global_config(crate::Ad4mConfig::default());
+        let off = call(custody()).await;
+        *crate::config::GLOBAL_AD4M_CONFIG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = saved;
+        let refused = off.expect_err("no custody channel, no holder fact");
+        assert_eq!(refused.code, 403);
+        assert!(
+            refused
+                .message
+                .starts_with(crate::identity::custody::NO_CUSTODY_CHANNEL),
+            "{}",
+            refused.message
+        );
     }
 
     /// The WE main renderer's socket is the admin credential on a loopback listener: an operator

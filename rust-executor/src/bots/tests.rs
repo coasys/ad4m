@@ -66,8 +66,11 @@ fn reach_reads_what_a_method_does_from_its_guard() {
         )
     );
     assert_eq!(
-        reach_of("expression.get", json!({"url": "lang://x"})),
-        action(BotAction::Read, None)
+        reach_of(
+            "perspective.getLinkedExpression",
+            json!({"uuid": "p1", "url": "lang://x"})
+        ),
+        action(BotAction::Read, in_space("p1"))
     );
     assert_eq!(reach_of("agent.get", json!({})), Reach::Own);
     assert_eq!(reach_of("runtime.info", json!({})), Reach::Own);
@@ -81,6 +84,11 @@ fn reach_reads_what_a_method_does_from_its_guard() {
         "agent.updateProfile",
         "bot.setGrant",
         "identity.publish",
+        // An expression read that names no space.
+        "expression.get",
+        "expression.getMany",
+        "expression.getRaw",
+        "expression.interactions",
     ] {
         assert_eq!(
             reach_of(outside, json!({"uuid": "p1"})),
@@ -557,4 +565,192 @@ async fn a_managed_session_is_refused_until_the_registry_has_loaded() {
     assert_eq!(call.unwrap_err().code, 503);
     assert_eq!(classify(did).unwrap(), None);
     assert!(map.admit("agent.get", &json!({}), &ctx).await.is_ok());
+}
+
+/// A session of `agent` that speaks for the DID `did`, with a user's default capabilities:
+/// a user's login, or (`app`) a token an app was approved for.
+fn owner_session(
+    agent: crate::agent::AgentContext,
+    did: &str,
+    app: bool,
+) -> std::sync::Arc<crate::types::RequestContext> {
+    use crate::agent::capabilities::{get_user_default_capabilities, AuthInfo};
+    use crate::agent::session::{Principal, Session};
+    let mut session = Session::for_test(Principal::Agent(agent.clone()))
+        .with_caps(get_user_default_capabilities())
+        .with_did(did);
+    if app {
+        let (_, grant) = crate::agent::grants::mint(
+            agent,
+            AuthInfo::default(),
+            Some("a-capability-request".to_string()),
+            3600,
+            None,
+        )
+        .unwrap();
+        session = session.with_grant(grant);
+    }
+    std::sync::Arc::new(crate::types::RequestContext::for_session(session))
+}
+
+/// `bot.setGrant` of `row`'s grant at `version` with the fields of `change` replaced.
+async fn set_grant(
+    row: &BotRow,
+    version: u64,
+    change: Value,
+    ctx: &std::sync::Arc<crate::types::RequestContext>,
+) -> Result<Value, WsRpcError> {
+    let mut params = json!({
+        "bot": row.did,
+        "spaces": row.grant.spaces,
+        "can": row.grant.can,
+        "expires": row.grant.expires,
+        "state": row.grant.state,
+        "version": version,
+    });
+    for (field, value) in change.as_object().unwrap() {
+        params[field] = value.clone();
+    }
+    build_handler_map()
+        .dispatch("bot.setGrant", params, ctx.clone())
+        .await
+}
+
+#[tokio::test]
+async fn a_hosted_owner_pauses_its_bot() {
+    use crate::agent::AgentContext;
+    use crate::identity::bot_key::tests::BotWorld;
+    crate::test_utils::setup_wallet();
+    let world = BotWorld::new(220).await;
+    let row = world.bot.clone();
+    let agent = AgentContext::managed(world.owner_agent.clone());
+    let login = owner_session(agent, &world.owner_agent, false);
+    let other = "did:key:another-user";
+    let stranger = owner_session(AgentContext::managed(other.to_string()), other, false);
+    let get = |ctx: std::sync::Arc<crate::types::RequestContext>| {
+        let params = json!({"bot": row.did});
+        async move { build_handler_map().dispatch("bot.grant", params, ctx).await }
+    };
+
+    crate::identity::TEST_SERVICE
+        .scope(world.service.clone(), async {
+            let seen = get(login.clone()).await.unwrap();
+            assert_eq!(seen["grant"]["version"], 1);
+            let list = build_handler_map()
+                .dispatch("bot.list", json!({}), login.clone())
+                .await
+                .unwrap();
+            assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+            assert_eq!(list[0]["did"], json!(row.did));
+
+            let paused = set_grant(&row, 1, json!({"state": "paused"}), &login)
+                .await
+                .unwrap();
+            assert_eq!(paused["grant"]["state"], "paused");
+            assert_eq!(registered(&row.did).unwrap().grant.state, "paused");
+            // Another user of the host sees no such bot and changes nothing.
+            assert_eq!(get(stranger.clone()).await.unwrap_err().code, 404);
+            let refused = set_grant(&row, 2, json!({"state": "revoked"}), &stranger).await;
+            assert_eq!(refused.unwrap_err().code, 404);
+            // The owner's login widens too: resume.
+            let resumed = set_grant(&row, 2, json!({}), &login).await.unwrap();
+            assert_eq!(resumed["grant"]["state"], "active");
+            let revoked = set_grant(&row, 3, json!({"state": "revoked"}), &login)
+                .await
+                .unwrap();
+            assert_eq!(revoked["grant"]["state"], "revoked");
+        })
+        .await;
+}
+
+/// An app on the main agent, and an app on a hosted owner's agent, narrow, pause and revoke;
+/// they never widen.
+#[tokio::test]
+async fn an_app_on_the_main_agent_cannot_widen_a_grant() {
+    use crate::agent::AgentContext;
+    use crate::identity::bot_key::tests::BotWorld;
+    crate::test_utils::setup_wallet();
+    for (seed, managed) in [(223u8, false), (226, true)] {
+        let world = BotWorld::new(seed).await;
+        let row = world.bot.clone();
+        let agent = match managed {
+            true => AgentContext::managed(world.owner_agent.clone()),
+            false => AgentContext::main_agent(),
+        };
+        let app = owner_session(agent, &world.owner_agent, true);
+        let operator = std::sync::Arc::new(crate::types::RequestContext::operator_for_test());
+        let with = |items: &[String], more: &str| {
+            let mut items = items.to_vec();
+            items.push(more.to_string());
+            items
+        };
+
+        crate::identity::TEST_SERVICE
+            .scope(world.service.clone(), async {
+                let narrow = json!({
+                    "spaces": ["space"],
+                    "can": ["read"],
+                    "expires": 3_000_000_000u64,
+                    "state": "paused",
+                });
+                set_grant(&row, 1, narrow, &app).await.unwrap();
+                let narrowed = registered(&row.did).unwrap();
+                assert_eq!(narrowed.grant.state, "paused", "managed: {managed}");
+
+                for widening in [
+                    json!({"spaces": with(&narrowed.grant.spaces, "another")}),
+                    json!({"can": with(&narrowed.grant.can, "write")}),
+                    json!({"expires": 3_000_000_001u64}),
+                    json!({"expires": null}),
+                    json!({"state": "active"}),
+                ] {
+                    let refused = set_grant(&narrowed, 2, widening.clone(), &app)
+                        .await
+                        .expect_err(&widening.to_string());
+                    assert_eq!(refused.code, 403, "{widening}: {refused:?}");
+                    assert!(
+                        refused.message.starts_with("login-required: "),
+                        "{refused:?}"
+                    );
+                    assert_eq!(registered(&row.did).unwrap(), narrowed, "{widening}");
+                }
+                let resumed = set_grant(&narrowed, 2, json!({"state": "active"}), &operator)
+                    .await
+                    .unwrap();
+                assert_eq!(resumed["grant"]["state"], "active");
+                let current = registered(&row.did).unwrap();
+                set_grant(&current, 3, json!({"state": "revoked"}), &app)
+                    .await
+                    .unwrap();
+            })
+            .await;
+    }
+}
+
+#[test]
+fn a_grant_widens_by_any_new_power_and_nothing_else() {
+    let old = bot("active", &["read"], &["a", "b"], Some(100)).grant;
+    let changed = |change: &dyn Fn(&mut BotGrantRow)| {
+        let mut new = old.clone();
+        change(&mut new);
+        widens(&old, &new)
+    };
+    assert!(!changed(&|_| {}));
+    assert!(!changed(&|g| g.spaces = vec!["b".into()]));
+    assert!(!changed(&|g| g.can.clear()));
+    assert!(!changed(&|g| g.expires = Some(99)));
+    assert!(!changed(&|g| g.state = "paused".into()));
+    assert!(!changed(&|g| g.state = "revoked".into()));
+    assert!(changed(&|g| g.spaces = vec!["c".into()]));
+    assert!(changed(&|g| g.can.push("write".into())));
+    assert!(changed(&|g| g.expires = Some(101)));
+    assert!(changed(&|g| g.expires = None));
+    let paused = bot("paused", &["read"], &[], None).grant;
+    let resumed = bot("active", &["read"], &[], None).grant;
+    assert!(widens(&paused, &resumed));
+    // No expiry is the latest: setting one narrows.
+    assert!(!widens(
+        &resumed,
+        &bot("active", &["read"], &[], Some(5)).grant
+    ));
 }

@@ -106,10 +106,14 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   `author`/`timestamp` with no other properties. Migrating it to `model_query` is planned (spec
   item 1). Prefer `model_query` for reads.
 - `commit`: holds `commit_order` from its pending-queue check until the diff is sent or queued,
-  so a commit whose language call fails is queued ahead of every later one. The immediate-commit
+  so a commit whose language call fails is queued ahead of every later one. It sends directly
+  only a diff of at most `MAX_COMMIT_BYTES` (or one link, `split_off_commit_batch` returns `None`);
+  a larger diff is queued at once, and the queue splits it. The immediate-commit
   counter has its own short lock: `set_immediate_commits` never waits for a language call.
 - `pending_diffs_loop`: a failed `commit_pending_diffs` is logged at warn and retried after
   100 ms doubling to 30 s, reset on success (tests: `perspective_instance_pending_diffs_tests.rs`).
+  A tick reads only row ids (`pending_diff_ids`), and `get_pending_diffs_by_size` picks the rows
+  by their stored length, so a commit parses only the rows it sends, not the whole queue.
   A batch is one diff, and a receiver applies its removals before its additions, so the rows are
   never concatenated: `merge_pending_diffs` (db.rs) keeps only the last operation on each link
   expression (`link_identity`: author, timestamp, source, target, and the predicate normalised
@@ -118,13 +122,19 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   earlier removal; a repeated `+x` or `-x` is sent once.
   One commit per batch still.
   When a batch of several diffs fails, the oldest diff is sent alone, then the rest, merged from
-  the rest's own rows (`get_pending_diffs_among`). A diff that
-  fails while the language accepts the rest is parked: its `perspective_diff` row stays with
+  the rest's own rows (`get_pending_diffs_among`). A row the size cap selects alone (above
+  `MAX_COMMIT_BYTES`, or too large to go with the next) that fails is sent once more, then
+  followed by the next row alone (`send_pending_row`, a batch of it when it is above the cap
+  too). A failed database write after the language accepted is not a failure of the row: the
+  tick stops there. The older row is parked before the next row's checkpoint (`checkpoint_pending_row`). A diff that
+  fails while the language accepts the rest or the next row is parked: its `perspective_diff` row stays with
   `is_pending = 0` (`Ad4mDb::park_pending_diffs`; the export lists it), logged at
   error level by row id (its links stay local). The failure may have been transient, so the row
   is kept, but it is never sent again after its successors: that would reorder it behind newer diffs.
   The fallback sync (`ensure_public_links_are_shared`) skips every unsent addition, queued or
-  parked: the queue owns them. The commit loop
+  parked: the queue owns them. `fallback_sync_loop` runs no pass while a row is queued
+  (`has_queued_diffs`): a pass then would ask the language about every link sent so far while
+  the queue waits for the lock. The commit loop
   holds `share_links_mutex` from its first send of a batch until the clear or the park, so a
   fallback sync runs either before the batch is sent or after it is cleared or parked. The lock
   spans up to three `link_language.commit` calls, and a language commit has no timeout on this
@@ -132,16 +142,43 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   `ensure_public_links_are_shared` and the fallback pass. Immediate sends from `commit` are
   outside this lock, so a fallback sync can run while an immediate send is in flight and submit
   the same link again.
+- The fallback sync asks a language with `perspectiveSyncMissing` (`Capability::PerspectiveMissing`)
+  which Shared links it lacks, in calls of `MISSING_BATCH` (500) links, leaving out the queued
+  and parked ones (`ask_missing` in `share_links_missing_remotely`, `fallback_sync.rs`). A null
+  or failed answer to any call commits nothing and returns false. Before the commit it asks
+  again about the links it found and commits only those still missing. It never calls
+  `current_revision` or `render` then. A language without the capability is compared with its
+  whole `render()`. On both paths, a link no longer Shared in the store when the answers are in
+  (removed during the asks) is not committed: the link server keeps no tombstone, so a commit
+  would bring it back for every member. Nor is a link that a commit queued during the asks: the
+  queue sends it.
 - The fallback sync never pushes most of the shared set (`fallback_sync.rs`,
-  `fallback_push_refused`): more than 20 links and more than half of the Shared links missing
-  from `render()` means the language's view of the remote is short (a partial or empty
-  mirror), so it logs an error, commits nothing and returns false. A language that does not
-  know the remote returns null from `render()` (skip). Only the creator's push at publish
-  (`share_links_after_publish`: `publish` and `attach_link_language` in
-  `NeighbourhoodCreationInitiated`) sends the whole set: the links made before the
-  neighbourhood existed were never sent. When that push fails (commit error, or `render()`
-  null while the language's first render runs), it queues them as one pending diff, so the
-  queue, not the refusing fallback, delivers them.
+  `fallback_push_refused`, over the whole answer, not per call): more than 20 links and more
+  than half of the Shared links missing remotely means the language's view of the remote is
+  short (a partial or empty mirror), so it logs an error, commits nothing and returns false.
+  A language that does not know the remote returns null from `render()` or `missing` (skip). Only the creator's push at publish
+  (`share_links_after_publish`: `publish`, and `attach_link_language` when
+  `ensure_link_language` saw `NeighbourhoodCreationInitiated` at any point before the
+  attach; a Synced callback can arrive before the first loop read, and the flag is
+  memory-only and lost on a restart; a failed install or the language's state emit
+  overwrites that state, so attach does not read it) sends the whole set: the links made before the
+  neighbourhood existed were never sent. When a commit of that push fails, it queues that
+  batch and the ones after it; when any other step fails (`render()` or `missing` is null
+  while the language's first render runs, or that queue write fails), it queues every shared
+  link no queued diff holds. So the queue, not the refusing fallback, delivers them. A batch
+  the room took may be queued and sent again; the link server takes each hash once.
+  The push holds `share_links_mutex` until its links are queued too: a pass between would find
+  them neither sent nor queued and ask the language about the whole set while the commit loop
+  waits for the lock (`share_links_missing_remotely` takes the guard). The push and the queued rows go in batches
+  of at most `MAX_COMMIT_BYTES`, a larger link alone (`crate::db::commit_batches`): no commit and no row holds a
+  large set whole. Each batch, and the rest before it is queued, drops the links the store no
+  longer holds as Shared (`still_shared`, one `holds_shared` lookup per link, so the check costs
+  the batch, not the store): a removed link sent or queued after its removal comes back for
+  every member. The check and the queue write of the queued rows hold `persist_lock`
+  (`queue_still_shared`): a local removal writes the store under that lock and queues its
+  removal after it, so it lands before the check (the link is dropped) or after the write
+  (its removal is the newest queued operation). The queue is read once, before the first batch; a link queued during the push
+  is sent twice, which the link server takes once.
 - Background loops (`nh_sync_loop`, `pending_diffs_loop`, `fallback_sync_loop`,
   `subscribed_queries_loop`, `notification_check_loop`, auto-processor supervisor) exit on
   `is_teardown`; `teardown_background_tasks` must be called on remove.

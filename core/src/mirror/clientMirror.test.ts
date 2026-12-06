@@ -271,6 +271,17 @@ describe('values and events across a lost socket, a close and a cold start', () 
         expect(asks('agent.status')).toBe(2)
     })
 
+    it('a scalar read after setToken replaced the socket goes to the executor, not to the stored value', async () => {
+        await ownDid()
+        expect(asks('agent.status')).toBe(1)
+        // The replaced socket's events are no longer heard: the stored value may be old.
+        ad4m.setToken('token-2')
+        const read = ownDid()
+        await settle()
+        expect(await read).toBe('did:test:me')
+        expect(asks('agent.status')).toBe(2)
+    })
+
     it('a one-shot query after the socket dropped goes to the executor, not to the live result', async () => {
         Sock.handle = (msg) => {
             if (msg.type === 'perspective.subscribe') return { subscriptionId: msg.params.subscriptionId, revision: 0, result: [{ s: 'live' }] }

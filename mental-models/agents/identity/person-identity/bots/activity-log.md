@@ -15,7 +15,7 @@ The **activity log** is the executor's record of what a [bot](README.md) did: ea
 5. Allowed reads and calls on the bot's own session get no entry. The refusal of an MCP tool that a bot cannot call gets no entry.
 6. An entry names a perspective by its neighbourhood URL when it has one, else by its UUID.
 7. The executor keeps the newest 10 000 entries of each bot, for 30 days at most. It removes older entries once each hour.
-8. `bot.log { bot, before?, limit? }` answers the entries, newest first: 50 by default, 200 at most. It needs `agent` `READ`, with the same bot ownership rule as `bot.setGrant` ([Bot grant](grant.md)).
+8. `bot.log { bot, before?, limit? }` answers the entries, newest first: 50 by default, 200 at most. It needs the operator, or `agent` `READ` on the main agent, with the same bot ownership rule as `bot.setGrant` ([Bot grant](grant.md)).
 9. A revoke of the bot keeps its log. A database export does not include the bots or their logs.
 
 </details>

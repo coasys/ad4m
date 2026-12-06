@@ -22,15 +22,16 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `src/held.rs` | `HeldLogs`: the folds of recently used logs at their stored heads, bounded, least recently used out; `Store::held_chain`; `fold_bytes_of` (a fold's whole heap and its live part, for the bound and the per-log budget); `state_before` (a log's state before a seq, rebuilt from a later state) |
 | `src/log.rs` | `POST …/events` with the admission checks (below), log pages, heads, the key index; `admit_new_log` (the brake's place) |
 | `src/offers.rs` | the offer routes, the claim route, the device's state poll, the store's side of the claim check (`check_spend`, `spend`, `supersede`) |
-| `src/request.rs` | signed requests (`X-Coasys-Request`): checks, nonce replay guard (`take_nonce`, shared with pre-join reads), `percent_decode` |
+| `src/request.rs` | signed requests (`X-Coasys-Request`): checks, nonce replay guard (`take_nonce`, shared with pre-join reads), `SignedTx` (the transaction that keeps a spent nonce when its route refuses), `percent_decode` |
 | `src/inbox.rs` | the device inbox: pre-join and joined writes, reads (`X-Coasys-Inbox` for a pre-join read) and acknowledgements; `purge_ended` and `drop_closed_offer_messages`, which the append and the offer state changes call in their transactions |
 | `src/private.rs` | the private details record: one per identity, versioned, wrapped to exactly the log's readers |
 | `src/request_box.rs` | the request box: post, list, delete |
-| `src/limits.rs` | the identity bucket (`take_identity_write`) |
+| `src/limits.rs` | the identity bucket and, inside it, one bucket per writing key (`take_identity_write`) |
 | `src/agents.rs` | agent records under a `did:key` or a `did:scid`; the store checks the record signature and never reads `profile` (the agent language writes a `did:key` agent's signed AD4M expression there) |
 | `src/head.rs` | `StoreKey` (key file, `keygen`), `sign_head` (the core's `HeadStatement`; executors verify it with the same type) |
 | `src/routes.rs` | the axum router, body limit, CORS, waits, the feed (token compared in constant time) |
 | `src/error.rs` | `ApiError`: every refusal as a status and a JSON body with an `error` name |
+| `src/race_tests.rs` | no revoke or rotate commits between the request check and the write of a record, an inbox message, a request post or an offer cancel: a second process on the same file appends at the `#[cfg(test)]` seam `Store::checked`; an inbox page reads the clock under the database lock |
 | `tests/common/agent.rs` | a test person: fixed keys, a log built with the core's builders, offers, claims, signed requests, records |
 | `tests/common/mod.rs` | `TestStore`: a real store on a temp file with an injected clock, called through the router |
 | `tests/logs.rs`, `tests/offers.rs`, `tests/devices.rs` | the store's acceptance tests: logs, heads, the key index, signed requests, limits and agent records; offers, claims, the state poll and the claim check; the inbox, the record, the request box, the purges, the sweeper and the identity bucket |
@@ -62,14 +63,14 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `DELETE /offers/{scid}/{offerId}` master-signed | `204` · `403 signer`/`store` · `404` |
 | `POST /offers/{scid}/{offerId}/claim` `Claim` | `201`/`200` repeat `{state, kind, expires}` · `403 secret`/`bound`/`cosig` · `404` · `409 key-taken` · `410 {state}` |
 | `GET /offers/{scid}/{offerId}/state?key=&wait=` | `200 {state, seq?}` for the claiming key only · `404` |
-| `PUT /inbox/pre/{a}` `{sealed, bind:{scid, offerId, sign, r}}` + master-signed request | `201 {id, expires}` (expires = the offer's) · `400` · `403 writer` · `413` · `429 identity` (2 messages per writing identity at the address, 2 per offer over every address, or the bucket) |
+| `PUT /inbox/pre/{a}` `{sealed, bind:{scid, offerId, sign}, ttl?}` (no `r`: a body with it is `400`) + master-signed request | `201 {id, expires}` (expires = the offer's, or `ttl` from now when sooner) · `400` (`ttl` 0 included) · `403 writer` · `413` · `429 identity` (2 messages per writing identity at the address, 2 per offer over every address, or the bucket) |
 | `GET /inbox/pre/{a}?after=&wait=` `X-Coasys-Inbox` | `200 [InboxMessage]` by `seq`, one page · `403 signer`/`store` |
 | `DELETE /inbox/pre/{a}/{id}` `X-Coasys-Inbox` | `204` · `403 signer`/`store` · `404` |
-| `PUT /inbox/{scid}/{keyId}` `{sealed}` + master-signed request | `201 {id, expires}` (30 days) · `400` · `403 writer` · `404` no such key valid at the head without the bot mark · `413` · `429 identity` (16 messages, or the bucket) |
+| `PUT /inbox/{scid}/{keyId}` `{sealed, ttl?}` + master-signed request | `201 {id, expires}` (`ttl` seconds, at most and by default 30 days) · `400` (`ttl` 0 included) · `403 writer` · `404` no such key valid at the head without the bot mark · `413` · `429 identity` (16 messages, or the bucket) |
 | `GET /inbox/{scid}/{keyId}?after=&wait=` signed by `keyId` | `200 [InboxMessage]` by `seq`, one page · `403 signer` |
 | `DELETE /inbox/{scid}/{keyId}/{id}` signed by `keyId` | `204` · `403 signer` · `404` |
 | `GET /private/{scid}` signed (device key or master) | `200 {record: SealedRecord, receipt: RecordReceipt}` · `403` · `404` none yet |
-| `PUT /private/{scid}` `SealedRecord` + signed request | `200 {version, receipt: RecordReceipt}` · `400 malformed`/`signer`/`signature`/`attestation`/`wrapped`/`recovery-key` · `403` · `409 {version}` · `413` · `429 identity` |
+| `PUT /private/{scid}` `SealedRecord` + signed request | `200 {version, receipt: RecordReceipt}` (also for the stored envelope sent again) · `400 malformed`/`signer`/`signature`/`attestation`/`wrapped`/`recovery-key` · `403` · `409 {version}` · `413` · `429 identity` |
 | `POST /requests/{scid}` `{body, expires}` signed by a device key | `201 {id}` · `400 malformed`/`expires`/`canonical` (the body not sent as its JCS) · `403 signer` · `429 identity` (16 open, 4 per posting key, or the bucket) |
 | `GET /requests/{scid}?since=` signed (device key or master) | `200 [DeviceRequest]` oldest first |
 | `DELETE /requests/{scid}/{id}` by the poster or the master | `204` · `403 signer` · `404` |
@@ -159,6 +160,13 @@ tests name them by these names.
   **path** (percent-decoded, without the query) match; `bodyHash` is the multihash of the raw
   body bytes; the nonce is new in 10 minutes. Offer routes take only the current master key.
   The agent language sends every body as its canonical JSON, so a signer hashes `JCS(body)`.
+- **A passed request spends its nonce**, signed request or pre-join read, whatever the route
+  then answers (`403 reader`/`writer`, `404`, `409`, `429`, …), so nobody who saw a refused
+  request can send it later. Every route that records a nonce runs in a `request::SignedTx`
+  (`take_nonce` takes no other transaction): dropped without `commit`, it rolls back to the
+  savepoint behind the nonce row and commits the nonce. A refusal before the nonce check (a bad
+  signature, an expired or frozen request, a `kelHash` the store does not hold) spends
+  nothing.
 - **Agent records**: `version` is unix milliseconds; the store takes a record only when its
   version is above the stored one and at most `MAX_VERSION_AHEAD_S` (300 s) past its clock
   (`400 version` otherwise, before any other check). Without that ceiling one write at a huge
@@ -236,8 +244,8 @@ tests name them by these names.
   bound, and the bound holds about 670 000 rotations' worth of folds.
 - **A miss trusts the database** (`db::load_chain_before`): every event in `chain_entries`
   passed the full replay when the store appended it, so a miss rebuilds the fold with the
-  core's `fold_stored`, which leaves out the proofs' signatures and the duplicate-key scan
-  (rule K8, quadratic over a long log) and runs every other rule, giving the same state as
+  core's `fold_stored`, which leaves out the proofs' signatures, the duplicate-key checks and
+  the small-order `enc` check (rules K8, K9; see the core's AGENTS.md), giving the same state as
   `fold` (`ad4m-identity-core/tests/fold_stored.rs` pins that on a log of every op). A miss
   costs the parse and the hashing of the log, linear in its length: one signed request on a
   miss took 219 ms on a full rotation log (1 161 ms with every proof checked) and 77 ms on a
@@ -376,9 +384,14 @@ tests name them by these names.
   request body (`send-master`, `confirm-revoke`) is readable by the store. The request box
   read runs its signed request and its row selection in one transaction
   (`Store::verify_request_in`), so a revoke that lands first drops the posts it would show.
-- **Inbox rules.** A pre-join write needs an `open` offer bound to `bind.sign`,
-  `pre_address(sign, r)` equal to the route's address, and a request by the current master that
-  signed the offer (`403 writer` otherwise); its message expires with the offer. A joined write
+- **Inbox rules.** A `sealed` text is at most 8 KiB (`413`) of base64url that decodes to more
+  than a seal's 48 bytes of framing (`inbox::check_sealed`, `400`). A pre-join write needs an `open` offer bound to `bind.sign`
+  (the store never sees `r`, so it keeps the message under `pre:<a>#<sign>` and serves it only
+  to a pre-join read signed by `sign`),
+  and a request by the current master that
+  signed the offer (`403 writer` otherwise); its message expires with the offer, or sooner by the
+  write's `ttl`; a joined message lives for `ttl`, at most and by default 30 days (a `Master`
+  message is sent with 24 hours, `InboxBody::ttl_s`; the store cannot see the kind). A joined write
   needs the current master (`403 writer`) and a receiving device key valid at the head without
   the bot mark (`404`). The signed request (`Store::verify_request_in`) and each check run
   inside the write's transaction, on the log's fold at the head that transaction reads
@@ -389,15 +402,15 @@ tests name them by these names.
   method and path, with a fresh nonce. Listing never deletes. A read returns messages by a rising `seq` cursor (`?after=`) within a
   4 MiB serialized page (`MAX_INBOX_PAGE_BYTES`, at least one message per page), and the
   reader continues from the last `seq` until a page is empty; no write cap hides a ticket.
-  An acknowledgement checks the reader, spends the nonce and deletes in one transaction, and a
-  `404` spends no nonce.
+  An acknowledgement checks the reader and deletes in one transaction.
   Pre-join messages go whenever their offer leaves `open` (`offers::end`, the claim,
   `supersede`, `refresh`).
 - **Record rules.** Readers and writers are the identity's device keys without the bot mark and
   the current master (`Signer::AnyKey`). The envelope must be signed by its writer, a device key
   without the bot mark valid at the head or the current master (`record::verify_envelope`,
   `400 signer`/`signature`; the writer need not be the request's signer), and wrapped to
-  exactly the log's readers at the head (`record::check_sealed`, `400 wrapped`), its version must be the stored one plus
+  exactly the log's readers at the head, none of whose keys is another key's `enc`
+  (`record::check_sealed`, `400 wrapped`), its version must be the stored one plus
   one, an absent record counting as version 0 so the first write is version 1 (`409 {version}`). A `recoveryKey` needs the current master's
   attestation (`record::verify_attestation`, `400 attestation`). A device-signed write copies
   the stored record's counting recovery key and attestation unchanged (`record::recovery_of`),
@@ -405,10 +418,13 @@ tests name them by these names.
   replaces or drops it. After a rotation the old master's attestation is refused, and a device
   write drops the key until the new master attests it again. A kept write gets a receipt
   signed by the store's head key (`StoreKey::sign_receipt`, `record::RecordReceipt`,
-  `coasys:record-receipt` over `{scid, version, envelope, seq, store}`, `seq` the head the
-  write was checked at), stored in `records.receipt` and returned on the PUT and every GET.
-  Readers check the writer at the receipt's seq, so the record keeps opening after its writer
-  is revoked or the master rotates; a new write is still checked at the head. The signed
+  `coasys:record-receipt` over `{scid, version, envelope, seq, kelHash, time, store}`, `seq` and
+  `kelHash` the head the write was checked at and `time` the store's clock then), stored in `records.receipt` and
+  returned on the PUT and every GET. Readers check the writer at the receipt's seq, so the
+  record keeps opening after its writer is revoked or the master rotates, unless the revoke's
+  `since` is at or before `time`; a new write is still checked at the head. A PUT of the
+  envelope the store holds (a retry after a lost response) answers the stored version and
+  receipt, after the signed request's checks, and takes no token. The signed
   request is checked inside the write's transaction (`Store::verify_request_in`), against the
   held fold at the head it reads; the request box's post and delete do the same.
 - **Request box rules.** Only a device key without the bot mark posts (a master gets
@@ -417,12 +433,16 @@ tests name them by these names.
   request, so a reader checks the poster without trusting the store.
 - **The identity bucket** (`limits.rs`, `IDENTITY_BURST` and `IDENTITY_REFILL_S`): offer opens,
   inbox writes, record writes and request posts take one token, last, inside their
-  transaction, so a refused write costs nothing. Reads and waits never count. The default
-  burst of 10 lets a person link two devices that keep the master key back to back (one such
-  link takes 5 writes: offer, ticket, master push, record, and the device's record update).
-  Tests of another
-  limit use `TestStore::with_identity_burst(n)`; the agent language suite starts its store with
-  `IDENTITY_BURST=1000`.
+  transaction, so a refused write costs nothing. Reads and waits never count. Inside the
+  identity's bucket each writing key (the request's signer) has its own: 6/10 of the burst (at
+  least 1; 6 by default), refilled at half the rate (one per 120 s), so one key cannot drain the
+  bucket for the master and the other devices. A write takes a token from both. A link of a
+  device that keeps the master key takes 5 writes (offer, ticket and master push by the master,
+  the holder's record write, the new device's record update), so two links back to back fit the
+  burst of 10 when the holder signs its record writes with its device key (6 master writes); one
+  that signs them with the master has 8, and the last 2 wait for the key's refill. Tests of
+  another limit use `TestStore::with_identity_burst(n)`; the agent language suite starts its
+  store with `IDENTITY_BURST=1000`.
 - **Expiry.** Reads never answer an expired inbox message or request; `Store::sweep` deletes
   them (and old nonces), and `serve` runs it every `SWEEP_EVERY_S` (60 s). Per-address limits
   (long polls, writes per hour, failed claims) belong with the brake and do not exist yet.
@@ -435,10 +455,10 @@ tests name them by these names.
 | `IDENTITY_STORE_KEY` | `store-key` | the head key file (32-byte secret, base58btc); `serve` makes one when missing |
 | `IDENTITY_STORE_LISTEN` | `0.0.0.0:8080` | port 0 picks a free port |
 | `POW_BITS` | `22` | what `GET /v1/pow` publishes and a sent proof must meet |
-| `CORS_ORIGINS` | none | comma-separated browser origins (all routes but the public host profile's, which allow any origin) |
+| `CORS_ORIGINS` | none | comma-separated browser origins, or `*` for any (all routes but the public host profile's, which allow any origin) |
 | `FEED_TOKEN` | none | the mirror token; without one the feed answers `401` |
-| `IDENTITY_BURST` | `10` | writes per identity at once (the identity bucket) |
-| `IDENTITY_REFILL_S` | `60` | seconds per write the identity bucket refills |
+| `IDENTITY_BURST` | `10` | writes per identity at once (the identity bucket), 0 counts as 1; each writing key gets 6/10 of it, at least 1 |
+| `IDENTITY_REFILL_S` | `60` | seconds per write the identity bucket refills, 0 counts as 1; a key's bucket takes twice as long |
 | `HELD_LOG_BYTES` | `268435456` (256 MiB) | the most heap the logs held folded in memory take together (`held::held_bytes_of`); at least twice `LOG_FOLD_BYTES`, else `serve` refuses to start |
 | `LOG_FOLD_BYTES` | `16777216` (16 MiB) | the per-log budget: the most heap one log's fold may take without the records of revoked keys, and half the most its whole fold may take; an append past either is `400 log-too-large`, unless all its events are `rotate`s |
 

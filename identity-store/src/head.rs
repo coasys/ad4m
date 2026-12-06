@@ -9,7 +9,7 @@ use std::path::Path;
 
 use ad4m_hash_chain::{encode_ed25519_multikey, encode_proof_value, Multikey};
 use ad4m_identity_core::record::{sign_receipt, RecordError, RecordReceipt, SealedRecord};
-use ad4m_identity_core::HeadStatement;
+use ad4m_identity_core::{Head, HeadStatement};
 use ad4m_ldk::identity::SignedHead;
 use ed25519_dalek::SigningKey;
 
@@ -108,15 +108,18 @@ impl StoreKey {
         }
     }
 
-    /// The receipt for the record write `sealed` of `scid` the store accepted at head `seq`
-    /// (domain `coasys:record-receipt`): readers check the record's writer at `seq`.
+    /// The receipt for the record write `sealed` of `scid` the store accepted at the log head `at`
+    /// at `time` (domain `coasys:record-receipt`): readers check that their log holds that head,
+    /// check the record's writer at its seq, and distrust it when a revoke's `since` is at or
+    /// before `time`.
     pub fn sign_receipt(
         &self,
         scid: &str,
         sealed: &SealedRecord,
-        seq: u64,
+        at: &Head,
+        time: u64,
     ) -> Result<RecordReceipt, RecordError> {
-        sign_receipt(scid, sealed, seq, &self.key)
+        sign_receipt(scid, sealed, at, time, &self.key)
     }
 }
 

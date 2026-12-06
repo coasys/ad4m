@@ -842,7 +842,6 @@ mod tests {
         let auth = PreInboxAuth {
             address: "zPre".into(),
             sign: "z6MkDev".into(),
-            r: "zR".into(),
             store: "did:key:z6MkStore".into(),
             method: "GET".into(),
             path: "/v1/inbox/pre/zPre".into(),
@@ -853,7 +852,7 @@ mod tests {
         assert_eq!(
             encode_header(&auth).unwrap(),
             base64url(
-                br#"{"address":"zPre","expires":60,"method":"GET","nonce":"zNonce","path":"/v1/inbox/pre/zPre","r":"zR","sig":"zSig","sign":"z6MkDev","store":"did:key:z6MkStore"}"#
+                br#"{"address":"zPre","expires":60,"method":"GET","nonce":"zNonce","path":"/v1/inbox/pre/zPre","sig":"zSig","sign":"z6MkDev","store":"did:key:z6MkStore"}"#
             )
         );
     }

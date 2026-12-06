@@ -9,6 +9,11 @@ export type RecoveryAttestation = {
  */
 keyId: string, 
 /**
+ * The master's counter for its attestations: a reader refuses a lower one than it has
+ * seen.
+ */
+n: number, 
+/**
  * base58btc (`z…`).
  */
 sig: string, };

@@ -804,8 +804,18 @@ async fn keep_local_all(cache: &KelCache, scids: &[String]) {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// The module a test's task sees from [`service`], over its own log and store.
+    pub(crate) static TEST_SERVICE: Arc<IdentityService>;
+}
+
 /// The module, once [`init`] ran.
 pub fn service() -> Result<Arc<IdentityService>, WsRpcError> {
+    #[cfg(test)]
+    if let Ok(service) = TEST_SERVICE.try_with(Arc::clone) {
+        return Ok(service);
+    }
     SERVICE.get().cloned().ok_or_else(|| WsRpcError {
         data: None,
         code: 503,

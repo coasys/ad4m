@@ -6,7 +6,7 @@
 //! ```text
 //! {"cmd":"connect","url":"http://127.0.0.1:12000","token":""}  -> {"ok":true}
 //! {"cmd":"connect","url":"…","token":"","custody":true}         -> {"ok":true,"enc"}
-//! {"cmd":"prepareDevice"}                                       -> {"deviceString",…}
+//! {"cmd":"prepareDevice"}                                       -> {"sign","enc","device","expires"}
 //! {"cmd":"create","name":"Home","kind":"desktop-app"}           -> {"did","scid","seq","words","record"}
 //! {"cmd":"open","did":"did:scid:…","store":"http://…"}           -> {"link","offerString","offerId"}
 //! {"cmd":"openBot","did":"…","store":"http://…","can":["read","write"],"expires":1900000000}
@@ -22,7 +22,7 @@
 //! {"cmd":"recordDevice","did":"…","keyId":"d1","name":"Home","kind":"desktop-app"} -> {"record"}
 //! {"cmd":"postRequest","body":{"kind":"send-master"}}           -> {"id"}
 //! {"cmd":"requests"}                                            -> [DeviceRequest]
-//! {"cmd":"answer","did":"did:scid:…","id":"…"}                   -> {"answered","record"}
+//! {"cmd":"answer","did":"did:scid:…","id":"…"}                   -> {"answered","record","deleted"}
 //! {"cmd":"rotate","did":"did:scid:…","keyIds":[]}   -> {"index","seq","tries","unlinked","pushes","record","kept"}
 //! {"cmd":"refreshMaster","did":"did:scid:…"}         -> {"refreshed","index"?,"id"?,"record"?}
 //! {"cmd":"removeMaster","did":"did:scid:…"}          -> {"record"}
@@ -35,16 +35,20 @@
 //! `scan` is the holder scanning a device string: a bound offer whose ticket goes into the
 //! device's pre-join inbox; `waitClaim` and `confirm` then follow it as for `open`. `confirm`
 //! names the device's record entry (`kind` defaults to `server` for an `open` offer and to
-//! `desktop-app` for a scan) and with `keepMaster` puts the master key into its inbox.
-//! `sendMaster` answers the secret too, from the words this holder made it with, so a test
-//! can compare what the device takes. `record` and `master`/`record` fields answer a record
-//! write's version, or `{"error"}`.
+//! `desktop-app` for a scan) and with `keepMaster` puts the master key into its inbox; its
+//! `master` answers that message's id, `{"error"}`, or null when no key was to be sent.
+//! `sendMaster` answers the secret too, from the words this holder made it with (null for an
+//! identity another holder made), so a test can compare what the device takes. Every `record`
+//! field answers a record write's version, or `{"error"}`; the `record` command's `record`
+//! is the opened record itself. `answer` of a `confirm-revoke` answers the `revoke`'s `seq`
+//! in place of `id`. `deleted` answers `true`, or `{"error"}` when the request is still in the box.
 //!
 //! With `"custody": true` the holder is the device's custody service: it makes an enc key of its
 //! own (answered as `enc`) and reaches the executor through `WithEncKey`, which lists that key
 //! on `prepareDevice` and `claimOffer`, and opens the inbox and the record key itself. The
 //! executor passes only sealed text. `prepareDevice` and `takeMaster` are this side's commands;
-//! a plain executor answers no `takeMaster`.
+//! a plain executor answers no `takeMaster`. The executor signs a holder fact for the custody
+//! service only, so a plain connection's record entry carries none and counts as no copy.
 //!
 //! `create` lists this device in the record as `name` (default `This computer`) of `kind`
 //! (default `desktop-app`), holding master #0. It answers the 12 words too, so a test can restore from them on another executor;
@@ -57,7 +61,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 
 use ad4m_client::ws_rpc::WsRpcClient;
-use ad4m_identity_client::executor::{ExecutorRpc, RpcError};
+use ad4m_identity_client::executor::{ExecutorRpc, KeyCalls, RpcError};
 use ad4m_identity_client::flows::create::{CreateFlow, CreateScreen};
 use ad4m_identity_client::flows::link::{Claimed, LinkFlow};
 use ad4m_identity_client::flows::master::{
@@ -69,7 +73,8 @@ use ad4m_identity_client::flows::revoke::revoke;
 use ad4m_identity_client::flows::rotate::rotate;
 use ad4m_identity_client::record::{self, Change};
 use ad4m_identity_client::{
-    ClientError, MemoryVault, OsRandom, Random, SoftEncKey, SystemClock, ViaExecutor, WithEncKey,
+    ClientError, MemoryVault, OsRandom, Random, Secret, SoftEncKey, SystemClock, ViaExecutor,
+    WithEncKey,
 };
 use ad4m_identity_core::link::{DeviceString, OfferKind};
 use ad4m_identity_core::record::{DeviceEntry, DeviceKind, HoldsMaster};
@@ -93,6 +98,13 @@ impl ExecutorRpc for Rpc {
         match self {
             Rpc::Plain(client) => ExecutorRpc::call(client, method, params).await,
             Rpc::Custody(adapted) => adapted.call(method, params).await,
+        }
+    }
+
+    fn keys(&self) -> &dyn KeyCalls {
+        match self {
+            Rpc::Plain(client) => client,
+            Rpc::Custody(adapted) => adapted,
         }
     }
 }
@@ -128,6 +140,7 @@ fn device_entry(
         master_index: None,
         vault: None,
         operator: None,
+        holder_fact: None,
     })
 }
 
@@ -147,9 +160,10 @@ fn done(step: &Result<(), ClientError>) -> Value {
     }
 }
 
-/// The master #0 secret of each identity this holder made, base58btc, from the words: what
-/// `sendMaster` answers so a test can compare what the device takes. The flows never see it.
-type Masters = HashMap<String, String>;
+/// The master #0 secret of each identity this holder made, from the words: what
+/// `sendMaster` answers, base58btc, so a test can compare what the device takes. The flows
+/// never see it.
+type Masters = HashMap<String, Secret<[u8; 32]>>;
 
 /// The words of each identity this holder made, for `rotate`.
 type Phrases = HashMap<String, String>;
@@ -202,10 +216,7 @@ async fn create(
         .finish(executor, vault, this, &SystemClock, &OsRandom)
         .await
         .map_err(|e| e.to_string())?;
-    masters.insert(
-        created.did.clone(),
-        bs58::encode(master.to_bytes()).into_string(),
-    );
+    masters.insert(created.did.clone(), Secret::new(master.to_bytes()));
     let phrase = words.join(" ");
     phrases.insert(created.did.clone(), phrase.clone());
     Ok(json!({
@@ -551,7 +562,9 @@ async fn main() {
                         .map_err(|e| e.to_string())?;
                     Ok(json!({
                         "id": sent.message_id,
-                        "secret": masters.get(did),
+                        "secret": masters
+                            .get(did)
+                            .map(|secret| bs58::encode(secret.expose()).into_string()),
                         "record": written(&sent.record),
                     }))
                 }
@@ -570,6 +583,7 @@ async fn main() {
                     "did": taken.did,
                     "index": taken.index,
                     "record": written(&taken.record),
+                    "acked": matches!(taken.ack, Some(Ok(()))),
                 })),
                 Ok(None) => Ok(Value::Null),
                 Err(e) => Err(e.to_string()),
@@ -633,15 +647,17 @@ async fn main() {
                         .await
                         .map_err(|e| e.to_string())?
                     {
-                        Answered::MasterSent(sent) => Ok(json!({
+                        Answered::MasterSent { sent, deleted } => Ok(json!({
                             "answered": "send-master",
                             "id": sent.message_id,
                             "record": written(&sent.record),
+                            "deleted": done(&deleted),
                         })),
-                        Answered::Revoked(revoked) => Ok(json!({
+                        Answered::Revoked { revoked, deleted } => Ok(json!({
                             "answered": "confirm-revoke",
                             "seq": revoked.head.seq,
                             "record": written(&revoked.record),
+                            "deleted": done(&deleted),
                         })),
                         Answered::Rotated { rotated, deleted } => Ok(json!({
                             "answered": "confirm-revoke",

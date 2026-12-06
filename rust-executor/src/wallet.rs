@@ -473,6 +473,13 @@ pub const KEY_NAME_PLATFORM: &str = "platform";
 pub(crate) static OPENED_FOR_TEST: Mutex<Vec<ad4m_identity_core::inbox::InboxAddress>> =
     Mutex::new(Vec::new());
 
+/// [`WalletBackend::open_sealed`] or [`WalletBackend::unwrap_record_key`] could not read the
+/// key (the wallet is locked, or holds no such secret). It says nothing about the sealed text,
+/// which may open later.
+#[derive(Debug, thiserror::Error)]
+#[error("{0} key not found")]
+pub struct KeyUnavailable(pub String);
+
 /// Abstracts key operations so different wallet implementations can coexist.
 /// `Send + Sync` required — accessed from multiple Deno worker threads.
 pub trait WalletBackend: Send + Sync {
@@ -571,13 +578,15 @@ pub trait WalletBackend: Send + Sync {
     }
 
     /// Opens a device-inbox message sealed for `address` to the X25519 `enc` key of the key
-    /// `name` (the key `did_key` derives from the Ed25519 key, no second secret). The secret
-    /// and its X25519 form stay inside this call and are wiped; only the payload leaves, and
-    /// the caller wipes a secret it carries.
+    /// `name` (the key `did_key` derives from the Ed25519 key, no second secret). `r` is the
+    /// device string's `r` for a pre-join address (it enters the seal's `info`), `None` for a
+    /// joined one. The secret and its X25519 form stay inside this call and are wiped; only the
+    /// payload leaves, and the caller wipes a secret it carries.
     fn open_sealed(
         &self,
         name: &str,
         address: &ad4m_identity_core::inbox::InboxAddress,
+        r: Option<&str>,
         sealed: &str,
     ) -> Result<ad4m_identity_core::inbox::InboxPayload, AnyError> {
         #[cfg(test)]
@@ -586,7 +595,7 @@ pub trait WalletBackend: Send + Sync {
             .unwrap_or_else(|e| e.into_inner())
             .push(address.clone());
         let enc = enc_secret_of(self.get_secret_key(name), name)?;
-        ad4m_identity_core::inbox::open(&enc, address, sealed).map_err(|e| anyhow!("{e}"))
+        ad4m_identity_core::inbox::open(&enc, address, r, sealed).map_err(|e| anyhow!("{e}"))
     }
 
     /// Opens the private record's key that `wrapped` (one entry of a record of identity
@@ -617,7 +626,7 @@ fn enc_secret_of(
     secret: Option<Vec<u8>>,
     name: &str,
 ) -> Result<ad4m_identity_core::X25519Secret, AnyError> {
-    let secret = Zeroizing::new(secret.ok_or_else(|| anyhow!("{name} key not found"))?);
+    let secret = Zeroizing::new(secret.ok_or_else(|| KeyUnavailable(name.to_string()))?);
     let seed: Zeroizing<[u8; 32]> = Zeroizing::new(
         secret
             .get(..32)
@@ -818,7 +827,7 @@ impl WalletBackend for LocalWallet {
 struct CachedKey {
     secret: Vec<u8>,
     public: Vec<u8>,
-    fetched_at: std::time::Instant,
+    fetched_at: crate::rt::time::Instant,
 }
 
 /// TTL for cached key material (30 seconds).
@@ -885,7 +894,7 @@ impl SharedWallet {
                 CachedKey {
                     secret: secret.clone(),
                     public: public.clone(),
-                    fetched_at: std::time::Instant::now(),
+                    fetched_at: crate::rt::time::Instant::now(),
                 },
             );
         }

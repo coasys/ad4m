@@ -70,6 +70,53 @@ function serverLinkLanguageHash(): string {
     return hash;
 }
 
+/** One raw RPC on a fresh socket, with `token` when given: the SDK has no call for a method
+ *  the executor does not have. Rejects when the socket closes before the reply, or when none
+ *  comes within `timeoutMs`; resolves with the reply frame (result or error). */
+function rawCall(
+    port: number,
+    type: string,
+    params: unknown,
+    { headers = {}, token, timeoutMs = 10_000 }: { headers?: Record<string, string>; token?: string; timeoutMs?: number } = {},
+): Promise<any> {
+    return new Promise<any>((resolve, reject) => {
+        const query = token === undefined ? "" : `?token=${encodeURIComponent(token)}`;
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/api/v1/ws${query}`, { headers });
+        let replied = false;
+        const timer = setTimeout(() => {
+            ws.terminate();
+            reject(new Error(`no reply to ${type} within ${timeoutMs} ms`));
+        }, timeoutMs);
+        ws.on("open", () => ws.send(JSON.stringify({ id: "raw", type, params })));
+        ws.on("message", (data) => {
+            let reply: any;
+            try {
+                reply = JSON.parse(String(data));
+            } catch (e) {
+                clearTimeout(timer);
+                ws.terminate();
+                reject(new Error(`${type}: unreadable reply: ${e}`));
+                return;
+            }
+            if (reply.id === "raw") {
+                replied = true;
+                clearTimeout(timer);
+                ws.close();
+                resolve(reply);
+            }
+        });
+        ws.on("close", (code, reason) => {
+            if (replied) return;
+            clearTimeout(timer);
+            reject(new Error(`socket closed before the reply to ${type}: ${code} ${String(reason)}`));
+        });
+        ws.on("error", (e) => {
+            clearTimeout(timer);
+            reject(e);
+        });
+    });
+}
+
 interface Node {
     name: string;
     dataPath: string;
@@ -332,38 +379,6 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         return { proof, app, session, client: new Ad4mClient(baseUrl(target.ports[0]), session.token) };
     }
 
-    /** One raw RPC on a fresh socket. Rejects when the socket closes before the reply, or when
-     *  none comes within `timeoutMs`; resolves with the reply frame (result or error). */
-    function rawCall(port: number, type: string, params: unknown, headers: Record<string, string> = {}, timeoutMs = 10_000): Promise<any> {
-        return new Promise<any>((resolve, reject) => {
-            const ws = new WebSocket(`ws://127.0.0.1:${port}/api/v1/ws`, { headers });
-            let replied = false;
-            const timer = setTimeout(() => {
-                ws.terminate();
-                reject(new Error(`no reply to ${type} within ${timeoutMs} ms`));
-            }, timeoutMs);
-            ws.on("open", () => ws.send(JSON.stringify({ id: "raw", type, params })));
-            ws.on("message", (data) => {
-                const reply = JSON.parse(String(data));
-                if (reply.id === "raw") {
-                    replied = true;
-                    clearTimeout(timer);
-                    ws.close();
-                    resolve(reply);
-                }
-            });
-            ws.on("close", (code, reason) => {
-                if (replied) return;
-                clearTimeout(timer);
-                reject(new Error(`socket closed before the reply to ${type}: ${code} ${String(reason)}`));
-            });
-            ws.on("error", (e) => {
-                clearTimeout(timer);
-                reject(e);
-            });
-        });
-    }
-
     /** Resolves with the reason once the SDK client learns its token stopped working (a 401, or
      *  a socket closed with 1008); rejects after `timeoutMs`. Register it before the action. */
     function authFailed(client: Ad4mClient, timeoutMs = 15_000): Promise<string> {
@@ -423,7 +438,7 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
     // only its own loopback origins are accepted.
     it("refuses a key statement signed for another origin, whatever Host the connection sends", async () => {
         const port = a.ports[0];
-        const call = (host: string, type: string, params: unknown) => rawCall(port, type, params, { Host: host });
+        const call = (host: string, type: string, params: unknown) => rawCall(port, type, params, { headers: { Host: host } });
         const signed = async (audience: string) => {
             const challenge = await a.client.agent.sessionChallenge();
             return b.client.agent.signSessionStatement({
@@ -868,7 +883,7 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
 describe("Identity: the device inbox, a ticket in the pre-join inbox and a master key for the custody service", function () {
     this.timeout(600_000);
     const CREDENTIAL = "desktop-admin-credential";
-    const CUSTODY = "custody-service-credential";
+    const CUSTODY = "custody-service-credential-0123456789";
 
     let store: IdentityStore;
     let holder: Holder;
@@ -919,23 +934,6 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
             return e instanceof Error ? e.message : String(e);
         }
         throw new Error("the call was not refused");
-    }
-
-    /** One raw RPC `type` to the executor at `port` with `token`: its whole reply. The SDK has no
-     *  call for a method the executor does not have. */
-    function rawCall(port: number, token: string, type: string, params: unknown = {}): Promise<any> {
-        return new Promise<any>((resolve, reject) => {
-            const ws = new WebSocket(`ws://127.0.0.1:${port}/api/v1/ws?token=${encodeURIComponent(token)}`);
-            ws.on("open", () => ws.send(JSON.stringify({ id: "raw", type, params })));
-            ws.on("message", (data) => {
-                const reply = JSON.parse(String(data));
-                if (reply.id === "raw") {
-                    ws.close();
-                    resolve(reply);
-                }
-            });
-            ws.on("error", reject);
-        });
     }
 
     before(async () => {
@@ -1030,6 +1028,8 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
         const opened = await holder.send({ cmd: "record", did });
         expect(opened.version).to.equal(2);
         expect(opened.record.devices.d2).to.include({ name: "Desk", kind: "desktop-app", holdsMaster: false });
+        // The desktop has not written its own word on the master key yet.
+        expect(opened.record.devices.d2).to.not.have.property("holderFact");
         // `deviceEnc` still names the wallet's key; the log lists the custody service's key for
         // d2, which the next tests' seal to it shows.
         expect(joined.deviceEnc).to.equal(status.deviceEnc);
@@ -1068,7 +1068,7 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
 
         // The executor has no call that hands out a master key, to any credential.
         for (const token of [CREDENTIAL, CUSTODY]) {
-            const reply = await rawCall(desk.ports[0], token, "identity.takeMaster");
+            const reply = await rawCall(desk.ports[0], "identity.takeMaster", {}, { token });
             expect(JSON.stringify(reply.error)).to.contain("Unknown type: identity.takeMaster");
         }
 
@@ -1101,14 +1101,41 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
         // The executor relays it sealed: the custody service's adapter opens it
         // (`identity.inboxSealed`, its own fold of the log) and acknowledges it.
         const taken = await custody.send({ cmd: "takeMaster" });
-        expect(taken).to.deep.equal({ did, index: 0, record: sent.record + 1 });
+        // The record says the desktop holds the key, then the message is acknowledged.
+        expect(taken).to.deep.equal({ did, index: 0, record: sent.record + 1, acked: true });
         expect(await desk.client.identity.inbox()).to.deep.equal([]);
         // Both devices read the same record: the desktop holds the master key.
         for (const reader of [holder, custody]) {
             const opened = await reader.send({ cmd: "record", did });
             expect(opened.version).to.equal(sent.record + 1);
             expect(opened.record.devices.d2).to.include({ name: "Desk", holdsMaster: true });
+            // The desktop's own device key says so too (`identity.signHolderFact`).
+            expect(opened.record.devices.d2.holderFact).to.include({ keyId: "d2", holdsMaster: true, masterIndex: 0 });
         }
+    });
+
+    it("signs a device's holder fact about its own key of the identity, for the custody service only", async () => {
+        const scid = did.split(":").pop();
+        // Neither the admin credential (an app's window may hold it) nor a caller without a
+        // credential speaks for whether this device holds the master key.
+        // A vault id is base58btc of 16 bytes; these are zeros.
+        const vault = "1111111111111111";
+        expect(await refused(desk.client.identity.signHolderFact(1, 0, vault))).to.contain("no-custody-channel");
+        const stranger = new Ad4mClient(baseUrl(desk.ports[0]));
+        expect(await refused(stranger.identity.signHolderFact(1, 0, vault))).to.match(/Admin credential required|403/);
+        // The plain holder is not the custody service, so d1's entry carries no fact.
+        expect((await holder.send({ cmd: "record", did })).record.devices.d1).to.not.have.property("holderFact");
+
+        const service = new Ad4mClient(baseUrl(desk.ports[0]), CUSTODY);
+        // The caller picks the counter `n`; it is part of what the device signs.
+        const kept = await service.identity.signHolderFact(1, 0, vault);
+        expect(kept).to.include({ scid, keyId: "d2", holdsMaster: true, masterIndex: 0, vault, n: 1 });
+        expect(kept.sig).to.match(/^z/);
+        const none = await service.identity.signHolderFact(2);
+        expect(none).to.include({ scid, keyId: "d2", holdsMaster: false, n: 2 });
+        expect(none).to.not.have.property("masterIndex");
+        expect(none).to.not.have.property("vault");
+        expect(none.sig).to.not.equal(kept.sig);
     });
 
     it("answers the desktop's request for the master key from the holder", async () => {
@@ -1118,6 +1145,7 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
 
         const answered = await holder.send({ cmd: "answer", did, id: posted.id });
         expect(answered.answered).to.equal("send-master");
+        expect(answered.deleted).to.equal(true);
         expect(await holder.send({ cmd: "requests" })).to.deep.equal([]);
         // The desktop holds the master key already: an "offered" never replaces `true`, so
         // the record is not written and still says it holds the key.
@@ -1135,8 +1163,11 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
         // calls it a server; a key the log does not list is refused.
         await holder.send({ cmd: "recordDevice", did, keyId: "d1", name: "Home", kind: "server" });
         expect(await refused(holder.send({ cmd: "sendMaster", did, keyId: "d9" }))).to.contain("may not keep");
-        await holder.send({ cmd: "sendMaster", did, keyId: "d1" });
+        const sent = await holder.send({ cmd: "sendMaster", did, keyId: "d1" });
+        expect(store.holdsInboxMessage(sent.id)).to.equal(true);
         expect(await home.client.identity.inbox()).to.deep.equal([]);
+        // Deleted at the store, not only left out of the listing.
+        expect(store.holdsInboxMessage(sent.id)).to.equal(false);
         expect(await refused(home.client.identity.inboxSealed())).to.contain("no-custody-channel");
         // A claim saying it keeps the master key is refused there too, with or without a key.
         expect(await refused(home.client.identity.claimOffer("coasys:offer:1:x", undefined, true)))
@@ -1213,7 +1244,7 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
 describe("Identity: a bot acts for its owner in the spaces of its grant, gives its reasons, and stops when revoked", function () {
     this.timeout(600_000);
     const CREDENTIAL = "bots-admin-credential";
-    const CUSTODY = "bots-custody-credential";
+    const CUSTODY = "bots-custody-service-credential-0123456789";
     const DIFF_SYNC = () => fs.readFileSync(path.join(__dirname, "..", "scripts", "perspective-diff-sync-hash"), "utf8").trim();
 
     let store: IdentityStore;
@@ -1352,6 +1383,12 @@ describe("Identity: a bot acts for its owner in the spaces of its grant, gives i
         await bot.perspective.addLink(botSpace, note(2));
         const links = await bot.perspective.queryLinks(botSpace, { predicate: "test://note" } as any);
         expect(links.map((l: any) => l.data.target).sort()).to.deep.equal(["literal://string:note-1", "literal://string:note-2"]);
+
+        // An expression answers through a space that links to it, and no other way.
+        const linked = await bot.perspective.getLinkedExpression(botSpace, note(1).target);
+        expect(linked!.language.address).to.equal("literal");
+        expect(await refused(bot.perspective.getLinkedExpression(botSpace, note(9).target))).to.contain("No link");
+        expect(await refused(bot.expression.get(note(1).target))).to.contain("bot-grant");
 
         const third = await refused(bot.neighbourhood.joinFromUrl(spaces[2].url));
         expect(third).to.contain("bot-grant");

@@ -10,9 +10,23 @@
 //! earlier than the key's `add`. A key that is only retired is better `unlink`ed first
 //! (`flows::unlink`): its older links stay valid.
 //!
+//! The vault keeps the `revoke` before it is published (`request::publish_by_master`): no later
+//! use of the master key accepts a log without it. One the store refused (a `since` ahead of its
+//! clock) is not sent again, so the corrected `since` is what the log gets. Where it can no
+//! longer land (refused, or another event took its seq), it is forgotten if the log already revokes all its
+//! keys, and else revoking the keys it does not yet revoke replaces it, with a `since` again
+//! when it had one; an `unlink` never does (`request::master_log_ending`). Of two flows of one
+//! vault that sign on the same log, one publishes and the other answers
+//! [`ClientError::SignedMeanwhile`](crate::ClientError::SignedMeanwhile). A broken vault does not stop a revocation: it is published
+//! also when the vault cannot keep it or raise the mark.
+//!
 //! Then the private record is written again: the revoked devices leave it, with any pending
-//! revocation of theirs, and the new version's record key is wrapped to the remaining devices
-//! only, so a revoked device cannot read it.
+//! revocation of theirs (an `unlink` takes the device out and leaves its pending revocation),
+//! and the new version's record key is wrapped to the remaining devices only, so a revoked device cannot read it. The write reads the newest version with its
+//! receipt, so a version a revoked key wrote still opens and is built on (the writer is checked
+//! at the seq the store accepted it). When a revoked key wrote it at or after `since`, it does
+//! not open (K17): nothing in it is used, and the write goes over it with a record that lists
+//! only the writing device ([`record::write`]).
 //!
 //! "Also replace my master key" ([`revoke_and_rotate`]): a `rotate` replaces the master key
 //! first (it needs the 12 words), unlinking the keys to revoke that are still valid (so the log
@@ -23,15 +37,16 @@
 //! this way, so the key it held signs nothing more. A plain rotation ([`super::rotate`])
 //! that drops keys only unlinks them: revoking is always this explicit action.
 
+use ad4m_hash_chain::Head;
 use ad4m_identity_core::build::revoke as revoke_event;
 use ad4m_identity_core::{KelChain, KeyId};
 use ad4m_ldk::identity::SignedHead;
 
 use crate::executor::{ExecutorRpc, ViaExecutor};
-use crate::flows::master::transient;
+use crate::flows::master::unanswered;
 use crate::flows::rotate::MAX_TRIES;
 use crate::record;
-use crate::request::{chain_of, scid_of};
+use crate::request::{chain_of, master_log_ending, publish_by_master, scid_of, Ending, MasterLog};
 use crate::vault::{MasterSigner, MasterUse, Vault};
 use crate::{fold, ClientError, Clock, Random};
 
@@ -55,7 +70,10 @@ pub async fn revoke<R: ExecutorRpc>(
     random: &dyn Random,
 ) -> Result<Revoked, ClientError> {
     let scid = scid_of(did)?;
-    let chain = chain_of(executor, did).await?;
+    let how = Ending::revoking(since);
+    let MasterLog {
+        chain, replaces, ..
+    } = master_log_ending(executor, vault, did, key_ids, how).await?;
     check_keys(&chain, did, key_ids)?;
     let unlocked = vault.unlock(&scid, MasterUse::Revoke, clock.now())?;
     revoke_with(
@@ -66,6 +84,7 @@ pub async fn revoke<R: ExecutorRpc>(
         unlocked.signer(clock.now())?,
         key_ids,
         since,
+        replaces.as_ref(),
         random,
     )
     .await
@@ -131,8 +150,9 @@ pub async fn revoke_and_rotate<R: ExecutorRpc>(
     // frozen log (a rival event by the current master) accepts only a rotation, so a revoke
     // signed by the current master would be refused. With nothing left to revoke it is only the
     // rotation.
+    let how = Ending::revoking(since);
     let rotated = super::rotate::rotate_excluding(
-        executor, vault, did, words, &key_ids, &key_ids, clock, random,
+        executor, vault, did, words, &key_ids, &key_ids, how, clock, random,
     )
     .await?;
     if key_ids.is_empty() {
@@ -169,7 +189,8 @@ pub struct PendingRevoke {
 /// derive the current master, and when that master is not `pending.index` (the log moved on:
 /// start a new [`revoke_and_rotate`]). A key revoked meanwhile is left out; with none left the
 /// head is answered. A failure of the revoke itself is [`ClientError::RotatedNotRevoked`]
-/// again, with the same `pending`.
+/// again, with the same `pending`. A `None` `since` does not replace a kept `revoke` that had one
+/// (`request::Ending`).
 #[allow(clippy::too_many_arguments)]
 pub async fn finish_revoke<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
@@ -182,7 +203,7 @@ pub async fn finish_revoke<R: ExecutorRpc>(
     random: &dyn Random,
 ) -> Result<Revoked, ClientError> {
     let seed = ad4m_identity_core::words::seed(words);
-    let head = publish_pending(executor, did, &seed, pending, since, clock).await?;
+    let head = publish_pending(executor, vault, did, &seed, pending, since, clock).await?;
     // The revoked devices leave the record, which is wrapped to the rest only.
     let record = record::write(executor, vault, did, &[], random).await;
     Ok(Revoked { head, record })
@@ -192,6 +213,7 @@ pub async fn finish_revoke<R: ExecutorRpc>(
 /// it). `seed` is the words'.
 pub(crate) async fn publish_pending<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
     did: &str,
     seed: &ad4m_identity_core::words::Seed,
     pending: &PendingRevoke,
@@ -199,8 +221,26 @@ pub(crate) async fn publish_pending<R: ExecutorRpc>(
     clock: &dyn Clock,
 ) -> Result<SignedHead, ClientError> {
     check_since(since, clock)?;
-    let chain = chain_of(executor, did).await?;
-    let current = super::rotate::current_index(&chain, seed)?;
+    // The rotation that left `pending` is already public. A log read that fails here must
+    // not drop `pending`: the caller retries with it.
+    let chain = chain_of(executor, did)
+        .await
+        .map_err(|e| ClientError::RotatedNotRevoked {
+            pending: pending.clone(),
+            cause: e.to_string(),
+        })?;
+    // Wrong words are the caller's, refused before a publish. A log that cannot be
+    // read for the current master keeps `pending`.
+    let current = match super::rotate::current_index(&chain, seed) {
+        Err(e @ ClientError::NotTheseWords(_)) => return Err(e),
+        Err(e) => {
+            return Err(ClientError::RotatedNotRevoked {
+                pending: pending.clone(),
+                cause: e.to_string(),
+            })
+        }
+        Ok(current) => current,
+    };
     if current != pending.index {
         return Err(ClientError::Protocol(format!(
             "master #{current} is current, not #{} that the rotation made; the log moved on: \
@@ -208,7 +248,7 @@ pub(crate) async fn publish_pending<R: ExecutorRpc>(
             pending.index
         )));
     }
-    publish_revoke(executor, did, seed, &pending.key_ids, since)
+    publish_revoke(executor, vault, did, seed, &pending.key_ids, since)
         .await
         .map_err(|e| ClientError::RotatedNotRevoked {
             pending: pending.clone(),
@@ -253,29 +293,38 @@ pub(crate) async fn chain_head<R: ExecutorRpc>(
 }
 
 /// Publishes the `revoke` of the keys of `key_ids` that are not revoked, signed by the master
-/// the words `seed` derive as the log's current one (the new master, after a rotation). A
-/// `409`, or an answer that never came, reads the log again and builds it on the new head, at
-/// most [`MAX_TRIES`] times, then [`ClientError::LogBusy`]; keys revoked by then are left out,
-/// and when none is left the head is answered. Answers the head after the revoke.
+/// the words `seed` derive as the log's current one (the new master, after a rotation). The
+/// vault keeps it and raises the mark as for a [`revoke`] signed by the vault's key
+/// (`request::publish_by_master`), though the words sign it, so no later use of the master key
+/// accepts a log without it. A `409`, or an answer that never came, reads the log again and
+/// builds it on the new head, at most [`MAX_TRIES`] times, then [`ClientError::LogBusy`]; a
+/// log without what the vault used the master key at is refused unsigned
+/// ([`ClientError::ServedLog`]); keys revoked by then are left out, and when none is left the
+/// head is answered. Answers the head after the revoke.
 pub(crate) async fn publish_revoke<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
     did: &str,
     seed: &ad4m_identity_core::words::Seed,
     key_ids: &[KeyId],
     since: Option<u64>,
 ) -> Result<SignedHead, ClientError> {
     for _ in 0..MAX_TRIES {
-        let chain = chain_of(executor, did).await?;
+        // Raises the mark to the head read, so a revoke that landed with its answer lost counts.
+        let MasterLog {
+            chain, replaces, ..
+        } = master_log_ending(executor, vault, did, key_ids, Ending::revoking(since)).await?;
         let keys = still_valid(&chain, key_ids);
         if keys.is_empty() {
             return chain_head(executor, did).await;
         }
         let signer = super::rotate::master_of(seed, super::rotate::current_index(&chain, seed)?)?;
         let event = revoke_event(&chain, &signer, &keys, since)?;
-        match executor.publish(std::slice::from_ref(&event)).await {
+        match publish_by_master(executor, vault, &chain, &event, replaces.as_ref()).await {
             Ok(head) => return Ok(head),
-            Err(e) if e.code == 409 || transient(&ClientError::Rpc(e.clone())) => {}
-            Err(e) => return Err(e.into()),
+            Err(ClientError::Rpc(e)) if e.code == 409 => {}
+            Err(e) if unanswered(&e) => {}
+            Err(e) => return Err(e),
         }
     }
     Err(ClientError::LogBusy)
@@ -300,9 +349,7 @@ pub(crate) fn check_keys(
 }
 
 /// [`revoke`] under an unlock the caller holds, once the caller checked `key_ids` against the
-/// log. The record write after the publish reads the newest version with its receipt: a
-/// version a revoked key wrote before the revocation still opens (the writer is checked at
-/// the seq the store accepted it), so the write builds on it and keeps what it says.
+/// log. The `revoke` stands whatever the record write after it answers.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn revoke_with<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
@@ -312,10 +359,11 @@ pub(crate) async fn revoke_with<R: ExecutorRpc>(
     signer: &dyn MasterSigner,
     key_ids: &[KeyId],
     since: Option<u64>,
+    replaces: Option<&Head>,
     random: &dyn Random,
 ) -> Result<Revoked, ClientError> {
     let event = revoke_event(chain, signer, key_ids, since)?;
-    let head = executor.publish(std::slice::from_ref(&event)).await?;
+    let head = publish_by_master(executor, vault, chain, &event, replaces).await?;
     let record = record::write(executor, vault, did, &[], random).await;
     Ok(Revoked { head, record })
 }

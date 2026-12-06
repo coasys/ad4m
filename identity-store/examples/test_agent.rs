@@ -249,17 +249,17 @@ impl Apps {
                 let label = text(req, "device")?.to_string();
                 let device = Device::new(&label);
                 Ok(Value::String(
-                    self.person(req)?.seal_ticket(&device, &offer, s),
+                    self.person(req)?.try_seal_ticket(&device, &offer, s)?,
                 ))
             }
             "preAuth" => {
                 let device = self.device(text(req, "device")?);
-                to_json(&device.pre_auth_value(
+                to_json(&device.try_pre_auth_value(
                     text(req, "store")?,
                     text(req, "method")?,
                     text(req, "path")?,
                     number(req, "expires")?,
-                ))
+                )?)
             }
             "sealedRecord" => {
                 let version = number(req, "version")?;

@@ -17,7 +17,9 @@
 //!   ([`super::revoke::revoke_and_rotate`]; the rotation comes first so a frozen log recovers).
 //!
 //! The answered request is deleted with a store request the master key signs (master *n*+1
-//! after a rotation).
+//! after a rotation). What was done stands when the deletion fails (an unlock that expired by
+//! then signs nothing): [`Answered`] says why, and the request stays until it expires or its
+//! poster's key leaves the log.
 //!
 //! The device's side posts with its executor's device key: [`ask_for_master`] and
 //! [`ask_confirm_revoke`].
@@ -31,21 +33,31 @@ use crate::flows::master::{self, Sent};
 use crate::flows::revoke::{finish_revoke, revoke_and_rotate, revoke_with, PendingRevoke, Revoked};
 use crate::flows::rotate::{master_of, Rotated};
 use crate::request::{
-    body_bytes, chain_of, log_of, master_at_head, master_request, scid_of, store_of, MasterPosition,
+    body_bytes, chain_of, check_used, master_at_head, master_log_ending, master_log_of,
+    master_request, scid_of, store_of, Ending, MasterLog, MasterPosition,
 };
 use crate::vault::{MasterSigner, MasterUse, Vault};
 use crate::{ClientError, Clock, Random};
 
-/// What answering a request did.
+/// What answering a request did, and whether the request left the box: the action stands when
+/// its deletion fails.
 #[derive(Debug)]
 pub enum Answered {
     /// `send-master`: the master key is in the poster's inbox.
-    MasterSent(Sent),
+    MasterSent {
+        sent: Sent,
+        /// Why the request is still in the box, if it is.
+        deleted: Result<(), ClientError>,
+    },
     /// `confirm-revoke`: the keys are revoked.
-    Revoked(Revoked),
-    /// `confirm-revoke` with the words: the master key is rotated, then the keys are revoked. The rotation
-    /// stands whatever `deleted` says: a request left in the box after it names keys the
-    /// rotation already revoked, and answering it again is refused.
+    Revoked {
+        revoked: Revoked,
+        /// Why the request is still in the box, if it is.
+        deleted: Result<(), ClientError>,
+    },
+    /// `confirm-revoke` with the words: the master key is rotated, then the keys are revoked.
+    /// The rotation stands whatever `deleted` says: a request left in the box after it names
+    /// keys the rotation already revoked, and answering it again is refused.
     Rotated {
         rotated: Rotated,
         /// The master-signed delete of the request after the rotation.
@@ -118,10 +130,11 @@ fn check_current(request: &DeviceRequest, chain: &KelChain, now: u64) -> Result<
 }
 
 /// The person said yes to `request` of `did`'s box, the executor's identity: does what it asks
-/// with one unlock, then deletes it. Refused before the unlock when its poster did not sign it
-/// ([`check_poster`]), when it no longer holds against the log and the clock (expired, or a
-/// `confirm-revoke` naming a key not valid at the head), or when the poster may not keep the
-/// master key ([`master::check_keeper`]).
+/// with one unlock, then deletes it (a failed deletion is in [`Answered`], not an error).
+/// Refused before the unlock when its poster did not sign it ([`check_poster`]), when it no
+/// longer holds against the log and the clock (expired, or a `confirm-revoke` naming a key not
+/// valid at the head), or when the poster may not keep the master key
+/// ([`master::check_keeper`]).
 pub async fn answer<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
@@ -131,38 +144,85 @@ pub async fn answer<R: ExecutorRpc>(
     random: &dyn Random,
 ) -> Result<Answered, ClientError> {
     let scid = scid_of(did)?;
-    let (events, chain) = log_of(executor, did).await?;
+    let ends: &[_] = match &request.body {
+        DeviceRequestBody::ConfirmRevoke {
+            key_ids,
+            rotate: false,
+            ..
+        } => key_ids,
+        _ => &[],
+    };
+    // A `revoke` without a `since`: it does not replace a kept one that has one.
+    let MasterLog {
+        events,
+        chain,
+        replaces,
+    } = master_log_ending(executor, vault, did, ends, Ending::Revoke).await?;
     check_poster(request, did, &chain)?;
     check_current(request, &chain, clock.now())?;
     match &request.body {
         DeviceRequestBody::SendMaster {} => {
             master::check_keeper(&events, &chain, &request.by)?;
             let unlocked = vault.unlock(&scid, MasterUse::SendMaster, clock.now())?;
-            let signer = unlocked.signer(clock.now())?;
             let sent = master::send_with(
                 executor,
                 vault,
                 &events,
                 &chain,
                 did,
-                signer,
+                &unlocked,
                 &request.by,
                 clock,
                 random,
             )
             .await?;
-            delete(executor, &chain, did, signer, &request.id, clock, random).await?;
-            Ok(Answered::MasterSent(sent))
+            let deleted = async {
+                let store = store_of(executor, did).await?;
+                // Another flow may have used the master key at a later head since `chain` was
+                // read.
+                check_used(vault, &scid, &chain, None)?;
+                // An unlock that expired meanwhile signs no deletion.
+                let signer = unlocked.signer(clock.now())?;
+                delete(executor, &store, &chain, signer, &request.id, clock, random).await
+            }
+            .await;
+            Ok(Answered::MasterSent { sent, deleted })
         }
         DeviceRequestBody::ConfirmRevoke { rotate: true, .. } => Err(ClientError::NeedsWords),
         DeviceRequestBody::ConfirmRevoke { key_ids, .. } => {
             let unlocked = vault.unlock(&scid, MasterUse::Revoke, clock.now())?;
             let signer = unlocked.signer(clock.now())?;
-            let revoked =
-                revoke_with(executor, vault, did, &chain, signer, key_ids, None, random).await?;
-            let chain = chain_of(executor, did).await?;
-            delete(executor, &chain, did, signer, &request.id, clock, random).await?;
-            Ok(Answered::Revoked(revoked))
+            let revoked = revoke_with(
+                executor,
+                vault,
+                did,
+                &chain,
+                signer,
+                key_ids,
+                None,
+                replaces.as_ref(),
+                random,
+            )
+            .await?;
+            let deleted = async {
+                let store = store_of(executor, did).await?;
+                // The last await before the deletion is signed, so this read's check covers it.
+                // Still the path that ends keys: a broken vault does not stop the deletion.
+                let log = master_log_ending(executor, vault, did, key_ids, Ending::Revoke).await?;
+                let signer = unlocked.signer(clock.now())?;
+                delete(
+                    executor,
+                    &store,
+                    &log.chain,
+                    signer,
+                    &request.id,
+                    clock,
+                    random,
+                )
+                .await
+            }
+            .await;
+            Ok(Answered::Revoked { revoked, deleted })
         }
     }
 }
@@ -173,15 +233,19 @@ pub async fn answer<R: ExecutorRpc>(
 /// log shows them ended there), then the listed keys are revoked with master
 /// *n*+1 ([`super::revoke::revoke_and_rotate`]; this device keeps *n*+1 and sends it to the apps
 /// that kept the master key, never to the keys being revoked), and the request is deleted with
-/// master *n*+1. A rotation that landed with a revoke that failed is `RotatedNotRevoked`, the
+/// master *n*+1. The revoke carries `since` (ms; `None` is the revoke's own append time), the
+/// same `since` [`super::revoke::revoke_and_rotate`] takes. A rotation that landed with a revoke
+/// that failed is `RotatedNotRevoked`, the
 /// request stays, and [`finish_answer`] publishes only the revoke (answering again would rotate
 /// again). A request of another kind is answered as [`answer`] does.
+#[allow(clippy::too_many_arguments)]
 pub async fn answer_with_words<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
     did: &str,
     request: &DeviceRequest,
     words: &ad4m_identity_core::words::Words,
+    since: Option<u64>,
     clock: &dyn Clock,
     random: &dyn Random,
 ) -> Result<Answered, ClientError> {
@@ -192,12 +256,23 @@ pub async fn answer_with_words<R: ExecutorRpc>(
     check_poster(request, did, &chain)?;
     check_current(request, &chain, clock.now())?;
     let rotated =
-        revoke_and_rotate(executor, vault, did, key_ids, None, words, clock, random).await?;
+        revoke_and_rotate(executor, vault, did, key_ids, since, words, clock, random).await?;
     // The rotation is public from here: a failed delete is reported with it, not as an error.
     let deleted = async {
         let signer = master_of(&ad4m_identity_core::words::seed(words), rotated.index)?;
-        let chain = chain_of(executor, did).await?;
-        delete(executor, &chain, did, &signer, &request.id, clock, random).await
+        let store = store_of(executor, did).await?;
+        // The last await before the deletion is signed, so this read's check covers it.
+        let (_, chain) = master_log_of(executor, vault, did).await?;
+        delete(
+            executor,
+            &store,
+            &chain,
+            &signer,
+            &request.id,
+            clock,
+            random,
+        )
+        .await
     }
     .await;
     Ok(Answered::Rotated { rotated, deleted })
@@ -221,8 +296,19 @@ pub async fn finish_answer<R: ExecutorRpc>(
     let revoked = finish_revoke(executor, vault, did, words, pending, since, clock, random).await?;
     let deleted = async {
         let signer = master_of(&ad4m_identity_core::words::seed(words), pending.index)?;
-        let chain = chain_of(executor, did).await?;
-        delete(executor, &chain, did, &signer, &request.id, clock, random).await
+        let store = store_of(executor, did).await?;
+        // The last await before the deletion is signed, so this read's check covers it.
+        let (_, chain) = master_log_of(executor, vault, did).await?;
+        delete(
+            executor,
+            &store,
+            &chain,
+            &signer,
+            &request.id,
+            clock,
+            random,
+        )
+        .await
     }
     .await;
     Ok((revoked, deleted))
@@ -242,8 +328,9 @@ pub async fn ask_for_master<R: ExecutorRpc>(
 
 /// The device's side: asks a holder to revoke `key_ids` of `did`, its executor's identity,
 /// and with `rotate` to replace the master key too ("Also replace my master key": a
-/// `rotate` event, then the revoke; the holder needs the 12 words for it). Refused before the post when no key is named
-/// or a named key is not valid at the head. Answers the request's id.
+/// `rotate` event, then the revoke; the holder needs the 12 words for it). Refused before the post when no key is named,
+/// a named key is not valid at the head, or `did` is not the identity this executor speaks for
+/// (the post is signed for that identity). Answers the request's id.
 pub async fn ask_confirm_revoke<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     did: &str,
@@ -253,6 +340,12 @@ pub async fn ask_confirm_revoke<R: ExecutorRpc>(
 ) -> Result<String, ClientError> {
     if key_ids.is_empty() {
         return Err(ClientError::Protocol("a revocation names a key".into()));
+    }
+    let status = executor.status().await?;
+    if status.did.as_deref() != Some(did) {
+        return Err(ClientError::Protocol(format!(
+            "the executor's device key is no device of {did}"
+        )));
     }
     let chain = chain_of(executor, did).await?;
     let state = chain.state();
@@ -271,22 +364,23 @@ pub async fn ask_confirm_revoke<R: ExecutorRpc>(
     Ok(executor.post_request(&body, expires).await?)
 }
 
-/// Deletes request `id` with a store request `signer` signs at `chain`'s head. One the store
-/// no longer holds (it expired, or its poster's key left the log) is gone already.
+/// Deletes request `id` of `chain`'s identity with a store request for `store` that `signer`
+/// signs at `chain`'s head. Signs before its first await, so the caller's check of `chain`
+/// against the vault still holds. One the store no longer holds (it expired, or its poster's
+/// key left the log) is gone already.
 async fn delete<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
+    store: &str,
     chain: &KelChain,
-    did: &str,
     signer: &dyn MasterSigner,
     id: &str,
     clock: &dyn Clock,
     random: &dyn Random,
 ) -> Result<(), ClientError> {
-    let store = store_of(executor, did).await?;
     let by = master_at_head(chain, signer)?;
     let at = MasterPosition {
-        did,
-        store: &store,
+        did: &chain.state().did,
+        store,
         by: &by,
     };
     let path = format!("/v1/requests/{}/{id}", chain.id());

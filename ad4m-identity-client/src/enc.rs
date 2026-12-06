@@ -5,9 +5,10 @@
 //! the master key and wraps the record key to it. The executor never holds it. It passes the
 //! joined inbox through as sealed text (`identity.inboxSealed`); this crate opens each message
 //! with the enc key and checks it against its own fold of the log ([`take_from`]). The adapter
-//! keeps the wire shapes of `identity.takeMaster`, `identity.inbox` and
-//! `identity.unwrapRecordKey` for its caller, so every flow runs unchanged over
-//! `ViaExecutor<WithEncKey<R>>`.
+//! answers `identity.inbox` for its caller, and the master key and the record key typed
+//! ([`KeyCalls`]), so every flow runs unchanged over `ViaExecutor<WithEncKey<R>>`. What this
+//! enc key opens never becomes JSON. A record key it does not open comes from the executor's
+//! wallet (`identity.unwrapRecordKey`) as JSON, which is decoded and wiped.
 //!
 //! A phone has no executor: its `ViaStore` (feature `store`) holds its own enc key, reads the
 //! joined inbox from the store and runs the same `take_from`, so the desktop's custody
@@ -16,15 +17,15 @@
 use ad4m_identity_core::inbox::{
     check_payload, Accept, InboxAddress, InboxBody, InboxError, InboxPayload,
 };
+use ad4m_identity_core::link::decode_secret;
 use ad4m_identity_core::record::{RecordError, RECORD_KEY_LEN};
 use ad4m_identity_core::X25519Secret;
 use ad4m_identity_core::{x25519_multikey_of, x25519_secret_of_ed25519, KelChain, Multikey};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use zeroize::Zeroize;
 
-use crate::executor::{ExecutorRpc, IdentityLog, IdentityStatus, RpcError, TakenMaster};
+use crate::executor::{ExecutorRpc, IdentityLog, IdentityStatus, KeyCalls, RpcError, TakenMaster};
 use crate::secret::Secret;
 use crate::Clock;
 
@@ -50,10 +51,13 @@ pub trait EncKey {
     fn enc(&self) -> Multikey;
     /// Opens a message sealed for `address` (`coasys:inbox` + address is the seal's `info`, so
     /// a seal for one inbox never opens at another); [`check_payload`] checks it after.
+    /// `r` is the device string's secret for a pre-join address and `None` for a joined one: a
+    /// pre-join message opens only with the `r` that its sender read from the device string.
     /// `Unavailable` keeps the message for the next try; `Sealed` drops it.
     fn open(
         &self,
         address: &InboxAddress,
+        r: Option<&str>,
         sealed: &str,
     ) -> Result<InboxPayload, EncOpenError<InboxError>>;
     /// The record key that `wrapped` (this device's entry of a record's `wrapped`) seals for
@@ -89,9 +93,11 @@ impl EncKey for SoftEncKey {
     fn open(
         &self,
         address: &InboxAddress,
+        r: Option<&str>,
         sealed: &str,
     ) -> Result<InboxPayload, EncOpenError<InboxError>> {
-        ad4m_identity_core::inbox::open(&self.secret, address, sealed).map_err(EncOpenError::Sealed)
+        ad4m_identity_core::inbox::open(&self.secret, address, r, sealed)
+            .map_err(EncOpenError::Sealed)
     }
 
     fn unwrap_record_key(
@@ -140,8 +146,9 @@ pub(crate) struct Taken {
 /// The oldest current master key among `messages` (the joined inbox of device `me`, a signing
 /// multikey, of `chain`'s identity), opened with `enc` and checked by `check_payload` at `now`.
 /// Each message that does not open (`Sealed`), is stale, or fails the check goes into `drop`.
-/// `Unavailable` stops the search: the messages stay. An offer ticket stays too: it is not a
-/// master key, and the device claims it elsewhere.
+/// One signed past the head of `chain` ([`InboxError::Behind`]) stays: this log copy is behind,
+/// and a later read judges it. `Unavailable` stops the search: the messages stay. An offer
+/// ticket stays too: it is not a master key, and the device claims it elsewhere.
 pub(crate) fn take_from(
     enc: &dyn EncKey,
     messages: &[SealedInboxMessage],
@@ -151,7 +158,7 @@ pub(crate) fn take_from(
 ) -> Result<Taken, EncOpenError<InboxError>> {
     let mut drop = Vec::new();
     for message in messages {
-        let payload = match enc.open(&message.address(), &message.sealed) {
+        let payload = match enc.open(&message.address(), None, &message.sealed) {
             Ok(payload) => payload,
             Err(EncOpenError::Sealed(_)) => {
                 drop.push(message.id.clone());
@@ -170,7 +177,7 @@ pub(crate) fn take_from(
                             message_id: message.id.clone(),
                             did: did.clone(),
                             index,
-                            secret,
+                            secret: Secret::new(*secret),
                         })
                     }
                     InboxBody::OfferTicket(_) => None,
@@ -185,21 +192,13 @@ pub(crate) fn take_from(
                     None => drop.push(message.id.clone()),
                 }
             }
-            Ok(Accept::ClaimOffer(_)) => {}
+            Ok(Accept::ClaimOffer(_)) | Err(InboxError::Behind(_)) => {}
             Ok(Accept::Stale) | Err(_) => {
                 drop.push(message.id.clone());
             }
         }
     }
     Ok(Taken { master: None, drop })
-}
-
-/// The 32 bytes of a base58btc secret, the decoded copy wiped.
-fn decode_secret(text: &str) -> Option<Secret<[u8; 32]>> {
-    let mut bytes = bs58::decode(text).into_vec().ok()?;
-    let secret = <[u8; 32]>::try_from(bytes.as_slice()).ok().map(Secret::new);
-    bytes.zeroize();
-    secret
 }
 
 /// An executor RPC whose calls that need this device's enc key run here, with `enc`.
@@ -273,18 +272,17 @@ impl<R: ExecutorRpc> WithEncKey<R> {
         Ok(chain)
     }
 
-    /// The oldest current master key sealed to this device, opened here: the `TakenMaster` JSON
-    /// (`messageId`, `did`, `index`, `secret`) or `null`. Each message that does not open, is
-    /// stale or fails the check is acknowledged; a failed acknowledgement is tried again at the
-    /// next take.
-    async fn take_master(&self) -> Result<Value, RpcError> {
+    /// The oldest current master key sealed to this device, opened here, or `None`. Each
+    /// message that does not open, is stale or fails the check is acknowledged; a failed
+    /// acknowledgement is tried again at the next take.
+    async fn take(&self) -> Result<Option<TakenMaster>, RpcError> {
         let status = self.status().await?;
         let (Some(did), Some(_)) = (status.did, status.key_id) else {
-            return Ok(Value::Null);
+            return Ok(None);
         };
         let messages = self.sealed().await?;
         if messages.is_empty() {
-            return Ok(Value::Null);
+            return Ok(None);
         }
         let chain = self.chain(&did).await?;
         let taken = take_from(
@@ -309,15 +307,7 @@ impl<R: ExecutorRpc> WithEncKey<R> {
                 .call("identity.inboxAck", json!({ "id": id }))
                 .await;
         }
-        Ok(match taken.master {
-            Some(master) => json!({
-                "messageId": master.message_id,
-                "did": master.did,
-                "index": master.index,
-                "secret": bs58::encode(master.secret.expose()).into_string(),
-            }),
-            None => Value::Null,
-        })
+        Ok(taken.master)
     }
 
     /// The joined inbox with each message's kind: `[{id, kind, storedAt, expires}]`, `kind`
@@ -326,7 +316,7 @@ impl<R: ExecutorRpc> WithEncKey<R> {
     async fn inbox(&self) -> Result<Value, RpcError> {
         let mut entries = Vec::new();
         for message in self.sealed().await? {
-            let payload = match self.enc.open(&message.address(), &message.sealed) {
+            let payload = match self.enc.open(&message.address(), None, &message.sealed) {
                 Ok(payload) => payload,
                 Err(EncOpenError::Sealed(_)) => continue,
                 Err(EncOpenError::Unavailable(m)) => {
@@ -349,15 +339,11 @@ impl<R: ExecutorRpc> WithEncKey<R> {
         Ok(Value::Array(entries))
     }
 
-    /// `{key}`: the record key `params.wrapped` wraps to this device's enc key, base58btc.
-    /// An entry this key does not open goes to the executor: a device linked without keeping
-    /// the master key claimed with its wallet enc key (the adapter names its own only with
-    /// `canKeepMaster`), so the log lists that one and the executor's wallet opens the entry.
-    async fn unwrap_record_key(&self, params: Value) -> Result<Value, RpcError> {
-        let wrapped = params["wrapped"].as_str().ok_or(RpcError {
-            code: 400,
-            message: "identity.unwrapRecordKey takes {wrapped}".into(),
-        })?;
+    /// The record key `wrapped` wraps to this device's enc key. An entry this key does not
+    /// open goes to the executor: a device linked without keeping the master key claimed with
+    /// its wallet enc key (the adapter names its own only with `canKeepMaster`), so the log
+    /// lists that one and the executor's wallet opens the entry.
+    async fn unwrap_key(&self, wrapped: &str) -> Result<Secret<[u8; RECORD_KEY_LEN]>, RpcError> {
         let did = self.status().await?.did.ok_or(RpcError {
             code: 404,
             message: "the executor's device key is in no log".into(),
@@ -367,8 +353,8 @@ impl<R: ExecutorRpc> WithEncKey<R> {
             message: format!("identity.status answered {did}, not a did:scid:coasys:1"),
         })?;
         match self.enc.unwrap_record_key(scid, wrapped) {
-            Ok(key) => Ok(json!({ "key": bs58::encode(key.expose()).into_string() })),
-            Err(EncOpenError::Sealed(_)) => self.rpc.call("identity.unwrapRecordKey", params).await,
+            Ok(key) => Ok(key),
+            Err(EncOpenError::Sealed(_)) => self.rpc.keys().unwrap_record_key(wrapped).await,
             Err(EncOpenError::Unavailable(m)) => Err(unavailable(format!(
                 "the enc key is locked, so the record does not open: {m}"
             ))),
@@ -401,12 +387,30 @@ impl<R: ExecutorRpc> WithEncKey<R> {
 }
 
 #[async_trait(?Send)]
+impl<R: ExecutorRpc> KeyCalls for WithEncKey<R> {
+    async fn take_master(&self) -> Result<Option<TakenMaster>, RpcError> {
+        self.take().await
+    }
+
+    async fn unwrap_record_key(
+        &self,
+        wrapped: &str,
+    ) -> Result<Secret<[u8; RECORD_KEY_LEN]>, RpcError> {
+        self.unwrap_key(wrapped).await
+    }
+}
+
+#[async_trait(?Send)]
 impl<R: ExecutorRpc> ExecutorRpc for WithEncKey<R> {
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         match method {
-            "identity.takeMaster" => self.take_master().await,
             "identity.inbox" => self.inbox().await,
-            "identity.unwrapRecordKey" => self.unwrap_record_key(params).await,
+            // The key calls answer through `keys`; passed on, the executor's would answer
+            // in the adapter's place.
+            "identity.takeMaster" | "identity.unwrapRecordKey" => Err(RpcError {
+                code: 404,
+                message: format!("not-found: {method} has no JSON answer"),
+            }),
             "identity.status" => self.with_enc_answered(method, params, "deviceEnc").await,
             "identity.custodyStatus" => self.with_enc_answered(method, params, "enc").await,
             "identity.claimOffer" if params["canKeepMaster"] == true => {
@@ -415,6 +419,10 @@ impl<R: ExecutorRpc> ExecutorRpc for WithEncKey<R> {
             "identity.prepareDevice" => self.with_enc_sent(method, params).await,
             _ => self.rpc.call(method, params).await,
         }
+    }
+
+    fn keys(&self) -> &dyn KeyCalls {
+        self
     }
 }
 
@@ -494,7 +502,7 @@ mod tests {
             kel_hash: chain.hash_at(seq).unwrap().clone(),
         };
         let payload = sign_payload(to.key(), body, NOW, by, signer).unwrap();
-        let sealed = seal(enc, &address, &payload, &mut rand_core::OsRng).unwrap();
+        let sealed = seal(enc, &address, None, &payload, &mut rand_core::OsRng).unwrap();
         SealedInboxMessage {
             id: id.into(),
             sealed,
@@ -569,6 +577,7 @@ mod tests {
         fn open(
             &self,
             _: &InboxAddress,
+            _: Option<&str>,
             _: &str,
         ) -> Result<InboxPayload, EncOpenError<InboxError>> {
             Err(EncOpenError::Unavailable("locked".into()))

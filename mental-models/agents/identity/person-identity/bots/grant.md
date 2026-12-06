@@ -20,25 +20,27 @@ call of a bot's session
 
 1. A new bot grant is `active` and empty: no space and no action. A space is a perspective UUID or a neighbourhood URL.
 2. `bot.setGrant` replaces the spaces, the actions, the expiry and the state. It names the version that it changes, and another version is refused (`409`). A revoked bot grant never changes. A grant holds at most 100 spaces. When the executor can read the key, it refuses an action that the key's scope does not hold (`not-in-can`).
-3. `bot.createAgent` and `bot.setGrant` need `agent` `UPDATE`. The operator or an app on the main agent calls them. An app reads and changes only the bots that the main agent's person owns. A managed agent's session cannot call them, so a bot never sets its own grant.
-4. **Reach** (`reach`) says what a call does. A call of `agent.get`, `agent.status` or a method with the [guard](../../../access/checks.md) `Open` is the bot's own: unless the grant is revoked, it skips steps 1 to 3 of the diagram. A read or a write of one perspective is an action in that space. `neighbourhood.join` is `join` on the URL. A read of an [expression](../../signing-and-verification.md) is a `read` with no space. Every other method is outside each grant (`bot-grant`), including the methods that change a perspective itself or run work on it.
-5. A perspective is in the grant when its UUID or its neighbourhood URL is.
-6. The log check reads the owner's log from the identity store first when the cached copy is older than 5 minutes (`BOT_KEY_MAX_AGE`).
-7. The bot grant check runs before the [method guard](../../../access/checks.md). It does not replace the guard: the bot also needs the capability and the ownership that the method asks for.
-8. **Events.** A bot's `events.watch` names its perspectives, and each one is checked as a `read`. A watch of every perspective is refused. The executor then checks each [event](../../../interfaces/events.md) before it sends it, except `subscription-ended`. It drops an event of a perspective that the bot may not read now. When the dropped event is a [live query](../../../../perspectives/querying/live-queries.md) update, it also ends the bot's live queries on that perspective on that connection. A revoked bot grant or a revoked key ends the stream.
-9. **End.** `bot.setGrant` ends the bot's live queries on the perspectives that the old or the new spaces name. A revoke also ends the bot's [sessions](../../../access/sessions.md).
-10. When the owner's log revokes or unlinks the bot's key, the executor ends the bot's sessions: when it sees the verdict change, and else at its next check of each bot key (every 5 minutes). When that check finds an expired key, it ends the bot's live queries.
-11. The executor loads the bot grants from its database at start. If it cannot, it refuses each managed agent's session (`503 bots-unavailable`).
+3. Every caller but the operator sees only the bots whose owner is the person of the agent that it acts as. `bot.grant` and `bot.list` need `agent` `READ`, and `bot.setGrant` needs `agent` `UPDATE`, so a [managed agent](../../../executor/managed-agents.md) of the owner calls them too. `bot.createAgent` needs the operator, or `agent` `UPDATE` on the main agent. No `bot.*` method is in a grant, so a bot never sets its own grant.
+4. An app may narrow, pause and revoke. A change that **widens** (`widens`: a new space, a new action, a later or removed expiry, or `paused` to `active`) needs the operator or a [user's login](../../../access/sessions.md); an [app grant](../../../access/app-grants.md) gets `403 login-required`.
+5. **Reach** (`reach`) says what a call does. A call of `agent.get`, `agent.status` or a method with the [guard](../../../access/checks.md) `Open` is the bot's own: unless the grant is revoked, it skips steps 1 to 3 of the diagram. A read or a write of one perspective is an action in that space. `neighbourhood.join` is `join` on the URL. A bot reads an [expression](../../signing-and-verification.md) only with `perspective.getLinkedExpression`, a `read` in that space. It answers when a link of the space that has a valid signature names the address as its source or target. The reads that name no space (`expression.get`, `getMany`, `getRaw`, `interactions`) are outside each grant. Every other method is outside each grant (`bot-grant`), including the methods that change a perspective itself or run work on it.
+6. A perspective is in the grant when its UUID or its neighbourhood URL is.
+7. For a `read`, the log check reads the owner's log from the identity store first when the cached copy is older than 5 minutes (`BOT_KEY_MAX_AGE`). For a `write` or a `join` it reads the store on each call. When the store does not answer, it takes the cached copy only if the store gave it less than 30 seconds ago (`BOT_WRITE_GRACE`), else it answers `503`.
+8. The bot grant check runs before the [method guard](../../../access/checks.md). It does not replace the guard: the bot also needs the capability and the ownership that the method asks for.
+9. **Events.** A bot's `events.watch` names its perspectives, and each one is checked as a `read`. A watch of every perspective is refused. The executor then checks each [event](../../../interfaces/events.md) before it sends it, except `subscription-ended`. It drops an event of a perspective that the bot may not read now. When the dropped event is a [live query](../../../../perspectives/querying/live-queries.md) update, it also ends the bot's live queries on that perspective on that connection. A revoked bot grant or a revoked key ends the stream.
+10. **End.** `bot.setGrant` ends the bot's live queries on the perspectives that the old or the new spaces name. A revoke also ends the bot's [sessions](../../../access/sessions.md).
+11. When the owner's log revokes or unlinks the bot's key, the executor ends the bot's sessions: when it sees the verdict change, and else at its next check of each bot key (every 5 minutes). When that check finds an expired key, it ends the bot's live queries.
+12. The executor loads the bot grants from its database at start. If it cannot, it refuses each managed agent's session (`503 bots-unavailable`).
 
 </details>
 
 <details><summary>Where in the code</summary>
 
-- [rust-executor/src/bots/mod.rs](../../../../../rust-executor/src/bots/mod.rs): `reach`, `decide_grant`, `decide_key`, `decide_reason`, `admit`, `admit_watch`, `delivery`, `init`, `classify`.
+- [rust-executor/src/bots/mod.rs](../../../../../rust-executor/src/bots/mod.rs): `reach`, `widens`, `decide_grant`, `decide_key`, `decide_reason`, `admit`, `admit_watch`, `delivery`, `init`, `classify`.
 - [rust-executor/src/bots/service.rs](../../../../../rust-executor/src/bots/service.rs): `set_grant`.
+- [rust-executor/src/api/expressions_ws.rs](../../../../../rust-executor/src/api/expressions_ws.rs): `get_linked_expression`.
 - [rust-executor/src/api/ws_handler.rs](../../../../../rust-executor/src/api/ws_handler.rs): `admit_entry`.
 - [rust-executor/src/api/ws_rpc.rs](../../../../../rust-executor/src/api/ws_rpc.rs), [rust-executor/src/api/events_ws.rs](../../../../../rust-executor/src/api/events_ws.rs): the check of a watch and of each event.
 - [rust-executor/src/identity/key_login.rs](../../../../../rust-executor/src/identity/key_login.rs): `end_revoked_bot`, `recheck_bot_keys`.
-- [rust-executor/src/identity/bot_key.rs](../../../../../rust-executor/src/identity/bot_key.rs): `bot_key`, `BOT_KEY_MAX_AGE`.
+- [rust-executor/src/identity/bot_key.rs](../../../../../rust-executor/src/identity/bot_key.rs): `bot_key`, `bot_key_now`, `BOT_KEY_MAX_AGE`, `BOT_WRITE_GRACE`.
 
 </details>

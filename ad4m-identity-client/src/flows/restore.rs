@@ -7,14 +7,18 @@
 //!    key as master #0, and the words must derive its current master. The record is read with
 //!    the words' recovery key (the current master key signs the read), so the devices are
 //!    shown with their names; without a readable record they are shown by key id.
-//! 2. The person picks the devices to lock out. Apps (desktop, phone, browser, and a device
-//!    the record does not name) are ticked by default; servers, community hosts, Coasys cloud
-//!    and bots are not.
+//! 2. The person picks the devices to lock out. Every device is ticked by default, whatever
+//!    the record calls it: any linked device can write the record, so a stolen one could call
+//!    itself a server. Beside the record's name and kind, each device is shown with what the
+//!    log says of it: its key id, the seq that added it, and whether it may keep the master
+//!    key.
 //! 3. [`RestoreFlow::finish`]: one `rotate` to a fresh master *n*+1 that unlinks the ticked
 //!    devices still valid at the head (a device already unlinked ended earlier), so the log
 //!    itself shows them ended at the rotation and never sent *n*+1
 //!    ([`super::rotate`], with its rebuild after a `409`); the vault stages *n*+1 before the
-//!    publish (a vault that refuses leaves nothing public) and promotes it after. Then an
+//!    publish (a vault that refuses leaves nothing public) and promotes it after. A new device
+//!    has no memory of the log, so a log read that ends before a master the key index lists is
+//!    refused unsigned ([`ClientError::LogBehind`]; `finish` may be called again). Then an
 //!    explicit `revoke` of all the ticked devices, signed by *n*+1, with the person's `since`
 //!    (ms; the time from which a lost device is no longer trusted). Rotating first recovers an
 //!    identity a rival event froze (the store then accepts only a `rotate`); the lock-out is a
@@ -39,10 +43,10 @@
 //! without another rotation.
 
 use ad4m_identity_core::build::Signer;
-use ad4m_identity_core::link::OfferKind;
+use ad4m_identity_core::link::{may_keep_master, OfferKind};
 use ad4m_identity_core::record::{DeviceEntry, DeviceKind, PrivateRecord};
 use ad4m_identity_core::words::{self, Seed};
-use ad4m_identity_core::{KelChain, KeyId};
+use ad4m_identity_core::{Event, KelChain, KeyId};
 use ad4m_ldk::identity::SignedHead;
 
 use crate::executor::{ExecutorRpc, ViaExecutor};
@@ -53,7 +57,7 @@ use crate::flows::rotate::{
     acquire, current_index, hand_over, master_of, publish_rotation, recovery_key_of, ThisDevice,
 };
 use crate::record::{self, Reader};
-use crate::request::{chain_of, scid_of};
+use crate::request::{chain_of, master_log_of, scid_of, Ending};
 use crate::vault::{CustodyNote, MasterSigner, Vault};
 use crate::{ClientError, Clock, Random};
 
@@ -61,26 +65,16 @@ use crate::{ClientError, Clock, Random};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListedDevice {
     pub key_id: KeyId,
-    /// From the record; `None` when the record does not name it or could not be read.
+    /// The seq of the log event that added the key.
+    pub added: u64,
+    /// The log lets it keep the master key ([`may_keep_master`]).
+    pub keeper: bool,
+    /// From the record, which any linked device can write; `None` when the record does not name
+    /// it or could not be read.
     pub name: Option<String>,
     pub kind: Option<DeviceKind>,
-    /// Ticked by default ([`locked_out_by_default`]).
+    /// Ticked by default: every device is.
     pub lock_out: bool,
-}
-
-/// Whether the lock-out screen ticks a device of `kind`: apps, which are lost with a phone or
-/// a laptop, and a device the record does not name; not servers, community hosts, Coasys
-/// cloud or bots, which run elsewhere.
-pub fn locked_out_by_default(kind: Option<DeviceKind>) -> bool {
-    !matches!(
-        kind,
-        Some(
-            DeviceKind::Server
-                | DeviceKind::CommunityHost
-                | DeviceKind::CoasysCloud
-                | DeviceKind::Bot
-        )
-    )
 }
 
 /// A restore whose rotation is published: it stands whatever `enrolled` says.
@@ -149,9 +143,14 @@ fn pending_revoke() -> ClientError {
     )
 }
 
-/// The device keys of `chain` valid at its head, except `own` (this executor's device key),
-/// named from `record`.
-fn listed(chain: &KelChain, own: &str, record: Option<&PrivateRecord>) -> Vec<ListedDevice> {
+/// The device keys of `chain` (the fold of `events`) valid at its head, except `own` (this
+/// executor's device key), named from `record`.
+fn listed(
+    events: &[Event],
+    chain: &KelChain,
+    own: &str,
+    record: Option<&PrivateRecord>,
+) -> Vec<ListedDevice> {
     let state = chain.state();
     let head = chain.head().seq;
     state
@@ -160,12 +159,13 @@ fn listed(chain: &KelChain, own: &str, record: Option<&PrivateRecord>) -> Vec<Li
         .filter(|k| k.sign != own && state.key_valid_at(&k.id, head))
         .map(|k| {
             let entry = record.and_then(|r| r.devices.get(&k.id));
-            let kind = entry.map(|e| e.kind);
             ListedDevice {
                 key_id: k.id.clone(),
+                added: k.added,
+                keeper: may_keep_master(events, &k.id),
                 name: entry.map(|e| e.name.clone()),
-                kind,
-                lock_out: locked_out_by_default(kind),
+                kind: entry.map(|e| e.kind),
+                lock_out: true,
             }
         })
         .collect()
@@ -194,7 +194,9 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
                     "no identity has the master key they derive; check each word".into(),
                 )
             })?;
-        let chain = chain_of(executor, &owner.did).await?;
+        // The recovery read signs a store request with the master key, so this is the log
+        // read every such use makes: the vault's mark of the head rises before the GET.
+        let (events, mut chain) = master_log_of(executor, vault, &owner.did).await?;
         if chain.state().masters.first().map(|m| &m.sign) != Some(&m0) {
             return Err(ClientError::NotTheseWords(
                 "the log does not list their master key as master #0".into(),
@@ -210,11 +212,11 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             clock,
         };
         let (record, record_error) =
-            match record::read_as(executor, vault, &owner.did, &chain, &reader, random).await {
+            match record::read_as(executor, vault, &owner.did, &mut chain, &reader, random).await {
                 Ok(opened) => (opened.map(|o| o.record), None),
                 Err(e) => (None, Some(e)),
             };
-        let devices = listed(&chain, &status.device_key, record.as_ref());
+        let devices = listed(&events, &chain, &status.device_key, record.as_ref());
         Ok(RestoreFlow {
             executor,
             vault,
@@ -281,6 +283,13 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             )));
         }
         check_since(since, self.clock)?;
+        // Before anything is published: this computer already speaks for another identity,
+        // and enrolment would refuse it after the rotation and the revoke had landed.
+        if let Some(other) = self.executor.status().await?.did {
+            if other != self.did {
+                return Err(ClientError::HasIdentity(other));
+            }
+        }
         let scid = scid_of(&self.did)?;
         // The rotation unlinks the lock-out (those still valid at the head), so the log shows
         // them ended at the rotation and never sent the new master; the revoke follows.
@@ -291,6 +300,8 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             &self.did,
             &self.seed,
             lock_out,
+            lock_out,
+            Ending::revoking(since),
             self.random,
         )
         .await?;
@@ -344,6 +355,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             if !lock.revoke.key_ids.is_empty() {
                 head = publish_pending(
                     self.executor,
+                    self.vault,
                     &self.did,
                     &self.seed,
                     &lock.revoke,
@@ -436,18 +448,20 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
         if let Some(key_id) = &listed {
             settle(self.vault, &scid, key_id, &owed, acquired)?;
         }
-        // An earlier enrolment of this flow installed the key before its link failed: that
-        // install is this device's acquisition, while the vault still keeps its index.
+        // An earlier enrolment of this flow installed the key before its link failed (or the
+        // link landed and its answer was lost): that install is this device's acquisition,
+        // while the vault still keeps its index.
         let owed = match self.installed.borrow().clone() {
-            Some(earlier) if !acquired && listed.is_none() && kept == index => earlier,
+            Some(earlier) if !acquired && kept == index => earlier,
             _ => owed,
         };
-        let acquired = acquired || self.installed.borrow().as_ref() == Some(&owed);
         if acquired && listed.is_none() {
             self.installed.replace(Some(owed.clone()));
         }
         let key_id = self.link_this(&this_device).await?;
-        if acquired && listed.as_ref() != Some(&key_id) {
+        // An install whose receipt is still to be written, now that this device has a key id.
+        let pending = self.installed.borrow().as_ref() == Some(&owed);
+        if pending {
             commit_own(self.vault, &scid, &key_id, &owed)?;
             self.installed.replace(None);
         }
@@ -506,12 +520,14 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             .store
             .map(|s| s.url)
             .ok_or_else(|| ClientError::Protocol("the executor has no identity store".into()))?;
-        let flow = LinkFlow::open(
+        let flow = LinkFlow::open_bound(
             self.executor,
             self.vault,
             &self.did,
             OfferKind::Device,
             Some(&status.device_key),
+            None,
+            None,
             &store_url,
             self.clock,
             self.random,
@@ -529,9 +545,10 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
                 "the claim is not this executor's device key".into(),
             ));
         }
-        // A desktop's first claim is held until the person here accepts it, and the person here
-        // typed the 12 words. Accepted before the `add`, so the publish that spends the claim
-        // also binds the main agent and records the operator, in one write.
+        // A desktop's first claim and a phone's claim are held until the person here accepts
+        // them, and the person here typed the 12 words. Accepted before the `add`, so the
+        // publish that spends the claim also binds (a desktop binds its main agent and records
+        // the operator in one write).
         if made.needs_accept {
             self.executor.accept_join(&made.offer_id).await?;
         }

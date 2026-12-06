@@ -178,39 +178,44 @@ pub async fn create_from_seed<R: ExecutorRpc>(
     random: &dyn Random,
 ) -> Result<Created, ClientError> {
     let mut created = publish_from_seed(seed, executor, vault).await?;
-    let this = Change::Device {
-        key_id: created.device_key_id.clone(),
-        entry: DeviceEntry {
-            holds_master: HoldsMaster::Yes,
-            master_index: Some(0),
-            vault: Some(vault.vault_id(&created.scid)?),
-            ..this_device
-        },
-    };
-    // The first version installs the recovery key: a master-signed write (only the master
-    // attests a recovery key), which master #0 signs. Its `holdsMaster: true` mark is
-    // fenced by the custody epoch the store produced: moved under the write — a removal
-    // won — the entry is set to what the vault keeps now.
-    let epoch = vault.custody_epoch(&created.scid)?;
-    let master = master_of(seed, 0)?;
-    let secret = words::recovery_secret(seed);
-    let reader = Reader::Recovery {
-        secret: &secret,
-        master: &master,
-        clock,
-    };
-    let mut written = record::write_as(
-        executor,
-        vault,
-        &created.did,
-        &reader,
-        &[this],
-        Some(&recovery_key_of(seed)),
-        random,
-    )
-    .await;
-    if written.is_ok() && vault.custody_epoch(&created.scid)? != epoch {
-        written = crate::flows::master::hold_mark(
+    // The identity stands from here on: whatever fails below is the record's outcome.
+    let written = async {
+        // The first version installs the recovery key: a master-signed write (only the master
+        // attests a recovery key), which master #0 signs. Its `holdsMaster: true` mark is
+        // fenced by the custody epoch the store produced: moved under the write — a removal
+        // won — the entry is set to what the vault keeps now.
+        let epoch = vault.custody_epoch(&created.scid)?;
+        let master = master_of(seed, 0)?;
+        let secret = words::recovery_secret(seed);
+        let reader = Reader::Recovery {
+            secret: &secret,
+            master: &master,
+            clock,
+        };
+        let this = Change::Device {
+            key_id: created.device_key_id.clone(),
+            entry: DeviceEntry {
+                holds_master: HoldsMaster::Yes,
+                master_index: Some(0),
+                vault: Some(vault.vault_id(&created.scid)?),
+                holder_fact: None,
+                ..this_device
+            },
+        };
+        let written = record::write_as(
+            executor,
+            vault,
+            &created.did,
+            &reader,
+            &[this, Change::HolderFact { kept: Some(0) }],
+            Some(&recovery_key_of(seed)),
+            random,
+        )
+        .await?;
+        if vault.custody_epoch(&created.scid)? == epoch {
+            return Ok(written);
+        }
+        crate::flows::master::hold_mark_as(
             executor,
             vault,
             &created.did,
@@ -220,8 +225,9 @@ pub async fn create_from_seed<R: ExecutorRpc>(
             random,
         )
         .await
-        .map(|marked| marked.version);
+        .map(|marked| marked.version)
     }
+    .await;
     created.record = Some(written);
     Ok(created)
 }

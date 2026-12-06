@@ -18,10 +18,24 @@ Rules:
   the grant (`not-in-can`), space not in the grant (`bot-grant`), then the owner's log
   (`bot-unbound`, `bot-revoked`, `bot-expired`, `not-in-can`, 503 when unreadable), then a
   write or join without `meta.reason` (400 `reason-required`). Messages start with the code.
+- **How fresh the owner's log is:** a read, an event and a view take the cached log up to
+  `BOT_KEY_MAX_AGE` (`bot_key`). A write or a join reads the store on each call
+  (`bot_key_now`), so a revocation published there refuses the next one; when the store does
+  not answer, only a read of it under `BOT_WRITE_GRACE` old counts.
+- **Who changes a grant:** every caller but the operator sees only the bots of the identity
+  of the agent it acts as (404 otherwise), a managed session included. `widens` is the one
+  definition of a wider grant (a new space or action, a later or removed expiry, paused to
+  active): it needs the operator or a user's login (`LiveGrant::is_login`), never an app's
+  token (403 `login-required`). Narrowing, pausing and revoking take any such caller.
 - **What acts in a space:** a `Guard::Owns { owner: Perspective }` method whose capability
   reads, subscribes, creates or updates (the perspective's UUID, or its neighbourhood URL,
   must be in the grant), and `neighbourhood.join` (its URL). Methods that change or run work on
   a perspective (`PERSPECTIVE_ADMIN`) and every other guarded method are outside.
+- **A bot reads an expression only through a space:** `perspective.getLinkedExpression
+  { uuid, url }` (`api/expressions_ws.rs`), a read in that perspective that answers when a
+  link of it that counts (`proof.valid`) names `url` as its source or target, checked on each
+  call. `expression.get`, `getMany`, `getRaw` and `interactions` name no space, so they are
+  outside every grant.
 - **A new method** is outside every grant unless its guard is `Owns { Perspective }`. Adding a
   method a bot should call means adding it to `reach` and to the matrix walk's lists.
 - **An event is a read.** `events.watch` passes the grant (`admit_watch`), and each event of
@@ -71,7 +85,8 @@ Rules:
   `neighbourhood.addBot`/`removeBot` (slice 3). The log's scope is the ceiling of the grant:
   `bot.setGrant` refuses a `can` outside it when the log is readable.
 - **Known limit:** a grant scopes by space and action only. It names no class, predicate or
-  subject: a bot that may write in a space may write any link there.
+  subject: a bot that may write in a space may write any link there, so a bot with `write`
+  can link an address it knows and then read it with `perspective.getLinkedExpression`.
 - `bot.createAgent` claims through `ClaimService::claim_for_agent`, the path a hosted
   tenant's claim will reuse. It runs beside `--custody-channel` and without multi-user mode
   (`config::may_add_managed_user`).

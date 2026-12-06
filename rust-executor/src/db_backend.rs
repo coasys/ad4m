@@ -403,8 +403,10 @@ macro_rules! ad4m_db_methods {
                 max_bytes: usize,
                 initial_count: Option<usize>
             ) -> Ad4mDbResult<(PerspectiveDiff, Vec<u64>)>;
+            fn pending_diff_ids(&self, perspective_uuid: &str, max_count: usize) -> Ad4mDbResult<Vec<u64>>;
             fn get_pending_diffs_among(&self, perspective_uuid: &str, ids: &[u64]) -> Ad4mDbResult<PerspectiveDiff>;
             fn clear_pending_diffs(&self, perspective_uuid: &str, ids: Vec<u64>) -> Ad4mDbResult<()>;
+            fn replace_pending_diff(&self, perspective_uuid: &str, id: u64, diff: &PerspectiveDiff) -> Ad4mDbResult<()>;
             fn park_pending_diffs(&self, perspective_uuid: &str, ids: Vec<u64>) -> Ad4mDbResult<()>;
             fn get_unsent_additions(&self, perspective_uuid: &str) -> Ad4mDbResult<Vec<LinkExpression>>;
 
@@ -422,6 +424,7 @@ macro_rules! ad4m_db_methods {
             fn join(&self, offer_id: &str) -> Ad4mDbResult<Option<JoinRow>>;
             fn set_join_accept(&self, offer_id: &str, accept: JoinAccept) -> Ad4mDbResult<bool>;
             fn cancel_join(&self, offer_id: &str, agent_did: &str) -> Ad4mDbResult<JoinCancel>;
+            fn accepted_joins(&self) -> Ad4mDbResult<Vec<(String, String)>>;
             // The pending unlinks of local agents' device keys (`identity.unlinkSelf`)
             fn set_unlink_intent(&self, agent_did: &str, scid: &str, set_at: u64) -> Ad4mDbResult<()>;
             fn unlink_intent(&self, agent_did: &str) -> Ad4mDbResult<Option<String>>;
@@ -502,7 +505,7 @@ macro_rules! ad4m_db_methods {
             fn interrupt_running_ai_messages(
                 &self,
                 session_id: Option<&str>
-            ) -> Result<u64, rusqlite::Error>;
+            ) -> Result<(u64, Vec<AiSessionMessage>), rusqlite::Error>;
 
             // Expression cache
             fn _add_expression(&self, url: &str, expression: &Expression<Value>) -> Ad4mDbResult<()>;
@@ -815,7 +818,7 @@ const SHARED_DB_CACHE_TTL_SECS: u64 = 30;
 /// update until the user reconnects" are the failure mode.
 struct CachedRow {
     data: Value,
-    fetched_at: std::time::Instant,
+    fetched_at: crate::rt::time::Instant,
 }
 
 impl SharedDb {
@@ -922,7 +925,7 @@ impl DbBackend for SharedDb {
                 key,
                 CachedRow {
                     data: data.clone(),
-                    fetched_at: std::time::Instant::now(),
+                    fetched_at: crate::rt::time::Instant::now(),
                 },
             );
         }

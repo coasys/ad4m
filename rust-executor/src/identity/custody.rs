@@ -12,14 +12,15 @@
 //! environment or on the command line, which the admin credential could read back as host files.
 //!
 //! The credential opens a session of its own principal ([`Principal::Custody`]), not the
-//! operator's: `Session::open` refuses it on a listener the network reaches, and dispatch lets
-//! it call only [`CUSTODY_METHODS`] ([`admit_call`]), whatever the methods' own guards say. The
-//! admin credential never opens the channel: an app's window may hold that one, and must not
+//! operator's: on a listener the network reaches `Session::open` answers it as any wrong token,
+//! and dispatch lets it call only [`CUSTODY_METHODS`] ([`admit_call`]), whatever the methods'
+//! own guards say. The admin credential never opens the channel: an app's window may hold that one, and must not
 //! take a master key. [`admit`] is the channel's own guard, for `identity.custodyStatus`,
-//! `identity.inboxSealed`, a claim that keeps the master key (`identity.claimOffer` with
-//! `canKeepMaster` and `enc`, `identity.prepareDevice` with `enc`), the custody service's key
-//! in an incept (`identity.cosignIncept`) and, on a `--custody-channel` executor,
-//! `identity.inboxAck`.
+//! `identity.inboxSealed`, `identity.signHolderFact` (only the service that keeps the master
+//! key says whether this device holds it), a claim that keeps the master key
+//! (`identity.claimOffer` with `canKeepMaster` and `enc`, `identity.prepareDevice` with
+//! `enc`), the custody service's key in an incept (`identity.cosignIncept`) and, on a
+//! `--custody-channel` executor, `identity.inboxAck`.
 //!
 //! [`Principal::Custody`]: crate::agent::session::Principal::Custody
 
@@ -64,6 +65,8 @@ pub const CUSTODY_METHODS: &[&str] = &[
     "identity.recordPut",
     // The custody service decrypts the record it reads and writes with this device's entry.
     "identity.unwrapRecordKey",
+    // And signs this device's holder fact for that entry.
+    "identity.signHolderFact",
     "identity.requests",
     "identity.postRequest",
     "identity.deleteRequest",

@@ -25,7 +25,7 @@ use serde_json::Value;
 use super::sealed::{self, AI_MESSAGES, AI_MESSAGE_OWNER, AI_SESSIONS};
 use super::Ad4mDb;
 use crate::ai_sessions::types::{
-    AiSession, AiSessionMessage, AiSessionMessageRole, AiSessionUpdate, AiTurnStatus,
+    AiSession, AiSessionMessage, AiSessionMessageRole, AiSessionUpdate, AiTurnStatus, CUT_OFF_ERROR,
 };
 
 /// The `error` an interrupted row gets when it has none.
@@ -393,7 +393,9 @@ impl Ad4mDb {
     }
 
     /// `status` (and `error`, `content_patch` merged into `content`) written on the message
-    /// `id` of a session `owner_did` owns. `false`: no such message of this owner.
+    /// `id` of a session `owner_did` owns, while that row is still `running` or has no
+    /// status yet. `false`: no such message of this owner, or the row had already ended
+    /// (`done`, `failed`, `cancelled` or `interrupted`).
     pub fn finish_ai_message(
         &self,
         owner_did: Option<&str>,
@@ -406,7 +408,9 @@ impl Ad4mDb {
         let stored: Option<String> = tx
             .query_row(
                 "SELECT m.content FROM ai_messages m
-                 WHERE m.id = ?1 AND EXISTS (
+                 WHERE m.id = ?1
+                   AND (m.status IS NULL OR m.status = 'running')
+                   AND EXISTS (
                     SELECT 1 FROM ai_sessions s
                     WHERE s.id = m.session_id AND s.owner_did IS ?2
                  )",
@@ -434,7 +438,7 @@ impl Ad4mDb {
                 status = ?2,
                 error = ?3,
                 content = COALESCE(?4, content)
-             WHERE id = ?1",
+             WHERE id = ?1 AND (status IS NULL OR status = 'running')",
             params![id, status, seal.seal_opt("error", error)?, content],
         )?;
         tx.commit()?;
@@ -479,10 +483,14 @@ impl Ad4mDb {
     /// of the whole table at startup — marked `interrupted`. A row is `running` while its
     /// task is alive; a `running` row that survives the task that wrote it was cut off. A
     /// row without an `error` gets one, sealed for its session's owner.
+    ///
+    /// The count is every row this pass changed. The messages are the assistant rows it
+    /// changed, in `seq` order. A turn that already ended is not among them: the update
+    /// matches only a row still `running`.
     pub fn interrupt_running_ai_messages(
         &self,
         session_id: Option<&str>,
-    ) -> Result<u64, rusqlite::Error> {
+    ) -> Result<(u64, Vec<AiSessionMessage>), rusqlite::Error> {
         let tx = self.conn.unchecked_transaction()?;
         let running: Vec<(String, Option<String>, bool)> = tx
             .prepare(&format!(
@@ -493,7 +501,7 @@ impl Ad4mDb {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?
             .collect::<Result<_, _>>()?;
-        let mut changed = 0;
+        let mut changed: Vec<(String, Option<String>)> = Vec::new();
         for (id, owner, without_error) in running {
             let error = if without_error {
                 Some(
@@ -503,14 +511,30 @@ impl Ad4mDb {
             } else {
                 None
             };
-            changed += tx.execute(
+            let n = tx.execute(
                 "UPDATE ai_messages SET status = 'interrupted', error = COALESCE(error, ?2)
                  WHERE id = ?1 AND status = 'running'",
                 params![id, error],
             )?;
+            if n > 0 {
+                changed.push((id, owner));
+            }
         }
+        let mut assistants = Vec::new();
+        for (id, owner) in &changed {
+            let message = tx.query_row(
+                &format!("SELECT {MESSAGE_COLUMNS} FROM ai_messages WHERE id = ?1"),
+                params![id],
+                |row| self.message_from(owner.as_deref(), row),
+            )?;
+            if message.role == AiSessionMessageRole::Assistant {
+                assistants.push(message);
+            }
+        }
+        assistants.sort_by_key(|row| row.seq);
+        let caught = changed.len() as u64;
         tx.commit()?;
-        Ok(changed as u64)
+        Ok((caught, assistants))
     }
 }
 
@@ -775,15 +799,20 @@ mod tests {
             assert_eq!(u1.error.as_deref(), Some("it broke"));
 
             // One session's sweep leaves the other's running row.
-            assert_eq!(db.interrupt_running_ai_messages(Some("s1")).unwrap(), 1);
+            let (caught, assistants) = db.interrupt_running_ai_messages(Some("s1")).unwrap();
+            assert_eq!(caught, 1);
+            assert!(
+                assistants.is_empty(),
+                "the sweep changed the tool row, not an assistant"
+            );
             let t1 = db.get_ai_message(alice, "t1").unwrap().unwrap();
             assert_eq!(t1.status, Some(AiTurnStatus::Interrupted));
             assert_eq!(t1.error.as_deref(), Some(INTERRUPTED));
-            assert_eq!(db.interrupt_running_ai_messages(None).unwrap(), 1);
+            assert_eq!(db.interrupt_running_ai_messages(None).unwrap().0, 1);
             let t2 = db.get_ai_message(None, "t2").unwrap().unwrap();
             assert_eq!(t2.status, Some(AiTurnStatus::Interrupted));
             assert_eq!(t2.error.as_deref(), Some(INTERRUPTED));
-            assert_eq!(db.interrupt_running_ai_messages(None).unwrap(), 0);
+            assert_eq!(db.interrupt_running_ai_messages(None).unwrap().0, 0);
         });
     }
 
@@ -1145,5 +1174,28 @@ mod tests {
         };
         assert_eq!((count("ai_sessions"), count("ai_messages")), (1, 1));
         assert_eq!(db.list_ai_messages(None, "s2", 10, None).unwrap().len(), 1);
+    }
+
+    /// A late finish must not replace a turn that already ended.
+    #[test]
+    fn a_terminal_write_does_not_replace_a_row_that_already_ended() {
+        with_and_without_keys(|db| {
+            let alice = Some("did:key:alice");
+            db.create_ai_session(&session("s1", alice)).unwrap();
+            db.append_ai_message(alice, "a1", "s1", "assistant", "{}", Some("running"))
+                .unwrap();
+
+            assert!(db
+                .finish_ai_message(alice, "a1", "interrupted", Some("cut off"), None)
+                .unwrap());
+            assert!(
+                !db.finish_ai_message(alice, "a1", "failed", Some("late failure"), None)
+                    .unwrap(),
+                "a late failure must not overwrite a turn that already ended"
+            );
+            let row = db.get_ai_message(alice, "a1").unwrap().unwrap();
+            assert_eq!(row.status, Some(AiTurnStatus::Interrupted));
+            assert_eq!(row.error.as_deref(), Some("cut off"));
+        });
     }
 }

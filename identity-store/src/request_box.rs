@@ -12,12 +12,12 @@ use ad4m_identity_core::requests::{
     check_post, posted_bytes, PostedRequest, MAX_OPEN_REQUESTS, MAX_OPEN_REQUESTS_PER_KEY,
 };
 use ad4m_ldk::identity::DeviceRequest;
-use rusqlite::{params, TransactionBehavior};
+use rusqlite::params;
 use serde_json::{json, Value};
 
 use crate::db::{self, from_sql, to_sql};
 use crate::error::ApiError;
-use crate::request::{decode_header, Incoming, Signer};
+use crate::request::{decode_header, Incoming, SignedTx, Signer};
 use crate::{limits, Store};
 
 fn to_json<T: serde::Serialize>(value: &T) -> Result<String, ApiError> {
@@ -44,12 +44,13 @@ impl Store {
         }
         let did = ad4m_identity_core::did_of(scid);
         let mut conn = self.db.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = SignedTx::begin(&mut conn)?;
         // The clock is read once the write lock is held, so the expiry and the room are judged
         // at the time the request is stored.
         let now = self.now();
         // Checked against the log as this transaction sees it: no revoke commits in between.
         let verified = self.verify_request_in(&tx, incoming, Some(&did), Signer::AnyKey)?;
+        self.checked();
         let signed = decode_header(incoming.header.unwrap_or_default())?;
         let chain = &verified.chain;
         let state = chain.state();
@@ -100,7 +101,7 @@ impl Store {
             let retry = first.map(|e| from_sql(e).saturating_sub(now)).unwrap_or(60);
             return Err(ApiError::rate_limited("identity", retry.max(1)));
         }
-        limits::take_identity_write(&tx, &self.settings, scid, now)?;
+        limits::take_identity_write(&tx, &self.settings, scid, by, now)?;
         let id = db::new_id();
         tx.execute(
             "INSERT INTO requests (id, scid, by_key, kind, posted, signed, created, expires)
@@ -130,7 +131,7 @@ impl Store {
     ) -> Result<Vec<DeviceRequest>, ApiError> {
         let did = ad4m_identity_core::did_of(scid);
         let mut conn = self.db.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = SignedTx::begin(&mut conn)?;
         // The reader is checked and the rows are selected in one transaction: a revoke that
         // commits after the check cannot let a request a later poster wrote reach the reader.
         self.verify_request_in(&tx, incoming, Some(&did), Signer::AnyKey)?;
@@ -179,7 +180,7 @@ impl Store {
     ) -> Result<(), ApiError> {
         let did = ad4m_identity_core::did_of(scid);
         let mut conn = self.db.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = SignedTx::begin(&mut conn)?;
         let now = to_sql(self.now())?;
         // Checked against the log as this transaction sees it: no rotate commits in between.
         let verified = self.verify_request_in(&tx, incoming, Some(&did), Signer::AnyKey)?;

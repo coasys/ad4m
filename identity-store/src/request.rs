@@ -12,7 +12,13 @@
 //! most 5 minutes; `method`, `path` and `bodyHash` match the request; the nonce is new in the
 //! last 10 minutes; and the key's `coasys:store-request` signature verifies. Routes that need
 //! the master key (the offer routes) also require `keyId` to be the current master's.
+//!
+//! A request that passes spends its nonce whatever its route then answers: a refused request
+//! (no room, no token, a stale version) cannot be sent again by anyone who saw it. Every
+//! route that records a nonce runs in a [`SignedTx`], which keeps that rule.
 
+use std::cell::Cell;
+use std::ops::Deref;
 use std::sync::Arc;
 
 use ad4m_hash_chain::store::SqliteChainStore;
@@ -20,7 +26,7 @@ use ad4m_hash_chain::{decode_proof_value, hash_bytes};
 use ad4m_identity_core::{scid_of, verify_signed, KelChain, REQUEST_DOMAIN};
 use ad4m_ldk::identity::SignedRequest;
 use base64::Engine;
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 
 use crate::db::{self, to_sql, KEL};
 use crate::error::ApiError;
@@ -65,11 +71,58 @@ fn refuse(detail: impl Into<String>) -> ApiError {
     ApiError::forbidden("signer", detail)
 }
 
+/// The savepoint [`take_nonce`] opens right behind the nonce row.
+pub(crate) const SPENT: &str = "spent";
+
+/// The immediate transaction a signed route checks and writes in, and the only place
+/// [`take_nonce`] records a nonce. [`SignedTx::commit`] keeps everything. Dropped without it
+/// (the route refused) it keeps nothing but a nonce taken in it, with what was written before
+/// the nonce.
+pub(crate) struct SignedTx<'c> {
+    tx: Transaction<'c>,
+    spent: Cell<bool>,
+}
+
+impl<'c> SignedTx<'c> {
+    pub(crate) fn begin(conn: &'c mut Connection) -> rusqlite::Result<Self> {
+        Ok(SignedTx {
+            tx: conn.transaction_with_behavior(TransactionBehavior::Immediate)?,
+            spent: Cell::new(false),
+        })
+    }
+
+    pub(crate) fn commit(self) -> rusqlite::Result<()> {
+        self.tx.execute_batch("COMMIT")
+    }
+}
+
+impl Deref for SignedTx<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.tx
+    }
+}
+
+impl Drop for SignedTx<'_> {
+    fn drop(&mut self) {
+        // In autocommit the transaction has ended already. Otherwise `tx` rolls back what this
+        // leaves open when it drops.
+        if self.spent.get() && !self.tx.is_autocommit() {
+            let kept = self
+                .tx
+                .execute_batch(&format!("ROLLBACK TO {SPENT}; COMMIT"));
+            if let Err(e) = kept {
+                eprintln!("identity-store: a refused request's nonce was not recorded: {e}");
+            }
+        }
+    }
+}
+
 /// Records `nonce` (16 bytes, base58btc) as seen at `now`: `403 signer` when it was seen in
-/// the last [`NONCE_WINDOW_S`]. Signed requests and pre-join inbox reads share the store. Runs
-/// on `conn` as given: a caller that checks more in the same write passes its transaction, and
-/// a refusal rolls the nonce back with it.
-pub(crate) fn take_nonce(conn: &Connection, nonce: &str, now: u64) -> Result<(), ApiError> {
+/// the last [`NONCE_WINDOW_S`]. Signed requests and pre-join inbox reads share the store. From
+/// here on `tx` commits the nonce even when its route refuses.
+pub(crate) fn take_nonce(tx: &SignedTx<'_>, nonce: &str, now: u64) -> Result<(), ApiError> {
     // 16 bytes take at most 22 base58 characters; longer text is refused before decoding.
     let nonce_ok = nonce.len() <= 22 && bs58::decode(nonce).into_vec().is_ok_and(|b| b.len() == 16);
     if !nonce_ok {
@@ -78,17 +131,19 @@ pub(crate) fn take_nonce(conn: &Connection, nonce: &str, now: u64) -> Result<(),
             "the nonce is 16 bytes of base58btc",
         ));
     }
-    conn.execute(
+    tx.execute(
         "DELETE FROM nonces WHERE seen_at <= ?1",
         params![to_sql(now.saturating_sub(NONCE_WINDOW_S))?],
     )?;
-    let fresh = conn.execute(
+    let fresh = tx.execute(
         "INSERT OR IGNORE INTO nonces (nonce, seen_at) VALUES (?1, ?2)",
         params![nonce, to_sql(now)?],
     )?;
     if fresh == 0 {
         return Err(refuse("the nonce was seen in the last 10 minutes"));
     }
+    tx.execute_batch(&format!("SAVEPOINT {SPENT}"))?;
+    tx.spent.set(true);
     Ok(())
 }
 
@@ -161,19 +216,19 @@ impl Store {
         signer: Signer,
     ) -> Result<Verified, ApiError> {
         let mut conn = self.db.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = SignedTx::begin(&mut conn)?;
         let verified = self.verify_request_in(&tx, incoming, did, signer)?;
         tx.commit()?;
         Ok(verified)
     }
 
-    /// [`Store::verify_request`] on `conn`, inside the caller's transaction: a route that writes
+    /// [`Store::verify_request`] inside the caller's transaction `conn`: a route that writes
     /// after the check (an agent record) reads the log, checks the key and writes in one
     /// transaction, so no append (a revocation) can commit between the check and the write. The
-    /// nonce is recorded in that transaction too.
+    /// nonce is recorded in that transaction too, and stays when the route then refuses.
     pub(crate) fn verify_request_in(
         &self,
-        conn: &Connection,
+        conn: &SignedTx<'_>,
         incoming: &Incoming<'_>,
         did: Option<&str>,
         signer: Signer,

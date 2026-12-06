@@ -154,6 +154,23 @@
       }
     },
     {
+      "domain": "coasys:inbox-read",
+      "key": "z6MkwUYaRhFCBV8fPNmdZbyPne9p8oX9eD5toHpWSHqnUdTZ",
+      "signature": "9147ad35828274b7c66e680332e51a78c2d361884a2685b631a48e6f34ef47c436bae11767b0a6657c4cf0553e54674f9a14feb2edf349a3204df69e97afed00",
+      "signingBytes": "{\"domain\":\"coasys:inbox-read\",\"nested\":{\"a\":\"ü\",\"b\":[1,2]},\"seq\":3,\"subject\":\"coasys:inbox-read\"}",
+      "value": {
+        "nested": {
+          "a": "ü",
+          "b": [
+            1,
+            2
+          ]
+        },
+        "seq": 3,
+        "subject": "coasys:inbox-read"
+      }
+    },
+    {
       "domain": "coasys:private-record",
       "key": "z6MkwUYaRhFCBV8fPNmdZbyPne9p8oX9eD5toHpWSHqnUdTZ",
       "signature": "50c7731ac85f188c86208739b2ec008dbf6852b725022a3a7c3d56f72b94347d816d4e1585fe6ad3fbb404f0e6ddb7551c5803e4d5fafa6ded43d82fa6554904",
@@ -202,6 +219,23 @@
         },
         "seq": 3,
         "subject": "coasys:record-receipt"
+      }
+    },
+    {
+      "domain": "coasys:holder-fact",
+      "key": "z6MkwUYaRhFCBV8fPNmdZbyPne9p8oX9eD5toHpWSHqnUdTZ",
+      "signature": "8eabff8e825bc092996d53a31ca7a32c8085f0e3124a5b55dc697dcbc33ab493f9238196f20ec8a84a1fdd2286f8b202a16461d7a881caab102c8c8c60eb6e09",
+      "signingBytes": "{\"domain\":\"coasys:holder-fact\",\"nested\":{\"a\":\"ü\",\"b\":[1,2]},\"seq\":3,\"subject\":\"coasys:holder-fact\"}",
+      "value": {
+        "nested": {
+          "a": "ü",
+          "b": [
+            1,
+            2
+          ]
+        },
+        "seq": 3,
+        "subject": "coasys:holder-fact"
       }
     },
     {
@@ -326,6 +360,11 @@
       "scheme": "domain-field"
     },
     {
+      "name": "coasys:inbox-read",
+      "owner": "device linking",
+      "scheme": "domain-field"
+    },
+    {
       "name": "coasys:private-record",
       "owner": "device linking",
       "scheme": "domain-field"
@@ -337,6 +376,11 @@
     },
     {
       "name": "coasys:record-receipt",
+      "owner": "device linking",
+      "scheme": "domain-field"
+    },
+    {
+      "name": "coasys:holder-fact",
       "owner": "device linking",
       "scheme": "domain-field"
     },
@@ -368,7 +412,8 @@
     "coasys:match",
     "coasys:wrap:1",
     "coasys:auth:1",
-    "coasys:record"
+    "coasys:record",
+    "coasys:inbox-address"
   ],
   "refused": [
     {
@@ -397,6 +442,10 @@
     },
     {
       "domain": "coasys:record",
+      "error": "Label"
+    },
+    {
+      "domain": "coasys:inbox-address",
       "error": "Label"
     },
     {

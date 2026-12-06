@@ -1,5 +1,18 @@
 {
-  "description": "The device inbox, the private record and the request box. HPKE base mode (RFC 9180): DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD; sealed = base64url(enc || ciphertext). An inbox seal's info is \"coasys:inbox\" || 0x00 || address (\"pre:<a>\" or \"<scid>/<keyId>\"); a record key's is \"coasys:record\" || 0x00 || scid. The record's aad is JCS({scid, version, recoveryKey}); its recoveryKey carries recoveryAttestation {keyId, sig}, the current master m0 over signing_bytes(\"coasys:recovery-key\", {scid, recoveryKey, keyId}); its envelope is signed by d1 over signing_bytes(\"coasys:private-record\", {scid, version, wrapped, recoveryKey, recoveryAttestation, nonce, ciphertext, signer}); the store's receipt for it is its head key over signing_bytes(\"coasys:record-receipt\", {scid, version, envelope, seq, store}), envelope the sha2-256 multihash of JCS(the signed envelope with scid and sig), seq the head when it accepted the write. The RNG is one byte stream: the blocks sha256(seed || u64be(i)), i from 0, joined end to end, with the named seed; a draw takes the next bytes where the last one stopped, not at a block start. Each HPKE seal draws 32 bytes that are the ikm of DeriveKeyPair (RFC 9180), and the ephemeral key is the pair that derives, not the draw itself. The inbox seal draws once. The record seal draws the 32-byte record key, then the 24-byte nonce, then 32 bytes for the wrap of each reader in the order of the wrapped keys sorted as strings: d1, d2, recovery. The X25519 secrets are sha256(\"enc secret d<n>\") and sha256(\"recovery secret\").",
+  "description": "The device inbox, the private record and the request box. HPKE base mode (RFC 9180): DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD; sealed = base64url(enc || ciphertext). An inbox seal's info is \"coasys:inbox\" || 0x00 || \"<scid>/<keyId>\" for a joined address, and \"coasys:inbox\" || 0x00 || \"pre:<a>\" || 0x00 || r for a pre-join address (r, the device string's secret, is never sent to the store); a record key's is \"coasys:record\" || 0x00 || scid. The record's aad is JCS({scid, version, recoveryKey, keyHash}), keyHash the sha2-256 multihash of the record key; its recoveryKey carries recoveryAttestation {keyId, n, sig}, the current master m0 over signing_bytes(\"coasys:recovery-key\", {scid, recoveryKey, keyId, n}), n the master's attestation counter; its envelope is signed by d1 over signing_bytes(\"coasys:private-record\", {scid, version, wrapped, keyHash, recoveryKey, recoveryAttestation, nonce, ciphertext, signer}); the store's receipt for it is its head key over signing_bytes(\"coasys:record-receipt\", {scid, version, envelope, seq, kelHash, time, store}), envelope the sha2-256 multihash of JCS(the signed envelope with scid and sig), seq and kelHash the head and time the store's clock (seconds) when it accepted the write. A pre-join address is base58btc(sha256(hashInput)); a pre-join read carries no r and is signed over signing_bytes(\"coasys:inbox-read\", the read without sig). The RNG is one byte stream: the blocks sha256(seed || u64be(i)), i from 0, joined end to end, with the named seed; a draw takes the next bytes where the last one stopped, not at a block start. Each HPKE seal draws 32 bytes that are the ikm of DeriveKeyPair (RFC 9180), and the ephemeral key is the pair that derives, not the draw itself. The inbox seal draws once. The record seal draws the 32-byte record key, then the 24-byte nonce, then 32 bytes for the wrap of each reader in the order of the wrapped keys sorted as strings: d1, d2, recovery. The X25519 secrets are sha256(\"enc secret d<n>\") and sha256(\"recovery secret\"). A device entry's holderFact {scid, keyId, holdsMaster, masterIndex, vault, n, sig} is that device's own key over signing_bytes(\"coasys:holder-fact\", {scid, keyId, holdsMaster, masterIndex, vault, n}), masterIndex and vault (the id of the vault that keeps the copy, base58btc of 16 bytes) left out when it keeps none, n the device's fact counter; holderFact below is d1's, which counts for master 0 on this log.",
+  "holderFact": {
+    "masterIndex": 0,
+    "signingBytes": "{\"domain\":\"coasys:holder-fact\",\"holdsMaster\":true,\"keyId\":\"d1\",\"masterIndex\":0,\"n\":1,\"scid\":\"QmNSNTN9zyBE5PXwnU64Uah9C6PeoQqm2wLUoWTuvbuKtL\",\"vault\":\"sLDDSz4DCdAn1W1xf36N2\"}",
+    "value": {
+      "holdsMaster": true,
+      "keyId": "d1",
+      "masterIndex": 0,
+      "n": 1,
+      "scid": "QmNSNTN9zyBE5PXwnU64Uah9C6PeoQqm2wLUoWTuvbuKtL",
+      "sig": "z5B49rPzBzV8XV6PY7bkRUoZ8fAAmTcLNngyA5peS1esmSe1Sn35kJEQyG8VbFAvBrPUnZaWsVMpWeiqmo9HV5rHd",
+      "vault": "sLDDSz4DCdAn1W1xf36N2"
+    }
+  },
   "log": [
     {
       "add": [
@@ -102,53 +115,61 @@
     }
   },
   "preAddress": {
-    "address": "CDdScsfauSSLrd95aeHuEPtcJctoAvohs3jrUkbJTKMp",
-    "hashInput": "{\"domain\":\"coasys:inbox\",\"r\":\"HEtkUQvb8LqPRpB1jE32Zs\",\"sign\":\"z6MkqSRMEYA6z9ToJjGrH8vYKtjjnRseu48jLPdYDXN8brSa\"}",
+    "address": "EQ1XpAMUZFi13RVHdDrfpMwPzyvMKgwxnoL4nTSyUyyZ",
+    "hashInput": "{\"domain\":\"coasys:inbox-address\",\"r\":\"HEtkUQvb8LqPRpB1jE32Zs\",\"sign\":\"z6MkqSRMEYA6z9ToJjGrH8vYKtjjnRseu48jLPdYDXN8brSa\"}",
     "r": "HEtkUQvb8LqPRpB1jE32Zs",
     "sign": "z6MkqSRMEYA6z9ToJjGrH8vYKtjjnRseu48jLPdYDXN8brSa"
   },
   "preAuth": {
-    "signingBytes": "{\"address\":\"CDdScsfauSSLrd95aeHuEPtcJctoAvohs3jrUkbJTKMp\",\"domain\":\"coasys:inbox\",\"expires\":1700000060,\"method\":\"GET\",\"nonce\":\"Fr1A1hBxhyyzry4gpRN7dr\",\"path\":\"/v1/inbox/pre/CDdScsfauSSLrd95aeHuEPtcJctoAvohs3jrUkbJTKMp\",\"r\":\"HEtkUQvb8LqPRpB1jE32Zs\",\"sign\":\"z6MkqSRMEYA6z9ToJjGrH8vYKtjjnRseu48jLPdYDXN8brSa\",\"store\":\"did:key:z6MkvzigEXS3hLQEtP2bmc9qZh6YhUJJJypDfXZKquQyz5jQ\"}",
+    "signingBytes": "{\"address\":\"EQ1XpAMUZFi13RVHdDrfpMwPzyvMKgwxnoL4nTSyUyyZ\",\"domain\":\"coasys:inbox-read\",\"expires\":1700000060,\"method\":\"GET\",\"nonce\":\"Fr1A1hBxhyyzry4gpRN7dr\",\"path\":\"/v1/inbox/pre/EQ1XpAMUZFi13RVHdDrfpMwPzyvMKgwxnoL4nTSyUyyZ\",\"sign\":\"z6MkqSRMEYA6z9ToJjGrH8vYKtjjnRseu48jLPdYDXN8brSa\",\"store\":\"did:key:z6MkvzigEXS3hLQEtP2bmc9qZh6YhUJJJypDfXZKquQyz5jQ\"}",
     "value": {
-      "address": "CDdScsfauSSLrd95aeHuEPtcJctoAvohs3jrUkbJTKMp",
+      "address": "EQ1XpAMUZFi13RVHdDrfpMwPzyvMKgwxnoL4nTSyUyyZ",
       "expires": 1700000060,
       "method": "GET",
       "nonce": "Fr1A1hBxhyyzry4gpRN7dr",
-      "path": "/v1/inbox/pre/CDdScsfauSSLrd95aeHuEPtcJctoAvohs3jrUkbJTKMp",
-      "r": "HEtkUQvb8LqPRpB1jE32Zs",
-      "sig": "z53h7GoBUmktUukucigS4sQmBfMfYZBTMhQFcHTRzWwATufCiAWdrus5fD2qGRCffQsZeUeZKs8iTaBTfsHPo726p",
+      "path": "/v1/inbox/pre/EQ1XpAMUZFi13RVHdDrfpMwPzyvMKgwxnoL4nTSyUyyZ",
+      "sig": "z5rHZghTr7RRNPMfGmAN9ywkR9cnZj5f4BAzKzVCUcRiUfkmRcsQS8i1GDoQFEH6t6Gb7sGTQxWFEWKiVCRDbDiAz",
       "sign": "z6MkqSRMEYA6z9ToJjGrH8vYKtjjnRseu48jLPdYDXN8brSa",
       "store": "did:key:z6MkvzigEXS3hLQEtP2bmc9qZh6YhUJJJypDfXZKquQyz5jQ"
     }
   },
+  "preSeal": {
+    "address": "pre:EQ1XpAMUZFi13RVHdDrfpMwPzyvMKgwxnoL4nTSyUyyZ",
+    "info": "636f617379733a696e626f78007072653a4551315870414d555a4669313352564864447266704d77507a79764d4b6777786e6f4c346e5453795579795a004845746b55517662384c7150527042316a4533325a73",
+    "r": "HEtkUQvb8LqPRpB1jE32Zs"
+  },
   "record": {
-    "aad": "{\"recoveryKey\":\"z6LSmF5HQpuQ1up6UCoc152Pe3jhQrpJ5EA79q6Zx3gTfTtY\",\"scid\":\"QmNSNTN9zyBE5PXwnU64Uah9C6PeoQqm2wLUoWTuvbuKtL\",\"version\":1}",
-    "attestationSigningBytes": "{\"domain\":\"coasys:recovery-key\",\"keyId\":\"m0\",\"recoveryKey\":\"z6LSmF5HQpuQ1up6UCoc152Pe3jhQrpJ5EA79q6Zx3gTfTtY\",\"scid\":\"QmNSNTN9zyBE5PXwnU64Uah9C6PeoQqm2wLUoWTuvbuKtL\"}",
-    "plaintext": "{\"devices\":{\"d1\":{\"address\":null,\"holdsMaster\":true,\"kind\":\"desktop-app\",\"name\":\"MacBook Pro\",\"operator\":null,\"place\":null,\"runsExecutor\":true},\"d2\":{\"address\":null,\"holdsMaster\":\"offered\",\"kind\":\"phone-app\",\"name\":\"Pixel 8\",\"operator\":null,\"place\":null,\"runsExecutor\":false},\"d3\":{\"address\":null,\"holdsMaster\":false,\"kind\":\"bot\",\"name\":\"Helper\",\"operator\":null,\"place\":null,\"runsExecutor\":false}},\"pendingRevocations\":[{\"at\":1700000000,\"keyId\":\"d2\",\"reason\":\"account-deleted\"}],\"safeguards\":{},\"wordsCheckedAt\":1700000000}",
+    "aad": "{\"keyHash\":\"QmPJVx4s1mxZGB7GRauyuEvPFwMHKBxPvmdzpDTCbsz7Av\",\"recoveryKey\":\"z6LSmF5HQpuQ1up6UCoc152Pe3jhQrpJ5EA79q6Zx3gTfTtY\",\"scid\":\"QmNSNTN9zyBE5PXwnU64Uah9C6PeoQqm2wLUoWTuvbuKtL\",\"version\":1}",
+    "attestationSigningBytes": "{\"domain\":\"coasys:recovery-key\",\"keyId\":\"m0\",\"n\":1,\"recoveryKey\":\"z6LSmF5HQpuQ1up6UCoc152Pe3jhQrpJ5EA79q6Zx3gTfTtY\",\"scid\":\"QmNSNTN9zyBE5PXwnU64Uah9C6PeoQqm2wLUoWTuvbuKtL\"}",
+    "plaintext": "{\"devices\":{\"d1\":{\"address\":null,\"holderFact\":{\"holdsMaster\":true,\"keyId\":\"d1\",\"masterIndex\":0,\"n\":1,\"scid\":\"QmNSNTN9zyBE5PXwnU64Uah9C6PeoQqm2wLUoWTuvbuKtL\",\"sig\":\"z5B49rPzBzV8XV6PY7bkRUoZ8fAAmTcLNngyA5peS1esmSe1Sn35kJEQyG8VbFAvBrPUnZaWsVMpWeiqmo9HV5rHd\",\"vault\":\"sLDDSz4DCdAn1W1xf36N2\"},\"holdsMaster\":true,\"kind\":\"desktop-app\",\"name\":\"MacBook Pro\",\"operator\":null,\"place\":null,\"runsExecutor\":true},\"d2\":{\"address\":null,\"holderFact\":{\"holdsMaster\":false,\"keyId\":\"d2\",\"n\":1,\"scid\":\"QmNSNTN9zyBE5PXwnU64Uah9C6PeoQqm2wLUoWTuvbuKtL\",\"sig\":\"ziJacQR3WzusxnnQTk2y98MmgZesoktb8KqzFFMK7JPF1zTbaaKvYpngNqT2yRRQYbXsZeDR3x8SD2znQvvVquxT\"},\"holdsMaster\":\"offered\",\"kind\":\"phone-app\",\"name\":\"Pixel 8\",\"operator\":null,\"place\":null,\"runsExecutor\":false},\"d3\":{\"address\":null,\"holdsMaster\":false,\"kind\":\"bot\",\"name\":\"Helper\",\"operator\":null,\"place\":null,\"runsExecutor\":false}},\"pendingRevocations\":[{\"at\":1700000000,\"keyId\":\"d2\",\"reason\":\"account-deleted\"}],\"safeguards\":{},\"wordsCheckedAt\":1700000000}",
     "receipt": {
-      "envelopeHashInput": "{\"ciphertext\":\"iCE03v92QXliRKPw9N2bcO2jt5GXKqVJTrqr7aAKLKoDtGG-76-wELhbWaC0UUjJ3kOQDXl7K0dSWCOvswGX40d7JchX89AEFIzby8hciIn5KASKrgqlvSKgyaBoYuv_FkdkBdGSu5QK3OgGDCIiWMOGAR_YhsBWiH0hTl6FH5btnyBKNgmO-Xq0Zvte__KilTECrPJ7-93jQ14MeS0Zympkp_JqjHBMaZc1eXm_sauHXJnv7qWpyHlde454voV5f0B0cBzkT6ZIOGALTbYGr6X0tGucFblmbfCgMOn-RES9G-D0laEcy30E0WpsWFDb-2ityd3lNDuvlMOnVdvmUAs_N3Fw1PRo8nNj5ipQVcHRCtjpf0fKDzhCLZoj6GD-iFDTmo28QPWEXPufZZmsarXPL0meCQaZdKXOgFGgGy1SJxpPZZEELmaR1DdAzcb6-s9Zpoz2-8xqhWgLI774xUAdqolxVZeoA1OdlYTJF58wd6nJ--5eFN-T3xd86ekXpMaaRBJun_JY7QOkYKA52vGfnKiKX9TZRKQ_9rjAZCPwrLPmXToI9_w4hxeuUV2Rs-Tvv5rA8mSrUcquQOUS9_fgALy_8rK949JY1avu-JM-CFwKS7NxX1x1ot-ofrek_cAkmBeZ7sB6PA1t36NgTkkJaTZbZJMw04FmNn8NB4cbdc2Yonoz2SZwKCOfPMT3-XbdAPn4Td7-I1I\",\"nonce\":\"5GSgyNsMpoxcm96F2TYcnFrZ4nPNBkULm\",\"recoveryAttestation\":{\"keyId\":\"m0\",\"sig\":\"zkwtqZPBXtUFwE358FKxvLL6yXj19wKDpzEj6eq45PvbLeUrh38Nx6JnVnPXoUMhD89wE3jgCed9qHnAQTWSk27T\"},\"recoveryKey\":\"z6LSmF5HQpuQ1up6UCoc152Pe3jhQrpJ5EA79q6Zx3gTfTtY\",\"scid\":\"QmNSNTN9zyBE5PXwnU64Uah9C6PeoQqm2wLUoWTuvbuKtL\",\"sig\":\"z4RLHAZdgpXnYRhcKLoUXZkuVFsdepaRMWpKyhPWUbtgMBfHe6asHsZRdW6b7GT9wLYS39Sx1haVjDGp7R4a1Z1av\",\"signer\":\"d1\",\"version\":1,\"wrapped\":{\"d1\":\"EyrPIKj_NYT9naPbhd1hG7NbIOo-vv2KxHzzC0iqCApvBuJ8hlyojvI3O924Y36OxsPqTCUJ22H-tV9AHBDrcPcbOdalYfH3jwj3TTezScQ\",\"d2\":\"-gaLNk8sFKPe5157ZTDIrOzN6Rq_vDbHKj8cXwfzWXfOIULDgX_GXowtU8zWrkFwrxJQduGJN49jDQV-14jYI8Ia6rmb87n4vtRa1QP4mCY\",\"recovery\":\"rVu9RPYFsyNLv6xFjORftDpMi-pVzeGl4R9VGaIIUjm-jXVFkCFrjhRbubWkjkvSI1pp0QN-TxMnril5d-9GnSRF74p42x8DQDesVXanqUc\"}}",
-      "signingBytes": "{\"domain\":\"coasys:record-receipt\",\"envelope\":\"QmenkU5MwiFPL9yf56wFWBBNcQnV97gQ9C3hJXCyqKMiRX\",\"scid\":\"QmNSNTN9zyBE5PXwnU64Uah9C6PeoQqm2wLUoWTuvbuKtL\",\"seq\":1,\"store\":\"did:key:z6MkkQyJA1YFVpesDiSauqmHDWyFkTUF7qdfWMPuRSezgV8z\",\"version\":1}",
+      "envelopeHashInput": "{\"ciphertext\":\"iCE03v92QXliRKPw9N2bcO2jt5GXKqVJTrqr7aAKLKoDtGG-76-mL59JTrHkSQmfxFmZRShdI1pCH2uv7RCW_VY4d45T-ulCGpSXzpQbhpG2BBadiReDuGaVw-1wfuWyCAAsVYnfutVZ1r9QQl9tZvypNjTDxtdhoSRdNFueJNOcsiRBej7X2z3hQ_hGqPjC4jpn2r12u8nMU2BLJnxImWMz8bw8m1oXPIEWTlq2k_atKJWd2PStxlltcPZs-q9RfHA1BnD6QLBnaD0PbvdB8OrJsDeqWbBxVtOdBPyZRDDzf87ysqEt6nwskgdxe3HHgC-01NHpaFHDz8SDXdXoAAgwMVh8k60_9VBVgENMAOnhC-SrbHTIVWQKObV1rm-32UuezIe6YfjbCvaCK8erVaHZdw6HQlKbN_OfgRjxGzBTMxUUN4NJdmbTlzREgpn6jYxygY_p9Z4Y2yVGf_nl1FEAud8kScD-AQrTicSKBJZzLqKerewHWsHKkxZM__8xqdeWQ0Q7i7EO6hSsePE3iPDD2vufGufYVrk55L-LMSP24uWRBHAG77pnxGb_AhmDua_959mO_XKfed34H7VU_7OtTr2_v-O56Ikrk-i3uZh5RAQFQfQnCwQytZ68R7m8rPAvsyOi2_wnNVYV4escNEkITmQccpo9iak1AlsWdMxHcIrkxyVUvWM2N61wL0BSGUSBqPUNo_C1u5k50JapQLyYU3JLG_mlI6yjyzfezS2cvNeDz2fWsZrdHPCtKnDQR1T2YbJ-H3aD7XQ4uprt5J0etMDTCwfWOpAElxw5GCXIekoGFoTZOBNACcFEIMJR2BxopDKcxY-5QIh5zif48YKdlw3dlL8fLTTMTLpVvCme_MMUUKZgDz0qnmVtMz5PephxxV04tVsfH5i3eZr06OVBxbAbBhv7GoixtD1-OiyajeQ0wD2o7ebOCR1aQL66pwPFrtrfL-CTncskdTgoiX266ad1b0jw45vhub67naXbohbuXF0l3foZINky8IREzkcB23SReDblItyKO-ZKZXzoA3cUIKK5u69H7igFkS4AhdxAn_AGNCjaiZGCZXLc5K20Jj_M-B1aJelkMu-gX27IMSAckR10itAYhi3iGscKruwWuNj5wsxTTB-NPUEBt4Rh86nYuqFTa5Zh38bmb1HJ6vQVuDluU9X1e8B3Yk933IKOSl7aPHHe2za-8f_latvqkRQX7k46VzRqCJ0pJdbvTUO1wx8qxLRF4ecHzA-SmBEETRnfBeshiHNUOOLZOa_Zmp7Jt0BPtfJch9uibpVQsX-MHe-8Zt4dfeAWT-vi3lGDQI665WE\",\"keyHash\":\"QmPJVx4s1mxZGB7GRauyuEvPFwMHKBxPvmdzpDTCbsz7Av\",\"nonce\":\"5GSgyNsMpoxcm96F2TYcnFrZ4nPNBkULm\",\"recoveryAttestation\":{\"keyId\":\"m0\",\"n\":1,\"sig\":\"z4UncELUBN9LGVj28WfV3CcXCKKEG9TyEUvygUSjY3X4dBmFMKYKFhJHqNYXwPd3ViBvyEa4UmMyPEs2S7gczEzyb\"},\"recoveryKey\":\"z6LSmF5HQpuQ1up6UCoc152Pe3jhQrpJ5EA79q6Zx3gTfTtY\",\"scid\":\"QmNSNTN9zyBE5PXwnU64Uah9C6PeoQqm2wLUoWTuvbuKtL\",\"sig\":\"zDCSkm1beXvUkYvyLeGFB5KXXAwPsnviMZ5L7FRFbAmkebzGyKrLWvpBdgPNYU97bBMwpJFkrduCUQdcgaXaBUKB\",\"signer\":\"d1\",\"version\":1,\"wrapped\":{\"d1\":\"EyrPIKj_NYT9naPbhd1hG7NbIOo-vv2KxHzzC0iqCApvBuJ8hlyojvI3O924Y36OxsPqTCUJ22H-tV9AHBDrcPcbOdalYfH3jwj3TTezScQ\",\"d2\":\"-gaLNk8sFKPe5157ZTDIrOzN6Rq_vDbHKj8cXwfzWXfOIULDgX_GXowtU8zWrkFwrxJQduGJN49jDQV-14jYI8Ia6rmb87n4vtRa1QP4mCY\",\"recovery\":\"rVu9RPYFsyNLv6xFjORftDpMi-pVzeGl4R9VGaIIUjm-jXVFkCFrjhRbubWkjkvSI1pp0QN-TxMnril5d-9GnSRF74p42x8DQDesVXanqUc\"}}",
+      "signingBytes": "{\"domain\":\"coasys:record-receipt\",\"envelope\":\"QmbjT5FgQaHJMawZorejHdpjjfBEJuobqtAPNkA8HpLE3C\",\"kelHash\":\"Qmdnun2gHMNqTsU3Fgrs2H5Z646NS7PQ35ca5bcdT7wzU3\",\"scid\":\"QmNSNTN9zyBE5PXwnU64Uah9C6PeoQqm2wLUoWTuvbuKtL\",\"seq\":1,\"store\":\"did:key:z6MkkQyJA1YFVpesDiSauqmHDWyFkTUF7qdfWMPuRSezgV8z\",\"time\":1700000001,\"version\":1}",
       "storeKey": "z6MkkQyJA1YFVpesDiSauqmHDWyFkTUF7qdfWMPuRSezgV8z",
       "value": {
-        "envelope": "QmenkU5MwiFPL9yf56wFWBBNcQnV97gQ9C3hJXCyqKMiRX",
+        "envelope": "QmbjT5FgQaHJMawZorejHdpjjfBEJuobqtAPNkA8HpLE3C",
+        "kelHash": "Qmdnun2gHMNqTsU3Fgrs2H5Z646NS7PQ35ca5bcdT7wzU3",
         "scid": "QmNSNTN9zyBE5PXwnU64Uah9C6PeoQqm2wLUoWTuvbuKtL",
         "seq": 1,
-        "sig": "z5YnvBYxaU6gsD5EuUiZ9nMFQjwZBwbaTe1bugtprLJfe53SC8nt3VYJFBGnmPFVESG27wGZcmvgzCD22FuQxnDLm",
+        "sig": "zkurpQFU7nYgbgduSvDCCKSR3FD3roeBtmEtNonQXqbjnpFF6qwEkGX2ryGywZxCdVQbups1wJuoArNXmjRXMqft",
         "store": "did:key:z6MkkQyJA1YFVpesDiSauqmHDWyFkTUF7qdfWMPuRSezgV8z",
+        "time": 1700000001,
         "version": 1
       }
     },
     "recoverySecret": "9bd0a79ecad2b1b2152d77d6a9712d8b870cadda28eb248f44526b9a33db9ad6",
     "rngSeed": "record seal",
     "sealed": {
-      "ciphertext": "iCE03v92QXliRKPw9N2bcO2jt5GXKqVJTrqr7aAKLKoDtGG-76-wELhbWaC0UUjJ3kOQDXl7K0dSWCOvswGX40d7JchX89AEFIzby8hciIn5KASKrgqlvSKgyaBoYuv_FkdkBdGSu5QK3OgGDCIiWMOGAR_YhsBWiH0hTl6FH5btnyBKNgmO-Xq0Zvte__KilTECrPJ7-93jQ14MeS0Zympkp_JqjHBMaZc1eXm_sauHXJnv7qWpyHlde454voV5f0B0cBzkT6ZIOGALTbYGr6X0tGucFblmbfCgMOn-RES9G-D0laEcy30E0WpsWFDb-2ityd3lNDuvlMOnVdvmUAs_N3Fw1PRo8nNj5ipQVcHRCtjpf0fKDzhCLZoj6GD-iFDTmo28QPWEXPufZZmsarXPL0meCQaZdKXOgFGgGy1SJxpPZZEELmaR1DdAzcb6-s9Zpoz2-8xqhWgLI774xUAdqolxVZeoA1OdlYTJF58wd6nJ--5eFN-T3xd86ekXpMaaRBJun_JY7QOkYKA52vGfnKiKX9TZRKQ_9rjAZCPwrLPmXToI9_w4hxeuUV2Rs-Tvv5rA8mSrUcquQOUS9_fgALy_8rK949JY1avu-JM-CFwKS7NxX1x1ot-ofrek_cAkmBeZ7sB6PA1t36NgTkkJaTZbZJMw04FmNn8NB4cbdc2Yonoz2SZwKCOfPMT3-XbdAPn4Td7-I1I",
+      "ciphertext": "iCE03v92QXliRKPw9N2bcO2jt5GXKqVJTrqr7aAKLKoDtGG-76-mL59JTrHkSQmfxFmZRShdI1pCH2uv7RCW_VY4d45T-ulCGpSXzpQbhpG2BBadiReDuGaVw-1wfuWyCAAsVYnfutVZ1r9QQl9tZvypNjTDxtdhoSRdNFueJNOcsiRBej7X2z3hQ_hGqPjC4jpn2r12u8nMU2BLJnxImWMz8bw8m1oXPIEWTlq2k_atKJWd2PStxlltcPZs-q9RfHA1BnD6QLBnaD0PbvdB8OrJsDeqWbBxVtOdBPyZRDDzf87ysqEt6nwskgdxe3HHgC-01NHpaFHDz8SDXdXoAAgwMVh8k60_9VBVgENMAOnhC-SrbHTIVWQKObV1rm-32UuezIe6YfjbCvaCK8erVaHZdw6HQlKbN_OfgRjxGzBTMxUUN4NJdmbTlzREgpn6jYxygY_p9Z4Y2yVGf_nl1FEAud8kScD-AQrTicSKBJZzLqKerewHWsHKkxZM__8xqdeWQ0Q7i7EO6hSsePE3iPDD2vufGufYVrk55L-LMSP24uWRBHAG77pnxGb_AhmDua_959mO_XKfed34H7VU_7OtTr2_v-O56Ikrk-i3uZh5RAQFQfQnCwQytZ68R7m8rPAvsyOi2_wnNVYV4escNEkITmQccpo9iak1AlsWdMxHcIrkxyVUvWM2N61wL0BSGUSBqPUNo_C1u5k50JapQLyYU3JLG_mlI6yjyzfezS2cvNeDz2fWsZrdHPCtKnDQR1T2YbJ-H3aD7XQ4uprt5J0etMDTCwfWOpAElxw5GCXIekoGFoTZOBNACcFEIMJR2BxopDKcxY-5QIh5zif48YKdlw3dlL8fLTTMTLpVvCme_MMUUKZgDz0qnmVtMz5PephxxV04tVsfH5i3eZr06OVBxbAbBhv7GoixtD1-OiyajeQ0wD2o7ebOCR1aQL66pwPFrtrfL-CTncskdTgoiX266ad1b0jw45vhub67naXbohbuXF0l3foZINky8IREzkcB23SReDblItyKO-ZKZXzoA3cUIKK5u69H7igFkS4AhdxAn_AGNCjaiZGCZXLc5K20Jj_M-B1aJelkMu-gX27IMSAckR10itAYhi3iGscKruwWuNj5wsxTTB-NPUEBt4Rh86nYuqFTa5Zh38bmb1HJ6vQVuDluU9X1e8B3Yk933IKOSl7aPHHe2za-8f_latvqkRQX7k46VzRqCJ0pJdbvTUO1wx8qxLRF4ecHzA-SmBEETRnfBeshiHNUOOLZOa_Zmp7Jt0BPtfJch9uibpVQsX-MHe-8Zt4dfeAWT-vi3lGDQI665WE",
+      "keyHash": "QmPJVx4s1mxZGB7GRauyuEvPFwMHKBxPvmdzpDTCbsz7Av",
       "nonce": "5GSgyNsMpoxcm96F2TYcnFrZ4nPNBkULm",
       "recoveryAttestation": {
         "keyId": "m0",
-        "sig": "zkwtqZPBXtUFwE358FKxvLL6yXj19wKDpzEj6eq45PvbLeUrh38Nx6JnVnPXoUMhD89wE3jgCed9qHnAQTWSk27T"
+        "n": 1,
+        "sig": "z4UncELUBN9LGVj28WfV3CcXCKKEG9TyEUvygUSjY3X4dBmFMKYKFhJHqNYXwPd3ViBvyEa4UmMyPEs2S7gczEzyb"
       },
       "recoveryKey": "z6LSmF5HQpuQ1up6UCoc152Pe3jhQrpJ5EA79q6Zx3gTfTtY",
-      "sig": "z4RLHAZdgpXnYRhcKLoUXZkuVFsdepaRMWpKyhPWUbtgMBfHe6asHsZRdW6b7GT9wLYS39Sx1haVjDGp7R4a1Z1av",
+      "sig": "zDCSkm1beXvUkYvyLeGFB5KXXAwPsnviMZ5L7FRFbAmkebzGyKrLWvpBdgPNYU97bBMwpJFkrduCUQdcgaXaBUKB",
       "signer": "d1",
       "version": 1,
       "wrapped": {
@@ -157,11 +178,20 @@
         "recovery": "rVu9RPYFsyNLv6xFjORftDpMi-pVzeGl4R9VGaIIUjm-jXVFkCFrjhRbubWkjkvSI1pp0QN-TxMnril5d-9GnSRF74p42x8DQDesVXanqUc"
       }
     },
-    "signingBytes": "{\"ciphertext\":\"iCE03v92QXliRKPw9N2bcO2jt5GXKqVJTrqr7aAKLKoDtGG-76-wELhbWaC0UUjJ3kOQDXl7K0dSWCOvswGX40d7JchX89AEFIzby8hciIn5KASKrgqlvSKgyaBoYuv_FkdkBdGSu5QK3OgGDCIiWMOGAR_YhsBWiH0hTl6FH5btnyBKNgmO-Xq0Zvte__KilTECrPJ7-93jQ14MeS0Zympkp_JqjHBMaZc1eXm_sauHXJnv7qWpyHlde454voV5f0B0cBzkT6ZIOGALTbYGr6X0tGucFblmbfCgMOn-RES9G-D0laEcy30E0WpsWFDb-2ityd3lNDuvlMOnVdvmUAs_N3Fw1PRo8nNj5ipQVcHRCtjpf0fKDzhCLZoj6GD-iFDTmo28QPWEXPufZZmsarXPL0meCQaZdKXOgFGgGy1SJxpPZZEELmaR1DdAzcb6-s9Zpoz2-8xqhWgLI774xUAdqolxVZeoA1OdlYTJF58wd6nJ--5eFN-T3xd86ekXpMaaRBJun_JY7QOkYKA52vGfnKiKX9TZRKQ_9rjAZCPwrLPmXToI9_w4hxeuUV2Rs-Tvv5rA8mSrUcquQOUS9_fgALy_8rK949JY1avu-JM-CFwKS7NxX1x1ot-ofrek_cAkmBeZ7sB6PA1t36NgTkkJaTZbZJMw04FmNn8NB4cbdc2Yonoz2SZwKCOfPMT3-XbdAPn4Td7-I1I\",\"domain\":\"coasys:private-record\",\"nonce\":\"5GSgyNsMpoxcm96F2TYcnFrZ4nPNBkULm\",\"recoveryAttestation\":{\"keyId\":\"m0\",\"sig\":\"zkwtqZPBXtUFwE358FKxvLL6yXj19wKDpzEj6eq45PvbLeUrh38Nx6JnVnPXoUMhD89wE3jgCed9qHnAQTWSk27T\"},\"recoveryKey\":\"z6LSmF5HQpuQ1up6UCoc152Pe3jhQrpJ5EA79q6Zx3gTfTtY\",\"scid\":\"QmNSNTN9zyBE5PXwnU64Uah9C6PeoQqm2wLUoWTuvbuKtL\",\"signer\":\"d1\",\"version\":1,\"wrapped\":{\"d1\":\"EyrPIKj_NYT9naPbhd1hG7NbIOo-vv2KxHzzC0iqCApvBuJ8hlyojvI3O924Y36OxsPqTCUJ22H-tV9AHBDrcPcbOdalYfH3jwj3TTezScQ\",\"d2\":\"-gaLNk8sFKPe5157ZTDIrOzN6Rq_vDbHKj8cXwfzWXfOIULDgX_GXowtU8zWrkFwrxJQduGJN49jDQV-14jYI8Ia6rmb87n4vtRa1QP4mCY\",\"recovery\":\"rVu9RPYFsyNLv6xFjORftDpMi-pVzeGl4R9VGaIIUjm-jXVFkCFrjhRbubWkjkvSI1pp0QN-TxMnril5d-9GnSRF74p42x8DQDesVXanqUc\"}}",
+    "signingBytes": "{\"ciphertext\":\"iCE03v92QXliRKPw9N2bcO2jt5GXKqVJTrqr7aAKLKoDtGG-76-mL59JTrHkSQmfxFmZRShdI1pCH2uv7RCW_VY4d45T-ulCGpSXzpQbhpG2BBadiReDuGaVw-1wfuWyCAAsVYnfutVZ1r9QQl9tZvypNjTDxtdhoSRdNFueJNOcsiRBej7X2z3hQ_hGqPjC4jpn2r12u8nMU2BLJnxImWMz8bw8m1oXPIEWTlq2k_atKJWd2PStxlltcPZs-q9RfHA1BnD6QLBnaD0PbvdB8OrJsDeqWbBxVtOdBPyZRDDzf87ysqEt6nwskgdxe3HHgC-01NHpaFHDz8SDXdXoAAgwMVh8k60_9VBVgENMAOnhC-SrbHTIVWQKObV1rm-32UuezIe6YfjbCvaCK8erVaHZdw6HQlKbN_OfgRjxGzBTMxUUN4NJdmbTlzREgpn6jYxygY_p9Z4Y2yVGf_nl1FEAud8kScD-AQrTicSKBJZzLqKerewHWsHKkxZM__8xqdeWQ0Q7i7EO6hSsePE3iPDD2vufGufYVrk55L-LMSP24uWRBHAG77pnxGb_AhmDua_959mO_XKfed34H7VU_7OtTr2_v-O56Ikrk-i3uZh5RAQFQfQnCwQytZ68R7m8rPAvsyOi2_wnNVYV4escNEkITmQccpo9iak1AlsWdMxHcIrkxyVUvWM2N61wL0BSGUSBqPUNo_C1u5k50JapQLyYU3JLG_mlI6yjyzfezS2cvNeDz2fWsZrdHPCtKnDQR1T2YbJ-H3aD7XQ4uprt5J0etMDTCwfWOpAElxw5GCXIekoGFoTZOBNACcFEIMJR2BxopDKcxY-5QIh5zif48YKdlw3dlL8fLTTMTLpVvCme_MMUUKZgDz0qnmVtMz5PephxxV04tVsfH5i3eZr06OVBxbAbBhv7GoixtD1-OiyajeQ0wD2o7ebOCR1aQL66pwPFrtrfL-CTncskdTgoiX266ad1b0jw45vhub67naXbohbuXF0l3foZINky8IREzkcB23SReDblItyKO-ZKZXzoA3cUIKK5u69H7igFkS4AhdxAn_AGNCjaiZGCZXLc5K20Jj_M-B1aJelkMu-gX27IMSAckR10itAYhi3iGscKruwWuNj5wsxTTB-NPUEBt4Rh86nYuqFTa5Zh38bmb1HJ6vQVuDluU9X1e8B3Yk933IKOSl7aPHHe2za-8f_latvqkRQX7k46VzRqCJ0pJdbvTUO1wx8qxLRF4ecHzA-SmBEETRnfBeshiHNUOOLZOa_Zmp7Jt0BPtfJch9uibpVQsX-MHe-8Zt4dfeAWT-vi3lGDQI665WE\",\"domain\":\"coasys:private-record\",\"keyHash\":\"QmPJVx4s1mxZGB7GRauyuEvPFwMHKBxPvmdzpDTCbsz7Av\",\"nonce\":\"5GSgyNsMpoxcm96F2TYcnFrZ4nPNBkULm\",\"recoveryAttestation\":{\"keyId\":\"m0\",\"n\":1,\"sig\":\"z4UncELUBN9LGVj28WfV3CcXCKKEG9TyEUvygUSjY3X4dBmFMKYKFhJHqNYXwPd3ViBvyEa4UmMyPEs2S7gczEzyb\"},\"recoveryKey\":\"z6LSmF5HQpuQ1up6UCoc152Pe3jhQrpJ5EA79q6Zx3gTfTtY\",\"scid\":\"QmNSNTN9zyBE5PXwnU64Uah9C6PeoQqm2wLUoWTuvbuKtL\",\"signer\":\"d1\",\"version\":1,\"wrapped\":{\"d1\":\"EyrPIKj_NYT9naPbhd1hG7NbIOo-vv2KxHzzC0iqCApvBuJ8hlyojvI3O924Y36OxsPqTCUJ22H-tV9AHBDrcPcbOdalYfH3jwj3TTezScQ\",\"d2\":\"-gaLNk8sFKPe5157ZTDIrOzN6Rq_vDbHKj8cXwfzWXfOIULDgX_GXowtU8zWrkFwrxJQduGJN49jDQV-14jYI8Ia6rmb87n4vtRa1QP4mCY\",\"recovery\":\"rVu9RPYFsyNLv6xFjORftDpMi-pVzeGl4R9VGaIIUjm-jXVFkCFrjhRbubWkjkvSI1pp0QN-TxMnril5d-9GnSRF74p42x8DQDesVXanqUc\"}}",
     "value": {
       "devices": {
         "d1": {
           "address": null,
+          "holderFact": {
+            "holdsMaster": true,
+            "keyId": "d1",
+            "masterIndex": 0,
+            "n": 1,
+            "scid": "QmNSNTN9zyBE5PXwnU64Uah9C6PeoQqm2wLUoWTuvbuKtL",
+            "sig": "z5B49rPzBzV8XV6PY7bkRUoZ8fAAmTcLNngyA5peS1esmSe1Sn35kJEQyG8VbFAvBrPUnZaWsVMpWeiqmo9HV5rHd",
+            "vault": "sLDDSz4DCdAn1W1xf36N2"
+          },
           "holdsMaster": true,
           "kind": "desktop-app",
           "name": "MacBook Pro",
@@ -171,6 +201,13 @@
         },
         "d2": {
           "address": null,
+          "holderFact": {
+            "holdsMaster": false,
+            "keyId": "d2",
+            "n": 1,
+            "scid": "QmNSNTN9zyBE5PXwnU64Uah9C6PeoQqm2wLUoWTuvbuKtL",
+            "sig": "ziJacQR3WzusxnnQTk2y98MmgZesoktb8KqzFFMK7JPF1zTbaaKvYpngNqT2yRRQYbXsZeDR3x8SD2znQvvVquxT"
+          },
           "holdsMaster": "offered",
           "kind": "phone-app",
           "name": "Pixel 8",

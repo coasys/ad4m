@@ -96,6 +96,12 @@ pub const SIGNING_DOMAINS: &[Domain] = &[
         scheme: Scheme::DomainField,
     },
     Domain {
+        name: "coasys:inbox-read",
+        signs: "a pre-join inbox read, by the device string's key",
+        owner: "device linking",
+        scheme: Scheme::DomainField,
+    },
+    Domain {
         name: "coasys:private-record",
         signs: "private record envelopes, by a device key or the current master",
         owner: "device linking",
@@ -110,6 +116,12 @@ pub const SIGNING_DOMAINS: &[Domain] = &[
     Domain {
         name: "coasys:record-receipt",
         signs: "the store's receipt for a private record write it accepted, by its head key",
+        owner: "device linking",
+        scheme: Scheme::DomainField,
+    },
+    Domain {
+        name: "coasys:holder-fact",
+        signs: "a device's own word on whether it keeps the master key, in the private record",
         owner: "device linking",
         scheme: Scheme::DomainField,
     },
@@ -142,7 +154,8 @@ pub const SIGNING_DOMAINS: &[Domain] = &[
 /// The labels: strings that enter a hash or a key derivation. No key signs
 /// them as a domain. (`coasys:offer` is also used as a hash prefix and `coasys:inbox` as the
 /// device inbox's HPKE `info` label, but both are signing domains first, so they sit in
-/// [`SIGNING_DOMAINS`]. `coasys:record` is the `info` label of a private record's wrapped key.)
+/// [`SIGNING_DOMAINS`]. `coasys:record` is the `info` label of a private record's wrapped key,
+/// `coasys:inbox-address` marks the hash of a pre-join address.)
 pub const LABELS: &[&str] = &[
     "coasys:pow",
     "coasys:pair-id:1",
@@ -151,6 +164,7 @@ pub const LABELS: &[&str] = &[
     "coasys:wrap:1",
     "coasys:auth:1",
     "coasys:record",
+    "coasys:inbox-address",
 ];
 
 /// Why a domain cannot serve a signature.
@@ -194,8 +208,14 @@ pub fn check_domain(name: &str, scheme: Scheme) -> Result<(), DomainError> {
 /// hold a `domain` member.
 pub fn signing_bytes<T: Serialize>(domain: &str, value: &T) -> Result<Vec<u8>, DomainError> {
     check_domain(domain, Scheme::DomainField)?;
+    labelled_bytes(domain, value)
+}
+
+/// `JCS(value + {"domain": label})`, the bytes a hash takes under a label: the same form as
+/// [`signing_bytes`] for a string no key signs.
+pub(crate) fn labelled_bytes<T: Serialize>(label: &str, value: &T) -> Result<Vec<u8>, DomainError> {
     let mut value = serde_json::to_value(value).map_err(|e| CanonError::Serde(e.to_string()))?;
-    add_domain(domain, &mut value)?;
+    add_domain(label, &mut value)?;
     Ok(canonical_json(&value)?.into_bytes())
 }
 
@@ -209,8 +229,8 @@ fn add_domain(domain: &str, value: &mut Value) -> Result<(), DomainError> {
     Ok(())
 }
 
-/// A JSON value that holds a secret (an inbox `master` body): every string in it is wiped when
-/// it drops. Build the value inside it (`WipedJson(json!({..}))`) or with [`WipedJson::of`], so
+/// A JSON value that holds a secret (an inbox `master` body, a private record): every string in
+/// it is wiped when it drops. Build the value inside it (`WipedJson(json!({..}))`) or with [`WipedJson::of`], so
 /// that no unwiped JSON copy of the secret is left.
 pub(crate) struct WipedJson(pub(crate) Value);
 

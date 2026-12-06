@@ -1753,7 +1753,7 @@ fn wakes_on_pass_end(due: bool, pass: Option<&tokio::task::JoinHandle<()>>) -> b
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::agent::session::{AuthError, OperatorSource};
     use crate::identity::backend::IdentityBackend;
@@ -1790,7 +1790,7 @@ mod tests {
         _op: tokio::sync::MutexGuard<'static, ()>,
     }
 
-    fn add_key(log: &mut TestLog, sign: String, enc: String, life: KeyLife) {
+    pub(crate) fn add_key(log: &mut TestLog, sign: String, enc: String, life: KeyLife) {
         let chain = log.chain();
         let device = DeviceKey {
             id: chain.state().next_device_id(),
@@ -1816,17 +1816,12 @@ mod tests {
         let mut log = TestLog::new(seed);
         let phone = signing_key(seed.wrapping_add(1));
         let bot = signing_key(seed.wrapping_add(2));
-        let enc = |s: u8| ad4m_identity_core::encode_x25519_multikey(&[s; 32]);
-        add_key(
-            &mut log,
-            phone.key(),
-            enc(seed.wrapping_add(1)),
-            KeyLife::Standing,
-        );
+        let enc = |key: &SigningKey| crate::identity::device::enc_key_of(&key.key()).unwrap();
+        add_key(&mut log, phone.key(), enc(&phone), KeyLife::Standing);
         add_key(
             &mut log,
             bot.key(),
-            enc(seed.wrapping_add(2)),
+            enc(&bot),
             KeyLife::Bot(BotScope {
                 can: vec!["read".into()],
                 expires: 4_000_000_000,
@@ -1847,9 +1842,15 @@ mod tests {
     }
 
     fn service(events: Vec<ad4m_identity_core::Event>) -> IdentityService {
-        let store = Arc::new(FakeStore::new(events));
+        service_over(Arc::new(trusting()), Arc::new(FakeStore::new(events)))
+    }
+
+    /// The module over `cache`, with `store` as its backend.
+    pub(crate) fn service_over(
+        cache: Arc<crate::identity::cache::KelCache>,
+        store: Arc<FakeStore>,
+    ) -> IdentityService {
         let backend: Arc<dyn IdentityBackend> = store;
-        let cache = Arc::new(trusting());
         IdentityService {
             resolver: Arc::new(Resolver::new(cache.clone(), backend.clone(), None, false)),
             backend,
@@ -1867,23 +1868,7 @@ mod tests {
         /// The world whose `store` is the service's backend, holding the world's log.
         fn with_store(mut self) -> World {
             let store = Arc::new(FakeStore::new(self.log.events.clone()));
-            let backend: Arc<dyn IdentityBackend> = store.clone();
-            self.service = IdentityService {
-                resolver: Arc::new(Resolver::new(
-                    self.service.cache.clone(),
-                    backend.clone(),
-                    None,
-                    false,
-                )),
-                backend,
-                cache: self.service.cache.clone(),
-                store_url: None,
-                challenges: Default::default(),
-                inbox: Default::default(),
-                audiences: Audiences::loopback(LOCAL_PORT),
-                store_keys_source: crate::identity::StoreSource::Config,
-                main_identity: Default::default(),
-            };
+            self.service = service_over(self.service.cache.clone(), store.clone());
             self.store = store;
             self
         }
@@ -1932,17 +1917,12 @@ mod tests {
         let mut log = TestLog::new(seed);
         let phone = signing_key(seed.wrapping_add(1));
         let bot = signing_key(seed.wrapping_add(2));
-        let enc = |s: u8| ad4m_identity_core::encode_x25519_multikey(&[s; 32]);
-        add_key(
-            &mut log,
-            phone.key(),
-            enc(seed.wrapping_add(1)),
-            KeyLife::Standing,
-        );
+        let enc = |key: &SigningKey| crate::identity::device::enc_key_of(&key.key()).unwrap();
+        add_key(&mut log, phone.key(), enc(&phone), KeyLife::Standing);
         add_key(
             &mut log,
             bot.key(),
-            enc(seed.wrapping_add(2)),
+            enc(&bot),
             KeyLife::Bot(BotScope {
                 can: vec!["read".into()],
                 expires: 4_000_000_000,
@@ -2575,7 +2555,7 @@ mod tests {
         add_key(
             &mut world.log,
             laptop.key(),
-            ad4m_identity_core::encode_x25519_multikey(&[153; 32]),
+            crate::identity::device::enc_key_of(&laptop.key()).unwrap(),
             KeyLife::Standing,
         );
         let scid = world.log.scid();
