@@ -526,7 +526,7 @@ pub async fn take_master<R: ExecutorRpc>(
     // Another app sharing the vault may keep a newer master already (its own take or promote
     // landed while this take was in flight): the older key never replaces it, and the answer
     // and the record name the index the vault keeps.
-    let index = match vault.store_master(&scid, taken.index, taken.secret)? {
+    let mut index = match vault.store_master(&scid, taken.index, taken.secret)? {
         Stored::Stored => taken.index,
         Stored::AlreadyNewer { kept } => kept,
     };
@@ -544,7 +544,7 @@ pub async fn take_master<R: ExecutorRpc>(
             Ok(opened.version)
         }
         _ => {
-            hold_mark_as(
+            let written = hold_mark_as(
                 executor,
                 vault,
                 &taken.did,
@@ -553,7 +553,16 @@ pub async fn take_master<R: ExecutorRpc>(
                 &Reader::Executor,
                 random,
             )
-            .await
+            .await;
+            // The mark names the index the vault kept when it landed, which can be a later
+            // one than `store_master` reported: another app can promote between the store and
+            // the mark. The no-write path above already proved `index`.
+            if written.is_ok() {
+                if let Some(kept) = vault.master_index(&scid)? {
+                    index = kept;
+                }
+            }
+            written
         }
     };
     // A write refused because the record's recovery pair waits for the new master's
