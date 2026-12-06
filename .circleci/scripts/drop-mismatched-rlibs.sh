@@ -149,8 +149,28 @@ while changed:
             bad.add(unit)
             changed = True
 
+# Dependents first. An interrupt then leaves the mismatched unit on disk,
+# so the next run still sees it. The other way deletes the unit the
+# dependent names, and the next run skips that reference.
+referenced_by = {unit: set() for unit in bad}
+for unit, owners in edges.items():
+    if unit not in bad:
+        continue
+    for owner in owners:
+        if owner in bad and owner != unit:
+            referenced_by[owner].add(unit)
+pending = set(bad)
+order = []
+while pending:
+    ready = sorted(unit for unit in pending if not (referenced_by[unit] & pending))
+    if not ready:
+        ready = [sorted(pending)[0]]
+    for unit in ready:
+        order.append(unit)
+        pending.remove(unit)
+
 dry = os.environ.get("DROP_MISMATCHED_DRY_RUN") == "1"
-for prefix, digest in sorted(bad):
+for prefix, digest in order:
     crate = prefix[3:] if prefix.startswith("lib") else prefix
     removed = False
     for stem in (prefix + digest, crate + digest):

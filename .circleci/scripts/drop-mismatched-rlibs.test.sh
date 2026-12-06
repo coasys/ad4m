@@ -70,7 +70,16 @@ PY
 
 # bbbb is the big crate (over this limit). Clients stay under it, so every
 # client rmeta is checked.
-DROP_MISMATCHED_FULL_SCAN_MAX_BYTES=80 bash "$SCRIPT"
+log=$TMP/drop.log
+DROP_MISMATCHED_FULL_SCAN_MAX_BYTES=80 bash "$SCRIPT" 2>"$log"
+# identity_store links the executor, so its files go first.
+ident_line=$(grep -n 'libidentity_store-' "$log" | head -1 | cut -d: -f1)
+exec_line=$(grep -n 'libad4m_executor-bbbbbbbbbbbbbbbb' "$log" | head -1 | cut -d: -f1)
+[ -n "$ident_line" ] && [ -n "$exec_line" ] && [ "$ident_line" -lt "$exec_line" ] || {
+  echo "dependent was not removed before the executor" >&2
+  cat "$log" >&2
+  exit 1
+}
 
 deps=target/release/deps
 [ -f "$deps/libad4m_client-aaaaaaaaaaaaaaaa.rmeta" ]

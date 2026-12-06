@@ -75,7 +75,8 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   cargo command runs under `.circleci/scripts/with-release-root.sh`, which
   bind-mounts this workdir onto that path in a private mount namespace.
   The wrapper saves the caller's environment and sources it after `sudo`,
-  because `sudo`'s `secure_path` drops `~/.cargo/bin`.
+  because `sudo`'s `secure_path` drops `~/.cargo/bin`. Bash sources
+  `$BASH_ENV` before that save. `setup_env` writes the cargo `PATH` there.
   `cargo test -p ad4m` is a separate invocation from the identity-client
   tests, so identity-core stays on the `build` feature the executor was
   compiled with. `drop-mismatched-rlibs.sh` runs in `build` before it

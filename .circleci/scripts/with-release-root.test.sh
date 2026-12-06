@@ -25,6 +25,19 @@ if ( cd "$TMP/bad" && bash "$SCRIPT" true ) >/dev/null 2>&1; then
   exit 1
 fi
 
+mkdir -p "$TMP/absent/target/release"
+missing=$TMP/no-such-workdir
+printf '%s\n' "$missing" > "$TMP/absent/target/release/.release-units-root"
+if ( cd "$TMP/absent" && RELEASE_ROOT_ALLOW="^${missing}$" bash "$SCRIPT" true ) >/dev/null 2>"$TMP/absent-err"; then
+  echo "a missing workdir was mounted" >&2
+  exit 1
+fi
+grep -q "is not a directory" "$TMP/absent-err" || {
+  echo "missing workdir error was: $(cat "$TMP/absent-err")" >&2
+  exit 1
+}
+[ ! -e "$missing" ]
+
 src=$TMP/src-tree
 dst=$TMP/dst-tree
 mkdir -p "$src/target/release" "$dst"
@@ -40,14 +53,23 @@ idout=$(cd "$src" && RELEASE_ROOT_ALLOW="^${old}$" bash "$SCRIPT" id -un)
 [ "$idout" = "$me" ] || { echo "command ran as '$idout', want $me" >&2; exit 1; }
 rp=$(cd "$src" && RELEASE_ROOT_ALLOW="^${old}$" bash "$SCRIPT" python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$old/marker")
 [ "$rp" = "$old/marker" ] || { echo "realpath is '$rp', want $old/marker" >&2; exit 1; }
-# sudo's secure_path does not contain this directory. The command must still find it.
+# setup_env appends a fixed PATH to $BASH_ENV. Bash sources that file before
+# the wrapper runs, so a prefix on this command is gone by the time the
+# environment is saved. Publish the directory the way setup_env publishes
+# ~/.cargo/bin. sudo's secure_path does not contain it.
 bindir=$TMP/only-bin
 mkdir -p "$bindir"
 printf '%s\n' '#!/bin/sh' 'echo ONLY_ON_PATH' > "$bindir/only-on-path"
 chmod +x "$bindir/only-on-path"
-got=$(cd "$src" && PATH="$bindir:$PATH" RELEASE_ROOT_ALLOW="^${old}$" bash "$SCRIPT" only-on-path)
+benv=$TMP/bash-env
+printf 'export PATH=%q\n' "$bindir:/usr/bin:/bin" > "$benv"
+got=$(cd "$src" && BASH_ENV="$benv" PATH="$bindir:/usr/bin:/bin" RELEASE_ROOT_ALLOW="^${old}$" bash "$SCRIPT" only-on-path)
 [ "$got" = ONLY_ON_PATH ] || { echo "PATH was not kept across the mount: '$got'" >&2; exit 1; }
-home_out=$(cd "$src" && RELEASE_ROOT_ALLOW="^${old}$" bash "$SCRIPT" bash -c 'printf %s "$HOME"')
+# The wasm step sets its runner on the command line. BASH_ENV does not carry
+# it, and sudo drops it. The restored environment must.
+runner_out=$(cd "$src" && BASH_ENV="$benv" WASM_RUNNER=/opt/from-caller RELEASE_ROOT_ALLOW="^${old}$" bash "$SCRIPT" bash -c 'printf %s "$WASM_RUNNER"')
+[ "$runner_out" = /opt/from-caller ] || { echo "command env was not kept: '$runner_out'" >&2; exit 1; }
+home_out=$(cd "$src" && BASH_ENV="$benv" RELEASE_ROOT_ALLOW="^${old}$" bash "$SCRIPT" bash -c 'printf %s "$HOME"')
 [ "$home_out" = "$HOME" ] || { echo "HOME is '$home_out', want $HOME" >&2; exit 1; }
 
 echo "with-release-root tests: passed"

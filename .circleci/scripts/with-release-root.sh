@@ -62,6 +62,12 @@ if ! [[ "$old" =~ $allow ]]; then
   echo "with-release-root: refusing to mount $old" >&2
   exit 1
 fi
+# mount --bind requires the target. A missing ci-workdir would otherwise
+# fail inside the namespace, after sudo, with mount's own message.
+if [ ! -d "$old" ]; then
+  echo "with-release-root: recorded workdir $old is not a directory" >&2
+  exit 1
+fi
 user=$(id -un)
 self=$(readlink -f "$0")
 envfile=$(mktemp)
