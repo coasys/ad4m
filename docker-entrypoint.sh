@@ -217,7 +217,7 @@ maybe_setup_agent() {
 
     if [ -z "${AGENT_PASSPHRASE:-}" ]; then
         echo "WARNING: Agent is initialised but locked, and AGENT_PASSPHRASE is not set." >&2
-        echo "         Set AGENT_PASSPHRASE to auto-unlock on boot, or run 'ad4m agent unlock' manually." >&2
+        echo "         Set AGENT_PASSPHRASE to auto-unlock on boot, or run 'ad4m -a \"\$(cat <admin-credential-file>)\" agent unlock' manually." >&2
         return
     fi
 
@@ -318,7 +318,7 @@ setup_global_space() {
 
         # Extract link language hash from the Docker seed
         local link_lang
-        link_lang=$(grep -A1 'knownLinkLanguages' /opt/ad4m/docker_seed.json | grep -oE 'Qm[A-Za-z0-9]+' | head -1 || true)
+        link_lang=$(grep -A1 'knownLinkLanguages' /opt/ad4m/docker_seed.json | grep -oE '(Qm|bafk)[A-Za-z0-9]+' | head -1 || true)
 
         if [ -z "${link_lang}" ]; then
             echo "WARNING: could not extract link language from docker_seed.json" >&2

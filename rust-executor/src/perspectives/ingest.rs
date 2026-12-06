@@ -23,7 +23,7 @@ use super::perspective_instance::{touches_shape, PerspectiveInstance};
 use super::sparql_store::SparqlStore;
 use crate::identity::verdict::LinkVerdict;
 use crate::types::{LinkExpression, PerspectiveDiff};
-use deno_core::error::AnyError;
+use anyhow::Error as AnyError;
 use std::sync::PoisonError;
 
 /// Drop from a remote diff every addition whose verdict is `invalid`: its
