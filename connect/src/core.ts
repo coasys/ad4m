@@ -6,7 +6,7 @@ import autoBind from "auto-bind";
 
 import { Ad4mConnectOptions, ConnectionStates, AuthStates, ConfigStates, RemoteHost, UserInfo } from './types';
 import { toUserInfo, requestPayment } from './services/hostIndex';
-import { BROWSER_MODE, clearMode, readBrowserStorage, readMode, writeMode, startBrowserTab, type BrowserStorage, type BrowserTab } from './browserExecutor';
+import { BROWSER_MODE, clearMode, peekToStatus, readBrowserStorage, readExecutorStatus, readLogTail, readMode, writeMode, startBrowserTab, type AgentPeek, type BrowserExecutorStatus, type BrowserPerspectiveStatus, type BrowserStatus, type BrowserStorage, type BrowserTab } from './browserExecutor';
 
 const DEFAULT_PORT = 12000;
 /** What the executor says, in words, when a call needs keys a locked wallet cannot open. */
@@ -493,8 +493,17 @@ export default class Ad4mConnect extends EventTarget {
       };
     }
     writeMode(BROWSER_MODE);
-    // A Worker that fails to boot never answers: fail on its error, not on a status timeout.
-    const status = await Promise.race([this.ad4mClient!.agent.status(), this.browserBootFailed!]);
+    // `agent.peek` reads the stored agent file before the booted core can answer: it replies
+    // while the storage lock and the boot itself still queue every RPC frame, so a locked
+    // agent's prompt shows at once instead of after the wait. The live `agent.status` stays
+    // in the race — `followBrowserStatus` keeps applying it — so an unlocked agent's real
+    // state still lands. A Worker that fails to boot never answers: fail on its error.
+    const peeked = (this.browserTab!.call('agent.peek') as Promise<AgentPeek>).then(
+      peekToStatus,
+      // An executor without the op: `agent.status` (or the boot failure) decides, as before.
+      () => new Promise<never>(() => {}),
+    );
+    const status = await Promise.race([this.ad4mClient!.agent.status(), peeked, this.browserBootFailed!]);
     this.applyBrowserStatus(status);
     this.followBrowserStatus();
     return this.ad4mClient!;

@@ -128,6 +128,79 @@ export interface BrowserTab {
   close(): void;
 }
 
+/** The Worker's read of the stored agent file (`agent.peek`): answers while boot still runs. */
+export interface AgentPeek {
+  initialized: boolean;
+  did: string | null;
+}
+
+/** One language's line of the `executor.status` worker op. */
+export interface BrowserLanguageStatus {
+  address: string;
+  name: string | null;
+  /** `pending` | `loading` | `ready` | `failed`. */
+  state: string;
+  error: string | null;
+}
+
+/** The executor's side of the "ADAM status" panel (`executor.status` worker op). */
+export interface BrowserExecutorStatus {
+  version: string;
+  commit: string;
+  languages: BrowserLanguageStatus[];
+}
+
+/** What the `agent.peek` worker op gives back, as `agent.status` says it (locked on a fresh boot). */
+export function peekToStatus(peek: AgentPeek): { isInitialized: boolean; isUnlocked: boolean; did?: string } {
+  return { isInitialized: !!peek?.initialized, isUnlocked: false, did: peek?.did ?? undefined };
+}
+
+/** One perspective's line of `Ad4mConnect.browserStatus()`. */
+export interface BrowserPerspectiveStatus {
+  uuid: string;
+  name: string | null;
+  /** The wire's `PerspectiveState` ('SYNCED', 'PRIVATE', …). */
+  state: string;
+  /** Its neighbourhood's shared URL; null for a private perspective. */
+  sharedUrl: string | null;
+  /** Links in it now; null when the snapshot read failed. */
+  linkCount: number | null;
+}
+
+/** Everything the "ADAM status" panel shows; a part that did not answer is `null`. */
+export interface BrowserStatus {
+  mode: 'browser';
+  /** This tab runs the Worker; a follower relays to the tab that does. */
+  leader: boolean;
+  /** The latest boot phase ('done' once it finished), null before the first update. */
+  phase: string | null;
+  agent: { initialized: boolean; unlocked: boolean; did: string | null } | null;
+  executor: BrowserExecutorStatus | null;
+  perspectives: BrowserPerspectiveStatus[] | null;
+  storage: BrowserStorage | null;
+  /** Bytes of this origin's storage in use (the browser's estimate), when it says. */
+  storageUsage: number | null;
+}
+
+/** The executor's version, commit and languages; `null` when the Worker does not answer. */
+export async function readExecutorStatus(tab: BrowserTab): Promise<BrowserExecutorStatus | null> {
+  try {
+    return await tab.call('executor.status') as BrowserExecutorStatus;
+  } catch {
+    return null;
+  }
+}
+
+/** The Worker's own console lines, newest last (`log.tail`); empty when it does not answer. */
+export async function readLogTail(tab: BrowserTab, limit = 200): Promise<string[]> {
+  try {
+    const tail = await tab.call('log.tail') as { lines?: string[] } | undefined;
+    return (tail?.lines ?? []).slice(-limit);
+  } catch {
+    return [];
+  }
+}
+
 /** What `@coasys/ad4m-executor/browser` exports, as far as Connect needs it. */
 export interface WebExecutorModule {
   startTabExecutor(options: {
